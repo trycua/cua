@@ -17,6 +17,17 @@ WORK = Path(
 ).expanduser()
 
 
+def read_rows(results: Path) -> list[dict]:
+    """The rows written so far. The runner may be in the middle of writing the last one."""
+    rows = []
+    for line in results.read_text("utf-8").split("\n"):
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
 def show(run: Path) -> None:
     beat = run / "heartbeat.json"
     if beat.exists():
@@ -35,10 +46,12 @@ def show(run: Path) -> None:
         print("FLAG", flag.name)
     results = run / "results.jsonl"
     if results.exists():
-        rows = [json.loads(ln) for ln in results.read_text().splitlines() if ln.strip()]
+        rows = read_rows(results)
         for r in rows[-6:]:
+            # The native Codex arms report no cost.
+            cost = "-" if r["cost_usd"] is None else f"${r['cost_usd']:.3f}"
             print(
-                f"  {r['trial_id']} a{r['attempt']} {r['status']} passed={r['passed']} wall={r['wall_s']}s turns={r.get('turns')} ${r['cost_usd']:.3f} 7d={r.get('quota_seven_day_after')} infra={r.get('infra_failure')}"
+                f"  {r['trial_id']} a{r['attempt']} {r['status']} passed={r['passed']} wall={r['wall_s']}s turns={r.get('turns')} {cost} 7d={r.get('quota_seven_day_after')} infra={r.get('infra_failure')}"
             )
         print(f"  {len(rows)} rows, {sum(1 for r in rows if r['passed'])} passed")
     log = run / "runner.log"

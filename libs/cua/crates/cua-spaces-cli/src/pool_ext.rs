@@ -6,9 +6,7 @@
 //! account's machines with nothing to set up. This module is the glue to
 //! the daemon: the signed-in account and its relay, the account's machines
 //! that provide Spaces and how to reach them, this machine's own job
-//! runner, and Modal when it is connected here. It also lends the pool keys
-//! to the cloud tokens sealed to the account's devices
-//! ([`crate::cloud_tokens`]).
+//! runner, and Modal when it is connected here.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -23,7 +21,7 @@ use cua_spaces_cluster::coordinator::durable::{
     DurableConnection, SetupHook, SetupOutcome, SpaceSetup,
 };
 use cua_spaces_cluster::coordinator::store::NodeRow;
-use cua_spaces_cluster::pool::keys::{DeviceSigner, PoolKeys};
+use cua_spaces_cluster::pool::keys::DeviceSigner;
 use cua_spaces_cluster::pool::relay::{PoolAuth, RelayPool};
 use cua_spaces_cluster::pool::seal::PoolSecret;
 use cua_spaces_cluster::pool::{AgentConfig, Host, PoolAgent, PoolMachine};
@@ -71,15 +69,6 @@ impl DaemonExtension for PoolExtension {
         let agent = Arc::new(tokio::sync::OnceCell::new());
         // Durable Spaces are kept by whichever machine coordinates.
         spaces.set_pool(Some(Arc::new(DurableRequests(agent.clone()))));
-        // Hetzner and Modal tokens are sealed with the pool keys, in this
-        // process too (no daemon needed).
-        cua_byoc::sealed::set_pool_sealer(Some(Arc::new(
-            crate::cloud_tokens::PoolKeysSealer::new(pool_keys_fn(DaemonHost::new(
-                spaces.clone(),
-                cx.home.to_path_buf(),
-                None,
-            ))),
-        )));
         Some(Arc::new(Attached {
             spaces: spaces.clone(),
             home: cx.home.to_path_buf(),
@@ -265,43 +254,6 @@ type CachedSigner = (
 /// vault for Cua-signed builds, else a 0600 file), next to its device key.
 const POOL_KEY_SECRET: &str = "pool-key";
 
-/// This device's pool keys on the account it is signed in to now (the
-/// same keys the pool agent keeps, made once per relay account).
-fn pool_keys_fn(host: Arc<DaemonHost>) -> crate::cloud_tokens::KeysFn {
-    use cua_byoc::sealed::SealerError;
-    // The keys made last, by the relay pool they are for.
-    type Made = Option<(String, Arc<PoolKeys>)>;
-    let cache: Arc<tokio::sync::Mutex<Made>> = Arc::default();
-    Arc::new(move || {
-        let (host, cache) = (host.clone(), cache.clone());
-        Box::pin(async move {
-            let relay = host.relay().await.ok_or_else(|| {
-                SealerError::Unavailable(
-                    "this device is not signed in to Cua (run `cua auth login`)".into(),
-                )
-            })?;
-            let signer = host.device_signer(&relay).await.ok_or_else(|| {
-                SealerError::Unavailable(
-                    "this device has no device key yet (run `cua auth login`)".into(),
-                )
-            })?;
-            let pool = relay.key();
-            let mut c = cache.lock().await;
-            if let Some((k, keys)) = c.as_ref()
-                && *k == pool
-                && keys.device() == signer.device()
-            {
-                return Ok(keys.clone());
-            }
-            let secret = host.pool_secret().map_err(SealerError::Unavailable)?;
-            let account = pool.rsplit_once('#').map(|(_, a)| a).unwrap_or_default();
-            let keys = PoolKeys::new(account, signer, secret, Arc::new(relay.clone()));
-            *c = Some((pool, keys.clone()));
-            Ok(keys)
-        })
-    })
-}
-
 impl DaemonHost {
     fn new(
         spaces: cua_spaces::Spaces,
@@ -482,14 +434,15 @@ impl Host for DaemonHost {
         let Ok(hosts) = self.spaces.registry().direct_hosts() else {
             return vec![];
         };
-        let mut out = Vec::new();
-        for h in hosts {
+        // Every host at once, as in `account_machines`: one that is gone must
+        // not hold up this machine or the others.
+        futures_util::future::join_all(hosts.into_iter().map(|h| async move {
             let link: Arc<dyn NodeLink> = Arc::new(GrpcLink::with_connector(
                 self.connector(h.space.clone()),
                 format!("direct {} ({})", h.name, h.space),
             ));
             let os = self.os_of(&h.space, &link).await;
-            out.push(PoolMachine {
+            PoolMachine {
                 row: NodeRow {
                     name: h.name.clone(),
                     direct: h.space.trim_start_matches("direct:").to_string(),
@@ -499,9 +452,9 @@ impl Host for DaemonHost {
                     ..Default::default()
                 },
                 link,
-            });
-        }
-        out
+            }
+        }))
+        .await
     }
 
     async fn local_runner(&self) -> Option<Arc<dyn NodeLink>> {
@@ -651,7 +604,7 @@ impl NodeLink for SpacesLink {
                 .map(|s| s.local_space),
             Err(_) => None,
         }
-        .unwrap_or_else(|| format!("local:{}", req.name));
+        .unwrap_or_else(|| format!("local:{}", cua_spaces::sanitize_label(&req.name)));
         Ok(cua_proto::env::v1::HostSpace {
             relay_machine,
             local_space,
@@ -853,13 +806,51 @@ impl SpaceSetup for HookSetup {
 }
 
 #[cfg(test)]
-mod cloud_tests {
-    /// A pool host is placed by the cloud its relay machine names, so the
-    /// machine that coordinates need not be the one that added it.
-    #[test]
-    fn a_pool_host_carries_its_cloud() {
-        let meta = [(cua_host::META_CLOUD.to_string(), "hetzner".to_string())].into();
-        assert_eq!(super::cloud_of(&meta), "hetzner");
-        assert_eq!(super::cloud_of(&Default::default()), "");
+mod tests {
+    use super::*;
+
+    /// Hosts that take the connection and never answer are all asked at
+    /// once: each one is dialed while none of the others has answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_hosts_that_do_not_answer_are_asked_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = cua_spaces::Spaces::builder()
+            .home(dir.path())
+            .probe_timeout(std::time::Duration::from_secs(60))
+            .build();
+        let mut listeners = Vec::new();
+        for n in 0..3 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let id = format!("direct:{}", l.local_addr().unwrap());
+            let (name, registry) = (format!("host-{n}"), spaces.registry());
+            registry
+                .upsert(
+                    cua_proto::daemon::v1::Space {
+                        id: id.clone(),
+                        name: name.clone(),
+                        ..Default::default()
+                    },
+                    cua_spaces::registry::Credential {
+                        url: Some(format!("http://{}", l.local_addr().unwrap())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            registry.upsert_direct_host(&name, &id).unwrap();
+            listeners.push(l);
+        }
+        let host = DaemonHost::new(spaces, dir.path().to_path_buf(), None);
+        let asking = tokio::spawn(async move { host.direct_machines().await.len() });
+        let mut held = Vec::new();
+        for (n, l) in listeners.iter().enumerate() {
+            let dialed = tokio::time::timeout(std::time::Duration::from_secs(4), l.accept()).await;
+            held.push(
+                dialed
+                    .unwrap_or_else(|_| panic!("host-{n} waits for the ones before it"))
+                    .unwrap(),
+            );
+        }
+        drop(held);
+        asking.abort();
     }
 }

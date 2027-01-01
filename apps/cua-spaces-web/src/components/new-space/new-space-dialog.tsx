@@ -376,7 +376,7 @@ function SystemStep({ v }: { v: WizardView }) {
 const ADD_CLOUD = "add:cloud";
 
 function SystemRow({ field: f, v }: { field: WizardField; v: WizardView }) {
-  const { send } = useNewSpaceWizard();
+  const { send, hostsError } = useNewSpaceWizard();
   const connect = useConnectCloud();
   const error = f.error ? <FieldError id={f.id}>{f.error}</FieldError> : null;
   switch (f.id) {
@@ -407,6 +407,7 @@ function SystemRow({ field: f, v }: { field: WizardField; v: WizardView }) {
               ) : (
                 error
               )}
+              {hostsError ? <FieldError id="placement-hosts">{hostsError}</FieldError> : null}
               {error && v.placementPrompt ? <PromptLine id="add-machine" label="Or ask your agent" text={v.placementPrompt} /> : null}
               {error && !v.runtimeSwitch && v.plan.placement === "local" ? <RuntimeFixRow /> : null}
               {v.placementHint ? <Note data-placement-hint="">{v.placementHint}</Note> : null}

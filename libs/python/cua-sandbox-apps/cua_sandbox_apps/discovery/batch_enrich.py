@@ -15,7 +15,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -74,21 +74,45 @@ Output ONLY the JSON object.
 """
 
 
+def _name_key(entry: Any, field: str = "name") -> str:
+    """What identifies an app across the phases; "" for an entry without a name."""
+    name = entry.get(field) if isinstance(entry, dict) else None
+    return name.lower().strip() if isinstance(name, str) else ""
+
+
+def _result_count(entry: dict) -> int:
+    searches = entry.get("_search_results")
+    return sum(len(v or ()) for v in searches.values()) if isinstance(searches, dict) else 0
+
+
+def _latest_searches(path: Path) -> list[dict]:
+    """One entry per app of ``search_results.jsonl``, the one with the most results.
+
+    ``run_search`` searches an app without results again and appends the new
+    entry, so the file can hold several of one app.
+    """
+    from .onet import read_jsonl
+
+    best: dict[str, dict] = {}
+    for entry in read_jsonl(path):
+        key = _name_key(entry)
+        if key and (key not in best or _result_count(entry) > _result_count(best[key])):
+            best[key] = entry
+    return list(best.values())
+
+
 def _already_enriched(enriched_path: Path | None) -> set[str]:
-    """Return lowercase names already present in enriched_software.jsonl."""
-    done: set[str] = set()
-    if not enriched_path or not enriched_path.exists():
-        return done
-    with open(enriched_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                done.add(json.loads(line).get("name", "").lower().strip())
-            except json.JSONDecodeError:
-                pass
-    return done
+    """Return lowercase names already present in enriched_software.jsonl.
+
+    Both the name in the entry and the one it was asked for (``_raw_name``):
+    enrichment answers with the canonical name, "Visual Studio Code" for "VS Code".
+    """
+    from .onet import read_jsonl
+
+    if not enriched_path:
+        return set()
+    entries = read_jsonl(enriched_path)
+    return {_name_key(e, field) for e in entries for field in ("name", "_raw_name")} - {""}
 
 
 def _search_queries(name: str, website: str, n: int) -> list[str]:
@@ -108,6 +132,10 @@ def _search_queries(name: str, website: str, n: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+class SearchError(RuntimeError):
+    """A search that got no answer, which is not the same as no results."""
+
+
 async def _searxng_search(
     query: str,
     searxng_url: str,
@@ -115,24 +143,19 @@ async def _searxng_search(
     max_results: int = 5,
 ) -> list[dict]:
     """Single SearXNG JSON search — hits all configured engines in parallel."""
-    try:
-        params = {"q": query, "format": "json"}
-        async with session.get(f"{searxng_url.rstrip('/')}/search", params=params) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json(content_type=None)
-            results = data.get("results", [])[:max_results]
-            return [
-                {
-                    "title": r.get("title", ""),
-                    "body": r.get("content", ""),
-                    "href": r.get("url", ""),
-                }
-                for r in results
-            ]
-    except Exception as e:
-        logger.debug("SearXNG search failed for %r: %s", query, e)
-        return []
+    params = {"q": query, "format": "json"}
+    async with session.get(f"{searxng_url.rstrip('/')}/search", params=params) as resp:
+        if resp.status != 200:
+            raise SearchError(f"SearXNG answered with status {resp.status}")
+        data = await resp.json(content_type=None)
+    return [
+        {
+            "title": r.get("title", ""),
+            "body": r.get("content", ""),
+            "href": r.get("url", ""),
+        }
+        for r in data.get("results", [])[:max_results]
+    ]
 
 
 class _TokenBucket:
@@ -166,35 +189,30 @@ async def _brave_search(
     """Brave Search API — high quality, rate-limited via token bucket."""
     if bucket:
         await bucket.acquire()
-    try:
-        headers = {
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip",
-            "X-Subscription-Token": api_key,
+    headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "X-Subscription-Token": api_key,
+    }
+    params = {"q": query, "count": max_results}
+    # A redirect to another host would take the API key along.
+    async with session.get(
+        "https://api.search.brave.com/res/v1/web/search",
+        headers=headers,
+        params=params,
+        allow_redirects=False,
+    ) as resp:
+        if resp.status != 200:
+            raise SearchError(f"the Brave API answered with status {resp.status}")
+        data = await resp.json(content_type=None)
+    return [
+        {
+            "title": r.get("title", ""),
+            "body": r.get("description", ""),
+            "href": r.get("url", ""),
         }
-        params = {"q": query, "count": max_results}
-        async with session.get(
-            "https://api.search.brave.com/res/v1/web/search", headers=headers, params=params
-        ) as resp:
-            if resp.status == 429:
-                logger.warning("Brave API rate limit hit for %r", query)
-                return []
-            if resp.status != 200:
-                logger.debug("Brave API %d for %r", resp.status, query)
-                return []
-            data = await resp.json(content_type=None)
-            results = data.get("web", {}).get("results", [])[:max_results]
-            return [
-                {
-                    "title": r.get("title", ""),
-                    "body": r.get("description", ""),
-                    "href": r.get("url", ""),
-                }
-                for r in results
-            ]
-    except Exception as e:
-        logger.debug("Brave API search failed for %r: %s", query, e)
-        return []
+        for r in data.get("web", {}).get("results", [])[:max_results]
+    ]
 
 
 async def _search_one(
@@ -208,42 +226,47 @@ async def _search_one(
     delay: float = 0.05,
     session: Any = None,
 ) -> dict:
+    """``entry`` with what its searches found.
+
+    ``SearchError`` when nothing was found and a search failed: the next phase
+    takes an app without results for one that does not exist.
+    """
     name = entry.get("name", "")
     website = entry.get("website", "")
     queries = _search_queries(name, website, n)
     search_results: dict[str, list] = {}
+    error: Exception | None = None
+
+    async def search_all(search: Callable[[str], Awaitable[list]], pause: float) -> None:
+        nonlocal error
+        for q in queries:
+            try:
+                search_results[q] = await search(q) or []
+            except Exception as e:
+                logger.debug("Search failed for %r: %r", q, e)
+                error = e
+            if pause:
+                await asyncio.sleep(pause)
 
     async with semaphore:
         if brave_api_key and session is not None:
             # Sequential queries per app — keeps total req/s = concurrency (not concurrency*n)
-            results_list = []
-            for q in queries:
-                results_list.append(
-                    await _brave_search(q, brave_api_key, session, bucket=brave_bucket)
-                )
-            for q, results in zip(queries, results_list):
-                search_results[q] = results
+            await search_all(
+                lambda q: _brave_search(q, brave_api_key, session, bucket=brave_bucket), 0
+            )
         elif searxng_url and session is not None:
-            for q in queries:
-                search_results[q] = await _searxng_search(q, searxng_url, session)
-                if delay:
-                    await asyncio.sleep(delay)
+            await search_all(lambda q: _searxng_search(q, searxng_url, session), delay)
         else:
             try:
                 from duckduckgo_search import AsyncDDGS
 
                 async with AsyncDDGS() as ddgs:
-                    for q in queries:
-                        try:
-                            results = await ddgs.atext(q, max_results=5)
-                            search_results[q] = results or []
-                        except Exception as e:
-                            logger.debug("Search failed for %r: %s", q, e)
-                            search_results[q] = []
-                        await asyncio.sleep(0.5)
+                    await search_all(lambda q: ddgs.atext(q, max_results=5), 0.5)
             except Exception as e:
-                logger.warning("Search error for %s: %s", name, e)
+                error = e
 
+    if error is not None and not any(search_results.values()):
+        raise SearchError(f"no answer for {name}: {error!r}") from error
     return {**entry, "_search_results": search_results}
 
 
@@ -257,31 +280,22 @@ async def run_search(
     searxng_url: str | None = None,
     brave_api_key: str | None = None,
 ) -> None:
-    """Phase 1: gather N web searches per app entry."""
-    from .onet import read_jsonl
+    """Phase 1: gather N web searches per app entry.
+
+    An app whose searches failed is not written, so the next run searches it
+    again. ``SearchError`` when that is every app.
+    """
+    from .onet import read_jsonl, write_jsonl
 
     raw_entries = read_jsonl(input_path)
 
     # Skip already searched (only if they actually have results — empty = needs retry)
-    done: set[str] = set()
-    if output_path.exists():
-        with open(output_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    e = json.loads(line)
-                    total_results = sum(len(v) for v in e.get("_search_results", {}).values())
-                    if total_results > 0:
-                        done.add(e.get("name", "").lower().strip())
-                except json.JSONDecodeError:
-                    pass
+    done = {_name_key(e) for e in _latest_searches(output_path) if _result_count(e) > 0}
 
     # Also skip already fully enriched (from prior agent-based run or prior batch)
     done |= _already_enriched(enriched_path)
 
-    remaining = [e for e in raw_entries if e.get("name", "").lower().strip() not in done]
+    remaining = [e for e in raw_entries if _name_key(e) and _name_key(e) not in done]
     logger.info(
         "Searching %d entries (%d already done/enriched, n=%d, concurrency=%d)",
         len(remaining),
@@ -301,6 +315,18 @@ async def run_search(
         provider = "duckduckgo"
     logger.info("Search provider: %s", provider)
 
+    failures: list[SearchError] = []
+
+    async def _run_one(entry: dict, **options: Any) -> None:
+        try:
+            result = await _search_one(entry, n, sem, **options)
+        except SearchError as e:
+            logger.warning("Search failed: %s", e)
+            failures.append(e)
+            return
+        write_jsonl([result], output_path)
+        logger.info("Searched: %s", entry.get("name"))
+
     if brave_api_key or searxng_url:
         import aiohttp
 
@@ -310,32 +336,24 @@ async def run_search(
         headers = {"X-Forwarded-For": "127.0.0.1"}
         brave_bucket = _TokenBucket(45) if brave_api_key else None  # 45 req/s < 50/s limit
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
-
-            async def _run_one(entry: dict) -> None:
-                result = await _search_one(
-                    entry,
-                    n,
-                    sem,
-                    searxng_url=searxng_url,
-                    brave_api_key=brave_api_key,
-                    brave_bucket=brave_bucket,
-                    session=session,
-                )
-                with open(output_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(result, default=str) + "\n")
-                logger.info("Searched: %s", entry.get("name"))
-
-            await asyncio.gather(*[_run_one(e) for e in remaining])
+            options = {
+                "searxng_url": searxng_url,
+                "brave_api_key": brave_api_key,
+                "brave_bucket": brave_bucket,
+                "session": session,
+            }
+            await asyncio.gather(*[_run_one(e, **options) for e in remaining])
     else:
-
-        async def _run_one(entry: dict) -> None:  # type: ignore[no-redef]
-            result = await _search_one(entry, n, sem)
-            with open(output_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(result, default=str) + "\n")
-            logger.info("Searched: %s", entry.get("name"))
-
         await asyncio.gather(*[_run_one(e) for e in remaining])
 
+    if failures:
+        message = (
+            f"{len(failures)} of {len(remaining)} apps could not be searched and were not "
+            f"saved; run the search again ({failures[-1]})"
+        )
+        if len(failures) == len(remaining):
+            raise SearchError(message)
+        logger.warning(message)
     logger.info("Search complete. Results in %s", output_path)
 
 
@@ -355,8 +373,9 @@ def _make_batch_record(entry: dict, model_id: str) -> dict:
     for query, results in searches.items():
         search_text += f"\nSearch: {query}\n"
         for r in results[:3]:
-            title = r.get("title", "")
-            body = r.get("body", "")[:300]
+            # Search engines answer with null for a result without a text.
+            title = r.get("title") or ""
+            body = (r.get("body") or "")[:300]
             search_text += f"  - {title}: {body}\n"
 
     user_prompt = (
@@ -392,14 +411,13 @@ def submit_batch(
     """
     import boto3
 
-    with open(input_path, encoding="utf-8") as f:
-        entries = [json.loads(line) for line in f if line.strip()]
+    entries = _latest_searches(input_path)
 
     # Skip already enriched entries
     already_done = _already_enriched(enriched_path)
     if already_done:
         before = len(entries)
-        entries = [e for e in entries if e.get("name", "").lower().strip() not in already_done]
+        entries = [e for e in entries if _name_key(e) not in already_done]
         logger.info(
             "Skipping %d already-enriched entries (%d remaining)",
             before - len(entries),
@@ -466,6 +484,42 @@ def get_batch_status(job_arn: str, region: str = "us-east-1") -> dict:
 # ---------------------------------------------------------------------------
 
 
+# Every status after which a job does not change any more.
+_FINAL_STATUSES = ("Completed", "PartiallyCompleted", "Failed", "Stopped", "Expired")
+# Bedrock names the output of records.jsonl records.jsonl.out, next to a manifest.json.out.
+_OUTPUT_SUFFIXES = (".jsonl", ".jsonl.gz", ".jsonl.out")
+
+
+def _asked_name(record: dict) -> str | None:
+    """The app a record of batch output was asked for, from its first prompt line."""
+    try:
+        prompt = record["modelInput"]["messages"][0]["content"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not isinstance(prompt, str) or not prompt.startswith("App: "):
+        return None
+    return prompt.split("\n", 1)[0].removeprefix("App: ")
+
+
+def _parse_batch_line(line: str) -> dict:
+    """The app entry in one line of batch output; ``ValueError`` when it has none."""
+    record = json.loads(line)
+    output = record.get("modelOutput") if isinstance(record, dict) else None
+    content = output.get("content") if isinstance(output, dict) else None
+    text = ""
+    for block in content if isinstance(content, list) else []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = str(block.get("text") or "").strip()
+            break
+    if text.startswith("```"):
+        text = text.split("```")[1].removeprefix("json")
+    entry = json.loads(text)
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+        raise ValueError("the model did not return an app object with a name")
+    asked = _asked_name(record)
+    return {**entry, "_raw_name": asked} if asked else entry
+
+
 def fetch_results(
     job_arn: str,
     output_path: Path,
@@ -476,9 +530,12 @@ def fetch_results(
 ) -> int:
     """Phase 3: wait for job completion, download S3 results, write enriched JSONL.
 
-    Returns count of successfully parsed entries.
+    Returns count of successfully parsed entries. ``RuntimeError`` when the job
+    has no results: it failed, was stopped or expired, or is still running.
     """
     import boto3
+
+    from .onet import write_jsonl
 
     bedrock = boto3.client("bedrock", region_name=region)
     s3 = boto3.client("s3", region_name=region)
@@ -489,16 +546,19 @@ def fetch_results(
             resp = bedrock.get_model_invocation_job(jobIdentifier=job_arn)
             status = resp.get("status")
             logger.info("Job status: %s", status)
-            if status in ("Completed", "Failed", "Stopped", "Expired"):
+            if status in _FINAL_STATUSES:
                 break
             time.sleep(poll_interval)
     else:
         resp = bedrock.get_model_invocation_job(jobIdentifier=job_arn)
 
     status = resp.get("status")
-    if status != "Completed":
-        logger.error("Job ended with status: %s", status)
-        return 0
+    if status == "PartiallyCompleted":
+        logger.warning("Not every record was processed in time; fetching the finished ones")
+    elif status != "Completed":
+        state = "ended with" if status in _FINAL_STATUSES else "is not finished yet:"
+        detail = f": {resp['message']}" if resp.get("message") else ""
+        raise RuntimeError(f"Batch job {job_arn} {state} status {status}{detail}")
 
     # Get S3 output location
     s3_uri = resp["outputDataConfig"]["s3OutputDataConfig"]["s3Uri"]
@@ -518,51 +578,35 @@ def fetch_results(
     already_done = _already_enriched(output_path)
     logger.info("Skipping %d already-enriched entries on write", len(already_done))
 
-    with open(output_path, "a", encoding="utf-8") as out_f:
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                if not key.endswith(".jsonl") and not key.endswith(".jsonl.gz"):
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith(_OUTPUT_SUFFIXES):
+                continue
+
+            logger.debug("Fetching %s", key)
+            s3_obj = s3.get_object(Bucket=bucket, Key=key)
+            raw = s3_obj["Body"].read()
+
+            if key.endswith(".gz"):
+                raw = gzip.decompress(raw)
+
+            # Not splitlines(): JSON text can hold other line separators, such as U+2028.
+            for line in raw.decode("utf-8").split("\n"):
+                line = line.strip()
+                if not line:
                     continue
-
-                logger.debug("Fetching %s", key)
-                s3_obj = s3.get_object(Bucket=bucket, Key=key)
-                raw = s3_obj["Body"].read()
-
-                if key.endswith(".gz"):
-                    raw = gzip.decompress(raw)
-
-                for line in raw.decode("utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
+                try:
+                    entry = _parse_batch_line(line)
+                    name_key = entry["name"].lower().strip()
+                    if name_key in already_done:
                         continue
-                    try:
-                        record = json.loads(line)
-                        # Bedrock batch output format
-                        model_output = record.get("modelOutput", {})
-                        content = model_output.get("content", [])
-                        text = ""
-                        for block in content:
-                            if block.get("type") == "text":
-                                text = block.get("text", "")
-                                break
-
-                        # Parse the JSON the model returned
-                        text = text.strip()
-                        if text.startswith("```"):
-                            text = text.split("```")[1]
-                            if text.startswith("json"):
-                                text = text[4:]
-                        entry = json.loads(text)
-                        name_key = entry.get("name", "").lower().strip()
-                        if name_key in already_done:
-                            continue
-                        already_done.add(name_key)
-                        out_f.write(json.dumps(entry, default=str) + "\n")
-                        count += 1
-                    except (json.JSONDecodeError, KeyError) as e:
-                        logger.debug("Parse error on record: %s", e)
-                        errors += 1
+                    already_done.add(name_key)
+                    write_jsonl([entry], output_path)
+                    count += 1
+                except ValueError as e:
+                    logger.debug("Parse error on record: %s", e)
+                    errors += 1
 
     logger.info("Fetched %d entries (%d errors) → %s", count, errors, output_path)
     return count

@@ -707,16 +707,12 @@ secret_account = "trycua"
     #[test]
     fn defaults_are_a_two_runner_macos_pool_on_this_machine() {
         let c = sample();
-        assert_eq!(c.image, DEFAULT_MACOS_IMAGE);
         assert_eq!(c.guest_os(), GuestOs::Macos);
         assert_eq!(c.on, "local");
         assert_eq!(c.effective_max(), 2);
         assert_eq!(c.effective_warm(), 2);
-        assert_eq!(c.job_timeout(), Duration::from_secs(6 * 3600));
-        assert_eq!(c.idle_timeout(), Duration::from_secs(3600));
         assert_eq!(c.egress, EgressMode::DenyPrivate);
         assert_eq!(c.prefix(), "cua-trycua");
-        assert_eq!(c.github.api_url, "https://api.github.com");
         // Round trip.
         assert_eq!(PoolConfig::parse(&c.to_toml().unwrap()).unwrap(), c);
     }

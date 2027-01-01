@@ -42,6 +42,7 @@ struct BridgeContractTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              telemetry: FixtureTelemetry())
+            .withTestDeadline()
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
         bridge.actions = WebUIActions(openSpace: { _ in })
         // The CLI's plan on temp folders, not this Mac's ~/.local/bin.
@@ -173,7 +174,7 @@ struct BridgeContractTests {
         func controlService(id: String, name: String, action: String) async throws {
             try await inner.controlService(id: id, name: name, action: action)
         }
-        func hosts() async -> [AppSpaceHost] { await inner.hosts() }
+        func hosts() async throws -> [AppSpaceHost] { try await inner.hosts() }
         func reportedHostname(id: String) -> String? { inner.reportedHostname(id: id) }
         func add(url: String, token: String?, name: String?) async throws { try await inner.add(url: url, token: token, name: name) }
         func remove(id: String, removeOnly: Bool) async throws { try await inner.remove(id: id, removeOnly: removeOnly) }
@@ -234,6 +235,7 @@ struct BridgeContractTests {
                              telemetry: FixtureTelemetry(), agentSetup: FixtureAgentSetup(),
                              devices: FixtureDevices(), presence: FixturePresence(),
                              loginItem: FixtureLoginItem(.enabled), startup: startup)
+            .withTestDeadline()
         model.updates = UpdatesModel(updater: FixtureUpdater(lastCheck: fixtureNow), channel: .stable)
         await model.refresh()
         await model.keyvault.refresh()
@@ -541,6 +543,9 @@ struct BridgeContractTests {
         #expect(JSONShape.validate(schema, routed, defs: defs) == [])
         let ready = try Self.json(WebUIBridge.createOptions(env: await model.newSpaceEnv(), macosVmsRunning: 1, pending: false))
         #expect(JSONShape.validate(schema, ready, defs: defs) == [])
+        let failed = try Self.json(WebUIBridge.createOptions(env: await model.newSpaceEnv(), macosVmsRunning: nil, pending: false,
+                                                             hostsError: "Could not load your other computers: timed out"))
+        #expect(JSONShape.validate(schema, failed, defs: defs) == [])
         // Such an answer fails.
         let broken: [String: Any] = ["local": NSNull(), "gpus": NSNull(), "experiments": [:], "maxCpus": 8]
         #expect(JSONShape.validate(schema, broken, defs: defs).sorted() == ["$.env: missing", "$.local: expected object, got null"])

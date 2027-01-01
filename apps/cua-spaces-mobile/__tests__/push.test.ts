@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { createDemoBackend } from "../src/data/demo/backend";
-import { pushRoute, pushSettingsView } from "../src/core/phone";
+import { pushRoute } from "../src/core/phone";
 import { dataOf, MockPushProvider } from "../src/notifications/mockPush";
 import { routeFor, syncPush, usePushState, withdrawPush } from "../src/notifications/push";
 import type { Backend } from "../src/data/types";
@@ -133,18 +133,5 @@ describe("push, the phone's half, against a mock push provider", () => {
     // Anything odd opens Home, never a guess.
     expect(routeFor({ v: 1, space: "../../x", entry: 1 })).toMatchObject({ target: "home", link: "/" });
     expect(routeFor("text")).toMatchObject({ target: "home" });
-  });
-
-  it("Settings says where push stands, in the core's words, never claiming more than is set up", () => {
-    const view = (permission: string, registered: boolean, pushAvailable: boolean) =>
-      pushSettingsView({ permission, needsYou: true, done: false, registered, pushAvailable })!;
-    expect(view("undetermined", false, true).status).toMatchObject({ action: "allow", actionLabel: "Allow notifications" });
-    expect(view("denied", false, true).status).toMatchObject({ action: "open-settings", text: "Notifications are off for Cua Spaces in iOS Settings." });
-    expect(view("granted", true, true).status.tone).toBe("ok");
-    expect(view("granted", false, false).status.text).toMatch(/Push to a closed app is not set up for this account yet\./);
-    expect(view("granted", true, true).rows.map((r) => [r.label, r.on])).toEqual([
-      ["Needs you", true],
-      ["Done", false],
-    ]);
   });
 });

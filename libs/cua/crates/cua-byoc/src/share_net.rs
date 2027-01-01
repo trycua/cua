@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::api::Result;
+use crate::files;
 use crate::model::{Connection, tag};
 use crate::share_edge::{EdgeDeployed, EdgePlan, ROLE_EDGE, ROLE_SHARE_RULE, TAG_SHARE};
 use cua_sandbox_core::Error;
@@ -59,7 +60,8 @@ pub trait ShareNetApi: Send + Sync {
     /// The cloud word.
     fn provider(&self) -> &'static str;
     /// Opens TCP `port` of firewall `group` to `cidrs`, tagged `tags`;
-    /// returns the rule's id.
+    /// returns the ids of every rule that made (a cloud may make one per
+    /// source).
     async fn open_port(
         &self,
         conn: &Connection,
@@ -67,7 +69,7 @@ pub trait ShareNetApi: Send + Sync {
         port: u16,
         cidrs: &[String],
         tags: &BTreeMap<String, String>,
-    ) -> Result<String>;
+    ) -> Result<Vec<String>>;
     /// Closes a rule. Closing one already gone is not an error.
     async fn close_port(&self, conn: &Connection, group: &str, rule: &str) -> Result<()>;
     /// Every rule tagged as `owner`'s share rule.
@@ -143,10 +145,32 @@ pub struct RuleRecord {
     pub port: u16,
     /// Who may connect.
     pub cidrs: Vec<String>,
-    /// The cloud's rule id (empty while the open is under way).
-    pub rule: String,
+    /// The cloud's rule ids (none while the open is under way). Records made
+    /// before a share could have several hold one, as `rule`.
+    #[serde(alias = "rule", deserialize_with = "one_or_many")]
+    pub rules: Vec<String>,
     /// Unix seconds.
     pub expires: u64,
+    /// This open, among later ones of the same slot.
+    #[serde(default)]
+    pub id: String,
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ids {
+        One(String),
+        Many(Vec<String>),
+    }
+    let mut ids = match Ids::deserialize(d)? {
+        Ids::One(id) => vec![id],
+        Ids::Many(ids) => ids,
+    };
+    ids.retain(|id| !id.is_empty());
+    Ok(ids)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -191,27 +215,37 @@ impl RuleManager {
         }
     }
 
-    fn load(&self) -> Rules {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn load(&self) -> Result<Rules> {
+        files::read_json(&self.path).map_err(|e| Error::Cloud(format!("share rules: {e}")))
     }
 
     fn save(&self, r: &Rules) -> Result<()> {
-        if let Some(d) = self.path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| Error::Cloud(e.to_string()))?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(r).unwrap_or_default())
-            .and_then(|()| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| Error::Cloud(e.to_string()))
+        serde_json::to_vec_pretty(r)
+            .map_err(std::io::Error::from)
+            .and_then(|b| files::write_private(&self.path, &b))
+            .map_err(|e| Error::Cloud(format!("share rules: {e}")))
+    }
+
+    /// Changes the records as one step.
+    fn change<T>(&self, f: impl FnOnce(&mut Vec<RuleRecord>) -> T) -> Result<T> {
+        let _g = self.lock.lock().expect("rules");
+        let mut all = self.load()?;
+        let out = f(&mut all.rules);
+        self.save(&all)?;
+        Ok(out)
+    }
+
+    fn recorded(&self) -> Result<Vec<RuleRecord>> {
+        let _g = self.lock.lock().expect("rules");
+        Ok(self.load()?.rules)
     }
 
     /// The recorded rules.
     pub fn list(&self) -> Vec<RuleRecord> {
-        let _g = self.lock.lock().expect("rules");
-        self.load().rules
+        self.recorded().unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            Vec::new()
+        })
     }
 
     /// Checks a request against the rules of the road (see the module
@@ -240,7 +274,8 @@ impl RuleManager {
     }
 
     /// Opens the share's slot: recorded first, then made, then the record
-    /// gets the rule's id. A failure removes the record.
+    /// gets the rules' ids. A failure removes the record. When the share was
+    /// closed meanwhile, what was just opened is closed again and this fails.
     pub async fn open(&self, api: &dyn ShareNetApi, req: &OpenRequest<'_>) -> Result<RuleRecord> {
         Self::check(req)?;
         let cidrs: Vec<String> = if req.cidrs.is_empty() {
@@ -254,69 +289,89 @@ impl RuleManager {
             group: req.group.to_owned(),
             port: req.port,
             cidrs: cidrs.clone(),
-            rule: String::new(),
+            rules: Vec::new(),
             expires: req.expires,
+            id: format!("{:016x}", rand::random::<u64>()),
         };
-        {
-            let _g = self.lock.lock().expect("rules");
-            let mut all = self.load();
-            if all
-                .rules
+        self.change(|all| {
+            let free = !all
                 .iter()
-                .any(|r| r.group == rec.group && r.port == rec.port)
-            {
-                return Err(Error::InvalidArgument(format!(
-                    "share slot {} of this Space is already open",
-                    rec.port
-                )));
+                .any(|r| r.group == rec.group && r.port == rec.port);
+            if free {
+                all.push(rec.clone());
             }
-            all.rules.push(rec.clone());
-            self.save(&all)?;
-        }
+            free
+        })?
+        .then_some(())
+        .ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "share slot {} of this Space is already open",
+                rec.port
+            ))
+        })?;
         let tags = rule_tags(req.owner, req.share, req.expires);
         match api
             .open_port(req.conn, req.group, req.port, &cidrs, &tags)
             .await
         {
-            Ok(id) => {
-                rec.rule = id;
-                let _g = self.lock.lock().expect("rules");
-                let mut all = self.load();
-                for r in &mut all.rules {
-                    if r.share == rec.share && r.port == rec.port && r.group == rec.group {
-                        r.rule = rec.rule.clone();
-                    }
-                }
-                self.save(&all)?;
-                Ok(rec)
-            }
+            Ok(ids) => rec.rules = ids,
             Err(e) => {
-                self.forget(req.share);
-                Err(e)
+                self.change(|all| all.retain(|r| r.id != rec.id))?;
+                return Err(e);
             }
         }
+        let kept = self.change(|all| match all.iter_mut().find(|r| r.id == rec.id) {
+            Some(r) => {
+                r.rules = rec.rules.clone();
+                true
+            }
+            None => false,
+        });
+        let why = match kept {
+            Ok(true) => return Ok(rec),
+            Ok(false) => Error::Cloud("the share was stopped while its port opened".into()),
+            Err(e) => e,
+        };
+        // Whatever cannot be closed now carries this share's tags, and the
+        // sweep closes it.
+        for id in &rec.rules {
+            if let Err(e) = api.close_port(&rec.conn, &rec.group, id).await {
+                tracing::warn!(rule = %id, "a stopped share's rule is left for the sweep: {e}");
+            }
+        }
+        Err(why)
     }
 
-    fn forget(&self, share: &str) -> Vec<RuleRecord> {
-        let _g = self.lock.lock().expect("rules");
-        let mut all = self.load();
-        let (gone, keep): (Vec<_>, Vec<_>) = all.rules.into_iter().partition(|r| r.share == share);
-        all.rules = keep;
-        let _ = self.save(&all);
-        gone
-    }
-
-    /// Closes the rules of `share`.
+    /// Closes the rules of `share`. A record goes only once the cloud closed
+    /// all its rules; after an error it stays, so closing again (or the
+    /// sweep) finishes it.
     pub async fn close(&self, api: &dyn ShareNetApi, share: &str) -> Result<()> {
-        let gone = self.forget(share);
+        // An open under way has no ids yet: without its record it closes what
+        // it made ([`RuleManager::open`]).
+        let made = self.change(|all| {
+            all.retain(|r| r.share != share || !r.rules.is_empty());
+            all.iter()
+                .filter(|r| r.share == share)
+                .cloned()
+                .collect::<Vec<_>>()
+        })?;
         let mut first_err = None;
-        for r in gone {
-            if r.rule.is_empty() {
-                continue;
+        for r in made {
+            let mut left = Vec::new();
+            for id in &r.rules {
+                if let Err(e) = api.close_port(&r.conn, &r.group, id).await {
+                    left.push(id.clone());
+                    first_err.get_or_insert(e);
+                }
             }
-            if let Err(e) = api.close_port(&r.conn, &r.group, &r.rule).await {
-                first_err.get_or_insert(e);
-            }
+            self.change(|all| {
+                if left.is_empty() {
+                    all.retain(|x| x.id != r.id || x.rules != r.rules);
+                } else if let Some(x) = all.iter_mut().find(|x| x.id == r.id && x.rules == r.rules)
+                {
+                    x.rules = left;
+                }
+            })?;
         }
         first_err.map_or(Ok(()), Err)
     }
@@ -335,16 +390,31 @@ impl RuleManager {
         let mut closed = Vec::new();
         for r in self.list() {
             if !live.contains(&r.share) || r.expires <= now {
-                let _ = self.close(api, &r.share).await;
-                if !r.rule.is_empty() {
-                    closed.push(r.rule.clone());
+                match self.close(api, &r.share).await {
+                    Ok(()) => closed.extend(r.rules),
+                    Err(e) => tracing::warn!(share = %r.share, "share rule not closed: {e}"),
                 }
             }
         }
-        let known: HashSet<String> = self.list().into_iter().map(|r| r.rule).collect();
         for conn in conns {
             let Ok(rules) = api.list_rules(conn, owner).await else {
                 continue;
+            };
+            // Read after the cloud's list: every open is recorded before it
+            // is made, so a listed rule without a record is an orphan.
+            let Ok(records) = self.recorded() else {
+                tracing::warn!("share rules cannot be read: no orphan is closed");
+                break;
+            };
+            let explained = |rule: &OpenRule| {
+                records.iter().any(|r| {
+                    r.rules.contains(&rule.id)
+                        // Being opened now: its ids are not known yet.
+                        || (r.rules.is_empty()
+                            && r.group == rule.group
+                            && r.port == rule.port
+                            && rule.tags.get(TAG_SHARE) == Some(&r.share))
+                })
             };
             for rule in rules {
                 // Only Cua's share rules of this owner are ever listed.
@@ -355,7 +425,7 @@ impl RuleManager {
                 }
                 let expired = expires_of(&rule.tags).is_none_or(|e| e <= now);
                 let share_live = rule.tags.get(TAG_SHARE).is_some_and(|s| live.contains(s));
-                if (!known.contains(&rule.id) || expired || !share_live)
+                if (!explained(&rule) || expired || !share_live)
                     && api.close_port(conn, &rule.group, &rule.id).await.is_ok()
                 {
                     closed.push(rule.id.clone());
@@ -377,6 +447,28 @@ pub struct EdgeRecord {
     pub token: String,
     /// Unix seconds a share last used it.
     pub last_used: u64,
+    /// Edges another one replaced (the link moved, or they stopped): kept
+    /// until the cloud removed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<RetiredEdge>,
+}
+
+/// An edge that is no longer used and is still to be removed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetiredEdge {
+    /// The connection it lives on.
+    pub conn: Connection,
+    /// It.
+    pub edge: EdgeDeployed,
+}
+
+impl EdgeRecord {
+    /// Sets the edge in use aside for removal.
+    fn retire(&mut self) {
+        if let (Some(conn), Some(edge)) = (self.conn.take(), self.edge.take()) {
+            self.retired.push(RetiredEdge { conn, edge });
+        }
+    }
 }
 
 impl std::fmt::Debug for EdgeRecord {
@@ -386,6 +478,7 @@ impl std::fmt::Debug for EdgeRecord {
             .field("edge", &self.edge)
             .field("token", &"<redacted>")
             .field("last_used", &self.last_used)
+            .field("retired", &self.retired)
             .finish()
     }
 }
@@ -405,27 +498,25 @@ impl EdgeManager {
         }
     }
 
-    /// The record.
+    /// The record (empty when there is none, or it cannot be read).
     pub fn record(&self) -> EdgeRecord {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.load().unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            EdgeRecord::default()
+        })
     }
 
+    fn load(&self) -> Result<EdgeRecord> {
+        files::read_json(&self.path).map_err(|e| Error::Cloud(format!("share edge: {e}")))
+    }
+
+    /// Saves the record, which holds the tunnel token: private from its first
+    /// byte.
     fn save(&self, r: &EdgeRecord) -> Result<()> {
-        if let Some(d) = self.path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| Error::Cloud(e.to_string()))?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(r).unwrap_or_default())
-            .map_err(|e| Error::Cloud(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &self.path).map_err(|e| Error::Cloud(e.to_string()))
+        serde_json::to_vec_pretty(r)
+            .map_err(std::io::Error::from)
+            .and_then(|b| files::write_private(&self.path, &b))
+            .map_err(|e| Error::Cloud(format!("share edge: {e}")))
     }
 
     /// The edge on `conn`, made from `make_plan(token)` when there is none
@@ -439,7 +530,7 @@ impl EdgeManager {
         make_plan: impl FnOnce(&str) -> EdgePlan,
     ) -> Result<(EdgeDeployed, String)> {
         let _g = self.lock.lock().await;
-        let mut rec = self.record();
+        let mut rec = self.load()?;
         if rec.token.is_empty() {
             rec.token = random_token();
         }
@@ -449,8 +540,11 @@ impl EdgeManager {
                 .await
                 .map(|l| l.iter().any(|x| x.instance == e.instance))
                 .unwrap_or(true);
-            if c == conn && live {
+            // The same edge after the link was only renewed or given other
+            // limits.
+            if c.same_place(conn) && live {
                 let e = e.clone();
+                rec.conn = Some(conn.clone());
                 rec.last_used = now;
                 self.save(&rec)?;
                 return Ok((e, rec.token));
@@ -464,8 +558,10 @@ impl EdgeManager {
         }
         // Recorded before it exists, so a crash mid-deploy is found by the
         // sweep (by its tags) and removed.
+        // The one it replaces stays recorded where it is: the sweep looks for
+        // orphans only where the link points now.
+        rec.retire();
         rec.conn = Some(conn.clone());
-        rec.edge = None;
         rec.last_used = now;
         self.save(&rec)?;
         let e = api.deploy_edge(conn, &plan).await?;
@@ -478,7 +574,7 @@ impl EdgeManager {
     /// is within a day of it.
     pub async fn touch(&self, api: &dyn ShareNetApi, now: u64) -> Result<()> {
         let _g = self.lock.lock().await;
-        let mut rec = self.record();
+        let mut rec = self.load()?;
         rec.last_used = now;
         if let (Some(c), Some(e)) = (&rec.conn, &mut rec.edge)
             && e.expires <= now + 24 * 3600
@@ -494,13 +590,49 @@ impl EdgeManager {
     /// cloud being disconnected).
     pub async fn remove(&self, api: &dyn ShareNetApi) -> Result<()> {
         let _g = self.lock.lock().await;
-        let mut rec = self.record();
-        if let (Some(c), Some(e)) = (&rec.conn, &rec.edge) {
-            api.remove_edge(c, e).await?;
+        let mut rec = self.load()?;
+        if rec
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.provider == api.provider())
+        {
+            rec.retire();
+            rec.conn = None;
+            self.save(&rec)?;
         }
-        rec.edge = None;
-        rec.conn = None;
-        self.save(&rec)
+        let (_, first_err) = self.remove_retired(api, &mut rec).await?;
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Removes the retired edges of `api`'s cloud. One the cloud did not
+    /// remove stays recorded for the next time. Returns the instances
+    /// removed and the first error.
+    async fn remove_retired(
+        &self,
+        api: &dyn ShareNetApi,
+        rec: &mut EdgeRecord,
+    ) -> Result<(Vec<String>, Option<Error>)> {
+        let (mut removed, mut first_err) = (Vec::new(), None);
+        let mut left = Vec::new();
+        for r in std::mem::take(&mut rec.retired) {
+            if r.edge.provider != api.provider() {
+                left.push(r);
+                continue;
+            }
+            match api.remove_edge(&r.conn, &r.edge).await {
+                Ok(()) => removed.push(r.edge.instance),
+                Err(e) => {
+                    tracing::warn!(edge = %r.edge.instance, "share edge not removed: {e}");
+                    first_err.get_or_insert(e);
+                    left.push(r);
+                }
+            }
+        }
+        rec.retired = left;
+        if !removed.is_empty() {
+            self.save(rec)?;
+        }
+        Ok((removed, first_err))
     }
 
     /// Removes the edge when no share used it for `idle_secs` (and no share
@@ -517,25 +649,39 @@ impl EdgeManager {
         idle_secs: u64,
     ) -> Vec<String> {
         let mut removed = Vec::new();
-        let rec = self.record();
-        let ours = rec.edge.as_ref().map(|e| e.instance.clone());
-        if let (Some(c), Some(e)) = (&rec.conn, &rec.edge) {
-            let idle = !shares_live && rec.last_used + idle_secs <= now;
-            if (idle || e.expires <= now) && api.remove_edge(c, e).await.is_ok() {
-                removed.push(e.instance.clone());
-                let mut r = rec.clone();
-                r.edge = None;
-                r.conn = None;
-                let _ = self.save(&r);
+        // An edge being made is recorded only when it is up: until then it
+        // looks like an orphan.
+        let _g = self.lock.lock().await;
+        let mut rec = match self.load() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("no edge is swept: {e}");
+                return removed;
+            }
+        };
+        if let Some(e) = &rec.edge {
+            let idle = !shares_live && rec.last_used.saturating_add(idle_secs) <= now;
+            if idle || e.expires <= now {
+                rec.retire();
+                if let Err(e) = self.save(&rec) {
+                    tracing::warn!("no edge is swept: {e}");
+                    return removed;
+                }
             }
         }
+        match self.remove_retired(api, &mut rec).await {
+            Ok((gone, _)) => removed.extend(gone),
+            Err(e) => tracing::warn!("{e}"),
+        }
+        let ours = rec.edge.as_ref().map(|e| e.instance.clone());
         for conn in conns {
             let Ok(edges) = api.list_edges(conn, owner).await else {
                 continue;
             };
             for e in edges {
-                let orphan = Some(&e.instance) != ours.as_ref() || removed.contains(&e.instance);
-                if orphan
+                let recorded = Some(&e.instance) == ours.as_ref()
+                    || rec.retired.iter().any(|r| r.edge.instance == e.instance);
+                if !recorded
                     && !removed.contains(&e.instance)
                     && api.remove_edge(conn, &e).await.is_ok()
                 {
@@ -564,6 +710,11 @@ pub struct FakeShareNet {
     pub edges: Mutex<Vec<(EdgeDeployed, BTreeMap<String, String>)>>,
     /// Fail the next open or deploy with this message.
     pub fail_next: Mutex<Option<String>>,
+    /// Fail the next close with this message.
+    pub fail_close: Mutex<Option<String>>,
+    /// Opens and deploys wait here, once made in the cloud, before they
+    /// answer.
+    pub hold: tokio::sync::Mutex<()>,
     /// Calls made, in order (`open 26500`, `close r-1`, `deploy`, ...).
     pub calls: Mutex<Vec<String>>,
     next: std::sync::atomic::AtomicU64,
@@ -600,21 +751,30 @@ impl ShareNetApi for FakeShareNet {
         port: u16,
         cidrs: &[String],
         tags: &BTreeMap<String, String>,
-    ) -> Result<String> {
+    ) -> Result<Vec<String>> {
         self.calls.lock().unwrap().push(format!("open {port}"));
         self.fail()?;
-        let id = self.id("sgr");
-        self.rules.lock().unwrap().push(OpenRule {
-            id: id.clone(),
-            group: group.to_owned(),
-            port,
-            cidrs: cidrs.to_vec(),
-            tags: tags.clone(),
-        });
-        Ok(id)
+        // One rule per source, as EC2 makes them.
+        let mut ids = Vec::new();
+        for cidr in cidrs {
+            let id = self.id("sgr");
+            self.rules.lock().unwrap().push(OpenRule {
+                id: id.clone(),
+                group: group.to_owned(),
+                port,
+                cidrs: vec![cidr.clone()],
+                tags: tags.clone(),
+            });
+            ids.push(id);
+        }
+        let _ = self.hold.lock().await;
+        Ok(ids)
     }
     async fn close_port(&self, _conn: &Connection, _group: &str, rule: &str) -> Result<()> {
         self.calls.lock().unwrap().push(format!("close {rule}"));
+        if let Some(m) = self.fail_close.lock().unwrap().take() {
+            return Err(Error::Cloud(m));
+        }
         self.rules.lock().unwrap().retain(|r| r.id != rule);
         Ok(())
     }
@@ -649,6 +809,7 @@ impl ShareNetApi for FakeShareNet {
             .lock()
             .unwrap()
             .push((e.clone(), plan.tags.clone()));
+        let _ = self.hold.lock().await;
         Ok(e)
     }
     async fn renew_edge(
@@ -757,7 +918,7 @@ mod tests {
         assert_eq!(rules[0].tags[TAG_SHARE], "share-1");
         assert_eq!(rules[0].tags[tag::ROLE], ROLE_SHARE_RULE);
         assert_eq!(rules[0].tags[tag::EXPIRES], "100");
-        assert_eq!(m.list()[0].rule, rules[0].id);
+        assert_eq!(m.list()[0].rules, [rules[0].id.clone()]);
         m.close(&net, "share-1").await.unwrap();
         assert!(net.rules.lock().unwrap().is_empty());
         assert!(m.list().is_empty());
@@ -815,7 +976,142 @@ mod tests {
         m.open(&net, &req("s", &c, &t, 26501, &allow, 9))
             .await
             .unwrap();
-        assert_eq!(net.rules.lock().unwrap()[0].cidrs, allow);
+        let sources: Vec<String> = net
+            .rules
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.cidrs.clone())
+            .collect();
+        assert_eq!(sources, allow);
+        // Every one of them is this share's: a sweep keeps them all while it
+        // is live, and closing it leaves none open.
+        let live = HashSet::from(["s".to_string()]);
+        let swept = m
+            .sweep(&net, OWNER, std::slice::from_ref(&c), &live, 1)
+            .await;
+        assert!(swept.is_empty(), "{swept:?}");
+        m.close(&net, "s").await.unwrap();
+        assert!(net.rules.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_close_the_cloud_refused_is_not_forgotten() {
+        let home = tempfile::tempdir().unwrap();
+        let m = RuleManager::new(home.path());
+        let net = FakeShareNet::default();
+        let (c, t) = (conn(), ours());
+        let allow = vec!["203.0.113.0/24".to_string(), "198.51.100.7/32".to_string()];
+        m.open(&net, &req("s", &c, &t, 26500, &allow, 9))
+            .await
+            .unwrap();
+        *net.fail_close.lock().unwrap() = Some("throttled".into());
+        assert!(m.close(&net, "s").await.is_err());
+        assert_eq!(m.list()[0].rules.len(), 1, "the one still open");
+        m.close(&net, "s").await.unwrap();
+        assert!(m.list().is_empty());
+        assert!(net.rules.lock().unwrap().is_empty());
+        // A sweep that could not close it does not say it did.
+        m.open(&net, &req("s", &c, &t, 26500, &[], 9))
+            .await
+            .unwrap();
+        *net.fail_close.lock().unwrap() = Some("throttled".into());
+        assert!(
+            m.sweep(&net, OWNER, &[], &HashSet::new(), 1)
+                .await
+                .is_empty()
+        );
+        assert_eq!(m.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_share_stopped_while_its_port_opens_leaves_no_rule() {
+        let home = tempfile::tempdir().unwrap();
+        let m = RuleManager::new(home.path());
+        let net = FakeShareNet::default();
+        let (c, t) = (conn(), ours());
+        let hold = net.hold.lock().await;
+        let r = req("s", &c, &t, 26500, &[], 9);
+        let (opened, ()) = tokio::join!(m.open(&net, &r), async {
+            while net.rules.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            m.close(&net, "s").await.unwrap();
+            drop(hold);
+        });
+        assert!(opened.is_err(), "{opened:?}");
+        assert!(net.rules.lock().unwrap().is_empty());
+        assert!(m.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_leaves_a_port_that_is_being_opened() {
+        let home = tempfile::tempdir().unwrap();
+        let m = RuleManager::new(home.path());
+        let net = FakeShareNet::default();
+        let (c, t) = (conn(), ours());
+        let hold = net.hold.lock().await;
+        let r = req("s", &c, &t, 26500, &[], 9);
+        let live = HashSet::from(["s".to_string()]);
+        let (opened, ()) = tokio::join!(m.open(&net, &r), async {
+            while net.rules.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let swept = m
+                .sweep(&net, OWNER, std::slice::from_ref(&c), &live, 1)
+                .await;
+            assert!(swept.is_empty(), "{swept:?}");
+            drop(hold);
+        });
+        opened.unwrap();
+        assert_eq!(net.rules.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_open_keeps_the_shares_other_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let m = RuleManager::new(home.path());
+        let net = FakeShareNet::default();
+        let (c, t) = (conn(), ours());
+        m.open(&net, &req("s", &c, &t, 26500, &[], 9))
+            .await
+            .unwrap();
+        *net.fail_next.lock().unwrap() = Some("throttled".into());
+        assert!(
+            m.open(&net, &req("s", &c, &t, 26501, &[], 9))
+                .await
+                .is_err()
+        );
+        assert_eq!(m.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn records_of_earlier_versions_are_read_and_a_broken_file_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let m = RuleManager::new(home.path());
+        let file = home.path().join("share/cloud-rules.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = |rule: &str| {
+            serde_json::json!({"rules": [{
+                "share": "s", "conn": conn(), "group": "sg-space", "port": 26500,
+                "cidrs": ["0.0.0.0/0"], "rule": rule, "expires": 9
+            }]})
+            .to_string()
+        };
+        std::fs::write(&file, old("sgr-7")).unwrap();
+        assert_eq!(m.list()[0].rules, ["sgr-7"]);
+        std::fs::write(&file, old("")).unwrap();
+        assert!(m.list()[0].rules.is_empty());
+
+        std::fs::write(&file, b"{\"rules\": [").unwrap();
+        let net = FakeShareNet::default();
+        let (c, t) = (conn(), ours());
+        assert!(
+            m.open(&net, &req("b", &c, &t, 26501, &[], 9))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"rules\": [");
     }
 
     #[tokio::test]
@@ -1000,6 +1296,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sweep_leaves_an_edge_that_is_being_made() {
+        let home = tempfile::tempdir().unwrap();
+        let em = EdgeManager::new(home.path());
+        let net = FakeShareNet::default();
+        let c = conn();
+        let hold = net.hold.lock().await;
+        let made = async {
+            while net.edges.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let (edge, swept, ()) = tokio::join!(
+            em.ensure(&net, &c, OWNER, 10, edge_plan),
+            async {
+                made.await;
+                em.sweep(&net, OWNER, std::slice::from_ref(&c), true, 20, 100)
+                    .await
+            },
+            async {
+                // Long enough for a sweep that does not wait to finish.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                drop(hold);
+            }
+        );
+        assert!(swept.is_empty(), "{swept:?}");
+        let (edge, _) = edge.unwrap();
+        assert_eq!(net.edges.lock().unwrap().len(), 1);
+        assert_eq!(em.record().edge, Some(edge));
+    }
+
+    /// The token is never on disk where others can read it: not through a
+    /// temporary file someone else left open to all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_edge_token_is_private_from_its_first_byte() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let em = EdgeManager::new(home.path());
+        let dir = home.path().join("share");
+        std::fs::create_dir_all(&dir).unwrap();
+        let theirs = dir.join("edge.json.tmp");
+        std::fs::write(&theirs, b"").unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut watching = std::fs::File::open(&theirs).unwrap();
+        let (_, token) = em
+            .ensure(&FakeShareNet::default(), &conn(), OWNER, 10, edge_plan)
+            .await
+            .unwrap();
+        let mut seen = String::new();
+        std::io::Read::read_to_string(&mut watching, &mut seen).unwrap();
+        assert!(!seen.contains(&token));
+    }
+
+    #[tokio::test]
     async fn touching_renews_an_edge_near_its_expiry() {
         let home = tempfile::tempdir().unwrap();
         let em = EdgeManager::new(home.path());
@@ -1023,5 +1373,118 @@ mod tests {
                 .any(|c| c.starts_with("renew"))
         );
         assert!(em.record().edge.unwrap().expires > e.expires);
+    }
+
+    /// A link renewed or given another budget is the same place: its edge
+    /// (and the shares on it) stays.
+    #[tokio::test]
+    async fn an_edge_survives_a_renewed_link() {
+        let home = tempfile::tempdir().unwrap();
+        let em = EdgeManager::new(home.path());
+        let net = FakeShareNet::default();
+        let (e, _) = em
+            .ensure(&net, &conn(), OWNER, 10, edge_plan)
+            .await
+            .unwrap();
+        let renewed = Connection {
+            connected_at: "2026-01-02T00:00:00Z".into(),
+            budget_usd_month: Some(5.0),
+            ..conn()
+        };
+        let (again, _) = em
+            .ensure(&net, &renewed, OWNER, 20, edge_plan)
+            .await
+            .unwrap();
+        assert_eq!(again.instance, e.instance);
+        assert_eq!(net.edges.lock().unwrap().len(), 1);
+    }
+
+    /// An edge left in the region the link moved away from is removed there,
+    /// however often the cloud refuses first.
+    #[tokio::test]
+    async fn an_edge_the_link_moved_away_from_is_removed_where_it_is() {
+        /// One [`FakeShareNet`] per region, as a regional cloud is.
+        struct Regions {
+            west: FakeShareNet,
+            east: FakeShareNet,
+            refuse: std::sync::atomic::AtomicBool,
+        }
+        impl Regions {
+            fn of(&self, c: &Connection) -> &FakeShareNet {
+                if c.region == "us-west-2" {
+                    &self.west
+                } else {
+                    &self.east
+                }
+            }
+        }
+        #[async_trait]
+        impl ShareNetApi for Regions {
+            fn provider(&self) -> &'static str {
+                "aws"
+            }
+            async fn open_port(
+                &self,
+                c: &Connection,
+                group: &str,
+                port: u16,
+                cidrs: &[String],
+                tags: &BTreeMap<String, String>,
+            ) -> Result<Vec<String>> {
+                self.of(c).open_port(c, group, port, cidrs, tags).await
+            }
+            async fn close_port(&self, c: &Connection, group: &str, rule: &str) -> Result<()> {
+                self.of(c).close_port(c, group, rule).await
+            }
+            async fn list_rules(&self, c: &Connection, owner: &str) -> Result<Vec<OpenRule>> {
+                self.of(c).list_rules(c, owner).await
+            }
+            async fn deploy_edge(&self, c: &Connection, plan: &EdgePlan) -> Result<EdgeDeployed> {
+                let mut e = self.of(c).deploy_edge(c, plan).await?;
+                e.instance = format!("{}-{}", c.region, e.instance);
+                self.of(c).edges.lock().unwrap()[0].0 = e.clone();
+                Ok(e)
+            }
+            async fn renew_edge(&self, c: &Connection, e: &EdgeDeployed, x: u64) -> Result<()> {
+                self.of(c).renew_edge(c, e, x).await
+            }
+            async fn remove_edge(&self, c: &Connection, e: &EdgeDeployed) -> Result<()> {
+                if self.refuse.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(Error::Cloud("throttled".into()));
+                }
+                self.of(c).remove_edge(c, e).await
+            }
+            async fn machine_address(&self, c: &Connection, i: &str) -> Result<Option<String>> {
+                self.of(c).machine_address(c, i).await
+            }
+            async fn list_edges(&self, c: &Connection, o: &str) -> Result<Vec<EdgeDeployed>> {
+                self.of(c).list_edges(c, o).await
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let em = EdgeManager::new(home.path());
+        let net = Regions {
+            west: Default::default(),
+            east: Default::default(),
+            refuse: true.into(),
+        };
+        let moved = Connection {
+            region: "us-east-1".into(),
+            ..conn()
+        };
+        em.ensure(&net, &conn(), OWNER, 10, edge_plan)
+            .await
+            .unwrap();
+        let (new, _) = em.ensure(&net, &moved, OWNER, 20, edge_plan).await.unwrap();
+        for _ in 0..2 {
+            em.sweep(&net, OWNER, std::slice::from_ref(&moved), true, 30, 100)
+                .await;
+        }
+        assert!(
+            net.west.edges.lock().unwrap().is_empty(),
+            "nothing left behind"
+        );
+        assert_eq!(net.east.edges.lock().unwrap().len(), 1);
+        assert_eq!(em.record().edge.unwrap().instance, new.instance);
     }
 }

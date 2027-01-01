@@ -16,6 +16,7 @@ import { Icon } from "../../ui/Icon";
 import { showMenu } from "../../ui/menu";
 import { now as clockNow } from "../../ui/clock";
 import { Text } from "../../ui/Text";
+import { PendingRow } from "../thread/bubbles";
 import { ComputersSection, MachineChips, StoriesBar } from "./parts";
 import { ConversationRow, SwipeRow } from "./rows";
 import { ShareSheet } from "./ShareSheet";
@@ -70,10 +71,12 @@ export function HomeScreen({ onOpen, onSettings, onNewTask }: HomeProps) {
   const outbox = useOutbox();
   const waiting = outbox?.view(null);
   const [query, setQuery] = useState("");
-  const [machine, setMachine] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
   const [sharing, setSharing] = useState<SpaceSummary | null>(null);
   const now = clockNow();
 
+  // A computer that left the list takes its chip with it, so it filters nothing: there would be no way to clear it.
+  const machine = list && list.machines.length > 1 && list.machines.some((m) => m.id === picked) ? picked : null;
   const spaces = useMemo(() => (list?.spaces ?? []).filter((s) => (machine ? s.machineId === machine : true) && matches(s, query)), [list, machine, query]);
   const items = useMemo<Item[]>(() => {
     const byId = new Map(spaces.map((s) => [s.id, s]));
@@ -166,7 +169,7 @@ export function HomeScreen({ onOpen, onSettings, onNewTask }: HomeProps) {
       </View>
       {list && list.machines.length > 1 ? (
         <View style={{ marginBottom: 10 }}>
-          <MachineChips machines={list.machines} value={machine} onChange={setMachine} />
+          <MachineChips machines={list.machines} value={machine} onChange={setPicked} />
         </View>
       ) : null}
       {error && list ? (
@@ -197,6 +200,12 @@ export function HomeScreen({ onOpen, onSettings, onNewTask }: HomeProps) {
           {waiting.banner}
         </Text>
       ) : null}
+      {/* A task has no thread to show in until it starts, so one that waits or failed is answered for here. */}
+      {waiting?.rows
+        .filter((r) => r.kind === "task")
+        .map((r) => (
+          <PendingRow key={r.id} row={r} onRetry={() => outbox?.retry(r.id)} onDiscard={() => outbox?.discard(r.id)} />
+        ))}
       {reachingLine && status !== "loading" ? (
         <Text variant="footnote" color="muted" style={{ paddingHorizontal: 16, paddingBottom: 6 }} accessibilityLiveRegion="polite">
           {reachingLine}

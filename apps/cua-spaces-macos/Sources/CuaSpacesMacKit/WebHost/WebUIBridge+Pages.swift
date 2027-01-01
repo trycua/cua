@@ -51,7 +51,7 @@ extension WebUIBridge {
         case "links.list":
             return ["links": try await model.backend.links().map { BridgeValue.encode($0) }] as [String: Any]
         case "links.create":
-            let ttl = (args["ttlSeconds"] as? NSNumber).map { $0.uint32Value }
+            let ttl: UInt32? = Self.count(args["ttlSeconds"])
             // A public TCP share (Labs): a TCP service in a Space at a public address (agents and the CLI ask for them).
             if args["tcp"] as? Bool == true {
                 let options = TcpShareOptions(
@@ -81,7 +81,7 @@ extension WebUIBridge {
             return BridgeValue.encode(try await model.backend.setShareSettings(ShareSettingsRow(
                 landing: ["only_my_cloud", "allow_relay"].contains(landing) ? landing : "auto",
                 relayFallback: s["relayFallback"] as? Bool ?? true,
-                dailyCapMib: (s["dailyCapMib"] as? NSNumber)?.uint64Value ?? 0,
+                dailyCapMib: Self.count(s["dailyCapMib"]) ?? 0,
                 defaultAllow: s["defaultAllow"] as? [String] ?? [],
                 approveAgentShares: s["approveAgentShares"] as? Bool ?? true,
                 alwaysAllowSpaces: s["alwaysAllowSpaces"] as? [String] ?? [],
@@ -315,21 +315,21 @@ extension WebUIBridge {
             return model.persistent.feedRows()
         case "notifications.markAllRead":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
-            await model.persistent.markAllRead()
+            try await model.persistent.markAllRead()
             return NSNull()
         case "notifications.markRead":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
             guard let ids = args["ids"] as? [String] else { throw Failure.badArgs("ids: array of strings") }
-            await model.persistent.markRead(ids: ids)
+            try await model.persistent.markRead(ids: ids)
             return NSNull()
         case "notifications.delete":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
             guard let ids = args["ids"] as? [String] else { throw Failure.badArgs("ids: array of strings") }
-            await model.persistent.deleteNotifications(ids: ids)
+            try await model.persistent.deleteNotifications(ids: ids)
             return NSNull()
         case "notifications.deleteAll":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
-            await model.persistent.deleteAllNotifications()
+            try await model.persistent.deleteAllNotifications()
             return NSNull()
 
         // Usage events
@@ -620,6 +620,14 @@ extension WebUIBridge {
                 out["answer"] = a
             }
             if let session = args["toSession"] as? NSNumber { out["to_session"] = session }
+            // What the person has open, sent with their message.
+            if let view = args["view"] as? [String: Any], let kind = view["kind"] as? String {
+                var v: [String: Any] = ["kind": kind]
+                for (key, name) in [("app", "app"), ("title", "title"), ("windowId", "window_id")] {
+                    if let value = view[key] as? String, !value.isEmpty { v[name] = value }
+                }
+                out["view"] = v
+            }
             return ("thread_post", out)
         case "thread.members":
             // The Agents tab asks for each agent's DM summary too (CUA-2266).
@@ -643,6 +651,7 @@ extension WebUIBridge {
             out["name"] = name
             out["agent"] = harness
             if let model = args["model"] as? String, !model.isEmpty { out["model"] = model }
+            if let effort = args["effort"] as? String, !effort.isEmpty { out["effort"] = effort }
             if let standby = args["standby"] as? Bool { out["standby"] = standby }
             if let brief = args["brief"] as? String, !brief.isEmpty { out["brief"] = brief }
             return ("agent_add", out)
@@ -689,11 +698,12 @@ extension WebUIBridge {
     func volumeOverview() async throws -> Any {
         guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
         func list(_ v: Any?, _ key: String) -> Any { (v as? [String: Any])?[key] as? [Any] ?? [] }
-        async let requests = try? tool("volume_requests")
-        async let grants = try? tool("volume_grants")
+        // A failed read of these is an error, never "nobody is asking".
+        async let requests = tool("volume_requests")
+        async let grants = tool("volume_grants")
         async let mount = try? tool("volume_mount_status")
         async let sync = try? tool("volume_sync_status")
-        let (r, g, m, s) = await (requests, grants, mount, sync)
+        let (r, g, m, s) = try await (requests, grants, mount, sync)
         return ["os": "macos", "home": userHome(), "requests": list(r, "requests"), "grants": list(g, "grants"),
                 "mount": (m as? [String: Any]) ?? NSNull(), "sync": (s as? [String: Any]) ?? NSNull()] as [String: Any]
     }
@@ -834,7 +844,7 @@ extension WebUIBridge {
         func ms(_ k: String) -> UInt64? {
             guard let n = s[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue >= 0,
                   n.doubleValue == n.doubleValue.rounded() else { return nil }
-            return n.uint64Value
+            return count(n)
         }
         func variant(_ k: String) -> String? {
             guard let v = s[k] as? String, v.count <= 64,
@@ -954,6 +964,9 @@ extension WebUIBridge {
         if let s = streams[id] { return s }
         guard let space = model.spaces.first(where: { $0.id == id }) else { throw Failure.notFound("no Space \(id)") }
         let provider = try await model.backend.streamProvider(id: id)
+        // Another request opened it meanwhile: a second set would orphan the
+        // first one's panels, which nothing could then list or close.
+        if let s = streams[id] { return s }
         let s = (rows: StreamRowsModel(space: space, provider: provider, backend: model.backend),
                  pips: StreamPiPSet(provider: provider))
         streams[id] = s
@@ -973,7 +986,12 @@ extension WebUIBridge {
             return
         }
         let session = try await surfaces.holdViewer(spaceId: id)
-        heldDesktops.insert(id)
+        // Another request popped it out while the stream opened: that panel
+        // has its hold, and gives back only one when it closes.
+        guard heldDesktops.insert(id).inserted else {
+            surfaces.releaseViewer(spaceId: id)
+            return
+        }
         stream.pips.popOut(.desktop, sharing: session)
     }
 
@@ -1049,7 +1067,7 @@ extension WebUIBridge {
                 return Self.dataURL(await sources.hostIcon(try string(icon, "path")))
             case "guest":
                 let request = SpaceAppIconRequest(appName: icon["appName"] as? String ?? "", appId: icon["appId"] as? String ?? "",
-                                                  pid: (icon["pid"] as? NSNumber)?.uint32Value ?? 0)
+                                                  pid: Self.count(icon["pid"]) ?? 0)
                 return Self.dataURL(await model.backend.appIcons(id: try spaceId(args), requests: [request]).first ?? nil)
             default:
                 return NSNull()
@@ -1058,18 +1076,23 @@ extension WebUIBridge {
             let t = try object(args, "thumbnail")
             switch t["kind"] as? String {
             case "host-window":
-                guard let id = (t["windowId"] as? NSNumber)?.uint32Value else { throw Failure.badArgs("windowId") }
+                guard let id: UInt32 = Self.count(t["windowId"]) else { throw Failure.badArgs("windowId") }
                 let sources = TeleportPickerSources.live(teleport: model.backend.teleportHandle(), space: nil)
                 return Self.dataURL(await sources.hostThumbnail(id))
             case "guest-window":
                 let (teleport, space) = try await teleportContext(args)
-                let epoch = (t["epoch"] as? NSNumber)?.uint64Value ?? 0
+                let epoch: UInt64 = Self.count(t["epoch"]) ?? 0
                 let sources = TeleportPickerSources.live(teleport: teleport, space: space)
                 return Self.dataURL(await sources.guestThumbnail(try string(t, "windowId"), epoch))
             default:
                 return NSNull()
             }
         case "teleport.plan":
+            let files = args["files"] as? [String] ?? []
+            try checkOffered(files)
+            let planKey = try spaceId(args)
+            let asked = UUID()
+            teleportPlanning[planKey] = asked
             let (teleport, space) = try await teleportContext(args)
             let entry = try object(args, "entry")
             guard let sdk = teleportEntries[try string(entry, "id")] else { throw Failure.notFound("Read the catalog again") }
@@ -1088,10 +1111,14 @@ extension WebUIBridge {
                 }
             }
             let plan = try await teleport.plan(app: sdk, space: space, options: TeleportPlanOptions(
-                moves: move, files: args["files"] as? [String] ?? [], stateItems: nil,
+                moves: move, files: files, stateItems: nil,
                 sensitiveGroups: groups, scope: nil, launch: true))
             let view = appTeleportPlan(plan: plan)
-            teleportPlans[try spaceId(args)] = (view.json, plan, view.app.providerId)
+            // One a later ask overtook is dropped: the page shows that one.
+            if teleportPlanning[planKey] == asked {
+                teleportPlanning[planKey] = nil
+                teleportPlans[planKey] = (view.json, plan, view.app.providerId)
+            }
             return BridgeValue.encode(view)
         case "teleport.run":
             let (teleport, space) = try await teleportContext(args)
@@ -1100,9 +1127,9 @@ extension WebUIBridge {
             guard let kept = teleportPlans[planKey], kept.json == (try string(planArg, "json")) else {
                 throw Failure.notFound("Plan the teleport again")
             }
+            // Spent as it starts: a plan runs once.
+            teleportPlans[planKey] = nil
             let plan = kept.plan
-            // Finished, failed or cancelled: the plan is spent.
-            defer { if teleportPlans[planKey]?.json == kept.json { teleportPlans[planKey] = nil } }
             let runId = try string(args, "runId")
             let consentArgs = try object(args, "consent")
             let consent = Self.teleportConsent(consentArgs)

@@ -9,6 +9,14 @@ cleanup() {
   exit 0
 }
 
+# Run a command that can take long. bash runs traps only between foreground
+# commands or during `wait`, so without this `docker stop` would kill the
+# container before cleanup could reach the VM.
+interruptible() {
+  "$@" &
+  wait $!
+}
+
 # Install trap for signals
 trap cleanup SIGTERM SIGINT SIGHUP SIGQUIT
 
@@ -28,6 +36,9 @@ else
   echo '{"INSTALL_WINARENA_APPS": false}' > /oem/install_config.json
 fi
 
+# Directory of QEMU's control socket (see ARGUMENTS in the Dockerfile)
+install -d -m 0700 /run/cua-qmp || exit 1
+
 # Start the VM in the background
 echo "Starting Windows VM..."
 /usr/bin/tini -s /run/entry.sh &
@@ -38,6 +49,13 @@ echo "Waiting for Windows to boot and cua-spacesd to start..."
 
 VM_IP=""
 while true; do
+  if ! kill -0 "$VM_PID" 2>/dev/null; then
+    wait "$VM_PID"
+    status=$?
+    echo "The VM exited (status $status) before cua-spacesd was ready." >&2
+    exit "$((status ? status : 1))"
+  fi
+
   # Wait from VM and get the IP
   if [ -z "$VM_IP" ]; then
     VM_IP=$(ps aux | grep dnsmasq | grep -oP '(?<=--dhcp-range=)[0-9.]+' | head -1)
@@ -45,21 +63,20 @@ while true; do
       echo "Detected VM IP: $VM_IP"
     else
       echo "Waiting for VM to start..."
-      sleep 5
+      interruptible sleep 5
       continue
     fi
   fi
 
   # Ready once cua-spacesd answers HTTP on its port (any status, e.g. 401
-  # without a token, means the daemon is up).
-  response=$(curl --write-out '%{http_code}' --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health")
-
-  if [ "${response:-000}" != "000" ]; then
+  # without a token, means the daemon is up). Asked directly: a proxy answers
+  # for a VM that is still down.
+  if interruptible curl --noproxy '*' --connect-timeout 5 --max-time 10 --silent --output /dev/null "http://$VM_IP:${CUA_ENV_PORT:-3211}/health"; then
     break
   fi
 
   echo "Waiting for cua-spacesd to be ready. This might take a while..."
-  sleep 5
+  interruptible sleep 5
 done
 
 echo "VM is up and running, and cua-spacesd is ready!"
@@ -73,6 +90,9 @@ if [ -n "$CUSTOM_ISO" ]; then
   cleanup
 fi
 
-# Keep container alive for golden image boots
+# The container lives as long as the VM.
 echo "Container running. Press Ctrl+C to stop."
-tail -f /dev/null
+wait "$VM_PID"
+status=$?
+echo "The VM exited (status $status)."
+exit "$status"

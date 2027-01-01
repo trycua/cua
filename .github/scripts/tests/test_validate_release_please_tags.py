@@ -81,3 +81,48 @@ def test_rejects_manifest_tag_outside_target_branch(repo: Path) -> None:
 
     with pytest.raises(TagValidationError, match="is not an ancestor"):
         validate_tags(repo_root=repo, config=CONFIG, manifest=MANIFEST, target="HEAD")
+
+
+def make_off_main_tag(repo: Path, *, problem: str = "") -> tuple[str, str]:
+    parent = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "switch", "-c", "driver-release")
+    if problem == "two-commits":
+        run_git(repo, "commit", "--allow-empty", "-m", "non-main parent")
+    version = repo / "libs/cua-driver/rust/VERSION"
+    version.parent.mkdir(parents=True)
+    version.write_text("0.18.1\n" if problem == "version" else "0.18.0\n")
+    if problem == "extra":
+        (repo / "file").write_text("unverified code\n")
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-m", "chore(main): release cua-driver-rs 0.18.0")
+    head = run_git(repo, "rev-parse", "HEAD")
+    if problem == "two-parents":
+        head = run_git(repo, "commit-tree", "HEAD^{tree}", "-p", head, "-p", parent, "-m", "merge")
+    run_git(repo, "tag", "cua-driver-rs-v0.18.0", head)
+    run_git(repo, "switch", "main")
+    (repo / "file").write_text("newer main code\n")
+    run_git(repo, "commit", "-am", "fix(cua-driver): for next time")
+    return parent, head
+
+
+def test_off_main_driver_tag_may_add_one_metadata_commit(repo: Path):
+    parent, head = make_off_main_tag(repo)
+    assert run_git(repo, "merge-base", head, "main") == parent
+    assert validate_tags(repo_root=repo, config=CONFIG, manifest=MANIFEST, target="main") == [
+        "cua-driver-rs-v0.18.0",
+    ]
+
+
+@pytest.mark.parametrize("problem", ["version", "extra", "two-parents", "two-commits"])
+def test_off_main_driver_tag_rejects_tampering_and_non_main_parents(repo: Path, problem: str):
+    make_off_main_tag(repo, problem=problem)
+    with pytest.raises(TagValidationError):
+        validate_tags(repo_root=repo, config=CONFIG, manifest=MANIFEST, target="main")
+
+
+def test_off_main_exception_never_applies_to_another_component(repo: Path):
+    _, head = make_off_main_tag(repo)
+    run_git(repo, "tag", "lume-v0.18.0", head)
+    config = {**CONFIG, "packages": {"libs/lume": {"component": "lume"}}}
+    with pytest.raises(TagValidationError, match="is not an ancestor"):
+        validate_tags(repo_root=repo, config=config, manifest={"libs/lume": "0.18.0"}, target="main")

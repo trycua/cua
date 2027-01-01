@@ -354,3 +354,29 @@ async fn revoked_mistyped_and_foreign_codes_add_nothing() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn too_many_active_pairing_codes_includes_retry_after() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer).await;
+    issuer.set_auth_time("ada", now() as i64);
+    let ada = issuer.token("ada", Some("ada@example.com"), "cua-relay", 300);
+    let session = enrolled_session(&base, &ada).await;
+
+    for _ in 0..cua_relay::pairing::MAX_ACTIVE_PER_ACCOUNT {
+        let r = mint(&base, &ada, Some(&session), json!({"ttl_secs": 60})).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+
+    let r = mint(&base, &ada, Some(&session), json!({"ttl_secs": 60})).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = r
+        .headers()
+        .get("retry-after")
+        .expect("missing Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("numeric Retry-After");
+    assert!((1..=60).contains(&retry_after), "retry_after={retry_after}");
+}

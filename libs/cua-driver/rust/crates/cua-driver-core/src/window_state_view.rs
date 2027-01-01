@@ -13,6 +13,8 @@
 //! * a stated truncation line when the walk hit the `max_elements` budget,
 //! * with `since: <snapshot_id>`, only the rows that changed against that
 //!   snapshot, falling back to a full read when the snapshot is unknown.
+//! * `capture_id=<id>` on the text header when this read registered a capture,
+//!   next to `snapshot_id` and `ui_tree_revision` when those are present.
 //!
 //! `full_output: true` restores the full tree and structured payload (both
 //! representations, all metadata, the platform walk caps), with snapshot identity
@@ -22,26 +24,30 @@
 //! the same `- [N] Role "label" ...` shape, so it also sees display-only rows
 //! (static text) that the structured `elements` array omits.
 
+use crate::element_token::{format_snapshot_id, parse_snapshot_handle};
+use crate::observations::{Observations, ReadLog, SnapshotPayload};
 use crate::protocol::{Content, ToolResult};
 use crate::walk_defaults::{WalkDefaults, WalkLimits};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 
 /// Default accessibility-node budget for a model-facing read. The platform
 /// walkers default to 2 000 (macOS) or 5 000 (Windows, Linux) nodes, which
 /// renders 40-100K characters for an ordinary window.
 pub const DEFAULT_MAX_ELEMENTS: usize = 250;
 
-/// Snapshots remembered per (pid, window) for `since`.
-const STORE_PER_WINDOW: usize = 8;
-/// Snapshots remembered across all windows.
-const STORE_TOTAL: usize = 32;
-/// A remembered snapshot stops being a valid `since` baseline after this long.
-const STORE_TTL: Duration = Duration::from_secs(15 * 60);
-/// Largest old-rows x new-rows product the line diff will compute.
+/// Characters of one static text that a Markdown row shows without
+/// `full_output`. A single long description could otherwise crowd the controls
+/// out of the caller's context (#10314).
+const STATIC_TEXT_CHARS: usize = 500;
+/// Text a user reads but cannot edit, on macOS, Windows and Linux.
+const STATIC_TEXT_ROLES: [&str; 5] = ["AXStaticText", "Text", "label", "static", "paragraph"];
+
+/// Largest old-rows x new-rows product for the exact LCS.
 const DIFF_CELL_LIMIT: usize = 6_000_000;
+/// Edits the first LCS band allows for. Most reads change fewer rows.
+const DIFF_FIRST_BAND: usize = 32;
 /// A diff larger than this share (percent) of the full markdown is not worth
 /// it: return the full read instead.
 const DIFF_MAX_PERCENT_OF_FULL: usize = 60;
@@ -84,19 +90,19 @@ pub fn schema_properties() -> Value {
         "tree_format": {
             "type": "string",
             "enum": ["markdown", "elements", "both"],
-            "description": "Which tree representation to return. Default \"markdown\": the compact `tree_markdown` only, where a row `[N]` is addressed with element_token `<snapshot_id>:N`. \"elements\": the structured `elements` array only (per-element element_token, frame, parent_index, value), plus `observations`: display-only rows such as static text, with role, label, value and frame but no element_token, for reading and verify_state only. \"both\": the two together, as before; roughly doubles the size."
+            "description": "Default \"markdown\" lists rows [N] in tree_markdown. \"elements\" returns structured rows with tokens, frames, parents and values, plus display-only observations (no tokens). \"both\" returns both formats."
         },
         "since": {
             "type": "string",
-            "description": "A `snapshot_id` from an earlier get_window_state of the same window, or \"latest\" for this window's most recent read with the same query/max_elements/max_depth. Use it on every re-read after acting. Returns only what changed against that snapshot: `+` added rows, `~` changed rows, `-` removed rows (removed ids are the old snapshot's), or `no change`. Falls back to a full read when the snapshot is unknown, expired, belongs to another window, or was read with a different query/max_elements/max_depth; `since_status` says which. The response still carries a NEW snapshot_id and its element_tokens; rows not listed keep their previous [N] unless a `reindexed:` line says otherwise. Every tree read also returns the window's `ui_tree_revision`: it stays the same while reads of the same view see the same rows, and grows when they change. Pass it as `ui_tree_revision` on an action to have the action refused with `stale_revision`, before any input, when a later read saw the tree change."
+            "description": "Diff against a snapshot_id or \"latest\" for the same window, query and limits. + added, ~ changed, - removed (old indices). Use the new snapshot_id even for unchanged rows. Indices persist unless reindexed. since_status explains a full read if the baseline is unavailable or incompatible. Pass ui_tree_revision on actions to refuse stale_revision before input if a later read saw changes."
         },
         "verbose": {
             "type": "boolean",
-            "description": "Default false. Set true to include the `_note` string and the full `background_input` capability report (macOS), which are omitted by default to save context."
+            "description": "Include _note and the full macOS background_input report. Default false."
         },
         "full_output": {
             "type": "boolean",
-            "description": "Default false. Set true to restore the previous full response: both `elements` and `tree_markdown`, all metadata, and the platform's own walk limits unless max_elements / max_depth are passed. Does not combine with `since`."
+            "description": "Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false."
         },
         "display_only": {
             "type": "boolean",
@@ -159,6 +165,16 @@ pub fn extend_input_schema(mut schema: Value) -> Value {
 }
 
 impl ViewOptions {
+    /// Whether [`apply`] drops the structured rows from the answer.
+    pub(crate) fn text_only(&self) -> bool {
+        !self.full_output && self.tree_format == TreeFormat::Markdown
+    }
+
+    /// Whether the public response keeps the advisory background input report.
+    pub fn retains_background_input(&self, degraded: bool) -> bool {
+        self.full_output || self.verbose || degraded
+    }
+
     pub fn from_args(args: &Value) -> Result<Self, ToolResult> {
         let full_output = args.get("full_output").and_then(Value::as_bool) == Some(true);
         let tree_format = match args.get("tree_format") {
@@ -218,11 +234,11 @@ impl ViewOptions {
     /// when none is saved, while `full_output` and internal observation reads
     /// keep the platform cap.
     ///
-    /// A `query` read filters the walked rows afterwards, so a small node
-    /// budget would hide matches that sit past it (an Electron form field
-    /// after a long list read back as zero matches). The filter already keeps
-    /// the response small, so a query searches with at least the platform
-    /// cap.
+    /// On a `query` read the walkers count `max_elements` against matching
+    /// rows, not visited nodes (`WalkBudget::count_matches`), so a match far
+    /// past `max_elements` non-matching nodes is still found. An explicit
+    /// value caps the matches; without one a query takes the platform cap,
+    /// never the small model-facing default.
     pub fn max_elements(
         &self,
         args: &Value,
@@ -232,12 +248,7 @@ impl ViewOptions {
     ) -> usize {
         let has_query = has_query(args);
         if let Some(n) = args.get("max_elements").and_then(Value::as_u64) {
-            let n = n.max(1) as usize;
-            return if has_query {
-                n.max(limits.max_elements)
-            } else {
-                n
-            };
+            return n.max(1) as usize;
         }
         if has_query || self.full_output || observation_only {
             return limits.max_elements;
@@ -292,15 +303,33 @@ pub struct ViewKey {
 }
 
 pub struct ViewContext<'a> {
-    pub pid: i64,
+    pub pid: i32,
     pub window_id: u64,
     pub key: ViewKey,
     /// Describes the focused element, called only for a `no change` answer.
     pub focus_probe: Option<&'a dyn Fn() -> Option<String>>,
 }
 
-/// Shape a finished `get_window_state` payload in place.
-pub fn apply(
+impl ViewContext<'_> {
+    fn window(&self) -> (i32, u64) {
+        (self.pid, self.window_id)
+    }
+}
+
+/// Shape a finished `get_window_state` payload in place, and record with
+/// `store` what it printed.
+pub fn apply<S: SnapshotPayload>(
+    store: &Observations<S>,
+    opts: &ViewOptions,
+    ctx: &ViewContext<'_>,
+    content: &mut [Content],
+    structured: &mut Value,
+) {
+    shape(store, opts, ctx, content, structured);
+}
+
+fn shape(
+    reads: &dyn ReadLog,
     opts: &ViewOptions,
     ctx: &ViewContext<'_>,
     content: &mut [Content],
@@ -312,34 +341,44 @@ pub fn apply(
         .get("tree_markdown")
         .and_then(Value::as_str)
         .filter(|_| opts.tree_read)
-        .map(|md| {
-            crate::ui_tree_revision::record(
-                ctx.pid,
-                ctx.window_id,
-                &ctx.key,
-                structured.get("snapshot_id").and_then(Value::as_str),
-                md,
-            )
-        });
+        .map(|md| reads.revise(ctx.window(), &ctx.key, md));
     if let Some(revision) = revision {
         structured[crate::ui_tree_revision::UI_TREE_REVISION_ARG] = json!(revision);
     }
     // Publish identity even for full_output and empty trees. It comes from the
     // completed structured result, never a guessed or not-yet-published id.
+    // capture_id is included when this read registered one, including a
+    // capture-only read that has no snapshot_id and no tree revision.
+    let capture_id = registered_capture_id(structured);
     let sid = structured.get("snapshot_id").and_then(Value::as_str);
-    if sid.is_some() || revision.is_some() {
-        let mut identity = String::new();
-        if let Some(sid) = sid {
-            identity.push_str(&format!(" snapshot_id={sid}"));
-        }
-        if let Some(revision) = revision {
-            identity.push_str(&format!(" ui_tree_revision={revision}"));
-        }
+    let shot_size = structured
+        .get("screenshot_width")
+        .and_then(Value::as_u64)
+        .zip(structured.get("screenshot_height").and_then(Value::as_u64))
+        .filter(|&(w, h)| w > 0 && h > 0);
+    if sid.is_some() || revision.is_some() || shot_size.is_some() || capture_id.is_some() {
         for part in content.iter_mut() {
             if let Content::Text { text, .. } = part {
                 if text.starts_with("window_id=") {
                     let end = text.find('\n').unwrap_or(text.len());
-                    text.insert_str(end, &identity);
+                    let mut identity = String::new();
+                    if let Some((w, h)) = shot_size {
+                        if !text[..end].contains(" size=") {
+                            identity.push_str(&format!(" size={w}x{h}"));
+                        }
+                    }
+                    if let Some(sid) = sid {
+                        identity.push_str(&format!(" snapshot_id={sid}"));
+                    }
+                    if let Some(revision) = revision {
+                        identity.push_str(&format!(" ui_tree_revision={revision}"));
+                    }
+                    if let Some(capture_id) = &capture_id {
+                        identity.push_str(&format!(" capture_id={capture_id}"));
+                    }
+                    if !identity.is_empty() {
+                        text.insert_str(end, &identity);
+                    }
                     break;
                 }
             }
@@ -368,11 +407,16 @@ pub fn apply(
         .get("snapshot_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let current = snapshot_id.as_deref().and_then(parse_snapshot_handle);
+    // Read before the rows are dropped. Diffs and revisions keep comparing
+    // whole texts, so a change past the cut still shows as a changed row.
+    let long_texts = long_static_texts(structured);
 
     // `since:"latest"` names this window's most recent read of the same view.
     let since_resolved = opts.since.as_deref().map(|since| {
         if since.eq_ignore_ascii_case(SINCE_LATEST) {
-            latest_snapshot(ctx, snapshot_id.as_deref()).unwrap_or_default()
+            let latest = reads.latest_text(ctx.window(), &ctx.key, current);
+            latest.map(format_snapshot_id).unwrap_or_default()
         } else {
             since.to_owned()
         }
@@ -381,11 +425,11 @@ pub fn apply(
         if since.is_empty() {
             SinceOutcome::Fallback("no_baseline")
         } else {
-            resolve_since(since, snapshot_id.as_deref(), &md, ctx)
+            resolve_since(reads, since, snapshot_id.as_deref(), &md, ctx)
         }
     });
-    if let Some(sid) = &snapshot_id {
-        remember(sid, ctx, &md);
+    if let Some(id) = current {
+        reads.remember_text(id, ctx.window(), &ctx.key, &md);
     }
 
     // Header text added to the first line of the tree block.
@@ -431,10 +475,7 @@ pub fn apply(
                 obj.remove("tree_markdown");
             }
             if structured.get("truncated").and_then(Value::as_bool) == Some(true) {
-                if let (Some(sid), Some(last)) = (
-                    &snapshot_id,
-                    parse_rows(&md).iter().filter_map(|row| row.index).max(),
-                ) {
+                if let (Some(sid), Some(last)) = (&snapshot_id, row_indices(&md).max()) {
                     header_extra.push_str(&format!(
                         "\nthis read stops at row [{last}]: rows past it from a larger read are not in {sid}"
                     ));
@@ -491,8 +532,93 @@ pub fn apply(
         }
     }
 
-    rewrite_tree_block(content, &md, &header_extra, &body);
+    let shown = cut_static_texts(&body, &long_texts);
+    if shown != body {
+        header_extra.push_str(&format!(
+            "\ntexts over {STATIC_TEXT_CHARS} characters are cut; full_output:true returns them whole."
+        ));
+        for key in ["tree_markdown", "tree_diff"] {
+            if let Some(Value::String(text)) = structured.get_mut(key) {
+                *text = cut_static_texts(text, &long_texts);
+            }
+        }
+    }
+    // A capture-only or empty-tree read has no tree block to rewrite. The
+    // capture, snapshot, and revision ids were already stamped on the header above.
+    rewrite_tree_block(content, &md, &header_extra, &shown);
     drop_walk_diagnostics(opts, structured);
+}
+
+/// Whether [`long_static_texts`] can find a text to cut in a row that has
+/// `texts`. No text holds more characters than bytes.
+pub(crate) fn may_cut(role: &str, texts: [Option<&str>; 4]) -> bool {
+    let mut texts = texts.into_iter().flatten();
+    texts.any(|text| text.len() > STATIC_TEXT_CHARS) && STATIC_TEXT_ROLES.contains(&role)
+}
+
+/// The long static texts of a read, longest first, each with what a Markdown
+/// row shows instead.
+fn long_static_texts(structured: &Value) -> Vec<(String, String)> {
+    let mut texts = std::collections::BTreeMap::new();
+    let rows = ["elements", "observations"]
+        .into_iter()
+        .filter_map(|key| structured.get(key)?.as_array())
+        .flatten()
+        .filter(|row| {
+            let role = row.get("role").and_then(Value::as_str);
+            role.is_some_and(|role| STATIC_TEXT_ROLES.contains(&role))
+        });
+    for row in rows {
+        for key in ["label", "value", "title", "description"] {
+            let Some(text) = row.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some((end, _)) = text.char_indices().nth(STATIC_TEXT_CHARS) {
+                let rest = text[end..].chars().count();
+                texts.insert(text, format!("{}… (+{rest} characters)", &text[..end]));
+            }
+        }
+    }
+    let mut texts: Vec<_> = texts
+        .into_iter()
+        .map(|(text, cut)| (text.to_owned(), cut))
+        .collect();
+    texts.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+    texts
+}
+
+/// Cut `long_texts` in the static text rows of `shown`. An editable field that
+/// holds the same text keeps it.
+fn cut_static_texts(shown: &str, long_texts: &[(String, String)]) -> String {
+    let mut shown = shown.to_owned();
+    for (text, cut) in long_texts {
+        let mut out = String::with_capacity(shown.len());
+        let mut rest = 0;
+        for (at, _) in shown.match_indices(text.as_str()) {
+            let line = shown[..at].rfind('\n').map_or(0, |newline| newline + 1);
+            if is_static_text_row(&shown[line..at]) {
+                out.push_str(&shown[rest..at]);
+                out.push_str(cut);
+                rest = at + text.len();
+            }
+        }
+        out.push_str(&shown[rest..]);
+        shown = out;
+    }
+    shown
+}
+
+/// Whether `line` starts a tree or diff row of a static text role.
+fn is_static_text_row(line: &str) -> bool {
+    let row = line.trim_start().trim_start_matches(['-', '+', '~']);
+    let mut words = row.split_whitespace().skip_while(|word| {
+        word.strip_prefix('[')
+            .and_then(|word| word.strip_suffix(']'))
+            .is_some_and(|index| index.parse::<u64>().is_ok())
+    });
+    words
+        .next()
+        .is_some_and(|role| STATIC_TEXT_ROLES.contains(&role))
 }
 
 /// A `query` that matched no row would otherwise return a bare header over an
@@ -537,6 +663,33 @@ fn append_to_tree_block(content: &mut [Content], line: &str) {
     }
 }
 
+/// `capture_id` already published on this observation, when it is a non-empty string.
+fn registered_capture_id(structured: &Value) -> Option<String> {
+    structured
+        .get("capture_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// Add ` capture_id=<id>` to the first line of an observation summary.
+///
+/// `get_window_state` and `get_desktop_state` use the same spelling, so a
+/// text-only MCP host can read the id that `structuredContent` already carries.
+pub fn append_capture_id(summary: &mut String, capture_id: &str) {
+    if capture_id.is_empty() {
+        return;
+    }
+    let field = format!("capture_id={capture_id}");
+    let newline = summary.find('\n').unwrap_or(summary.len());
+    let insertion = if summary[..newline].is_empty() {
+        field
+    } else {
+        format!(" {field}")
+    };
+    summary.insert_str(newline, &insertion);
+}
+
 /// Walk diagnostics cost every read context and no caller acts on them:
 /// `truncated` and the truncation hint (built from them above) already say
 /// when a walk stopped early. `verbose:true` keeps them.
@@ -562,40 +715,18 @@ pub const SINCE_LATEST: &str = "latest";
 /// The header line telling the caller how to address rows, with this read's
 /// real snapshot id and, for a truncated read, where its rows end.
 fn token_hint(snapshot_id: &str, md: &str, truncated: bool) -> String {
-    let rows = parse_rows(md);
-    let example = rows
-        .iter()
-        .filter_map(|row| row.index)
-        .find(|index| *index > 0)
-        .unwrap_or(0);
+    let example = row_indices(md).find(|index| *index > 0).unwrap_or(0);
     let mut hint = format!(
         "\nelement_token for row [N] = {snapshot_id}:N (row [{example}] is \"{snapshot_id}:{example}\")"
     );
     if truncated {
-        if let Some(last) = rows.iter().filter_map(|row| row.index).max() {
+        if let Some(last) = row_indices(md).max() {
             hint.push_str(&format!(
                 "; this read stops at row [{last}], so rows past it from a larger read are not in {snapshot_id}"
             ));
         }
     }
     hint
-}
-
-/// The most recent remembered read of this window with the same view key,
-/// other than the read being shaped now.
-fn latest_snapshot(ctx: &ViewContext<'_>, current_id: Option<&str>) -> Option<String> {
-    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .iter()
-        .rev()
-        .find(|s| {
-            s.pid == ctx.pid
-                && s.window_id == ctx.window_id
-                && s.key == ctx.key
-                && Some(s.snapshot_id.as_str()) != current_id
-                && s.at.elapsed() <= STORE_TTL
-        })
-        .map(|s| s.snapshot_id.clone())
 }
 
 fn fallback_text(reason: &str) -> &'static str {
@@ -613,17 +744,29 @@ fn fallback_text(reason: &str) -> &'static str {
     }
 }
 
+/// `text.find(md)`, for a tree of many lines. A substring search studies its
+/// whole needle first. Searching for the first line and comparing from there
+/// does not, and skips no match: two occurrences of a line cannot overlap.
+fn find_tree(text: &str, md: &str) -> Option<usize> {
+    let first = md.split_inclusive('\n').next()?;
+    text.match_indices(first)
+        .map(|(at, _)| at)
+        .find(|&at| text[at..].starts_with(md))
+}
+
 /// Replace the markdown inside the platform's text block with `body`, and add
 /// `header_extra` to the end of that block's first line.
-fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) {
+fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) -> bool {
     if md.is_empty() {
-        return;
+        return false;
     }
     for part in content.iter_mut() {
         let Content::Text { text, .. } = part else {
             continue;
         };
-        let Some(pos) = text.find(md) else { continue };
+        let Some(pos) = find_tree(text, md) else {
+            continue;
+        };
         let prefix = &text[..pos];
         let suffix = &text[pos + md.len()..];
         let mut out = String::with_capacity(text.len());
@@ -642,22 +785,24 @@ fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, bod
         out.push_str(body);
         out.push_str(suffix);
         *text = out;
-        return;
+        return true;
     }
+    false
 }
 
 fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
     if opts.verbose {
         return;
     }
-    let degraded = structured.get("degraded").and_then(Value::as_bool) == Some(true);
+    let degraded = structured["degraded"] == true;
+    let keep_report = opts.retains_background_input(degraded);
     if let Some(obj) = structured.as_object_mut() {
         obj.remove("_note");
         // Linux restates the pixel-coordinate convention on every read; the
         // tool description already carries it.
         obj.remove("frame_note");
 
-        if !degraded {
+        if !keep_report {
             obj.remove("background_input");
         }
     }
@@ -719,193 +864,8 @@ fn truncation_line(structured: &Value, key: &ViewKey) -> Option<String> {
     ))
 }
 
-// ── snapshot memory for `since` ──────────────────────────────────────────
-
-#[derive(Clone)]
-struct StoredSnapshot {
-    snapshot_id: String,
-    pid: i64,
-    window_id: u64,
-    key: ViewKey,
-    markdown: String,
-    at: Instant,
-}
-
-fn store() -> &'static Mutex<VecDeque<StoredSnapshot>> {
-    static STORE: OnceLock<Mutex<VecDeque<StoredSnapshot>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn remember(snapshot_id: &str, ctx: &ViewContext<'_>, md: &str) {
-    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-    // A screenshot-only read keeps its snapshot id and returns no tree. It
-    // must not erase the rows that snapshot's tokens were read from.
-    if md.trim().is_empty() && guard.iter().any(|s| s.snapshot_id == snapshot_id) {
-        return;
-    }
-    guard.retain(|s| s.snapshot_id != snapshot_id);
-    guard.push_back(StoredSnapshot {
-        snapshot_id: snapshot_id.to_owned(),
-        pid: ctx.pid,
-        window_id: ctx.window_id,
-        key: ctx.key.clone(),
-        markdown: md.to_owned(),
-        at: Instant::now(),
-    });
-    let same_window = |s: &StoredSnapshot| s.pid == ctx.pid && s.window_id == ctx.window_id;
-    while guard.iter().filter(|s| same_window(s)).count() > STORE_PER_WINDOW {
-        if let Some(pos) = guard.iter().position(same_window) {
-            guard.remove(pos);
-        }
-    }
-    while guard.len() > STORE_TOTAL {
-        guard.pop_front();
-    }
-}
-
-/// One row of an earlier read, as that read rendered it.
-pub(crate) struct StoredRow {
-    pub pid: i64,
-    pub window_id: u64,
-    /// The markdown row, e.g. `- [14] AXButton "Save" [actions=[press]]`.
-    pub line: String,
-}
-
-/// Row `[index]` of the read that produced `snapshot_id`, while that read is
-/// still remembered. Lets a caller holding a stale element token find the
-/// same element again by what it was.
-pub(crate) fn snapshot_row(snapshot_id: &str, index: u64) -> Option<StoredRow> {
-    let snapshot = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|s| s.at.elapsed() <= STORE_TTL);
-        guard.iter().find(|s| s.snapshot_id == snapshot_id).cloned()
-    }?;
-    let marker = format!("[{index}] ");
-    let line = snapshot
-        .markdown
-        .lines()
-        .map(str::trim)
-        .find(|line| {
-            line.strip_prefix("- ")
-                .is_some_and(|rest| rest.starts_with(&marker))
-        })?
-        .to_owned();
-    Some(StoredRow {
-        pid: snapshot.pid,
-        window_id: snapshot.window_id,
-        line,
-    })
-}
-
-/// The menu path of row `[index]` of the read that produced `snapshot_id`,
-/// when that row is an item in the app's menu bar: the labels of its
-/// AXMenuBarItem and AXMenuItem ancestors, then its own. `None` for any
-/// other row.
-pub(crate) fn snapshot_menu_path(snapshot_id: &str, index: u64) -> Option<Vec<String>> {
-    let markdown = {
-        let guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .find(|s| s.snapshot_id == snapshot_id && s.at.elapsed() <= STORE_TTL)
-            .map(|s| s.markdown.clone())
-    }?;
-    menu_path_in(&markdown, index)
-}
-
-fn menu_path_in(markdown: &str, index: u64) -> Option<Vec<String>> {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let marker = format!("[{index}] ");
-    let at = lines.iter().position(|line| {
-        line.trim_start()
-            .strip_prefix("- ")
-            .is_some_and(|rest| rest.starts_with(&marker))
-    })?;
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let item = |line: &str| -> Option<(String, String)> {
-        let rest = line.trim_start().strip_prefix("- ")?;
-        let rest = rest
-            .strip_prefix('[')
-            .and_then(|r| r.split_once("] ").map(|(_, r)| r))
-            .unwrap_or(rest);
-        let (role, rest) = rest.split_once(' ').unwrap_or((rest, ""));
-        let label = rest
-            .trim_start()
-            .strip_prefix('"')
-            .and_then(|r| r.split_once('"').map(|(label, _)| label.to_owned()))
-            .unwrap_or_default();
-        Some((role.to_owned(), label))
-    };
-    let (role, label) = item(lines[at])?;
-    if !matches!(role.as_str(), "AXMenuItem" | "AXMenuBarItem") || label.is_empty() {
-        return None;
-    }
-    let mut path = vec![label];
-    let mut level = indent(lines[at]);
-    for line in lines[..at].iter().rev() {
-        if indent(line) >= level {
-            continue;
-        }
-        level = indent(line);
-        let (role, label) = item(line)?;
-        match role.as_str() {
-            "AXMenuBar" => {
-                path.reverse();
-                return Some(path);
-            }
-            "AXMenuItem" | "AXMenuBarItem" if !label.is_empty() => path.push(label),
-            "AXMenu" => {}
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Remember a read's markdown as `apply` does, for tests elsewhere in the
-/// crate that drive a fake get_window_state.
-#[cfg(test)]
-#[test]
-fn menu_paths_come_from_the_menu_bar_ancestors() {
-    let md = "- [0] AXWindow \"Doc\"\n  - [3] AXButton \"OK\"\n- [27] AXMenuBar\n  - [700] AXMenuBarItem \"Sheet\" [actions=[press]]\n    - [701] AXMenu\n      - [760] AXMenuItem \"Navigate\" [actions=[press]]\n        - [761] AXMenu\n          - [771] AXMenuItem \"To Next Sheet\" [actions=[press]]\n      - [780] AXMenuItem \"Delete Sheet...\"\n";
-    assert_eq!(
-        menu_path_in(md, 771),
-        Some(vec![
-            "Sheet".to_owned(),
-            "Navigate".to_owned(),
-            "To Next Sheet".to_owned()
-        ])
-    );
-    assert_eq!(
-        menu_path_in(md, 780),
-        Some(vec!["Sheet".to_owned(), "Delete Sheet...".to_owned()])
-    );
-    assert_eq!(menu_path_in(md, 3), None, "not a menu item");
-    assert_eq!(menu_path_in(md, 999), None);
-}
-
-#[cfg(test)]
-#[test]
-fn a_screenshot_only_read_keeps_the_remembered_rows() {
-    remember_for_test("s7e570001", 4, 5, "- [9] AXButton \"Send\"\n");
-    remember_for_test("s7e570001", 4, 5, "");
-    assert!(snapshot_row("s7e570001", 9).is_some_and(|row| row.line.contains("Send")));
-}
-
-#[cfg(test)]
-pub(crate) fn remember_for_test(snapshot_id: &str, pid: i64, window_id: u64, markdown: &str) {
-    let ctx = ViewContext {
-        pid,
-        window_id,
-        key: ViewKey {
-            query: None,
-            max_elements: DEFAULT_MAX_ELEMENTS,
-            max_depth: None,
-        },
-        focus_probe: None,
-    };
-    remember(snapshot_id, &ctx, markdown);
-}
-
 fn resolve_since(
+    reads: &dyn ReadLog,
     since: &str,
     current_id: Option<&str>,
     md: &str,
@@ -914,18 +874,13 @@ fn resolve_since(
     if current_id.is_none() {
         return SinceOutcome::Fallback("no_snapshot");
     }
-    let found = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|s| s.at.elapsed() <= STORE_TTL);
-        guard.iter().find(|s| s.snapshot_id == since).cloned()
-    };
-    let Some(old) = found else {
+    let Some(old) = parse_snapshot_handle(since).and_then(|id| reads.text(id)) else {
         return SinceOutcome::Fallback("unknown_snapshot");
     };
-    if old.pid != ctx.pid || old.window_id != ctx.window_id {
+    if (old.pid, old.window_id) != ctx.window() {
         return SinceOutcome::Fallback("other_window");
     }
-    if old.key != ctx.key {
+    if old.view != ctx.key {
         return SinceOutcome::Fallback("view_changed");
     }
     match diff_markdown(&old.markdown, md) {
@@ -943,24 +898,45 @@ fn resolve_since(
 
 // ── markdown row diff ────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Row {
+/// A row of a rendered tree. It borrows from the tree, because a diff reports
+/// few of the rows it compares; only a multi-line row is copied.
+struct Row<'a> {
     indent: usize,
     index: Option<u64>,
-    /// Row text without indentation and without the `[N]` index.
-    key: String,
+    /// The row's first line without indentation and without the `[N]` index.
+    first_line: &'a str,
+    /// Row text without indentation, the `[N]` index and row bounds.
+    key: Cow<'a, str>,
+    /// Row text as rendered, index included, without indentation.
+    text: Cow<'a, str>,
+}
+
+impl Row<'_> {
     /// Role plus identifier or label; pairs a removed row with its changed
     /// replacement.
-    identity: String,
-    /// Row text as rendered, index included, without indentation.
+    fn identity(&self) -> String {
+        identity_of(self.indent, self.first_line)
+    }
+
+    fn report(&self) -> ReportedRow {
+        ReportedRow {
+            index: self.index,
+            text: self.text.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReportedRow {
+    index: Option<u64>,
     text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct DiffReport {
-    added: Vec<Row>,
-    changed: Vec<Row>,
-    removed: Vec<Row>,
+    added: Vec<ReportedRow>,
+    changed: Vec<ReportedRow>,
+    removed: Vec<ReportedRow>,
     reindexed: Vec<(u64, u64, i64)>,
 }
 
@@ -969,53 +945,75 @@ enum DiffError {
     TooLarge,
 }
 
-fn parse_rows(md: &str) -> Vec<Row> {
+/// The index of a row, given what follows its `- `, and the text after it.
+fn split_index(row: &str) -> Option<(u64, &str)> {
+    let (index, after) = row.strip_prefix('[')?.split_once(']')?;
+    Some((index.parse().ok()?, after))
+}
+
+/// The indices of the rows in `md`, in order.
+fn row_indices(md: &str) -> impl Iterator<Item = u64> + '_ {
+    md.lines()
+        .filter_map(|line| split_index(line.trim_start().strip_prefix("- ")?))
+        .map(|(index, _)| index)
+}
+
+fn parse_rows(md: &str) -> Vec<Row<'_>> {
     let mut rows: Vec<Row> = Vec::new();
     for line in md.lines() {
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("- ") {
             let indent = line.len() - trimmed.len();
-            let (index, after) = match rest.strip_prefix('[') {
-                Some(r) => match r.split_once(']') {
-                    Some((n, tail)) if n.parse::<u64>().is_ok() => {
-                        (n.parse::<u64>().ok(), tail.trim_start())
-                    }
-                    _ => (None, rest),
-                },
+            let (index, after) = match split_index(rest) {
+                Some((index, after)) => (Some(index), after.trim_start()),
                 None => (None, rest),
             };
             rows.push(Row {
                 indent,
                 index,
-                identity: identity_of(indent, after),
-                key: after.to_owned(),
-                text: rest.to_owned(),
+                first_line: after,
+                key: strip_bounds(after).into(),
+                text: rest.into(),
             });
         } else if let Some(last) = rows.last_mut() {
             if !line.trim().is_empty() {
                 // Continuation of a multi-line row (an action name with a
                 // newline in it).
-                last.key.push('\n');
-                last.key.push_str(line);
-                last.text.push('\n');
-                last.text.push_str(line);
+                let (key, text) = (last.key.to_mut(), last.text.to_mut());
+                key.push('\n');
+                key.push_str(strip_bounds(line));
+                text.push('\n');
+                text.push_str(line);
             }
         }
     }
     rows
 }
 
+/// Drop a trailing ` @(cx,cy) WxH` row-bounds suffix (the Linux text tree
+/// appends the element's centre and size). Geometry shifts on a scroll, a move
+/// or a relayout without the row's content changing, so the diff compares
+/// rows without it; the rendered row text keeps it.
+fn strip_bounds(s: &str) -> &str {
+    let without = || {
+        // The suffix has a single `(`, so an earlier one cannot start it.
+        let (row, bounds) = s.rsplit_once('(')?;
+        let row = row.strip_suffix(" @")?;
+        let (cx, rest) = bounds.split_once(',')?;
+        let (cy, rest) = rest.split_once(") ")?;
+        let (w, h) = rest.split_once('x')?;
+        let num = |t: &str| {
+            let t = t.strip_prefix('-').unwrap_or(t);
+            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+        };
+        [cx, cy, w, h].into_iter().all(num).then_some(row)
+    };
+    without().unwrap_or(s)
+}
+
 fn identity_of(indent: usize, after_index: &str) -> String {
     let role = after_index.split_whitespace().next().unwrap_or("");
-    let id = after_index.find("id=").map(|p| {
-        let tail = &after_index[p + 3..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || c == ']')
-            .unwrap_or(tail.len());
-        &tail[..end]
-    });
-    // A quoted string right after the role is the title; after `=` it is the
-    // value, which changes and so cannot identify the row.
+    let id = attribute_id(after_index);
     let label = after_index
         .split_once(char::is_whitespace)
         .map(|(_, tail)| tail.trim_start())
@@ -1024,7 +1022,99 @@ fn identity_of(indent: usize, after_index: &str) -> String {
     format!("{indent}|{role}|{}", id.or(label).unwrap_or(""))
 }
 
+/// Extract the top-level `id=<value>` attribute from a row's trailing `[...]`
+/// block, ignoring any trailing Linux bounds suffix, quoted text, nested
+/// bracket groups, and keys that merely end in `id=`.
+fn attribute_id(s: &str) -> Option<&str> {
+    let s = strip_bounds(s);
+    if !s.ends_with(']') {
+        return None;
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut top_start = None;
+    let mut last_block = None;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'[' => {
+                if depth == 0 {
+                    top_start = Some(i);
+                }
+                depth += 1;
+            }
+            b']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    last_block = top_start.take().map(|st| (st, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    let (start, end) = last_block?;
+    if in_quotes || end + 1 != s.len() {
+        return None;
+    }
+    let inner = &s[start + 1..end];
+    let inner_bytes = inner.as_bytes();
+    in_quotes = false;
+    escaped = false;
+    depth = 0;
+    let mut at_token_start = true;
+    for (i, &b) in inner_bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if depth == 0 && at_token_start && inner_bytes[i..].starts_with(b"id=") {
+            let tail = &inner[i + 3..];
+            let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            let val = &tail[..end];
+            return (!val.is_empty()).then_some(val);
+        }
+        match b {
+            b'"' => {
+                in_quotes = true;
+                at_token_start = false;
+            }
+            b'[' => {
+                depth += 1;
+                at_token_start = false;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                at_token_start = false;
+            }
+            _ => {
+                at_token_start = depth == 0 && b.is_ascii_whitespace();
+            }
+        }
+    }
+    None
+}
+
 fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
+    if old_md == new_md {
+        return Ok(DiffReport::default());
+    }
     let old = parse_rows(old_md);
     let new = parse_rows(new_md);
     let ops = diff_ops(&old, &new)?;
@@ -1032,28 +1122,50 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
     let mut report = DiffReport::default();
     let mut dels: Vec<usize> = Vec::new();
     let mut inss: Vec<usize> = Vec::new();
-    // Unchanged rows whose index moved, grouped into runs of equal delta.
+    // Unchanged rows whose index moved, grouped into runs of equal delta. A
+    // run ends at an indexed old row that did not move by that delta.
     let mut run: Option<(u64, u64, i64)> = None;
+    let shift = |o: usize, n: usize| Some(new[n].index? as i64 - old[o].index? as i64);
 
-    let flush_hunk = |dels: &mut Vec<usize>, inss: &mut Vec<usize>, report: &mut DiffReport| {
+    let flush_hunk = |dels: &mut Vec<usize>,
+                      inss: &mut Vec<usize>,
+                      run: &mut Option<(u64, u64, i64)>,
+                      report: &mut DiffReport| {
+        let delta = run.map(|(_, _, delta)| delta);
+        let mut ends_run = false;
         let mut used = vec![false; dels.len()];
+        // The removed rows of each identity, first one first.
+        let mut unpaired: HashMap<String, VecDeque<usize>> = HashMap::new();
+        if !inss.is_empty() {
+            for (d, &o) in dels.iter().enumerate() {
+                unpaired.entry(old[o].identity()).or_default().push_back(d);
+            }
+        }
         for &i in inss.iter() {
-            let pair = dels
-                .iter()
-                .enumerate()
-                .find(|(d, &o)| !used[*d] && old[o].identity == new[i].identity);
+            let pair = if dels.is_empty() {
+                None
+            } else {
+                let removed = unpaired.get_mut(&new[i].identity());
+                removed.and_then(VecDeque::pop_front)
+            };
             match pair {
-                Some((d, _)) => {
+                Some(d) => {
+                    let o = dels[d];
                     used[d] = true;
-                    report.changed.push(new[i].clone());
+                    ends_run |= old[o].index.is_some() && shift(o, i) != delta;
+                    report.changed.push(new[i].report());
                 }
-                None => report.added.push(new[i].clone()),
+                None => report.added.push(new[i].report()),
             }
         }
         for (d, &o) in dels.iter().enumerate() {
             if !used[d] {
-                report.removed.push(old[o].clone());
+                ends_run |= old[o].index.is_some();
+                report.removed.push(old[o].report());
             }
+        }
+        if ends_run {
+            report.reindexed.extend(run.take());
         }
         dels.clear();
         inss.clear();
@@ -1064,98 +1176,62 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
             Op::Del(o) => dels.push(o),
             Op::Ins(n) => inss.push(n),
             Op::Equal(o, n) => {
-                flush_hunk(&mut dels, &mut inss, &mut report);
-                if let (Some(oi), Some(ni)) = (old[o].index, new[n].index) {
-                    let delta = ni as i64 - oi as i64;
-                    match (&mut run, delta) {
-                        (Some((_, last_old, d)), delta2) if *d == delta2 && delta2 != 0 => {
-                            *last_old = oi;
-                        }
+                flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+                // The same text, but the row became addressable or stopped
+                // being so.
+                if old[o].index.is_some() != new[n].index.is_some() {
+                    report.changed.push(new[n].report());
+                }
+                if let Some(oi) = old[o].index {
+                    let delta = shift(o, n);
+                    match &mut run {
+                        Some((_, last_old, d)) if Some(*d) == delta => *last_old = oi,
                         _ => {
-                            if let Some(done) = run.take() {
-                                report.reindexed.push(done);
-                            }
-                            if delta != 0 {
-                                run = Some((oi, oi, delta));
-                            }
+                            report.reindexed.extend(run.take());
+                            run = delta.filter(|&d| d != 0).map(|d| (oi, oi, d));
                         }
                     }
                 }
             }
         }
     }
-    flush_hunk(&mut dels, &mut inss, &mut report);
-    if let Some(done) = run.take() {
-        report.reindexed.push(done);
-    }
+    flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+    report.reindexed.extend(run);
     Ok(report)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Equal(usize, usize),
     Del(usize),
     Ins(usize),
 }
 
+fn same_row(x: &Row, y: &Row) -> bool {
+    x.key == y.key && x.indent == y.indent
+}
+
 fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     let mut prefix = 0;
-    while prefix < old.len()
-        && prefix < new.len()
-        && old[prefix].key == new[prefix].key
-        && old[prefix].indent == new[prefix].indent
-    {
+    while prefix < old.len() && prefix < new.len() && same_row(&old[prefix], &new[prefix]) {
         prefix += 1;
     }
     let mut suffix = 0;
     while suffix < old.len() - prefix
         && suffix < new.len() - prefix
-        && old[old.len() - 1 - suffix].key == new[new.len() - 1 - suffix].key
-        && old[old.len() - 1 - suffix].indent == new[new.len() - 1 - suffix].indent
+        && same_row(&old[old.len() - 1 - suffix], &new[new.len() - 1 - suffix])
     {
         suffix += 1;
     }
     let a = &old[prefix..old.len() - suffix];
     let b = &new[prefix..new.len() - suffix];
-    let (n, m) = (a.len(), b.len());
-    if n.saturating_mul(m) > DIFF_CELL_LIMIT {
-        return Err(DiffError::TooLarge);
-    }
-    let same = |x: &Row, y: &Row| x.key == y.key && x.indent == y.indent;
-
     let mut ops: Vec<Op> = (0..prefix).map(|i| Op::Equal(i, i)).collect();
-    // dp[i][j] = LCS length of a[i..] and b[j..].
-    let width = m + 1;
-    let mut dp = vec![0u32; (n + 1) * width];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i * width + j] = if same(&a[i], &b[j]) {
-                dp[(i + 1) * width + j + 1] + 1
-            } else {
-                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if same(&a[i], &b[j]) {
-            ops.push(Op::Equal(prefix + i, prefix + j));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
-            ops.push(Op::Del(prefix + i));
-            i += 1;
-        } else {
-            ops.push(Op::Ins(prefix + j));
-            j += 1;
-        }
-    }
-    while i < n {
-        ops.push(Op::Del(prefix + i));
-        i += 1;
-    }
-    while j < m {
-        ops.push(Op::Ins(prefix + j));
-        j += 1;
+    if a.len().saturating_mul(b.len()) > DIFF_CELL_LIMIT {
+        sparse_diff(a, b, prefix, &mut ops)?;
+    } else {
+        let mut ids = HashMap::new();
+        let (a, b) = (row_ids(a, &mut ids), row_ids(b, &mut ids));
+        banded_diff(&a, &b, prefix, &mut ops);
     }
     for k in 0..suffix {
         ops.push(Op::Equal(old.len() - suffix + k, new.len() - suffix + k));
@@ -1163,9 +1239,177 @@ fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     Ok(ops)
 }
 
+/// Number the rows so that two are equal exactly when [`same_row`] says so.
+/// The LCS then compares integers instead of row texts.
+fn row_ids<'a>(rows: &'a [Row], ids: &mut HashMap<(usize, &'a str), u32>) -> Vec<u32> {
+    rows.iter()
+        .map(|row| {
+            let next = ids.len() as u32;
+            *ids.entry((row.indent, &row.key)).or_insert(next)
+        })
+        .collect()
+}
+
+/// `len[i][j]`, the LCS length of `a[i..]` and `b[j..]`, for the cells near the
+/// diagonal. A cell outside the band reads as 0, so no length is too large.
+struct LcsBand {
+    /// The first column kept for row 0, which moves right by one each row.
+    first: isize,
+    width: usize,
+    columns: usize,
+    len: Vec<u32>,
+}
+
+impl LcsBand {
+    /// Every path from (0, 0) to the end with at most `edits` removals and
+    /// insertions stays in the band. That is the whole table once `edits` is
+    /// `a.len() + b.len()`.
+    fn new(a: &[u32], b: &[u32], edits: usize) -> Self {
+        let (n, m) = (a.len(), b.len());
+        let spare = edits.saturating_sub(n.abs_diff(m)) / 2;
+        let columns = m + 1;
+        let mut band = Self {
+            first: -((n.saturating_sub(m) + spare) as isize),
+            width: (n.abs_diff(m) + 2 * spare + 1).min(columns),
+            columns,
+            len: Vec::new(),
+        };
+        band.len = vec![0; (n + 1) * band.width];
+        for i in (0..n).rev() {
+            let (start, below) = (band.start(i), band.start(i + 1));
+            let (rows, next) = band.len.split_at_mut((i + 1) * band.width);
+            let row = &mut rows[i * band.width..];
+            let next = &next[..band.width];
+            // A row starts where the next one does, or one column before it.
+            let shift = below - start;
+            let mut right = 0;
+            for at in (0..band.width.min(m - start)).rev() {
+                right = if a[i] == b[start + at] {
+                    next.get(at + 1 - shift).copied().unwrap_or(0) + 1
+                } else {
+                    let down = if at < shift { 0 } else { next[at - shift] };
+                    right.max(down)
+                };
+                row[at] = right;
+            }
+        }
+        band
+    }
+
+    fn start(&self, i: usize) -> usize {
+        (i as isize + self.first).clamp(0, (self.columns - self.width) as isize) as usize
+    }
+
+    fn get(&self, i: usize, j: usize) -> u32 {
+        match j.checked_sub(self.start(i)) {
+            Some(at) if at < self.width => self.len[i * self.width + at],
+            _ => 0,
+        }
+    }
+}
+
+/// The LCS edit script, a removal first where either edit would do.
+///
+/// A band whose own script needs no more edits than the band allows for holds
+/// every shortest script. Its lengths are then exact on all of them and too
+/// small nowhere that decides a step, so the script is the full table's.
+fn banded_diff(a: &[u32], b: &[u32], prefix: usize, ops: &mut Vec<Op>) {
+    let (n, m) = (a.len(), b.len());
+    let mut edits = n.abs_diff(m) + DIFF_FIRST_BAND;
+    let lcs = loop {
+        let band = LcsBand::new(a, b, edits);
+        let needed = n + m - 2 * band.get(0, 0) as usize;
+        if needed <= edits {
+            break band;
+        }
+        edits = needed.min(edits * 4);
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            ops.push(Op::Equal(prefix + i, prefix + j));
+            i += 1;
+            j += 1;
+        } else if lcs.get(i + 1, j) >= lcs.get(i, j + 1) {
+            ops.push(Op::Del(prefix + i));
+            i += 1;
+        } else {
+            ops.push(Op::Ins(prefix + j));
+            j += 1;
+        }
+    }
+    ops.extend((i..n).map(|i| Op::Del(prefix + i)));
+    ops.extend((j..m).map(|j| Op::Ins(prefix + j)));
+}
+
+// Myers on the unmatched middle. Keep only short paths and limit rescans
+// of repeated rows even when many diagonals have long matching runs.
+fn sparse_diff(a: &[Row], b: &[Row], prefix: usize, ops: &mut Vec<Op>) -> Result<(), DiffError> {
+    const LIMIT: usize = 32;
+    if a.len().abs_diff(b.len()) > LIMIT {
+        return Err(DiffError::TooLarge);
+    }
+    let mut budget = 2 * (a.len() + b.len());
+    // reach[d][k] is the furthest old row after d edits, k of them deletions.
+    // The common prefix is already gone, so reach[0][0] is zero.
+    let mut reach = [[0usize; LIMIT + 1]; LIMIT + 1];
+    let advance = |d: usize, k: usize, prev: &[usize]| {
+        if k > 0 && (k == d || prev[k - 1] >= prev[k]) {
+            (prev[k - 1] + 1, true)
+        } else {
+            (prev[k], false)
+        }
+    };
+    for d in 1..=LIMIT {
+        for k in 0..=d {
+            let (mut i, _) = advance(d, k, &reach[d - 1]);
+            let mut j = i - k + (d - k);
+            while i < a.len() && j < b.len() {
+                budget = budget.checked_sub(1).ok_or(DiffError::TooLarge)?;
+                if !same_row(&a[i], &b[j]) {
+                    break;
+                }
+                i += 1;
+                j += 1;
+            }
+            reach[d][k] = i;
+            if (i, j) != (a.len(), b.len()) {
+                continue;
+            }
+
+            let mut k = k;
+            for step in (1..=d).rev() {
+                let (start, removed) = advance(step, k, &reach[step - 1]);
+                while i > start {
+                    i -= 1;
+                    j -= 1;
+                    ops.push(Op::Equal(prefix + i, prefix + j));
+                }
+                if removed {
+                    k -= 1;
+                    i -= 1;
+                    ops.push(Op::Del(prefix + i));
+                } else {
+                    j -= 1;
+                    ops.push(Op::Ins(prefix + j));
+                }
+            }
+            ops[prefix..].reverse();
+            return Ok(());
+        }
+    }
+    Err(DiffError::TooLarge)
+}
+
 impl DiffReport {
+    /// Whether every row is as it was, index included. Rows can move without
+    /// another row changing: a `query` read keeps whole-tree indices and does
+    /// not show what was added above its matches.
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+        self.added.is_empty()
+            && self.changed.is_empty()
+            && self.removed.is_empty()
+            && self.reindexed.is_empty()
     }
 
     fn render_len(&self) -> usize {
@@ -1224,14 +1468,31 @@ impl DiffReport {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// One runtime's store per test, which owns its thread.
+        static READS: Observations<()> = Observations::new();
+    }
+
+    fn apply(
+        opts: &ViewOptions,
+        ctx: &ViewContext<'_>,
+        content: &mut [Content],
+        structured: &mut Value,
+    ) {
+        READS.with(|reads| super::apply(reads, opts, ctx, content, structured));
+    }
+
     fn opts(args: Value) -> ViewOptions {
         ViewOptions::from_args(&args).unwrap()
     }
 
     #[test]
-    fn display_only_is_advertised_in_every_backend_schema() {
-        let schema = extend_input_schema(json!({"type": "object", "properties": {}}));
-        assert_eq!(schema["properties"]["display_only"]["type"], "boolean");
+    fn background_input_is_only_needed_when_retained() {
+        let normal = opts(json!({}));
+        assert!(!normal.retains_background_input(false));
+        assert!(normal.retains_background_input(true));
+        assert!(opts(json!({"verbose": true})).retains_background_input(false));
+        assert!(opts(json!({"full_output": true})).retains_background_input(false));
     }
 
     #[test]
@@ -1316,10 +1577,109 @@ mod tests {
     }
 
     #[test]
+    fn row_bounds_moving_is_not_a_change() {
+        // The Linux text tree ends rows with ` @(cx,cy) WxH`; a scroll or
+        // relayout shifts every one without any row's content changing.
+        let at = |dy: i64, count: &str| {
+            let mut md = String::from("- [0] frame \"W\" @(300,200) 600x400\n");
+            for i in 1..=15 {
+                md.push_str(&format!(
+                    "  - [{i}] push button \"B{i}\" [actions=[click]] @(100,{}) 80x20\n",
+                    40 + i * 21 + dy
+                ));
+            }
+            md.push_str(&format!(
+                "  - label = \"Count: {count}\" @(210,{}) 404x17\n",
+                20 + dy
+            ));
+            md
+        };
+        let old = at(0, "1");
+        let moved = at(-63, "1");
+        assert!(diff_markdown(&old, &moved).unwrap().is_empty());
+        let report = diff_markdown(&old, &at(-63, "2")).unwrap();
+        assert_eq!(
+            (
+                report.added.len(),
+                report.changed.len(),
+                report.removed.len()
+            ),
+            (0, 1, 0)
+        );
+        assert!(report
+            .render("sA", Some("sB"), None)
+            .contains("~ label = \"Count: 2\" @(210,"));
+        // Small enough that `since` returns the diff, not `too_much_changed`.
+        let new = at(-63, "2");
+        assert!(report.render_len() * 100 <= new.len() * DIFF_MAX_PERCENT_OF_FULL);
+        // Only a whole trailing suffix is dropped.
+        assert_eq!(strip_bounds("a \"x @(1,2) 3x4\" y"), "a \"x @(1,2) 3x4\" y");
+        assert_eq!(strip_bounds("a @(-1,2) 3x4"), "a");
+        assert_eq!(strip_bounds("a @(1,2) 3x4 @(5,6) 7x8"), "a @(1,2) 3x4");
+        for whole in [
+            "a (1,2) 3x4",
+            "a@(1,2) 3x4",
+            "a @(1,(2) 3x4",
+            "a @(1,2) 3x",
+            "a @(1,2) 3x4 ",
+            "a @(1,2)",
+        ] {
+            assert_eq!(strip_bounds(whole), whole);
+        }
+    }
+
+    #[test]
     fn multiline_action_rows_stay_one_row() {
         let md = "- [0] AXWindow\n  - [1] AXButton \"x\" [actions=[press,name:move\ntarget:0x0\nselector:(null)]]\n  - [2] AXButton \"y\"";
         assert_eq!(parse_rows(md).len(), 3);
         assert!(diff_markdown(md, md).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_multiline_row_is_compared_and_reported_whole() {
+        let old = "- [0] Edit \"Notes\" = \"one\ntwo @(1,2) 3x4\n\nthree\"\n- [1] Button \"OK\"";
+        // Neither the bounds nor the blank line is part of the row's content.
+        let moved = old.replace("@(1,2)", "@(5,6)").replace("\n\n", "\n");
+        assert!(diff_markdown(old, &moved).unwrap().is_empty());
+
+        // Its first line names it, and a change below that is a change of it.
+        let report = diff_markdown(old, &moved.replace("three", "four")).unwrap();
+        assert!(report.added.is_empty() && report.removed.is_empty());
+        let changed = ReportedRow {
+            index: Some(0),
+            text: "[0] Edit \"Notes\" = \"one\ntwo @(5,6) 3x4\nfour\"".into(),
+        };
+        assert_eq!(report.changed, [changed]);
+    }
+
+    #[test]
+    fn a_tree_is_found_where_a_substring_search_finds_it() {
+        // Every text of up to 9 characters and tree of up to 4.
+        let strings = |longest: u32| {
+            (1..=longest).flat_map(|len| {
+                (0..1u32 << len).map(move |bits| -> String {
+                    let char = |at| if bits >> at & 1 == 1 { '\n' } else { 'é' };
+                    (0..len).map(char).collect()
+                })
+            })
+        };
+        let trees: Vec<_> = strings(4).collect();
+        for text in strings(9) {
+            for tree in &trees {
+                assert_eq!(find_tree(&text, tree), text.find(tree), "{text:?} {tree:?}");
+            }
+        }
+        assert_eq!(find_tree("- a\n- a\n- b\n", "- a\n- b\n"), Some(4));
+    }
+
+    #[test]
+    fn row_indices_are_those_of_the_parsed_rows() {
+        let md = "- [0] AXWindow \"A\"\n  - AXStaticText = \"b\"\n    - [12] AXButton \"c\n\
+                  [7] not a row\n- [x] AXGroup\n- [3 AXGroup\n- [] AXGroup\n-[4] AXGroup\n\
+                  \n- [18446744073709551616] AXGroup\n- [5]\n";
+        let parsed: Vec<_> = parse_rows(md).iter().filter_map(|row| row.index).collect();
+        assert_eq!(row_indices(md).collect::<Vec<_>>(), parsed);
+        assert_eq!(parsed, [0, 12, 5]);
     }
 
     #[test]
@@ -1352,10 +1712,12 @@ mod tests {
         max_depth: None,
     };
     const NONE_SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: None,
         max_depth: None,
     };
     const SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: Some(800),
         max_depth: Some(10),
     };
@@ -1420,11 +1782,18 @@ mod tests {
         );
     }
 
+    /// An explicit `max_elements` on a query read caps matching rows, which
+    /// the walkers count instead of visited nodes; an omitted one takes the
+    /// platform cap rather than the small model-facing default.
     #[test]
-    fn query_reads_search_past_a_small_node_budget() {
+    fn query_reads_cap_matches_not_nodes() {
         let o = opts(json!({}));
         assert_eq!(
             o.max_elements(&json!({"query": "Log"}), MAC, NONE_SAVED, false),
+            2000
+        );
+        assert_eq!(
+            o.max_elements(&json!({"query": "Log"}), MAC, SAVED, false),
             2000
         );
         assert_eq!(
@@ -1434,7 +1803,7 @@ mod tests {
                 NONE_SAVED,
                 false
             ),
-            2000
+            80
         );
         assert_eq!(
             o.max_elements(
@@ -1515,6 +1884,119 @@ mod tests {
         assert!(text.contains("row [1] is \"s000000a1:1\""));
         assert!(!text.contains("this read stops at row"));
         assert!(text.ends_with(OLD));
+        assert!(!text.contains("capture_id="));
+    }
+
+    #[test]
+    fn header_includes_capture_id_beside_snapshot_id() {
+        let (mut content, mut s) = payload("s000000b1", OLD);
+        s["capture_id"] = json!("cap_00000001");
+        apply(&opts(json!({})), &ctx(7301), &mut content, &mut s);
+        let text = text_of(&content);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000b1 ui_tree_revision={revision} capture_id=cap_00000001\n"
+        )));
+        assert!(text.contains("element_token for row [N] = s000000b1:N"));
+        assert_eq!(s["capture_id"], "cap_00000001");
+        assert_eq!(s["snapshot_id"], "s000000b1");
+        assert_eq!(s["tree_markdown"], OLD);
+    }
+
+    #[test]
+    fn capture_only_header_includes_capture_id_without_a_tree() {
+        let mut content = vec![
+            Content::image_png("AAAA".into()),
+            Content::text("window_id=7 pid=9 size=10x10"),
+        ];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 9,
+            "capture_id": "cap_00000001"
+        });
+        apply(&opts(json!({})), &ctx(7302), &mut content, &mut structured);
+        assert_eq!(
+            text_of(&content),
+            "window_id=7 pid=9 size=10x10 capture_id=cap_00000001"
+        );
+        assert_eq!(structured["capture_id"], "cap_00000001");
+    }
+
+    #[test]
+    fn empty_tree_markdown_still_puts_capture_id_on_the_header() {
+        let mut content = vec![Content::text("window_id=7 pid=9 size=10x10 elements=0\n\n")];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 9,
+            "snapshot_id": "s000000b3",
+            "tree_markdown": "",
+            "capture_id": "cap_00000001",
+            "elements": []
+        });
+        apply(&opts(json!({})), &ctx(7304), &mut content, &mut structured);
+        let revision = structured["ui_tree_revision"].as_u64().unwrap();
+        assert!(text_of(&content).starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=0 snapshot_id=s000000b3 ui_tree_revision={revision} capture_id=cap_00000001\n"
+        )));
+        assert_eq!(structured["capture_id"], "cap_00000001");
+        assert_eq!(structured["snapshot_id"], "s000000b3");
+    }
+
+    #[test]
+    fn blank_capture_id_is_left_off_the_header() {
+        let (mut content, mut s) = payload("s000000b2", OLD);
+        s["capture_id"] = json!("");
+        apply(&opts(json!({})), &ctx(7303), &mut content, &mut s);
+        let text = text_of(&content);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000b2 ui_tree_revision={revision}\n"
+        )));
+        assert!(!text.contains("capture_id="));
+        assert_eq!(s["capture_id"], "");
+    }
+
+    #[test]
+    fn append_capture_id_stays_on_the_summary_header_line() {
+        let mut summary =
+            "desktop screenshot 10x10 px (screen 20x20 px)\nVisible windows:".to_owned();
+        append_capture_id(&mut summary, "cap_00000001");
+        assert_eq!(
+            summary,
+            "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
+        );
+        append_capture_id(&mut summary, "");
+        assert_eq!(
+            summary,
+            "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
+        );
+    }
+
+    #[test]
+    fn header_appends_screenshot_size_only_when_missing() {
+        let mut content = vec![Content::text(format!(
+            "window_id=7 pid=9 elements=4\n\n{OLD}"
+        ))];
+        let mut s = json!({
+            "window_id": 7, "pid": 9, "snapshot_id": "s000000b1",
+            "tree_markdown": OLD,
+            "screenshot_width": 1099, "screenshot_height": 696,
+            "element_count": 4,
+        });
+        apply(&opts(json!({})), &ctx(7002), &mut content, &mut s);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        let text = text_of(&content);
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 elements=4 size=1099x696 snapshot_id=s000000b1 ui_tree_revision={revision}\n"
+        )));
+
+        // Already carrying `size=` (macOS) does not duplicate it.
+        let (mut content, mut s) = payload("s000000b2", OLD);
+        s["screenshot_width"] = json!(10);
+        s["screenshot_height"] = json!(10);
+        apply(&opts(json!({})), &ctx(7003), &mut content, &mut s);
+        let text = text_of(&content);
+        assert_eq!(text.matches("size=10x10").count(), 1, "{text}");
     }
 
     #[test]
@@ -1640,7 +2122,16 @@ mod tests {
         apply(&screenshot_only, &ctx(7202), &mut c1, &mut s1);
         assert!(s1.get("ui_tree_revision").is_none());
         assert!(!text_of(&c1).contains("ui_tree_revision"));
-        assert_eq!(crate::ui_tree_revision::current(9, 7202), Some(first));
+        READS.with(|reads| {
+            assert_eq!(reads.revision((9, 7202)), Some(first));
+            // Nor does it erase the rows a token of the same snapshot names.
+            for md in [OLD, ""] {
+                reads.remember_text(0xc3b3, (9, 7202), &ctx(7202).key, md);
+            }
+            assert!(reads
+                .text(0xc3b3)
+                .is_some_and(|text| &*text.markdown == OLD));
+        });
 
         let (mut c2, mut s2) = payload("s0000c3b5", "");
         apply(&opts(json!({})), &ctx(7202), &mut c2, &mut s2);
@@ -1657,7 +2148,7 @@ mod tests {
     #[test]
     fn a_query_that_matches_nothing_says_so() {
         // What a backend renders when its filtered tree is empty.
-        let (mut content, mut s) = payload("s000000i1", "");
+        let (mut content, mut s) = payload("s00000091", "");
         s["element_count"] = json!(150);
         apply(
             &opts(json!({})),
@@ -1668,7 +2159,7 @@ mod tests {
         let text = text_of(&content);
         let revision = s["ui_tree_revision"].as_u64().unwrap();
         assert!(text.starts_with(&format!(
-            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000i1 ui_tree_revision={revision}\n"
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s00000091 ui_tree_revision={revision}\n"
         )));
         assert!(
             text.contains("0 of 150 elements match query \"Build|Reload\"."),
@@ -1681,7 +2172,7 @@ mod tests {
     fn a_zero_match_line_follows_a_walk_note() {
         // macOS appends its walk note to the (empty) filtered tree.
         let md = "\n⚠️ PARTIAL TREE: walk stopped";
-        let (mut content, mut s) = payload("s000000i2", md);
+        let (mut content, mut s) = payload("s00000092", md);
         apply(
             &opts(json!({})),
             &query_ctx(7031, "Settings"),
@@ -1696,7 +2187,7 @@ mod tests {
 
     #[test]
     fn a_full_output_read_still_says_its_query_matched_nothing() {
-        let (mut content, mut s) = payload("s000000i5", "");
+        let (mut content, mut s) = payload("s00000095", "");
         let before = s.clone();
         apply(
             &opts(json!({"full_output": true})),
@@ -1724,7 +2215,7 @@ mod tests {
 
     #[test]
     fn a_query_with_matches_and_a_read_without_query_add_no_line() {
-        let (mut content, mut s) = payload("s000000i3", OLD);
+        let (mut content, mut s) = payload("s00000093", OLD);
         apply(
             &opts(json!({})),
             &query_ctx(7032, "Save"),
@@ -1732,7 +2223,7 @@ mod tests {
             &mut s,
         );
         assert!(!text_of(&content).contains("elements match query"));
-        let (mut content, mut s) = payload("s000000i4", "");
+        let (mut content, mut s) = payload("s00000094", "");
         apply(&opts(json!({})), &ctx(7033), &mut content, &mut s);
         assert!(!text_of(&content).contains("elements match query"));
     }
@@ -1740,7 +2231,7 @@ mod tests {
     #[test]
     fn text_snapshot_identity_resolves_and_rejects_stale_targets() {
         use crate::element_token::{format_snapshot_id, ResolvedElement};
-        use crate::snapshot_store::{SnapshotPayload, SnapshotStore};
+        use crate::observations::{Observations, SnapshotPayload};
         struct Rows;
         impl SnapshotPayload for Rows {
             type Element = usize;
@@ -1756,7 +2247,7 @@ mod tests {
             json!({"full_output": true}),
             json!({"tree_format": "elements"}),
         ] {
-            let store = SnapshotStore::new();
+            let store = Observations::new();
             let id = store.publish(9, 7, Rows);
             let sid = format_snapshot_id(id);
             let (mut content, mut structured) = payload(&sid, OLD);
@@ -1777,7 +2268,8 @@ mod tests {
                 ResolvedElement::Element {
                     window_id: 7,
                     element_index: 1,
-                    element: 1
+                    element: 1,
+                    ..
                 }
             ));
             let wrong_window = json!({"element_token": format!("{handle}:1"), "window_id": 8});
@@ -1867,6 +2359,52 @@ mod tests {
         assert!(!text_of(&content).contains("AXButton"));
     }
 
+    /// #10314: one marketplace description filled a whole filtered read.
+    #[test]
+    fn a_long_static_text_is_cut_in_the_markdown_unless_full_output_is_asked_for() {
+        let long = format!("Über\n- {} end", "long ".repeat(400));
+        let md = |text: &str| {
+            format!(
+                "- AXWindow \"Store\"\n  - AXStaticText = \"{text}\"\n  \
+                 - [1] AXTextArea = \"{text}\"\n  - [2] AXButton \"Install\"\n"
+            )
+        };
+        let read = |args, sid: &str, text: &str| {
+            let (mut content, mut s) = payload(sid, &md(text));
+            s["elements"] = json!([{"element_index": 1, "role": "AXTextArea", "value": "draft"}]);
+            s["observations"] = json!([{"role": "AXStaticText", "depth": 1, "value": text}]);
+            apply(&opts(args), &ctx(7044), &mut content, &mut s);
+            (text_of(&content), s)
+        };
+        let whole = |shown: &str| shown.matches(&long).count();
+        let (text, s) = read(json!({"full_output": true}), "s00000441", &long);
+        assert_eq!(whole(&text), 2);
+        assert_eq!(whole(s["tree_markdown"].as_str().unwrap()), 2);
+
+        let rest = long.chars().count() - STATIC_TEXT_CHARS;
+        let (text, s) = read(json!({}), "s00000442", &long);
+        for shown in [text.as_str(), s["tree_markdown"].as_str().unwrap()] {
+            assert!(
+                shown.contains(&format!("… (+{rest} characters)\"\n")),
+                "{shown}"
+            );
+            assert!(shown.contains("[2] AXButton \"Install\""));
+            // The editable field keeps the same text whole.
+            assert_eq!(whole(shown), 1);
+            assert!(shown.contains(&format!("AXTextArea = \"{long}\"")));
+        }
+        assert!(text.contains("full_output:true returns them whole"));
+
+        // The structured rows keep the text for programs that read them.
+        let (_, s) = read(json!({"tree_format": "elements"}), "s00000443", &long);
+        assert_eq!(s["observations"][0]["value"], long.as_str());
+
+        // A change past the cut is still a change.
+        let grown = format!("{long} more");
+        let (_, s) = read(json!({"since": "s00000442"}), "s00000444", &grown);
+        assert_ne!(s["since_status"], "no_change");
+    }
+
     #[test]
     fn since_returns_diff_then_falls_back() {
         let window = 7004;
@@ -1940,8 +2478,8 @@ mod tests {
         };
         let edited = OLD.replace("\"a\"", "\"ab\"");
         for (window, format, [id1, id2, id3]) in [
-            (7020, "elements", ["s000000g1", "s000000g2", "s000000g3"]),
-            (7021, "both", ["s000000h1", "s000000h2", "s000000h3"]),
+            (7020, "elements", ["s00000071", "s00000072", "s00000073"]),
+            (7021, "both", ["s00000081", "s00000082", "s00000083"]),
         ] {
             let (mut c1, mut s1) = read(id1, OLD);
             apply(
@@ -1983,6 +2521,353 @@ mod tests {
             assert_eq!(s3["elements"], json!([]), "{format}");
             assert_eq!(s3["returned_element_count"], 0, "{format}");
         }
+    }
+
+    #[test]
+    fn since_keeps_distant_edits_in_a_large_tree() {
+        let middle = "- AXStaticText = \"same\"\n".repeat(2498);
+        let tree = |value: &str| {
+            format!("- [0] AXTextField \"First\" = \"{value}\"\n{middle}- [1] AXTextField \"Last\" = \"{value}\"")
+        };
+        let window = ctx(7049);
+        let (mut content, mut state) = payload("s00000aa1", &tree("old"));
+        apply(&opts(json!({})), &window, &mut content, &mut state);
+        let (mut content, mut state) = payload("s00000aa2", &tree("new"));
+        apply(
+            &opts(json!({"since": "s00000aa1"})),
+            &window,
+            &mut content,
+            &mut state,
+        );
+        assert_eq!(state["since_status"], "diff");
+        assert_eq!(
+            state["diff_counts"],
+            json!({"added": 0, "changed": 2, "removed": 0})
+        );
+        assert!(state.get("tree_markdown").is_none());
+        let text = text_of(&content);
+        assert!(text.contains("~ [0] AXTextField \"First\" = \"new\""));
+        assert!(text.contains("~ [1] AXTextField \"Last\" = \"new\""));
+
+        let dense = "- AXStaticText = \"other\"\n".repeat(2500);
+        let (mut content, mut state) = payload("s00000aa3", &dense);
+        apply(
+            &opts(json!({"since": "s00000aa2"})),
+            &window,
+            &mut content,
+            &mut state,
+        );
+        assert_eq!(state["since_status"], "diff_too_large");
+        assert_eq!(state["tree_markdown"], dense);
+    }
+
+    /// The whole LCS table, which the band has to agree with step for step.
+    fn table_diff(a: &[u32], b: &[u32]) -> Vec<Op> {
+        let (n, m) = (a.len(), b.len());
+        let mut len = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                len[i][j] = if a[i] == b[j] {
+                    len[i + 1][j + 1] + 1
+                } else {
+                    len[i + 1][j].max(len[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        let mut ops = Vec::new();
+        while i < n || j < m {
+            if i < n && j < m && a[i] == b[j] {
+                ops.push(Op::Equal(i, j));
+                (i, j) = (i + 1, j + 1);
+            } else if j == m || (i < n && len[i + 1][j] >= len[i][j + 1]) {
+                ops.push(Op::Del(i));
+                i += 1;
+            } else {
+                ops.push(Op::Ins(j));
+                j += 1;
+            }
+        }
+        ops
+    }
+
+    #[track_caller]
+    fn assert_band_is_the_table(a: &[u32], b: &[u32]) {
+        let mut ops = Vec::new();
+        banded_diff(a, b, 0, &mut ops);
+        assert!(ops == table_diff(a, b), "{a:?} -> {b:?}");
+    }
+
+    #[test]
+    fn a_band_gives_the_script_of_the_whole_table() {
+        // Every pair of short lists over three rows, ties included.
+        let lists: Vec<Vec<u32>> = (0..=4u32)
+            .flat_map(|len| {
+                (0..3u32.pow(len)).map(move |n| (0..len).map(|at| n / 3u32.pow(at) % 3).collect())
+            })
+            .collect();
+        for a in &lists {
+            for b in &lists {
+                assert_band_is_the_table(a, b);
+            }
+        }
+
+        // Longer lists, from a few edits to more than the first band holds,
+        // with rows that repeat often, sometimes or never.
+        let mut state = 1u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % below
+        };
+        for round in 0..240 {
+            let kinds = [2, 12, 100_000][round % 3];
+            let old: Vec<u32> = (0..random(160)).map(|_| random(kinds) as u32).collect();
+            let mut new = old.clone();
+            for _ in 0..[1, 6, 40, 150][round % 4] {
+                let at = random(new.len() + 1);
+                match random(4) {
+                    0 => new.insert(at, random(kinds) as u32),
+                    1 => new.rotate_left(at),
+                    2 if at < new.len() => new[at] = random(kinds) as u32,
+                    _ => drop(new.drain(at..(at + random(3)).min(new.len()))),
+                }
+            }
+            assert_band_is_the_table(&old, &new);
+        }
+    }
+
+    #[test]
+    fn changed_rows_pair_with_the_first_free_removal_of_their_identity() {
+        let old = "- [0] AXTextField \"A\" = \"1\"\n- [1] AXTextField \"B\" = \"1\"\n- [2] AXTextField \"A\" = \"2\"\n- [3] AXTextField \"A\" = \"3\"";
+        let new = "- [0] AXTextField \"A\" = \"4\"\n- [1] AXTextField \"A\" = \"5\"\n- [2] AXTextField \"C\" = \"1\"";
+        let report = diff_markdown(old, new).unwrap();
+        let indices =
+            |rows: &[ReportedRow]| rows.iter().filter_map(|row| row.index).collect::<Vec<_>>();
+        assert_eq!(indices(&report.changed), [0, 1]);
+        assert_eq!(indices(&report.added), [2]);
+        assert_eq!(indices(&report.removed), [1, 3]);
+    }
+
+    #[test]
+    fn diff_identity_uses_bracket_id_not_quoted_text() {
+        assert_eq!(
+            identity_of(0, "AXButton \"Save\" [id=btn1]"),
+            "0|AXButton|btn1"
+        );
+        assert_eq!(
+            identity_of(2, "AXStaticText = \"id=hello\" [id=real_id]"),
+            "2|AXStaticText|real_id"
+        );
+        assert_eq!(
+            identity_of(0, "AXButton \"id=fake\" [id=actual actions=[press]]"),
+            "0|AXButton|actual"
+        );
+        assert_eq!(
+            identity_of(0, "AXStaticText = \"id=not_this\""),
+            "0|AXStaticText|"
+        );
+        assert_eq!(identity_of(0, "AXButton \"Save\""), "0|AXButton|Save");
+        assert_eq!(identity_of(0, "AXGroup"), "0|AXGroup|");
+    }
+
+    #[test]
+    fn attribute_id_ignores_quoted_values_and_handles_nested_brackets() {
+        assert_eq!(attribute_id("AXButton [id=btn1]"), Some("btn1"));
+        assert_eq!(
+            attribute_id("AXButton [id=btn1 actions=[press]]"),
+            Some("btn1")
+        );
+        assert_eq!(attribute_id("AXButton \"Save\""), None);
+        assert_eq!(attribute_id("AXButton \"id=fake\" [id=real]"), Some("real"));
+        assert_eq!(attribute_id("AXStaticText = \"id=val\""), None);
+        assert_eq!(attribute_id("AXGroup"), None);
+        assert_eq!(attribute_id("AXButton [actions=[press]]"), None);
+        assert_eq!(
+            attribute_id("Edit \"Name\" [value=\"id=fake ]\" id=real actions=[press]]"),
+            Some("real")
+        );
+        assert_eq!(
+            attribute_id("Edit \"Name\" [placeholder=\"[id=nope]\" id=real]"),
+            Some("real")
+        );
+        assert_eq!(attribute_id("Edit \"Name\" [value=\"id=fake ]\"]"), None);
+        assert_eq!(
+            attribute_id("Edit \"Name\" [value=\"escaped \\\" ] id=fake\" id=real]"),
+            Some("real")
+        );
+        assert_eq!(
+            attribute_id("Edit \"Name\" [value=\"trailing \\\\\" id=real]"),
+            Some("real")
+        );
+        assert_eq!(
+            attribute_id("Edit \"Name\" [actions=[id=nested] id=real]"),
+            Some("real")
+        );
+        assert_eq!(attribute_id("Edit \"Name\" [actions=[id=nested]]"), None);
+        assert_eq!(
+            attribute_id("Edit \"Name\" [custom_actions=[\"id=nested ]\"]]"),
+            None
+        );
+        assert_eq!(attribute_id("Edit \"[unbalanced\" [id=real]"), Some("real"));
+        assert_eq!(attribute_id("Edit \"unclosed [id=fake]"), None);
+        assert_eq!(attribute_id("Edit \"Name\" [id=]"), None);
+        assert_eq!(identity_of(0, "Edit \"Name\" [id=]"), "0|Edit|Name");
+        assert_eq!(attribute_id("Edit [label=café id=ok]"), Some("ok"));
+    }
+
+    #[test]
+    fn diff_identity_handles_linux_trailing_bounds_and_key_boundaries() {
+        assert_eq!(
+            identity_of(0, "PushButton \"Save\" [id=btn1] @(100,200) 80x30"),
+            "0|PushButton|btn1"
+        );
+        assert_eq!(
+            identity_of(
+                2,
+                "PushButton \"Save\" [id=btn1 actions=[click]] @(-10,20) 80x30"
+            ),
+            "2|PushButton|btn1"
+        );
+        assert_eq!(attribute_id("PushButton \"Save\" @(100,200) 80x30"), None);
+        assert_eq!(attribute_id("AXButton [pid=123 window_id=7]"), None);
+        assert_eq!(attribute_id("AXButton [pid=123 id=ok]"), Some("ok"));
+        assert_eq!(attribute_id("AXButton [value=\"x\"id=nope]"), None);
+        assert_eq!(attribute_id("AXButton [actions=[x]id=nope]"), None);
+        assert_eq!(attribute_id("AXButton [actions=[x ]id=nope]"), None);
+    }
+
+    #[test]
+    fn large_diff_reindexes_repeated_rows_between_an_insert_and_a_removal() {
+        let rows = |first: usize| {
+            (first..first + 2500)
+                .map(|i| format!("- [{i}] AXButton \"Open\"\n"))
+                .collect::<String>()
+        };
+        let old = format!(
+            "- AXGroup\n{}- [2500] AXButton \"Old\"\n- AXFooter",
+            rows(0)
+        );
+        let new = format!("- AXGroup\n- [0] AXButton \"New\"\n{}- AXFooter", rows(1));
+        let report = diff_markdown(&old, &new).unwrap();
+        assert_eq!(report.reindexed, vec![(0, 2499, 1)]);
+        assert_eq!(report.added[0].index, Some(0));
+        assert_eq!(report.removed[0].index, Some(2500));
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_replaced_buttons() {
+        let buttons = |labels: Vec<usize>| {
+            labels
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| format!("- [{i}] AXButton \"Button {label}\"\n"))
+                .collect::<String>()
+        };
+        let old = buttons((0..2500).collect());
+        let mut labels: Vec<_> = (0..2499).collect();
+        labels[1250] = 3000;
+        labels.insert(0, 4000);
+        let report = diff_markdown(&old, &buttons(labels)).unwrap();
+        assert_eq!(report.reindexed, [(0, 1249, 1), (1251, 2498, 1)]);
+    }
+
+    #[test]
+    fn sparse_indices_shift_as_one_range() {
+        let rows = |shift: usize| {
+            (1..=30)
+                .map(|i| format!("- [{}] AXButton \"Button {i}\"\n", i * 10 + shift))
+                .collect::<String>()
+        };
+        let new = format!("- [5] AXButton \"New\"\n{}", rows(1));
+        let report = diff_markdown(&rows(0), &new).unwrap();
+        assert_eq!(report.reindexed, [(10, 300, 1)]);
+    }
+
+    #[test]
+    fn changed_values_with_the_same_shift_stay_in_one_range() {
+        let rows = |shift: usize, value: &str| {
+            (0..61)
+                .map(|i| match i % 2 {
+                    0 => format!("- [{}] AXButton \"Button {i}\"\n", i + shift),
+                    _ => format!(
+                        "- [{}] AXTextField \"Field {i}\" = \"{value}\"\n",
+                        i + shift
+                    ),
+                })
+                .collect::<String>()
+        };
+        let new = format!("- [0] AXButton \"New\"\n{}", rows(1, "new"));
+        let report = diff_markdown(&rows(0, "old"), &new).unwrap();
+        assert_eq!(report.changed.len(), 30);
+        assert_eq!(report.reindexed, [(0, 60, 1)]);
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_swapped_changed_rows() {
+        let old = "- [0] AXButton \"Top\"\n- [1] AXTextField \"X\" = \"a\"\n- [2] AXTextField \"Y\" = \"a\"\n- [3] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- [2] AXTextField \"Y\" = \"b\"\n- [3] AXTextField \"X\" = \"b\"\n- [4] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.changed.len(), 2);
+        assert_eq!(report.reindexed, [(0, 0, 1), (3, 3, 1)]);
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_a_row_that_lost_its_index() {
+        let old = "- [0] AXButton \"Top\"\n- [1] AXButton \"Middle\"\n- [2] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- AXButton \"Middle\"\n- [3] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.reindexed, [(0, 0, 1), (2, 2, 1)]);
+    }
+
+    /// A query read shows only matching rows but keeps their indices in the
+    /// whole tree, so a control that appears above them moves them unseen.
+    #[test]
+    fn rows_that_only_moved_are_not_reported_as_no_change() {
+        let first =
+            "- [0] AXWindow \"Doc\"\n  - [40] AXButton \"Save\"\n  - [41] AXButton \"Save As\"";
+        let moved =
+            "- [0] AXWindow \"Doc\"\n  - [41] AXButton \"Save\"\n  - [42] AXButton \"Save As\"";
+        let context = query_ctx(7040, "save");
+        let (mut c1, mut s1) = payload("s00000f01", first);
+        apply(&opts(json!({})), &context, &mut c1, &mut s1);
+        let (mut c2, mut s2) = payload("s00000f02", moved);
+        apply(
+            &opts(json!({"since": "latest"})),
+            &context,
+            &mut c2,
+            &mut s2,
+        );
+        assert_eq!(s2["since_status"], "diff");
+        let text = text_of(&c2);
+        assert!(!text.contains("indices are as before"), "{text}");
+        assert!(text.contains("reindexed: [40-41] -> [41-42]"), "{text}");
+        assert_ne!(s1["ui_tree_revision"], s2["ui_tree_revision"]);
+    }
+
+    #[test]
+    fn a_row_that_gains_or_loses_its_index_is_a_change() {
+        let plain = "- [0] AXWindow \"Doc\"\n  - AXButton \"Save\"\n  - AXStaticText = \"a\"";
+        let indexed = "- [0] AXWindow \"Doc\"\n  - [1] AXButton \"Save\"\n  - AXStaticText = \"a\"";
+        for (old, new, row) in [
+            (plain, indexed, "~ [1] AXButton \"Save\""),
+            (indexed, plain, "~ AXButton \"Save\""),
+        ] {
+            let report = diff_markdown(old, new).unwrap();
+            assert!(report.added.is_empty() && report.removed.is_empty());
+            let text = report.render("sA", Some("sB"), None);
+            assert!(text.lines().any(|line| line == row), "{text}");
+        }
+    }
+
+    #[test]
+    fn removing_an_unindexed_row_keeps_one_range() {
+        let old = "- [0] AXButton \"Top\"\n- AXStaticText = \"hint\"\n- [1] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- [2] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.reindexed, [(0, 1, 1)]);
     }
 
     #[test]

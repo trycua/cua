@@ -100,11 +100,20 @@ export class ElectronUpdater implements UpdaterDriving {
   private poll: NodeJS.Timeout | null = null;
   private startup: NodeJS.Timeout | null = null;
   state: UpdateStateValue = initialUpdateState(app.getVersion());
+  /** The app is restarting to update; an install that fails ends it (`failed`). */
   private installing = false;
   private loaded: Promise<AutoUpdater> | null = null;
   private listening = false;
   /** This check's failure was reported (electron-updater both emits and rejects). */
   private reported = false;
+  /** Counts the channels chosen: what electron-updater does for an earlier one is discarded. */
+  private feed = 0;
+  /** The feed electron-updater works for now (its events don't say). */
+  private workingFeed = 0;
+  /** A download started by a check: how to stop it, and its end. */
+  private download: { cancel(): void; ended: Promise<void> } | null = null;
+  /** electron-updater, once a check loaded it. */
+  private lib: AutoUpdater | null = null;
 
   /** The updater for this build; null in a development run (no feed). */
   static start(): ElectronUpdater | null {
@@ -128,7 +137,7 @@ export class ElectronUpdater implements UpdaterDriving {
   }
   set automaticallyInstalls(on: boolean) {
     writeSettings({ autoInstall: on });
-    void this.updater().then((u) => (u.autoInstallOnAppQuit = on));
+    void this.updater().then(() => this.followAutoInstall());
     this.onChange?.();
   }
 
@@ -148,11 +157,28 @@ export class ElectronUpdater implements UpdaterDriving {
     if (channel === updateChannel()) return;
     writeSettings({ updateChannel: channel, updateChannelChosen: true });
     this.loaded = null;
+    // What the channel left behind found or downloaded is no longer wanted:
+    // not offered, and not installed when the app quits.
+    this.feed += 1;
+    this.leftDownload = this.lib !== null;
+    this.state = initialUpdateState(app.getVersion());
+    this.followAutoInstall();
+    this.download?.cancel();
     this.schedule();
+    this.onChange?.();
+  }
+
+  /** electron-updater may still hold the update of a channel left behind; the next download replaces it. */
+  private leftDownload = false;
+
+  /** Install on quit follows the setting, but never installs an update of a channel left behind. */
+  private followAutoInstall(): void {
+    if (this.lib) this.lib.autoInstallOnAppQuit = this.automaticallyInstalls && !this.leftDownload;
   }
 
   checkNow(): void {
-    if (this.checking) return;
+    // One of the channel left behind runs again for the chosen one by itself.
+    if (this.checking) return void (this.userCheck ||= this.feed !== this.workingFeed);
     if (!channelServed(this.channel)) {
       void message({
         type: "info",
@@ -182,8 +208,8 @@ export class ElectronUpdater implements UpdaterDriving {
     void this.updater()
       .then((u) => u.quitAndInstall())
       .catch((e: unknown) => {
-        this.installing = false;
-        this.failed(e instanceof Error ? e : new Error(String(e)), true);
+        // Not one the "error" event already reported.
+        if (this.installing) this.failed(e instanceof Error ? e : new Error(String(e)));
       });
   }
 
@@ -219,15 +245,39 @@ export class ElectronUpdater implements UpdaterDriving {
       autoUpdater.allowDowngrade = false;
       // Found updates download in the background; they install on a click, or on quit when allowed.
       autoUpdater.autoDownload = true;
-      autoUpdater.autoInstallOnAppQuit = this.automaticallyInstalls;
+      this.lib = autoUpdater;
+      this.followAutoInstall();
       if (!this.listening) {
         this.listening = true;
-        autoUpdater.on("checking-for-update", () => this.report({ type: "checking" }));
-        autoUpdater.on("update-available", (i) => this.found(i.version));
-        autoUpdater.on("update-not-available", () => this.notFound());
-        autoUpdater.on("download-progress", (p) => this.report({ type: "progress", percent: p.percent }));
-        autoUpdater.on("update-downloaded", (i) => this.downloaded(i.version));
-        autoUpdater.on("error", (e) => this.failed(e));
+        const current =
+          <A extends unknown[]>(heard: (...args: A) => void) =>
+          (...args: A) => {
+            if (this.workingFeed === this.feed) heard(...args);
+          };
+        autoUpdater.on(
+          "checking-for-update",
+          current(() => this.report({ type: "checking" })),
+        );
+        autoUpdater.on(
+          "update-available",
+          current((i) => this.found(i.version)),
+        );
+        autoUpdater.on(
+          "update-not-available",
+          current(() => this.notFound()),
+        );
+        autoUpdater.on(
+          "download-progress",
+          current((p) => this.report({ type: "progress", percent: p.percent })),
+        );
+        autoUpdater.on(
+          "update-downloaded",
+          current((i) => this.downloaded(i.version)),
+        );
+        autoUpdater.on(
+          "error",
+          current((e) => this.failed(e)),
+        );
       }
       return autoUpdater;
     })();
@@ -237,27 +287,55 @@ export class ElectronUpdater implements UpdaterDriving {
   private async check(): Promise<void> {
     if (this.checking) return;
     this.checking = true;
-    this.reported = false;
     this.onChange?.();
+    // The channel changed while it ran: its answer was for the other one.
+    do await this.checkFeed();
+    while (this.workingFeed !== this.feed && channelServed(this.channel));
+    this.checking = false;
+    // A check that ended without saying anything found nothing.
+    if (this.state.status === "checking") this.report({ type: "none" });
+    this.onChange?.();
+  }
+
+  /** One check of the chosen channel's feed. */
+  private async checkFeed(): Promise<void> {
+    this.reported = false;
     try {
+      // electron-updater runs one download at a time, and hands a new check the old one's.
+      while (this.download && this.workingFeed !== this.feed) {
+        this.download.cancel();
+        await this.download.ended;
+      }
+      this.workingFeed = this.feed;
+      const feed = this.feed;
       const u = await this.updater();
+      if (feed !== this.feed) return;
       const result = await u.checkForUpdates();
       // autoDownload starts the download behind this check and hands back its
       // promise. Nothing awaits it (a check ends when the update is found), so
       // a failed download would reject unhandled and Sentry would report it as
       // a crash. It is a handled failure: the "error" event has already fed
       // the state machine; this only catches the rejection.
-      result?.downloadPromise?.catch((error: unknown) => {
-        if (!this.reported) this.failed(error instanceof Error ? error : new Error(String(error)));
-      });
+      if (result?.downloadPromise) {
+        const download = {
+          cancel: () => result.cancellationToken?.cancel(),
+          ended: result.downloadPromise.then(
+            () => {},
+            (error: unknown) => {
+              if (feed === this.feed && !this.reported) this.failed(error instanceof Error ? error : new Error(String(error)));
+            },
+          ),
+        };
+        // A check during a download is handed that download, which only its own token stops.
+        if (!this.download) {
+          this.download = download;
+          void download.ended.then(() => (this.download = null));
+        }
+      }
     } catch (error) {
-      if (!this.reported) this.failed(error instanceof Error ? error : new Error(String(error)));
+      if (this.workingFeed === this.feed && !this.reported) this.failed(error instanceof Error ? error : new Error(String(error)));
     } finally {
       writeSettings({ lastUpdateCheck: Date.now() });
-      this.checking = false;
-      // A check that ended without saying anything found nothing.
-      if (this.state.status === "checking") this.report({ type: "none" });
-      this.onChange?.();
     }
   }
 
@@ -275,16 +353,24 @@ export class ElectronUpdater implements UpdaterDriving {
   }
 
   private downloaded(version: string): void {
+    // It replaced whatever an earlier channel left.
+    this.leftDownload = false;
+    this.followAutoInstall();
     this.onUpdateEvent?.("downloaded");
     this.report({ type: "downloaded", version });
   }
 
-  /** `install`: the click's own failure, which gets a window like a failed Check Now. */
-  private failed(error: Error, install = false): void {
+  /**
+   * A check, a download or an install failed. A failed install (an administrator
+   * prompt declined) mostly comes as electron-updater's "error" event, not as a
+   * throw: it gets a window like a failed Check Now, and the button works again.
+   */
+  private failed(error: Error): void {
     this.reported = true;
     this.onUpdateEvent?.("failed");
-    const user = this.userCheck || install;
+    const user = this.userCheck || this.installing;
     this.userCheck = false;
+    this.installing = false;
     const reason = describeUpdateError(error);
     console.warn(`[cua-spaces] update: ${reason}`);
     this.report({ type: "error", message: reason });

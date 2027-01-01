@@ -11,8 +11,8 @@
     <header>
       <h1>Cua Cursor Motion</h1>
       <p>
-        The agent cursor motions of Cua Driver. Drag the start and end points, tune the curve, and
-        copy the config. Source and how to use it:
+        Agent cursor motions. Drag the start and end points, tune the curve, and copy the code.
+        Source and how to use it:
         <a href="https://github.com/trycua/cua/tree/main/libs/typescript/cursor-motion"
           >trycua/cua</a
         >.
@@ -54,6 +54,10 @@
               <option value="native">native</option>
               <option value="fitts">fitts</option>
               <option value="fixed">fixed</option>
+              <option value="relaxed">relaxed</option>
+              <option value="steady">steady</option>
+              <option value="calm">calm</option>
+              <option value="deliberate">deliberate</option>
             </select></label
           >
           <div id="glide-row"></div>
@@ -66,11 +70,7 @@
       </aside>
     </main>
     <section id="export">
-      <h2>Config</h2>
-      <div class="tabs" role="tablist">
-        <button type="button" role="tab" data-tab="ts" aria-selected="true">TypeScript</button>
-        <button type="button" role="tab" data-tab="driver" aria-selected="false">cua-driver</button>
-      </div>
+      <h2>TypeScript</h2>
       <pre id="snippet"></pre>
       <button id="copy" type="button">Copy</button>
     </section>

@@ -14,7 +14,7 @@ use crate::persistent::members::{
     AnswerArgs, ImportEntry, MemberOptions, PostArgs, may_manage, member_row,
 };
 use crate::persistent::{AgentSpec, Persistent, SpacesPersistent as _, parse_schedule};
-use crate::thread::policy::{self, Rights};
+use crate::thread::policy::{self, Right, Rights};
 use cua_agents::RunStatus;
 use cua_spaces::Spaces;
 use cua_spaces::error::{Error, Result};
@@ -509,6 +509,8 @@ async fn member_run(spaces: &Spaces, caller: &Caller, a: Value) -> Result<ToolOu
         .get("text")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::invalid("agent_message: `text` is required"))?;
+    // Before anything reaches the agent, whichever way it is delivered.
+    p.check_right(caller, &rec, Right::Task)?;
     let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
     // The same message sent again (a retry after a lost connection) is the
     // first one: nothing is delivered twice.
@@ -545,6 +547,8 @@ async fn member_run(spaces: &Spaces, caller: &Caller, a: Value) -> Result<ToolOu
         } else {
             let steered = st.status == RunStatus::Running;
             if steered {
+                // Ending the running turn is controlling the agent.
+                p.check_control(caller, &rec)?;
                 agents.interrupt(run).await?;
                 // The interrupted turn ends before the next one starts.
                 for _ in 0..40 {

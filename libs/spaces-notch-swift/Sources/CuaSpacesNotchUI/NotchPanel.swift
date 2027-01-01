@@ -13,7 +13,7 @@ import SwiftUI
 /// Level, collection behaviour and the constrained frame are derived from
 /// CodeIsland and NotchDrop (MIT); see THIRD_PARTY_NOTICES.md. Geometry
 /// comes from `safeAreaInsets` and the auxiliary top areas.
-public final class NotchPanel: NSPanel {
+public class NotchPanel: NSPanel {
     public init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
@@ -34,6 +34,14 @@ public final class NotchPanel: NSPanel {
 
     override public var canBecomeKey: Bool { true }
     override public var canBecomeMain: Bool { false }
+
+    /// Gives the keyboard back to the app in front. A non-activating panel
+    /// stays key until it leaves the screen, and would swallow what is typed.
+    public func releaseKeyboard() {
+        guard isKeyWindow else { return }
+        orderOut(nil)
+        orderFrontRegardless()
+    }
 
     /// Stay on top of the menu bar after wake or a display change.
     override public func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }

@@ -58,7 +58,13 @@ impl AudioFormat {
 
     /// Duration of `samples_per_channel` samples in microseconds.
     pub fn duration_us(&self, samples_per_channel: usize) -> u64 {
-        samples_per_channel as u64 * 1_000_000 / u64::from(self.sample_rate)
+        if self.sample_rate == 0 {
+            return 0;
+        }
+        u64::try_from(
+            u128::from(samples_per_channel as u64) * 1_000_000 / u128::from(self.sample_rate),
+        )
+        .unwrap_or(u64::MAX)
     }
 }
 
@@ -246,9 +252,18 @@ pub fn platform_capture() -> Result<Box<dyn AudioCapture>> {
     ))
 }
 
+/// Most the timeline may run ahead of the capture clock: the A/V skew budget
+/// (MEDIA.md §12.5).
+const MAX_AHEAD_US: u64 = 40_000;
+
 /// Cuts arbitrary capture buffers into fixed-size frames with contiguous
 /// timestamps (MEDIA.md §12.1: `pts_us` advances by exactly the frame
 /// duration and only jumps after a gap).
+///
+/// More samples than time passed (a device clock faster than the media clock,
+/// or a backlog delivered after a stall) put the timeline ahead of the capture
+/// clock. Timestamps never go back, so past [`MAX_AHEAD_US`] the surplus
+/// samples are dropped instead.
 #[derive(Debug)]
 pub struct FrameChunker {
     format: AudioFormat,
@@ -265,7 +280,7 @@ impl FrameChunker {
     pub fn new(format: AudioFormat, frame_us: u64) -> Self {
         Self {
             format,
-            frame_samples: format.samples_for_us(frame_us),
+            frame_samples: format.samples_for_us(frame_us).max(1),
             pending: Vec::new(),
             next_pts_us: None,
             gap_tolerance_us: frame_us,
@@ -279,7 +294,8 @@ impl FrameChunker {
 
     /// Feeds captured samples; returns complete frames.
     pub fn push(&mut self, frame: &AudioFrame) -> Vec<AudioFrame> {
-        let ch = usize::from(self.format.channels);
+        let ch = usize::from(self.format.channels.max(1));
+        let mut samples = frame.samples.as_slice();
         // Timeline for the first pending sample.
         let buffered_us = self.format.duration_us(self.pending.len() / ch);
         match self.next_pts_us {
@@ -291,11 +307,14 @@ impl FrameChunker {
                     // partial frame padded with silence and re-anchor.
                     self.pending.clear();
                     self.next_pts_us = Some(frame.pts_us);
+                } else if expected > frame.pts_us + MAX_AHEAD_US {
+                    let surplus = self.format.samples_for_us(expected - frame.pts_us) * ch;
+                    samples = &samples[surplus.min(samples.len())..];
                 }
             }
         }
-        self.pending.extend_from_slice(&frame.samples);
-        let per = self.frame_samples * ch;
+        self.pending.extend_from_slice(samples);
+        let per = self.frame_samples.saturating_mul(ch).max(1);
         let mut out = Vec::new();
         while self.pending.len() >= per {
             let samples: Vec<i16> = self.pending.drain(..per).collect();
@@ -341,6 +360,62 @@ mod tests {
         }
     }
 
+    /// Pushes `count` 10 ms buffers captured at `pts(index)` and returns how
+    /// far the timestamps end up ahead of the capture clock, in microseconds.
+    fn ahead_after(count: u64, pts: impl Fn(u64) -> u64) -> i64 {
+        let format = AudioFormat::STEREO_48K;
+        let mut chunker = FrameChunker::new(format, 20_000);
+        let mut last = None;
+        for index in 0..count {
+            for frame in chunker.push(&AudioFrame {
+                pts_us: pts(index),
+                format,
+                samples: vec![1; 480 * 2],
+            }) {
+                assert_eq!(frame.frames(), 960);
+                assert!(last.is_none_or(|last| frame.pts_us >= last + 20_000));
+                last = Some(frame.pts_us);
+            }
+        }
+        // The last frame ends with the last buffer.
+        last.unwrap() as i64 + 20_000 - (pts(count - 1) as i64 + 10_000)
+    }
+
+    #[test]
+    fn a_fast_capture_clock_does_not_carry_the_timestamps_away() {
+        // 0.1 % fast for ten minutes: 600 ms more sound than time.
+        let ahead = ahead_after(60_000, |index| index * 9_990);
+        assert!(ahead <= 40_000, "{ahead} us ahead");
+    }
+
+    #[test]
+    fn a_backlog_after_a_stall_does_not_leave_the_timestamps_ahead() {
+        // Buffers 100..120 arrive together at the end of a 200 ms stall, each
+        // stamped with its delivery.
+        let ahead = ahead_after(400, |index| match index {
+            100..120 => 1_190_000,
+            _ => index * 10_000,
+        });
+        assert!(ahead <= 40_000, "{ahead} us ahead");
+    }
+
+    #[test]
+    fn delivery_jitter_within_the_budget_drops_nothing() {
+        let format = AudioFormat::MONO_48K;
+        let mut chunker = FrameChunker::new(format, 10_000);
+        let frames: usize = (0..200u64)
+            .map(|index| {
+                let frame = AudioFrame {
+                    pts_us: index * 10_000 + (index % 3) * 5_000,
+                    format,
+                    samples: vec![1; 480],
+                };
+                chunker.push(&frame).len()
+            })
+            .sum();
+        assert_eq!(frames, 200);
+    }
+
     #[test]
     fn chunker_reanchors_after_a_gap() {
         let fmt = AudioFormat::MONO_48K;
@@ -354,5 +429,68 @@ mod tests {
         assert_eq!(c.push(&f(10_000))[0].pts_us, 10_000);
         // 500 ms of silence (DTX / paused capture).
         assert_eq!(c.push(&f(520_000))[0].pts_us, 520_000);
+    }
+
+    #[test]
+    fn duration_us_returns_zero_for_zero_sample_rate() {
+        let fmt = AudioFormat {
+            sample_rate: 0,
+            channels: 2,
+        };
+        assert_eq!(fmt.duration_us(0), 0);
+        assert_eq!(fmt.duration_us(960), 0);
+        assert_eq!(fmt.samples_for_us(20_000), 0);
+        assert_eq!(AudioFormat::STEREO_48K.duration_us(960), 20_000);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(AudioFormat::STEREO_48K.duration_us(usize::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn chunker_with_zero_sample_rate_does_not_loop() {
+        let fmt = AudioFormat {
+            sample_rate: 0,
+            channels: 1,
+        };
+        let mut c = FrameChunker::new(fmt, 20_000);
+        assert!(c.frame_samples() >= 1);
+        let out = c.push(&AudioFrame {
+            pts_us: 0,
+            format: fmt,
+            samples: vec![0; 100],
+        });
+        assert_eq!(out.len(), 100);
+        assert!(out.iter().all(|f| f.pts_us == 0));
+        let next = c.push(&AudioFrame {
+            pts_us: 0,
+            format: fmt,
+            samples: vec![0; 1],
+        });
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].pts_us, 0);
+    }
+
+    #[test]
+    fn chunker_with_zero_channels_does_not_panic_or_loop() {
+        let fmt = AudioFormat {
+            sample_rate: 48_000,
+            channels: 0,
+        };
+        let mut c = FrameChunker::new(fmt, 20_000);
+        assert_eq!(c.frame_samples(), 960);
+        assert!(c
+            .push(&AudioFrame {
+                pts_us: 0,
+                format: fmt,
+                samples: vec![0; 100],
+            })
+            .is_empty());
+        let out = c.push(&AudioFrame {
+            pts_us: 2_000,
+            format: fmt,
+            samples: vec![0; 1_820],
+        });
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].pts_us, 0);
+        assert_eq!(out[1].pts_us, 20_000);
     }
 }

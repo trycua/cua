@@ -6,10 +6,11 @@ import Foundation
 /// This Mac's name as a person reads it, for the account's list of
 /// computers and devices: the Sharing "Computer Name" ("Ada's MacBook
 /// Pro"), unless it is really a network host name. A hosted Mac's Computer
-/// Name is often its full host name ("j17-2.example-host.com"), which the
-/// lists cut to "j17-2.example-…"; it keeps only its first part ("j17-2").
-/// The same rule as the cua service's (`cua_host` `person_name`), so the CLI
-/// and the app name a computer alike. The person can rename it afterwards.
+/// Name is often its full host name ("mac-mini-01.example.com"), which the
+/// lists cut to "mac-mini-01.exam…"; it keeps only its first part
+/// ("mac-mini-01"). The same rule as the cua service's (`cua_host`
+/// `person_name`), so the CLI and the app name a computer alike. The person
+/// can rename it afterwards.
 public enum ComputerName {
     /// This Mac's name, or nil when macOS has none.
     public static var current: String? {

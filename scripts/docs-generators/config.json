@@ -45,7 +45,7 @@
         }
       ],
       "enabled": true,
-      "notes": "Renders reference/index.mdx, reference/cli/ (one page per command group, several commands each) and reference/mcp-tools/ (an index and a few pages of tool categories) with the shared renderers in lib/. The CLI comes from the hand-maintained cli_docs_json() in crates/cua-driver/src/cli.rs (host independent). The MCP registry differs per OS: each host refreshes (or, with --check, verifies) its own snapshot cli-specs/cua-driver-mcp-<macos|linux|windows>.json and every page renders from the three committed snapshots, so the pages are identical on every host. Curated headers: scripts/docs-generators/headers/cua-driver/."
+      "notes": "Renders reference/index.mdx, reference/cli/ (one page per command group, several commands each) and reference/mcp-tools/ (an index and a few pages of tool categories) with the shared renderers in lib/. The CLI comes from the clap definition in crates/cua-driver/src/cli/ (host independent). The MCP registry differs per OS: each host refreshes (or, with --check, verifies) its own snapshot cli-specs/cua-driver-mcp-<macos|linux|windows>.json and every page renders from the three committed snapshots, so the pages are identical on every host. Curated headers: scripts/docs-generators/headers/cua-driver/."
     },
     "lume": {
       "name": "Lume VM Manager",

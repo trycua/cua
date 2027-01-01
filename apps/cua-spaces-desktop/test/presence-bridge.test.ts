@@ -129,6 +129,37 @@ describe("presence", () => {
     expect(fake.left()).toBe(1);
   });
 
+  it("leaves when the window closed or reloaded while it was still joining", async () => {
+    for (const end of ["closed", "did-navigate"]) {
+      const { ctx } = context();
+      const fake = fakeSession();
+      let joined!: (s: PresenceSessionLike) => void;
+      const m = presenceMethods(ctx, () => new Promise<PresenceSessionLike>((r) => (joined = r)));
+      const win = Object.assign(new EventEmitter(), { webContents: new EventEmitter() });
+      const join = Promise.resolve(m["presence.join"]!({ spaceId: "local:a" }, { window: win })).catch(() => null);
+      (end === "closed" ? win : win.webContents).emit(end);
+      joined(fake.session);
+      await join;
+      fake.push({ kind: "keep_alive" });
+      await tick();
+      await tick();
+      expect(fake.left()).toBe(1);
+    }
+  });
+
+  it("leaves a Space it joined but could not read, and stops listening to the window", async () => {
+    const { ctx } = context();
+    const fake = fakeSession();
+    fake.session.roster = async () => {
+      throw new Error("connection lost");
+    };
+    const m = presenceMethods(ctx, async () => fake.session);
+    const win = Object.assign(new EventEmitter(), { webContents: new EventEmitter() });
+    await expect(m["presence.join"]!({ spaceId: "local:a" }, { window: win })).rejects.toThrow("connection lost");
+    expect(fake.left()).toBe(1);
+    expect(win.listenerCount("closed")).toBe(0);
+  });
+
   it("leaves when asked, and when the stream ends", async () => {
     const { ctx } = context();
     const a = fakeSession();

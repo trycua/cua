@@ -313,26 +313,67 @@ impl Modal {
         Ok(())
     }
 
-    /// Deletes every file of a volume.
-    pub async fn vol_purge(&self, caller: &Caller, v: &VolumeRec) {
+    /// Whether a running sandbox or Function container has volume `id`
+    /// mounted: it still writes to the volume's folder.
+    pub fn volume_mounted(&self, id: &str) -> bool {
+        let has = |mounts: &[api::VolumeMount]| mounts.iter().any(|m| m.volume_id == id);
+        let functions: Vec<String> = {
+            let g = self.fns.lock().expect("fns");
+            let running = g.queues.iter();
+            running
+                .filter(|(_, q)| q.starting > 0 || !q.containers.is_empty())
+                .map(|(f, _)| f.clone())
+                .collect()
+        };
+        functions
+            .iter()
+            .filter_map(|f| self.function(f))
+            .any(|f| has(&self.function_def(&f).volume_mounts))
+            || self.db.read(|d| {
+                let mut all = d.sandboxes.values();
+                all.any(|s| s.running() && has(&s.def().volume_mounts))
+            })
+    }
+
+    /// Deletes every file of a volume. After a failure the volume must keep
+    /// its record: its folder's name is free for another volume (another
+    /// key's, even) once the record is gone, and that one would show the files.
+    pub async fn vol_purge(&self, caller: &Caller, v: &VolumeRec) -> Result<(), Status> {
+        // Older records may share one folder: it is not this volume's alone.
+        let shared = self.db.read(|d| {
+            d.volumes
+                .values()
+                .any(|x| x.id != v.id && x.store == v.store)
+        });
+        if shared {
+            tracing::warn!("compat: volume {} shares its folder; its files stay", v.id);
+            return Ok(());
+        }
         let mut stack = vec![String::new()];
         while let Some(d) = stack.pop() {
             let key = Self::vol_key(v, &d);
-            let Ok(list) = self.backend.volume_ls(&caller.identity(), &key).await else {
-                continue;
+            let list = match self.backend.volume_ls(&caller.identity(), &key).await {
+                Ok(l) => l,
+                Err(BackendError::NotFound(_)) => continue,
+                Err(e) => return Err(errors::from_backend(e)),
             };
             for c in list {
                 let r = Self::entry_rel(v, &c);
                 if c.folder {
                     stack.push(r);
                 } else {
-                    let _ = self
+                    match self
                         .backend
                         .volume_delete(&caller.identity(), &Self::vol_key(v, &r))
-                        .await;
+                        .await
+                    {
+                        Ok(()) | Err(BackendError::NotFound(_)) => {}
+                        Err(e) => return Err(errors::from_backend(e)),
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     /// Mounts the sandbox's volumes (`volumes={path: Volume}`).
@@ -430,8 +471,12 @@ impl Modal {
     /// The final push of an owner's mounts (its sandbox or container ended).
     pub async fn volsync_stop(&self, owner: &str) {
         let sync = self.live.volsyncs.lock().await.remove(owner);
-        if let Some(s) = sync {
-            s.stop().await;
+        if let Some(s) = sync
+            && tokio::time::timeout(crate::modal::sandbox::FINAL_PUSH, s.stop())
+                .await
+                .is_err()
+        {
+            tracing::warn!("compat: the last volume changes of {owner} were not saved in time");
         }
     }
 
@@ -440,6 +485,7 @@ impl Modal {
         name: Option<String>,
         env: &str,
         version: i32,
+        ephemeral: bool,
     ) -> VolumeRec {
         let id = ids::new_id("vo");
         VolumeRec {
@@ -454,7 +500,7 @@ impl Modal {
             version,
             commits: 0,
             heartbeat_at: now_s(),
-            ephemeral: false,
+            ephemeral,
         }
     }
 }
@@ -594,23 +640,14 @@ impl Modal {
     }
 }
 
-/// Installs AWS Mountpoint for S3 (Apache-2.0) from AWS's release bucket.
+/// Installs AWS Mountpoint for S3 from its pinned release.
 fn mount_s3_install() -> String {
-    format!("{}{}", super::image::FIX_APT_SOURCES, MOUNT_S3_INSTALL)
+    format!(
+        "{}{}\n",
+        super::image::FIX_APT_SOURCES,
+        cua_image::pinned::install_mount_s3()
+    )
 }
-
-const MOUNT_S3_INSTALL: &str = r#"set -e
-case "$(uname -m)" in
-  x86_64) arch=x86_64 ;;
-  aarch64|arm64) arch=arm64 ;;
-  *) echo "no Mountpoint for S3 build for $(uname -m)" >&2; exit 1 ;;
-esac
-tmp=$(mktemp -d)
-curl -fsSL "https://s3.amazonaws.com/mountpoint-s3-release/latest/$arch/mount-s3.deb" -o "$tmp/mount-s3.deb"
-(apt-get update -qq >/dev/null 2>&1 || true)
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$tmp/mount-s3.deb" >/dev/null
-rm -rf "$tmp"
-"#;
 
 #[cfg(test)]
 mod tests {

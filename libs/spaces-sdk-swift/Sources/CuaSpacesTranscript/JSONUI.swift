@@ -124,9 +124,9 @@ public indirect enum JSONUINode: Sendable, Equatable {
         case (.null, .null): return true
         case (.array(let a), .array(let b)): return a == b
         case (.object(let a), .object(let b)):
-            guard a.count == b.count else { return false }
-            let left = Dictionary(uniqueKeysWithValues: a.map { ($0.0, $0.1) })
-            let right = Dictionary(uniqueKeysWithValues: b.map { ($0.0, $0.1) })
+            // The last of a repeated key wins, as it does when encoded.
+            let left = Dictionary(a.map { ($0.0, $0.1) }, uniquingKeysWith: { $1 })
+            let right = Dictionary(b.map { ($0.0, $0.1) }, uniquingKeysWith: { $1 })
             return left == right
         default: return false
         }
@@ -136,7 +136,9 @@ public indirect enum JSONUINode: Sendable, Equatable {
         switch self {
         case .string(let value): return value
         case .int(let value): return value
-        case .double(let value): return value
+        // JSON has no infinity or NaN, and Foundation raises an exception
+        // Swift cannot catch when handed one.
+        case .double(let value): return value.isFinite ? value : NSNull()
         case .bool(let value): return value
         case .null: return NSNull()
         case .array(let items): return items.map(\.foundationObject)
@@ -158,11 +160,13 @@ public indirect enum JSONUINode: Sendable, Equatable {
 public extension ParsedFrame {
     /// Stage two: the Swift model becomes a document with no Swift in it.
     func jsonUIDocument() -> JSONUIDocument {
+        // A recording can stamp an event so late that scaling it overflows.
+        let milliseconds = (frameTime * 1000).rounded()
         let source: JSONUINode = .object([
             ("cli", .optionalString(cli)),
             ("cliVersion", .optionalString(cliVersion)),
             ("layoutProfile", .optionalString(layoutProfile)),
-            ("frameTime", .double((frameTime * 1000).rounded() / 1000)),
+            ("frameTime", .double(milliseconds.isFinite ? milliseconds / 1000 : frameTime)),
             ("alternateScreen", .bool(isAlternateScreen)),
             ("unsupportedSequences", .int(unsupportedSequences)),
         ])

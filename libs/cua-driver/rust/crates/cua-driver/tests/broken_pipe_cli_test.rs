@@ -8,11 +8,10 @@
 use std::process::{Command, ExitStatus, Stdio};
 use tempfile::TempDir;
 
-/// Shell-visible status for a process terminated by SIGPIPE; Windows uses the
-/// same exit code.
+/// The status a shell reports for a process terminated by SIGPIPE.
 const BROKEN_PIPE_EXIT_CODE: i32 = 141;
 
-fn run_with_closed_stdout(wrapped_child: bool) -> (ExitStatus, String) {
+fn run_with_closed_stdout() -> (ExitStatus, String) {
     let home = TempDir::new().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_cua-driver"));
     // `dump-docs` is desktop-free and prints far more than a pipe buffer, so
@@ -25,11 +24,6 @@ fn run_with_closed_stdout(wrapped_child: bool) -> (ExitStatus, String) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if wrapped_child {
-        command.env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1");
-    } else {
-        command.env_remove("CUA_DRIVER_CLI_TELEMETRY_CHILD");
-    }
     let mut child = command.spawn().expect("spawn cua-driver");
     drop(child.stdout.take());
     let output = child.wait_with_output().expect("wait for cua-driver");
@@ -48,20 +42,7 @@ fn assert_quiet(stderr: &str) {
 
 #[test]
 fn finite_command_stops_cleanly_when_its_reader_closes() {
-    let (status, stderr) = run_with_closed_stdout(true);
-    assert_quiet(&stderr);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
-    }
-    #[cfg(windows)]
-    assert_eq!(status.code(), Some(BROKEN_PIPE_EXIT_CODE), "{status:?}");
-}
-
-#[test]
-fn telemetry_wrapper_reports_the_broken_pipe_status_like_a_shell() {
-    let (status, stderr) = run_with_closed_stdout(false);
+    let (status, stderr) = run_with_closed_stdout();
     assert_quiet(&stderr);
     assert_eq!(status.code(), Some(BROKEN_PIPE_EXIT_CODE), "{status:?}");
 }

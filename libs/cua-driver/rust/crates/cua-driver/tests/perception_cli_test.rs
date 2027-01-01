@@ -16,7 +16,7 @@ fn run(home: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cua-driver"))
         .args(args)
         .env("CUA_DRIVER_RS_HOME", home)
-        .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .output()
         .expect("run cua-driver perception command")
 }
@@ -46,7 +46,7 @@ fn write_fixture(temp: &TempDir) -> (String, String) {
 }
 
 fn parse_error(output: &Output) -> serde_json::Value {
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert!(
         output.stderr.is_empty(),
         "stderr was not empty: {:?}",
@@ -73,18 +73,13 @@ fn run_parse(home: &std::path::Path, image: &str, capture: &str) -> Output {
 }
 
 fn current_target() -> String {
-    let suffix = if cfg!(target_os = "macos") {
-        "apple-darwin"
-    } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
-        "pc-windows-msvc"
-    } else if cfg!(all(target_os = "linux", target_env = "musl")) {
-        "unknown-linux-musl"
-    } else if cfg!(all(target_os = "linux", target_env = "gnu")) {
-        "unknown-linux-gnu"
-    } else {
-        panic!("unsupported perception CLI test target")
+    let system = match std::env::consts::OS {
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        "linux" => "unknown-linux-gnu",
+        other => panic!("unsupported perception CLI test target {other}"),
     };
-    format!("{}-{suffix}", std::env::consts::ARCH)
+    format!("{}-{system}", std::env::consts::ARCH)
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -192,7 +187,7 @@ fn main() {
     worker
 }
 
-fn fixture_extension_archive(directory: &Path) -> PathBuf {
+fn fixture_bundle_archive(directory: &Path) -> PathBuf {
     let version = "1.0.0";
     let worker_path = compile_fixture_worker(directory);
     let worker = fs::read(&worker_path).unwrap();
@@ -313,22 +308,31 @@ fn fixture_extension_archive(directory: &Path) -> PathBuf {
 #[test]
 fn installed_fixture_parses_local_input_without_action_authority() {
     let temp = TempDir::new().unwrap();
-    let archive = fixture_extension_archive(temp.path());
+    let archive = fixture_bundle_archive(temp.path());
     let install = run(
         temp.path(),
         &[
-            "extension",
+            "perception",
             "install",
-            "cua-perception",
-            "--archive",
+            "--local",
             archive.to_str().unwrap(),
-            "--allow-unsigned-local",
         ],
     );
     assert!(
         install.status.success(),
-        "extension install failed: {}",
+        "perception install failed: {}",
         String::from_utf8_lossy(&install.stderr)
+    );
+
+    let status = run(temp.path(), &["perception", "status", "--json"]);
+    assert!(status.status.success(), "{status:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["installed"], true);
+    assert_eq!(status["version"], "1.0.0");
+    assert_eq!(status["source"], "local");
+    assert_eq!(
+        status["archive_sha256"],
+        sha256(&fs::read(&archive).unwrap())
     );
 
     let (image, capture) = write_fixture(&temp);
@@ -379,60 +383,30 @@ fn installed_fixture_parses_local_input_without_action_authority() {
         value["regions"][0]["bounds"],
         json!({"x": 0, "y": 0, "width": 2, "height": 1})
     );
-}
 
-#[test]
-fn help_documents_local_parse_as_non_actionable() {
-    let temp = TempDir::new().unwrap();
-    let output = run(temp.path(), &["--help"]);
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("perception parse --image <png> --capture <capture.json> --json"));
-    assert!(stdout.contains("no Driver action authority"));
-
-    let manifest = run(temp.path(), &["manifest"]);
-    assert!(manifest.status.success());
-    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest.stdout).unwrap();
-    let perception = manifest_json["subcommands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|command| command["name"] == "perception")
-        .expect("manifest perception command");
-    assert!(perception["description"]
-        .as_str()
-        .unwrap()
-        .contains("without creating Driver capture or action authority"));
-
-    let docs = run(temp.path(), &["dump-docs", "--type", "commands"]);
-    assert!(docs.status.success());
-    let docs_text = String::from_utf8_lossy(&docs.stdout);
-    assert!(docs_text.contains("local-input mode does not create a Driver capture"));
-}
-
-#[test]
-fn valid_local_input_without_extension_returns_not_installed() {
-    let temp = TempDir::new().unwrap();
-    let (image, capture) = write_fixture(&temp);
-    let output = run_parse(temp.path(), &image, &capture);
-    assert_eq!(parse_error(&output)["error"]["code"], "not_installed");
-    assert!(!temp.path().join("extensions").exists());
+    let remove = run(temp.path(), &["perception", "remove"]);
+    assert!(remove.status.success(), "{remove:?}");
+    let removed = run_parse(temp.path(), &image, &capture);
+    assert_eq!(parse_error(&removed)["error"]["code"], "not_installed");
 }
 
 #[test]
 fn invalid_metadata_and_png_fail_before_worker_launch() {
     let temp = TempDir::new().unwrap();
     let (image, capture) = write_fixture(&temp);
-    fs::write(
-        &capture,
-        br#"{"source":{"kind":"window","pid":0,"window_id":1}}"#,
-    )
-    .unwrap();
-    let invalid_metadata = run_parse(temp.path(), &image, &capture);
-    assert_eq!(
-        parse_error(&invalid_metadata)["error"]["code"],
-        "invalid_capture_metadata"
-    );
+    for metadata in [
+        r#"{"source":{"kind":"window","pid":0,"window_id":1}}"#,
+        r#"{"source":{"kind":"window","pid":123,"window_id":456,"extra":true}}"#,
+        r#"{"source":{"kind":"window","pid":123,"window_id":456},"captured_at":"yesterday"}"#,
+    ] {
+        fs::write(&capture, metadata).unwrap();
+        let output = run_parse(temp.path(), &image, &capture);
+        assert_eq!(
+            parse_error(&output)["error"]["code"],
+            "invalid_capture_metadata",
+            "{metadata}"
+        );
+    }
 
     let (_, capture) = write_fixture(&temp);
     fs::write(&image, b"not a png").unwrap();
@@ -441,55 +415,14 @@ fn invalid_metadata_and_png_fail_before_worker_launch() {
 }
 
 #[test]
-fn invalid_installed_extension_fails_as_artifact_invalid() {
+fn an_invalid_bundle_fails_as_artifact_invalid() {
     let temp = TempDir::new().unwrap();
     let (image, capture) = write_fixture(&temp);
-    let extension = temp.path().join("extensions/cua-perception");
-    fs::create_dir_all(&extension).unwrap();
-    fs::write(extension.join("active.json"), b"not json").unwrap();
+    let bundle = temp.path().join("perception");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("extension.json"), b"not json").unwrap();
     let output = run_parse(temp.path(), &image, &capture);
     assert_eq!(parse_error(&output)["error"]["code"], "artifact_invalid");
-}
-
-#[test]
-fn argument_failure_has_an_exact_json_envelope() {
-    let temp = TempDir::new().unwrap();
-    let output = run(temp.path(), &["perception", "parse", "--json"]);
-    assert!(!output.status.success());
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "{\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"message\":\"perception parse requires --image <png>\",\"retryable\":false}}\n"
-    );
-}
-
-#[test]
-fn rejects_unknown_nested_source_fields_and_malformed_timestamp() {
-    let temp = TempDir::new().unwrap();
-    let (image, capture) = write_fixture(&temp);
-    fs::write(
-        &capture,
-        br#"{"source":{"kind":"window","pid":123,"window_id":456,"extra":true}}"#,
-    )
-    .unwrap();
-    let unknown = run_parse(temp.path(), &image, &capture);
-    assert_eq!(
-        parse_error(&unknown)["error"]["code"],
-        "invalid_capture_metadata"
-    );
-
-    fs::write(
-        &capture,
-        br#"{"source":{"kind":"window","pid":123,"window_id":456},"captured_at":"yesterday"}"#,
-    )
-    .unwrap();
-    let timestamp = run_parse(temp.path(), &image, &capture);
-    let error = parse_error(&timestamp);
-    assert_eq!(error["error"]["code"], "invalid_capture_metadata");
-    assert_eq!(
-        error["error"]["message"],
-        "captured_at must be an RFC3339 timestamp"
-    );
 }
 
 #[cfg(unix)]

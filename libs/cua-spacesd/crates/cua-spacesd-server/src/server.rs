@@ -13,6 +13,7 @@ use std::time::Duration;
 use axum::routing::{any, get};
 use axum::Router;
 use cua_driver_core::server::ToolProvider;
+use cua_proto::env::v1::ShutdownMode;
 use cua_spacesd_teleport::Receiver;
 use http::header::HeaderName;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -28,6 +29,7 @@ use crate::filesystem::{FilesystemServiceImpl, FsState};
 use crate::http::mcp::McpState;
 use crate::process::{ProcessManager, ProcessServiceImpl};
 use crate::provider::{feature, register_stub, ServiceProvider, DESKTOP_SERVICES};
+use crate::services::agent_runs::AgentRunsServiceImpl;
 use crate::services::diagnose::{DiagnoseState, Diagnoser};
 use crate::services::driver::{DriverServiceImpl, NO_REGISTRY};
 use crate::services::system::SystemServiceImpl;
@@ -44,6 +46,7 @@ pub const RELAY_ATTACH_FEATURE: &str = "relay_attach";
 pub const CORE_SERVICES: &[&str] = &[
     "cua.env.v1.SystemService",
     "cua.env.v1.ProcessService",
+    "cua.env.v1.AgentRunsService",
     "cua.env.v1.FilesystemService",
     "cua.env.v1.DriverService",
     "cua.env.v1.TeleportService",
@@ -75,7 +78,12 @@ pub struct ServerBuilder {
     tools: Option<Arc<dyn ToolProvider>>,
     teleport_receiver: Option<Arc<Receiver>>,
     diagnoser: Option<Arc<dyn Diagnoser>>,
+    power: PowerCommand,
 }
+
+/// Powers the guest off or reboots it.
+pub type PowerCommand =
+    Box<dyn Fn(ShutdownMode) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
 impl ServerBuilder {
     /// Starts a builder.
@@ -86,7 +94,14 @@ impl ServerBuilder {
             tools: None,
             teleport_receiver: None,
             diagnoser: None,
+            power: Box::new(|mode| Box::pin(crate::services::system::run_power_command(mode))),
         }
+    }
+
+    /// Replaces the command that powers the guest off or reboots it.
+    pub fn power_command(mut self, power: PowerCommand) -> Self {
+        self.power = power;
+        self
     }
 
     /// Adds an extension provider (desktop services).
@@ -231,9 +246,21 @@ impl ServerBuilder {
         // `StartProcessRequest.request_id` / `epoch`, `GetExecRecord` and
         // `AdvanceEpoch`: idempotent, fenced execs for durable harnesses.
         core_features.push(feature(crate::process::EXEC_LEDGER_FEATURE, true, ""));
+        // The line after `cmd.exe /c` arrives as typed, with its quotes.
+        core_features.push(feature(
+            crate::process::command_line::FEATURE,
+            cfg!(windows),
+            if cfg!(windows) {
+                ""
+            } else {
+                "only a Windows guest has cmd.exe"
+            },
+        ));
         // `ProcessService.PutService` and the rest: commands kept running.
         core_features.push(feature(crate::process::services::FEATURE, true, ""));
+        let driver = DriverServiceImpl::new(tools.clone(), ctx.clone());
         let system = SystemServiceImpl::new(ctx.clone(), providers.clone(), core_features)
+            .with_driver(driver.clone())
             .with_diagnose(DiagnoseState::new(ctx.clone(), self.diagnoser));
 
         let reflection_v1 = tonic_reflection::server::Builder::configure()
@@ -246,13 +273,14 @@ impl ServerBuilder {
             .expect("valid descriptor set");
 
         let mut routes = tonic::service::Routes::new(system.into_server())
+            .add_service(AgentRunsServiceImpl::new(ctx.clone(), processes.clone()).into_server())
             .add_service(
                 ProcessServiceImpl::new(processes)
                     .with_services(services)
                     .into_server(),
             )
             .add_service(FilesystemServiceImpl::new(fs.clone()).into_server())
-            .add_service(DriverServiceImpl::new(tools.clone()).into_server())
+            .add_service(driver.into_server())
             .add_service(teleport.into_server())
             .add_service(TunnelServiceImpl::new(tunnel.clone()).into_server())
             .add_service(VolumeServiceImpl::new(volume.clone()).into_server())
@@ -474,6 +502,7 @@ impl ServerBuilder {
             app,
             manifest,
             volume: volume_state,
+            power: self.power,
         }
     }
 }
@@ -521,6 +550,7 @@ pub struct Server {
     app: Router,
     manifest: RouteManifest,
     volume: VolumeShared,
+    power: PowerCommand,
 }
 
 impl Server {
@@ -540,7 +570,10 @@ impl Server {
     }
 
     /// Serves on `listener` until the context's shutdown token is cancelled,
-    /// then drains in-flight connections for the configured grace period.
+    /// then drains in-flight connections for the configured grace period. A
+    /// requested guest power-off or reboot ([`ServerContext::guest_power`])
+    /// happens after that, before this returns: the caller exits the process
+    /// next, which would end anything still running in the background.
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
         if let Ok(addr) = listener.local_addr() {
             self.ctx.set_local_addr(addr);
@@ -637,7 +670,10 @@ impl Server {
         }
         tracing::info!("shutting down: draining connections");
         drop(listener);
-        if tokio::time::timeout(grace, graceful.shutdown())
+        let power = self.ctx.guest_power();
+        let grace = power.map_or(grace, |power| power.grace);
+        let deadline = tokio::time::Instant::now() + grace;
+        if tokio::time::timeout_at(deadline, graceful.shutdown())
             .await
             .is_err()
         {
@@ -646,6 +682,15 @@ impl Server {
         // Unmount the volume before the process exits: a daemon that leaves
         // its NFS mount behind leaves a dead mount that hangs `ls`.
         self.volume.finish().await;
+        if let Some(power) = power {
+            let managed = self.ctx.managed_processes();
+            while managed.load(std::sync::atomic::Ordering::SeqCst) > 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            (self.power)(power.mode).await;
+        }
         Ok(())
     }
 }

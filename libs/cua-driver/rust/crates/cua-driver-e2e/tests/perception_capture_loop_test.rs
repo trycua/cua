@@ -9,25 +9,24 @@
 //!
 //! The contract rows run against the shared web harness in Electron, which
 //! every supported desktop runner builds, and need no published artifact or
-//! model. Their installed extension is a deterministic, developer-only unsigned
-//! worker compiled from `support/perception_swatch_worker.rs`. It speaks the
-//! real framed worker protocol, runs inside Driver's normal worker containment,
+//! model. Their installed bundle holds a deterministic worker compiled from
+//! `support/perception_swatch_worker.rs`. It speaks the real framed worker
+//! protocol, runs inside Driver's normal worker containment,
 //! receives the exact PNG Driver retained for the capture, and derives regions
 //! from those pixels by finding the harness's solid color swatches. These rows
 //! certify Driver's capture, parse, action binding, and single-use refusal
 //! contract on each desktop.
 //!
-//! The published-catalog row installs the released `cua-perception` extension
-//! from its signed `cua-perception-v<version>` release catalog, the documented
-//! user path, and requires `publisher-verified` trust. The released OmniParser
-//! model reads the "Cancel" label on the visual-only Tk canvas fixture, which
-//! exposes no accessibility tree, and one capture-bound click selects that
-//! card. The row downloads the pinned release assets (about 425 MB) and needs
-//! a Python with Tk.
+//! The published row runs `cua-driver perception install <version>`, the
+//! documented user path: the Driver downloads the release (about 425 MB) and
+//! verifies its signed catalog and digest. The released OmniParser model reads
+//! the "Cancel" label on the visual-only Tk canvas fixture, which exposes no
+//! accessibility tree, and one capture-bound click selects that card. The row
+//! needs a Python with Tk.
 //!
 //! Each fixture's loopback journal is the delivery oracle, independent of the
 //! Driver response. macOS runs a dedicated instance of the installed,
-//! TCC-authorized app with an isolated extension home, so the shared daemon's
+//! TCC-authorized app with an isolated Driver home, so the shared daemon's
 //! state is never changed.
 //!
 //! ```text
@@ -61,7 +60,7 @@ const EXTENSION_VERSION: &str = "0.0.0-e2e-swatch";
 const TARGET_REGION: &str = "swatch-drag-source";
 const FIXTURE_TITLE: &str = "CuaTestHarness Electron";
 
-// ---------------------------------------------------------------- extension
+// ------------------------------------------------------------------- bundle
 
 fn current_target() -> String {
     let suffix = if cfg!(target_os = "macos") {
@@ -130,14 +129,13 @@ fn append(builder: &mut tar::Builder<GzEncoder<fs::File>>, path: &str, bytes: &[
     header.set_cksum();
     builder
         .append_data(&mut header, path, Cursor::new(bytes))
-        .expect("append extension archive entry");
+        .expect("append bundle archive entry");
 }
 
-/// Assemble the developer-only archive accepted by
-/// `cua-driver extension install --archive <tar.gz> --allow-unsigned-local`.
+/// Assemble an archive for `cua-driver perception install --local <tar.gz>`.
 /// The model, runtime, and dictionary entries are inert placeholders that
 /// satisfy the runtime contract; the swatch worker never loads them.
-fn swatch_extension_archive(directory: &Path) -> PathBuf {
+fn swatch_archive(directory: &Path) -> PathBuf {
     let worker = fs::read(compile_worker(directory)).expect("read compiled swatch worker");
     let entrypoint = format!("bin/{}", worker_file_name());
     let runtime_name = if cfg!(target_os = "windows") {
@@ -247,7 +245,7 @@ fn swatch_extension_archive(directory: &Path) -> PathBuf {
 
     let archive = directory.join("cua-perception-e2e-swatch.tar.gz");
     let encoder = GzEncoder::new(
-        fs::File::create(&archive).expect("create extension archive"),
+        fs::File::create(&archive).expect("create bundle archive"),
         Compression::default(),
     );
     let mut builder = tar::Builder::new(encoder);
@@ -258,11 +256,11 @@ fn swatch_extension_archive(directory: &Path) -> PathBuf {
     builder
         .into_inner()
         .and_then(|encoder| encoder.finish())
-        .expect("finish extension archive");
+        .expect("finish bundle archive");
     archive
 }
 
-/// Driver binary that owns the extension lifecycle for the daemon under test.
+/// Driver binary that installs the bundle for the daemon under test.
 /// macOS certifies the installed app; other desktops run the source build.
 fn lifecycle_binary() -> PathBuf {
     #[cfg(target_os = "macos")]
@@ -275,61 +273,48 @@ fn lifecycle_binary() -> PathBuf {
     }
 }
 
-fn run_extension_command(binary: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+fn run_driver_cli(binary: &Path, home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(binary)
         .args(args)
         .env("CUA_DRIVER_RS_HOME", home)
-        .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
         .stdin(Stdio::null())
         .output()
-        .expect("run cua-driver extension command")
+        .expect("run cua-driver")
 }
 
-fn install_swatch_extension(binary: &Path, home: &Path, scratch: &Path) {
-    let archive = swatch_extension_archive(scratch);
-    let archive = archive.to_str().expect("UTF-8 archive path");
-    let install = run_extension_command(
-        binary,
-        home,
-        &[
-            "extension",
-            "install",
-            "cua-perception",
-            "--archive",
-            archive,
-            "--allow-unsigned-local",
-        ],
-    );
+/// Runs `perception install` with `source` and returns the installed status.
+fn install_bundle(binary: &Path, home: &Path, source: &[&str]) -> Value {
+    let args = [&["perception", "install"], source].concat();
+    let install = run_driver_cli(binary, home, &args);
     assert!(
         install.status.success(),
-        "developer-unsigned extension install failed: stdout={} stderr={}",
+        "{args:?} failed: stdout={} stderr={}",
         String::from_utf8_lossy(&install.stdout),
         String::from_utf8_lossy(&install.stderr)
     );
-    let status = run_extension_command(
-        binary,
-        home,
-        &["extension", "status", "cua-perception", "--json"],
-    );
-    assert!(
-        status.status.success(),
-        "extension status failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let status: Value = serde_json::from_slice(&status.stdout).expect("extension status JSON");
-    assert_eq!(status["installed"], true, "extension status: {status}");
+    let status = run_driver_cli(binary, home, &["perception", "status", "--json"]);
+    let status: Value = serde_json::from_slice(&status.stdout).expect("perception status JSON");
+    assert_eq!(status["installed"], true, "perception status: {status}");
+    status
+}
+
+fn install_swatch_worker(binary: &Path, home: &Path, scratch: &Path) {
+    let archive = swatch_archive(scratch);
+    let archive = archive.to_str().expect("UTF-8 archive path");
+    let status = install_bundle(binary, home, &["--local", archive]);
     assert_eq!(
-        status["trust"], "developer-unsigned-local",
-        "the E2E worker must never be represented as publisher-verified: {status}"
+        status["source"], "local",
+        "the E2E worker must never be represented as a release: {status}"
     );
-    assert_eq!(status["active_version"], EXTENSION_VERSION);
+    assert_eq!(status["version"], EXTENSION_VERSION);
 }
 
 /// Fresh private directory used as `CUA_DRIVER_RS_HOME` for one row. Windows
-/// uses a real child of the user profile, like the reviewed extension lanes,
-/// so worker containment never sees a short-name temporary path.
-fn extension_home() -> tempfile::TempDir {
+/// uses a real child of the user profile, so the worker never sees a short-name
+/// temporary path.
+fn driver_home() -> tempfile::TempDir {
     let builder = {
         let mut builder = tempfile::Builder::new();
         builder.prefix("cua-perception-e2e-home-");
@@ -340,12 +325,12 @@ fn extension_home() -> tempfile::TempDir {
         .tempdir_in(std::env::var_os("USERPROFILE").expect("USERPROFILE is required on Windows"));
     #[cfg(not(target_os = "windows"))]
     let home = builder.tempdir();
-    home.expect("create isolated extension home")
+    home.expect("create isolated Driver home")
 }
 
 // ---------------------------------------------------------------- driver
 
-/// One MCP connection to a Driver whose extension root is `home`.
+/// One MCP connection to a Driver whose home is `home`.
 struct PerceptionDriver {
     driver: McpDriver,
     #[cfg(target_os = "macos")]
@@ -366,9 +351,9 @@ impl PerceptionDriver {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let home = home.to_str().expect("UTF-8 extension home");
+            let home = home.to_str().expect("UTF-8 Driver home");
             let driver = McpDriver::spawn_named_with_env(label, &[("CUA_DRIVER_RS_HOME", home)])
-                .expect("start the source-built Driver with an isolated extension home");
+                .expect("start the source-built Driver with an isolated home");
             Self { driver }
         }
     }
@@ -388,7 +373,7 @@ fn installed_macos_binary() -> PathBuf {
 }
 
 /// A second instance of the installed app, sharing its TCC grants but not its
-/// extension home, socket, or PID file. The canonical shared daemon is left
+/// home, socket, or PID file. The canonical shared daemon is left
 /// untouched; this instance is stopped when the row ends.
 #[cfg(target_os = "macos")]
 struct MacosDaemon {
@@ -423,9 +408,9 @@ impl MacosDaemon {
             .arg("--stderr")
             .arg(&log)
             .arg(&app)
-            .args(["--args", "--socket", &socket, "--pid-file", &pid_file])
+            .args(["--args", "serve"])
+            .args(["--socket", &socket, "--pid-file", &pid_file])
             .args([
-                "serve",
                 "--permission-mode",
                 "unrestricted",
                 "--dangerously-bypass-approvals",
@@ -443,7 +428,7 @@ impl MacosDaemon {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let output = Command::new(&daemon.binary)
-                .args(["--socket", &daemon.socket, "status"])
+                .args(["status", "--socket", &daemon.socket])
                 .stdin(Stdio::null())
                 .output();
             if output.as_ref().is_ok_and(|output| {
@@ -469,7 +454,7 @@ impl MacosDaemon {
 impl Drop for MacosDaemon {
     fn drop(&mut self) {
         let _ = Command::new(&self.binary)
-            .args(["--socket", &self.socket, "stop"])
+            .args(["stop", "--socket", &self.socket])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -682,12 +667,12 @@ fn wait_for_drag_status_change(journal: &FixtureJournal) -> String {
 
 // ---------------------------------------------------------------- rows
 
-/// A default installation has no extension. Parsing a real, retained window
+/// A default installation has no parser. Parsing a real, retained window
 /// capture returns the typed `not_installed` refusal and never installs,
 /// downloads, or launches a worker.
 #[test]
 #[ignore]
-fn parse_visual_regions_without_extension_returns_not_installed() {
+fn parse_visual_regions_without_a_bundle_returns_not_installed() {
     let case = native_readonly_case(
         "electron",
         "parse_visual_regions_not_installed",
@@ -697,7 +682,7 @@ fn parse_visual_regions_without_extension_returns_not_installed() {
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let home = extension_home();
+        let home = driver_home();
         let mut session = PerceptionDriver::start(&cell_id, home.path());
         let driver = &mut session.driver;
         *evidence = recording_evidence(driver.recording_dir());
@@ -706,7 +691,7 @@ fn parse_visual_regions_without_extension_returns_not_installed() {
 
         let (_, capture_id) = capture_window(driver, &fixture);
         let parsed = parse_regions(driver, &capture_id);
-        assert!(parsed.is_error(), "parse without an extension succeeded");
+        assert!(parsed.is_error(), "parse without a bundle succeeded");
         assert_eq!(
             parsed.structured()["code"],
             "not_installed",
@@ -714,14 +699,14 @@ fn parse_visual_regions_without_extension_returns_not_installed() {
             parsed.structured()
         );
         assert!(
-            !home.path().join("extensions").exists(),
-            "parsing must never install the extension"
+            !home.path().join("perception").exists(),
+            "parsing must never install the bundle"
         );
         Observation::delivered(vec![OracleKind::Protocol], Evidence::default())
     });
 }
 
-/// With the extension installed: parse a fresh window capture, click the
+/// With the bundle installed: parse a fresh window capture, click the
 /// parsed swatch once with the same `capture_id`, verify the fixture state,
 /// prove the consumed capture is refused, then reobserve and reparse.
 #[test]
@@ -751,9 +736,9 @@ fn capture_bound_click_from_parsed_region_is_state_verified_and_single_use() {
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let home = extension_home();
-        let scratch = tempfile::tempdir().expect("create extension scratch directory");
-        install_swatch_extension(&lifecycle_binary(), home.path(), scratch.path());
+        let home = driver_home();
+        let scratch = tempfile::tempdir().expect("create bundle scratch directory");
+        install_swatch_worker(&lifecycle_binary(), home.path(), scratch.path());
 
         let mut session = PerceptionDriver::start(&cell_id, home.path());
         let driver = &mut session.driver;
@@ -830,28 +815,8 @@ fn capture_bound_click_from_parsed_region_is_state_verified_and_single_use() {
 
 // ---------------------------------------------------------------- published
 
-/// The signed release the published-catalog row installs. The Driver verifies
-/// the catalog signature and archive digest itself; these pins also stop the
-/// row from silently certifying a replaced release asset.
+/// The release the published row installs.
 const PUBLISHED_VERSION: &str = "0.2.1";
-/// `(target, catalog SHA-256, archive SHA-256)` from the release `SHA256SUMS`.
-const PUBLISHED_ASSETS: &[(&str, &str, &str)] = &[
-    (
-        "aarch64-apple-darwin",
-        "d20c1e1cbf5d90cfa85b956100846c2c7a43c387fdc5b344d75a15f91498aa42",
-        "5fbcf59c15fc5cd8beca6ac4aa5533c34359054810aceb12c9e26d7a45e750ab",
-    ),
-    (
-        "x86_64-pc-windows-msvc",
-        "bfb2300ff9da054d522e73351f7b337ba6157ebbe30f029a95a471fc3d13a042",
-        "6709579aa3f938e8200c0a51b1abe450d4fda51b09e97517e0cb4c272b5bff37",
-    ),
-    (
-        "x86_64-unknown-linux-gnu",
-        "853759659a7a9d77aa246bc6f083c6e939a9ce92899f1acd55c80e9345e1070b",
-        "b4d76b626df9ce1a48b8036f7313412525295d0cb818d82ecbe3d9cca5fd1d08",
-    ),
-];
 /// Driver's capture lifetime (`CaptureRegistryConfig::default().ttl`).
 const CAPTURE_TTL: Duration = Duration::from_secs(60);
 /// The canvas card the row clicks. "Save" is read unreliably by OCR on 1x
@@ -859,134 +824,14 @@ const CAPTURE_TTL: Duration = Duration::from_secs(60);
 const CANVAS_TARGET_LABEL: &str = "Cancel";
 const CANVAS_TARGET_ID: &str = "cancel";
 
-fn file_sha256(path: &Path) -> Option<String> {
-    use std::io::Read as _;
-    let mut file = fs::File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Some(format!("{:x}", hasher.finalize()))
-}
-
-/// Download one release asset unless a copy with the pinned digest is cached.
-fn fetch_release_asset(directory: &Path, name: &str, expected_sha256: &str) {
-    let path = directory.join(name);
-    if file_sha256(&path).as_deref() == Some(expected_sha256) {
-        eprintln!("[perception-published] cached {name}");
-        return;
-    }
-    let url = format!(
-        "https://github.com/trycua/cua/releases/download/cua-perception-v{PUBLISHED_VERSION}/{name}"
-    );
-    let partial = directory.join(format!("{name}.partial"));
-    let started = Instant::now();
-    let status = Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--retry",
-            "4",
-            "--retry-all-errors",
-            "--output",
-        ])
-        .arg(&partial)
-        .arg(&url)
-        .stdin(Stdio::null())
-        .status()
-        .expect("run curl to download the published cua-perception release");
-    assert!(status.success(), "downloading {url} failed: {status}");
-    let actual = file_sha256(&partial).expect("hash downloaded release asset");
+/// Install the published release through the documented user path. The Driver
+/// verifies the publisher signature and the archive digest itself.
+fn install_published_release(binary: &Path, home: &Path) -> Value {
+    let status = install_bundle(binary, home, &[PUBLISHED_VERSION]);
+    assert_eq!(status["source"], "release", "perception status: {status}");
     assert_eq!(
-        actual, expected_sha256,
-        "{name} from the cua-perception-v{PUBLISHED_VERSION} release does not match its pinned SHA-256"
-    );
-    fs::rename(&partial, &path).expect("move verified release asset into place");
-    eprintln!(
-        "[perception-published] downloaded {name} in {:.1}s",
-        started.elapsed().as_secs_f64()
-    );
-}
-
-/// Directory holding this target's published catalog next to its archive, the
-/// layout `extension install --catalog` expects. `CUA_E2E_PERCEPTION_CACHE_DIR`
-/// lets a runner keep the ~425 MB archive between rows.
-fn published_catalog() -> PathBuf {
-    let target = current_target();
-    let (_, catalog_sha256, archive_sha256) = PUBLISHED_ASSETS
-        .iter()
-        .find(|(candidate, _, _)| *candidate == target)
-        .unwrap_or_else(|| {
-            panic!("cua-perception-v{PUBLISHED_VERSION} publishes no archive for {target}")
-        });
-    let directory = std::env::var_os("CUA_E2E_PERCEPTION_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("cua-perception-release-{PUBLISHED_VERSION}"))
-        });
-    fs::create_dir_all(&directory).expect("create published release cache");
-    let stem = format!("cua-perception-{PUBLISHED_VERSION}-{target}");
-    fetch_release_asset(&directory, &format!("{stem}.tar.gz"), archive_sha256);
-    let catalog = format!("{stem}.catalog.json");
-    fetch_release_asset(&directory, &catalog, catalog_sha256);
-    directory.join(catalog)
-}
-
-/// Install the published extension through the documented user path and
-/// require that Driver reports it as publisher-verified and healthy.
-fn install_published_extension(binary: &Path, home: &Path) -> Value {
-    let catalog = published_catalog();
-    let catalog = catalog.to_str().expect("UTF-8 catalog path");
-    let install = run_extension_command(
-        binary,
-        home,
-        &[
-            "extension",
-            "install",
-            "cua-perception",
-            "--catalog",
-            catalog,
-        ],
-    );
-    assert!(
-        install.status.success(),
-        "published extension install failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&install.stdout),
-        String::from_utf8_lossy(&install.stderr)
-    );
-    let status = run_extension_command(
-        binary,
-        home,
-        &[
-            "extension",
-            "status",
-            "cua-perception",
-            "--self-test",
-            "--json",
-        ],
-    );
-    assert!(
-        status.status.success(),
-        "extension status failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let status: Value = serde_json::from_slice(&status.stdout).expect("extension status JSON");
-    assert_eq!(status["installed"], true, "extension status: {status}");
-    assert_eq!(status["healthy"], true, "extension status: {status}");
-    assert_eq!(
-        status["trust"], "publisher-verified",
-        "extension status: {status}"
-    );
-    assert_eq!(
-        status["active_version"], PUBLISHED_VERSION,
-        "extension status: {status}"
+        status["version"], PUBLISHED_VERSION,
+        "perception status: {status}"
     );
     status
 }
@@ -1031,7 +876,7 @@ fn tk_python() -> Vec<String> {
         }
     }
     panic!(
-        "the published-catalog row needs Python with Tk for the visual-only canvas fixture \
+        "the published row needs Python with Tk for the visual-only canvas fixture \
          (provision it or set CUA_E2E_TK_PYTHON): {failures:?}"
     );
 }
@@ -1253,20 +1098,20 @@ fn write_published_evidence(cell_id: &str, value: &Value) {
         return;
     };
     let directory = root.join("perception-published");
-    fs::create_dir_all(&directory).expect("create published-catalog evidence directory");
+    fs::create_dir_all(&directory).expect("create published evidence directory");
     let path = directory.join(format!("{cell_id}.json"));
     fs::write(&path, serde_json::to_vec_pretty(value).unwrap())
         .unwrap_or_else(|error| panic!("write {path:?}: {error}"));
 }
 
-/// The released extension, installed from its signed catalog, parses a live
+/// The published release, installed by the Driver, parses a live
 /// capture of a custom-painted surface with no accessibility tree. One
 /// capture-bound click on the OCR'd "Cancel" label selects that card in the
 /// fixture's own journal. The consumed capture and an unused expired capture
 /// are refused without effect, and a fresh capture reparses.
 #[test]
 #[ignore]
-fn published_extension_parses_canvas_and_capture_bound_click_is_state_verified() {
+fn published_release_parses_canvas_and_capture_bound_click_is_state_verified() {
     let route = shared_web_route(
         Platform::current(),
         DisplayServer::current(),
@@ -1291,8 +1136,8 @@ fn published_extension_parses_canvas_and_capture_bound_click_is_state_verified()
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let home = extension_home();
-        let status = install_published_extension(&lifecycle_binary(), home.path());
+        let home = driver_home();
+        let status = install_published_release(&lifecycle_binary(), home.path());
 
         let mut session = PerceptionDriver::start(&cell_id, home.path());
         let driver = &mut session.driver;
@@ -1354,12 +1199,7 @@ fn published_extension_parses_canvas_and_capture_bound_click_is_state_verified()
         let delivered = wait_for_canvas_selection(&fixture.journal);
         let summary = json!({
             "cell_id": cell_id,
-            "extension": {
-                "version": status["active_version"],
-                "trust": status["trust"],
-                "publisher_key_id": status["publisher_key_id"],
-                "catalog_version": status["catalog_version"],
-            },
+            "bundle": status,
             "parser": parse["parser"],
             "screenshot": parse["capture"]["screenshot"],
             "regions_parsed": parse["regions"].as_array().map(Vec::len),
@@ -1530,18 +1370,18 @@ fn swatch_worker_detects_harness_swatches_from_png_pixels() {
     assert_eq!(frames[1]["error"]["code"], "inference_failed");
 }
 
-/// Driver accepts the developer-only swatch archive and runs the installed
+/// Driver installs the swatch archive and runs the installed
 /// worker inside its normal containment. Uses the read-only local-image CLI,
 /// so it needs no desktop; skipped when the Driver binary is not built.
 #[test]
-fn swatch_extension_installs_and_parses_through_driver_containment() {
+fn swatch_worker_installs_and_parses_through_driver_containment() {
     let binary = driver_binary();
     if !ensure_driver_binary(&binary) {
         return;
     }
-    let home = extension_home();
+    let home = driver_home();
     let scratch = tempfile::tempdir().unwrap();
-    install_swatch_extension(&binary, home.path(), scratch.path());
+    install_swatch_worker(&binary, home.path(), scratch.path());
 
     let image = image::RgbaImage::from_fn(300, 200, |x, y| {
         if (40..150).contains(&x) && (60..108).contains(&y) {
@@ -1558,7 +1398,7 @@ fn swatch_extension_installs_and_parses_through_driver_containment() {
         br#"{"source":{"kind":"window","pid":123,"window_id":456}}"#,
     )
     .unwrap();
-    let output = run_extension_command(
+    let output = run_driver_cli(
         &binary,
         home.path(),
         &[
@@ -1605,19 +1445,4 @@ fn label_regions_match_only_the_exact_ocr_label() {
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0]["text"], " cancel ");
     assert_eq!(normalized_label("Can-cel!"), "cancel");
-}
-
-/// Every pinned release asset is a well-formed SHA-256 for a distinct target.
-#[test]
-fn published_release_pins_are_well_formed() {
-    let mut targets = std::collections::HashSet::new();
-    for (target, catalog, archive) in PUBLISHED_ASSETS {
-        assert!(targets.insert(*target), "duplicate pin for {target}");
-        for digest in [catalog, archive] {
-            assert_eq!(digest.len(), 64, "{target}: {digest}");
-            assert!(digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        }
-    }
 }

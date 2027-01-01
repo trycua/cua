@@ -8,11 +8,13 @@
 //!
 //! Safety contract every implementation keeps:
 //!
-//! - [`CloudApi::provision`] tags every resource it creates with
-//!   [`crate::ProvisionSpec::tags`] in the create call itself (never after),
-//!   and creates nothing else: no IAM users or keys, no change to an
-//!   existing network, security group or firewall (it may create one
-//!   dedicated, tagged, outbound-only group or rule and reuse it).
+//! - [`CloudApi::provision`] tags each created machine (and its attached
+//!   per-instance resources where the provider tags them, such as AWS root EBS
+//!   volumes) with [`crate::ProvisionSpec::tags`] in the create call itself
+//!   (never after), and creates nothing else: no IAM users or keys, no change
+//!   to an existing network, security group or firewall (shared, reused
+//!   infrastructure such as a security group, firewall or VPC carries Cua's
+//!   ownership tags from [`crate::model::tags`] instead).
 //! - [`CloudApi::delete`], [`CloudApi::stop`] and [`CloudApi::start`] read
 //!   the resource's current tags first and refuse unless
 //!   [`crate::model::is_ours`] holds for the owner they are given.
@@ -80,8 +82,8 @@ impl std::fmt::Debug for Secret {
 /// that take a token ask it before their own local sources.
 #[async_trait]
 pub trait SecretSource: Send + Sync + 'static {
-    /// `None`: `provider`'s connection is not sealed (use the local
-    /// token). `Some(Err)`: it is, and could not be opened here (the
+    /// `None`: `provider`'s connection is not sealed (a call for one that
+    /// is, is refused). `Some(Err)`: it is, and could not be opened here (the
     /// error says why); a local token is then not used in its place.
     async fn secret(&self, provider: &str) -> Option<Result<Secret>>;
 
@@ -152,7 +154,8 @@ pub trait CloudApi: Send + Sync + 'static {
     fn resolve(&self, target: &Target) -> Result<Connection>;
     /// Called with the target of a connect or test before its checks: a
     /// cloud that takes an API token (Hetzner) holds `target.token` for
-    /// them. Nothing is saved yet.
+    /// them ([`CloudApi::test`]), and for no other call. Nothing is saved
+    /// yet.
     fn stage_secret(&self, _target: &Target) {}
 
     /// Called after a connect's checks passed: saves what
@@ -194,9 +197,12 @@ pub trait CloudApi: Send + Sync + 'static {
     /// Checks `conn` without creating anything.
     async fn test(&self, conn: &Connection) -> Tested;
 
-    /// Creates what one sandbox needs, tagged with `spec.tags`, and returns
-    /// every resource it created (the instance or sandbox first). A
-    /// failure leaves nothing behind that it could delete.
+    /// Creates what one sandbox or host needs, tagging its per-instance
+    /// resources (where supported, such as an AWS instance and root volume)
+    /// with `spec.tags` and any newly created shared infrastructure with
+    /// [`crate::model::tags`], and returns every resource it created (the
+    /// instance or sandbox first). A failure leaves nothing behind that it
+    /// could delete.
     async fn provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Result<Vec<Resource>>;
 
     /// The resource's current state (`pending`, `running`, `stopping`,
@@ -257,10 +263,45 @@ pub(crate) fn retry_backoff(n: u32) -> Option<std::time::Duration> {
 /// Whether an HTTP answer is worth a retry: 429 and 503 always (the cloud
 /// did not act on the call), 500, 502 and 504 only for reads and deletes
 /// (a create that may have happened is never repeated).
-#[cfg_attr(
-    not(any(feature = "gcp", feature = "azure", feature = "modal")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "gcp", feature = "azure")), allow(dead_code))]
 pub(crate) fn retryable_status(status: u16, idempotent: bool) -> bool {
     matches!(status, 429 | 503) || (idempotent && matches!(status, 500 | 502 | 504))
+}
+
+/// Why a sealed connection's call is refused when nothing here opens its
+/// token.
+#[cfg(any(feature = "hetzner", feature = "modal"))]
+pub(crate) fn cannot_unseal(cloud: &str) -> Error {
+    Error::ContribNotConfigured(format!(
+        "{cloud}: this link's token is sealed to the account's devices and cannot be opened here: \
+         connect it again with `cua cloud connect {cloud}`"
+    ))
+}
+
+/// The JSON of an answer: `Null` when it has no body (a 204). A success that
+/// was cut off or is not JSON is an error: read as `Null`, a listing would
+/// say "nothing there" of machines that still run.
+#[cfg(any(feature = "gcp", feature = "azure", feature = "hetzner"))]
+pub(crate) async fn json_body(
+    resp: reqwest::Response,
+    cloud: &str,
+    what: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::Value;
+    let status = resp.status();
+    let parsed = match resp.bytes().await {
+        Ok(b) if b.iter().all(u8::is_ascii_whitespace) => Ok(Value::Null),
+        Ok(b) => serde_json::from_slice(&b).map_err(|_| "it is not JSON".to_string()),
+        Err(e) => Err(e.without_url().to_string()),
+    };
+    match parsed {
+        Ok(v) => Ok(v),
+        // The status alone says it failed.
+        Err(_) if !status.is_success() => Ok(Value::Null),
+        Err(e) => Err(cloud_err(
+            cloud,
+            what,
+            format!("the answer (HTTP {status}) could not be read: {e}"),
+        )),
+    }
 }

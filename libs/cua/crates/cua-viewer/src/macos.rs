@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use std::cell::{Cell, RefCell};
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 #[cfg(target_os = "macos")]
+use std::io::Read as _;
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -24,7 +28,7 @@ use cua_media_protocol::{
     InputPointerButton, InputPointerPhase, InteractiveInputBatch, InteractiveInputEvent,
     OpenSession, ServerMessage, SessionPolicy, StreamPreferences, SurfaceGeometry, VideoCodec,
     VideoFrameDescriptor, WindowGeometryControl, WindowGeometryRequest, WindowLifecycleEvent,
-    WireHeader, MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_NAME,
+    WireHeader, MAX_CLIPBOARD_TEXT_BYTES, MAX_INTERACTIVE_INPUT_TEXT_BYTES, PROTOCOL_NAME,
 };
 #[cfg(target_os = "macos")]
 use cua_media_protocol::{
@@ -43,21 +47,23 @@ use objc2_foundation::{
     NSURL,
 };
 #[cfg(target_os = "macos")]
-use objc2_v5::rc::Retained;
+use objc2_v5::rc::{autoreleasepool, Retained};
 #[cfg(target_os = "macos")]
 use objc2_v5::runtime::ProtocolObject;
 use pixels::wgpu::{BlendState, Color, TextureFormat};
 use pixels::{Pixels, PixelsBuilder, ScalingMode, SurfaceTexture};
 #[cfg(target_os = "macos")]
 use sha2::{Digest as _, Sha256};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, OwnedPermit, Receiver, Sender};
 use tokio::sync::watch;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowBuilderExtMacOS as _;
+#[cfg(target_os = "macos")]
+use winit::platform::scancode::PhysicalKeyExtScancode as _;
 #[cfg(target_os = "macos")]
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::{Window, WindowBuilder};
@@ -90,41 +96,60 @@ type ClientResult<T> = Result<T, Box<dyn Error>>;
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_INPUT_TO_PRESENT_SAMPLE: Duration = Duration::from_secs(1);
 
+// The network thread calls the clipboard functions below for as long as the
+// viewer runs, and has no run loop to drain an autorelease pool. Each brings
+// its own: without one, AppKit's temporary copies of the clipboard are never
+// freed.
+
 #[cfg(target_os = "macos")]
 fn local_clipboard_snapshot() -> Result<(u64, Option<String>), String> {
-    // SAFETY: NSPasteboard's general pasteboard and string accessors return
-    // retained Objective-C objects and are valid from this process thread.
+    // SAFETY: NSPasteboard's general pasteboard is a retained object, valid
+    // from this process thread.
     let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+    Ok(pasteboard_text(&pasteboard))
+}
+
+#[cfg(target_os = "macos")]
+fn pasteboard_text(pasteboard: &NSPasteboard) -> (u64, Option<String>) {
     // SAFETY: `pasteboard` remains retained for both messages.
     let generation = unsafe { pasteboard.changeCount() };
     // SAFETY: `NSPasteboardTypeString` is the system UTF-8 text pasteboard type.
-    let text =
-        unsafe { pasteboard.stringForType(NSPasteboardTypeString) }.map(|value| value.to_string());
-    Ok((u64::try_from(generation).unwrap_or_default(), text))
+    let text = autoreleasepool(|_| {
+        unsafe { pasteboard.stringForType(NSPasteboardTypeString) }.map(|value| value.to_string())
+    });
+    (u64::try_from(generation).unwrap_or_default(), text)
 }
 
 #[cfg(target_os = "macos")]
 fn set_local_clipboard(text: &str) -> Result<u64, String> {
-    // SAFETY: NSPasteboard's general pasteboard returns a retained object.
-    let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-    let text = NSString::from_str(text);
-    // SAFETY: Both objects are retained for these synchronous messages, and
-    // the pasteboard copies the supplied string.
-    unsafe {
-        pasteboard.clearContents();
-        if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
-            return Err("the native pasteboard rejected text".into());
+    autoreleasepool(|_| {
+        // SAFETY: NSPasteboard's general pasteboard returns a retained object.
+        let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+        let text = NSString::from_str(text);
+        // SAFETY: Both objects are retained for these synchronous messages, and
+        // the pasteboard copies the supplied string.
+        unsafe {
+            pasteboard.clearContents();
+            if !pasteboard.setString_forType(&text, NSPasteboardTypeString) {
+                return Err("the native pasteboard rejected text".into());
+            }
         }
-    }
-    // SAFETY: `pasteboard` remains retained.
-    let generation = unsafe { pasteboard.changeCount() };
-    Ok(u64::try_from(generation).unwrap_or_default())
+        // SAFETY: `pasteboard` remains retained.
+        let generation = unsafe { pasteboard.changeCount() };
+        Ok(u64::try_from(generation).unwrap_or_default())
+    })
 }
 
 #[cfg(target_os = "macos")]
 fn local_file_clipboard_paths() -> Result<(u64, Vec<PathBuf>), String> {
+    // SAFETY: As in `local_clipboard_snapshot`.
     let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-    let generation = unsafe { pasteboard.changeCount() };
+    Ok(autoreleasepool(|_| pasteboard_file_paths(&pasteboard)))
+}
+
+#[cfg(target_os = "macos")]
+fn pasteboard_file_paths(pasteboard: &NSPasteboard) -> (u64, Vec<PathBuf>) {
+    let generation = u64::try_from(unsafe { pasteboard.changeCount() }).unwrap_or_default();
     if let Some(items) = unsafe { pasteboard.pasteboardItems() } {
         let paths = (0..items.count())
             .filter_map(|index| {
@@ -138,27 +163,33 @@ fn local_file_clipboard_paths() -> Result<(u64, Vec<PathBuf>), String> {
             })
             .collect::<Vec<_>>();
         if !paths.is_empty() {
-            return Ok((u64::try_from(generation).unwrap_or_default(), paths));
+            return (generation, paths);
         }
     }
     let file_type = unsafe { NSFilenamesPboardType };
     let Some(property_list) = pasteboard.propertyListForType(file_type) else {
-        return Ok((u64::try_from(generation).unwrap_or_default(), Vec::new()));
+        return (generation, Vec::new());
     };
     // SAFETY: Cocoa property lists are NSObject instances.
     let object = unsafe { &*(property_list.as_ref() as *const _ as *const NSObject) };
-    if !object.is_kind_of::<NSArray<NSString>>() {
-        return Ok((u64::try_from(generation).unwrap_or_default(), Vec::new()));
+    if !object.is_kind_of::<NSArray<NSObject>>() {
+        return (generation, Vec::new());
     }
-    // SAFETY: Objective-C generics are erased. The runtime class check above
-    // establishes NSArray; Finder's filename contract establishes NSStrings.
-    let paths = unsafe { &*(property_list.as_ref() as *const _ as *const NSArray<NSString>) };
-    Ok((
-        u64::try_from(generation).unwrap_or_default(),
-        (0..paths.count())
-            .map(|index| PathBuf::from(unsafe { paths.objectAtIndex(index) }.to_string()))
-            .collect(),
-    ))
+    // SAFETY: Objective-C generics are erased, the runtime class check above
+    // establishes NSArray, and everything in a property list is an NSObject.
+    let values = unsafe { &*(property_list.as_ref() as *const _ as *const NSArray<NSObject>) };
+    let paths = (0..values.count())
+        .filter_map(|index| {
+            let value = unsafe { values.objectAtIndex(index) };
+            // Any application can write this list, with anything in it.
+            value.is_kind_of::<NSString>().then(|| {
+                // SAFETY: The class was checked just above.
+                let path = unsafe { &*(Retained::as_ptr(&value) as *const NSString) };
+                PathBuf::from(path.to_string())
+            })
+        })
+        .collect();
+    (generation, paths)
 }
 
 #[cfg(target_os = "macos")]
@@ -166,26 +197,28 @@ fn set_local_file_clipboard(paths: &[PathBuf]) -> Result<u64, String> {
     if paths.is_empty() {
         return Err("file clipboard requires at least one file".into());
     }
-    let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
-    let objects = paths
-        .iter()
-        .map(|path| {
-            let path = NSString::from_str(&path.to_string_lossy());
-            let url = unsafe { NSURL::fileURLWithPath(&path) };
-            let object: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
-                ProtocolObject::from_retained(url);
-            object
-        })
-        .collect::<Vec<_>>();
-    let objects = NSArray::from_vec(objects);
-    unsafe {
-        pasteboard.clearContents();
-        if !pasteboard.writeObjects(&objects) {
-            return Err("the native pasteboard rejected file URLs".into());
+    autoreleasepool(|_| {
+        let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+        let objects = paths
+            .iter()
+            .map(|path| {
+                let path = NSString::from_str(&path.to_string_lossy());
+                let url = unsafe { NSURL::fileURLWithPath(&path) };
+                let object: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+                    ProtocolObject::from_retained(url);
+                object
+            })
+            .collect::<Vec<_>>();
+        let objects = NSArray::from_vec(objects);
+        unsafe {
+            pasteboard.clearContents();
+            if !pasteboard.writeObjects(&objects) {
+                return Err("the native pasteboard rejected file URLs".into());
+            }
         }
-    }
-    let generation = unsafe { pasteboard.changeCount() };
-    Ok(u64::try_from(generation).unwrap_or_default())
+        let generation = unsafe { pasteboard.changeCount() };
+        Ok(u64::try_from(generation).unwrap_or_default())
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -209,8 +242,15 @@ fn encode_local_clipboard_files(
             .and_then(|name| name.to_str())
             .filter(|name| safe_clipboard_filename(name))
             .ok_or_else(|| "clipboard file has an unsafe or non-UTF-8 name".to_owned())?;
-        let bytes =
-            std::fs::read(path).map_err(|error| format!("clipboard file read failed: {error}"))?;
+        // Read at most one byte past the limit: any file can be on the
+        // clipboard, also one larger than memory or one still growing.
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| {
+                file.take(MAX_CLIPBOARD_FILE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|error| format!("clipboard file read failed: {error}"))?;
         if bytes.len() > MAX_CLIPBOARD_FILE_BYTES {
             return Err(format!(
                 "clipboard file exceeds {MAX_CLIPBOARD_FILE_BYTES} bytes"
@@ -544,6 +584,35 @@ fn bundled_remote_app_config() -> ClientResult<BundledRemoteAppConfig> {
     })
 }
 
+/// The endpoints to try, in order. The bundled token, pin and fallbacks belong
+/// to the bundled server: another `--url` gets none of them.
+fn connection_endpoints(
+    url: Option<String>,
+    token: Option<String>,
+    quic_cert_sha256: Option<String>,
+    bundled: &mut BundledRemoteAppConfig,
+) -> ClientResult<Vec<ConnectionEndpoint>> {
+    let bundled_url = bundled.url.take();
+    let mut endpoint = ConnectionEndpoint {
+        url: url
+            .or_else(|| bundled_url.clone())
+            .ok_or("--url is required (or install a bundle with Resources/remote-app.json)")?,
+        token,
+        quic_cert_sha256,
+    };
+    validate_connection_url(&endpoint.url)?;
+    if bundled_url.as_ref() != Some(&endpoint.url) {
+        return Ok(vec![endpoint]);
+    }
+    endpoint.token = endpoint.token.or(bundled.token.take());
+    endpoint.quic_cert_sha256 = endpoint
+        .quic_cert_sha256
+        .or(bundled.quic_cert_sha256.take());
+    let mut endpoints = vec![endpoint];
+    endpoints.append(&mut bundled.fallback_endpoints);
+    Ok(endpoints)
+}
+
 impl Arguments {
     fn parse() -> ClientResult<Self> {
         let values = std::env::args().skip(1).collect::<Vec<_>>();
@@ -569,17 +638,13 @@ impl Arguments {
                 .and_then(|index| values.get(index + 1))
                 .cloned()
         };
-        let bundled = bundled_remote_app_config()?;
-        let url = option("--url")
-            .or(bundled.url)
-            .ok_or("--url is required (or install a bundle with Resources/remote-app.json)")?;
-        validate_connection_url(&url)?;
-        let mut endpoints = vec![ConnectionEndpoint {
-            url,
-            token: option("--token").or(bundled.token),
-            quic_cert_sha256: option("--quic-cert-sha256").or(bundled.quic_cert_sha256),
-        }];
-        endpoints.extend(bundled.fallback_endpoints);
+        let mut bundled = bundled_remote_app_config()?;
+        let endpoints = connection_endpoints(
+            option("--url"),
+            option("--token"),
+            option("--quic-cert-sha256"),
+            &mut bundled,
+        )?;
         let max_fps = option("--max-fps")
             .map(|value| value.parse())
             .transpose()?
@@ -1177,7 +1242,80 @@ enum InputCommand {
     Close,
 }
 
-#[derive(Debug)]
+/// Commands waiting for the network thread. A person makes at most about fifty
+/// a second (typing, key repeat, clicks), so this is ten seconds of a link that
+/// takes nothing, which is when the session is given up and its input dropped.
+/// Interactive text is cut into commits of at most 64 KiB, so it also bounds
+/// memory.
+const INPUT_QUEUE_COMMANDS: usize = 512;
+
+/// Room kept in the input queue for one command.
+type InputPermit = OwnedPermit<InputCommand>;
+
+/// The UI thread's end of the input queue. It never waits: past the bound new
+/// input is refused. What ends something the remote side holds down (a key, a
+/// button) and the close must not be lost, so each has its room from the start.
+#[derive(Clone)]
+struct InputSender {
+    commands: Sender<InputCommand>,
+    /// The last command was refused: one stall is logged once.
+    refusing: Rc<Cell<bool>>,
+}
+
+fn input_channel() -> (InputSender, Receiver<InputCommand>) {
+    let (commands, receiver) = channel(INPUT_QUEUE_COMMANDS);
+    let sender = InputSender {
+        commands,
+        refusing: Rc::default(),
+    };
+    (sender, receiver)
+}
+
+impl InputSender {
+    /// Queues `command`, or refuses it when there is no room.
+    fn send(&self, command: InputCommand) -> bool {
+        self.accepted(self.commands.try_send(command).is_ok())
+    }
+
+    /// Queues all of `commands` or, when they do not fit, none.
+    fn send_all(&self, commands: Vec<InputCommand>) -> bool {
+        let room = self.commands.try_reserve_many(commands.len());
+        self.accepted(room.is_ok_and(|room| {
+            for (place, command) in room.zip(commands) {
+                place.send(command);
+            }
+            true
+        }))
+    }
+
+    /// Queues the start of something the remote side holds until its release,
+    /// and keeps the room for that release. Refused unless both fit.
+    fn send_press(&self, command: InputCommand) -> Option<InputPermit> {
+        let release = self.reserve();
+        let sent = release.is_some() && self.commands.try_send(command).is_ok();
+        self.accepted(sent);
+        release.filter(|_| sent)
+    }
+
+    fn reserve(&self) -> Option<InputPermit> {
+        self.commands.clone().try_reserve_owned().ok()
+    }
+
+    fn accepted(&self, accepted: bool) -> bool {
+        let refused = !accepted && !self.commands.is_closed();
+        if refused && !self.refusing.get() {
+            tracing::warn!(
+                target: "cua_spacesd_client::input",
+                queued = INPUT_QUEUE_COMMANDS,
+                "remote session is too far behind; dropping new input"
+            );
+        }
+        self.refusing.set(refused);
+        accepted
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ScrollCommand {
     x: u32,
     y: u32,
@@ -1294,6 +1432,9 @@ impl Viewport {
 
 const ADAPTATION_INTERVAL: Duration = Duration::from_millis(500);
 const RECOVERY_WINDOWS: u8 = 6;
+/// The unloaded round trip is the lowest of the last one to two of these, so
+/// a move to a slower network stops counting as congestion.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const MIN_ADAPTIVE_FPS: u16 = 15;
 const MIN_ADAPTIVE_DIMENSION: u32 = 640;
 const MIN_ADAPTIVE_BITRATE_KBPS: u32 = 500;
@@ -1314,11 +1455,19 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
 const REMOTE_RESIZE_SUPPRESSION: Duration = Duration::from_millis(750);
 const WINDOW_SIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONNECTION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Longest the server may take to answer one handshake step.
+const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same, once the server said a person has to approve the session.
+const HANDSHAKE_CONSENT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Largest remote window edge, in points, the local window is resized to.
+const MAX_REMOTE_WINDOW_POINTS: f64 = 65_536.0;
 const SESSION_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 const SESSION_VIDEO_IDLE_PROBE_AFTER: Duration = Duration::from_secs(5);
 const SESSION_VIDEO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(250);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(5);
+/// A session that ends sooner counts as a failed attempt.
+const STABLE_SESSION: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 struct ReconnectBackoff {
@@ -1334,8 +1483,20 @@ impl ReconnectBackoff {
             .min(RECONNECT_MAX_DELAY)
     }
 
-    fn reset(&mut self) {
-        self.failures = 0;
+    /// How long to wait before the next attempt, after a session that lasted
+    /// `session` (None: it never opened). The next endpoint is tried at once,
+    /// except after a whole `cycle` through them without a stable session: a
+    /// server that opens sessions only to end them must not be hammered.
+    fn delay_after(&mut self, session: Option<Duration>, cycle: bool, alternate: bool) -> Duration {
+        let stable = session.is_some_and(|lasted| lasted >= STABLE_SESSION);
+        if stable {
+            self.failures = 0;
+        }
+        if alternate && (stable || !cycle) {
+            Duration::ZERO
+        } else {
+            self.next_delay()
+        }
     }
 }
 
@@ -1406,6 +1567,8 @@ struct AdaptivePreferences {
     network_losses: u32,
     decode_us: u64,
     min_rtt: Option<Duration>,
+    previous_min_rtt: Option<Duration>,
+    min_rtt_started: Instant,
     latest_rtt: Option<Duration>,
     stable_windows: u8,
     congested_windows: u8,
@@ -1433,6 +1596,8 @@ impl AdaptivePreferences {
             network_losses: 0,
             decode_us: 0,
             min_rtt: None,
+            previous_min_rtt: None,
+            min_rtt_started: now,
             latest_rtt: None,
             stable_windows: 0,
             congested_windows: 0,
@@ -1451,7 +1616,7 @@ impl AdaptivePreferences {
         self.decode_us = self
             .decode_us
             .saturating_add(u64::try_from(decode.as_micros()).unwrap_or(u64::MAX));
-        self.observe_rtt(rtt);
+        self.observe_rtt(rtt, now);
         self.evaluate(now)
     }
 
@@ -1464,14 +1629,18 @@ impl AdaptivePreferences {
         self.network_losses = self
             .network_losses
             .saturating_add(u32::try_from(incomplete_frames).unwrap_or(u32::MAX));
-        self.observe_rtt(rtt);
+        self.observe_rtt(rtt, now);
         self.evaluate(now)
     }
 
-    fn observe_rtt(&mut self, rtt: Option<Duration>) {
+    fn observe_rtt(&mut self, rtt: Option<Duration>, now: Instant) {
         let Some(rtt) = rtt else {
             return;
         };
+        if now.saturating_duration_since(self.min_rtt_started) >= MIN_RTT_WINDOW {
+            self.previous_min_rtt = self.min_rtt.take();
+            self.min_rtt_started = now;
+        }
         self.latest_rtt = Some(rtt);
         self.min_rtt = Some(self.min_rtt.map_or(rtt, |minimum| minimum.min(rtt)));
     }
@@ -1491,7 +1660,7 @@ impl AdaptivePreferences {
                 .is_some_and(|decode| decode.saturating_mul(4) >= frame_budget_us * 3);
         let rtt_pressure = self
             .latest_rtt
-            .zip(self.min_rtt)
+            .zip(self.min_rtt.into_iter().chain(self.previous_min_rtt).min())
             .is_some_and(|(latest, minimum)| {
                 latest > minimum + Duration::from_millis(12).max(minimum / 3)
             });
@@ -1568,6 +1737,91 @@ impl AdaptivePreferences {
     }
 }
 
+/// Keys the remote side holds down, by the name sent for them. The release of
+/// a key can arrive under another name (Command-C with Command released
+/// first), or go to another application.
+#[derive(Clone, Default)]
+struct HeldKeys(Rc<RefCell<Vec<HeldKey>>>);
+
+struct HeldKey {
+    physical_key: PhysicalKey,
+    name: String,
+    release: InputPermit,
+}
+
+impl HeldKey {
+    fn release(self, modifiers: Vec<InputModifier>) {
+        let up = key_command(self.name, InputKeyState::Up, modifiers, false);
+        self.release.send(up);
+    }
+}
+
+fn key_command(
+    key: String,
+    state: InputKeyState,
+    modifiers: Vec<InputModifier>,
+    repeat: bool,
+) -> InputCommand {
+    InputCommand::Interactive(InteractiveInputEvent::Key {
+        key,
+        state,
+        modifiers,
+        repeat,
+    })
+}
+
+impl HeldKeys {
+    fn press(
+        &self,
+        sender: &InputSender,
+        physical_key: PhysicalKey,
+        name: String,
+        modifiers: Vec<InputModifier>,
+        repeat: bool,
+    ) {
+        let down = key_command(name.clone(), InputKeyState::Down, modifiers, repeat);
+        let mut held = self.0.borrow_mut();
+        // Caps Lock is a state, not a key that is held.
+        if name == "capslock" || held.iter().any(|key| key.physical_key == physical_key) {
+            sender.send(down);
+        } else if let Some(release) = sender.send_press(down) {
+            held.push(HeldKey {
+                physical_key,
+                name,
+                release,
+            });
+        }
+    }
+
+    /// Releases a key under the name it was pressed with, or `name` when its
+    /// press was not sent from here.
+    fn release(
+        &self,
+        sender: &InputSender,
+        physical_key: PhysicalKey,
+        name: Option<String>,
+        modifiers: Vec<InputModifier>,
+    ) {
+        let mut held = self.0.borrow_mut();
+        let index = held.iter().position(|key| key.physical_key == physical_key);
+        if let Some(index) = index {
+            held.remove(index).release(modifiers);
+        } else if let Some(name) = name {
+            sender.send(key_command(name, InputKeyState::Up, modifiers, false));
+        }
+    }
+
+    fn take(&self) -> Vec<HeldKey> {
+        self.0.take()
+    }
+}
+
+/// A button the remote side holds down.
+struct HeldButton {
+    button: MouseButton,
+    release: InputPermit,
+}
+
 struct AppState {
     frame: Option<NativeFrame>,
     frame_dirty: bool,
@@ -1576,7 +1830,9 @@ struct AppState {
     modifiers: ModifiersState,
     last_pointer_press: Option<PointerPress>,
     active_pointer_gesture: Option<PointerGesture>,
-    interactive_pressed_button: Option<MouseButton>,
+    /// Buttons the remote side holds down, latest last.
+    interactive_pressed_buttons: Vec<HeldButton>,
+    held_keys: HeldKeys,
     scroll_residual_x: f64,
     scroll_residual_y: f64,
     geometry_control: bool,
@@ -1601,7 +1857,8 @@ impl Default for AppState {
             modifiers: ModifiersState::empty(),
             last_pointer_press: None,
             active_pointer_gesture: None,
-            interactive_pressed_button: None,
+            interactive_pressed_buttons: Vec::new(),
+            held_keys: HeldKeys::default(),
             scroll_residual_x: 0.0,
             scroll_residual_y: 0.0,
             geometry_control: false,
@@ -1615,6 +1872,15 @@ impl Default for AppState {
             connection_phase: ConnectionPhase::Connecting,
             telemetry: None,
         }
+    }
+}
+
+impl AppState {
+    /// The button a drag is made with.
+    fn drag_button(&self) -> Option<MouseButton> {
+        self.interactive_pressed_buttons
+            .last()
+            .map(|held| held.button)
     }
 }
 
@@ -1676,10 +1942,11 @@ pub(super) fn run() -> ClientResult<()> {
     }
     let (ui_tx, ui_rx) = mpsc::channel();
     let latest_frame = Arc::new(Mutex::new(None));
-    let (input_tx, input_rx) = unbounded_channel();
+    let (input_tx, input_rx) = input_channel();
+    let mut close_permit = input_tx.reserve();
     let (pointer_move_tx, pointer_move_rx) = watch::channel(None);
     let (interactive_scroll_tx, interactive_scroll_rx) = interactive_scroll_channel();
-    let (scroll_tx, scroll_rx) = unbounded_channel();
+    let (scroll_tx, scroll_rx) = watch::channel(None);
     let interactive_input_enabled = Arc::new(AtomicBool::new(false));
     let telemetry = Arc::new(Mutex::new(LatencyTelemetry::new(Instant::now())));
     #[cfg(target_os = "macos")]
@@ -1690,6 +1957,9 @@ pub(super) fn run() -> ClientResult<()> {
     let shortcut_interactive_input = interactive_input_enabled.clone();
     #[cfg(target_os = "macos")]
     let shortcut_telemetry = telemetry.clone();
+    let mut state = AppState::default();
+    #[cfg(target_os = "macos")]
+    let shortcut_held_keys = state.held_keys.clone();
     #[cfg(target_os = "macos")]
     let monitored_scroll_events = native_scroll_events.clone();
     #[cfg(target_os = "macos")]
@@ -1711,6 +1981,7 @@ pub(super) fn run() -> ClientResult<()> {
             &shortcut_sender,
             event,
             shortcut_interactive_input.load(Ordering::Acquire),
+            &shortcut_held_keys,
         ) {
             telemetry_record_capture(&shortcut_telemetry, 1, false);
             std::ptr::null_mut()
@@ -1749,7 +2020,6 @@ pub(super) fn run() -> ClientResult<()> {
         },
     );
 
-    let mut state = AppState::default();
     event_loop.run(move |event, target| {
         #[cfg(target_os = "macos")]
         let _keep_shortcut_monitor_alive = &shortcut_monitor;
@@ -1770,7 +2040,9 @@ pub(super) fn run() -> ClientResult<()> {
             Event::WindowEvent { window_id, event } if window_id == window.id() => match event {
                 WindowEvent::CloseRequested => {
                     tracing::info!("client window close requested");
-                    let _ = input_tx.send(InputCommand::Close);
+                    if let Some(permit) = close_permit.take() {
+                        permit.send(InputCommand::Close);
+                    }
                     let totals = telemetry
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1803,17 +2075,24 @@ pub(super) fn run() -> ClientResult<()> {
                         send_latest_interactive_pointer(
                             &pointer_move_tx,
                             &state,
-                            state.interactive_pressed_button,
+                            state.drag_button(),
                         );
                     }
                 }
                 WindowEvent::CursorLeft { .. }
                     if interactive_input_enabled.load(Ordering::Acquire)
-                        && state.interactive_pressed_button.is_some() =>
+                        && !state.interactive_pressed_buttons.is_empty() =>
                 {
-                    let button = state.interactive_pressed_button.take();
                     pointer_move_tx.send_replace(None);
-                    send_interactive_pointer(&input_tx, &state, InputPointerPhase::Cancel, button);
+                    for held in std::mem::take(&mut state.interactive_pressed_buttons) {
+                        release_interactive_button(held, &state, InputPointerPhase::Cancel);
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    let held_keys = state.held_keys.take();
+                    if interactive_input_enabled.load(Ordering::Acquire) {
+                        release_interactive_keys(held_keys);
+                    }
                 }
                 WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
                 WindowEvent::MouseInput {
@@ -1887,6 +2166,7 @@ pub(super) fn run() -> ClientResult<()> {
                         send_interactive_keyboard(
                             &input_tx,
                             &state,
+                            event.physical_key,
                             &event.logical_key,
                             event.state,
                             event.repeat,
@@ -1960,10 +2240,10 @@ struct NetworkContext {
 }
 
 struct NetworkReceivers {
-    input_rx: UnboundedReceiver<InputCommand>,
+    input_rx: Receiver<InputCommand>,
     pointer_move_rx: watch::Receiver<Option<InteractiveInputEvent>>,
     interactive_scroll_rx: InteractiveScrollReceiver,
-    scroll_rx: UnboundedReceiver<ScrollCommand>,
+    scroll_rx: watch::Receiver<Option<ScrollCommand>>,
 }
 
 fn spawn_network(arguments: Arguments, context: NetworkContext, receivers: NetworkReceivers) {
@@ -1999,10 +2279,10 @@ fn discard_stale_session_input(receivers: &mut NetworkReceivers) -> bool {
 }
 
 fn discard_stale_session_input_parts(
-    input_rx: &mut UnboundedReceiver<InputCommand>,
+    input_rx: &mut Receiver<InputCommand>,
     pointer_move_rx: &mut watch::Receiver<Option<InteractiveInputEvent>>,
     interactive_scroll_rx: &mut InteractiveScrollReceiver,
-    scroll_rx: &mut UnboundedReceiver<ScrollCommand>,
+    scroll_rx: &mut watch::Receiver<Option<ScrollCommand>>,
 ) -> bool {
     let mut close_requested = false;
     let mut discarded_commands = 0_usize;
@@ -2015,17 +2295,14 @@ fn discard_stale_session_input_parts(
     while interactive_scroll_rx.try_recv().is_some() {
         discarded_scroll_events = discarded_scroll_events.saturating_add(1);
     }
-    let mut discarded_compatibility_scrolls = 0_usize;
-    while scroll_rx.try_recv().is_ok() {
-        discarded_compatibility_scrolls = discarded_compatibility_scrolls.saturating_add(1);
-    }
-    if discarded_commands > 0 || discarded_scroll_events > 0 || discarded_compatibility_scrolls > 0
-    {
+    let discarded_compatibility_scroll = scroll_rx.has_changed().unwrap_or(false);
+    scroll_rx.mark_unchanged();
+    if discarded_commands > 0 || discarded_scroll_events > 0 || discarded_compatibility_scroll {
         tracing::debug!(
             target: "cua_spacesd_client::input",
             discarded_commands,
             discarded_scroll_events,
-            discarded_compatibility_scrolls,
+            discarded_compatibility_scroll,
             close_requested,
             "discarded input queued for a disconnected session"
         );
@@ -2055,7 +2332,7 @@ fn publish_frame(
 
 async fn next_input_command(
     deferred: &mut Option<InputCommand>,
-    input_rx: &mut UnboundedReceiver<InputCommand>,
+    input_rx: &mut Receiver<InputCommand>,
     pointer_move_rx: &mut watch::Receiver<Option<InteractiveInputEvent>>,
     interactive_scroll_rx: &mut InteractiveScrollReceiver,
     allow_continuous_input: bool,
@@ -2108,7 +2385,7 @@ async fn network_main(
         context
             .interactive_input_enabled
             .store(false, Ordering::Release);
-        let mut established = false;
+        let mut established = None;
         let endpoint = &arguments.endpoints[endpoint_index];
         let failed_transport = endpoint.url.split(':').next().unwrap_or("unknown");
         match network_session(
@@ -2131,19 +2408,12 @@ async fn network_main(
                     tracing::info!("client closed while remote transport was unavailable");
                     return Ok(());
                 }
-                if established {
-                    backoff.reset();
-                }
                 endpoint_index = (endpoint_index + 1) % arguments.endpoints.len();
                 let completed_endpoint_cycle = endpoint_index == 0;
                 let has_alternate_endpoint = arguments.endpoints.len() > 1;
-                let try_alternate_immediately =
-                    has_alternate_endpoint && (!completed_endpoint_cycle || established);
-                let delay = if try_alternate_immediately {
-                    Duration::ZERO
-                } else {
-                    backoff.next_delay()
-                };
+                let session = established.map(|opened: Instant| opened.elapsed());
+                let delay =
+                    backoff.delay_after(session, completed_endpoint_cycle, has_alternate_endpoint);
                 let next_transport = arguments.endpoints[endpoint_index]
                     .url
                     .split(':')
@@ -2154,12 +2424,12 @@ async fn network_main(
                     %error,
                     reconnect_attempt,
                     reconnect_delay_ms = delay.as_millis(),
-                    established,
+                    established = session.is_some(),
                     failed_transport,
                     next_transport,
                     "remote transport interrupted; reconnecting"
                 );
-                let message = if try_alternate_immediately {
+                let message = if delay.is_zero() {
                     format!("connection lost; trying alternate {next_transport} path")
                 } else {
                     format!(
@@ -2181,7 +2451,7 @@ async fn network_session(
     endpoint: &ConnectionEndpoint,
     context: &NetworkContext,
     receivers: &mut NetworkReceivers,
-    established: &mut bool,
+    established: &mut Option<Instant>,
 ) -> ClientResult<()> {
     let NetworkContext {
         proxy,
@@ -2324,7 +2594,7 @@ async fn network_session(
         .iter()
         .any(|capability| capability == "input.interactive.v1");
     interactive_input_enabled.store(supports_interactive_input, Ordering::Release);
-    *established = true;
+    *established = Some(Instant::now());
     tracing::info!(
         session_id = ?session_id,
         supports_interactive_input,
@@ -2536,15 +2806,15 @@ async fn network_session(
                     }
                 }
             }
-            command = scroll_rx.recv(), if pending_actions.len() < MAX_IN_FLIGHT_ACTIONS => {
-                let Some(command) = command else {
+            changed = scroll_rx.changed(), if pending_actions.len() < MAX_IN_FLIGHT_ACTIONS => {
+                // Compatibility scroll actions are slow automation calls. A
+                // waiting delta is a stale velocity sample, not work that must
+                // be replayed, so the lane holds only the newest sample and
+                // never adds older force values to it.
+                let command = scroll_rx.borrow_and_update().clone();
+                let Some(command) = command.filter(|_| changed.is_ok()) else {
                     continue;
                 };
-                // Compatibility scroll actions are slow automation calls. A
-                // queued delta is a stale velocity sample, not work that must
-                // be replayed, so always keep the newest sample without adding
-                // older force values to it.
-                let command = latest_scroll_command(command, scroll_rx);
                 let ScrollCommand { x, y, direction, amount, basis } = command;
                 action_counter = action_counter.saturating_add(1);
                 let (tool, arguments, basis) = if supports_scroll {
@@ -2586,7 +2856,7 @@ async fn network_session(
                 telemetry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_input_sent(1, 1, pending_actions.len(), scroll_rx.len(), true);
+                    .record_input_sent(1, 1, pending_actions.len(), 0, true);
             }
             _ = clipboard_tick.tick(), if supports_clipboard || supports_file_clipboard => {
                 match local_clipboard_snapshot() {
@@ -3027,7 +3297,6 @@ async fn network_session(
                                     remote_clipboard_generation = Some(generation);
                                     if let Some(files) = files {
                                         let file_count = files.len();
-                                        let total_bytes = files.iter().map(|file| file.byte_len).sum::<u64>();
                                         let materialized = if byte_len == packet_payload.len() as u64 {
                                             materialize_local_clipboard_files(
                                                 &files,
@@ -3047,7 +3316,7 @@ async fn network_session(
                                                     generation,
                                                     local_generation,
                                                     file_count,
-                                                    total_bytes,
+                                                    total_bytes = byte_len,
                                                     "applied host file clipboard update"
                                                 );
                                             }
@@ -3154,8 +3423,14 @@ async fn wait_for_control(
     transport: &mut ClientTransport,
     predicate: impl Fn(&ServerMessage) -> bool,
 ) -> ClientResult<ServerMessage> {
+    let mut deadline = tokio::time::Instant::now() + HANDSHAKE_STEP_TIMEOUT;
     loop {
-        let message = next_server(transport).await?;
+        let message = tokio::time::timeout_at(deadline, next_server(transport))
+            .await
+            .map_err(|_| "the server did not answer the handshake in time")??;
+        if matches!(message, ServerMessage::ConsentRequired { .. }) {
+            deadline = tokio::time::Instant::now() + HANDSHAKE_CONSENT_TIMEOUT;
+        }
         if predicate(&message) {
             return Ok(message);
         }
@@ -3241,6 +3516,9 @@ fn drain_ui_events(
                 geometry_control,
             } => {
                 reset_local_input_state(state);
+                // A new session holds nothing down. One that is only
+                // suspended still needs the release.
+                state.interactive_pressed_buttons.clear();
                 state.status = "Waiting for remote video".into();
                 state.connection_phase = ConnectionPhase::WaitingForVideo;
                 state.title.clone_from(&title);
@@ -3324,7 +3602,6 @@ fn drain_ui_events(
 fn reset_local_input_state(state: &mut AppState) {
     state.last_pointer_press = None;
     state.active_pointer_gesture = None;
-    state.interactive_pressed_button = None;
     state.scroll_residual_x = 0.0;
     state.scroll_residual_y = 0.0;
 }
@@ -3416,19 +3693,28 @@ fn observe_local_window_size(
     handle_local_resize(window, state, size, now);
 }
 
-fn flush_pending_resize(
-    sender: &UnboundedSender<InputCommand>,
-    state: &mut AppState,
-    now: Instant,
-) {
+fn flush_pending_resize(sender: &InputSender, state: &mut AppState, now: Instant) {
     let Some(pending) = state
         .pending_resize
         .filter(|pending| pending.deadline <= now)
     else {
         return;
     };
-    state.pending_resize = None;
     let revision = state.next_resize_revision;
+    let sent = sender.send(InputCommand::Resize {
+        revision,
+        width_points: pending.width_points,
+        height_points: pending.height_points,
+    });
+    if !sent {
+        // The remote window still has to get this size: try again shortly.
+        state.pending_resize = Some(PendingResize {
+            deadline: now + RESIZE_DEBOUNCE,
+            ..pending
+        });
+        return;
+    }
+    state.pending_resize = None;
     state.next_resize_revision = state.next_resize_revision.saturating_add(1);
     tracing::debug!(
         target: "cua_spacesd_client::geometry",
@@ -3437,11 +3723,6 @@ fn flush_pending_resize(
         height_points = pending.height_points,
         "queued debounced host window resize"
     );
-    let _ = sender.send(InputCommand::Resize {
-        revision,
-        width_points: pending.width_points,
-        height_points: pending.height_points,
-    });
 }
 
 fn physical_sizes_near(left: PhysicalSize<u32>, right: PhysicalSize<u32>) -> bool {
@@ -3456,10 +3737,10 @@ fn remote_logical_size(geometry: &SurfaceGeometry) -> Option<LogicalSize<f64>> {
     {
         return None;
     }
-    Some(LogicalSize::new(
-        f64::from(geometry.width_px) / geometry.scale_factor,
-        f64::from(geometry.height_px) / geometry.scale_factor,
-    ))
+    let width = f64::from(geometry.width_px) / geometry.scale_factor;
+    let height = f64::from(geometry.height_px) / geometry.scale_factor;
+    (width <= MAX_REMOTE_WINDOW_POINTS && height <= MAX_REMOTE_WINDOW_POINTS)
+        .then(|| LogicalSize::new(width, height))
 }
 
 fn draw(
@@ -3543,8 +3824,34 @@ fn current_frame_point(state: &AppState) -> Option<(u32, u32)> {
 }
 
 fn current_normalized_frame_point(state: &AppState) -> Option<(f64, f64)> {
+    normalized_frame_point(state, state.cursor?)
+}
+
+/// [`current_normalized_frame_point`], or the picture's closest point to a
+/// cursor outside it.
+fn nearest_normalized_frame_point(state: &AppState) -> Option<(f64, f64)> {
+    let viewport = state.viewport?;
+    let cursor = state.cursor?;
+    let nearest = |value: f64, start: u32, length: u32| {
+        value.clamp(
+            f64::from(start),
+            f64::from(start + length.saturating_sub(1)),
+        )
+    };
+    normalized_frame_point(
+        state,
+        PhysicalPosition::new(
+            nearest(cursor.x, viewport.left, viewport.width),
+            nearest(cursor.y, viewport.top, viewport.height),
+        ),
+    )
+}
+
+fn normalized_frame_point(state: &AppState, position: PhysicalPosition<f64>) -> Option<(f64, f64)> {
     let frame = state.frame.as_ref()?;
-    let (x, y) = current_frame_point(state)?;
+    let (x, y) = state
+        .viewport?
+        .frame_point(position, frame.width_px, frame.height_px)?;
     Some((
         f64::from(x) / f64::from(frame.width_px.max(1)),
         f64::from(y) / f64::from(frame.height_px.max(1)),
@@ -3657,9 +3964,10 @@ fn modifiers_state_from_appkit_flags(flags: NSEventModifierFlags) -> ModifiersSt
 
 #[cfg(target_os = "macos")]
 fn send_appkit_command_shortcut(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     event: &NSEvent,
     interactive: bool,
+    held_keys: &HeldKeys,
 ) -> bool {
     // SAFETY: This is called synchronously by the local NSEvent monitor while
     // AppKit owns and dispatches `event` on the main thread.
@@ -3686,25 +3994,21 @@ fn send_appkit_command_shortcut(
         let modifiers = input_modifiers(modifier_state);
         // SAFETY: Immutable event metadata is valid for the monitor callback.
         let event_type = unsafe { event.r#type() };
-        let state = if event_type == NSEventType::KeyUp {
-            InputKeyState::Up
-        } else {
-            InputKeyState::Down
-        };
         let repeat = unsafe { event.isARepeat() };
-        let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
-            key,
-            state,
-            modifiers,
-            repeat,
-        }));
+        // SAFETY: As above.
+        let physical_key = PhysicalKey::from_scancode(u32::from(unsafe { event.keyCode() }));
+        if event_type == NSEventType::KeyUp {
+            held_keys.release(sender, physical_key, Some(key), modifiers);
+        } else {
+            held_keys.press(sender, physical_key, key, modifiers, repeat);
+        }
     } else {
         // Legacy automation already emits a complete press on key-down.
         if unsafe { event.r#type() } == NSEventType::KeyUp {
             return false;
         }
         let modifiers = modifier_names(modifier_state);
-        let _ = sender.send(InputCommand::Action {
+        sender.send(InputCommand::Action {
             tool: "press_key",
             arguments: serde_json::json!({"key": key, "modifiers": modifiers}),
             basis: ActionBasis::None,
@@ -3802,7 +4106,7 @@ fn accept_pointer_press(
 }
 
 fn handle_interactive_pointer_input(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     state: &mut AppState,
     element_state: ElementState,
     button: MouseButton,
@@ -3817,13 +4121,30 @@ fn handle_interactive_pointer_input(
         if !accept_pointer_press(&mut state.last_pointer_press, button, point, Instant::now()) {
             return;
         }
-        state.interactive_pressed_button = Some(button);
-        send_interactive_pointer(sender, state, InputPointerPhase::Down, Some(button));
-    } else {
-        send_interactive_pointer(sender, state, InputPointerPhase::Up, Some(button));
-        if state.interactive_pressed_button == Some(button) {
-            state.interactive_pressed_button = None;
-        }
+        let down = interactive_pointer_edge(state, InputPointerPhase::Down, Some(button));
+        let Some(release) = down.and_then(|down| sender.send_press(down)) else {
+            return;
+        };
+        state
+            .interactive_pressed_buttons
+            .retain(|held| held.button != button);
+        state
+            .interactive_pressed_buttons
+            .push(HeldButton { button, release });
+    } else if let Some(index) = state
+        .interactive_pressed_buttons
+        .iter()
+        .position(|held| held.button == button)
+    {
+        let held = state.interactive_pressed_buttons.remove(index);
+        release_interactive_button(held, state, InputPointerPhase::Up);
+    }
+}
+
+/// Ends a press with `phase` (up or cancel).
+fn release_interactive_button(held: HeldButton, state: &AppState, phase: InputPointerPhase) {
+    if let Some(edge) = interactive_pointer_edge(state, phase, Some(held.button)) {
+        held.release.send(edge);
     }
 }
 
@@ -3836,15 +4157,12 @@ fn input_key_kind(key: &Key) -> &'static str {
     }
 }
 
-fn send_interactive_pointer(
-    sender: &UnboundedSender<InputCommand>,
+fn interactive_pointer_edge(
     state: &AppState,
     phase: InputPointerPhase,
     button: Option<MouseButton>,
-) {
-    let Some(event) = interactive_pointer_event(state, phase, button) else {
-        return;
-    };
+) -> Option<InputCommand> {
+    let event = interactive_pointer_event(state, phase, button)?;
     if let InteractiveInputEvent::Pointer {
         button,
         x_normalized,
@@ -3858,10 +4176,10 @@ fn send_interactive_pointer(
             ?button,
             x_normalized,
             y_normalized,
-            "queued client pointer edge"
+            "client pointer edge"
         );
     }
-    let _ = sender.send(InputCommand::Interactive(event));
+    Some(InputCommand::Interactive(event))
 }
 
 fn send_latest_interactive_pointer(
@@ -3879,7 +4197,13 @@ fn interactive_pointer_event(
     phase: InputPointerPhase,
     button: Option<MouseButton>,
 ) -> Option<InteractiveInputEvent> {
-    let (x_normalized, y_normalized) = current_normalized_frame_point(state)?;
+    // A drag goes on outside the picture. Its end must always reach the remote
+    // side, which otherwise keeps the button pressed.
+    let (x_normalized, y_normalized) = if button.is_some() && phase != InputPointerPhase::Down {
+        nearest_normalized_frame_point(state)?
+    } else {
+        current_normalized_frame_point(state)?
+    };
     let button = match button {
         Some(button) => Some(input_pointer_button(button)?),
         None => None,
@@ -3903,7 +4227,7 @@ fn input_pointer_button(button: MouseButton) -> Option<InputPointerButton> {
 }
 
 fn handle_pointer_input(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     state: &mut AppState,
     element_state: ElementState,
     button: MouseButton,
@@ -3940,11 +4264,7 @@ fn begin_pointer_gesture(state: &mut AppState, button: MouseButton) {
     });
 }
 
-fn finish_pointer_gesture(
-    sender: &UnboundedSender<InputCommand>,
-    state: &mut AppState,
-    button: MouseButton,
-) {
+fn finish_pointer_gesture(sender: &InputSender, state: &mut AppState, button: MouseButton) {
     let Some(gesture) = state.active_pointer_gesture.take() else {
         return;
     };
@@ -3973,7 +4293,7 @@ fn finish_pointer_gesture(
     let duration_ms = (distance * 0.8).round().clamp(60.0, 300.0) as u64;
     let steps = (distance / 8.0).ceil().clamp(4.0, 32.0) as u64;
     let modifiers = modifier_names(state.modifiers);
-    let _ = sender.send(InputCommand::Action {
+    sender.send(InputCommand::Action {
         tool: "drag",
         arguments: serde_json::json!({
             "from_x": gesture.start.0,
@@ -3989,7 +4309,7 @@ fn finish_pointer_gesture(
     });
 }
 
-fn send_click(sender: &UnboundedSender<InputCommand>, state: &mut AppState, button: MouseButton) {
+fn send_click(sender: &InputSender, state: &mut AppState, button: MouseButton) {
     let Some(point) = current_frame_point(state) else {
         return;
     };
@@ -4003,7 +4323,7 @@ fn send_click(sender: &UnboundedSender<InputCommand>, state: &mut AppState, butt
 }
 
 fn send_click_at(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     (x, y): (u32, u32),
     button: MouseButton,
     basis: ActionBasis,
@@ -4014,7 +4334,7 @@ fn send_click_at(
         MouseButton::Middle => "middle",
         _ => return,
     };
-    let _ = sender.send(InputCommand::Action {
+    sender.send(InputCommand::Action {
         tool: "click",
         arguments: serde_json::json!({"x": x, "y": y, "button": button, "count": 1}),
         basis,
@@ -4072,7 +4392,7 @@ fn send_interactive_scroll(
 }
 
 fn send_scroll(
-    sender: &UnboundedSender<ScrollCommand>,
+    sender: &watch::Sender<Option<ScrollCommand>>,
     state: &mut AppState,
     delta: MouseScrollDelta,
 ) {
@@ -4108,13 +4428,13 @@ fn send_scroll(
         return;
     }
     *residual -= residual.signum() * f64::from(amount);
-    let _ = sender.send(ScrollCommand {
+    sender.send_replace(Some(ScrollCommand {
         x,
         y,
         direction,
         amount: amount.min(MAX_SCROLL_BATCH),
         basis,
-    });
+    }));
 }
 
 fn modifier_names(modifiers: ModifiersState) -> Vec<&'static str> {
@@ -4159,7 +4479,7 @@ fn native_super_modifier_name() -> &'static str {
     }
 }
 
-fn send_key(sender: &UnboundedSender<InputCommand>, state: &AppState, key: &Key) -> bool {
+fn send_key(sender: &InputSender, state: &AppState, key: &Key) -> bool {
     let modifiers = modifier_names(state.modifiers);
     let key_name = match key {
         Key::Named(NamedKey::Enter) => Some("enter"),
@@ -4183,7 +4503,7 @@ fn send_key(sender: &UnboundedSender<InputCommand>, state: &AppState, key: &Key)
     let Some(key) = key_name else {
         return false;
     };
-    let _ = sender.send(InputCommand::Action {
+    sender.send(InputCommand::Action {
         tool: "press_key",
         arguments: serde_json::json!({"key": key, "modifiers": modifiers}),
         basis: ActionBasis::None,
@@ -4192,8 +4512,9 @@ fn send_key(sender: &UnboundedSender<InputCommand>, state: &AppState, key: &Key)
 }
 
 fn send_interactive_keyboard(
-    sender: &UnboundedSender<InputCommand>,
+    sender: &InputSender,
     state: &AppState,
+    physical_key: PhysicalKey,
     key: &Key,
     element_state: ElementState,
     repeat: bool,
@@ -4235,11 +4556,9 @@ fn send_interactive_keyboard(
         }
         _ => None,
     };
-    if let Some(key_name) = key_name {
-        let key_state = match element_state {
-            ElementState::Pressed => InputKeyState::Down,
-            ElementState::Released => InputKeyState::Up,
-        };
+    let key_name = key_name.map(str::to_lowercase);
+    let modifiers = input_modifiers(state.modifiers);
+    if key_name.is_some() {
         tracing::debug!(
             target: "cua_spacesd_client::input",
             key_kind = if matches!(key, Key::Character(_)) {
@@ -4247,25 +4566,37 @@ fn send_interactive_keyboard(
             } else {
                 "named"
             },
-            ?key_state,
+            ?element_state,
             repeat,
-            modifier_count = input_modifiers(state.modifiers).len(),
-            "queued client key event"
+            modifier_count = modifiers.len(),
+            "client key event"
         );
-        let _ = sender.send(InputCommand::Interactive(InteractiveInputEvent::Key {
-            key: key_name.to_lowercase(),
-            state: key_state,
-            modifiers: input_modifiers(state.modifiers),
-            repeat,
-        }));
-    } else if element_state == ElementState::Pressed {
-        if let Some(text) = text {
-            send_interactive_text(sender, text);
+    }
+    match (element_state, key_name) {
+        (ElementState::Pressed, Some(name)) => {
+            let held_keys = &state.held_keys;
+            held_keys.press(sender, physical_key, name, modifiers, repeat);
+        }
+        (ElementState::Pressed, None) => {
+            if let Some(text) = text {
+                send_interactive_text(sender, text);
+            }
+        }
+        (ElementState::Released, name) => {
+            let held_keys = &state.held_keys;
+            held_keys.release(sender, physical_key, name, modifiers);
         }
     }
 }
 
-fn send_interactive_text(sender: &UnboundedSender<InputCommand>, text: &str) {
+/// Releases keys whose own release goes to the application that took focus.
+fn release_interactive_keys(keys: Vec<HeldKey>) {
+    for key in keys {
+        key.release(Vec::new());
+    }
+}
+
+fn send_interactive_text(sender: &InputSender, text: &str) {
     if text.is_empty() || text.chars().all(char::is_control) {
         return;
     }
@@ -4273,11 +4604,11 @@ fn send_interactive_text(sender: &UnboundedSender<InputCommand>, text: &str) {
         target: "cua_spacesd_client::input",
         text_bytes = text.len(),
         text_chars = text.chars().count(),
-        "queued client text commit"
+        "client text commit"
     );
-    let _ = sender.send(InputCommand::Interactive(
-        InteractiveInputEvent::TextCommit { text: text.into() },
-    ));
+    // Half a text would be worse than none.
+    let commits = InteractiveInputEvent::text_commits(text);
+    sender.send_all(commits.into_iter().map(InputCommand::Interactive).collect());
 }
 
 fn interactive_event_summary(events: &[InteractiveInputEvent]) -> String {
@@ -4303,16 +4634,16 @@ fn interactive_event_summary(events: &[InteractiveInputEvent]) -> String {
     )
 }
 
-fn send_text(sender: &UnboundedSender<InputCommand>, text: &str) {
+fn send_text(sender: &InputSender, text: &str) {
     if text.is_empty() || text.chars().all(char::is_control) {
         return;
     }
-    let _ = sender.send(InputCommand::Text(text.into()));
+    sender.send(InputCommand::Text(text.into()));
 }
 
 fn coalesce_text_input(
     mut text: String,
-    receiver: &mut UnboundedReceiver<InputCommand>,
+    receiver: &mut Receiver<InputCommand>,
     deferred: &mut Option<InputCommand>,
 ) -> String {
     while let Ok(next) = receiver.try_recv() {
@@ -4327,25 +4658,21 @@ fn coalesce_text_input(
     text
 }
 
-fn latest_scroll_command(
-    mut command: ScrollCommand,
-    receiver: &mut UnboundedReceiver<ScrollCommand>,
-) -> ScrollCommand {
-    while let Ok(next) = receiver.try_recv() {
-        command = next;
-    }
-    command
-}
-
 fn coalesce_interactive_input(
     first: InteractiveInputEvent,
-    receiver: &mut UnboundedReceiver<InputCommand>,
+    receiver: &mut Receiver<InputCommand>,
     deferred: &mut Option<InputCommand>,
 ) -> Vec<InteractiveInputEvent> {
+    let mut text_bytes = first.text_bytes();
     let mut events = vec![first];
     while let Ok(next) = receiver.try_recv() {
         match next {
             InputCommand::Interactive(event) => {
+                text_bytes += event.text_bytes();
+                if text_bytes > MAX_INTERACTIVE_INPUT_TEXT_BYTES {
+                    *deferred = Some(InputCommand::Interactive(event));
+                    break;
+                }
                 if coalesce_latest_interactive_sample(&mut events, event.clone()) {
                     continue;
                 }
@@ -4445,8 +4772,66 @@ fn replaceable_scroll_sample(phase: InputGesturePhase, momentum_phase: InputGest
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use winit::keyboard::KeyCode;
+
+    /// A transport whose server upgrades the socket and then does nothing.
+    pub(super) async fn silent_websocket() -> ClientTransport {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        ClientTransport::connect(&url, None, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_fails_the_handshake() {
+        let mut transport = silent_websocket().await;
+        tokio::time::pause();
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            wait_for_control(&mut transport, |message| {
+                matches!(message, ServerMessage::Authenticated)
+            }),
+        )
+        .await
+        .expect("the handshake must end so the viewer can reconnect")
+        .unwrap_err();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn oversized_clipboard_file_is_refused_without_reading_it() {
+        let path =
+            std::env::temp_dir().join(format!("cua-viewer-oversized-{}", std::process::id()));
+        // Sparse, so it takes no disk space; reading it would need 64 TiB.
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1 << 46)
+            .unwrap();
+        let result = encode_local_clipboard_files(std::slice::from_ref(&path));
+        std::fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn unusable_remote_geometry_is_ignored() {
+        for (width_px, scale_factor) in [(1280, f64::MIN_POSITIVE), (u32::MAX, 1.0)] {
+            assert_eq!(
+                remote_logical_size(&SurfaceGeometry {
+                    width_px,
+                    height_px: 640,
+                    scale_factor,
+                }),
+                None
+            );
+        }
+    }
 
     #[test]
     fn parses_fallback_connection_endpoint() {
@@ -4461,6 +4846,40 @@ mod tests {
         assert_eq!(
             endpoint.quic_cert_sha256.as_deref(),
             Some("unused-for-websocket")
+        );
+    }
+
+    #[test]
+    fn bundled_credentials_are_not_sent_to_another_server() {
+        let bundled = || BundledRemoteAppConfig {
+            url: Some("wss://bundled.example".into()),
+            token: Some("secret".into()),
+            quic_cert_sha256: Some("pin".into()),
+            fallback_endpoints: vec![ConnectionEndpoint {
+                url: "quic://bundled.example:1".into(),
+                token: Some("secret".into()),
+                quic_cert_sha256: Some("pin".into()),
+            }],
+            ..BundledRemoteAppConfig::default()
+        };
+        let own = connection_endpoints(None, None, None, &mut bundled()).unwrap();
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[0].token.as_deref(), Some("secret"));
+        assert_eq!(own[0].quic_cert_sha256.as_deref(), Some("pin"));
+        let other = connection_endpoints(
+            Some("ws://other.example".into()),
+            None,
+            None,
+            &mut bundled(),
+        )
+        .unwrap();
+        assert!(
+            other
+                == [ConnectionEndpoint {
+                    url: "ws://other.example".into(),
+                    token: None,
+                    quic_cert_sha256: None,
+                }]
         );
     }
 
@@ -4489,8 +4908,132 @@ mod tests {
         assert_eq!(backoff.next_delay(), Duration::from_secs(4));
         assert_eq!(backoff.next_delay(), RECONNECT_MAX_DELAY);
         assert_eq!(backoff.next_delay(), RECONNECT_MAX_DELAY);
-        backoff.reset();
-        assert_eq!(backoff.next_delay(), RECONNECT_INITIAL_DELAY);
+        assert_eq!(
+            backoff.delay_after(Some(STABLE_SESSION), true, false),
+            RECONNECT_INITIAL_DELAY
+        );
+    }
+
+    #[test]
+    fn a_server_that_ends_each_session_at_once_is_not_hammered() {
+        let mut backoff = ReconnectBackoff::default();
+        let short = Some(Duration::from_millis(5));
+        let waits: Vec<_> = (1..=6)
+            .map(|attempt| backoff.delay_after(short, attempt % 2 == 0, true))
+            .collect();
+        assert_eq!(
+            waits.iter().map(Duration::as_millis).collect::<Vec<_>>(),
+            [0, 250, 0, 500, 0, 1_000]
+        );
+        // After a session that worked, the other endpoint is tried at once.
+        let stable = Some(STABLE_SESSION);
+        assert_eq!(backoff.delay_after(stable, true, true), Duration::ZERO);
+    }
+
+    /// Answers the pasteboard messages the viewer sends, so these tests need no
+    /// desktop session and never touch the person's clipboard.
+    #[cfg(target_os = "macos")]
+    mod fake_pasteboard {
+        use super::*;
+        use objc2_v5::rc::Allocated;
+        use objc2_v5::{
+            declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass,
+        };
+
+        pub struct Contents {
+            pub files: Retained<NSArray<NSObject>>,
+            pub text: Retained<NSString>,
+        }
+
+        declare_class!(
+            pub struct FakePasteboard;
+
+            // SAFETY: NSObject has no subclassing requirements, and the class
+            // does not implement Drop.
+            unsafe impl ClassType for FakePasteboard {
+                type Super = NSObject;
+                type Mutability = mutability::InteriorMutable;
+                const NAME: &'static str = "CuaViewerFakePasteboard";
+            }
+
+            impl DeclaredClass for FakePasteboard {
+                type Ivars = Contents;
+            }
+
+            unsafe impl FakePasteboard {
+                #[method(changeCount)]
+                fn change_count(&self) -> isize {
+                    7
+                }
+
+                #[method(pasteboardItems)]
+                fn items(&self) -> *mut NSObject {
+                    std::ptr::null_mut()
+                }
+
+                #[method(propertyListForType:)]
+                fn property_list(&self, _type: &NSString) -> *const NSObject {
+                    Retained::as_ptr(&self.ivars().files).cast()
+                }
+
+                /// Owned by the autorelease pool, as the system's copies are.
+                #[method(stringForType:)]
+                fn string(&self, _type: &NSString) -> *mut NSString {
+                    let text = Retained::into_raw(self.ivars().text.clone());
+                    // SAFETY: This gives the reference `into_raw` returned to the pool.
+                    unsafe { msg_send![text, autorelease] }
+                }
+            }
+        );
+
+        impl FakePasteboard {
+            pub fn new(files: Vec<Retained<NSObject>>) -> Retained<Self> {
+                let this: Allocated<Self> = Self::alloc();
+                let this = this.set_ivars(Contents {
+                    files: NSArray::from_vec(files),
+                    text: NSString::from_str(&"x".repeat(4096)),
+                });
+                // SAFETY: NSObject's initializer.
+                unsafe { msg_send_id![super(this), init] }
+            }
+
+            pub fn as_pasteboard(&self) -> &NSPasteboard {
+                // SAFETY: NSPasteboard is an opaque message receiver, and this
+                // class answers every message the code under test sends.
+                unsafe { &*(self as *const Self).cast() }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_list_with_other_things_in_it_yields_only_its_paths() {
+        // SAFETY: Both are NSObjects.
+        let not_a_path: Retained<NSObject> = unsafe { Retained::cast(NSArray::<NSString>::new()) };
+        let path: Retained<NSObject> = unsafe { Retained::cast(NSString::from_str("/tmp/a.txt")) };
+        let pasteboard = fake_pasteboard::FakePasteboard::new(vec![not_a_path, path]);
+        assert_eq!(
+            pasteboard_file_paths(pasteboard.as_pasteboard()),
+            (7, vec![PathBuf::from("/tmp/a.txt")])
+        );
+    }
+
+    /// A test's thread has no autorelease pool of its own, like the network thread.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn polling_the_clipboard_does_not_keep_every_copy() {
+        use objc2_v5::DeclaredClass as _;
+        let pasteboard = fake_pasteboard::FakePasteboard::new(Vec::new());
+        let held = || -> usize {
+            // SAFETY: Reads the count of a string the pasteboard owns.
+            unsafe { objc2_v5::msg_send![&pasteboard.ivars().text, retainCount] }
+        };
+        let before = held();
+        for _ in 0..3 {
+            let (_, text) = pasteboard_text(pasteboard.as_pasteboard());
+            assert_eq!(text.map(|text| text.len()), Some(4096));
+        }
+        assert_eq!(held(), before, "reads kept references to the text");
     }
 
     #[test]
@@ -4558,12 +5101,12 @@ mod tests {
 
     #[test]
     fn reconnect_discards_stale_session_input_and_preserves_close_intent() {
-        let (input_tx, input_rx) = unbounded_channel();
+        let (input_tx, input_rx) = input_channel();
         let (pointer_move_tx, pointer_move_rx) = watch::channel(None);
         let (interactive_scroll_tx, interactive_scroll_rx) = interactive_scroll_channel();
-        let (scroll_tx, scroll_rx) = unbounded_channel();
-        input_tx.send(InputCommand::Text("stale".into())).unwrap();
-        input_tx.send(InputCommand::Close).unwrap();
+        let (scroll_tx, scroll_rx) = watch::channel(None);
+        assert!(input_tx.send(InputCommand::Text("stale".into())));
+        assert!(input_tx.send(InputCommand::Close));
         pointer_move_tx.send_replace(Some(InteractiveInputEvent::Pointer {
             x_normalized: 0.5,
             y_normalized: 0.5,
@@ -4580,15 +5123,13 @@ mod tests {
             momentum_phase: InputGesturePhase::None,
             precise: true,
         });
-        scroll_tx
-            .send(ScrollCommand {
-                x: 10,
-                y: 20,
-                direction: "down",
-                amount: 3,
-                basis: ActionBasis::None,
-            })
-            .unwrap();
+        scroll_tx.send_replace(Some(ScrollCommand {
+            x: 10,
+            y: 20,
+            direction: "down",
+            amount: 3,
+            basis: ActionBasis::None,
+        }));
         let mut receivers = NetworkReceivers {
             input_rx,
             pointer_move_rx,
@@ -4600,7 +5141,7 @@ mod tests {
         assert!(receivers.input_rx.try_recv().is_err());
         assert!(!receivers.pointer_move_rx.has_changed().unwrap());
         assert_eq!(receivers.interactive_scroll_rx.len(), 0);
-        assert!(receivers.scroll_rx.try_recv().is_err());
+        assert!(!receivers.scroll_rx.has_changed().unwrap());
     }
 
     fn interactive_state(cursor: (f64, f64)) -> AppState {
@@ -4693,7 +5234,7 @@ mod tests {
 
     #[test]
     fn debounced_local_resize_emits_one_revisioned_host_request() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let start = Instant::now();
         let mut state = AppState {
             geometry_control: true,
@@ -4715,6 +5256,121 @@ mod tests {
         ));
         flush_pending_resize(&sender, &mut state, start + RESIZE_DEBOUNCE * 2);
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// The network thread takes nothing and the queue is full.
+    fn fill(sender: &InputSender) -> usize {
+        let sent = (0..INPUT_QUEUE_COMMANDS * 2)
+            .filter(|_| sender.send(InputCommand::Text("x".into())))
+            .count();
+        assert!(!sender.send(InputCommand::Text("refused".into())));
+        sent
+    }
+
+    #[test]
+    fn a_full_input_queue_still_takes_every_release_and_the_close() {
+        let (sender, mut receiver) = input_channel();
+        let close = sender.reserve().unwrap();
+        let mut state = interactive_state((10.0, 20.0));
+        let key = |state: &AppState, code, name, element_state| {
+            send_interactive_keyboard(
+                &sender,
+                state,
+                PhysicalKey::Code(code),
+                &Key::Named(name),
+                element_state,
+                false,
+                None,
+            );
+        };
+        use ElementState::{Pressed, Released};
+        key(&state, KeyCode::ShiftLeft, NamedKey::Shift, Pressed);
+        key(&state, KeyCode::ArrowUp, NamedKey::ArrowUp, Pressed);
+        for button in [MouseButton::Left, MouseButton::Right] {
+            handle_interactive_pointer_input(&sender, &mut state, Pressed, button);
+        }
+        // Four presses, their four releases and the close have their room.
+        assert_eq!(fill(&sender), INPUT_QUEUE_COMMANDS - 9);
+
+        // New presses are refused whole: nothing is held for them.
+        key(&state, KeyCode::Tab, NamedKey::Tab, Pressed);
+        handle_interactive_pointer_input(&sender, &mut state, Pressed, MouseButton::Middle);
+        assert_eq!(state.held_keys.0.borrow().len(), 2);
+        assert_eq!(state.interactive_pressed_buttons.len(), 2);
+        key(&state, KeyCode::Tab, NamedKey::Tab, Released);
+        handle_interactive_pointer_input(&sender, &mut state, Released, MouseButton::Middle);
+
+        key(&state, KeyCode::ArrowUp, NamedKey::ArrowUp, Released);
+        release_interactive_keys(state.held_keys.take());
+        handle_interactive_pointer_input(&sender, &mut state, Released, MouseButton::Left);
+        for held in std::mem::take(&mut state.interactive_pressed_buttons) {
+            release_interactive_button(held, &state, InputPointerPhase::Cancel);
+        }
+        close.send(InputCommand::Close);
+
+        let queued: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert_eq!(queued.len(), INPUT_QUEUE_COMMANDS);
+        let ends: Vec<_> = queued[INPUT_QUEUE_COMMANDS - 5..]
+            .iter()
+            .map(|command| match command {
+                InputCommand::Interactive(InteractiveInputEvent::Key { key, state, .. }) => {
+                    format!("{key} {state:?}")
+                }
+                InputCommand::Interactive(InteractiveInputEvent::Pointer {
+                    phase, button, ..
+                }) => format!("{:?} {phase:?}", button.unwrap()),
+                InputCommand::Close => "close".into(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            ["up Up", "shift Up", "Left Up", "Right Cancel", "close"]
+        );
+        // With room again, a press is taken again.
+        key(&state, KeyCode::Tab, NamedKey::Tab, Pressed);
+        assert_eq!(state.held_keys.0.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_the_queue_is_not_cut_short() {
+        let (sender, mut receiver) = input_channel();
+        fill(&sender);
+        receiver.try_recv().unwrap();
+        // Two commits, and room for one.
+        send_interactive_text(&sender, &"a".repeat(MAX_INTERACTIVE_INPUT_TEXT_BYTES + 1));
+        assert_eq!(receiver.len(), INPUT_QUEUE_COMMANDS - 1);
+        send_interactive_text(&sender, "b");
+        assert_eq!(receiver.len(), INPUT_QUEUE_COMMANDS);
+    }
+
+    #[test]
+    fn a_resize_refused_by_a_full_queue_is_sent_later() {
+        let (sender, mut receiver) = input_channel();
+        fill(&sender);
+        let start = Instant::now();
+        let mut state = AppState {
+            pending_resize: Some(PendingResize {
+                width_points: 900,
+                height_points: 700,
+                deadline: start,
+            }),
+            ..AppState::default()
+        };
+        flush_pending_resize(&sender, &mut state, start);
+        while receiver.try_recv().is_ok() {}
+        flush_pending_resize(&sender, &mut state, start);
+        assert!(receiver.try_recv().is_err());
+        flush_pending_resize(&sender, &mut state, start + RESIZE_DEBOUNCE);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(InputCommand::Resize {
+                revision: 1,
+                width_points: 900,
+                height_points: 700,
+            })
+        ));
+        assert!(state.pending_resize.is_none());
     }
 
     #[test]
@@ -4809,6 +5465,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adaptive_preferences_recover_after_a_move_to_a_slower_network() {
+        let start = Instant::now();
+        let mut preferences = AdaptivePreferences::new(60, 1_920, 8_000, start);
+        // One minute of a healthy stream at 20 fps for each round trip.
+        let mut now = start;
+        let mut stream = |rtt| {
+            for _ in 0..1_200 {
+                now += Duration::from_millis(50);
+                preferences.observe_frame(false, Duration::from_millis(2), Some(rtt), now);
+            }
+            (
+                preferences.current_fps,
+                preferences.current_dimension,
+                preferences.current_bitrate_kbps,
+            )
+        };
+        assert_eq!(stream(Duration::from_millis(2)), (60, 1_920, 8_000));
+        assert_eq!(stream(Duration::from_millis(30)), (60, 1_920, 8_000));
+        // A round trip that rises on the same network is still congestion.
+        now += Duration::from_millis(500);
+        assert!(preferences
+            .observe_frame(
+                false,
+                Duration::from_millis(2),
+                Some(Duration::from_millis(90)),
+                now,
+            )
+            .is_some());
     }
 
     #[test]
@@ -4921,13 +5608,8 @@ mod tests {
     }
 
     #[test]
-    fn native_client_requests_allow_activation() {
-        assert_eq!(NATIVE_SESSION_POLICY, SessionPolicy::AllowActivation);
-    }
-
-    #[test]
     fn modified_character_becomes_press_key() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let state = AppState {
             modifiers: ModifiersState::SUPER,
             ..AppState::default()
@@ -4953,7 +5635,7 @@ mod tests {
 
     #[test]
     fn plain_character_uses_text_lane_instead_of_press_key() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         assert!(!send_key(
             &sender,
             &AppState::default(),
@@ -4970,7 +5652,7 @@ mod tests {
 
     #[test]
     fn interactive_selection_key_preserves_down_up_and_modifiers() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let state = AppState {
             modifiers: ModifiersState::SHIFT,
             ..AppState::default()
@@ -4978,6 +5660,7 @@ mod tests {
         send_interactive_keyboard(
             &sender,
             &state,
+            PhysicalKey::Code(KeyCode::ArrowLeft),
             &Key::Named(NamedKey::ArrowLeft),
             ElementState::Pressed,
             false,
@@ -4986,6 +5669,7 @@ mod tests {
         send_interactive_keyboard(
             &sender,
             &state,
+            PhysicalKey::Code(KeyCode::ArrowLeft),
             &Key::Named(NamedKey::ArrowLeft),
             ElementState::Released,
             false,
@@ -5007,9 +5691,108 @@ mod tests {
         }
     }
 
+    fn sent_keys(receiver: &mut Receiver<InputCommand>) -> Vec<(String, InputKeyState)> {
+        std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|command| match command {
+                InputCommand::Interactive(InteractiveInputEvent::Key { key, state, .. }) => {
+                    (key, state)
+                }
+                other => panic!("expected a key event, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shortcut_key_is_released_after_its_modifier() {
+        let (sender, mut receiver) = input_channel();
+        let mut state = AppState {
+            modifiers: ModifiersState::CONTROL,
+            ..AppState::default()
+        };
+        let key = |state: &AppState, element_state| {
+            send_interactive_keyboard(
+                &sender,
+                state,
+                PhysicalKey::Code(KeyCode::KeyC),
+                &Key::Character("c".into()),
+                element_state,
+                false,
+                None,
+            );
+        };
+        key(&state, ElementState::Pressed);
+        state.modifiers = ModifiersState::empty();
+        key(&state, ElementState::Released);
+        assert_eq!(
+            sent_keys(&mut receiver),
+            [
+                ("c".into(), InputKeyState::Down),
+                ("c".into(), InputKeyState::Up)
+            ]
+        );
+    }
+
+    #[test]
+    fn losing_focus_releases_the_keys_still_held() {
+        let (sender, mut receiver) = input_channel();
+        let state = AppState::default();
+        send_interactive_keyboard(
+            &sender,
+            &state,
+            PhysicalKey::Code(KeyCode::SuperLeft),
+            &Key::Named(NamedKey::Super),
+            ElementState::Pressed,
+            false,
+            None,
+        );
+        release_interactive_keys(state.held_keys.take());
+        release_interactive_keys(state.held_keys.take());
+        assert_eq!(
+            sent_keys(&mut receiver),
+            [
+                ("command".into(), InputKeyState::Down),
+                ("command".into(), InputKeyState::Up)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drag_released_outside_the_picture_still_releases_the_button() {
+        let (sender, mut receiver) = input_channel();
+        let mut state = interactive_state((10.0, 20.0));
+        for (element_state, cursor) in [
+            (ElementState::Pressed, (10.0, 20.0)),
+            (ElementState::Released, (-30.0, 500.0)),
+            // A press outside the picture is not sent, and neither is its end.
+            (ElementState::Pressed, (-30.0, 500.0)),
+            (ElementState::Released, (-30.0, 500.0)),
+        ] {
+            state.cursor = Some(PhysicalPosition::new(cursor.0, cursor.1));
+            handle_interactive_pointer_input(&sender, &mut state, element_state, MouseButton::Left);
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|command| match command {
+                InputCommand::Interactive(InteractiveInputEvent::Pointer {
+                    phase,
+                    x_normalized,
+                    y_normalized,
+                    ..
+                }) => (phase, x_normalized, y_normalized),
+                other => panic!("expected a pointer event, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (InputPointerPhase::Down, 0.1, 0.2),
+                (InputPointerPhase::Up, 0.0, 0.99)
+            ]
+        );
+    }
+
     #[test]
     fn interactive_pointer_streams_live_drag_samples() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = interactive_state((10.0, 20.0));
         handle_interactive_pointer_input(
             &sender,
@@ -5018,12 +5801,8 @@ mod tests {
             MouseButton::Left,
         );
         state.cursor = Some(PhysicalPosition::new(40.0, 50.0));
-        send_interactive_pointer(
-            &sender,
-            &state,
-            InputPointerPhase::Move,
-            state.interactive_pressed_button,
-        );
+        let moved = interactive_pointer_edge(&state, InputPointerPhase::Move, state.drag_button());
+        assert!(sender.send(moved.unwrap()));
         handle_interactive_pointer_input(
             &sender,
             &mut state,
@@ -5072,7 +5851,7 @@ mod tests {
 
     #[tokio::test]
     async fn lossless_pointer_edge_precedes_latest_motion() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let (pointer_sender, mut pointer_receiver) = watch::channel(None);
         let (_scroll_sender, mut scroll_receiver) = interactive_scroll_channel();
         let mut state = interactive_state((10.0, 20.0));
@@ -5085,7 +5864,7 @@ mod tests {
             MouseButton::Left,
         );
         state.cursor = Some(PhysicalPosition::new(40.0, 50.0));
-        send_latest_interactive_pointer(&pointer_sender, &state, state.interactive_pressed_button);
+        send_latest_interactive_pointer(&pointer_sender, &state, state.drag_button());
 
         let mut deferred = None;
         assert!(matches!(
@@ -5130,7 +5909,7 @@ mod tests {
             momentum_phase: InputGesturePhase::None,
             precise: true,
         };
-        let (_input_sender, mut input_receiver) = unbounded_channel();
+        let (_input_sender, mut input_receiver) = input_channel();
         let (_, mut pointer_receiver) = watch::channel(None);
         let (scroll_sender, mut scroll_receiver) = interactive_scroll_channel();
         scroll_sender.send(scroll(1.0, InputGesturePhase::Began));
@@ -5187,7 +5966,7 @@ mod tests {
 
     #[tokio::test]
     async fn continuous_input_waits_without_blocking_critical_commands() {
-        let (input_sender, mut input_receiver) = unbounded_channel();
+        let (input_sender, mut input_receiver) = input_channel();
         let (pointer_sender, mut pointer_receiver) = watch::channel(None);
         let (_scroll_sender, mut scroll_receiver) = interactive_scroll_channel();
         pointer_sender.send_replace(Some(InteractiveInputEvent::Pointer {
@@ -5197,9 +5976,7 @@ mod tests {
             y_normalized: 0.5,
             modifiers: Vec::new(),
         }));
-        input_sender
-            .send(InputCommand::Text("x".to_owned()))
-            .unwrap();
+        assert!(input_sender.send(InputCommand::Text("x".to_owned())));
 
         let mut deferred = None;
         assert!(matches!(
@@ -5242,16 +6019,14 @@ mod tests {
 
     #[test]
     fn interactive_text_coalesces_without_crossing_non_input_commands() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         send_interactive_text(&sender, "r");
         send_interactive_text(&sender, "c");
-        sender
-            .send(InputCommand::Resize {
-                revision: 2,
-                width_points: 900,
-                height_points: 600,
-            })
-            .unwrap();
+        assert!(sender.send(InputCommand::Resize {
+            revision: 2,
+            width_points: 900,
+            height_points: 600,
+        }));
         let InputCommand::Interactive(first) = receiver.try_recv().unwrap() else {
             panic!("expected initial interactive input");
         };
@@ -5261,6 +6036,39 @@ mod tests {
             vec![InteractiveInputEvent::TextCommit { text: "rc".into() }]
         );
         assert!(matches!(deferred, Some(InputCommand::Resize { .. })));
+    }
+
+    #[test]
+    fn long_interactive_text_goes_out_in_batches_the_server_accepts() {
+        let (sender, mut receiver) = input_channel();
+        let texts = [
+            "\u{20ac}".repeat(50_000),
+            "a".repeat(40_000),
+            "b".repeat(40_000),
+        ];
+        for text in &texts {
+            send_interactive_text(&sender, text);
+        }
+        let mut deferred = None;
+        let mut received = String::new();
+        while let Some(command) = deferred.take().or_else(|| receiver.try_recv().ok()) {
+            let InputCommand::Interactive(first) = command else {
+                panic!("expected interactive input");
+            };
+            let batch = InteractiveInputBatch {
+                session_id: cua_media_protocol::WindowSessionId("text".into()),
+                first_sequence: 1,
+                events: coalesce_interactive_input(first, &mut receiver, &mut deferred),
+            };
+            batch.validate().unwrap();
+            for event in batch.events {
+                let InteractiveInputEvent::TextCommit { text } = event else {
+                    panic!("expected a text commit");
+                };
+                received.push_str(&text);
+            }
+        }
+        assert!(received == texts.concat());
     }
 
     #[test]
@@ -5274,25 +6082,19 @@ mod tests {
             momentum_phase: InputGesturePhase::None,
             precise: true,
         };
-        let (sender, mut receiver) = unbounded_channel();
-        sender
-            .send(InputCommand::Interactive(scroll(
-                2.0,
-                InputGesturePhase::Changed,
-            )))
-            .unwrap();
-        sender
-            .send(InputCommand::Interactive(scroll(
-                7.0,
-                InputGesturePhase::Changed,
-            )))
-            .unwrap();
-        sender
-            .send(InputCommand::Interactive(scroll(
-                0.0,
-                InputGesturePhase::Ended,
-            )))
-            .unwrap();
+        let (sender, mut receiver) = input_channel();
+        assert!(sender.send(InputCommand::Interactive(scroll(
+            2.0,
+            InputGesturePhase::Changed,
+        ))));
+        assert!(sender.send(InputCommand::Interactive(scroll(
+            7.0,
+            InputGesturePhase::Changed,
+        ))));
+        assert!(sender.send(InputCommand::Interactive(scroll(
+            0.0,
+            InputGesturePhase::Ended,
+        ))));
 
         let InputCommand::Interactive(first) = receiver.try_recv().unwrap() else {
             panic!("expected initial interactive scroll");
@@ -5320,53 +6122,28 @@ mod tests {
 
     #[test]
     fn compatibility_scroll_discards_stale_queued_force() {
-        let (sender, mut receiver) = unbounded_channel();
-        sender
-            .send(ScrollCommand {
-                x: 10,
-                y: 20,
-                direction: "down",
-                amount: 3,
-                basis: ActionBasis::None,
-            })
-            .unwrap();
-        sender
-            .send(ScrollCommand {
-                x: 30,
-                y: 40,
-                direction: "up",
-                amount: 6,
-                basis: ActionBasis::None,
-            })
-            .unwrap();
-
-        let first = ScrollCommand {
-            x: 1,
-            y: 2,
-            direction: "down",
-            amount: 1,
-            basis: ActionBasis::None,
-        };
-        let latest = latest_scroll_command(first, &mut receiver);
-        assert_eq!(latest.x, 30);
-        assert_eq!(latest.y, 40);
-        assert_eq!(latest.direction, "up");
-        assert_eq!(latest.amount, 6);
+        let (sender, mut receiver) = watch::channel(None);
+        let mut state = interactive_state((50.0, 50.0));
+        for delta in [-30.0, 60.0] {
+            let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, delta));
+            send_scroll(&sender, &mut state, delta);
+        }
+        let latest = receiver.borrow_and_update().clone().unwrap();
+        assert_eq!((latest.direction, latest.amount), ("up", 6));
+        assert!(!receiver.has_changed().unwrap());
     }
 
     #[test]
     fn adjacent_text_is_coalesced_without_overtaking_the_next_action() {
-        let (sender, mut receiver) = unbounded_channel();
-        sender.send(InputCommand::Text("r".into())).unwrap();
-        sender.send(InputCommand::Text("c".into())).unwrap();
-        sender
-            .send(InputCommand::Action {
-                tool: "press_key",
-                arguments: serde_json::json!({"key": "return", "modifiers": []}),
-                basis: ActionBasis::None,
-            })
-            .unwrap();
-        sender.send(InputCommand::Text("later".into())).unwrap();
+        let (sender, mut receiver) = input_channel();
+        assert!(sender.send(InputCommand::Text("r".into())));
+        assert!(sender.send(InputCommand::Text("c".into())));
+        assert!(sender.send(InputCommand::Action {
+            tool: "press_key",
+            arguments: serde_json::json!({"key": "return", "modifiers": []}),
+            basis: ActionBasis::None,
+        }));
+        assert!(sender.send(InputCommand::Text("later".into())));
 
         let InputCommand::Text(first) = receiver.try_recv().unwrap() else {
             panic!("expected initial text");
@@ -5385,7 +6162,7 @@ mod tests {
 
     #[test]
     fn left_pointer_motion_becomes_a_drag_on_release() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = interactive_state((10.0, 12.0));
 
         begin_pointer_gesture(&mut state, MouseButton::Left);
@@ -5411,7 +6188,7 @@ mod tests {
 
     #[test]
     fn stationary_left_pointer_becomes_a_click_on_release() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = input_channel();
         let mut state = interactive_state((20.0, 30.0));
 
         begin_pointer_gesture(&mut state, MouseButton::Left);
@@ -5430,7 +6207,7 @@ mod tests {
 
     #[test]
     fn pixel_scroll_accumulates_small_deltas_and_preserves_velocity() {
-        let (sender, mut receiver) = unbounded_channel();
+        let (sender, mut receiver) = watch::channel(None);
         let mut state = interactive_state((50.0, 50.0));
 
         send_scroll(
@@ -5438,13 +6215,13 @@ mod tests {
             &mut state,
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 4.0)),
         );
-        assert!(receiver.try_recv().is_err());
+        assert!(!receiver.has_changed().unwrap());
         send_scroll(
             &sender,
             &mut state,
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 7.0)),
         );
-        let slow = receiver.try_recv().unwrap();
+        let slow = receiver.borrow_and_update().clone().unwrap();
         assert_eq!(slow.direction, "up");
         assert_eq!(slow.amount, 1);
 
@@ -5453,7 +6230,7 @@ mod tests {
             &mut state,
             MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 65.0)),
         );
-        let fast = receiver.try_recv().unwrap();
+        let fast = receiver.borrow_and_update().clone().unwrap();
         assert_eq!(fast.direction, "up");
         assert_eq!(fast.amount, 6);
     }

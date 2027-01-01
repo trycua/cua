@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import * as webmedia from "../dist/core/webmedia.js"
 import { attachMedia, closeMedia, openDesktopMedia, openMediaRequest, parseOpenMedia } from "../dist/core/webmedia.js"
 import { encodeVideoPacket } from "../dist/core/wire.js"
 
@@ -68,4 +69,55 @@ test("attach fails on close or timeout", async () => {
   await assert.rejects(p, /closed 4401/)
   await assert.rejects(attachMedia(FakeWS, media, 20), /no video packet within 20 ms/)
   assert.equal(FakeWS.last.closed, 1000)
+})
+
+const opened = (id, closed) => ({
+  media: { mediaSessionId: id, ticket: id, wsUrl: `ws://h/${id}`, codec: "", width: 0, height: 0 },
+  close: async () => void closed.push(id),
+})
+const keyframe = () => encodeVideoPacket({ sequence: 1, width_px: 2, height_px: 2, codec: "h264", keyframe: true }, new Uint8Array([1])).buffer
+const turn = () => new Promise((r) => setTimeout(r, 0))
+
+test("a socket that never attaches closes its session on the Space", async () => {
+  const closed = []
+  const slot = new webmedia.MediaSlot(FakeWS)
+  await assert.rejects(slot.start(async () => opened("m1", closed), 10), /no video packet/)
+  assert.deepEqual(closed, ["m1"])
+  assert.equal(slot.attached, false)
+})
+
+test("a stream replaced while connecting never shows, whichever attaches last", async () => {
+  const closed = []
+  const shown = []
+  const slot = new webmedia.MediaSlot(FakeWS)
+  const a = slot.start(async () => opened("a", closed), 1000, () => shown.push("a"))
+  await turn()
+  const wsA = FakeWS.last
+  const b = slot.start(async () => opened("b", closed), 1000, () => shown.push("b"))
+  await turn()
+  const wsB = FakeWS.last
+  wsB.onmessage({ data: keyframe() })
+  assert.equal((await b).ws, wsB)
+  wsA.onmessage({ data: keyframe() })
+  assert.equal(await a, null)
+  assert.deepEqual(shown, ["b"])
+  assert.deepEqual(closed, ["a"])
+  assert.equal(wsA.closed, 1000)
+  assert.equal(slot.attached, true)
+  await slot.stop()
+  assert.deepEqual(closed, ["a", "b"])
+  assert.equal(wsB.closed, 1000)
+})
+
+test("a stream stopped while its session opens is closed, not attached", async () => {
+  const closed = []
+  const slot = new webmedia.MediaSlot(FakeWS)
+  let ready
+  const started = slot.start(() => new Promise((r) => (ready = () => r(opened("m1", closed)))), 1000)
+  await turn()
+  await slot.stop()
+  ready()
+  assert.equal(await started, null)
+  assert.deepEqual(closed, ["m1"])
+  assert.equal(slot.attached, false)
 })

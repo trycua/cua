@@ -19,6 +19,8 @@ use serde_json::json;
 #[path = "support/fake_hetzner.rs"]
 mod fake_hetzner;
 use fake_hetzner::{S, handle};
+#[path = "support/redirect.rs"]
+mod redirect;
 
 #[derive(Default)]
 struct MemStore(Mutex<Option<String>>);
@@ -427,6 +429,57 @@ async fn nothing_without_this_owners_labels_is_touched() {
         ..Default::default()
     };
     h.delete(&c, &gone, "owner1").await.unwrap();
+}
+
+/// A success that was cut off is no answer: read as an empty listing, a
+/// sweep or a failed create would forget servers that still run.
+#[tokio::test]
+async fn a_cut_off_listing_is_an_error_not_an_empty_project() {
+    let (h, s, store) = start().await;
+    store.save("tok").unwrap();
+    let conn = conn(&h);
+    h.provision(&conn, &spec("cua-a", "me")).await.unwrap();
+    s.lock().unwrap().cut_off = true;
+    let e = h.list_owned(&conn, "me").await.unwrap_err();
+    assert!(e.to_string().contains("could not be read"), "{e}");
+    s.lock().unwrap().cut_off = false;
+    assert_eq!(h.list_owned(&conn, "me").await.unwrap().len(), 2);
+}
+
+/// A stop or delete Hetzner accepted but never did is a failure: called
+/// done, the server would lose its record and go on being billed.
+#[tokio::test]
+async fn a_stop_or_delete_that_never_happens_fails() {
+    let (h, s, store) = start().await;
+    store.save("tok").unwrap();
+    let conn = conn(&h);
+    let made = h.provision(&conn, &spec("cua-a", "me")).await.unwrap();
+    s.lock().unwrap().stuck = true;
+    let e = h.delete(&conn, &made[0], "me").await.unwrap_err();
+    assert!(e.to_string().contains("still there"), "{e}");
+    let e = h.stop(&conn, &made[0], "me").await.unwrap_err();
+    assert!(e.to_string().contains("still running"), "{e}");
+    s.lock().unwrap().stuck = false;
+    h.stop(&conn, &made[0], "me").await.unwrap();
+    h.delete(&conn, &made[0], "me").await.unwrap();
+    assert!(s.lock().unwrap().servers.is_empty());
+}
+
+/// A sealed link never falls back to this device's own token, which may be
+/// another project's.
+#[tokio::test]
+async fn a_sealed_link_never_uses_the_devices_own_token() {
+    let (h, s, store) = start().await;
+    store.save("tok-of-another-project").unwrap();
+    let sealed = Connection {
+        auth: model::Auth::Sealed {
+            conn_id: "conn_1".into(),
+        },
+        ..conn(&h)
+    };
+    let e = h.list_owned(&sealed, "me").await.unwrap_err();
+    assert!(e.to_string().contains("sealed"), "{e}");
+    assert!(s.lock().unwrap().calls.is_empty(), "Hetzner was not asked");
 }
 
 #[tokio::test]
@@ -966,4 +1019,60 @@ mod sealed {
             c.next
         );
     }
+}
+
+/// A connect or test in flight holds a token that may be of another project,
+/// where this link's machines read as gone: calls for the existing link must
+/// not use it (a delete would "succeed" and leave the server billing).
+#[tokio::test]
+async fn a_token_being_checked_is_not_used_by_other_calls() {
+    let (h, s, store) = start().await;
+    *store.0.lock().unwrap() = Some("saved".into());
+    let c = conn(&h);
+    let made = h
+        .provision(&c, &spec("cua-hetzner-aaaa", "owner1"))
+        .await
+        .unwrap();
+    s.lock().unwrap().tokens.clear();
+
+    h.stage_secret(&target(Some("other-project")));
+    assert!(h.describe(&c, &made[0]).await.unwrap().is_some());
+    h.list_owned(&c, "owner1").await.unwrap();
+    h.delete(&c, &made[0], "owner1").await.unwrap();
+    let used = std::mem::take(&mut s.lock().unwrap().tokens);
+    assert!(
+        !used.is_empty() && used.iter().all(|t| t == "Bearer saved"),
+        "{used:?}"
+    );
+    // Sealing this device's own token never takes the one being checked.
+    let own = h.local_secret(&target(None)).unwrap();
+    assert_eq!(own.expose(), "saved");
+    // The checks themselves do use it.
+    assert!(h.test(&c).await.ok());
+    let used = s.lock().unwrap().tokens.clone();
+    assert!(
+        !used.is_empty() && used.iter().all(|t| t == "Bearer other-project"),
+        "{used:?}"
+    );
+}
+
+/// A create's body holds the new machine's token: a redirect of it is a
+/// refusal, never followed.
+#[tokio::test]
+async fn a_create_never_follows_a_redirect() {
+    let cloud = axum::Router::new()
+        .fallback(handle)
+        .with_state(S::default());
+    let (url, redirected, got) =
+        redirect::redirecting(cloud, axum::http::Method::POST, "/servers").await;
+    let store = Arc::new(MemStore::default());
+    store.save("tok").unwrap();
+    let h = Hetzner::with_endpoint(&format!("{url}/v1"), store, None)
+        .with_poll(std::time::Duration::from_millis(10));
+    let made = h
+        .provision(&conn(&h), &spec("cua-hetzner-aaaa", "owner1"))
+        .await;
+    assert!(made.is_err());
+    assert!(*redirected.lock().unwrap() > 0);
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
 }

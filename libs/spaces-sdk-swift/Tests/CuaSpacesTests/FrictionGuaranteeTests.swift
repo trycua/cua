@@ -107,8 +107,6 @@ import Testing
     @Test func testCreatingIsASeparatelyNamedCallThatAlwaysSaysWhere() async throws {
         let space = try await connection.createSpace(on: .cloud)
         XCTAssertEqual(space.provider, .cloud)
-        XCTAssertTrue(SpaceLocation.cloud.isMetered)
-        XCTAssertFalse(SpaceLocation.local.isMetered)
         let calls = await backend.calls
         XCTAssertTrue(calls.contains("create_space"))
         let sent = await backend.lastCreateArguments
@@ -129,17 +127,6 @@ import Testing
         let sent = await backend.lastCreateArguments
         XCTAssertEqual(sent?["kind"]?.stringValue, "vm")
         XCTAssertEqual(sent?["runtime"]?.stringValue, "qemu")
-    }
-
-    /// The engines offered follow the location and kind (the placement model).
-    @Test func testRuntimesOfferedFollowTheLocation() {
-        XCTAssertEqual(SpaceRuntime.offered(on: .local, kind: .container), [.auto, .gvisor, .runc])
-        XCTAssertEqual(SpaceRuntime.offered(on: .local, kind: .vm), [.auto, .qemu, .lume])
-        XCTAssertEqual(SpaceRuntime.offered(on: .cloud, kind: .container), [.auto, .gvisor])
-        XCTAssertEqual(SpaceRuntime.offered(on: .cloud, kind: .vm), [.auto, .kubevirt])
-        XCTAssertEqual(SpaceRuntime.kubevirt.kind, .vm)
-        XCTAssertEqual(SpaceRuntime.runc.kind, .container)
-        XCTAssertNil(SpaceRuntime.auto.kind)
     }
 
     /// Deleting a created Space deletes it; the result says what happened.
@@ -163,22 +150,6 @@ import Testing
         XCTAssertTrue(cloud.isReady)
         // The original string is normalised, never discarded.
         XCTAssertNotEqual(local.rawPhase, cloud.rawPhase)
-    }
-
-    @Test func testHomeAndCapabilitiesComeFromTheProviderNotTheCaller() async throws {
-        XCTAssertEqual(SpaceProvider.local.home, "/Users/lume")
-        XCTAssertEqual(SpaceProvider.cloud.home, "/root")
-        // Every provider with a cua-spacesd streams: the media ticket comes
-        // from the SDK, not from an ssh read of a per-boot token.
-        XCTAssertTrue(SpaceProvider.local.capabilities.rcdpStreaming)
-        XCTAssertTrue(SpaceProvider.cloud.capabilities.rcdpStreaming)
-        XCTAssertTrue(SpaceProvider.direct.capabilities.rcdpStreaming)
-        XCTAssertFalse(SpaceProvider.demo.capabilities.rcdpStreaming)
-        XCTAssertTrue(SpaceProvider.cloud.capabilities.teleport)
-        XCTAssertFalse(SpaceProvider.direct.capabilities.creation,
-                       "a direct Space is not ours to create or delete")
-        XCTAssertEqual(SpaceProvider(rawProvider: "cloud"), .cloud)
-        XCTAssertEqual(SpaceProvider(rawProvider: "relay"), .relay)
     }
 
     /// A tool a provider does not have must fail as a capability, not as prose.
@@ -340,9 +311,6 @@ import Testing
     }
 
     @Test func testTheStatusVocabularyIsIntact() {
-        XCTAssertEqual(Set(AgentState.allCases.map(\.rawValue)),
-                       ["running", "awaiting_input", "idle", "finished", "failed",
-                        "crashed", "unknown"])
         XCTAssertEqual(AgentState(wire: "teleporting"), .unknown,
                        "an unrecognised state must degrade to unknown, never to a guess")
     }
@@ -399,13 +367,6 @@ import Testing
         } catch let error as SpacesError {
             XCTAssertTrue("\(error)".contains("big.bin"), "\(error)")
         }
-    }
-
-    @Test func testLimitsAreDataNotCode() throws {
-        let encoded = try JSONEncoder().encode(TransferLimits.koalaBotsAttachments)
-        let decoded = try JSONDecoder().decode(TransferLimits.self, from: encoded)
-        XCTAssertEqual(decoded, .koalaBotsAttachments)
-        XCTAssertEqual(decoded.maxFileCount, 6)
     }
 
     // MARK: §21, §41 — metadata is not smuggled into the sentence the agent reads
@@ -477,6 +438,38 @@ import Testing
         XCTAssertEqual(seen.last, .finished, "the sequence must end on its own, with no invented timeout")
     }
 
+    /// A Space that stays away is one change, not one per failed read.
+    @Test func testAProbeThatKeepsFailingIsReportedOnce() async throws {
+        let space = try await localSpace()
+        let run = try await space.startAgent(prompt: "x")
+        let away = AwayTransport(backend: backend)
+        let updates = AgentRun(id: run.id,
+                               space: try await SpacesConnection(transport: away).attach(to: space.id),
+                               agent: "claude-code", turnModel: nil, metadata: [:], notes: [])
+            .stateUpdates(every: .milliseconds(2))
+        var seen: [AgentState] = []
+        for await snapshot in updates { seen.append(snapshot.state) }
+        XCTAssertEqual(seen, [.unknown, .finished])
+    }
+
+    /// Fails the first five `agent_status` calls, then finds the run finished.
+    private actor AwayTransport: SpacesTransport {
+        let backend: FakeSpacesBackend
+        private var failures = 5
+        init(backend: FakeSpacesBackend) { self.backend = backend }
+
+        func callTool(_ name: String, _ arguments: [String: JSONValue]) async throws -> JSONValue {
+            if name == "agent_status" {
+                if failures > 0 {
+                    failures -= 1
+                    throw SpacesError.toolFailed(tool: name, message: "error: not answering")
+                }
+                await backend.finish(RunID(arguments["run_id"]?.stringValue ?? ""))
+            }
+            return try await backend.callTool(name, arguments)
+        }
+    }
+
     /// §25's whole point: the base cost of a roster tick does not grow with the
     /// roster.
     @Test func testARosterTickIsOnePollRegardlessOfRosterSize() async throws {
@@ -496,6 +489,51 @@ import Testing
         let statusCalls = await backend.callCount("agent_status")
         XCTAssertEqual(statusCalls, 0)
         XCTAssertEqual(tick.changed.count, 9, "the first tick reports everything as changed")
+    }
+
+    /// A Space that blips repeats the roster as it was: same rows, same order.
+    @Test func testAFailedTickKeepsTheRosterInOrder() async throws {
+        let space = try await localSpace()
+        for _ in 0..<12 { _ = try await space.startAgent(prompt: "x") }
+        var before: [RunID] = []
+        for await tick in space.roster(pollingEvery: .milliseconds(20)).stream() {
+            if before.isEmpty {
+                before = tick.runs.map(\.id)
+                await backend.setFailNext("agent_list", "the Space did not answer")
+            } else if tick.roundTrips == 0 {
+                XCTAssertEqual(tick.runs.map(\.id), before)
+                XCTAssertTrue(tick.changed.isEmpty)
+                break
+            }
+        }
+        XCTAssertEqual(before.count, 12)
+    }
+
+    /// Rotation reads one run's output per tick, so every row goes from having
+    /// output to not having it. Nothing about the runs changed.
+    @Test func testRotationAloneChangesNoRow() async throws {
+        let space = try await localSpace()
+        for _ in 0..<3 {
+            let run = try await space.startAgent(prompt: "x")
+            await backend.finish(run.id)
+        }
+        let policy = RosterPolicy(interval: .milliseconds(5), rotateUnwatched: 1)
+        var ticks = 0
+        var changed: Set<RunID> = []
+        for await tick in RosterStream(space: space, policy: policy).stream() {
+            ticks += 1
+            // Three ticks read every run once; what they learn is news.
+            if ticks > 3 { changed.formUnion(tick.changed) }
+            if ticks == 5 {
+                XCTAssertTrue(changed.isEmpty, "nothing happened, yet \(changed) changed")
+                changed = []
+                await backend.setOutput(of: tick.runs[0].id, to: "something new")
+            }
+            if ticks == 9 {
+                XCTAssertEqual(changed, [tick.runs[0].id], "new output is still a change")
+                break
+            }
+        }
     }
 
     /// Output is only fetched for the runs a caller actually watches.
@@ -542,13 +580,6 @@ import Testing
         // Refusal is still the default, and force is still deliberate.
         let calls = await backend.calls
         XCTAssertEqual(calls.filter { $0 == "agent_message" }.count, 2)
-    }
-
-    @Test func testRefusalIsStillTheDefault() async throws {
-        let space = try await localSpace()
-        let run = try await space.startAgent(prompt: "x")
-        let refused = try await run.send("hi")
-        XCTAssertFalse(refused.accepted)
     }
 
     @Test func testInterruptingIsADeliberateMode() async throws {

@@ -869,7 +869,7 @@ def _latency(trials: list[Trial], arms: Sequence[str]) -> dict[str, Any]:
 
 
 def _any_disturbance(d: dict[str, Any]) -> bool | None:
-    hid = d["hid_events"]
+    hid = d.get("hid_events")
     observed = bool(
         d["front_changes"] > 0
         or d["key_loss"] > 0
@@ -886,8 +886,8 @@ def _disturbance(trials: list[Trial], arms: Sequence[str]) -> dict[str, Any]:
     for arm in arms:
         kept = [t for t in trials if t.arm == arm and not t.excluded]
         available = [t for t in kept if t.disturbance and t.disturbance.get("available")]
-        dropped = [t for t in available if t.disturbance["human_input_suspected"]]
-        used = [t for t in available if not t.disturbance["human_input_suspected"]]
+        dropped = [t for t in available if t.disturbance.get("human_input_suspected")]
+        used = [t for t in available if not t.disturbance.get("human_input_suspected")]
 
         def series(fn) -> list[float]:
             values = [fn(t.disturbance) for t in used]
@@ -899,8 +899,8 @@ def _disturbance(trials: list[Trial], arms: Sequence[str]) -> dict[str, Any]:
             "keystrokes_leaked": series(lambda d: d["keystrokes_leaked"]),
             "clicks_leaked": series(lambda d: d["clicks_leaked"]),
             "hid_events_total": series(
-                lambda d: sum(d["hid_events"][k] for k in HID_KEYS)
-                if d["hid_events"] is not None
+                lambda d: sum(d.get("hid_events", {})[k] for k in HID_KEYS)
+                if d.get("hid_events") is not None
                 else None
             ),
             "pointer_max_deviation_px": series(lambda d: d["pointer_max_deviation_px"]),
@@ -908,12 +908,14 @@ def _disturbance(trials: list[Trial], arms: Sequence[str]) -> dict[str, Any]:
         }
         for key in HID_KEYS:
             fields[f"hid_events_{key}"] = series(
-                lambda d, key=key: d["hid_events"][key] if d["hid_events"] is not None else None
+                lambda d, key=key: d.get("hid_events", {})[key]
+                if d.get("hid_events") is not None
+                else None
             )
         if all(_is_num(t.disturbance.get("scrolls_leaked")) for t in used) and used:
             fields["scrolls_leaked"] = series(lambda d: d["scrolls_leaked"])
 
-        measured = all(t.disturbance["hid_events"] is not None for t in used)
+        measured = all(t.disturbance.get("hid_events") is not None for t in used)
         any_count = sum(_any_disturbance(t.disturbance) for t in used) if measured else None
         any_n = len(used) if measured else None
         interval = wilson_interval(any_count, any_n) if measured else None

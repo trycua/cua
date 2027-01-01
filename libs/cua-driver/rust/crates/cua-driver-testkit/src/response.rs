@@ -105,7 +105,8 @@ impl ToolResponse {
             .expect("get_window_state response must carry snapshot_id")
     }
 
-    pub fn element_token(&self, element_index: u64) -> &str {
+    /// Find a projected row by its stable index (not its position after filtering).
+    pub fn element(&self, element_index: u64) -> &Value {
         self.structured["elements"]
             .as_array()
             .and_then(|elements| {
@@ -113,7 +114,12 @@ impl ToolResponse {
                     .iter()
                     .find(|element| element["element_index"] == element_index)
             })
-            .and_then(|element| element["element_token"].as_str())
+            .unwrap_or_else(|| panic!("get_window_state reported no element {element_index}"))
+    }
+
+    pub fn element_token(&self, element_index: u64) -> &str {
+        self.element(element_index)["element_token"]
+            .as_str()
             .unwrap_or_else(|| {
                 panic!("get_window_state reported no element_token for {element_index}")
             })

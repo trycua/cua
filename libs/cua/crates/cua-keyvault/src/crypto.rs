@@ -243,10 +243,21 @@ impl KdfParams {
     }
 }
 
+/// The most a stored record may ask of Argon2id: 1 GiB, 64 passes, 16 lanes.
+/// `vault.json` is not authenticated, so without a ceiling an edited one
+/// could make an unlock exhaust memory or never finish.
+const KDF_CEILING: (u32, u32, u32) = (1024 * 1024, 64, 16);
+
 /// Stretches a passphrase into a key-encryption key with Argon2id.
 pub fn passphrase_key(passphrase: &[u8], params: &KdfParams) -> Result<SecretKey> {
     if params.m_kib < 8 * 1024 || params.t < 1 || params.p < 1 {
         return Err(Error::Crypto("Argon2id parameters below the floor".into()));
+    }
+    let (m, t, p) = KDF_CEILING;
+    if params.m_kib > m || params.t > t || params.p > p {
+        return Err(Error::Crypto(
+            "Argon2id parameters above the ceiling".into(),
+        ));
     }
     let salt = b64()
         .decode(&params.salt)
@@ -345,6 +356,9 @@ mod tests {
                 .expose()
         );
         let mut weak = p.clone();
+        let mut slow = weak.clone();
+        slow.t = 65;
+        assert!(passphrase_key(b"pw", &slow).is_err());
         weak.m_kib = 1024;
         assert!(passphrase_key(b"x", &weak).is_err());
     }

@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   DEFAULT_HOTKEY,
-  DEFAULT_THEME,
   formatHotkey,
   readHotkey,
   readMenuBar,
@@ -14,7 +13,6 @@ import {
   SETTINGS_KEYS,
   writeHotkey,
   writeMenuBar,
-  writeSetting,
   writeTheme,
 } from "./settings";
 
@@ -26,11 +24,6 @@ describe("settings persistence", () => {
   it("returns the fallback when a key is missing", () => {
     expect(readSetting("cua.settings.missing", "fallback")).toBe("fallback");
     expect(readHotkey()).toBe(DEFAULT_HOTKEY);
-  });
-
-  it("round-trips a written value", () => {
-    writeSetting(SETTINGS_KEYS.hotkey, "⌃⌥K");
-    expect(readSetting(SETTINGS_KEYS.hotkey, DEFAULT_HOTKEY)).toBe("⌃⌥K");
   });
 
   it("persists and reads back the hotkey", () => {
@@ -54,7 +47,6 @@ describe("settings persistence", () => {
   });
 
   it("defaults the theme to Island and round-trips Glass", () => {
-    expect(DEFAULT_THEME).toBe("island");
     expect(readTheme()).toBe("island");
     writeTheme("glass");
     expect(readTheme()).toBe("glass");

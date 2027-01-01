@@ -145,7 +145,7 @@ def discover_search(
     input_path: str | None, output: str | None, n: int, concurrency: int, searxng_url: str
 ) -> None:
     """Phase 1 of batch enrichment: gather N web searches per app via SearXNG."""
-    from .discovery.batch_enrich import run_search
+    from .discovery.batch_enrich import SearchError, run_search
 
     inp = Path(input_path) if input_path else DEFAULT_DATA_DIR / "raw_software.jsonl"
     out = Path(output) if output else DEFAULT_DATA_DIR / "search_results.jsonl"
@@ -160,17 +160,20 @@ def discover_search(
     click.echo(
         f"Gathering {n} searches per app from {inp} (concurrency={concurrency}, provider={provider})"
     )
-    asyncio.run(
-        run_search(
-            inp,
-            out,
-            n=n,
-            concurrency=concurrency,
-            enriched_path=enriched,
-            searxng_url=searxng_url or None,
-            brave_api_key=brave_key,
+    try:
+        asyncio.run(
+            run_search(
+                inp,
+                out,
+                n=n,
+                concurrency=concurrency,
+                enriched_path=enriched,
+                searxng_url=searxng_url or None,
+                brave_api_key=brave_key,
+            )
         )
-    )
+    except SearchError as error:
+        raise click.ClickException(str(error)) from error
     click.echo(f"Search results written to {out}")
 
 
@@ -228,9 +231,12 @@ def discover_batch_fetch(
     out = Path(output) if output else DEFAULT_DATA_DIR / "enriched_software.jsonl"
 
     click.echo(f"Fetching results for job {job_arn} → {out}")
-    count = fetch_results(
-        job_arn, out, region=region, poll=not no_poll, poll_interval=poll_interval
-    )
+    try:
+        count = fetch_results(
+            job_arn, out, region=region, poll=not no_poll, poll_interval=poll_interval
+        )
+    except RuntimeError as error:
+        raise click.ClickException(str(error)) from error
     click.echo(f"Done: {count} entries written to {out}")
 
 
@@ -619,6 +625,7 @@ def review_task(
 def verify(app_id: str, os_type: str | None, apps_dir: str | None) -> None:
     """Run the pytest verification for an app's install script."""
     import subprocess
+    import sys
 
     apps = Path(apps_dir) if apps_dir else Path(__file__).parent / "apps"
     app_dir = apps / app_id
@@ -629,6 +636,7 @@ def verify(app_id: str, os_type: str | None, apps_dir: str | None) -> None:
 
     os_dirs = [app_dir / os_type] if os_type else [d for d in app_dir.iterdir() if d.is_dir()]
 
+    passed = failed = 0
     for od in os_dirs:
         test_file = od / "test_install.py"
         if not test_file.exists():
@@ -636,13 +644,19 @@ def verify(app_id: str, os_type: str | None, apps_dir: str | None) -> None:
             continue
         click.echo(f"  {od.name}: running pytest...")
         result = subprocess.run(
-            ["python", "-m", "pytest", str(test_file), "-v"],
+            [sys.executable, "-m", "pytest", str(test_file), "-v"],
             cwd=str(od),
         )
         if result.returncode == 0:
+            passed += 1
             click.echo(f"  {od.name}: PASSED")
         else:
+            failed += 1
             click.echo(f"  {od.name}: FAILED (exit {result.returncode})")
+
+    if failed or not passed:
+        click.echo(f"{app_id} is not verified: {passed} passed, {failed} failed", err=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

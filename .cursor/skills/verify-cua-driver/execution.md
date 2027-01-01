@@ -2,7 +2,7 @@
 
 ## CI proof
 
-The end-to-end proof runs in `.github/workflows/e2e-rust-linux.yml`, job `verify-skill` ("Linux / verification skill proof"), on pull requests touching `.cursor/skills/verify-cua-driver/**`, `libs/cua-driver/**`, or that workflow. For a manual run, use `workflow_dispatch` with `lane=verify` and optionally a full source SHA in `ref`. Release-call certification lanes are unchanged.
+The end-to-end proof runs in `.github/workflows/e2e-rust-linux.yml`, job `verify-skill` ("Linux / verification skill proof"), on PRs labeled `e2e-gate` and in the merge queue for changes to `.cursor/skills/verify-cua-driver/**`, `libs/cua-driver/**` or that workflow, except Windows-only and macOS-only implementation changes and verified release metadata. For a manual run, use `workflow_dispatch` with `lane=verify` and optionally a full source SHA in `ref`. Release-call certification lanes are unchanged.
 
 The job has a 25-minute bound, shares the Rust build cache, disables retries, and runs the offline checker regressions before invoking the helper. The canonical runner stages Electron from the registry; no runtime is vendored. Evidence is uploaded after cleanup as `verify-cua-driver-evidence`, including failed attempts. Missing artifacts or incomplete evidence fail the job. The first recorded pass is [run 42399619203](https://github.com/trycua/cua/actions/runs/42399619203).
 

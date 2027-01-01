@@ -127,7 +127,7 @@ where
     let out = run.await;
     for id in &ids {
         if let Err(e) = p.remove(id).await {
-            eprintln!("cua: prewarm {id} was not removed (it ends at its ttl): {e}");
+            crate::errln!("cua: prewarm {id} was not removed (it ends at its ttl): {e}");
         }
     }
     Ok(out)

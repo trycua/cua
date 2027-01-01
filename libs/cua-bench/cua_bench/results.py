@@ -187,7 +187,8 @@ def _tool_calls(output: Any, step: int) -> tuple[list[dict], str]:
             continue
         kind = item.get("type")
         if kind == "message":
-            for part in item.get("content") or []:
+            content = item.get("content") or []
+            for part in [{"text": content}] if isinstance(content, str) else content:
                 if isinstance(part, dict) and part.get("text"):
                     texts.append(str(part["text"]))
         elif kind in ("computer_call", "function_call"):
@@ -266,6 +267,25 @@ def build_atif(
                 tool_calls=calls,
                 observation=observation,
                 metrics=metrics,
+            )
+        elif name == "agent_action" and isinstance(data.get("action"), str):
+            # One function call an agent made itself (the Gemini agent records these).
+            arguments = data.get("args") or {}
+            calls = [
+                {
+                    "tool_call_id": f"call_{index}",
+                    "function_name": data["action"],
+                    "arguments": arguments if isinstance(arguments, dict) else {"value": arguments},
+                }
+            ]
+            observation = {"results": [{"content": images}]} if images else None
+            add(
+                "agent",
+                "",
+                stamp,
+                model_name=data.get("model") or model_name,
+                tool_calls=calls,
+                observation=observation,
             )
         elif name in ("step:after", "solve"):
             action = data.get("action") or ("oracle solution" if name == "solve" else name)
@@ -354,7 +374,7 @@ def harbor_trial_fields(
     if reward is not None:
         rewards = {"reward": reward}
         if isinstance(evaluation, dict):
-            numeric = {k: v for k, v in evaluation.items() if isinstance(v, (int, float))}
+            numeric = {str(k): v for k, v in evaluation.items() if isinstance(v, (int, float))}
             rewards.update(numeric)
     provider, _, name = (model or "").rpartition("/")
     trial = f"{task}_v{variant}" + (f"_a{attempt}" if attempt else "")

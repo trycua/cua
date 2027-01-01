@@ -148,12 +148,20 @@ impl Default for AppSettings {
 /// `<name>.damaged` before the shell saves the defaults over it, so a
 /// person's settings are never lost without a copy.
 pub fn load(path: &Path) -> AppSettings {
-    let text = std::fs::read_to_string(path).ok();
-    let parsed = text.as_deref().map(serde_json::from_str::<AppSettings>);
-    if let Some(Err(e)) = &parsed {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("cannot read {} ({e}); using the defaults", path.display());
+            }
+            return AppSettings::default();
+        }
+    };
+    let parsed = serde_json::from_slice::<AppSettings>(&data);
+    if let Err(e) = &parsed {
         let kept = damaged_path(path);
-        match std::fs::copy(path, &kept) {
-            Ok(_) => eprintln!(
+        match cua_home::write_private(&kept, &data) {
+            Ok(()) => eprintln!(
                 "{} is damaged ({e}); using the defaults, the damaged file is kept as {}",
                 path.display(),
                 kept.display()
@@ -164,7 +172,7 @@ pub fn load(path: &Path) -> AppSettings {
             ),
         }
     }
-    parsed.and_then(Result::ok).unwrap_or_default()
+    parsed.unwrap_or_default()
 }
 
 /// Where a damaged settings file is kept (`settings.json.damaged`).
@@ -194,7 +202,8 @@ pub fn choose_experiment(settings: &AppSettings, row: &str, option: &str) -> App
     s
 }
 
-/// Writes settings atomically (temp file, then rename).
+/// Writes settings atomically (a temp file of its own, then rename), readable
+/// by the owner only: they say which sites were sent to which Space.
 pub fn save(path: &Path, settings: &AppSettings) -> Result<(), CoreError> {
     let mut value = serde_json::to_value(settings).map_err(|e| CoreError::Io(e.to_string()))?;
     // Nightly is stored as `beta`, its old name: a release from before
@@ -207,12 +216,7 @@ pub fn save(path: &Path, settings: &AppSettings) -> Result<(), CoreError> {
         o.insert("updateChannel".into(), STORED_NIGHTLY.into());
     }
     let json = serde_json::to_string_pretty(&value).map_err(|e| CoreError::Io(e.to_string()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| CoreError::Io(e.to_string()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| CoreError::Io(e.to_string()))?;
-    std::fs::rename(&tmp, path).map_err(|e| CoreError::Io(e.to_string()))
+    cua_home::write_private(path, json.as_bytes()).map_err(|e| CoreError::Io(e.to_string()))
 }
 
 /// How the settings file stores [`UpdateChannel::Nightly`] (see [`save`]).
@@ -1059,8 +1063,6 @@ mod tests {
         let retired = load(&path);
         assert!(retired.menu_bar);
         assert_eq!(retired.default_location, Location::Local);
-        std::fs::write(&path, "{nope").unwrap();
-        assert_eq!(load(&path), AppSettings::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1555,5 +1557,71 @@ mod tests {
         .unwrap();
         assert_eq!(load(&path).update_channel, UpdateChannel::Stable);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_settings_file_that_is_not_text_is_kept_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = b"{\"theme\": \"dark\xff\"}";
+        std::fs::write(&path, raw).unwrap();
+        assert_eq!(load(&path), AppSettings::default());
+        assert_eq!(std::fs::read(damaged_path(&path)).unwrap(), raw);
+    }
+
+    /// The file says which sites were sent to which Space: the owner's alone,
+    /// and so is a kept damaged copy.
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save(&path, &AppSettings::default()).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        std::fs::write(&path, "{").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load(&path);
+        assert_eq!(mode(&damaged_path(&path)), 0o600);
+    }
+
+    /// A link planted at the old, guessable temp name is not written through.
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_writes_through_a_planted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, path.with_extension("json.tmp")).unwrap();
+        save(&path, &AppSettings::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(load(&path), AppSettings::default());
+    }
+
+    /// Unix only: Windows may refuse a rename while another is replacing the
+    /// same file, which [`save`] reports.
+    #[cfg(unix)]
+    #[test]
+    fn saves_at_the_same_time_leave_one_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::thread::scope(|t| {
+            for n in 0..8 {
+                let path = &path;
+                t.spawn(move || {
+                    let s = AppSettings {
+                        last_seen_version: Some("x".repeat(n * 5_000)),
+                        ..Default::default()
+                    };
+                    for _ in 0..20 {
+                        save(path, &s).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        serde_json::from_str::<AppSettings>(&text).unwrap();
     }
 }

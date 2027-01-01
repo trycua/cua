@@ -3,6 +3,7 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { accountKey, setStorageAccount } from "./account-storage";
 import {
   defaultAddressee,
   EMPTY_ADDRESS,
@@ -63,6 +64,15 @@ describe("who a message goes to", () => {
     expect(r.next.last).toBe("hermes");
   });
 
+  it("tasks only the agent you named when its @ follows punctuation, never the pinned one too", () => {
+    const state = { ...EMPTY_ADDRESS, pinned: ["claude"], last: "claude" };
+    for (const text of ["**@hermes** take this one", "next,@hermes please"]) {
+      const r = resolveAddressing(base({ state, text }));
+      expect(r.text).toBe(text);
+      expect(r.addressee).toEqual({ handles: ["hermes"], source: "typed" });
+    }
+  });
+
   it("ends the pin when you @ a person, and adds nothing", () => {
     const state = { ...EMPTY_ADDRESS, pinned: ["claude"], last: "claude" };
     const r = resolveAddressing(base({ state, text: "@grace can you look?" }));
@@ -119,7 +129,10 @@ describe("what is kept per Space", () => {
   });
 
   it("is written to this machine so a reload keeps it", () => {
+    setStorageAccount("ada@example.com");
     setAddress("a", { pinned: ["claude"], last: "claude", off: false, told: true });
-    expect(JSON.parse(localStorage.getItem("cua.thread.addressing")!)).toEqual({ a: { pinned: ["claude"], last: "claude", off: false, told: true } });
+    expect(JSON.parse(localStorage.getItem(accountKey("cua.thread.addressing", "ada@example.com"))!)).toEqual({
+      a: { pinned: ["claude"], last: "claude", off: false, told: true },
+    });
   });
 });

@@ -295,6 +295,24 @@ fn decisions_of(v: Value) -> Vec<ElasticDecision> {
         .collect()
 }
 
+/// Reading is anyone's; setting a field is a person's own tool.
+fn budget_call(update: &ElasticBudgetUpdate) -> (&'static str, Value) {
+    if *update == ElasticBudgetUpdate::default() {
+        return ("cloud_budget", json!({}));
+    }
+    (
+        "cloud_budget_set",
+        json!({
+            "max_usd_per_hour": update.max_usd_per_hour,
+            "monthly_usd": update.monthly_usd,
+            "autoscale": update.autoscale,
+            "max_new_hosts": update.max_new_hosts,
+            "warm": update.warm,
+            "allow_metal": update.allow_metal,
+        }),
+    )
+}
+
 fn budget_of(v: Value) -> ElasticBudget {
     let p = &v["policy"];
     ElasticBudget {
@@ -497,20 +515,8 @@ impl Spaces {
     pub async fn cloud_budget(&self, update: ElasticBudgetUpdate) -> Result<ElasticBudget> {
         let host = self.tool_caller();
         run(async move {
-            let v = host
-                .tool_value(
-                    "cloud_budget",
-                    json!({
-                        "max_usd_per_hour": update.max_usd_per_hour,
-                        "monthly_usd": update.monthly_usd,
-                        "autoscale": update.autoscale,
-                        "max_new_hosts": update.max_new_hosts,
-                        "warm": update.warm,
-                        "allow_metal": update.allow_metal,
-                    }),
-                )
-                .await?;
-            Ok(budget_of(v))
+            let (tool, arguments) = budget_call(&update);
+            Ok(budget_of(host.tool_value(tool, arguments).await?))
         })
         .await
     }
@@ -531,6 +537,18 @@ impl Spaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_budget_read_and_a_change_are_two_tools() {
+        let (tool, arguments) = budget_call(&ElasticBudgetUpdate::default());
+        assert_eq!((tool, arguments), ("cloud_budget", json!({})));
+        let (tool, arguments) = budget_call(&ElasticBudgetUpdate {
+            allow_metal: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(tool, "cloud_budget_set");
+        assert_eq!(arguments["allow_metal"], json!(false));
+    }
 
     /// A core prewarm decodes into the binding record (drift guard).
     #[test]

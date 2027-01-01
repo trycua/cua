@@ -14,14 +14,14 @@ import asyncio
 import json
 import time
 import traceback
-from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
 from ..sandboxes import Progress, explain_error, image_facts, open_sandbox
 from ..targets import EnvSpec, Target, TargetError
-from .episode import AgentOptions, run_episode
+from .episode import AgentOptions, discard_evidence, run_episode
 from .output import routed_stdio, task_log
 
 
@@ -169,6 +169,21 @@ def _dataset_session(sandbox: Any, spec: EnvSpec) -> Any:
     return DatasetSession(width=spec.width, height=spec.height)
 
 
+def environment_for(
+    spec: EnvSpec,
+    opener: Opener = open_sandbox,
+    attach: Callable[[Any, EnvSpec], Any] = _attach_session,
+) -> tuple[Opener, Callable[[Any, EnvSpec], Any]]:
+    """How to open ``spec``'s environment and attach a session to it.
+
+    ``opener`` and ``attach`` for a task with a sandbox. A dataset task opens
+    nothing (its opener yields ``None``) and gets a ``DatasetSession``.
+    """
+    if spec.needs_sandbox:
+        return opener, attach
+    return _no_sandbox, _dataset_session
+
+
 class BatchRunner:
     def __init__(
         self,
@@ -229,9 +244,10 @@ class BatchRunner:
     async def run_job(self, job: Job) -> JobResult:
         """Run one variant; retry infrastructure failures up to ``retries`` times.
 
-        A retry starts over in a fresh sandbox. Only failures before the task
-        was evaluated retry (sandbox start, connection, setup errors); an agent
-        failure, a finished evaluation or a cancellation never does.
+        A retry starts over in a fresh sandbox. Only failures before the agent
+        started retry (sandbox start, connection, setup errors): once it has,
+        another run would be a second attempt at the task. An agent failure, a
+        grader error or a cancellation never retries.
         """
         retries = 0
         while True:
@@ -240,7 +256,7 @@ class BatchRunner:
                 return result
             retries += 1
             delay = min(60.0, self.retry_backoff_s * 2 ** (retries - 1))
-            with task_log(job.output_dir / "run.log"):
+            with suppress(OSError), task_log(job.output_dir / "run.log"):
                 print(f"\n↻ Retrying {job.name} ({retries}/{self.retries}) in {delay:.0f}s")
             await asyncio.sleep(delay)
 
@@ -269,16 +285,41 @@ class BatchRunner:
         result._timing = {}  # type: ignore[attr-defined]
         result._error_obj = None  # type: ignore[attr-defined]
         started = time.monotonic()
+        try:
+            await self._run_logged(job, result, started)
+        except OSError as error:
+            # Its directory or log cannot be written (a full disk, a file in the
+            # way): this variant has failed, the others go on.
+            result.status = "failed"
+            result.error = explain_error(error, spec, target)
+            result._error_obj = error  # type: ignore[attr-defined]
+        self._finish(job, result, started)
+        return result
+
+    async def _run_logged(self, job: Job, result: JobResult, started: float) -> None:
+        """Run the variant with its output in ``run.log`` and record the outcome."""
+        from ..results import _now_utc
+
+        target, spec = self.target, job.spec
+        agent_started = False
         job.output_dir.mkdir(parents=True, exist_ok=True)
+        # An earlier run in the same --output-dir (or the attempt being retried)
+        # left its result here. If this one is killed, that must not pass for its own,
+        # nor may the earlier trajectory, trace or agent logs if it fails before it
+        # writes any.
+        (job.output_dir / "result.json").unlink(missing_ok=True)
+        discard_evidence(job.output_dir, job.variant)
         self._status(job, "starting")
 
-        opener, attach = self._opener, self._attach
-        if not spec.needs_sandbox:
-            opener, attach = _no_sandbox, _dataset_session
+        opener, attach = environment_for(spec, self._opener, self._attach)
 
         def on_progress(event: Progress) -> None:
             print(f"[sandbox] {event.stage}: {event.message}")
             self.reporter.progress(job, event)
+
+        def on_agent_start() -> None:
+            nonlocal agent_started
+            agent_started = True
 
         with task_log(job.output_dir / "run.log"):
             print(f"== {job.name} on {target.on} ({result.backend}) ==")
@@ -302,7 +343,12 @@ class BatchRunner:
                     session = attach(sandbox, spec)
                     try:
                         episode = await run_episode(
-                            env, job.variant, self.opts, job.output_dir, session=session
+                            env,
+                            job.variant,
+                            self.opts,
+                            job.output_dir,
+                            session=session,
+                            on_agent_start=on_agent_start,
                         )
                     finally:
                         await session.close()
@@ -315,26 +361,37 @@ class BatchRunner:
                 else:
                     result.error = f"agent failure: {episode.failure_mode}"
                     print(f"\n✗ Task failed: {result.error}")
-            except asyncio.CancelledError:
-                result.status = "cancelled"
-                result.error = "cancelled"
-                print("\n✗ Task cancelled (sandbox released)")
-                self._finish(job, result, started)
-                raise
-            except Exception as error:  # noqa: BLE001 - one variant never stops the batch
+            # One variant never stops the batch. Task code runs in this process,
+            # so its sys.exit() arrives here too.
+            except (Exception, SystemExit, asyncio.CancelledError) as error:  # noqa: BLE001
+                # Task code may also raise CancelledError itself (it awaited
+                # something it had cancelled); nobody cancelled the variant then.
+                if (
+                    isinstance(error, asyncio.CancelledError)
+                    and asyncio.current_task().cancelling()
+                ):
+                    result.status = "cancelled"
+                    result.error = "cancelled"
+                    print("\n✗ Task cancelled (sandbox released)")
+                    self._finish(job, result, started)
+                    raise
                 result.error = explain_error(error, spec, target)
                 result._error_obj = error  # type: ignore[attr-defined]
-                result._retryable = not isinstance(error, TargetError)  # type: ignore[attr-defined]
+                result._retryable = not (  # type: ignore[attr-defined]
+                    agent_started or isinstance(error, TargetError)
+                )
                 traceback.print_exc()
                 print(f"\n✗ Task failed: {result.error}")
-        self._finish(job, result, started)
-        return result
 
     def _finish(self, job: Job, result: JobResult, started: float) -> None:
         from ..results import _now_utc, harbor_trial_fields
 
         result.duration_s = round(time.monotonic() - started, 2)
-        payload = {"schema_version": RESULT_SCHEMA_VERSION, **asdict(result)}
+        # Not asdict(): it deep-copies the evaluation, which may hold anything.
+        payload = {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            **{f.name: getattr(result, f.name) for f in fields(result)},
+        }
         # Harbor TrialResult fields, additive (harbor tooling reads them).
         payload.update(
             harbor_trial_fields(
@@ -361,5 +418,5 @@ class BatchRunner:
             (job.output_dir / "result.json").write_text(json.dumps(payload, indent=2))
         except OSError:
             pass
-        fields = {"reward": result.reward, "error": result.error}
-        self._status(job, result.status, **{k: v for k, v in fields.items() if v is not None})
+        update = {"reward": result.reward, "error": result.error}
+        self._status(job, result.status, **{k: v for k, v in update.items() if v is not None})

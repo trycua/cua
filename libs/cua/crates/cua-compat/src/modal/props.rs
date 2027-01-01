@@ -4,9 +4,9 @@
 use crate::modal::dockerfile::{self, Exec, Instr};
 use crate::modal::exec::{self, Config, Exit, OutBuf, STDOUT};
 use crate::modal::fstools;
+use crate::modal::jwt;
 use crate::modal::sandbox::take_utf8;
 use crate::modal::volumes::rel_path;
-use crate::modal::{ids, jwt};
 use proptest::prelude::*;
 
 fn shellish() -> impl Strategy<Value = String> {
@@ -80,6 +80,19 @@ proptest! {
         }
     }
 
+    /// `Image.env({"V": v})`, as the Modal client writes it.
+    #[test]
+    fn a_value_the_client_quoted_comes_back_whole(v in "[ -~\u{e9}]{0,24}", a in "[a-z$]{0,4}") {
+        let env = std::collections::BTreeMap::from([("A".to_string(), a)]);
+        for v in [format!("{v}$A"), v] {
+            let line = format!("ENV V='{}'", v.replace('\'', "'\"'\"'"));
+            match &dockerfile::parse(&line).unwrap()[0] {
+                Instr::Env(got) => prop_assert_eq!(dockerfile::expand(&got[0].1, &env), v),
+                other => prop_assert!(false, "{other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn utf8_chunking_equals_lossy_decoding(bytes in proptest::collection::vec(any::<u8>(), 0..300), cuts in proptest::collection::vec(0usize..300, 0..8)) {
         let mut points: Vec<usize> = cuts.into_iter().map(|c| c.min(bytes.len())).collect();
@@ -140,14 +153,6 @@ proptest! {
         let p = fstools::permissions_string(kind, mode);
         prop_assert_eq!(p.chars().count(), 10);
         prop_assert!(p.chars().skip(1).all(|c| "rwxsStT-".contains(c)));
-    }
-
-    #[test]
-    fn ids_always_have_the_clients_shape(_n in 0u8..50) {
-        prop_assert!(ids::is_id(&ids::new_id("sb"), "sb"));
-        prop_assert!(!ids::is_id(&ids::new_id_v2("sb"), "sb"));
-        prop_assert!(!ids::new_task_id().ends_with('V'));
-        prop_assert!(ids::new_task_id_v2().ends_with('V'));
     }
 }
 

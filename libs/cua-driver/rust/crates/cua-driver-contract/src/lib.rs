@@ -14,15 +14,20 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+mod browser_tabs;
+pub use browser_tabs::*;
+mod ambient;
+pub use ambient::*;
 pub mod compatibility;
 pub mod cursor;
 mod cursor_tools;
 mod desktop;
+pub use desktop::capture_filter_schema;
 mod inputs;
 mod outputs;
 mod session;
-mod verification;
 mod visual;
+pub mod window_id;
 mod windows;
 pub mod witness;
 pub use windows::*;
@@ -46,39 +51,28 @@ fn drop_schemars_numeric_format(schema: &mut Schema) {
     }
 }
 
-pub use cursor::CursorEffectSetting;
 pub use cursor::{
-    classify_cursor_semantics, CursorAction, CursorDelivery, CursorMotionEffects,
-    CursorMotionEffectsOutput, CursorMotionStyle, CursorMotionTiming, CursorPlayback,
-    CursorReducedMotion, CursorSemantics, CursorTarget, CursorThemeSelection,
+    classify_cursor_semantics, CursorAction, CursorDelivery, CursorSemantics, CursorTarget,
 };
 pub use inputs::{
-    ActionTarget, CaptureScope, ClickButton, ClickInput, ClickPosition, ClipboardReadInput,
-    ClipboardWriteInput, CursorBadgeSelection, CursorMotionSelection, DesktopScope, DragInput,
-    EndSessionInput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
-    GetScreenSizeInput, GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput,
-    LegacyClickInput, ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection,
-    ScrollInput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
+    ActionTarget, ClickButton, ClickInput, ClickPosition, ClipboardReadInput, ClipboardWriteInput,
+    CursorBadgeSelection, DesktopMetadata, DragInput, EndSessionInput, GetAgentCursorStateInput,
+    GetDesktopStateInput, GetSessionInput, HoverInput, InputDeliveryMode, InvokeMenuInput,
+    LegacyClickInput, ListSessionsInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
+    SetAgentCursorInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
     MULTI_CALL_SESSION_DESCRIPTION,
 };
 pub use outputs::{
     advertised_output_schema, conforming_error_envelope, is_refusal_envelope,
-    refusal_envelope_schema, ActionDelivery, ActionDeliveryMode, ActionEffect, ActionError,
-    ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
+    refusal_envelope_schema, ActionCommit, ActionDelivery, ActionDeliveryMode, ActionEffect,
+    ActionError, ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
     ActionEvidenceKind, ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute,
     AgentOverlayCapture, AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput,
-    CursorBadgeOutput, CursorMotionOutput, CursorPointOutput, CursorPositionOutput,
-    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EffectiveScope, EndSessionOutput,
-    GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput, SessionClientKindOutput,
-    SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
-    SetAgentCursorBadgeOutput, SetAgentCursorEnabledOutput, SetAgentCursorMotionOutput,
-    SetAgentCursorThemeOutput, StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
-};
-pub use verification::{
-    BoundsExpectation, ElementPredicate, ElementSelector, PredicateOutcome, StatePredicate,
-    UnknownReason, VerificationStatus, VerifyStateInput, VerifyStateOutput, WindowPredicate,
-    VERIFY_STATE_DEFAULT_TIMEOUT_MS,
+    CursorBadgeOutput, CursorPointOutput, CursorPositionOutput, DesktopStateOutput,
+    EndSessionOutput, GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput,
+    SessionClientKindOutput, SessionLifecycleState, SessionOutput, SessionStateOutput,
+    SessionTransportOutput, SetAgentCursorOutput, StartSessionOutput, ToolOutput,
+    TOOL_INVOCATION_FAILED_CODE,
 };
 pub use visual::{
     ParseVisualRegionsInput, ParseVisualRegionsOptions, ParseVisualRegionsOutput,
@@ -95,7 +89,7 @@ pub const TOOLS_LIST_SCHEMA_VERSION: &str = "1";
 pub const CAPABILITY_VERSION: &str = "1";
 
 /// Shape version for the checked-in generated client contract.
-pub const CONTRACT_VERSION: &str = "0.9.0";
+pub const CONTRACT_VERSION: &str = "0.12.0";
 
 /// Legacy version negotiated by `initialize.params.protocolVersion` and served
 /// by the loopback HTTP compatibility endpoint. Modern stdio discovery and
@@ -108,37 +102,51 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 /// runtime validation, SDK normalization, and the execution seam cannot drift.
 pub const ACTION_RESULT_TOOLS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
+    "hover",
     "scroll",
     "drag",
-    "mouse_drag",
     "parallel_mouse_drag",
-    "move_cursor",
-    "mouse_button_down",
-    "mouse_button_up",
     "type_text",
-    "type_text_chars",
     "press_key",
-    "hotkey",
     "set_value",
     "set_window_frame",
     "invoke_menu",
-    "browser_click",
-    "browser_pointer",
-    "browser_type",
 ];
+
+/// Desktop tools allowed on a remote driver connection. Session authority,
+/// host management, recording paths, shell and local files stay on the host.
+pub fn remote_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "active_context"
+            | "browser_window_tabs"
+            | "select_browser_tab"
+            | "screen_lock"
+            | "get_desktop_state"
+            | "list_windows"
+            | "get_window_state"
+            | "click"
+            | "hover"
+            | "scroll"
+            | "drag"
+            | "type_text"
+            | "press_key"
+            | "invoke_menu"
+            | "set_window_frame"
+            | "clipboard_read"
+            | "clipboard_write"
+            | "get_agent_cursor_state"
+            | "set_agent_cursor"
+    )
+}
 
 pub fn is_action_result_tool(name: &str) -> bool {
     ACTION_RESULT_TOOLS.contains(&name)
 }
 
 /// Action-result tools that act on native desktop state.
-///
-/// Browser actions are scheduled per CDP tab inside the browser engine; every
-/// other action-result tool drives the shared native input and window state.
 pub fn is_desktop_action_result_tool(name: &str) -> bool {
-    is_action_result_tool(name) && !name.starts_with("browser_")
+    is_action_result_tool(name)
 }
 
 #[derive(
@@ -249,7 +257,6 @@ fn build_manifest() -> ContractManifest {
     let mut tools = session::contracts();
     tools.extend(desktop::contracts());
     tools.extend(cursor_tools::contracts());
-    tools.extend(verification::contracts());
     tools.extend(visual::contracts());
     tools.sort_by(|left, right| left.name.cmp(&right.name));
     ContractManifest {
@@ -463,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_is_sorted_and_versioned() {
+    fn manifest_is_sorted() {
         let manifest = manifest();
         let names: Vec<_> = manifest
             .tools
@@ -473,8 +480,6 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort_unstable();
         assert_eq!(names, sorted);
-        assert_eq!(manifest.contract_version, "0.9.0");
-        assert!(manifest.experimental);
     }
 
     /// The `tools/call` boundary decides whether a client will validate a
@@ -522,46 +527,15 @@ mod tests {
     }
 
     #[test]
-    fn verify_state_is_a_portable_read_only_contract() {
-        let contract = tool_contract("verify_state").expect("verify_state contract");
-        assert_eq!(contract.schema_mode, SchemaMode::PortableSubset);
-        assert!(contract.annotations.read_only);
-        assert!(!contract.annotations.destructive);
-        assert!(contract
-            .capabilities
-            .iter()
-            .any(|capability| capability == "state.verify"));
-        assert_eq!(
-            contract.input_schema["required"],
-            serde_json::json!(["pid", "window_id", "expect"])
-        );
-        assert_eq!(
-            contract.input_schema["properties"]["expect"]["items"]["properties"]["element"]
-                ["properties"]["exists"]["type"],
-            serde_json::json!("boolean")
-        );
-        assert!(
-            contract.input_schema["properties"]["expect"]["items"]["properties"]["element"]
-                ["properties"]["exists"]
-                .get("enum")
-                .is_none(),
-            "verify_state element.exists should not specify enum (must remain plain boolean for Gemini function-calling compatibility)"
-        );
-    }
-
-    #[test]
     fn portable_action_sessions_explain_named_multi_call_runs() {
         for name in [
             "click",
             "clipboard_read",
             "clipboard_write",
             "drag",
-            "get_cursor_position",
             "get_desktop_state",
-            "get_screen_size",
-            "hotkey",
+            "hover",
             "invoke_menu",
-            "move_cursor",
             "press_key",
             "scroll",
             "set_window_frame",
@@ -576,19 +550,6 @@ mod tests {
                 .join(" ");
             assert_eq!(description, MULTI_CALL_SESSION_DESCRIPTION, "{name}");
         }
-
-        let verify = tool_contract("verify_state").expect("verify_state contract");
-        let description = verify.input_schema["properties"]["session"]["description"]
-            .as_str()
-            .expect("verify_state session description")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(description.starts_with(MULTI_CALL_SESSION_DESCRIPTION));
-        assert!(description.contains("never selects capture modality or authorization"));
-
-        assert!(MULTI_CALL_SESSION_DESCRIPTION.contains("prefer a short public session label"));
-        assert!(MULTI_CALL_SESSION_DESCRIPTION.contains("repeat it on every call that accepts it"));
     }
 
     #[test]
@@ -624,12 +585,9 @@ mod tests {
         for name in [
             "click",
             "drag",
-            "get_cursor_position",
             "get_desktop_state",
-            "get_screen_size",
-            "hotkey",
+            "hover",
             "invoke_menu",
-            "move_cursor",
             "press_key",
             "scroll",
             "set_window_frame",
@@ -752,15 +710,7 @@ mod tests {
     #[test]
     fn desktop_action_contracts_share_the_strict_action_result() {
         let expected = ActionResult::output_schema();
-        for name in [
-            "click",
-            "drag",
-            "hotkey",
-            "move_cursor",
-            "press_key",
-            "scroll",
-            "type_text",
-        ] {
+        for name in ["click", "drag", "hover", "press_key", "scroll", "type_text"] {
             let contract = tool_contract(name).expect("desktop action contract");
             assert_eq!(
                 contract.success_output_schema,
@@ -785,25 +735,14 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>();
-        assert_eq!(
-            required,
-            [
-                "session",
-                "capture_scope",
-                "effective_scope",
-                "desktop_capture_authorized",
-                "desktop_unlocked",
-                "active",
-                "revived",
-            ]
-        );
+        assert_eq!(required, ["session", "active", "revived"]);
     }
 
     #[test]
     fn typed_success_outputs_accept_extensions_and_reject_wrong_common_fields() {
         assert_eq!(
             validate_success_output(
-                "get_screen_size",
+                "get_desktop_state",
                 serde_json::json!({
                     "width": 1512,
                     "height": 982,
@@ -814,7 +753,7 @@ mod tests {
             Ok(true)
         );
         assert!(validate_success_output(
-            "get_screen_size",
+            "get_desktop_state",
             serde_json::json!({
                 "width": "1512",
                 "height": 982,

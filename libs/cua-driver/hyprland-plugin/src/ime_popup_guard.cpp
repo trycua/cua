@@ -1,6 +1,10 @@
 #include "ime_popup_guard.hpp"
 
+#if CUA_HYPRLAND_MANAGER_NAMESPACE_API
+#include <src/input/InputMethodPopup.hpp>
+#else
 #include <src/managers/input/InputMethodPopup.hpp>
+#endif
 #include <src/plugins/PluginAPI.hpp>
 #include <src/protocols/core/Compositor.hpp>
 

@@ -31,7 +31,14 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         return;
     }
     let dir = ctx.scratch.clone();
-    if let Err(error) = ctx.client.make_dir(&dir).await {
+    let made = match ctx
+        .within(Duration::from_secs(20), ctx.client.make_dir(&dir))
+        .await
+    {
+        Some(result) => result.map(|_| ()).map_err(|error| error.to_string()),
+        None => Err("no answer".to_owned()),
+    };
+    if let Err(error) = made {
         rec.push(
             Check::new(
                 "files.roundtrip",
@@ -345,7 +352,7 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
     )
     .await;
 
-    let _ = ctx.client.remove(&dir, true).await;
+    let _ = tokio::time::timeout(crate::TIDY_TIME, ctx.client.remove(&dir, true)).await;
 }
 
 /// A bare HTTP/1.1 GET with no credentials (bounded to 1 MiB).
@@ -397,7 +404,7 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
             break;
         }
         let start = line_end + 2;
-        if data.len() < start + size {
+        if data.len().saturating_sub(start) < size {
             break;
         }
         out.extend_from_slice(&data[start..start + size]);
@@ -415,5 +422,8 @@ mod tests {
             b"hello!"
         );
         assert_eq!(super::dechunk(b"0\r\n\r\n"), b"");
+        // A chunk size no body can have.
+        assert_eq!(super::dechunk(b"ffffffffffffffff\r\nhello\r\n"), b"");
+        assert_eq!(super::dechunk(b"5\r\n"), b"");
     }
 }

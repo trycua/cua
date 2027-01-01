@@ -470,7 +470,6 @@ mod tests {
                     ttl_seconds: 60,
                     idle_ttl_seconds: 30,
                     capability_manifest_path: None,
-                    bounded_manifest_path: None,
                 })
                 .await;
             assert!(result.is_err());

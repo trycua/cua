@@ -331,10 +331,17 @@ pub fn with_via(mut s: NetworkSettings, word: &str) -> Result<NetworkSettings> {
     Ok(s)
 }
 
+/// Whether `settings` reach nothing on the internet, by address or name.
+fn closed(settings: &NetworkSettings) -> bool {
+    settings.default_drops() && settings.custom.allow.is_empty()
+}
+
 /// Refuses an exit an agent may not choose: this computer (it shares this
 /// machine's network, which only the user decides, as `hotspot_start`
-/// asks) and a SOCKS5 proxy. A Space of its tree, or none, an agent may
-/// pick.
+/// asks) and a SOCKS5 proxy. An agent may pick a Space of its tree for a
+/// Space that has no exit. The exit a Space has is the user's to change:
+/// what it lets through holds for the Space too. An agent leaves it only by
+/// closing the network.
 pub fn refuse_exit_by_agent(
     settings: &NetworkSettings,
     current: Option<&NetworkSettings>,
@@ -342,6 +349,12 @@ pub fn refuse_exit_by_agent(
     use cua_vmm::network::EgressVia as V;
     if settings.via == current.and_then(|c| c.via.clone()) {
         return Ok(());
+    }
+    if current.is_some_and(|c| c.via.is_some()) && !closed(settings) {
+        return Err(Error::invalid(
+            "changing the exit a Space has is the user's to choose: ask them to run \
+             `cua network set <space> --via ...` (or use the app)",
+        ));
     }
     match &settings.via {
         None | Some(V::Space(_)) => Ok(()),
@@ -438,7 +451,8 @@ pub fn parse_network(word: &str, allow: &[String], deny: &[String]) -> Result<Ne
 /// Refuses settings an agent (an MCP call) may not choose: anything that
 /// opens more than Internet only (`localhost`, `lan`, `unprotected`, an
 /// allow past the default blocks), or, with `current`, more than the Space
-/// has now. Opening more is the user's to do, in the app or the CLI.
+/// has now. Everything `current` blocks stays blocked, by address and by
+/// name. Opening more is the user's to do, in the app or the CLI.
 pub fn refuse_widening_by_agent(
     settings: &NetworkSettings,
     current: Option<&NetworkSettings>,
@@ -451,22 +465,62 @@ pub fn refuse_widening_by_agent(
     if !settings.widenings().is_empty() {
         return user_only("Opening more than Internet only");
     }
-    if let Some(current) = current {
+    if let Some(current) = current
+        && settings.preset != NetworkPreset::None
+    {
         // No more open than now: cutting it down to what the Space has now
-        // changes nothing.
+        // changes nothing. As the exit judges them, if there is one: with an
+        // exit the host's own rules leave the allow list out
+        // ([`refuse_exit_by_agent`] judges the exit).
         // Names count too: a name allowed now that the Space didn't let
-        // through before is more open.
+        // through before is more open, and so is a blocked one let go.
+        let (asked, now) = (settings.exit_settings(), current.exit_settings());
         let ctx = NetworkContext::default();
-        let want = cua_vmm::network::compile_named(settings, &ctx, Mode::Secure)
-            .map_err(|e| Error::invalid(e.0))?;
-        let within =
-            cua_vmm::network::compile_named(&settings.intersect(current), &ctx, Mode::Secure)
-                .map_err(|e| Error::invalid(e.0))?;
-        if want.0 != within.0 || want.1.allow.iter().any(|n| !within.1.allow.contains(n)) {
+        let compile = |s: &NetworkSettings| {
+            cua_vmm::network::compile_named(s, &ctx, Mode::Secure).map_err(|e| Error::invalid(e.0))
+        };
+        let (want, names) = compile(&asked)?;
+        let (within, names_within) = compile(&asked.intersect(&now))?;
+        if want != within || names.allow.iter().any(|n| !names_within.allow.contains(n)) {
             return user_only("Opening more than the Space has now");
+        }
+        let kept = |blocked: &str| {
+            names.deny.iter().any(|d| name_covers(d, blocked))
+                // Without internet only an allowed name gets through.
+                || asked.default_drops()
+                    && !names
+                        .allow
+                        .iter()
+                        .any(|a| name_covers(a, blocked) || name_covers(blocked, a))
+        };
+        if let Some(gone) = now.custom.split_domains().1.deny.iter().find(|b| !kept(b)) {
+            return user_only(&format!("Unblocking {gone}"));
         }
     }
     Ok(())
+}
+
+/// Whether the name rule `rule` (`example.com`, `*.example.com`) matches
+/// every name `other` does. Both as [`EgressPolicy::split_domains`] gives
+/// them: lowercase, no trailing dot.
+///
+/// [`EgressPolicy::split_domains`]: crate::egress::EgressPolicy::split_domains
+fn name_covers(rule: &str, other: &str) -> bool {
+    rule == other
+        || rule
+            .strip_prefix('*')
+            .is_some_and(|suffix| suffix.starts_with('.') && other.ends_with(suffix))
+}
+
+/// Records where a Space is in its tree.
+pub(crate) fn place_in_tree(m: &mut SpaceMeta, net: &CreateNetwork) {
+    m.parent = net.parent.clone();
+    m.root = net.root.clone();
+    m.depth = net.depth;
+    if let Some(p) = &net.parent {
+        m.origin = Some(crate::tree::ORIGIN_CHILD.into());
+        m.labels.insert(crate::tree::PARENT_LABEL.into(), p.clone());
+    }
 }
 
 /// The settings a parent Space has: its own, or what it would migrate to.
@@ -540,15 +594,15 @@ impl Spaces {
             None | Some("") => None,
             Some(p) => {
                 let id = self.resolve(p)?.to_string();
-                if self.inner.registry.get(&id)?.is_none()
-                    && self.inner.registry.meta(&id).is_none()
-                {
+                // An unreadable record is an error: taken for a parent with no
+                // rules, it would give the child open internet.
+                let meta = self.inner.registry.try_meta(&id)?;
+                if meta.is_none() && self.inner.registry.get(&id)?.is_none() {
                     return Err(Error::NotFound(format!("parent {p}")));
                 }
-                let meta = self.inner.registry.meta(&id);
                 // Not deeper than its tree allows.
                 let root_meta = match meta.as_ref().and_then(|m| m.root.clone()) {
-                    Some(r) => self.inner.registry.meta(&r),
+                    Some(r) => self.inner.registry.try_meta(&r)?,
                     None => meta.clone(),
                 };
                 crate::tree::child_depth(
@@ -570,7 +624,7 @@ impl Spaces {
                 let exit_root = self
                     .inner
                     .registry
-                    .meta(&exit)
+                    .try_meta(&exit)?
                     .and_then(|m| m.root)
                     .unwrap_or_else(|| exit.clone());
                 if exit_root != root {
@@ -599,13 +653,7 @@ impl Spaces {
         self.inner.registry.update_meta(id, |m| {
             m.network = Some(net.settings.clone());
             m.network_generation = m.network_generation.saturating_add(1).max(1);
-            m.parent = net.parent.clone();
-            m.root = net.root.clone();
-            m.depth = net.depth;
-            if let Some(p) = &net.parent {
-                m.origin = Some(crate::tree::ORIGIN_CHILD.into());
-                m.labels.insert(crate::tree::PARENT_LABEL.into(), p.clone());
-            }
+            place_in_tree(m, net);
         })
     }
 
@@ -614,7 +662,7 @@ impl Spaces {
     /// no record here.
     pub fn network(&self, space: &str) -> Result<Option<SpaceNetwork>> {
         let id = self.resolve(space)?.to_string();
-        Ok(self.inner.registry.meta(&id).map(|m| SpaceNetwork {
+        Ok(self.inner.registry.try_meta(&id)?.map(|m| SpaceNetwork {
             settings: settings_of(Some(&m)),
             note: m.network_note.clone(),
             notice_pending: m.network_notice_pending || m.network.is_none(),
@@ -663,6 +711,72 @@ impl Spaces {
         widen: bool,
         tree: bool,
     ) -> Result<cua_vmm::network::Applied> {
+        let _turn = self.network_turn(space).await?;
+        self.set_network_in_turn(space, settings, widen, tree).await
+    }
+
+    /// Waits for the turn to change the network of `space`'s tree: what is
+    /// read after it holds until the guard drops.
+    pub(crate) async fn network_turn(
+        &self,
+        space: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let id = self.resolve(space)?.to_string();
+        let meta = self.inner.registry.try_meta(&id)?;
+        let root = meta.and_then(|m| m.root).unwrap_or(id);
+        Ok(self.inner.network_turns.wait(&root).await)
+    }
+
+    /// [`Self::set_network`] for an agent: `change` makes the new settings
+    /// from the ones the Space has, and they may only tighten them
+    /// ([`refuse_widening_by_agent`], [`refuse_exit_by_agent`]), for the
+    /// Space and for every Space below it that the change reaches. Checked
+    /// in the tree's turn, so a rule the user adds meanwhile is not lost.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn set_network_by_agent(
+        &self,
+        space: &str,
+        tree: bool,
+        change: impl FnOnce(&NetworkSettings) -> Result<NetworkSettings>,
+    ) -> Result<Applied> {
+        let _turn = self.network_turn(space).await?;
+        let key = self.resolve(space)?.to_string();
+        let current = settings_of(self.inner.registry.try_meta(&key)?.as_ref());
+        let asked = self.resolve_via(&key, &change(&current)?)?;
+        refuse_widening_by_agent(&asked, Some(&current))?;
+        refuse_exit_by_agent(&asked, Some(&current))?;
+        for below in crate::tree::descendants(&self.inner.registry.all_meta(), &key) {
+            let theirs = settings_of(self.inner.registry.try_meta(&below)?.as_ref());
+            let refused = if tree {
+                // It takes the new settings in place of its own.
+                refuse_widening_by_agent(&asked, Some(&theirs))
+                    .and_then(|()| refuse_exit_by_agent(&asked, Some(&theirs)))
+            } else if asked.via.is_some() {
+                // It keeps its own, with its parent's exit.
+                let moved = NetworkSettings {
+                    via: asked.via.clone(),
+                    ..theirs.clone()
+                };
+                refuse_exit_by_agent(&moved, Some(&theirs))
+            } else {
+                Ok(())
+            };
+            refused.map_err(|e| match e {
+                Error::InvalidArgument(why) => Error::invalid(format!("{below}: {why}")),
+                e => e,
+            })?;
+        }
+        self.set_network_in_turn(&key, &asked, false, tree).await
+    }
+
+    /// [`Self::set_network`], in the tree's turn.
+    pub(crate) async fn set_network_in_turn(
+        &self,
+        space: &str,
+        settings: &NetworkSettings,
+        widen: bool,
+        tree: bool,
+    ) -> Result<Applied> {
         settings.validate().map_err(|e| Error::invalid(e.0))?;
         // Changing a Space's network needs the secure default.
         if Mode::from_env() == Mode::Legacy {
@@ -681,12 +795,17 @@ impl Spaces {
             });
         };
         let key = id.to_string();
-        let meta = self.inner.registry.meta(&key).unwrap_or_default();
+        // An unreadable record is an error: taken for one without a parent,
+        // it would let a child out of its parent's rules.
+        let meta = self.inner.registry.try_meta(&key)?.unwrap_or_default();
         let settings = &self.resolve_via(&key, settings)?;
-        let parent = meta.parent.clone().map(|p| {
-            let m = self.inner.registry.meta(&p);
-            (p, m)
-        });
+        let parent = match meta.parent.clone() {
+            Some(p) => {
+                let m = self.inner.registry.try_meta(&p)?;
+                Some((p, m))
+            }
+            None => None,
+        };
         let resolved = resolve_create(settings.clone(), parent, widen && meta.parent.is_some())?;
         if widen && meta.parent.is_none() {
             return Err(Error::invalid(
@@ -717,7 +836,9 @@ impl Spaces {
         })?;
         // Its children stay within it: each keeps its own settings, intersected
         // with the new ones (a child someone widened keeps that), or with
-        // `tree` takes the new ones.
+        // `tree` takes the new ones. One that can't be changed leaves the
+        // others, and the exit, to follow all the same.
+        let mut failed = None;
         for child in crate::tree::children_of(&self.inner.registry.all_meta(), &key) {
             let current = self.inner.registry.meta(&child);
             let widened = current
@@ -727,7 +848,8 @@ impl Spaces {
             if widened && !tree {
                 // It keeps what it was allowed, but takes the parent's exit.
                 let own = settings_of(current.as_ref());
-                Box::pin(self.set_network(&child, &own, true, false)).await?;
+                let r = Box::pin(self.set_network_in_turn(&child, &own, true, false)).await;
+                failed = failed.or(r.err());
                 continue;
             }
             let child_settings = if tree {
@@ -735,12 +857,16 @@ impl Spaces {
             } else {
                 settings_of(current.as_ref())
             };
-            Box::pin(self.set_network(&child, &child_settings, false, tree)).await?;
+            let r = Box::pin(self.set_network_in_turn(&child, &child_settings, false, tree)).await;
+            failed = failed.or(r.err());
         }
         // Its exit and published host ports follow at once.
         #[cfg(feature = "spaces-hotspot")]
         self.exit_changed(&key);
-        Ok(applied)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(applied),
+        }
     }
 
     /// `settings` with an exit Space named by its canonical id, checked:
@@ -807,7 +933,7 @@ impl Spaces {
     pub async fn network_info(&self, space: &str) -> Result<NetworkInfo> {
         let id = self.resolve(space)?;
         let key = id.to_string();
-        let meta = self.inner.registry.meta(&key);
+        let meta = self.inner.registry.try_meta(&key)?;
         let settings = settings_of(meta.as_ref());
         let (enforcement, point) = match &id {
             crate::SpaceId::Local { name } => match self.inner.sandboxes.connect(name).await {
@@ -856,6 +982,49 @@ impl Spaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_child_of_a_parent_with_unreadable_rules_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(home.path()).build();
+        let registry = spaces.registry();
+        registry
+            .update_meta("local:parent", |m| {
+                m.network = Some(NetworkSettings::none())
+            })
+            .unwrap();
+        let child = || crate::SpaceCreate {
+            parent: Some("local:parent".into()),
+            on: Some(cua_sandbox_core::placement::On::Local),
+            name: Some("child".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            spaces.create_network(&child()).unwrap().settings.preset,
+            NetworkPreset::None
+        );
+        // Registered too, so only its rules are in doubt.
+        registry
+            .upsert(
+                cua_proto::daemon::v1::Space {
+                    id: "local:parent".into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+        for raw in ["", "{\"local:parent\": {\"netw"] {
+            std::fs::write(registry.meta_path(), raw).unwrap();
+            for e in [
+                spaces.create_network(&child()).err(),
+                spaces.create(child()).await.err(),
+            ] {
+                let e = e.expect("refused").to_string();
+                assert!(e.contains("is not a list of Space records"), "{raw:?}: {e}");
+            }
+            assert!(registry.get("local:child").unwrap().is_none());
+        }
+    }
 
     #[test]
     fn one_word_networks() {
@@ -931,6 +1100,103 @@ mod tests {
             refuse_widening_by_agent(&private, None).is_err(),
             "a LAN allow"
         );
+    }
+
+    #[test]
+    fn agents_keep_every_block() {
+        let net = |word: &str, allow: &[&str], deny: &[&str]| {
+            let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            parse_network(word, &list(allow), &list(deny)).unwrap()
+        };
+        let now = net(
+            "internet",
+            &[],
+            &["Bad.example.", "*.ads.corp.example", "8.8.8.8"],
+        );
+        let kept = ["bad.example", "*.ads.corp.example", "8.8.8.8"];
+        let ok = |s: &NetworkSettings, now: &NetworkSettings| {
+            refuse_widening_by_agent(s, Some(now)).map_err(|e| e.to_string())
+        };
+        ok(&now, &now).unwrap();
+        ok(&net("internet", &[], &kept), &now).unwrap();
+        ok(&NetworkSettings::none(), &now).unwrap();
+        // More blocks, and wider ones.
+        let more = ["bad.example", "*.corp.example", "8.8.8.8", "9.9.9.9"];
+        ok(&net("internet", &[], &more), &now).unwrap();
+        // Any one of them let go, or narrowed.
+        for deny in [
+            &[][..],
+            &["8.8.8.8"],
+            &["bad.example", "8.8.8.8"],
+            &["*.ads.corp.example", "8.8.8.8"],
+            &["*.bad.example", "*.ads.corp.example", "8.8.8.8"],
+            &["bad.example", "a.ads.corp.example", "8.8.8.8"],
+            &["bad.example", "*.ads.corp.example"],
+        ] {
+            let e = ok(&net("internet", &[], deny), &now).unwrap_err();
+            assert!(e.contains("cua network set"), "{deny:?}: {e}");
+        }
+        let e = ok(&net("internet", &[], &kept[1..]), &now).unwrap_err();
+        assert!(e.contains("Unblocking bad.example"), "{e}");
+        // From no internet only allowed names pass, so a block may go only
+        // where none of them reaches it.
+        let named = net("internet", &[], &["bad.example", "*.ads.corp.example"]);
+        ok(&net("custom:none", &["pypi.org"], &[]), &named).unwrap();
+        for allow in [
+            "bad.example",
+            "*.ads.corp.example",
+            "a.ads.corp.example",
+            "*.corp.example",
+        ] {
+            ok(&net("custom:none", &[allow], &[]), &named).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn agents_open_nothing_more_through_an_exit() {
+        let via = |s: NetworkSettings, word: &str| with_via(s, word).unwrap();
+        let list = |allow: &[&str]| {
+            let allow: Vec<String> = allow.iter().map(|s| s.to_string()).collect();
+            parse_network("internet", &allow, &["all".into()]).unwrap()
+        };
+        // The exit applies the allow list, so it counts there.
+        let now = via(list(&["1.1.1.1"]), "space:gateway");
+        assert!(refuse_widening_by_agent(&now, Some(&now)).is_ok());
+        let more = via(list(&["1.1.1.1", "8.8.8.8"]), "space:gateway");
+        assert!(refuse_widening_by_agent(&more, Some(&now)).is_err());
+        let less = via(list(&[]), "space:gateway");
+        assert!(refuse_widening_by_agent(&less, Some(&now)).is_ok());
+
+        // The exit it has is not the agent's to leave or trade.
+        let internet = NetworkSettings::internet;
+        for has in [
+            "this-computer",
+            "socks5://proxy.example:1080",
+            "space:gateway",
+        ] {
+            let now = via(internet(), has);
+            assert!(refuse_exit_by_agent(&now, Some(&now)).is_ok(), "{has}");
+            for to in ["internet", "space:other"] {
+                let e = refuse_exit_by_agent(&via(internet(), to), Some(&now)).unwrap_err();
+                assert!(e.to_string().contains("the user's"), "{has} {to}: {e}");
+            }
+            assert!(refuse_exit_by_agent(&NetworkSettings::none(), Some(&now)).is_ok());
+        }
+    }
+
+    #[test]
+    fn unreadable_rules_are_not_the_default_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(home.path()).build();
+        let id = "local:a";
+        let none = NetworkSettings::none();
+        let registry = spaces.registry();
+        registry
+            .update_meta(id, |m| m.network = Some(none.clone()))
+            .unwrap();
+        assert_eq!(spaces.network(id).unwrap().unwrap().settings, none);
+        std::fs::write(registry.meta_path(), "{ damaged").unwrap();
+        assert!(spaces.network(id).is_err());
     }
 
     #[test]

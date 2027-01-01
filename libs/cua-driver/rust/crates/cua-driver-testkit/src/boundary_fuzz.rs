@@ -14,7 +14,7 @@
 //! ```text
 //! bytes -> protocol::Request -> Request::tool_call
 //!       -> server::handle_request            (reserved-arg strip, session stamping)
-//!       -> ToolRegistry::invoke_with_context  (alias, normalisation, authorization)
+//!       -> Wire::invoke  (alias, normalisation, authorization)
 //!       -> tool_args::parse_typed_input       (serde into contract input types)
 //! ```
 //!
@@ -28,24 +28,18 @@
 use arbitrary::Unstructured;
 use cua_driver_contract::{
     ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
-    GetSessionInput, HotkeyInput, InvokeMenuInput, ListSessionsInput, MoveCursorInput,
-    PressKeyInput, ScrollInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
-    VerifyStateInput,
+    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, HoverInput, InvokeMenuInput,
+    ListSessionsInput, PressKeyInput, ScrollInput, SetAgentCursorInput, SetWindowFrameInput,
+    StartSessionInput, ToolInput, TypeTextInput,
 };
-use cua_driver_core::authorization::PermissionMode;
 use cua_driver_core::protocol::{Request, Response, ToolResult};
+use cua_driver_core::restrictions::PermissionMode;
 use cua_driver_core::server::{
     handle_request, handle_request_with_transport_session, ToolProvider,
 };
-use cua_driver_core::session_authorization::{
-    EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
-};
-use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
+use cua_driver_core::wire::{ToolDef, Wire};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 /// A fuzz target: its name and the function that consumes one input.
 pub type Target = (&'static str, fn(&[u8]));
@@ -56,15 +50,6 @@ pub const TARGETS: &[Target] = &[
     ("tool_arguments", tool_arguments),
     ("typed_input_json", typed_input_json),
     ("registry_invoke", registry_invoke),
-];
-
-/// Reserved arguments the MCP ingress itself is allowed to stamp onto a call.
-/// Anything else with a leading underscore reaching a provider was forged by
-/// the caller and survived sanitisation.
-const TRANSPORT_STAMPED_RESERVED: &[&str] = &[
-    "_session_id",
-    "_transport_session_id",
-    cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG,
 ];
 
 const TRANSPORT_SESSION: &str = "fuzz-transport";
@@ -102,7 +87,6 @@ const INTERESTING_KEYS: &[&str] = &[
     "_transport_session_id",
     "_observation_only",
     "_protected_process_fingerprint",
-    "_cua_browser_download_mcp_host_approved",
 ];
 
 const INTERESTING_STRINGS: &[&str] = &[
@@ -126,17 +110,14 @@ const INTERESTING_STRINGS: &[&str] = &[
 ];
 
 /// Runtime-only tool names that never appear in the published contract but do
-/// hit dedicated boundary branches (aliases, host-approval stamping, replay).
+/// hit dedicated boundary branches (aliases, session stamping, replay).
 const RUNTIME_ONLY_TOOLS: &[&str] = &[
-    "type_text_chars",
-    "browser_download",
+    "browser_cdp",
     "browser_prepare",
-    "replay_trajectory",
     "get_window_state",
     "list_windows",
     "kill_app",
     "set_value",
-    "page",
     "start_recording",
     "revoke_all",
 ];
@@ -160,26 +141,6 @@ fn runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("fuzz runtime")
     })
-}
-
-/// Unrestricted in-process context built from explicit trusted-host
-/// constructors, mirroring the registry dispatch tests in `cua-driver-core`.
-fn unrestricted_context() -> Arc<EffectiveAuthorizationContext> {
-    static CONTEXT: OnceLock<Arc<EffectiveAuthorizationContext>> = OnceLock::new();
-    CONTEXT
-        .get_or_init(|| {
-            let ceiling = SessionModeCeiling::for_trusted_sessions(
-                [PermissionMode::Unrestricted],
-                true,
-                Duration::from_secs(3600),
-                Duration::from_secs(1800),
-            )
-            .expect("fuzz ceiling");
-            SessionAuthorizationRegistry::with_ceiling(ceiling)
-                .compatibility_context(PermissionMode::Unrestricted, None)
-                .expect("fuzz context")
-        })
-        .clone()
 }
 
 // ── Generators ───────────────────────────────────────────────────────────────
@@ -266,56 +227,34 @@ fn arbitrary_tool_name(u: &mut Unstructured<'_>) -> String {
 
 #[derive(Default)]
 struct RecordingProvider {
-    calls: Mutex<Vec<(String, Value)>>,
+    calls: Mutex<Vec<(Option<String>, Value)>>,
 }
 
 #[async_trait::async_trait]
 impl ToolProvider for RecordingProvider {
-    fn tools_list(&self) -> Value {
-        serde_json::json!({"tools": []})
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        _name: &str,
+        arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<Value, String> {
         self.calls
             .lock()
             .unwrap()
-            .push((name.to_owned(), arguments));
+            .push((owner.map(str::to_owned), arguments));
         Ok(serde_json::json!({"content": [], "isError": false}))
     }
-}
-
-fn check_stamped_arguments(
-    caller_args: &Value,
-    delivered: &Value,
-    transport_session: Option<&str>,
-) {
-    let Some(delivered) = delivered.as_object() else {
-        return;
-    };
-    for key in delivered.keys().filter(|key| key.starts_with('_')) {
-        assert!(
-            TRANSPORT_STAMPED_RESERVED.contains(&key.as_str()),
-            "forged reserved argument {key:?} reached the provider"
-        );
-    }
-    let public_session = caller_args
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|session| !session.is_empty());
-    let expected_session = public_session.or(transport_session);
-    assert_eq!(
-        delivered.get("_session_id").and_then(Value::as_str),
-        expected_session,
-        "_session_id must come from the public session or the transport"
-    );
-    let expected_owner = transport_session.or(public_session);
-    assert_eq!(
-        delivered
-            .get("_transport_session_id")
-            .and_then(Value::as_str),
-        expected_owner,
-        "_transport_session_id must come from the transport or the public session"
-    );
 }
 
 fn caller_arguments(request: &Request) -> Value {
@@ -352,15 +291,19 @@ fn drive_recorded(data: &[u8], transport_session: Option<&str>) {
     let provider = RecordingProvider::default();
     drive_request(request, &provider, transport_session);
     if is_tool_call {
-        for (_, delivered) in provider.calls.lock().unwrap().iter() {
-            check_stamped_arguments(&caller_args, delivered, transport_session);
+        for (owner, delivered) in provider.calls.lock().unwrap().iter() {
+            assert_eq!(owner.as_deref(), transport_session);
+            if let Some(args) = delivered.as_object() {
+                assert!(args.keys().all(|key| !key.starts_with('_')));
+                assert_eq!(delivered.get("session"), caller_args.get("session"));
+            }
         }
     }
 }
 
 /// Raw bytes as a JSON-RPC request through both public ingress entry points,
 /// first against a recording provider and then end to end into the stub
-/// `ToolRegistry`, which is the path a real MCP client's call takes.
+/// `Wire`, which is the path a real MCP client's call takes.
 pub fn mcp_request(data: &[u8]) {
     let Ok(request) = serde_json::from_slice::<Request>(data) else {
         return;
@@ -478,26 +421,20 @@ typed_inputs!(
     StartSessionInput,
     GetSessionInput,
     ListSessionsInput,
-    SetAgentCursorEnabledInput,
-    SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput,
+    SetAgentCursorInput,
     GetAgentCursorStateInput,
     EndSessionInput,
     GetDesktopStateInput,
-    GetScreenSizeInput,
-    GetCursorPositionInput,
     SetWindowFrameInput,
     InvokeMenuInput,
-    MoveCursorInput,
     ClickInput,
+    HoverInput,
     DragInput,
     ScrollInput,
     TypeTextInput,
     ClipboardReadInput,
     ClipboardWriteInput,
     PressKeyInput,
-    HotkeyInput,
-    VerifyStateInput,
 );
 
 /// Raw bytes as JSON text offered to every typed contract input.
@@ -535,49 +472,30 @@ pub fn tool_arguments(data: &[u8]) {
     }
     let _ = cua_driver_core::action_target::supports_typed_target(&tool);
 
-    let context = unrestricted_context();
-    let _ = cua_driver_core::authorization::authorize_tool_call_with_context(
-        &tool,
-        &normalised,
-        context.as_ref(),
-    );
-    let _ = cua_driver_core::authorization::classify_tool_call(&tool, &normalised);
-    let _ = cua_driver_core::tool::advertised_capabilities_for(&tool, &Value::Null);
+    let _ = cua_driver_core::restrictions::Restrictions::default().decision(&tool, &normalised);
+    let _ = cua_driver_core::wire::risk_metadata_json(&tool);
+    let _ = cua_driver_core::wire::advertised_capabilities_for(&tool, &Value::Null);
 
     check_typed_input_for_tool(&tool, &args);
 }
 
 // ── registry_invoke ──────────────────────────────────────────────────────────
 
-struct StubTool {
-    def: ToolDef,
-}
-
-#[async_trait::async_trait]
-impl Tool for StubTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn invoke(&self, _args: Value) -> ToolResult {
-        ToolResult::text("stub")
-    }
-}
-
 /// One registry of stubs named after every published contract tool. Session
 /// lifecycle tools are intentionally absent so no input can suspend the shared
 /// runtime scope and starve later inputs.
-fn stub_registry() -> Arc<ToolRegistry> {
-    static REGISTRY: OnceLock<Arc<ToolRegistry>> = OnceLock::new();
+fn stub_registry() -> Arc<Wire> {
+    static REGISTRY: OnceLock<Arc<Wire>> = OnceLock::new();
     REGISTRY
         .get_or_init(|| {
-            let mut registry = ToolRegistry::new();
+            let mut registry = Wire::new();
+            registry.mode = PermissionMode::Unrestricted;
             for contract in cua_driver_contract::manifest().tools {
                 // Not `ToolDef::from_contract`: that bridge refuses portable
                 // subset contracts, and stubs only need the advertised schema
                 // so delivery-mode and capability logic sees realistic input.
-                registry.register(Box::new(StubTool {
-                    def: ToolDef {
+                registry.register_handler(
+                    ToolDef {
                         name: contract.name.clone(),
                         description: contract.description.clone(),
                         input_schema: contract.input_schema.clone(),
@@ -586,27 +504,23 @@ fn stub_registry() -> Arc<ToolRegistry> {
                         idempotent: contract.annotations.idempotent,
                         open_world: contract.annotations.open_world,
                     },
-                }));
+                    |_| async { ToolResult::text("stub") },
+                );
             }
-            let registry = Arc::new(registry);
-            registry.init_self_weak();
-            registry
+            Arc::new(registry)
         })
         .clone()
 }
 
-/// A tool name plus generated arguments through `ToolRegistry` dispatch.
+/// A tool name plus generated arguments through `Wire` dispatch.
 pub fn registry_invoke(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let tool = arbitrary_tool_name(&mut u);
     let args = arbitrary_arguments(&mut u);
     let registry = stub_registry();
-    let known = registry.get_def(&tool).is_some()
-        || tool == "type_text_chars"
-        || cua_driver_core::tool::renamed_tool(&tool).is_some();
+    let known = registry.get_def(&tool).is_some();
 
-    let result =
-        runtime().block_on(registry.invoke_with_context(&tool, args, unrestricted_context()));
+    let result = runtime().block_on(registry.invoke(&tool, args));
     let _ = serde_json::to_value(&result).expect("tool result serialises");
     if !known {
         assert_eq!(

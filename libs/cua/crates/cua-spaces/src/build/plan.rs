@@ -7,7 +7,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::base::{Base, classify_base};
+use super::base::{Base, classify_base, python_script};
 use super::context::{CopyEntry, plan_copy};
 use super::recipe::{BuildRecipe, BuildStep, ImageConfig, RECIPE_VERSION};
 use crate::error::{Error, Result};
@@ -41,6 +41,8 @@ pub(super) enum Action {
     },
     Mkdir {
         path: String,
+        /// Who gets the directories it makes. Empty: root.
+        user: String,
     },
 }
 
@@ -140,7 +142,12 @@ pub(super) fn plan(
         &RECIPE_VERSION.to_string(),
         &base.image,
         base_digest.unwrap_or(""),
-        base.python.as_deref().unwrap_or(""),
+        // The script, not only the version: a changed pin rebuilds the layer.
+        &base
+            .python
+            .as_deref()
+            .map(python_script)
+            .unwrap_or_default(),
         &shape.kind,
         &shape.cpus.to_string(),
         &shape.memory_mb.to_string(),
@@ -245,6 +252,7 @@ pub(super) fn plan(
                 config.workdir = Some(workdir.clone());
                 action = Some(Action::Mkdir {
                     path: workdir.clone(),
+                    user: user.clone(),
                 });
             }
             BuildStep::User { user: u } => {
@@ -304,7 +312,7 @@ pub(super) fn plan(
                 "owner": owner,
                 "mode": mode,
             }),
-            Some(Action::Mkdir { path }) => serde_json::json!({"mkdir": path}),
+            Some(Action::Mkdir { path, user }) => serde_json::json!({"mkdir": path, "user": user}),
             Some(Action::Base) => unreachable!("steps never make a base layer"),
             None => serde_json::to_value(step)?,
         };

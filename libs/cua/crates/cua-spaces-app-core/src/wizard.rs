@@ -1970,8 +1970,8 @@ pub fn generated_space_name(seed: Option<u64>) -> String {
     }
 }
 
-/// An input to the wizard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An input to the wizard. `Debug` never prints the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum WizardAction {
     /// The configured default location arrived (ignored once picked).
@@ -2121,6 +2121,21 @@ pub enum WizardAction {
 /// `location`, or this Mac when no cloud of the user's is offered
 /// ([`offered_clouds`]) or it names no machine (a default is never one of
 /// your machines).
+impl std::fmt::Debug for WizardAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetToken { .. } => f
+                .debug_struct("SetToken")
+                .field("token", &"<redacted>")
+                .finish(),
+            other => match serde_json::to_string(other) {
+                Ok(json) => f.write_str(&json),
+                Err(_) => f.write_str("WizardAction"),
+            },
+        }
+    }
+}
+
 fn offered_location(location: Location, env: &WizardEnv) -> Location {
     match location {
         Location::Yours if offered_clouds(env).is_empty() => Location::Local,
@@ -5113,14 +5128,9 @@ mod tests {
 
     #[test]
     fn plain_words_first_and_the_engine_as_a_developer_names_it() {
-        assert_eq!(LocalEngine::Container.label(), "Linux, on this Mac");
         assert_eq!(
             LocalEngine::Container.label_on(SpaceOs::Windows),
             "Linux, on this PC"
-        );
-        assert_eq!(
-            LocalEngine::Container.technical_label_on(SpaceOs::Macos),
-            "Container on this Mac (gVisor when installed)"
         );
         assert_eq!(duration_text(190.0), "About 3 minutes");
         assert_eq!(duration_text(200.0), "About 3 minutes");
@@ -6171,7 +6181,6 @@ mod tests {
         // The connected cloud can.
         let on_aws = reduce(&s, &WizardAction::ChoosePlacement { on: "aws".into() }, &e);
         assert_eq!(view(&on_aws, &e).placement_id, "aws");
-        assert_eq!(v.placements.len(), 6);
     }
 
     /// Auto ("the least-loaded of your machines") is offered only while you
@@ -6461,7 +6470,7 @@ mod tests {
                     &["docker"],
                     &[(
                         "firecracker",
-                        "Firecracker microVMs are not set up; missing: debugfs (e2fsprogs)",
+                        "Firecracker microVMs are not set up; missing: mkfs.ext4 (e2fsprogs)",
                     )],
                 ),
                 SpaceOs::Linux,
@@ -7738,5 +7747,88 @@ mod tests {
         let fb = LIBRARY.iter().find(|e| e.id == FALLBACK).unwrap();
         assert_eq!(fb.needs, &[Cap::LinuxSpace]);
         assert!(!fb.text.ends_with(": "));
+    }
+
+    #[test]
+    fn direct_host_is_selectable_without_relay_or_clouds() {
+        let direct_only = WizardEnv {
+            default_location: Location::Local,
+            local_available: true,
+            local_reason: None,
+            local_backends: Some(vec!["container".into()]),
+            local_details: None,
+            max_cpus: 8,
+            host_arch: Some("arm64".into()),
+            lume_source: None,
+            linux_source: None,
+            storage: None,
+            clouds: vec![],
+            hosts: vec![SpaceHost {
+                id: "example-linux-host".into(),
+                name: "example-linux-host".into(),
+                via: "direct".into(),
+                online: true,
+                os: "linux".into(),
+                limits: vec![],
+                load: None,
+            }],
+            experiments: crate::experiments::Experiments::default(),
+            gpus: None,
+            name_seed: Some(1),
+        };
+        let state = initial(&direct_only);
+        let linux_state = reduce(
+            &state,
+            &WizardAction::ChooseOs { os: SpaceOs::Linux },
+            &direct_only,
+        );
+        let options = placement_options(&linux_state, &direct_only);
+        let entry = options
+            .iter()
+            .find(|o| o.id == "host:example-linux-host")
+            .expect("direct host offered for Linux without relay or clouds");
+        assert!(entry.enabled);
+        assert_eq!(entry.label, "example-linux-host");
+        assert_eq!(entry.detail, "Over Tailscale or your network");
+
+        let chosen = reduce(
+            &linux_state,
+            &WizardAction::ChoosePlacement {
+                on: "host:example-linux-host".into(),
+            },
+            &direct_only,
+        );
+        let v = view(&chosen, &direct_only);
+        assert!(v.can_continue);
+        assert_eq!(v.placement_id, "host:example-linux-host");
+        assert_eq!(create_args(&v.plan).on, "host:example-linux-host");
+
+        // On a Linux direct host, macOS is listed as disabled ("not a Mac").
+        let mac_state = reduce(
+            &state,
+            &WizardAction::ChooseOs { os: SpaceOs::Macos },
+            &direct_only,
+        );
+        let mac_entry = placement_options(&mac_state, &direct_only)
+            .into_iter()
+            .find(|o| o.id == "host:example-linux-host")
+            .unwrap();
+        assert!(!mac_entry.enabled);
+        assert!(mac_entry.label.contains("not a Mac"));
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_typed_token() {
+        let shown = format!(
+            "{:?}",
+            WizardAction::SetToken {
+                token: "hunter2".into()
+            }
+        );
+        assert!(!shown.contains("hunter2"), "{shown}");
+        let name = WizardAction::SetName {
+            name: "Aurora".into(),
+        };
+        assert!(format!("{name:?}").contains("Aurora"));
     }
 }

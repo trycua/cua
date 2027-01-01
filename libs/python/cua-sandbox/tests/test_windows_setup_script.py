@@ -1,6 +1,3 @@
-from cua_sandbox.builder.build import SETUP_SPACESD_PS1
-
-
 def test_the_local_account_name_can_be_chosen(monkeypatch):
     from cua_sandbox.builder.windows_unattend import generate_autounattend_xml
 
@@ -12,8 +9,13 @@ def test_the_local_account_name_can_be_chosen(monkeypatch):
     assert "<Name>Alice</Name>" in generate_autounattend_xml(username="Alice")
 
 
-def test_the_daemon_gets_a_program_firewall_rule_so_no_prompt_blocks_it():
-    # A port rule alone still raises "allow public and private networks"; unattended, nobody clicks it.
-    assert 'add rule name="cua-spacesd program"' in SETUP_SPACESD_PS1
-    assert 'program="$Exe"' in SETUP_SPACESD_PS1
-    assert "profile=any" in SETUP_SPACESD_PS1
+def test_an_account_name_and_a_key_are_only_text_in_the_answer_file():
+    import xml.etree.ElementTree as ET
+
+    from cua_sandbox.builder.windows_unattend import generate_autounattend_xml
+
+    name, key = "R&D <x>", "</Key><Evil/>"
+    root = ET.fromstring(generate_autounattend_xml(key, username=name).encode())
+    texts = [element.text for element in root.iter()]
+    assert texts.count(name) == 2 and texts.count(key) == 1
+    assert not [element for element in root.iter() if element.tag.endswith("Evil")]

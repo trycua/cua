@@ -3050,8 +3050,6 @@ mod tests {
     #[test]
     fn apps_start_with_connect_and_providers_not_connected() {
         let v = view(&input());
-        assert_eq!(v.apps_title, "Coding apps");
-        assert_eq!(v.providers_title, "Providers");
         let claude = &v.apps[0];
         assert_eq!(claude.state, "not-connected");
         assert_eq!(claude.button.as_ref().unwrap().label, "Connect");

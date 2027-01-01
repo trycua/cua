@@ -64,15 +64,9 @@ A background click only makes its sound once the cursor has *glided onto* the
 widget and tapped it, so the actuation lags the dispatch. Three things make it
 land on the beat anyway:
 
-1. **Fixed-duration glide.** Every cursor is pinned to a known, constant flight
-   time via `set_agent_cursor_motion {"glide_duration_ms": 200}`, so a 3-pixel
-   nudge and a cross-strip leap both arrive in the same 200 ms, making the
+1. **Fixed-duration glide.** Every agent cursor glides for the same 140 ms, so a
+   3-pixel nudge and a cross-strip leap arrive after the same time, making the
    latency *predictable enough to sequence*.
-
-   > `glide_duration_ms` is honoured identically on macOS, Windows, and Linux:
-   > it lives in the shared cursor-overlay render core (`tick_motion` /
-   > `tick_swift_constants`). `0` (the default) keeps the original speed-based
-   > glide; any value `50-5000` forces that fixed flight time. No platform drift.
 
 2. **Persistent daemon connection.** The orchestrator holds **one named-pipe
    connection per voice** to `cua-driver serve` and pipelines every click over
@@ -98,9 +92,9 @@ for every note and prints a report at song end, e.g.
 ```
 
 i.e. notes land on the beat to a sub-millisecond median with ~35 ms of jitter
-(about as tight as a human drummer), with a 200 ms glide. Tune with env vars:
-`JUKEBOX_GLIDE_MS` (default 200) and `JUKEBOX_LEAD_MS` (defaults to the glide,
-the initial per-voice pre-roll the adaptive correction refines from).
+(about as tight as a human drummer), measured with an earlier 200 ms glide.
+Tune the initial per-voice pre-roll, which the adaptive correction refines from,
+with `JUKEBOX_LEAD_MS` (defaults to the glide).
 
 ## Build
 
@@ -159,10 +153,8 @@ exercise every part of the visualizer: drums, a bass line, an arp, and Pad
 triads that show the cursor pool.
 
 ### Env overrides
-`CUA_DRIVER_EXE`, `JUKEBOX_APP_EXE`, `JUKEBOX_GLIDE_MS` (default 200),
-`JUKEBOX_LEAD_MS` (defaults to the glide). Set
-`CUA_DRIVER_RS_OVERLAY_FPS_FILE=<path>` (read by the daemon) to log the agent
-cursor overlay's measured render FPS once a second.
+`CUA_DRIVER_EXE`, `JUKEBOX_APP_EXE` and `JUKEBOX_LEAD_MS` (defaults to the
+glide).
 
 ## How the coloured cursors work
 
@@ -171,9 +163,7 @@ Each track's session is a **cua-driver palette name** (`crimson`, `amber`,
 automatically (`Palette::for_instance(session)`), the same trick the
 multi-cursor demo uses. The instrument window's accent and the Transport legend
 reuse that palette's colour, so the cursor, its window, and the legend all read
-as one colour. (`cursor_color` on `set_agent_cursor_motion` only records a value;
-it doesn't repaint the overlay (true on macOS and Windows alike), so we key by
-palette name instead.)
+as one colour.
 
 ## Honest caveats
 

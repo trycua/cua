@@ -330,3 +330,128 @@ async fn a_create_over_an_existing_name_keeps_the_recorded_token() {
         "a create over an existing name keeps its token"
     );
 }
+
+/// Answers every connection with `word`: a guest port of one Space.
+async fn says(word: &'static [u8]) -> u16 {
+    use tokio::io::AsyncWriteExt as _;
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = port.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = port.accept().await {
+            let _ = c.write_all(word).await;
+        }
+    });
+    at
+}
+
+/// What a connection to `addr` reads until it ends (nothing when refused).
+async fn heard(addr: &str) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let mut got = vec![];
+    if let Ok(mut c) = tokio::net::TcpStream::connect(addr).await {
+        let read = c.read_to_end(&mut got);
+        let _ = tokio::time::timeout(Duration::from_secs(10), read).await;
+    }
+    got
+}
+
+/// Creates a Space that publishes guest port 8080 on host port `port`.
+async fn create_with_port(f: &Fixture, name: &str, spacesd: &MockServer, port: u16) {
+    *f.rt.ports.lock().unwrap() = [(3211, spacesd.addr.port()), (8080, port)].into();
+    create(&f.daemon, name).await;
+}
+
+/// The host port of a Space that is gone goes to whatever asks for one next:
+/// a forward made for the first Space must not lead there, whoever deleted it.
+#[tokio::test]
+async fn a_port_forward_ends_with_its_space() {
+    let f = fixture();
+    let spacesd = MockServer::start(MockAuth::default()).await;
+    let port = says(b"port 8080").await;
+    let forward = async |name: &str| {
+        create_with_port(&f, name, &spacesd, port).await;
+        let fwd = f.daemon.forward(&format!("local:{name}"), 8080).await;
+        let addr = fwd.unwrap().local_addr.unwrap();
+        assert_eq!(heard(&addr).await, b"port 8080", "{name}");
+        addr
+    };
+
+    // Through the Spaces API, which this runtime is not told about.
+    let addr = forward("spaces").await;
+    f.daemon.spaces().delete("local:spaces").await.unwrap();
+    assert_eq!(heard(&addr).await, b"", "deleted by the Spaces API");
+
+    // By another process.
+    let addr = forward("away").await;
+    let other = cua_sandbox_core::Sandboxes::builder()
+        .local(f.rt.clone())
+        .state_dir(f.daemon.sandboxes().state().dir())
+        .build();
+    other.delete("away").await.unwrap();
+    assert_eq!(heard(&addr).await, b"", "deleted by another process");
+
+    // By the daemon's delete calls, which detach it: nothing listens.
+    let addr = forward("rpc").await;
+    f.daemon.spaces().delete("local:rpc").await.unwrap();
+    f.daemon.detach("local:rpc").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(tokio::net::TcpStream::connect(&addr).await.is_err());
+}
+
+/// A Space deleted and created again while a connection to the first one is
+/// still being made: that connection is not kept for the second.
+#[tokio::test]
+async fn a_connection_made_too_late_is_not_kept_for_the_next_space() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let f = fixture();
+    let (first, second) = (
+        MockServer::start(MockAuth::default()).await,
+        MockServer::start(MockAuth::default()).await,
+    );
+    // The first Space's port holds connections back while `held`.
+    let (held, waiting) = (
+        Arc::new(tokio::sync::watch::channel(false).0),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_port = slow.local_addr().unwrap().port();
+    let (gate, seen, to) = (held.clone(), waiting.clone(), first.addr);
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = slow.accept().await {
+            let (mut gate, seen) = (gate.subscribe(), seen.clone());
+            tokio::spawn(async move {
+                if *gate.borrow() {
+                    seen.store(true, SeqCst);
+                }
+                let _ = gate.wait_for(|h| !h).await;
+                let mut s = tokio::net::TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+            });
+        }
+    });
+
+    *f.rt.ports.lock().unwrap() = [(3211, slow_port)].into();
+    create(&f.daemon, "race").await;
+    held.send_replace(true);
+    let d = f.daemon.clone();
+    let late = tokio::spawn(async move { env_port(&d, "race").await });
+    for _ in 0..200 {
+        if waiting.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(waiting.load(SeqCst), "the first connection is being made");
+
+    f.daemon.spaces().delete("local:race").await.unwrap();
+    f.rt.point_at(&second);
+    create(&f.daemon, "race").await;
+    let _ = f.daemon.record("local:race").await;
+    held.send_replace(false);
+    let _ = late.await.unwrap();
+    assert_eq!(
+        env_port(&f.daemon, "race").await.unwrap(),
+        second.addr.port(),
+        "the new Space is not reached through the old one's connection"
+    );
+}

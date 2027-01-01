@@ -64,7 +64,6 @@ $RepoRoot    = (Resolve-Path "$ScriptDir\..\rust").Path
 $BinaryName  = "cua-driver-local.exe"
 $BuiltBinaryName = "cua-driver.exe"
 $UiaBinaryName = "cua-driver-uia-local.exe"
-$ThemeBinaryName = "cua-cursor-theme.exe"
 # Always release-config — matches the binary install.ps1 hands end users.
 $Config      = "release"
 
@@ -184,7 +183,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 # ---------- Build ----------------------------------------------------------
 
-Write-Step "cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli"
+Write-Step "cargo build --release -p cua-driver -p cua-driver-uia"
 Push-Location $RepoRoot
 try {
     # Windows PowerShell 5.1 promotes native stderr into ErrorRecord objects.
@@ -193,7 +192,7 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli
+        & cargo build --release -p cua-driver -p cua-driver-uia
         $buildExit = $LASTEXITCODE
     }
     finally {
@@ -209,13 +208,8 @@ finally {
 }
 $BuiltBinary = Join-Path $RepoRoot "target\$Config\$BuiltBinaryName"
 $BuiltUiaBinary = Join-Path $RepoRoot "target\$Config\cua-driver-uia.exe"
-$BuiltThemeBinary = Join-Path $RepoRoot "target\$Config\$ThemeBinaryName"
 if (-not (Test-Path -LiteralPath $BuiltBinary)) {
     Write-Host "Error: build produced no binary at $BuiltBinary" -ForegroundColor Red
-    exit 1
-}
-if (-not (Test-Path -LiteralPath $BuiltThemeBinary)) {
-    Write-Host "Error: build produced no cursor-theme compiler at $BuiltThemeBinary" -ForegroundColor Red
     exit 1
 }
 
@@ -260,7 +254,6 @@ if (Test-Path -LiteralPath $DestBinary) {
 Write-Step "staging into $VersionedDir"
 New-Item -ItemType Directory -Path $VersionedDir -Force | Out-Null
 Copy-Item -LiteralPath $BuiltBinary -Destination $DestBinary -Force
-Copy-Item -LiteralPath $BuiltThemeBinary -Destination (Join-Path $VersionedDir $ThemeBinaryName) -Force
 $DestUiaBinary = Join-Path $VersionedDir $UiaBinaryName
 if (Test-Path -LiteralPath $BuiltUiaBinary) {
     Copy-Item -LiteralPath $BuiltUiaBinary -Destination $DestUiaBinary -Force
@@ -319,9 +312,7 @@ if (-not $NoPathUpdate) {
     Write-Step "skipping User PATH update (-NoPathUpdate)"
 }
 
-# Agent skill pack symlinks: NOT auto-created. Run
-# `cua-driver skills install --local` to symlink agent dirs to the
-# staged copy at $StagedSkills above.
+# Run `cua-driver-local skills install` to link the skill pack to detected agents.
 
 # ---------- Done -----------------------------------------------------------
 

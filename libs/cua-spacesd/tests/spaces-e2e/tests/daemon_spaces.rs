@@ -115,7 +115,7 @@ async fn space_service_delegates_to_cua_spaces_and_the_passthrough_carries_crede
         .into_inner();
     assert_eq!(resolved.space.unwrap().id, added.id);
 
-    // ConnectSpace: a passthrough that needs only the daemon token.
+    // ConnectSpace: a passthrough with a token of its own.
     let conn = svc
         .connect_space(pb::ConnectSpaceRequest {
             space: added.id.clone(),
@@ -124,7 +124,8 @@ async fn space_service_delegates_to_cua_spaces_and_the_passthrough_carries_crede
         .unwrap()
         .into_inner();
     assert!(conn.env_url.contains("/v1/spaces/"), "{}", conn.env_url);
-    assert_eq!(conn.token, DAEMON_TOKEN);
+    assert!(!conn.token.is_empty());
+    assert_ne!(conn.token, DAEMON_TOKEN);
     let caps = <cua_proto::env::v1::GetCapabilitiesResponse as prost::Message>::decode(
         conn.capabilities.as_ref(),
     )
@@ -138,7 +139,72 @@ async fn space_service_delegates_to_cua_spaces_and_the_passthrough_carries_crede
         .await
         .unwrap();
     assert_eq!(out.stdout_str(), "passthrough");
-    // Without the daemon token the passthrough refuses.
+    // That token opens nothing else: not the daemon's own API, its sandboxes
+    // or its MCP endpoint, nor the env of another Space.
+    let scoped = cua_daemon::client::DaemonClient::new(
+        cua_daemon::client::DaemonAddress::resolve(
+            h.loopback_url.as_deref(),
+            Some(conn.token.clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        scoped.info().await,
+        Err(cua_daemon::Error::Unauthenticated(_))
+    ));
+    let refused = scoped
+        .spaces()
+        .list_spaces(pb::ListSpacesRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    let base = h.loopback_url.clone().unwrap();
+    let mcp = HttpMcp {
+        addr: base.trim_start_matches("http://").to_string(),
+        bearer: Some(conn.token.clone()),
+        session: Default::default(),
+        next: 1.into(),
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let status = tokio::task::spawn_blocking(move || mcp.post(&init).0);
+    assert_eq!(status.await.unwrap(), 401);
+    let other = testing::driver().await;
+    other.confine_direct().await;
+    let other = svc
+        .add_space(pb::AddSpaceRequest {
+            url: other.url.clone(),
+            token: TOKEN.into(),
+            name: "other".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .space
+        .unwrap();
+    let other_conn = svc
+        .connect_space(pb::ConnectSpaceRequest {
+            space: other.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(other_conn.token, conn.token);
+    let refused = cua_spacesd_client::SpacesdClient::connect_url(
+        &other_conn.env_url,
+        Some(conn.token.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(refused, cua_spacesd_client::Error::Unauthenticated(_)),
+        "{refused:?}"
+    );
+    svc.remove_space(pb::RemoveSpaceRequest { id: other.id })
+        .await
+        .unwrap();
+    // Nor does the passthrough take any other token.
     let mut o = cua_spacesd_client::ConnectOptions::parse(&conn.env_url).unwrap();
     o.token = Some("wrong".into());
     assert!(cua_spacesd_client::SpacesdClient::connect(o).await.is_err());
@@ -373,7 +439,7 @@ async fn mcp_over_streamable_http_decodes_through_the_typed_client() {
         let space = c.attach(&info.id, true).unwrap();
         let out = space.bash("echo over-http").unwrap();
         assert!(out.contains("over-http") && out.contains("[exit 0]"), "{out}");
-        let parts = space.call_service_tool("get_screen_size", None, "{}").unwrap();
+        let parts = space.call_service_tool("get_desktop_state", None, r#"{"metadata_only":"display"}"#).unwrap();
         assert!(format!("{parts:?}").contains("1280x800"));
         let e = space.stream_endpoint(true).unwrap_err();
         assert_eq!(e.tag(), "ToolFailed");

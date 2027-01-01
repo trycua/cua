@@ -12,7 +12,8 @@
 #
 #   --base-vm NAME  the local Lume VM of the full tier to clone (the SDK keeps
 #                   it as cua-base-<sha12>); it is never modified
-#   --name VM       the derived VM (default cua-dev-macos-<pid>)
+#   --name VM       the derived VM (default cua-dev-macos-<pid>); a VM of that
+#                   name must not exist, and one that does is left alone
 #   --xcode PATH    an Xcode.app or Xcode .xip to use; default: the Mac's own
 #                   (xcode-select, then /Applications/Xcode*.app, newest first,
 #                   then an .xip in $CUA_XCODE_CACHE, ~/XcodesCache or
@@ -22,7 +23,7 @@
 #                   base's own value afterwards)
 #   --json          print one JSON line of results (sizes and timings) at the end
 #
-# Exit codes: 0 done; 2 usage; 3 no Xcode on this Mac (Apple needs a sign-in to
+# Exit codes: 0 done; 2 usage, or --name is taken; 3 no Xcode on this Mac (Apple needs a sign-in to
 # download one: install it from the App Store or download the .xip from
 # developer.apple.com, then run again); 4 not enough free disk; 5 the guest's
 # macOS is older than the Xcode needs.
@@ -43,13 +44,17 @@ EXTRA_GB="${CUA_DEV_IMAGE_EXTRA_GB:-18}"
 # shellcheck disable=SC2034 # XCODE is read by find_xcode (files/xcode-source.sh)
 while [ $# -gt 0 ]; do
     case "$1" in
+        --base-vm|--name|--xcode|--out|--memory)
+            [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; } ;;
+    esac
+    case "$1" in
         --base-vm) BASE_VM="$2"; shift 2 ;;
         --name) VM="$2"; shift 2 ;;
         --xcode) XCODE="$2"; shift 2 ;;
         --out) OUT="$2"; shift 2 ;;
         --memory) MEMORY="$2"; shift 2 ;;
         --json) JSON=1; shift ;;
-        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^set -euo/{/^#/p;}' "$0"; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -108,11 +113,50 @@ fi
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] ||
     { echo "The macOS Space with developer tools runs only on Apple-branded hardware with Apple silicon." >&2; exit 2; }
 command -v "$LUME_BIN" >/dev/null || { echo "lume is required" >&2; exit 2; }
+# Before the long part. The clone below refuses a taken name too.
+if lume get --format json "$VM" >/dev/null 2>&1; then
+    echo "a VM named $VM already exists; it was left alone. Pass another --name, or delete it first." >&2
+    exit 2
+fi
+
+# --- cleanup ------------------------------------------------------------------------
+# Only what this run made: its own staging directory, the VM once the clone
+# succeeded, and the `lume run` process it started.
+RUN_DIR="" CREATED=0 KEEP=0 RUN_PID="" RUN_START=""
+# When a process started: tells it from a later one that got the same number.
+started() { ps -o lstart= -p "$1" 2>/dev/null || true; }
+# `lume stop` is the normal way to stop the VM, but it cannot reach one when
+# `lume serve` went away: then end the `lume run` process recorded below, and no other.
+end_run() {
+    [ -n "$RUN_PID" ] && [ "$RUN_PID" -gt 1 ] && [ -n "$RUN_START" ] || return 0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ "$(started "$RUN_PID")" = "$RUN_START" ] || return 0
+        kill "$RUN_PID" 2>/dev/null || true
+        sleep 1
+    done
+}
+cleanup() {
+    # A reader of the output that went away must not cut this short, nor a
+    # second signal.
+    trap '' PIPE TERM INT HUP
+    set +e
+    if [ "$CREATED" = 1 ] && [ "$KEEP" = 0 ]; then
+        lume stop "$VM" >/dev/null 2>&1
+        end_run
+        lume delete --force "$VM" >/dev/null 2>&1 ||
+            echo "could not delete the half-built VM $VM; remove it with: lume delete $VM" >&2
+    fi
+    [ -z "$RUN_DIR" ] || rm -rf "$RUN_DIR"
+}
+trap cleanup EXIT
 
 # --- stage: scripts, pins, tools ----------------------------------------------------------
 CACHE="${CUA_MACOS_CACHE:-$HOME/.cache/cua-images/macos-cache}"
-SETUP="$OUT/setup"
-rm -rf "$SETUP"; mkdir -p "$SETUP/cache" "$SETUP/xcode" "$CACHE"; chmod 700 "$SETUP"
+# Its own directory, so two builds never share (or remove) each other's files.
+# The guest sees the share under its last name, setup.
+RUN_DIR="$(mktemp -d "$OUT/run.XXXXXX")"
+SETUP="$RUN_DIR/setup"
+mkdir -p "$SETUP/cache" "$SETUP/xcode" "$CACHE"; chmod 700 "$SETUP"
 cp "$HERE/files/tier-xcode.sh" "$HERE/versions.env" "$SETUP/"
 # shellcheck source=files/fetch.sh
 . "$HERE/files/fetch.sh"
@@ -120,22 +164,23 @@ fetch_xcode_tools
 log "packing $(basename "$SRC") for the guest"
 stage_xcode "$SRC" "$SETUP/xcode"
 
-cleanup() {
-    lume stop "$VM" >/dev/null 2>&1 || true
-    for pid in $(pgrep -f "lume run .*$VM" || true); do kill "$pid" 2>/dev/null || true; done
-    rm -rf "$SETUP"
-    [ "${KEEP:-1}" = 1 ] || lume delete --force "$VM" >/dev/null 2>&1 || true
-}
-KEEP=0
-trap cleanup EXIT
-
 t0=$(date +%s)
 log "cloning $BASE_VM -> $VM"
+# A signal waits for the clone to end, so that a VM it made is known as ours.
+INTERRUPTED=0
+trap 'INTERRUPTED=1' TERM INT HUP
 lume clone "$BASE_VM" "$VM"
+CREATED=1
+trap - TERM INT HUP
+[ "$INTERRUPTED" = 0 ] || { echo "interrupted" >&2; exit 143; }
 base_memory="$(lume get --format json "$VM" | python3 -c 'import json,sys;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d["memorySize"])')"
 lume set --memory "$MEMORY" "$VM"
 log "booting $VM"
-lume run --display none --detach --shared-dir "$SETUP:ro" --log-file "$OUT/vm.log" "$VM" >/dev/null
+# lume reports the process it leaves behind: "Started 'vm' in the background (PID 123)."
+started_vm="$(lume run --display none --detach --shared-dir "$SETUP:ro" --log-file "$OUT/vm.log" "$VM")"
+RUN_PID="$(sed -n 's/.*(PID \([0-9][0-9]*\)).*/\1/p' <<<"$started_vm")"
+[ -n "$RUN_PID" ] || { echo "lume run did not report its PID: $started_vm" >&2; exit 1; }
+RUN_START="$(started "$RUN_PID")"
 up=0
 for _ in $(seq 1 60); do guest 'echo up' 2>/dev/null | grep -q up && { up=1; break; }; sleep 5; done
 [ "$up" = 1 ] || { echo "$VM never answered over ssh (see $OUT/vm.log)" >&2; exit 1; }
@@ -158,7 +203,9 @@ for _ in $(seq 1 60); do
     st="$(lume get --format json "$VM" 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d["status"])' 2>/dev/null || true)"
     [ "$st" = stopped ] && break; sleep 5
 done
-[ "$st" = stopped ] || lume stop "$VM" >/dev/null
+# It may have stopped by itself meanwhile, which lume stop calls an error; a VM
+# that still runs refuses the change below.
+[ "$st" = stopped ] || lume stop "$VM" >/dev/null || true
 lume set --memory "$((base_memory / 1024 / 1024))MB" "$VM"
 KEEP=1
 t_end=$(date +%s)

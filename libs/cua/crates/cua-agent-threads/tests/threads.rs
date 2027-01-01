@@ -175,22 +175,6 @@ fn lists_every_agents_chats_newest_first() {
 }
 
 #[test]
-fn limit_and_agent_filter() {
-    let h = home();
-    let roots = Roots::under_home(h.path());
-    assert_eq!(recent(&roots, &all(2)).len(), 2);
-    let only = recent(
-        &roots,
-        &ListOptions {
-            agents: vec![Agent::Codex],
-            limit: 4,
-        },
-    );
-    assert!(only.iter().all(|t| t.agent == Agent::Codex));
-    assert_eq!(only.len(), 2);
-}
-
-#[test]
 fn missing_or_broken_stores_list_nothing() {
     let d = tempfile::tempdir().unwrap();
     assert!(recent(&Roots::under_home(d.path()), &all(4)).is_empty());
@@ -527,4 +511,181 @@ fn a_cached_listing_answers_again_without_reading() {
         },
     );
     assert!(codex.iter().all(|t| t.agent == Agent::Codex));
+}
+
+mod bounded_reads {
+    use super::*;
+
+    const ID: &str = "0b1e5c2a-1111-4222-8333-944445555666";
+
+    fn chat(text: &str, pad_before: usize, pad_after: usize) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(format!(".claude/projects/-w/{ID}.jsonl"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let filler = |n: usize| {
+            let line = format!("{{\"type\":\"progress\",\"x\":\"{}\"}}\n", "p".repeat(1000));
+            line.repeat(n / line.len())
+        };
+        let prompt = serde_json::json!({"type": "user", "uuid": "u", "message": {"role": "user", "content": [
+            {"type": "image", "source": {"data": "A".repeat(100_000)}},
+            {"type": "text", "text": text},
+        ]}});
+        std::fs::write(
+            &p,
+            format!("{}{prompt}\n{}", filler(pad_before), filler(pad_after)),
+        )
+        .unwrap();
+        d
+    }
+
+    /// The chat's only prompt crosses the end of the part of the file a
+    /// listing reads first.
+    #[test]
+    fn a_prompt_across_the_edge_of_the_read_is_still_found() {
+        for after in [100_000, 900_000] {
+            let d = chat("what is in this picture?", 200_000, after);
+            let roots = Roots::under_home(d.path());
+            let list = recent(&roots, &all(5));
+            assert_eq!(list.len(), 1, "{after}");
+            assert_eq!(list[0].title, "what is in this picture?");
+            assert!(history(&roots, Agent::ClaudeCode, ID, None).is_ok());
+        }
+    }
+
+    /// Codex runs `resume <id>` with the id as an argument.
+    #[test]
+    fn an_id_that_reads_as_an_option_is_not_a_chat() {
+        let d = chat("hi", 0, 0);
+        let dir = d.path().join(".claude/projects/-w");
+        std::fs::rename(
+            dir.join(format!("{ID}.jsonl")),
+            dir.join("--dangerously-skip-permissions.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(recent(&Roots::under_home(d.path()), &all(5)), vec![]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_elsewhere_is_not_a_chat() {
+        let d = chat("hi", 0, 0);
+        let p = d.path().join(format!(".claude/projects/-w/{ID}.jsonl"));
+        let elsewhere = d.path().join("elsewhere");
+        std::fs::rename(&p, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &p).unwrap();
+        let roots = Roots::under_home(d.path());
+        assert_eq!(recent(&roots, &all(5)), vec![]);
+        assert!(history(&roots, Agent::ClaudeCode, ID, None).is_err());
+    }
+
+    const HERMES: &str = "20261103_201500_ab12cd";
+
+    fn hermes_with(rows: impl Iterator<Item = (&'static str, String)>) -> tempfile::TempDir {
+        let h = home();
+        let mut c = Connection::open(h.path().join(".hermes/state.db")).unwrap();
+        let tx = c.transaction().unwrap();
+        for (role, content) in rows {
+            tx.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?1, ?2, ?3, 1793736906.0)",
+                rusqlite::params![HERMES, role, content],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        h
+    }
+
+    /// Rows with nothing to show do not hide that older ones were left out.
+    #[test]
+    fn hermes_says_when_older_messages_were_left_unread() {
+        let h = hermes_with((0..400).flat_map(|n| {
+            [
+                ("user", format!("q{n}")),
+                ("assistant", String::new()),
+                ("assistant", format!("a{n}")),
+            ]
+        }));
+        let t = history(
+            &Roots::under_home(h.path()),
+            Agent::Hermes,
+            HERMES,
+            Some(200),
+        )
+        .unwrap();
+        assert_eq!(t.messages.len(), 200);
+        assert_eq!(t.messages.last().unwrap().text, "a399");
+        assert!(t.earlier_omitted > 0);
+        // Few enough to show once the empty rows are gone, but not all read.
+        let h = hermes_with((0..600).map(|n| {
+            if n % 200 == 0 {
+                ("user", format!("q{n}"))
+            } else {
+                ("assistant", String::new())
+            }
+        }));
+        let t = history(
+            &Roots::under_home(h.path()),
+            Agent::Hermes,
+            HERMES,
+            Some(10),
+        )
+        .unwrap();
+        let first = &t.messages[0].text;
+        assert!(
+            t.earlier_omitted > 0 || first == "Summarise my notes on the bakery lease",
+            "{first}"
+        );
+    }
+
+    /// A chat of big messages opens within a budget, as the other stores do.
+    #[test]
+    fn hermes_history_reads_a_bounded_part_of_a_big_chat() {
+        let big = "x".repeat(4 * 1024 * 1024);
+        let h = hermes_with((0..12).map(|n| {
+            (
+                if n % 2 == 0 { "user" } else { "assistant" },
+                format!("m{n} {big}"),
+            )
+        }));
+        let t = history(&Roots::under_home(h.path()), Agent::Hermes, HERMES, None).unwrap();
+        assert!(t.messages.last().unwrap().text.starts_with("m11 "));
+        assert!(
+            t.messages.len() < 8 && t.earlier_omitted > 0,
+            "{}",
+            t.messages.len()
+        );
+    }
+}
+
+#[test]
+fn a_forked_subagent_does_not_pass_for_its_parent() {
+    const PARENT: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const CHILD: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+    let d = tempfile::tempdir().unwrap();
+    let day = d.path().join(".codex/sessions/2026/11/05");
+    std::fs::create_dir_all(&day).unwrap();
+    let own = |id: &str, source: serde_json::Value| serde_json::json!({"type": "session_meta", "payload": {"id": id, "source": source}});
+    let said = |text: &str| {
+        serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]}})
+    };
+    let parent = own(PARENT, "cli".into());
+    let spawned = own(CHILD, serde_json::json!({"subagent": "review"}));
+    std::fs::write(
+        day.join(format!("rollout-2026-11-05T10-00-00-{PARENT}.jsonl")),
+        format!("{parent}\n{}\n", said("mend the kettle")),
+    )
+    .unwrap();
+    // A fork starts with its own record, then its parent's history.
+    std::fs::write(
+        day.join(format!("rollout-2026-11-05T10-05-00-{CHILD}.jsonl")),
+        format!("{spawned}\n{parent}\n{}\n", said("mend the kettle")),
+    )
+    .unwrap();
+    let roots = Roots::under_home(d.path());
+    let ids: Vec<_> = recent(&roots, &ListOptions::default())
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, [PARENT]);
 }

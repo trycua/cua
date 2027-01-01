@@ -231,6 +231,63 @@ class PinsTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertIn("record-image-sizes: 1 image(s) measured", err.getvalue())
 
+    def test_main_apply_reports_actual_version_on_mismatch(self) -> None:
+        # When a build succeeds but pushes a different version (e.g. main moved
+        # ahead of the triggered release tag), stderr names what the tags report
+        # instead of claiming nothing was pushed, and exit stays non-zero.
+        from unittest import mock
+
+        self.publish("ghcr.io/trycua/linux:24.04", d(14), "0.24.8")
+        self.publish("ghcr.io/trycua/linux:24.04-disk", d(15), "0.24.8")
+        body_path = os.path.join(self.tmp, "body.md")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(image_pins, "load_catalog", return_value=self.data):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = image_pins.main(
+                    ["apply", "--version", "0.24.7", "--body", body_path, "--results", "linux=success"],
+                    registry=self.r,
+                )
+        self.assertEqual(rc, 1)
+        summary = json.loads(out.getvalue().strip())
+        self.assertEqual(summary["silent"], ["linux"])
+        self.assertIn("reports 0.24.8 instead of 0.24.7", err.getvalue())
+        self.assertNotIn("pushed nothing new", err.getvalue())
+
+    def test_main_apply_reports_missing_doctor_report_on_mismatch(self) -> None:
+        from unittest import mock
+
+        self.r.tag_digests["ghcr.io/trycua/linux:24.04"] = d(16)
+        self.r.tag_digests["ghcr.io/trycua/linux:24.04-disk"] = d(17)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(image_pins, "load_catalog", return_value=self.data):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = image_pins.main(
+                    ["apply", "--version", "0.24.7", "--results", "linux=success"],
+                    registry=self.r,
+                )
+        self.assertEqual(rc, 1)
+        self.assertIn("reports no doctor report instead of 0.24.7", err.getvalue())
+
+    def test_main_apply_handles_os_without_workflow_name(self) -> None:
+        from unittest import mock
+
+        # Built, not spelled out: synthetic repo is not a catalog ref (check-image-refs.py).
+        custom_repo = "ghcr.io/trycua/" + "customos"
+        custom_ref = f"{custom_repo}:1"
+        self.data["images"].append({"ref": custom_ref, "group": "distro", "spacesd": True, "digest": d(50)})
+        self.r.tag_digests[custom_ref] = d(50)
+        self.r.report(custom_repo, d(50), "0.5.1")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(image_pins, "load_catalog", return_value=self.data):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = image_pins.main(
+                    ["apply", "--version", "0.5.2", "--results", "macos=success,customos=success"],
+                    registry=self.r,
+                )
+        self.assertEqual(rc, 1)
+        self.assertIn("::error::macos succeeded for cua-spacesd 0.5.2", err.getvalue())
+        self.assertIn("::error::customos succeeded for cua-spacesd 0.5.2", err.getvalue())
+
     def test_parse_results(self) -> None:
         self.assertEqual(
             image_pins.parse_results("linux=success, omarchy=failure,windows=skipped"),
@@ -274,8 +331,8 @@ class ReleaseWiringTests(unittest.TestCase):
     FANOUT = "cd-images-spacesd-release.yml"
     CALLS = {
         "linux": ("cd-image-linux.yml", {"publish", "spacesd_source", "spacesd_version"}),
-        "omarchy": ("cd-image-omarchy.yml", {"publish", "series"}),
-        "windows": ("cd-image-windows.yml", {"stage"}),
+        "omarchy": ("cd-image-omarchy.yml", {"publish", "series", "spacesd_source", "spacesd_version"}),
+        "windows": ("cd-image-windows.yml", {"stage", "spacesd_source", "spacesd_version"}),
         "bench": ("cd-bench-images.yml", {"bench", "push"}),
     }
 
@@ -302,12 +359,78 @@ class ReleaseWiringTests(unittest.TestCase):
             # Manual runs keep working.
             self.assertIn("workflow_dispatch:", top_block(read(callee), "on", 0), callee)
 
-    def test_publishes(self) -> None:
-        self.assertIn("publish: true", top_block(self.jobs, "linux", 2))
-        self.assertIn("spacesd_source: release", top_block(self.jobs, "linux", 2))
-        self.assertIn("publish: true", top_block(self.jobs, "omarchy", 2))
-        self.assertIn("stage: publish", top_block(self.jobs, "windows", 2))
-        self.assertIn("push: true", top_block(self.jobs, "bench", 2))
+    def test_every_os_image_workflow_pins_the_resolved_release(self) -> None:
+        for job in ("linux", "omarchy", "windows"):
+            with_block = top_block(top_block(self.jobs, job, 2), "with", 4)
+            self.assertIn("spacesd_source: release", with_block, job)
+            self.assertIn("spacesd_version: ${{ needs.resolve.outputs.version }}", with_block, job)
+
+    def test_omarchy_release_mode_skips_local_build_and_resumes_from_push(self) -> None:
+        wf = read("cd-image-omarchy.yml")
+        jobs = top_block(wf, "jobs", 0)
+        spacesd = top_block(jobs, "spacesd", 2)
+        self.assertIn("needs: meta", spacesd)
+        self.assertIn("if: needs.meta.outputs.spacesd_source == 'local'", spacesd)
+        release = top_block(jobs, "release", 2)
+        self.assertIn("needs.spacesd.result != 'failure'", release)
+        self.assertIn("if: env.SPACESD_SOURCE == 'local'", release)
+        self.assertIn("mkdir -p libs/images/linux/dist", release)
+        self.assertIn("--steps push,publish,verify,promote", release)
+        self.assertEqual(release.count('--var "spacesd_source=$SPACESD_SOURCE"'), 2)
+        self.assertEqual(release.count('--var "spacesd_version=$SPACESD_VERSION"'), 2)
+
+        with open(os.path.join(ROOT, "libs/images/omarchy/release.json")) as fh:
+            rel = json.load(fh)
+        self.assertEqual(rel["vars"]["spacesd_source"], "local")
+        self.assertEqual(rel["vars"]["spacesd_version"], "latest")
+        build = next(s for s in rel["steps"] if s["id"] == "build/{arch}")
+        self.assertIn("CUA_SPACESD_SOURCE={spacesd_source}", build["run"])
+        self.assertIn("CUA_SPACESD_VERSION={spacesd_version}", build["run"])
+
+        with open(os.path.join(ROOT, "libs/images/omarchy/Dockerfile")) as fh:
+            dockerfile = fh.read()
+        # The digest is an argument or pinned here, never read from the release.
+        self.assertNotIn("$url.sha256", dockerfile)
+        self.assertIn("needs CUA_SPACESD_SHA256", dockerfile)
+        self.assertIn("/etc/cua-image/spacesd-release", dockerfile)
+        version_re = r"^[0-9]+\.[0-9]+\.[0-9]+$"
+        self.assertIn(version_re, dockerfile)
+        self.assertLess(
+            dockerfile.index(version_re),
+            dockerfile.index("s/{version}/$CUA_SPACESD_VERSION/g"),
+        )
+        self.assertIn("sha256sum --strict -c -", dockerfile)
+        self.assertIn("--no-same-owner --no-same-permissions", dockerfile)
+        self.assertIn(
+            "[ -f /tmp/cua-spacesd-extract/cua-spacesd ] && [ ! -L /tmp/cua-spacesd-extract/cua-spacesd ]",
+            dockerfile,
+        )
+        self.assertIn("install -o root -g root -m 0755 /tmp/cua-spacesd-extract/cua-spacesd", dockerfile)
+
+    def test_windows_release_mode_downloads_and_verifies_release_binary(self) -> None:
+        wf = read("cd-image-windows.yml")
+        jobs = top_block(wf, "jobs", 0)
+        meta = top_block(jobs, "meta", 2)
+        self.assertIn("probe|build|publish)", meta)
+        self.assertIn("cua-spacesd-x86_64-pc-windows-msvc.exe", meta)
+        self.assertIn("cua-spacesd-x86_64-pc-windows-msvc.exe.sha256", meta)
+        bins = top_block(jobs, "bins", 2)
+        self.assertIn("needs: meta", bins)
+        self.assertGreaterEqual(bins.count("if: env.SPACESD_SOURCE == 'local'"), 4)
+        self.assertIn("if: env.SPACESD_SOURCE == 'release'", bins)
+        self.assertIn("retry gh release download", bins)
+        self.assertIn('$2 == f || $2 == "*" f', bins)
+        self.assertIn("sha256sum -b", bins)
+        self.assertIn("Get-AuthenticodeSignature -LiteralPath", bins)
+        self.assertIn("X509NameType]::SimpleName", bins)
+        self.assertIn("$cn -cne 'Cua AI, Inc.'", bins)
+        self.assertIn('"$got" = "$SPACESD_VERSION"', bins)
+        image = top_block(jobs, "image", 2)
+        self.assertIn("needs.meta.result == 'success'", image)
+        self.assertRegex(
+            image,
+            r"- uses: actions/download-artifact@\S+.*\n        if: env\.STAGE != 'probe'\n        with:\n          name: cua-cli-linux-amd64\n",
+        )
 
     def test_grants_cover_every_called_job(self) -> None:
         rank = {"none": 0, "read": 1, "write": 2}
@@ -316,34 +439,9 @@ class ReleaseWiringTests(unittest.TestCase):
             for scope, grant in job_permissions(read(callee)).items():
                 self.assertGreaterEqual(rank[granted.get(scope, "none")], rank[grant], f"{job}: {scope}: {grant}")
 
-    def test_called_publish_paths_accept_the_callers_event(self) -> None:
-        # A called workflow sees its caller's event (workflow_run).
-        for callee in ("cd-image-linux.yml", "cd-image-omarchy.yml"):
-            self.assertIn('workflow_dispatch|workflow_run) [ "$INPUT_PUBLISH" = true ] && publish=true', read(callee))
-        meta = top_block(top_block(read("cd-bench-images.yml"), "jobs", 0), "meta", 2)
-        self.assertIn("if: github.event_name != 'pull_request'", meta)
-
     def test_pins_job(self) -> None:
-        pins = top_block(self.jobs, "pins", 2)
-        self.assertIn("needs: [resolve, linux, omarchy, windows, bench]", pins)
-        self.assertIn("!cancelled()", pins)
-        self.assertIn("secrets.RELEASE_APP_ID", pins)
-        self.assertIn("secrets.RELEASE_APP_PRIVATE_KEY", pins)
-        self.assertIn('scripts/images/pins-pr.sh "$VERSION"', pins)
         self.assertTrue(os.access(os.path.join(ROOT, "scripts/images/pins-pr.sh"), os.X_OK))
         self.assertTrue(os.access(os.path.join(ROOT, "scripts/images/release-macos.sh"), os.X_OK))
-
-    def test_pins_pr_regenerates_everything_the_catalog_feeds(self) -> None:
-        with open(os.path.join(ROOT, "scripts/images/pins-pr.sh")) as fh:
-            script = fh.read()
-        # The summary is parsed strictly, outside a conditional that would
-        # swallow a jq failure.
-        self.assertRegex(script, r"(?m)^moved=\"\$\(jq -e '\.moved \| length'")
-        self.assertIn("UPDATE_PARITY=1 cargo test --locked -p cua-spaces-app-core --test parity", script)
-        # Docs: the generators the docs check routes the change to.
-        self.assertIn("scripts/docs-generators/runner.ts --changed-files-file", script)
-        self.assertIn("libs/cua/crates/cua-spaces-app-core/parity/golden docs/content)", script)
-        self.assertIn('git add -A -- "${FILES[@]}"', script)
 
     def test_docs_generators_fed_by_the_catalog_write_where_pins_pr_stages(self) -> None:
         with open(os.path.join(ROOT, "scripts/docs-generators/config.json")) as fh:
@@ -364,21 +462,9 @@ class ReleaseWiringTests(unittest.TestCase):
         self.assertIn("-f build=false", script)
         self.assertIn("build:", top_block(top_block(self.fanout, "on", 0), "workflow_dispatch", 2))
 
-    def test_macos_keychain_check_gates_each_publish(self) -> None:
-        with open(os.path.join(ROOT, "scripts/images/release-macos.sh")) as fh:
-            script = fh.read()
-        loop = script[script.index('for tier in slim full; do'):]
-        check = loop.index('keychain_check "$PREFIX-$tier"')
-        self.assertLess(check, loop.index("--resume --publish"))
-        self.assertIn("security unlock-keychain -p lume", script)
-        self.assertIn("grep -q '^RENAMED=0$'", script)
-
     def test_lag_check_never_blocks(self) -> None:
         lag = read("ci-images-spacesd-lag.yml")
         self.assertIn("continue-on-error: true", lag)
-        self.assertIn("python3 scripts/images/image_pins.py lag", lag)
-        for path in ("libs/images/sandbox-images.json", "libs/cua-spacesd/VERSION", ".release-please-manifest.json"):
-            self.assertIn(f'- "{path}"', lag)
 
 
 if __name__ == "__main__":

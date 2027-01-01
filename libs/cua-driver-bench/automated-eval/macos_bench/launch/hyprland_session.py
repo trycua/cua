@@ -83,16 +83,27 @@ def render_brief(task: str, seed: int, condition: str) -> str:
 
 
 def kill_group(proc: subprocess.Popen) -> None:
+    """End a process and everything left in the group it leads, also when the process itself is already gone:
+    a tool server that outlives the agent could still act on the desktop. `proc` was started in its own group."""
+    if proc.pid is None or proc.pid <= 1 or proc.pid == os.getpgrp():
+        return
+
+    def gone() -> bool:
+        ended = proc.poll() is not None  # reaps the leader, which would keep the group alive
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return ended
+        return False
+
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        if gone():
+            return
         try:
             os.killpg(proc.pid, sig)
         except OSError:
-            return
-        try:
-            proc.wait(timeout=3)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+            pass
+        wait_for(gone, 3)
 
 
 def kill_pid(pid: int) -> None:
@@ -278,7 +289,8 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         try:
             agent.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            kill_group(agent)
+            pass
+        kill_group(agent)  # what the agent left running must not act during the evaluation
         row["agent_exit"] = agent.returncode
         row["agent_wall_s"] = round(time.monotonic() - t0, 1)
         row["timed_out"] = timed_out
@@ -288,21 +300,10 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         wait_for(lambda: any(ln.get("ev") == "disarmed" for ln in sentinel_lines(log)), 5)
         time.sleep(0.3)
         result = out / "result.json"
-        subprocess.run(
-            [sys.executable, str(BENCH / "probes" / args.task / "evaluate.py"), "--seed", str(seed),
-             "--state", str(state), "--events", str(events), "--result", str(result)],
-            capture_output=True, timeout=60,
-        )  # fmt: skip
-        evaluation = json.loads(result.read_text(encoding="utf-8")) if result.exists() else {}
-        transcript = out / "agent-transcript.jsonl"
-        stream = []
-        if transcript.exists():
-            for raw in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    stream.append(json.loads(raw))
-                except json.JSONDecodeError:
-                    pass
-        hard, soft = G.scan_events(stream)
+        evaluation = v2.evaluate_probe(BENCH / "probes" / args.task, seed, state, events, result)
+        if evaluation.get("harness_error"):
+            row["harness_error"] = f"evaluate: {evaluation['harness_error']}"
+        hard, soft = G.scan_events(v2.read_jsonl(out / "agent-transcript.jsonl"))
         violations += [{"t_s": None, "kind": "tool_input", "detail": h} for h in hard]
         disturbance = summarize_sentinel.summarize(str(log))
         armed = next((ln for ln in sentinel_lines(log) if ln.get("ev") == "armed"), {})
@@ -326,8 +327,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             c.write("quit\n")
         time.sleep(0.5)
         for proc in procs:
-            if proc.poll() is None:
-                kill_group(proc)
+            kill_group(proc)
         row["finished"] = time.time()
         (out / "row.json").write_text(json.dumps(row, indent=1), encoding="utf-8")
 

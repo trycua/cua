@@ -19,6 +19,7 @@ import asyncio
 import inspect
 import json
 import os
+import signal
 import sys
 import time
 import traceback
@@ -66,12 +67,28 @@ async def _drive(coro):
     return await coro
 
 
-def run_coro_sync(coro):
-    """Runs a coroutine that never truly suspends (sync-mode cases)."""
+def run_coro_sync(coro, timeout: float):
+    """Runs a coroutine that never truly suspends (sync-mode cases). A blocking
+    SDK call cannot be cancelled, so an alarm interrupts it after `timeout`."""
+    expired = False
+
+    def on_alarm(_signum, _frame):
+        nonlocal expired
+        expired = True
+        raise TimeoutError(f"still running after {timeout:g}s")
+
+    # It repeats: a case may catch the first one and block again.
+    previous = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, timeout, timeout)
     try:
         coro.send(None)
     except StopIteration as e:
+        if expired:  # `Ctx.raises` turned the alarm into an observation
+            raise TimeoutError(f"still running after {timeout:g}s") from None
         return e.value
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
     raise RuntimeError("a sync-mode case suspended")
 
 
@@ -134,6 +151,11 @@ class Ctx:
     def name(self, stem: str) -> str:
         return f"{stem}-{self.run_id}-{int(time.time() * 1000) % 100000}"
 
+    def open_client(self, *, api_key: str | None = None, api_url: str | None = None):
+        """Open an additional v0 client using this run's mode, returning (client, owner)."""
+        _, client, owner = open_v0_client(self.mode, api_key=api_key, api_url=api_url)
+        return client, owner
+
     async def raises(self, fn, *args, **kw):
         """Calls `fn`; returns the error as an observation (None when it did not raise)."""
         try:
@@ -167,17 +189,65 @@ def err_obs(o: dict | None, *, keep_message: bool = False) -> dict | None:
 
 def load_env(path: str | None):
     if path:
-        os.environ.update(json.loads(open(path).read()))
+        data = json.loads(open(path).read())
+        os.environ.update(data)
+        # SDK 2.x ignores DAYTONA_API_URL and reads the v0 API endpoint from
+        # DAYTONA_V0_API_URL; 0.x ignores the new name.
+        if data.get("DAYTONA_API_URL"):
+            os.environ["DAYTONA_V0_API_URL"] = data["DAYTONA_API_URL"]
+
+
+def load_v0_sdk():
+    """Return `daytona` on SDK 0.x or `daytona.v0` on SDK 2.x."""
+    import daytona as root
+
+    try:
+        root.CreateSandboxFromSnapshotParams  # noqa: B018
+    except ImportError:
+        from daytona import v0 as api
+
+        return api
+    return root
+
+
+def open_v0_client(
+    mode: str, *, api_key: str | None = None, api_url: str | None = None
+) -> tuple[Any, Any, Any]:
+    """Build a Daytona v0 client on SDK 0.x or 2.x. Returns (api_mod, client, owner)."""
+    import daytona as root
+
+    api = load_v0_sdk()
+    cls = root.AsyncDaytona if mode == "async" else root.Daytona
+    if api is root:
+        cfg_kw: dict[str, Any] = {}
+        if api_key is not None:
+            cfg_kw["api_key"] = api_key
+        if api_url is not None:
+            cfg_kw["api_url"] = api_url
+        owner = cls(root.DaytonaConfig(**cfg_kw))
+        return api, owner, owner
+
+    if os.environ.get("DAYTONA_API_URL"):
+        os.environ.setdefault("DAYTONA_V0_API_URL", os.environ["DAYTONA_API_URL"])
+    cfg_kw = {"api_key": api_key} if api_key is not None else {}
+    prev_url = os.environ.get("DAYTONA_V0_API_URL")
+    try:
+        if api_url is not None:
+            os.environ["DAYTONA_V0_API_URL"] = api_url
+        owner = cls(root.DaytonaConfig(**cfg_kw))
+        client = owner.v0
+    finally:
+        if api_url is not None:
+            if prev_url is None:
+                os.environ.pop("DAYTONA_V0_API_URL", None)
+            else:
+                os.environ["DAYTONA_V0_API_URL"] = prev_url
+    return api, client, owner
 
 
 async def run_cases(mode: str, selected: list[str], needs_filter: set[str], emit) -> dict:
-    import daytona as sdk
-
+    sdk, client, owner = open_v0_client(mode)
     results: dict[str, dict] = {}
-    if mode == "async":
-        client = sdk.AsyncDaytona(sdk.DaytonaConfig())
-    else:
-        client = sdk.Daytona(sdk.DaytonaConfig())
     ctx = Ctx(mode=mode, daytona=client, sdk=sdk)
     try:
         for cid in selected:
@@ -199,7 +269,7 @@ async def run_cases(mode: str, selected: list[str], needs_filter: set[str], emit
                 if mode == "async":
                     obs = await asyncio.wait_for(c.fn(ctx), c.timeout)
                 else:
-                    obs = run_coro_sync(c.fn(ctx))
+                    obs = run_coro_sync(c.fn(ctx), c.timeout)
                 results[cid] = {"ok": True, "obs": obs, "seconds": round(time.time() - t0, 2)}
                 emit(f"PASS {cid} ({time.time() - t0:.1f}s)")
             except BaseException as e:  # noqa: BLE001
@@ -216,9 +286,9 @@ async def run_cases(mode: str, selected: list[str], needs_filter: set[str], emit
         finally:
             try:
                 if mode == "async":
-                    await client.close()
+                    await owner.close()
                 else:
-                    client.close() if hasattr(client, "close") else None
+                    owner.close() if hasattr(owner, "close") else None
             except Exception:  # noqa: BLE001
                 pass
     return results

@@ -75,16 +75,26 @@ pub fn cpu_model(cpuinfo: &str) -> String {
 }
 
 async fn run_text(ctx: &Ctx, program: &str, args: &[&str]) -> Option<String> {
-    let out = ctx
-        .client
-        .run(
-            Command::new(program)
-                .args(args.iter().copied())
-                .timeout(Duration::from_secs(15)),
-        )
-        .await
-        .ok()?;
+    let limit = Duration::from_secs(15);
+    let run = ctx.client.run(
+        Command::new(program)
+            .args(args.iter().copied())
+            .timeout(limit),
+    );
+    let out = answer(limit, run).await?.ok()?;
     out.success().then(|| out.stdout_str())
+}
+
+/// Awaits one call to the service, `None` when it takes too long. Not bounded
+/// by the run's deadline: the block is filled in after it, too.
+#[inline(never)]
+fn answer<T>(
+    limit: Duration,
+    call: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = Option<T>> {
+    let limit = crate::scaled(limit);
+    let call = Box::pin(call);
+    async move { tokio::time::timeout(limit, call).await.ok() }
 }
 
 fn gpu() -> String {
@@ -119,9 +129,21 @@ fn gpu() -> String {
     }
 }
 
-/// Finishes the fidelity block.
-pub async fn collect(ctx: &Ctx) -> Fidelity {
+/// Finishes the fidelity block, with what could be learned in time.
+#[inline(never)]
+pub fn collect(ctx: &Ctx) -> crate::BoxFuture<'_, Fidelity> {
+    Box::pin(collect_inner(ctx))
+}
+
+async fn collect_inner(ctx: &Ctx) -> Fidelity {
     let mut f = ctx.fidelity.lock().await.clone();
+    let limit = ctx.remaining().max(crate::scaled(crate::FIDELITY_TIME));
+    let _ = tokio::time::timeout(limit, crate::box_make(|| fill(ctx, &mut f))).await;
+    f
+}
+
+async fn fill(ctx: &Ctx, f: &mut Fidelity) {
+    let call = Duration::from_secs(5);
     f.runtime = ctx.runtime.clone();
     f.init = ctx.init.clone();
     f.kernel = ctx
@@ -131,7 +153,7 @@ pub async fn collect(ctx: &Ctx) -> Fidelity {
         .map(|o| o.kernel.clone())
         .unwrap_or_default();
     if f.display.is_empty() {
-        if let Ok(displays) = ctx.client.displays().await {
+        if let Some(Ok(displays)) = answer(call, ctx.client.displays()).await {
             if let Some(d) = displays.iter().find(|d| d.primary).or(displays.first()) {
                 let b = d.bounds.unwrap_or_default();
                 f.display = format!(
@@ -148,12 +170,9 @@ pub async fn collect(ctx: &Ctx) -> Fidelity {
         }
     }
     if f.cpu_count == 0 || f.memory_mib == 0 {
-        if let Ok(m) = ctx
-            .client
-            .system()
-            .metrics(pb::MetricsRequest::default())
-            .await
-        {
+        let mut system = ctx.client.system();
+        let metrics = system.metrics(pb::MetricsRequest::default());
+        if let Some(Ok(m)) = answer(call, metrics).await {
             let m = m.into_inner();
             f.cpu_count = m.cpu_count;
             f.memory_mib = m.memory_total_bytes / (1024 * 1024);
@@ -212,11 +231,9 @@ pub async fn collect(ctx: &Ctx) -> Fidelity {
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
     } else {
-        f.gpu = if f.gpu.is_empty() {
-            "unknown".into()
-        } else {
-            f.gpu
-        };
+        if f.gpu.is_empty() {
+            f.gpu = "unknown".into();
+        }
     }
     // `software` recorded these when it ran; probe here when it was not
     // selected, so the block is complete either way.
@@ -227,7 +244,6 @@ pub async fn collect(ctx: &Ctx) -> Fidelity {
     if f.tool_versions.is_empty() && !manifest.tools.is_empty() {
         f.tool_versions = super::software::probe(ctx, &manifest.tools).await;
     }
-    f
 }
 
 #[cfg(test)]

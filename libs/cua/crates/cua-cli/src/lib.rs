@@ -73,6 +73,8 @@ pub mod sandbox;
 mod share_cmd;
 mod shell;
 mod skills;
+#[cfg(test)]
+mod stack_tests;
 #[doc(hidden)]
 pub mod stream_probe;
 mod team_cmd;
@@ -88,7 +90,7 @@ pub mod util;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 use cua_sdk::{Cua, CuaConfig, CuaError, SpacesdClient};
 use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
-use util::line;
+use util::{boxed, line};
 
 /// The log filter spec for `CUA_LOG` (`None`: not set): the spec, else
 /// warnings (info in the background daemon), without the WireGuard library's
@@ -290,7 +292,7 @@ enum Command {
     /// The cua daemon.
     #[command(subcommand)]
     Daemon(DaemonCmd),
-    /// Local runtimes (cua-vmm).
+    /// Local sandbox runtimes.
     #[command(subcommand)]
     Runtime(RuntimeCmd),
     /// Run another provider's SDK unchanged on Cua Spaces: a local gateway
@@ -639,7 +641,9 @@ enum SkillsCmd {
     /// Record a demonstration in the HTML5 viewer (it records the screen and your input).
     #[command(after_help = "Examples:
   # Record on the sandbox dev and caption with Anthropic
-  cua skills record --sandbox dev --name export-invoice")]
+  cua skills record --sandbox dev --name export-invoice
+  # Read the captioning key from a file only you can read
+  cua skills record --sandbox dev --api-key-file ~/.config/anthropic-key")]
     Record {
         /// Sandbox whose display service to record.
         #[arg(short, long)]
@@ -653,9 +657,8 @@ enum SkillsCmd {
         /// Captioning model.
         #[arg(short, long)]
         model: Option<String>,
-        /// API key for the captioning provider.
-        #[arg(short = 'k', long, hide_env_values = true)]
-        api_key: Option<String>,
+        #[command(flatten)]
+        key: skills::KeyArgs,
         /// Skill name.
         #[arg(short, long)]
         name: Option<String>,
@@ -708,10 +711,10 @@ enum TrajCmd {
         #[arg(short, long)]
         yes: bool,
     },
-    /// (internal) Serve a directory for the viewer.
+    /// (internal) Serve one archive to the viewer.
     #[command(hide = true)]
     Serve {
-        dir: PathBuf,
+        archive: PathBuf,
         #[arg(long, default_value_t = 8089)]
         port: u16,
     },
@@ -1222,19 +1225,17 @@ fn exit_code(e: &CuaError) -> i32 {
     }
 }
 
+/// How long a CLI probe waits for a running daemon to answer `GetInfo`.
+const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// For a `cua` inside an app bundle: what to do with the running daemon
-/// ([`cua_daemon::identity::verdict`]: its own, another app's of the same or
-/// a newer version to keep, one this app yields to, or a stranger to
-/// replace), or `None` when this
-/// `cua` is not in a bundle or no daemon answers.
-async fn stranger_daemon() -> Option<cua_daemon::identity::Verdict> {
+/// described by `info` ([`cua_daemon::identity::verdict`]: its own, another
+/// app's of the same or a newer version to keep, one this app yields to, or a
+/// stranger to replace), or `None` when this `cua` is not in a bundle.
+fn stranger_daemon_for(
+    info: &cua_proto::daemon::v1::GetInfoResponse,
+) -> Option<cua_daemon::identity::Verdict> {
     let own = cua_daemon::identity::bundled_cua()?;
-    let info = cua_daemon::client::existing_daemon()
-        .await
-        .ok()?
-        .info()
-        .await
-        .ok()?;
     Some(cua_daemon::identity::verdict(
         &info.version,
         &info.executable,
@@ -1247,6 +1248,15 @@ async fn stranger_daemon() -> Option<cua_daemon::identity::Verdict> {
 /// an embedded runtime (relay and hosted Spaces features); the token
 /// refreshes itself.
 async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
+    open_with_source(cli, with_session)
+        .await
+        .map(|(cua, _)| cua)
+}
+
+async fn open_with_source(
+    cli: &Cli,
+    with_session: bool,
+) -> Result<(Arc<Cua>, Option<sandbox::DaemonSource>), CuaError> {
     let embedded = move || {
         Cua::embedded(CuaConfig {
             state_dir: cli.state_dir.clone(),
@@ -1256,11 +1266,16 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
     };
     if cli.embedded {
         let _ = TOPOLOGY.set("embedded");
-        return embedded();
+        return Ok((embedded()?, None));
     }
-    if cli.daemon.is_some() {
+    if let Some(address) = cli.daemon.clone() {
         let _ = TOPOLOGY.set("daemon");
-        return Cua::connect(cli.daemon.clone(), cli.daemon_token.clone());
+        let token = cli.daemon_token.clone();
+        let cua = Cua::connect(Some(address.clone()), token.clone())?;
+        return Ok((
+            cua,
+            Some(sandbox::DaemonSource::Explicit { address, token }),
+        ));
     }
     // Inside a Space with children on: its spawn channel, where every
     // Space made is a child of this one.
@@ -1268,7 +1283,10 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
         cua_daemon::client::spawn_channel()
     {
         let _ = TOPOLOGY.set("space");
-        return Cua::connect(Some(url), Some(token));
+        return Ok((
+            Cua::connect(Some(url), Some(token))?,
+            Some(sandbox::DaemonSource::SpawnChannel),
+        ));
     }
     // A daemon that is starting is waited for (bounded), never raced with
     // a runtime of this process's own (a `cua volume mount` would mount
@@ -1284,7 +1302,9 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
     // cleaned up and the command runs embedded.
     if cua_daemon::client::live_address().is_some()
         && let Ok(c) = Cua::connect(None, None)
-        && c.info().await.is_ok()
+        && tokio::time::timeout(DAEMON_PROBE_TIMEOUT, c.info())
+            .await
+            .is_ok_and(|r| r.is_ok())
     {
         // A `cua` inside an app bundle never silently uses another build's
         // daemon; `daemon status` and `daemon stop` still reach it.
@@ -1292,15 +1312,15 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
             cli.command,
             Command::Daemon(DaemonCmd::Status | DaemonCmd::Stop)
         ) && let Ok(d) = cua_daemon::client::existing_daemon().await
-            && let Ok(info) = d.info().await
+            && let Ok(Ok(info)) = tokio::time::timeout(DAEMON_PROBE_TIMEOUT, d.info()).await
         {
             cua_daemon::identity::check(&info)?;
         }
         let _ = TOPOLOGY.set("daemon");
-        return Ok(c);
+        return Ok((c, Some(sandbox::DaemonSource::Auto)));
     }
     let _ = TOPOLOGY.set("embedded");
-    embedded()
+    Ok((embedded()?, None))
 }
 
 /// Which runtime this command used (`embedded`, `daemon`), for the
@@ -1381,6 +1401,10 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     {
         return Err(CuaError::InvalidArgument(g.off_message()));
     }
+    // So is a captioning key on the command line.
+    if let Command::Skills(SkillsCmd::Record { provider, key, .. }) = &cli.command {
+        key.refuse_argv(provider)?;
+    }
     // Commands that need no SDK handle.
     match &cli.command {
         Command::Experiments(cmd) => return experiments_cmd::run(cmd, json, out),
@@ -1411,7 +1435,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     push,
                     dry_run,
                 } => {
-                    let v = image_build::build(&image_build::BuildOpts {
+                    let opts = image_build::BuildOpts {
                         dir: dir.clone(),
                         platforms: platform.clone(),
                         tag: tag.clone(),
@@ -1425,8 +1449,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                         target: target.clone(),
                         push: *push,
                         dry_run: *dry_run,
-                    })
-                    .await?;
+                    };
+                    let v = boxed(|| image_build::build(&opts)).await?;
                     if json {
                         line(out, serde_json::to_string_pretty(&v).unwrap_or_default());
                     } else if let Some(steps) = v["steps"].as_array() {
@@ -1457,7 +1481,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     push,
                     dry_run,
                 } => {
-                    let v = image_build::pack_cmd(&image_build::BuildOpts {
+                    let opts = image_build::BuildOpts {
                         dir: dir.clone(),
                         platforms: platform.clone(),
                         tag: tag.clone(),
@@ -1471,8 +1495,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                         target: target.clone(),
                         push: *push,
                         dry_run: *dry_run,
-                    })
-                    .await?;
+                    };
+                    let v = boxed(|| image_build::pack_cmd(&opts)).await?;
                     if json {
                         line(out, serde_json::to_string_pretty(&v).unwrap_or_default());
                     } else {
@@ -1505,7 +1529,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     record,
                     dry_run,
                 } => {
-                    let rec = image_build::publish_cmd(&image_build::PublishOpts {
+                    let opts = image_build::PublishOpts {
                         dir: dir.clone(),
                         tag: tag.clone(),
                         series: series.clone(),
@@ -1515,8 +1539,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                         annotations: annotations.clone(),
                         descriptor_annotations: descriptor_annotations.clone(),
                         dry_run: *dry_run,
-                    })
-                    .await?;
+                    };
+                    let rec = boxed(|| image_build::publish_cmd(&opts)).await?;
                     let text = serde_json::to_string_pretty(&rec).unwrap_or_default();
                     if let Some(path) = record {
                         std::fs::write(path, format!("{text}\n"))
@@ -1571,7 +1595,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     Ok(0)
                 }
                 ImagesCmd::Promote { record, dry_run } => {
-                    let moved = image_build::promote_cmd(record, *dry_run).await?;
+                    let moved = boxed(|| image_build::promote_cmd(record, *dry_run)).await?;
                     for m in moved {
                         line(
                             out,
@@ -1606,16 +1630,17 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                         remote: *remote,
                         flow: flow.clone(),
                     };
-                    let code = auth::login(&opts, out).await?;
+                    let code = boxed(|| auth::login(&opts, out)).await?;
                     if code != 0 {
                         return Ok(code);
                     }
-                    devices_cmd::after_login(&util::cua_home(), out).await;
+                    let home = util::cua_home();
+                    boxed(|| devices_cmd::after_login(&home, out)).await;
                     agents::after_login(setup, *no_onboarding, out)
                 }
-                AuthCmd::Logout => auth::logout(out).await,
-                AuthCmd::Status => auth::status(json, out).await,
-                AuthCmd::Whoami => auth::whoami(json, out).await,
+                AuthCmd::Logout => boxed(|| auth::logout(out)).await,
+                AuthCmd::Status => boxed(|| auth::status(json, out)).await,
+                AuthCmd::Whoami => boxed(|| auth::whoami(json, out)).await,
                 AuthCmd::Keychain { prompt, forget } => auth::keychain(*prompt, *forget, out),
                 AuthCmd::Keys(_) => Err(util::cloud_ended()),
                 AuthCmd::Provider(ProviderCmd::Ls) => providers::list(json, out),
@@ -1648,17 +1673,18 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         Command::Trajectory(t) => {
             return match t {
                 TrajCmd::Ls { machine } => trajectory::cmd_ls(machine.clone(), json, out),
-                TrajCmd::View { target, port } => trajectory::cmd_view(target.clone(), *port, out),
-                TrajCmd::Stop => {
-                    trajectory::stop_server(false);
-                    Ok(0)
+                TrajCmd::View { target, port } => {
+                    boxed(|| trajectory::cmd_view(target.clone(), *port, out)).await
                 }
+                TrajCmd::Stop => boxed(trajectory::cmd_stop).await,
                 TrajCmd::Clean {
                     older_than,
                     machine,
                     yes,
                 } => trajectory::cmd_clean(*older_than, machine.clone(), *yes, out),
-                TrajCmd::Serve { dir, port } => trajectory::serve(dir.clone(), *port).await,
+                TrajCmd::Serve { archive, port } => {
+                    boxed(|| trajectory::serve(archive.clone(), *port)).await
+                }
             };
         }
         Command::Skills(s)
@@ -1680,7 +1706,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     viewer_url,
                     provider,
                     model,
-                    api_key,
+                    key,
                     name,
                     description,
                     ..
@@ -1690,44 +1716,36 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                             "either --sandbox or --viewer-url is required".into(),
                         ));
                     };
-                    skills::cmd_record(
-                        u,
-                        provider.clone(),
-                        model.clone(),
-                        api_key.clone(),
-                        name.clone(),
-                        description.clone(),
-                        out,
-                    )
-                    .await
+                    let cap = skills::Captioner::resolve(provider, model.clone(), key)?;
+                    boxed(|| skills::cmd_record(u, cap, name.clone(), description.clone(), out))
+                        .await
                 }
             };
         }
         Command::Config(cmd) => return config_cmd::run(cmd.clone(), json, out),
         Command::Telemetry(cmd) => return telemetry_cmd::run(cmd.clone(), json, out),
         Command::Bench(cmd) => return bench_cmd::run(cmd.clone(), json, out),
-        Command::Keyvault(cmd) => return extension::keyvault(cmd.clone(), json, out).await,
-        Command::Share(args) => return share_cmd::run(args.clone(), json, out).await,
-        Command::Compat(cmd) => return extension::compat(cmd.clone(), json, out).await,
+        Command::Keyvault(cmd) => {
+            return boxed(|| extension::keyvault(cmd.clone(), json, out)).await;
+        }
+        Command::Share(args) => return boxed(|| share_cmd::run(args.clone(), json, out)).await,
+        Command::Compat(cmd) => return boxed(|| extension::compat(cmd.clone(), json, out)).await,
         Command::Cache(cmd) => {
             let state_dir = cli.state_dir.clone();
-            return cache::run(cmd.clone(), state_dir.as_deref(), json, out).await;
+            return boxed(|| cache::run(cmd.clone(), state_dir.as_deref(), json, out)).await;
         }
         Command::Daemon(DaemonCmd::Start {
             foreground,
             socket,
             loopback,
-        }) => return daemon_start(&cli, *foreground, socket.clone(), loopback, out).await,
+        }) => {
+            return boxed(|| daemon_start(&cli, *foreground, socket.clone(), loopback, out)).await;
+        }
         Command::Daemon(DaemonCmd::Reap { dry_run }) => {
             let home = cua_daemon::cua_home();
             let serving = cua_daemon::guard::daemon_alive(&home);
-            let ended = cua_daemon::guard::sweep(
-                &home,
-                serving,
-                &cua_daemon::guard::Policy::default(),
-                *dry_run,
-            )
-            .await;
+            let policy = cua_daemon::guard::Policy::default();
+            let ended = boxed(|| cua_daemon::guard::sweep(&home, serving, &policy, *dry_run)).await;
             print(
                 out,
                 serde_json::json!({ "dry_run": dry_run, "ended": ended }),
@@ -1762,7 +1780,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             | teleport::TeleportCmd::Manifest(_)
             | teleport::TeleportCmd::Doctor(_)),
         ) => {
-            return extension::teleport(None, cmd.clone(), json, out).await;
+            return boxed(|| extension::teleport(None, cmd.clone(), json, out)).await;
         }
         _ => {}
     }
@@ -1771,8 +1789,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     // Space, forgotten as before.
     if let Command::Machines(host::MachinesCmd::Rm { name, yes }) = &cli.command {
         let (name, yes) = (name.clone(), *yes);
-        eprintln!("`cua machines` is now `cua spaces`.");
-        return remove_computer(cli, &name, false, yes, json, out).await;
+        crate::errln!("`cua machines` is now `cua spaces`.");
+        return boxed(|| remove_computer(cli, &name, false, yes, json, out)).await;
     }
     let rm = match &cli.command {
         Command::Spaces(host::SpacesCmd::Rm {
@@ -1785,12 +1803,12 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     if let Some((space, delete_spaces, yes)) = rm
         && owns_computer(&space).await
     {
-        return remove_computer(cli, &space, delete_spaces, yes, json, out).await;
+        return boxed(|| remove_computer(cli, &space, delete_spaces, yes, json, out)).await;
     }
     match cli.command {
-        Command::Run(a) => return jobs_cmd::run(a, json, out).await,
-        Command::Jobs(a) => return jobs_cmd::jobs(a, json, out).await,
-        Command::Computers => return runs::computers(json, out).await,
+        Command::Run(a) => return boxed(|| jobs_cmd::run(a, json, out)).await,
+        Command::Jobs(a) => return boxed(|| jobs_cmd::jobs(a, json, out)).await,
+        Command::Computers => return boxed(|| runs::computers(json, out)).await,
         Command::Host(cmd) => {
             let home = util::cua_home();
             // An uninstall turns off the Spaces this machine provides first
@@ -1811,7 +1829,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     }),
                     ..cli
                 };
-                host::turn_off_provided_spaces(&home, || open(&rest, false)).await;
+                boxed(|| host::turn_off_provided_spaces(&home, || open(&rest, false))).await;
             }
             let flow = if matches!(&cmd, host::HostCmd::Setup { remote: true, .. }) {
                 cua_auth::Flow::Device
@@ -1822,21 +1840,24 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             let tokens = host::SetupTokens::session_or_sign_in(flow, setup);
             let device = devices_cmd::device_auth(&host::relay_url(None, &home)).ok();
             let code =
-                host::run_host(cmd, &home, &tokens, device.as_deref(), None, json, out).await?;
+                boxed(|| host::run_host(cmd, &home, &tokens, device.as_deref(), None, json, out))
+                    .await?;
             if tokens.used_ephemeral() && !json {
-                eprintln!(
+                crate::errln!(
                     "Signed in for this command only: this computer keeps no cua.ai session, only its own access token."
                 );
             }
             Ok(code)
         }
         Command::Devices(cmd) => {
-            return devices_cmd::run(cmd, &util::cua_home(), json, out).await;
+            let home = util::cua_home();
+            return boxed(|| devices_cmd::run(cmd, &home, json, out)).await;
         }
         // Adding a machine is sharing the Space with the team: the same
         // path as `cua spaces share <space> team:<id>` (attach, confirm).
         Command::Team(team_cmd::TeamCmd::AddMachine { team, space, yes }) => {
-            let id = team_cmd::resolve_team(&util::cua_home(), &team).await?;
+            let home = util::cua_home();
+            let id = boxed(|| team_cmd::resolve_team(&home, &team)).await?;
             let share = Cli {
                 command: Command::Spaces(host::SpacesCmd::Share {
                     space,
@@ -1849,7 +1870,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             return Box::pin(run(share, out)).await;
         }
         Command::Team(cmd) => {
-            return team_cmd::run(cmd, &util::cua_home(), json, out).await;
+            let home = util::cua_home();
+            return boxed(|| team_cmd::run(cmd, &home, json, out)).await;
         }
         // Cua CI: `serve` and `disconnect` drive Spaces (through
         // the daemon, so job Spaces show in Cua Spaces like any other);
@@ -1858,7 +1880,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             ci_cmd::preflight(&mut cmd)?;
             let cua = if ci_cmd::needs_spaces(&cmd) {
                 if !cli.embedded && cli.daemon.is_none() {
-                    cua_daemon::client::ensure_daemon()
+                    boxed(cua_daemon::client::ensure_daemon)
                         .await
                         .map_err(|e| CuaError::Internal(format!("the cua daemon: {e}")))?;
                 }
@@ -1871,22 +1893,24 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     }),
                     ..cli
                 };
-                let cua = open(&rest, false).await?;
+                let cua = boxed(|| open(&rest, false)).await?;
                 // `on = "auto"` and `host:` Spaces go through the account's relay.
                 host::attach_relay_account(&cua, || host::daemon_relay_account(&util::cua_home()));
                 Some(cua)
             } else {
                 None
             };
-            return ci_cmd::run(cmd, cua, json, out).await;
+            return boxed(|| ci_cmd::run(cmd, cua, json, out)).await;
         }
         Command::Usage { relay } => {
-            return usage_cmd::run(relay, &util::cua_home(), json, out).await;
+            let home = util::cua_home();
+            return boxed(|| usage_cmd::run(relay, &home, json, out)).await;
         }
         // A machine that provides Spaces over its direct address: kept in
         // this cua home's registry, which the daemon reads too.
         Command::Spaces(cmd @ host::SpacesCmd::Add { host: true, .. }) => {
-            return host::run_add_host(cmd, &util::cua_home(), json, out).await;
+            let home = util::cua_home();
+            return boxed(|| host::run_add_host(cmd, &home, json, out)).await;
         }
         Command::Spaces(cmd) if cmd.runs_through_sdk() => {
             // The SDK handle (the daemon when one runs): the same registry
@@ -1916,7 +1940,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 }),
                 ..cli
             };
-            let cua = open(&rest, false).await?;
+            let cua = boxed(|| open(&rest, false)).await?;
             if sharing {
                 // Sharing goes through the account's relay (the daemon
                 // already has it; an embedded runtime gets it here), and
@@ -1938,10 +1962,10 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     // computer; `--yes` cannot skip that.
                     use std::io::IsTerminal as _;
                     host::daemon_share_gate(yes, std::io::stdin().is_terminal())?;
-                    eprintln!("{}", host::share_confirm_prompt());
+                    crate::errln!("{}", host::share_confirm_prompt());
                 }
             }
-            let res = host::run_spaces_sdk(&cua, cmd, json, out).await;
+            let res = boxed(|| host::run_spaces_sdk(&cua, cmd, json, out)).await;
             res.map_err(host::explain_share_presence_failure)
         }
         Command::Network(cmd) => {
@@ -1954,8 +1978,8 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 }),
                 ..cli
             };
-            let cua = open(&rest, false).await?;
-            return network_cmd::run(&cua, cmd, json, out).await;
+            let cua = boxed(|| open(&rest, false)).await?;
+            return boxed(|| network_cmd::run(&cua, cmd, json, out)).await;
         }
         Command::Hotspot(cmd) => {
             let rest = Cli {
@@ -1967,11 +1991,11 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 }),
                 ..cli
             };
-            let cua = open(&rest, false).await?;
-            return network_cmd::run_hotspot(&cua, cmd, json, out).await;
+            let cua = boxed(|| open(&rest, false)).await?;
+            return boxed(|| network_cmd::run_hotspot(&cua, cmd, json, out)).await;
         }
         Command::Mesh(cmd) => {
-            return network_cmd::run_mesh(cmd, json, out).await;
+            return boxed(|| network_cmd::run_mesh(cmd, json, out)).await;
         }
         Command::Build(a) => {
             let rest = Cli {
@@ -1983,14 +2007,14 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 }),
                 ..cli
             };
-            let cua = open(&rest, false).await?;
-            return build_cmd::run(&cua, a, json, out).await;
+            let cua = boxed(|| open(&rest, false)).await?;
+            return boxed(|| build_cmd::run(&cua, a, json, out)).await;
         }
         Command::Cloud(cloud_cmd::CloudCmd::Add {
             cloud: cloud_cmd::AddCloud::Aws(a),
-        }) => return add_aws(a, json, out).await,
+        }) => return boxed(|| add_aws(a, json, out)).await,
         Command::Cloud(cloud_cmd::CloudCmd::Trust { cloud }) => {
-            return cloud_trust(&cloud, out).await;
+            return boxed(|| cloud_trust(&cloud, out)).await;
         }
         Command::Cloud(cmd) => {
             let rest = Cli {
@@ -2002,9 +2026,9 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 }),
                 ..cli
             };
-            let cua = open(&rest, false).await?;
+            let cua = boxed(|| open(&rest, false)).await?;
             host::attach_relay_account(&cua, || host::daemon_relay_account(&util::cua_home()));
-            return cloud_cmd::run(&cua, cmd, json, out).await;
+            return boxed(|| cloud_cmd::run(&cua, cmd, json, out)).await;
         }
         Command::Spaces(cmd @ host::SpacesCmd::Default { .. }) => {
             let tokens: Option<Arc<dyn cua_host::AccountTokens>> =
@@ -2016,14 +2040,14 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             let device = tokens
                 .as_ref()
                 .and_then(|_| devices_cmd::device_auth(&host::relay_url(None, &home)).ok());
-            return host::run_spaces_default(cmd, &home, tokens, device, json, out).await;
+            return boxed(|| host::run_spaces_default(cmd, &home, tokens, device, json, out)).await;
         }
         Command::Spaces(host::SpacesCmd::Ls { .. })
             if cli.daemon.is_none() && cua_daemon::client::spawn_channel().is_some() =>
         {
             // Inside a Space: its own children, through its spawn channel.
-            let cua = open(&cli, false).await?;
-            return host::run_children_ls(&cua, json, out).await;
+            let cua = boxed(|| open(&cli, false)).await?;
+            return boxed(|| host::run_children_ls(&cua, json, out)).await;
         }
         Command::Spaces(cmd) => {
             // Relay machines only when signed in; the registry either way.
@@ -2036,9 +2060,9 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             let device = tokens
                 .as_ref()
                 .and_then(|_| devices_cmd::device_auth(&host::relay_url(None, &home)).ok());
-            return host::run_spaces(cmd, &home, tokens, device, json, out).await;
+            return boxed(|| host::run_spaces(cmd, &home, tokens, device, json, out)).await;
         }
-        command => run_sdk(Cli { command, ..cli }, out).await,
+        command => boxed(|| run_sdk(Cli { command, ..cli }, out)).await,
     }
 }
 
@@ -2073,7 +2097,7 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     }
     // Ephemeral sandboxes of a process that died go before new ones come.
     if matches!(cli.command, Command::Sandbox(_)) {
-        cache::quick_reap(cli.state_dir.as_deref()).await;
+        boxed(|| cache::quick_reap(cli.state_dir.as_deref())).await;
     }
     // `cua daemon mcp` serves the daemon's Spaces runtime: start one when
     // none runs (its chatter goes to stderr; stdout is the MCP channel).
@@ -2081,7 +2105,8 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         && !cli.embedded
         && cli.daemon.is_none()
     {
-        daemon_start(&cli, false, None, "127.0.0.1:0", &mut std::io::stderr()).await?;
+        let mut stderr = std::io::stderr();
+        boxed(|| daemon_start(&cli, false, None, "127.0.0.1:0", &mut stderr)).await?;
     }
     // A Windows or macOS computer outlives the command only in the daemon:
     // start one when none runs (`--embedded` is refused by the create itself).
@@ -2091,33 +2116,50 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         && cli.daemon.is_none()
         && cua_daemon::client::live_address().is_none()
     {
-        cua_daemon::client::ensure_daemon()
+        boxed(cua_daemon::client::ensure_daemon)
             .await
             .map_err(|e| CuaError::Internal(format!("the cua daemon: {e}")))?;
     }
-    let cua = open(&cli, needs_session).await?;
+    let (cua, daemon_source) = boxed(|| open_with_source(&cli, needs_session)).await?;
     match cli.command {
-        Command::Sandbox(cmd) => return sandbox::run(&cua, *cmd, json, out).await,
+        Command::Sandbox(cmd) => match *cmd {
+            sandbox::SandboxCmd::PortForward {
+                name,
+                at,
+                spec,
+                no_wait,
+            } => {
+                let name = at.apply(&name)?;
+                return boxed(|| {
+                    sandbox::port_forward(&cua, daemon_source, &name, &spec, no_wait, json, out)
+                })
+                .await;
+            }
+            other => return boxed(|| sandbox::run(&cua, other, json, out)).await,
+        },
         Command::Viewer { listen, no_open } => {
-            return extension::viewer(cua.clone(), &listen, no_open, out).await;
+            return boxed(|| extension::viewer(cua.clone(), &listen, no_open, out)).await;
         }
-        Command::Agent(cmd) => return agent_cmd::run(&cua, cmd, json, out).await,
-        Command::Connections(cmd) => return connections_cmd::run(&cua, cmd, json, out).await,
-        Command::Volume(cmd) => return drive_cmd::run(&cua, cmd, json, out).await,
+        Command::Agent(cmd) => return boxed(|| agent_cmd::run(&cua, cmd, json, out)).await,
+        Command::Connections(cmd) => {
+            return boxed(|| connections_cmd::run(&cua, cmd, json, out)).await;
+        }
+        Command::Volume(cmd) => return boxed(|| drive_cmd::run(&cua, cmd, json, out)).await,
         Command::Teleport(cmd @ teleport::TeleportCmd::Push(_)) => {
-            return extension::teleport(Some(&cua), cmd, json, out).await;
+            return boxed(|| extension::teleport(Some(&cua), cmd, json, out)).await;
         }
-        Command::Do(args) => return do_cmd::run(&cua, args, out).await,
-        Command::Doctor(cmd) => return doctor::dispatch(&cua, *cmd, json, out).await,
-        Command::DoHostConsent => return do_cmd::host_consent(&cua, out).await,
+        Command::Do(args) => return boxed(|| do_cmd::run(&cua, args, out)).await,
+        Command::Doctor(cmd) => return boxed(|| doctor::dispatch(&cua, *cmd, json, out)).await,
+        Command::DoHostConsent => return boxed(|| do_cmd::host_consent(&cua, out)).await,
         Command::Mcp {
             member: Some(member),
             ..
         } => {
-            return mcp::serve_stdio(member_cmd::member_server(cua, &member)?).await;
+            let server = member_cmd::member_server(cua, &member)?;
+            return boxed(|| mcp::serve_stdio(server)).await;
         }
-        Command::Join(args) => return member_cmd::join(&cua, args, json, out).await,
-        Command::Thread(cmd) => return member_cmd::thread(&cua, cmd, json, out).await,
+        Command::Join(args) => return boxed(|| member_cmd::join(&cua, args, json, out)).await,
+        Command::Thread(cmd) => return boxed(|| member_cmd::thread(&cua, cmd, json, out)).await,
         Command::Mcp {
             permissions,
             sandbox,
@@ -2130,25 +2172,27 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             let perms = mcp::parse_permissions(&permissions);
             // Embedded (no daemon): the account's relay machines, like the daemon.
             host::attach_relay_account(&cua, || host::daemon_relay_account(&util::cua_home()));
-            return mcp::serve_stdio(mcp::server(cua, perms, sandbox)).await;
+            return boxed(|| mcp::serve_stdio(mcp::server(cua, perms, sandbox))).await;
         }
         Command::Skills(SkillsCmd::Record {
             sandbox: Some(sb),
             provider,
             model,
-            api_key,
+            key,
             name,
             description,
             ..
         }) => {
-            let url = sandbox::viewer_link(&cua, &sb, None, false, None)
+            let cap = skills::Captioner::resolve(&provider, model, &key)?;
+            let url = boxed(|| sandbox::viewer_link(&cua, &sb, None, false, None))
                 .await?
                 .url;
-            return skills::cmd_record(url, provider, model, api_key, name, description, out).await;
+            return boxed(|| skills::cmd_record(url, cap, name, description, out)).await;
         }
         Command::Spacesd(cmd) => match cmd {
             SpacesdCmd::Caps { url, token } => {
-                let c = env_at(&cua, &url, token).await?.capabilities().await?;
+                let env = boxed(|| env_at(&cua, &url, token)).await?;
+                let c = boxed(|| env.capabilities()).await?;
                 if json {
                     line(out, &c.json);
                 } else {
@@ -2183,20 +2227,23 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 token,
                 command,
             } => {
-                let env = env_at(&cua, &url, token).await?;
+                let env = boxed(|| env_at(&cua, &url, token)).await?;
                 if flags.stdin {
-                    return shell::stream(
-                        &env,
-                        &command,
-                        flags.opts(None),
-                        tokio::io::stdin(),
-                        shell::os_signals(),
-                        out,
-                        &mut std::io::stderr(),
-                    )
+                    let mut stderr = std::io::stderr();
+                    return boxed(|| {
+                        shell::stream(
+                            &env,
+                            &command,
+                            flags.opts(None),
+                            tokio::io::stdin(),
+                            shell::os_signals(),
+                            out,
+                            &mut stderr,
+                        )
+                    })
                     .await;
                 }
-                return shell::exec_with(&env, &command, flags.opts(None), out).await;
+                return boxed(|| shell::exec_with(&env, &command, flags.opts(None), out)).await;
             }
             SpacesdCmd::Cp {
                 url,
@@ -2204,15 +2251,13 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 dst,
                 token,
             } => {
-                let env = env_at(&cua, &url, token).await?;
+                let env = boxed(|| env_at(&cua, &url, token)).await?;
                 let r = match (src.strip_prefix(':'), dst.strip_prefix(':')) {
                     (None, Some(remote)) => {
-                        env.upload_file(src.clone(), remote.to_string(), None)
-                            .await?
+                        boxed(|| env.upload_file(src.clone(), remote.to_string(), None)).await?
                     }
                     (Some(remote), None) => {
-                        env.download_file(remote.to_string(), dst.clone(), None)
-                            .await?
+                        boxed(|| env.download_file(remote.to_string(), dst.clone(), None)).await?
                     }
                     _ => {
                         return Err(CuaError::InvalidArgument(
@@ -2228,16 +2273,16 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 );
             }
             SpacesdCmd::Shell { url, token } => {
-                let env = env_at(&cua, &url, token).await?;
-                return shell::interactive(&env, None, None, None).await;
+                let env = boxed(|| env_at(&cua, &url, token)).await?;
+                return boxed(|| shell::interactive(&env, None, None, None)).await;
             }
             SpacesdCmd::Targets {
                 url,
                 token,
                 windows,
             } => {
-                let env = env_at(&cua, &url, token).await?;
-                env_targets(&env, windows, json, out).await?;
+                let env = boxed(|| env_at(&cua, &url, token)).await?;
+                boxed(|| env_targets(&env, windows, json, out)).await?;
             }
             SpacesdCmd::Call {
                 url,
@@ -2245,12 +2290,12 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 body,
                 token,
             } => {
-                let env = env_at(&cua, &url, token).await?;
-                line(out, env.call_json(method, body, None).await?);
+                let env = boxed(|| env_at(&cua, &url, token)).await?;
+                line(out, boxed(|| env.call_json(method, body, None)).await?);
             }
         },
         Command::Daemon(DaemonCmd::Status) => {
-            let i = cua.info().await?;
+            let i = boxed(|| cua.info()).await?;
             // The warm pool, from the daemon itself.
             let warm = match i.daemon_pid {
                 Some(_) => match cua_daemon::client::existing_daemon().await {
@@ -2305,33 +2350,128 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             }
         }
         Command::Daemon(DaemonCmd::Stop) => {
-            let Some(pid) = cua.info().await?.daemon_pid else {
+            let Some(pid) = boxed(|| cua.info()).await?.daemon_pid else {
+                // `open` falls back to embedded when the daemon is stalled and
+                // did not answer `GetInfo`; check discovery and `daemon.lock`
+                // before claiming nothing is running.
+                if cli.daemon.is_none() {
+                    let discovery = cua_daemon::default_discovery_path();
+                    let lock_path = discovery
+                        .parent()
+                        .map(|d| d.join("daemon.lock"))
+                        .unwrap_or_else(cua_daemon::InstanceLock::path);
+                    let disc = cua_daemon::Discovery::read(&discovery);
+                    let stalled = disc
+                        .as_ref()
+                        .filter(|d| cua_daemon::client::discovery_is_live_daemon(d))
+                        .map(|d| d.pid)
+                        .or_else(|| {
+                            cua_daemon::InstanceLock::holder(&lock_path)
+                                .and_then(|h| h.pid)
+                                .filter(|&pid| {
+                                    #[cfg(unix)]
+                                    {
+                                        cua_daemon::pid_alive(pid)
+                                            && cua_daemon::is_daemon_process(pid)
+                                    }
+                                    #[cfg(not(unix))]
+                                    {
+                                        cua_daemon::pid_alive(pid)
+                                    }
+                                })
+                        });
+                    if let Some(pid) = stalled {
+                        boxed(|| extension::stop_daemon_within(&discovery, pid, Duration::ZERO))
+                            .await?;
+                        if let Some(d) = cua_daemon::Discovery::read(&discovery) {
+                            cua_daemon::remove_stale(&discovery, &d);
+                        }
+                        line(out, "stopped");
+                        return Ok(0);
+                    }
+                }
                 line(out, "no cua daemon is running");
                 return Ok(1);
             };
             // A Linux runtime VM that is up stops with the daemon (unless
             // Spaces still run in it): that takes a while.
             let runtime_up = cua_vmm::managed::running();
-            cua.shutdown_daemon().await?;
-            // The daemon stops after answering: wait (bounded) until it has,
-            // so a `cua daemon start` right after starts a new one instead of
-            // finding this one on its way out (and the next command then
-            // failing with a transport error).
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while cua_daemon::client::live_address().is_some() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(CuaError::Timeout(format!(
-                        "the cua daemon (pid {pid}) still answers 15 s after it was asked to stop"
-                    )));
+            boxed(|| tokio::time::timeout(Duration::from_secs(10), cua.shutdown_daemon()))
+                .await
+                .map_err(|_| {
+                    CuaError::Timeout(format!(
+                        "the cua daemon (pid {pid}) did not answer the stop request within 10 s"
+                    ))
+                })??;
+            if cli.daemon.is_none() {
+                // Wait for the local daemon's listener to close and the process
+                // to exit (matching `SHUTDOWN_GRACE` so a daemon still
+                // unmounting volumes is not reported stopped). If it stalls
+                // with its listener open or never exits, escalate to
+                // `terminate_daemon` instead of bailing out early.
+                let discovery = cua_daemon::default_discovery_path();
+                let target_still_listening = || match cua_daemon::Discovery::read(&discovery) {
+                    Some(d) => d.pid == pid && d.listening(),
+                    None => cua_daemon::client::live_address().is_some(),
+                };
+                let listener_deadline = std::time::Instant::now() + Duration::from_secs(15);
+                let mut listener_stalled = false;
+                while target_still_listening() {
+                    if std::time::Instant::now() >= listener_deadline {
+                        listener_stalled = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            // Then its exit (best effort: a parent that has not reaped it
-            // yet keeps a zombie that looks alive).
-            let exit_by =
-                std::time::Instant::now() + Duration::from_secs(if runtime_up { 210 } else { 5 });
-            while cua_host::service::process_alive(pid) && std::time::Instant::now() < exit_by {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !listener_stalled {
+                    let exit_by = std::time::Instant::now()
+                        + Duration::from_secs(if runtime_up { 210 } else { 30 });
+                    while cua_daemon::pid_alive(pid) && std::time::Instant::now() < exit_by {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                if listener_stalled || cua_daemon::pid_alive(pid) {
+                    #[cfg(unix)]
+                    let gone = {
+                        let res = boxed(|| {
+                            extension::stop_daemon_within(&discovery, pid, Duration::ZERO)
+                        })
+                        .await
+                        .is_ok();
+                        res && !cua_daemon::pid_alive(pid) && !target_still_listening()
+                    };
+                    #[cfg(not(unix))]
+                    let gone = false;
+                    if !gone {
+                        return Err(CuaError::Timeout(if listener_stalled {
+                            format!(
+                                "the cua daemon (pid {pid}) still answers 15 s after it was asked to stop"
+                            )
+                        } else {
+                            format!(
+                                "the cua daemon (pid {pid}) did not exit after it was asked to stop"
+                            )
+                        }));
+                    }
+                    if let Some(d) = cua_daemon::Discovery::read(&discovery) {
+                        cua_daemon::remove_stale(&discovery, &d);
+                    }
+                }
+            } else {
+                // Explicit `--daemon` target: wait for its endpoint to stop
+                // answering instead of polling a local PID or default socket.
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while boxed(|| tokio::time::timeout(Duration::from_secs(1), cua.info()))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CuaError::Timeout(format!(
+                            "the cua daemon (pid {pid}) still answers 15 s after it was asked to stop"
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             }
             line(out, "stopped");
             if let Some(note) = cua_vmm::managed::take_shutdown_note() {
@@ -2339,7 +2479,8 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             }
         }
         Command::Runtime(RuntimeCmd::Doctor) => {
-            let report = cua.local().doctor().await?;
+            let local = cua.local();
+            let report = boxed(|| local.doctor()).await?;
             return Ok(runtime_doctor_output_with(
                 out,
                 &report,
@@ -2351,8 +2492,9 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             dry_run,
             components,
         }) => {
-            let steps = cua.local().setup(components.clone(), dry_run).await?;
-            let report = cua.local().doctor().await?;
+            let local = cua.local();
+            let steps = boxed(|| local.setup(components.clone(), dry_run)).await?;
+            let report = boxed(|| local.doctor()).await?;
             let optional = runtime_optional(&report.report_json);
             return Ok(runtime_setup_output(out, steps, &optional, &components));
         }
@@ -2360,7 +2502,7 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             let local = cua.local();
             match cmd {
                 ImageCmd::Pull { reference } => {
-                    let i = local.pull_image(reference).await?;
+                    let i = boxed(|| local.pull_image(reference)).await?;
                     print(
                         out,
                         serde_json::json!({"reference": i.reference, "kind": i.kind,
@@ -2371,13 +2513,13 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 }
                 ImageCmd::Build { spec, base, push } => {
                     let spec = std::fs::read_to_string(spec).map_err(util::internal)?;
-                    line(out, local.build_image(spec, base, push).await?);
+                    line(out, boxed(|| local.build_image(spec, base, push)).await?);
                 }
                 ImageCmd::Push {
                     reference,
                     destination,
                 } => {
-                    let d = local.push_image(reference, destination.clone()).await?;
+                    let d = boxed(|| local.push_image(reference, destination.clone())).await?;
                     line(out, format!("{destination}@{d}"));
                 }
                 ImageCmd::Ls(_) | ImageCmd::Info(_) | ImageCmd::Rm(_) | ImageCmd::Create(_) => {
@@ -2578,6 +2720,32 @@ async fn env_targets(
     Ok(())
 }
 
+async fn probe_discovery_info(
+    d: &cua_daemon::Discovery,
+) -> Option<cua_proto::daemon::v1::GetInfoResponse> {
+    let addr = {
+        #[cfg(unix)]
+        if let Some(s) = &d.socket_path {
+            cua_daemon::client::DaemonAddress::Socket(PathBuf::from(s))
+        } else {
+            cua_daemon::client::DaemonAddress::Url {
+                url: d.loopback_url.clone()?,
+                token: d.token.clone()?,
+            }
+        }
+        #[cfg(not(unix))]
+        cua_daemon::client::DaemonAddress::Url {
+            url: d.loopback_url.clone()?,
+            token: d.token.clone()?,
+        }
+    };
+    let client = cua_daemon::client::DaemonClient::new(addr).ok()?;
+    tokio::time::timeout(DAEMON_PROBE_TIMEOUT, client.info())
+        .await
+        .ok()?
+        .ok()
+}
+
 async fn daemon_start(
     cli: &Cli,
     foreground: bool,
@@ -2586,80 +2754,161 @@ async fn daemon_start(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     let discovery = cua_daemon::default_discovery_path();
+    let lock_path = discovery
+        .parent()
+        .map(|d| d.join("daemon.lock"))
+        .unwrap_or_else(cua_daemon::InstanceLock::path);
     if foreground {
         // Job members that ask for `compat:e2b` / `compat:daytona` reach a
         // cua-compat gateway this daemon runs (shared, started on first use).
         extension::register_compat_job_services();
     }
     if !foreground {
-        if let Some(d) = cua_daemon::Discovery::read(&discovery)
-            && Cua::connect(None, None)?.info().await.is_ok()
-        {
-            // A daemon without an extension this `cua` carries (an MIT
-            // daemon when this is the Cua Spaces build) is replaced, so the
-            // Spaces apps and their tools find what they ship with. So is,
-            // for a `cua` inside an app bundle, another app's daemon older
-            // than this build (or of an unknown version), and its own
-            // before a rebuild or update: its Spaces would run with that
-            // build and permissions. Another app's of the same or a newer
-            // version is kept, so two apps never keep replacing each other's,
-            // and so is one this app replaced once that its app started
-            // again (`CUA_DAEMON_KEEP`): an older app restarts its own.
-            use cua_daemon::identity::Verdict;
-            let stranger = stranger_daemon().await;
-            let missing = if matches!(stranger, Some(Verdict::Yield(_))) {
-                Vec::new()
-            } else {
-                extension::missing_daemon_extensions().await
-            };
-            let why = if missing.is_empty() {
-                stranger
-            } else if let Some(theirs) = extension::newer_daemon_version().await {
-                // Never a downgrade: a daemon newer than this `cua` stays,
-                // although it lacks what this build carries. Those
-                // commands say so when they are used.
-                Some(Verdict::Keep(format!(
-                    "cua {theirs} is newer than this cua {}, so it is not replaced, \
-                     although it lacks {}",
-                    cua_daemon::VERSION,
-                    missing.join(", ")
-                )))
-            } else {
-                Some(Verdict::Replace(format!("it lacks {}", missing.join(", "))))
-            };
-            match why {
-                None | Some(Verdict::Own) => {
-                    line(out, format!("cua daemon already running (pid {})", d.pid));
-                    return Ok(0);
+        // Serialize concurrent `cua daemon start` launchers so two callers
+        // never spawn duplicate daemon children, race replacements, or clobber
+        // `daemon.starting`.
+        let start_lock_path = discovery
+            .parent()
+            .map(|d| d.join("daemon.start.lock"))
+            .unwrap_or_else(|| cua_daemon::cua_home().join("daemon.start.lock"));
+        let transition_wait = cua_daemon::server::SHUTDOWN_GRACE + Duration::from_secs(5);
+        let _start_lock = {
+            let path = start_lock_path.clone();
+            let wait = transition_wait + Duration::from_secs(5);
+            tokio::task::spawn_blocking(move || cua_daemon::InstanceLock::acquire(&path, wait))
+                .await
+                .map_err(util::internal)?
+                .map_err(|held| {
+                    CuaError::Timeout(format!(
+                        "another `cua daemon start` is already in progress ({held})"
+                    ))
+                })?
+        };
+        for pass in 0..2 {
+            let mut stale_discovery: Option<cua_daemon::Discovery> = None;
+            if let Some(d) = cua_daemon::Discovery::read(&discovery) {
+                if let Some(info) = probe_discovery_info(&d).await {
+                    // A daemon without an extension this `cua` carries (an MIT
+                    // daemon when this is the Cua Spaces build) is replaced, so the
+                    // Spaces apps and their tools find what they ship with. So is,
+                    // for a `cua` inside an app bundle, another app's daemon older
+                    // than this build (or of an unknown version), and its own
+                    // before a rebuild or update: its Spaces would run with that
+                    // build and permissions. Another app's of the same or a newer
+                    // version is kept, so two apps never keep replacing each other's,
+                    // and so is one this app replaced once that its app started
+                    // again (`CUA_DAEMON_KEEP`): an older app restarts its own.
+                    use cua_daemon::identity::Verdict;
+                    let stranger = stranger_daemon_for(&info);
+                    let missing = if matches!(stranger, Some(Verdict::Yield(_))) {
+                        Vec::new()
+                    } else {
+                        extension::missing_daemon_extensions_for(&info)
+                    };
+                    let why = if missing.is_empty() {
+                        stranger
+                    } else if let Some(theirs) = extension::newer_daemon_version_for(&info) {
+                        // Never a downgrade: a daemon newer than this `cua` stays,
+                        // although it lacks what this build carries. Those
+                        // commands say so when they are used.
+                        Some(Verdict::Keep(format!(
+                            "cua {theirs} is newer than this cua {}, so it is not replaced, \
+                             although it lacks {}",
+                            cua_daemon::VERSION,
+                            missing.join(", ")
+                        )))
+                    } else {
+                        Some(Verdict::Replace(format!("it lacks {}", missing.join(", "))))
+                    };
+                    match why {
+                        None | Some(Verdict::Own) => {
+                            line(out, format!("cua daemon already running (pid {})", d.pid));
+                            return Ok(0);
+                        }
+                        Some(Verdict::Keep(whose)) | Some(Verdict::Yield(whose)) => {
+                            line(
+                                out,
+                                format!(
+                                    "cua daemon already running (pid {}): {whose}; using it",
+                                    d.pid
+                                ),
+                            );
+                            return Ok(0);
+                        }
+                        Some(Verdict::Replace(why)) => {
+                            line(
+                                out,
+                                format!("replacing the running cua daemon (pid {}): {why}", d.pid),
+                            );
+                            extension::stop_daemon(&discovery, d.pid).await?;
+                            break;
+                        }
+                    }
                 }
-                Some(Verdict::Keep(whose)) => {
-                    line(
-                        out,
-                        format!(
-                            "cua daemon already running (pid {}): {whose}; using it",
-                            d.pid
-                        ),
-                    );
-                    return Ok(0);
+                if cua_daemon::client::discovery_is_live_daemon(&d) {
+                    if d.listening() {
+                        return Err(CuaError::Timeout(format!(
+                            "cua daemon (pid {}) is running but did not answer within {} s",
+                            d.pid,
+                            DAEMON_PROBE_TIMEOUT.as_secs()
+                        )));
+                    }
+                    // Alive daemon whose listener is closed: starting up or
+                    // winding down. Wait bounded before deciding, never spawn
+                    // a duplicate beside it.
+                    if pass == 0 {
+                        let deadline = tokio::time::Instant::now() + transition_wait;
+                        while tokio::time::Instant::now() < deadline {
+                            let still_alive = cua_daemon::pid_alive(d.pid);
+                            let lock_held = cua_daemon::InstanceLock::holder(&lock_path).is_some();
+                            if (!still_alive && !lock_held)
+                                || d.listening()
+                                || cua_daemon::Discovery::read(&discovery)
+                                    .is_some_and(|cur| cur.pid != d.pid)
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        continue;
+                    }
+                    return Err(CuaError::Timeout(format!(
+                        "cua daemon (pid {}) is running but did not answer",
+                        d.pid
+                    )));
                 }
-                Some(Verdict::Yield(whose)) => {
-                    line(
-                        out,
-                        format!(
-                            "cua daemon already running (pid {}): {whose}; using it",
-                            d.pid
-                        ),
-                    );
-                    return Ok(0);
+                if d.listening() {
+                    return Err(CuaError::Timeout(format!(
+                        "a cua daemon is already listening for {} but did not answer within {} s",
+                        discovery.display(),
+                        DAEMON_PROBE_TIMEOUT.as_secs()
+                    )));
                 }
-                Some(Verdict::Replace(why)) => {
-                    line(
-                        out,
-                        format!("replacing the running cua daemon (pid {}): {why}", d.pid),
-                    );
-                    extension::stop_daemon(&discovery, d.pid).await?;
-                }
+                // Non-live/stale `daemon.json`: fall through so a live daemon
+                // holding `daemon.lock` (e.g. a starting `--foreground` daemon
+                // or a shutting-down Windows daemon) is still waited for.
+                stale_discovery = Some(d);
             }
+            if pass == 0 && cua_daemon::InstanceLock::holder(&lock_path).is_some() {
+                // Another daemon holds `daemon.lock` without a live
+                // `daemon.json` yet (starting up or finishing shutdown).
+                let deadline = tokio::time::Instant::now() + transition_wait;
+                while tokio::time::Instant::now() < deadline {
+                    let changed_or_live =
+                        cua_daemon::Discovery::read(&discovery).is_some_and(|cur| {
+                            stale_discovery.as_ref() != Some(&cur) || cur.listening()
+                        });
+                    if cua_daemon::InstanceLock::holder(&lock_path).is_none() || changed_or_live {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                continue;
+            }
+            break;
+        }
+        if let Some(held) = cua_daemon::InstanceLock::holder(&lock_path) {
+            return Err(CuaError::InvalidArgument(held.to_string()));
         }
         // The Cua Spaces `cua` runs the daemon when this build has no
         // extensions of its own and one is installed ([`extension`]).
@@ -2694,7 +2943,7 @@ async fn daemon_start(
         if let Some(d) = cua_daemon::Discovery::read(&discovery) {
             cua_daemon::remove_stale(&discovery, &d);
         }
-        let child = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args(&args)
             // Who started it (`cua_daemon_started.mode`): the Spaces app
             // sets `app`; an autostart from the CLI is `background`.
@@ -2726,18 +2975,35 @@ async fn daemon_start(
                 );
                 return Ok(0);
             }
+            if let Ok(Some(status)) = child.try_wait() {
+                if let Some(d) = cua_daemon::Discovery::read(&discovery)
+                    && probe_discovery_info(&d).await.is_some()
+                {
+                    line(out, format!("cua daemon already running (pid {})", d.pid));
+                    return Ok(0);
+                }
+                return Err(CuaError::Internal(format!(
+                    "the daemon exited before starting ({status})"
+                )));
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Never leave an unready child lingering in the background to race a
+        // later start after we report a timeout.
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(CuaError::Timeout(
             "the daemon did not start within 10 s".into(),
         ));
     }
+    // A daemon holds a descriptor per Space, client and stream: dozens of
+    // concurrent creates exhausted macOS's default soft limit of 256. Raise it
+    // before acquiring `daemon.lock` so EMFILE cannot bypass the lock.
+    if let Some((before, after)) = util::raise_open_file_limit() {
+        crate::errln!("cua daemon: open-file limit {before} -> {after}");
+    }
     // One daemon per home: one still winding down (stopped, or an app
     // restarting it) is waited for, never run next to.
-    let lock_path = discovery
-        .parent()
-        .map(|d| d.join("daemon.lock"))
-        .unwrap_or_else(cua_daemon::InstanceLock::path);
     let _instance = {
         let path = lock_path.clone();
         let wait = cua_daemon::server::SHUTDOWN_GRACE + Duration::from_secs(5);
@@ -2746,11 +3012,6 @@ async fn daemon_start(
             .map_err(util::internal)?
             .map_err(|held| CuaError::InvalidArgument(held.to_string()))?
     };
-    // A daemon holds a descriptor per Space, client and stream: dozens of
-    // concurrent creates exhausted macOS's default soft limit of 256.
-    if let Some((before, after)) = util::raise_open_file_limit() {
-        eprintln!("cua daemon: open-file limit {before} -> {after}");
-    }
     // Starting: clients wait for this daemon (until its discovery file is
     // written) instead of running a runtime of their own meanwhile.
     let starting = cua_daemon::StartingMarker::write(std::process::id());
@@ -2779,7 +3040,7 @@ async fn daemon_start(
                     .recover_interrupted_creates(Duration::from_secs(90))
                     .await
                 {
-                    eprintln!("cua daemon: interrupted create {}: {:?}", r.id, r.outcome);
+                    crate::errln!("cua daemon: interrupted create {}: {:?}", r.id, r.outcome);
                 }
             });
         }
@@ -2804,6 +3065,11 @@ async fn daemon_start(
         ),
     };
     let health_runtime = runtime.clone();
+    // SIGTERM and Ctrl-C stop it cleanly, within a bounded time. The
+    // handlers go in before `start` writes the discovery file: a supervisor
+    // that signals the daemon as soon as it is visible must not meet the
+    // default action, which kills it without a clean stop.
+    let stop = cua_daemon::server::stop_signal();
     let h = cua_daemon::server::start(runtime, cfg).await;
     drop(starting);
     {
@@ -2846,7 +3112,7 @@ async fn daemon_start(
         }
     }
     let h = h?;
-    eprintln!(
+    crate::errln!(
         "cua daemon listening: socket={} loopback={}",
         h.socket_path
             .as_ref()
@@ -2854,14 +3120,13 @@ async fn daemon_start(
             .unwrap_or_default(),
         h.loopback_url.clone().unwrap_or_default()
     );
-    // SIGTERM and Ctrl-C stop it cleanly, within a bounded time.
     let trigger = h.shutdown_trigger();
     tokio::spawn(async move {
-        cua_daemon::server::stop_signal().await;
+        stop.await;
         let _ = trigger.send(true);
     });
     if !h.wait_bounded(cua_daemon::server::SHUTDOWN_GRACE).await {
-        eprintln!("cua daemon: shutdown took too long; exiting");
+        crate::errln!("cua daemon: shutdown took too long; exiting");
     }
     tracing::info!("the daemon's wind-down is done; the process exits");
     // Everything the daemon owned is stopped and its socket and discovery file are gone: the process ends now, without
@@ -3147,7 +3412,7 @@ fn is_advanced_help(args: &[std::ffi::OsString]) -> bool {
 /// Shows a fallback to the relay's HTTPS path on stderr (never stdout, so
 /// `--json` output and pipes stay clean).
 fn fallback_notice(n: &cua_spaces::mesh::FallbackNotice) {
-    eprintln!("{}: {}", util::cli(), n.message());
+    crate::errln!("{}: {}", util::cli(), n.message());
 }
 
 pub fn main() {
@@ -3166,7 +3431,7 @@ pub fn main() {
     // is `cua-local`: staging and `~/.cua-local` unless told otherwise): a
     // typo must not fall back to production silently.
     if let Err(e) = cua_home::env::CuaEnv::try_current() {
-        eprintln!("error: {e}");
+        crate::errln!("error: {e}");
         std::process::exit(2);
     }
     // SAFETY: still first in `main`, before any other thread exists. Pins
@@ -3311,7 +3576,7 @@ pub fn main() {
             Ok(c) => c,
             Err(e) => {
                 let _ = out.flush();
-                eprintln!("{}: {}", channel.cli_name(), util::hint(&e.to_string()));
+                crate::errln!("{}: {}", channel.cli_name(), util::hint(&e.to_string()));
                 exit_code(&e)
             }
         }
@@ -3750,11 +4015,6 @@ mod tests {
                 assert_eq!(uses_experiment(&cli.command), None, "{args:?}");
             }
         }
-        // And the switch is gone for them.
-        assert!(cua_vmm::experiments::Gate::parse("ask-first").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("secure-spaces").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("child-spaces").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("warm-pools").is_none());
     }
 
     /// `cua ci` belongs to the ci-runners experiment: left out of help and
@@ -3911,74 +4171,11 @@ mod tests {
         assert!(parse(&["sb", "runs", "p-1a2b3c4d", "--state", "failed"]).is_ok());
     }
 
-    #[test]
-    fn build_takes_a_context_anywhere_and_the_docker_flags() {
-        let parse =
-            |a: &[&str]| Cli::try_parse_from(std::iter::once("cua").chain(a.iter().copied()));
-        let Command::Build(a) = parse(&["build"]).unwrap().command else {
-            panic!()
-        };
-        assert_eq!(a.context, std::path::PathBuf::from("."));
-        assert!(a.file.is_none() && a.tag.is_none() && !a.no_cache && !a.desktop);
-        let Command::Build(a) = parse(&[
-            "build",
-            "-f",
-            "docker/Dockerfile.dev",
-            "-t",
-            "app",
-            "--build-arg",
-            "A=1",
-            "--build-arg",
-            "B=2",
-            "--kind",
-            "vm",
-            "--cpus",
-            "4",
-            "--memory",
-            "8192",
-            "--no-cache",
-            "--step-timeout",
-            "30m",
-            "/tmp/ctx",
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!()
-        };
-        assert_eq!(a.context, std::path::PathBuf::from("/tmp/ctx"));
-        assert_eq!(a.file.as_deref(), Some("docker/Dockerfile.dev"));
-        assert_eq!(
-            (a.tag.as_deref(), a.cpus, a.memory_mb),
-            (Some("app"), Some(4), Some(8192))
-        );
-        assert_eq!(a.build_arg, ["A=1", "B=2"]);
-        assert!(a.no_cache);
-        assert!(parse(&["build", "--json", "-f", "-"]).unwrap().json);
-        assert!(parse(&["build", "--cpus", "many"]).is_err());
-    }
-
-    #[test]
-    fn local_pool_commands_parse() {
-        let parse =
-            |a: &[&str]| Cli::try_parse_from(std::iter::once("cua").chain(a.iter().copied()));
-        assert!(parse(&["sandbox", "create", "--pool", "p", "--name", "n"]).is_ok());
-        assert!(
-            parse(&[
-                "sandbox", "pool", "create", "linux", "--name", "agents", "--min", "2", "--max",
-                "8", "--idle", "30m"
-            ])
-            .is_ok()
-        );
-        assert!(parse(&["sandbox", "pool", "ls"]).is_ok());
-        assert!(parse(&["sandbox", "pool", "rm", "agents"]).is_ok());
-    }
-
     /// Runs the test future `f` builds the way `main` runs a command: on an
     /// 8 MiB thread blocking on a 2-worker runtime with 8 MiB stacks, so a
     /// whole command's unoptimized frames fit without `RUST_MIN_STACK`
     /// (libtest's threads get 2 MiB).
-    fn on_cli_stack<F: Future<Output = ()>>(f: impl FnOnce() -> F + Send + 'static) {
+    pub(super) fn on_cli_stack<F: Future<Output = ()>>(f: impl FnOnce() -> F + Send + 'static) {
         const STACK: usize = 8 * 1024 * 1024;
         std::thread::Builder::new()
             .stack_size(STACK)
@@ -4007,13 +4204,6 @@ mod tests {
         let (r, out) = cli(&["--embedded", "spacesd", "caps", &env.url, "--token", "t"]).await;
         assert_eq!(r.unwrap(), 0);
         assert!(out.starts_with("cua-spacesd "), "{out}");
-        // No aliases: `env` (the env-driver era) and `guest` are gone.
-        for old in ["env", "guest"] {
-            assert!(
-                Cli::try_parse_from(["cua", old, "caps", "x"]).is_err(),
-                "{old}"
-            );
-        }
         let (r, out) = cli(&[
             "--embedded",
             "spacesd",

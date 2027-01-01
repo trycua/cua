@@ -8,8 +8,7 @@ set -e
 #   ~/.local/bin/lume-local              the command
 #   ~/.local/share/lume-local            the binary and its resources
 #   ~/Library/LaunchAgents/com.trycua.lume_daemon.local.plist
-#   /tmp/lume_daemon.local*.log          the daemon logs
-#   ~/Library/Logs/lume-local            logs of detached runs (`run --detach`)
+#   ~/Library/Logs/lume-local            daemon and detached-run logs
 #   ~/.lume-local                        home: VMs, settings, cache (asks first)
 #
 # The released Lume (~/.local/bin/lume, ~/.local/share/lume, ~/.lume, the
@@ -47,7 +46,7 @@ WRAPPER_MARKER="# lume-local wrapper, managed by libs/lume/scripts/install-local
 INSTALL_DIR="${LUME_LOCAL_INSTALL_DIR:-$HOME/.local/bin}"
 APP_INSTALL_DIR="$HOME/.local/share/lume-local"
 LUME_LOCAL_HOME="${LUME_LOCAL_HOME:-$HOME/.lume-local}"
-LOG_DIR="${LUME_LOCAL_LOG_DIR:-/tmp}"
+LOG_DIR="${LUME_LOCAL_LOG_DIR:-$HOME/Library/Logs/lume-local}"
 
 ASSUME_YES=false
 KEEP_VMS=false
@@ -97,13 +96,24 @@ case "$INSTALL_DIR" in
   /*) ;;
   *) echo "${RED}Error: --install-dir must be an absolute path, got '$INSTALL_DIR'.${NORMAL}" >&2; exit 2 ;;
 esac
+case "$LOG_DIR" in
+  /*) ;;
+  *) echo "${RED}Error: LUME_LOCAL_LOG_DIR must be an absolute path, got '$LOG_DIR'.${NORMAL}" >&2; exit 2 ;;
+esac
 lume_local_check "the lume-local command ($INSTALL_DIR/$LOCAL_BIN_NAME)" "$INSTALL_DIR/$LOCAL_BIN_NAME" >/dev/null || exit 2
 INSTALL_DIR="$(lume_local_canon "$INSTALL_DIR")" || exit 2
 LOCAL_BIN="$INSTALL_DIR/$LOCAL_BIN_NAME"
 APP_INSTALL_DIR="$(lume_local_check "the lume-local files directory" "$APP_INSTALL_DIR")" || exit 2
 PLIST_PATH="$(lume_local_check "the lume-local LaunchAgent plist" "$HOME/Library/LaunchAgents/$SERVICE_NAME.plist")" || exit 2
-LOG_FILE="$(lume_local_check "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log")" || exit 2
-ERROR_LOG_FILE="$(lume_local_check "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log")" || exit 2
+lume_local_reject_symlink "LUME_LOCAL_LOG_DIR" "$LOG_DIR" || exit 2
+lume_local_reject_symlink "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log" || exit 2
+lume_local_reject_symlink "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log" || exit 2
+lume_local_check "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log" >/dev/null || exit 2
+lume_local_check "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log" >/dev/null || exit 2
+LOG_DIR="$(lume_local_canon "$LOG_DIR")" || exit 2
+LOG_FILE="$LOG_DIR/lume_daemon.local.log"
+ERROR_LOG_FILE="$LOG_DIR/lume_daemon.local.error.log"
+lume_local_reject_symlink "the lume-local run logs directory" "$HOME/Library/Logs/lume-local" || exit 2
 RUN_LOG_DIR="$(lume_local_check "the lume-local run logs directory" "$HOME/Library/Logs/lume-local")" || exit 2
 
 # Ask a yes/no question. Defaults to no. --yes answers yes.
@@ -122,6 +132,48 @@ confirm() {
 # Whether $LOCAL_BIN is the wrapper install-local.sh wrote.
 is_our_wrapper() {
   [ -f "$LOCAL_BIN" ] && [ ! -L "$LOCAL_BIN" ] && grep -qF "$WRAPPER_MARKER" "$LOCAL_BIN" 2>/dev/null
+}
+
+# The VMs in the storage folder $1 that some process still uses. Lume keeps a
+# VM's lock file open while it runs, and macOS keeps its disk open, so this also
+# finds VMs that `lume ls` would miss.
+vms_in_use() {
+  local dir file
+  for dir in "$1"/*/; do
+    for file in .run.lock config.json disk.img; do
+      if [ -f "$dir$file" ] && [ -n "$(/usr/sbin/lsof -t -- "$dir$file" 2>/dev/null)" ]; then
+        basename "$dir"
+        break
+      fi
+    done
+  done
+}
+
+# stop_vms LUME STORAGE: stops the VMs in STORAGE with the command LUME, if there
+# is one. Fails when one still runs: deleting its files would destroy the disk
+# under it.
+stop_vms() {
+  local vm left tries=0
+  if [ ! -x /usr/sbin/lsof ]; then
+    echo "${RED}Error: /usr/sbin/lsof is missing, so running VMs cannot be found.${NORMAL}" >&2
+    return 1
+  fi
+  left="$(vms_in_use "$2")"
+  if [ -n "$left" ] && [ -n "$1" ] && [ -x "$1" ]; then
+    while IFS= read -r vm; do
+      echo "  Stopping VM $vm..."
+      "$1" stop "$vm" --storage "$2" </dev/null || true
+    done <<< "$left"
+  fi
+  # A VM that was just stopped takes a moment to close its files.
+  while left="$(vms_in_use "$2")"; [ -n "$left" ] && [ "$tries" -lt 10 ]; do
+    tries=$((tries + 1))
+    sleep 1
+  done
+  [ -z "$left" ] && return 0
+  echo "${RED}Error: still running in $2: $(echo "$left" | tr '\n' ' ')${NORMAL}" >&2
+  echo "Its VMs and the command were kept. Stop the VMs, then run this again." >&2
+  return 1
 }
 
 echo "${BOLD}${BLUE}Lume Local Uninstaller${NORMAL}"
@@ -166,11 +218,10 @@ fi
 
 # VMs started outside the daemon are still running; stop them before their
 # files go.
-if [ "$DELETE_HOME" = true ] && is_our_wrapper; then
-  echo "  Attempting to stop running lume-local VMs..."
-  "$LOCAL_BIN" ls 2>/dev/null | grep -E "running|starting" | awk '{print $1}' | while read -r vm; do
-    "$LOCAL_BIN" stop "$vm" 2>/dev/null || true
-  done
+if [ "$DELETE_HOME" = true ]; then
+  STOP_BIN=""
+  if is_our_wrapper; then STOP_BIN="$LOCAL_BIN"; fi
+  stop_vms "$STOP_BIN" "$LUME_LOCAL_HOME" || exit 1
 fi
 
 echo ""
@@ -193,11 +244,13 @@ else
 fi
 
 for logfile in "$LOG_FILE" "$ERROR_LOG_FILE"; do
-  if [ -f "$logfile" ]; then
+  if [ -f "$logfile" ] && [ ! -L "$logfile" ]; then
     rm -f "$logfile"
     echo "  ${GREEN}Removed $logfile${NORMAL}"
   fi
 done
+rm -f /tmp/lume_daemon.local.log 2>/dev/null || true
+rm -f /tmp/lume_daemon.local.error.log 2>/dev/null || true
 
 if [ -d "$RUN_LOG_DIR" ]; then
   rm -rf "$RUN_LOG_DIR"

@@ -10,8 +10,8 @@
 //! one DNS label under the host domain:
 //!
 //! - `s<16 hex>-<machine hex>.<domain>`: a private or team share. The 16 hex
-//!   are the share id; the machine hex is a prefix (12 or more characters)
-//!   of the id of the machine that serves it.
+//!   are the share id; the machine hex is the share label of the machine
+//!   that serves it ([`crate::directory::MachineRecord::share_label`]).
 //! - `p<40 hex>-<machine hex>.<domain>`: a public share. The 40 hex are its
 //!   token (160 bits), so the origin is itself the unguessable link.
 //!
@@ -36,6 +36,27 @@
 //! other route), and runs the same machine-role, team and revocation
 //! checks it runs for a bearer token on every request.
 //!
+//! **Where a sign-in returns.** Only to a private share origin with the
+//! scheme of the configured public URL, on that scheme's default port (the
+//! links the relay publishes) or the public URL's own port. Any other port
+//! of a share host can belong to someone else: public TCP shares hand out
+//! ports on the same names. The URL is rebuilt from the checked parts.
+//!
+//! **One browser, start to finish.** The relay keeps nothing for a started
+//! sign-in; the browser does, in two short-lived HttpOnly cookies:
+//!
+//! - on the share origin, a random secret, whose hash (`bind`) travels
+//!   through the sign-in into the login code. `/_cua/session` takes a code
+//!   only from the browser that holds the secret, so a leaked code is
+//!   useless and nobody can sign another browser in as themselves;
+//! - on the relay's origin, the relay-signed sign-in itself ([`LoginClaims`]),
+//!   which the callback requires next to the matching `state`.
+//!
+//! Each sign-in has its own cookies, so several tabs can sign in at once. On
+//! https every cookie has the `__Host-` prefix: the relay and all shares are
+//! sibling hosts, and without it one share's page could set a cookie for the
+//! others with `Domain=`.
+//!
 //! **Device enrollment.** A browser has no enrolled device, so a share
 //! session skips the device-enrollment gate. That is a deliberate decision,
 //! limited to this one cookie on this one origin: the cookie reaches only
@@ -44,6 +65,7 @@
 //! login (with whatever second factor the realm demands).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -52,12 +74,13 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 
 use crate::assertion::now_secs;
 use crate::oidc::{Identity, OrgClaim};
 use crate::server::Relay;
 
-/// The cookie that carries a share session.
+/// The cookie that carries a share session (`__Host-` prefixed on https).
 pub const SESSION_COOKIE: &str = "cua_share_session";
 /// The share origin's endpoint that trades a login code for the cookie.
 pub const SESSION_PATH: &str = "/_cua/session";
@@ -66,8 +89,25 @@ pub const SESSION_TTL_SECS: u64 = 12 * 3600;
 /// How long a login code lives.
 const CODE_TTL_SECS: u64 = 60;
 /// How long a started login waits for the identity provider.
-const LOGIN_TTL: Duration = Duration::from_secs(600);
-const MAX_PENDING_LOGINS: usize = 4096;
+const LOGIN_TTL_SECS: u64 = 600;
+/// The share origin's cookie with the secret of a started sign-in; the name
+/// ends in the start of its `bind`.
+const START_COOKIE: &str = "cua_share_start_";
+/// The relay origin's cookie with the signed sign-in; the name ends in the
+/// start of its `state`.
+const LOGIN_COOKIE: &str = "cua_share_login_";
+/// Hex characters of `bind` or `state` in a cookie name.
+const COOKIE_ID_LEN: usize = 8;
+/// Unfinished sign-ins one browser holds on the relay's origin; a new one
+/// drops the oldest, which keeps the `Cookie` header small.
+const MAX_LOGIN_COOKIES: usize = 4;
+/// Longest path and query a sign-in returns to (it has to fit in a cookie);
+/// past that it returns to the share's root.
+const MAX_RETURN_LEN: usize = 1024;
+/// Most rate-limit buckets kept per kind.
+const MAX_BUCKETS: usize = 20_000;
+const TYP_LOGIN: &str = "cua-share-login";
+const TYP_PKCE: &str = "cua-share-pkce";
 const TYP_CODE: &str = "cua-share-code";
 const TYP_SESSION: &str = "cua-share-session";
 
@@ -123,8 +163,26 @@ pub struct ShareLabel {
     pub kind: ShareKind,
     /// The share id (private) or token (public), lowercase hex.
     pub sid: String,
-    /// A prefix of the serving machine's id.
-    pub machine_prefix: String,
+    /// The serving machine's share label.
+    pub machine_label: String,
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `label` can be a machine's share label: 12 to 16 lowercase hex
+/// characters, so every share origin fits in one DNS label.
+pub fn is_machine_label(label: &str) -> bool {
+    (12..=16).contains(&label.len()) && is_hex(label)
+}
+
+/// The share label clients that predate relay-issued labels derive from a
+/// machine id: its first 16 characters. `None` when those are not a label.
+pub fn derived_label(machine_id: &str) -> Option<String> {
+    let label: String = machine_id.chars().take(16).collect();
+    is_machine_label(&label).then_some(label)
 }
 
 /// Parses `s<16 hex>-<machine hex>` / `p<40 hex>-<machine hex>`.
@@ -139,14 +197,12 @@ pub fn parse_label(label: &str) -> Option<ShareLabel> {
     };
     let rest = &label[1..];
     let (sid, machine) = rest.split_once('-')?;
-    let hex = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    (sid.len() == sid_len && hex(sid) && machine.len() >= 12 && hex(machine)).then(|| ShareLabel {
-        kind,
-        sid: sid.to_owned(),
-        machine_prefix: machine.to_owned(),
+    (sid.len() == sid_len && is_hex(sid) && machine.len() >= 12 && is_hex(machine)).then(|| {
+        ShareLabel {
+            kind,
+            sid: sid.to_owned(),
+            machine_label: machine.to_owned(),
+        }
     })
 }
 
@@ -180,48 +236,65 @@ struct Bucket {
     last: Instant,
 }
 
+/// Token buckets by key, at most [`MAX_BUCKETS`]. New and recently used ones
+/// are in `current`; when that is half the limit it becomes `previous` and
+/// the old `previous` is dropped. So no request ever scans the table, and a
+/// flood of new keys only pushes out buckets that were not used meanwhile.
+#[derive(Default)]
+struct BucketTable {
+    current: HashMap<String, Bucket>,
+    previous: HashMap<String, Bucket>,
+}
+
+impl BucketTable {
+    fn take(&mut self, key: &str, rps: f64, burst: f64, now: Instant) -> Result<(), Duration> {
+        if !self.current.contains_key(key) {
+            let bucket = self.previous.remove(key).unwrap_or(Bucket {
+                tokens: burst,
+                last: now,
+            });
+            if self.current.len() >= MAX_BUCKETS / 2 {
+                self.previous = std::mem::take(&mut self.current);
+            }
+            self.current.insert(key.to_owned(), bucket);
+        }
+        let bucket = self.current.get_mut(key).expect("bucket");
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rps).min(burst);
+        bucket.last = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(Duration::from_secs_f64(
+                ((1.0 - bucket.tokens) / rps).max(0.05),
+            ))
+        }
+    }
+}
+
 #[derive(Default)]
 struct Buckets {
-    by_ip: HashMap<String, Bucket>,
-    by_machine: HashMap<String, Bucket>,
+    by_ip: BucketTable,
+    by_machine: BucketTable,
 }
 
-fn take(
-    map: &mut HashMap<String, Bucket>,
-    key: &str,
-    rps: f64,
-    burst: f64,
-    now: Instant,
-) -> Result<(), Duration> {
-    if map.len() > 20_000 {
-        map.retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(120));
+/// The rate-limit key of a client address: an IPv4 address itself (also when
+/// written as IPv4-mapped IPv6), an IPv6 address its /64, the least one
+/// customer gets. Anything else is its own key.
+pub(crate) fn ip_rate_key(client: &str) -> String {
+    let Ok(IpAddr::V6(v6)) = client.parse::<IpAddr>() else {
+        return client.to_owned();
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return v4.to_string();
     }
-    let bucket = map.entry(key.to_owned()).or_insert(Bucket {
-        tokens: burst,
-        last: now,
-    });
-    let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
-    bucket.tokens = (bucket.tokens + elapsed * rps).min(burst);
-    bucket.last = now;
-    if bucket.tokens >= 1.0 {
-        bucket.tokens -= 1.0;
-        Ok(())
-    } else {
-        Err(Duration::from_secs_f64(
-            ((1.0 - bucket.tokens) / rps).max(0.05),
-        ))
-    }
-}
-
-struct PendingLogin {
-    verifier: String,
-    return_url: url::Url,
-    at: Instant,
+    let prefix = std::net::Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX));
+    format!("{prefix}/64")
 }
 
 /// The relay's share state.
 pub struct ShareState {
-    logins: Mutex<HashMap<String, PendingLogin>>,
     used_codes: Mutex<HashMap<String, u64>>,
     buckets: Mutex<Buckets>,
     viewer: crate::viewer::ViewerLimits,
@@ -232,7 +305,6 @@ pub struct ShareState {
 impl Default for ShareState {
     fn default() -> Self {
         Self {
-            logins: Mutex::default(),
             used_codes: Mutex::default(),
             buckets: Mutex::default(),
             viewer: crate::viewer::ViewerLimits::default(),
@@ -261,14 +333,21 @@ struct SessionClaims {
     orgs: Vec<(String, Option<String>, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth_time: Option<u64>,
+    /// When the account token of the sign-in was issued: the session is no
+    /// younger than that (see [`crate::erasure`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issued_at: Option<u64>,
     #[serde(default)]
     mfa: bool,
     /// The machine id the share lives on.
     mid: String,
     /// The share id.
     sid: String,
-    /// The share origin's host (with port) the token is for.
+    /// The share origin's authority ([`Relay::share_authority`]).
     host: String,
+    /// Login codes: hash of the secret in the browser's start cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bind: Option<String>,
     iat: u64,
     exp: u64,
     jti: String,
@@ -288,10 +367,12 @@ impl SessionClaims {
                 .map(|o| (o.alias.clone(), o.id.clone(), o.role.to_owned()))
                 .collect(),
             auth_time: who.auth_time,
+            issued_at: who.issued_at,
             mfa: who.mfa,
             mid: mid.to_owned(),
             sid: sid.to_owned(),
             host: host.to_ascii_lowercase(),
+            bind: None,
             iat: now,
             exp: now + ttl,
             jti: crate::os_random_hex(16),
@@ -305,6 +386,7 @@ impl SessionClaims {
             email: self.email.clone(),
             name: self.name.clone(),
             auth_time: self.auth_time,
+            issued_at: self.issued_at,
             mfa: self.mfa,
             azp: None,
             orgs: self
@@ -324,9 +406,42 @@ impl SessionClaims {
     }
 
     fn live(&self) -> bool {
-        let now = now_secs();
-        self.exp > now && self.iat <= now + crate::assertion::LEEWAY_SECS
+        live(self.iat, self.exp)
     }
+}
+
+fn live(iat: u64, exp: u64) -> bool {
+    let now = now_secs();
+    exp > now && iat <= now + crate::assertion::LEEWAY_SECS
+}
+
+/// A started sign-in, kept by the browser in the login cookie.
+#[derive(Debug, Serialize, Deserialize)]
+struct LoginClaims {
+    /// The `state` sent to the identity provider.
+    state: String,
+    /// Where it returns: the share origin's authority, and the path there.
+    host: String,
+    to: String,
+    /// Hash of the secret in the share origin's start cookie.
+    bind: String,
+    iat: u64,
+    exp: u64,
+}
+
+/// Where a sign-in returns to, checked by [`Relay::valid_return`].
+struct ReturnTo {
+    /// The share origin's authority ([`Relay::share_authority`]).
+    authority: String,
+    /// Path and query.
+    to: String,
+}
+
+/// What the configured public URL says about the relay's origins.
+struct PublicOrigin {
+    scheme: &'static str,
+    default_port: u16,
+    port: u16,
 }
 
 /// What the cookie of a request says.
@@ -336,7 +451,8 @@ pub enum Cookie {
     Absent,
     /// A valid session for this machine, share and host.
     Valid(Identity),
-    /// A cookie that is forged, expired or for another share.
+    /// A cookie that is forged, expired, for another share or of an erased
+    /// account.
     Invalid,
 }
 
@@ -352,8 +468,51 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
-/// Removes the share session cookie from the request's `Cookie` headers, so
-/// the shared app never sees it.
+/// The cookies of a request named `<prefix><id>`, in the order sent (the
+/// oldest first, RFC 6265).
+fn cookie_names(headers: &HeaderMap, prefix: &str) -> Vec<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(k, _)| {
+            k.strip_prefix(prefix)
+                .is_some_and(|id| is_hex_of(id, COOKIE_ID_LEN))
+        })
+        .map(|(k, _)| k.to_owned())
+        .collect()
+}
+
+/// Whether `name` is one of the relay's own cookies on a share origin.
+fn is_relay_cookie(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_prefix("__host-").unwrap_or(&name);
+    name == SESSION_COOKIE || name.starts_with(START_COOKIE)
+}
+
+/// Whether `s` is `len` lowercase hex characters.
+fn is_hex_of(s: &str, len: usize) -> bool {
+    s.len() == len && is_hex(s)
+}
+
+fn sha256_hex(data: &str) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, data.as_bytes()))
+}
+
+fn same_secret(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+fn add_cookie(response: &mut Response, cookie: &str) {
+    if let Ok(v) = HeaderValue::from_str(cookie) {
+        response.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+
+/// Removes the relay's own cookies from the request's `Cookie` headers, so
+/// the shared app never sees them.
 pub fn strip_session_cookie(headers: &mut HeaderMap) {
     let kept: Vec<String> = headers
         .get_all(header::COOKIE)
@@ -361,7 +520,7 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .map(str::trim)
-        .filter(|p| !p.is_empty() && p.split_once('=').map(|(k, _)| k) != Some(SESSION_COOKIE))
+        .filter(|p| !p.is_empty() && !p.split_once('=').is_some_and(|(k, _)| is_relay_cookie(k)))
         .map(str::to_owned)
         .collect();
     headers.remove(header::COOKIE);
@@ -374,7 +533,7 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
 
 /// Rewrites a share app's `Set-Cookie` headers so they cannot reach beyond
 /// the share's own origin: `Domain` is dropped (host-only), and the relay's
-/// own session cookie cannot be set or cleared by the app.
+/// own cookies cannot be set or cleared by the app.
 pub fn sanitize_set_cookies(headers: &mut HeaderMap) {
     let cookies: Vec<String> = headers
         .get_all(header::SET_COOKIE)
@@ -386,7 +545,7 @@ pub fn sanitize_set_cookies(headers: &mut HeaderMap) {
         let mut parts = cookie.split(';');
         let first = parts.next().unwrap_or("").trim();
         let name = first.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
-        if name.is_empty() || name.eq_ignore_ascii_case(SESSION_COOKIE) {
+        if name.is_empty() || is_relay_cookie(name) {
             continue;
         }
         let mut out = vec![first.to_owned()];
@@ -459,7 +618,9 @@ fn redirect(location: &str) -> Response {
 
 impl Relay {
     /// The part of `host` before the host domain (`None` outside host mode
-    /// or for a foreign host).
+    /// or for a foreign host). Any port: the relay treats its hosts alike
+    /// wherever a request came in. Sign-in checks the port on its own
+    /// ([`Self::share_authority`]).
     pub(crate) fn host_label(&self, host: &str) -> Option<String> {
         let domain = self.config.host_domain.as_deref()?;
         let host = host.split(':').next()?.to_ascii_lowercase();
@@ -467,17 +628,17 @@ impl Relay {
     }
 
     /// The share label a request's `Host` names, with the machine it
-    /// resolves to. `None`: not a share origin, or the machine prefix names
-    /// none or several machines.
+    /// resolves to: the registered one that holds exactly that share label,
+    /// else the one connected with a static relay token (which has no
+    /// directory record) whose id derives it. `None`: not a share origin, or
+    /// the label names no machine.
     pub(crate) fn share_origin(&self, host: &str) -> Option<(ShareLabel, String)> {
         let label = parse_label(&self.host_label(host)?)?;
-        let mut ids: std::collections::BTreeSet<String> = self.machine_ids().into_iter().collect();
-        ids.extend(self.directory.all().into_iter().map(|m| m.id));
-        let mut matches = ids
-            .into_iter()
-            .filter(|i| i.starts_with(&label.machine_prefix));
-        let id = matches.next()?;
-        matches.next().is_none().then_some((label, id))
+        let id = self
+            .directory
+            .id_for_share_label(&label.machine_label)
+            .or_else(|| self.static_id_for_share_label(&label.machine_label))?;
+        Some((label, id))
     }
 
     /// True when `host` is syntactically a share origin of this relay
@@ -493,27 +654,84 @@ impl Relay {
     /// URL, so the login lives on the relay's own origin).
     pub(crate) fn share_web_enabled(&self) -> bool {
         self.config.share_web.is_some()
-            && self.config.public_url.is_some()
+            && self.public_origin().is_some()
             && self.config.host_domain.is_some()
             && self.config.oidc.is_some()
     }
 
+    /// The configured public URL's scheme and ports (`None`: unset, or not an
+    /// http(s) URL).
+    fn public_origin(&self) -> Option<PublicOrigin> {
+        let url = url::Url::parse(self.config.public_url.as_deref()?).ok()?;
+        let (scheme, default_port) = match url.scheme() {
+            "https" => ("https", 443),
+            "http" => ("http", 80),
+            _ => return None,
+        };
+        Some(PublicOrigin {
+            scheme,
+            default_port,
+            port: url.port().unwrap_or(default_port),
+        })
+    }
+
+    /// `host` (a `Host` value or URL authority) as sign-in tokens name it:
+    /// lowercase, without the scheme's default port. `None` for a port that
+    /// is neither that one nor the public URL's.
+    fn share_authority(&self, host: &str) -> Option<String> {
+        let host = host.to_ascii_lowercase();
+        let Some((name, port)) = host.split_once(':') else {
+            return Some(host);
+        };
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = port.parse().ok()?;
+        let origin = self.public_origin()?;
+        if port == origin.default_port {
+            Some(name.to_owned())
+        } else {
+            (port == origin.port).then(|| format!("{name}:{port}"))
+        }
+    }
+
+    /// The name and the attributes of one of the relay's browser cookies. On
+    /// https the name has the `__Host-` prefix: only this very host can set it.
+    fn browser_cookie(&self, name: &str) -> (String, &'static str) {
+        if self.public_origin().is_some_and(|o| o.scheme == "https") {
+            (
+                format!("__Host-{name}"),
+                "Path=/; HttpOnly; SameSite=Lax; Secure",
+            )
+        } else {
+            (name.to_owned(), "Path=/; HttpOnly; SameSite=Lax")
+        }
+    }
+
+    /// The PKCE verifier of the sign-in with this `state`: derived with the
+    /// relay's key (Ed25519 signatures are deterministic), so it is neither
+    /// stored nor shown to the browser.
+    fn pkce_verifier(&self, state: &str) -> String {
+        sha256_hex(
+            &self
+                .key
+                .sign_json(TYP_PKCE, &serde_json::json!({ "state": state })),
+        )
+    }
+
     /// The scheme share URLs use.
     pub(crate) fn share_scheme(&self, headers: &HeaderMap) -> &'static str {
-        match self.config.public_url.as_deref() {
-            Some(u) if u.starts_with("https://") => "https",
-            Some(_) => "http",
-            None => {
-                if headers
-                    .get("x-forwarded-proto")
-                    .and_then(|h| h.to_str().ok())
-                    == Some("https")
-                {
-                    "https"
-                } else {
-                    "http"
-                }
-            }
+        if self.config.public_url.is_some() {
+            return self.public_origin().map_or("http", |o| o.scheme);
+        }
+        if headers
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok())
+            == Some("https")
+        {
+            "https"
+        } else {
+            "http"
         }
     }
 
@@ -526,8 +744,11 @@ impl Relay {
         sid: &str,
         host: &str,
     ) -> Cookie {
-        let Some(raw) = cookie_value(headers, SESSION_COOKIE) else {
+        let Some(raw) = cookie_value(headers, &self.browser_cookie(SESSION_COOKIE).0) else {
             return Cookie::Absent;
+        };
+        let Some(host) = self.share_authority(host) else {
+            return Cookie::Invalid;
         };
         let claims = self
             .key
@@ -537,12 +758,12 @@ impl Relay {
                 c.live()
                     && c.mid == mid
                     && c.sid == sid
-                    && c.host == host.to_ascii_lowercase()
+                    && c.host == host
                     && c.exp.saturating_sub(c.iat) <= SESSION_TTL_SECS
             });
-        match claims {
-            Some(c) => Cookie::Valid(c.identity()),
-            None => Cookie::Invalid,
+        match claims.map(|c| c.identity()) {
+            Some(who) if self.admit(&who).is_ok() => Cookie::Valid(who),
+            _ => Cookie::Invalid,
         }
     }
 
@@ -556,18 +777,15 @@ impl Relay {
         let l = self.config.share_limits;
         let now = Instant::now();
         let mut b = self.share.buckets.lock().expect("buckets");
-        take(&mut b.by_ip, client, l.per_ip_rps, l.per_ip_burst, now)?;
-        take(
-            &mut b.by_machine,
-            machine,
-            l.per_machine_rps,
-            l.per_machine_burst,
-            now,
-        )
+        b.by_ip
+            .take(&ip_rate_key(client), l.per_ip_rps, l.per_ip_burst, now)?;
+        b.by_machine
+            .take(machine, l.per_machine_rps, l.per_machine_burst, now)
     }
 
     /// The redirect that sends a browser without a credential to the
-    /// sign-in (`url`: the page it asked for).
+    /// sign-in (`url`: the page it asked for), with the start cookie that
+    /// ties the sign-in to this browser.
     pub(crate) fn share_login_redirect(&self, url: &str) -> Response {
         let base = self
             .config
@@ -575,9 +793,19 @@ impl Relay {
             .as_deref()
             .unwrap_or_default()
             .trim_end_matches('/');
+        let secret = crate::os_random_hex(16);
+        let bind = sha256_hex(&secret);
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         q.append_pair("return", url);
-        redirect(&format!("{base}/v1/web/login?{}", q.finish()))
+        q.append_pair("bind", &bind);
+        let mut response = redirect(&format!("{base}/v1/web/login?{}", q.finish()));
+        let (name, attrs) =
+            self.browser_cookie(&format!("{START_COOKIE}{}", &bind[..COOKIE_ID_LEN]));
+        add_cookie(
+            &mut response,
+            &format!("{name}={secret}; {attrs}; Max-Age={LOGIN_TTL_SECS}"),
+        );
+        response
     }
 
     async fn discover(&self) -> Result<&(String, String), String> {
@@ -609,38 +837,77 @@ impl Relay {
     }
 
     /// `return` must be a private share origin of this relay on a machine
-    /// that exists: the sign-in never redirects anywhere else.
-    fn valid_return(&self, raw: &str) -> Option<(url::Url, ShareLabel, String)> {
+    /// that exists, with the relay's own scheme and port: the sign-in never
+    /// redirects anywhere else.
+    fn valid_return(&self, raw: &str) -> Option<ReturnTo> {
         let url = url::Url::parse(raw).ok()?;
-        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() {
+        if url.scheme() != self.public_origin()?.scheme
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             return None;
         }
-        let (label, mid) = self.share_origin(url.host_str()?)?;
-        (label.kind == ShareKind::Private).then_some((url, label, mid))
+        let host = url.host_str()?;
+        let authority = match url.port() {
+            Some(port) => self.share_authority(&format!("{host}:{port}"))?,
+            None => self.share_authority(host)?,
+        };
+        let (label, _) = self.share_origin(host)?;
+        if label.kind != ShareKind::Private {
+            return None;
+        }
+        let to = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let to = if to.len() > MAX_RETURN_LEN {
+            "/".to_owned()
+        } else {
+            to
+        };
+        Some(ReturnTo { authority, to })
+    }
+
+    /// The sign-in `state` belongs to, if this browser started it, and the
+    /// name of its cookie.
+    fn started_login(&self, headers: &HeaderMap, state: &str) -> Option<(LoginClaims, String)> {
+        let id = state.get(..COOKIE_ID_LEN).filter(|id| is_hex(id))?;
+        let (name, _) = self.browser_cookie(&format!("{LOGIN_COOKIE}{id}"));
+        let claims = self
+            .key
+            .verify_json::<LoginClaims>(TYP_LOGIN, cookie_value(headers, &name)?)
+            .ok()?;
+        (live(claims.iat, claims.exp) && same_secret(&claims.state, state))
+            .then_some((claims, name))
     }
 }
 
-fn authority(url: &url::Url) -> String {
-    match url.port() {
-        Some(p) => format!("{}:{p}", url.host_str().unwrap_or_default()),
-        None => url.host_str().unwrap_or_default().to_owned(),
-    }
-}
-
-/// `GET /v1/web/login?return=<share url>`: starts the OIDC sign-in.
+/// `GET /v1/web/login?return=<share url>&bind=<hash>`: starts the OIDC
+/// sign-in.
 pub async fn login(
     State(relay): State<Relay>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if !relay.share_web_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some((return_url, _, _)) = q.get("return").and_then(|r| relay.valid_return(r)) else {
+    let Some(back) = q.get("return").and_then(|r| relay.valid_return(r)) else {
         crate::auth_log::share_event("web_login_refused", "bad_return");
         return page(
             StatusCode::BAD_REQUEST,
             "This link is not a Cua share link.",
         );
+    };
+    // Every sign-in starts on the share origin, which leaves the start
+    // cookie; one that did not goes there first.
+    let Some(bind) = q.get("bind").filter(|b| is_hex_of(b, 64)) else {
+        return redirect(&format!(
+            "{}://{}{}",
+            relay.share_scheme(&headers),
+            back.authority,
+            back.to
+        ));
     };
     let (auth_endpoint, _) = match relay.discover().await {
         Ok(d) => d.clone(),
@@ -654,28 +921,7 @@ pub async fn login(
         }
     };
     let web = relay.config.share_web.as_ref().expect("enabled");
-    let verifier = format!("{}{}", crate::os_random_hex(32), crate::os_random_hex(16));
     let state = crate::os_random_hex(24);
-    {
-        let mut logins = relay.share.logins.lock().expect("logins");
-        let now = Instant::now();
-        logins.retain(|_, l| now.saturating_duration_since(l.at) < LOGIN_TTL);
-        if logins.len() >= MAX_PENDING_LOGINS {
-            crate::auth_log::share_event("web_login_failed", "too_many_pending");
-            return page(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many sign-ins at once. Try again in a minute.",
-            );
-        }
-        logins.insert(
-            state.clone(),
-            PendingLogin {
-                verifier: verifier.clone(),
-                return_url,
-                at: now,
-            },
-        );
-    }
     let redirect_uri = format!(
         "{}/v1/web/callback",
         relay
@@ -695,31 +941,65 @@ pub async fn login(
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("scope", "openid")
         .append_pair("state", &state)
-        .append_pair("code_challenge", &pkce_challenge(&verifier))
+        .append_pair(
+            "code_challenge",
+            &pkce_challenge(&relay.pkce_verifier(&state)),
+        )
         .append_pair("code_challenge_method", "S256");
-    redirect(target.as_str())
+    let mut response = redirect(target.as_str());
+    let (prefix, attrs) = relay.browser_cookie(LOGIN_COOKIE);
+    let started = cookie_names(&headers, &prefix);
+    for old in &started[..(started.len() + 1).saturating_sub(MAX_LOGIN_COOKIES)] {
+        add_cookie(&mut response, &format!("{old}=; {attrs}; Max-Age=0"));
+    }
+    let now = now_secs();
+    let id = state[..COOKIE_ID_LEN].to_owned();
+    let token = relay.key.sign_json(
+        TYP_LOGIN,
+        &LoginClaims {
+            state,
+            host: back.authority,
+            to: back.to,
+            bind: bind.clone(),
+            iat: now,
+            exp: now + LOGIN_TTL_SECS,
+        },
+    );
+    add_cookie(
+        &mut response,
+        &format!("{prefix}{id}={token}; {attrs}; Max-Age={LOGIN_TTL_SECS}"),
+    );
+    response
 }
 
 /// `GET /v1/web/callback?code&state`: finishes the sign-in and sends the
-/// browser back to its share origin with a one-time code.
+/// browser back to its share origin with a one-time code. Only the browser
+/// that started the sign-in can finish it.
 pub async fn callback(
     State(relay): State<Relay>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if !relay.share_web_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let pending = q
+    let Some((login, cookie)) = q
         .get("state")
-        .and_then(|s| relay.share.logins.lock().expect("logins").remove(s))
-        .filter(|l| l.at.elapsed() < LOGIN_TTL);
-    let Some(pending) = pending else {
+        .and_then(|s| relay.started_login(&headers, s))
+    else {
         crate::auth_log::share_event("web_login_failed", "unknown_state");
         return page(
             StatusCode::BAD_REQUEST,
             "This sign-in expired. Open the link again.",
         );
     };
+    let mut response = finish_login(&relay, &q, &login).await;
+    let (_, attrs) = relay.browser_cookie(LOGIN_COOKIE);
+    add_cookie(&mut response, &format!("{cookie}=; {attrs}; Max-Age=0"));
+    response
+}
+
+async fn finish_login(relay: &Relay, q: &HashMap<String, String>, login: &LoginClaims) -> Response {
     if q.contains_key("error") {
         crate::auth_log::share_event("web_login_failed", "idp_error");
         return page(StatusCode::FORBIDDEN, "Sign-in was cancelled or refused.");
@@ -731,7 +1011,7 @@ pub async fn callback(
             "Sign-in did not finish. Open the link again.",
         );
     };
-    let identity = match exchange(&relay, code, &pending.verifier).await {
+    let identity = match exchange(relay, code, &relay.pkce_verifier(&login.state)).await {
         Ok(i) => i,
         Err(reason) => {
             crate::auth_log::share_event("web_login_failed", reason);
@@ -741,25 +1021,21 @@ pub async fn callback(
             );
         }
     };
-    let Some((label, mid)) = relay.share_origin(pending.return_url.host_str().unwrap_or("")) else {
+    let Some((label, mid)) = relay.share_origin(&login.host) else {
         crate::auth_log::share_event("web_login_failed", "share_gone");
         return page(StatusCode::NOT_FOUND, "This link is no longer available.");
     };
-    let host = authority(&pending.return_url);
-    let claims = SessionClaims::new(&identity, &mid, &label.sid, &host, CODE_TTL_SECS);
+    let mut claims = SessionClaims::new(&identity, &mid, &label.sid, &login.host, CODE_TTL_SECS);
+    claims.bind = Some(login.bind.clone());
     let token = relay.key.sign_json(TYP_CODE, &claims);
-    let mut to = pending.return_url.path().to_owned();
-    if let Some(query) = pending.return_url.query() {
-        to.push('?');
-        to.push_str(query);
-    }
     let mut q = url::form_urlencoded::Serializer::new(String::new());
     q.append_pair("code", &token);
-    q.append_pair("to", &to);
+    q.append_pair("to", &login.to);
     crate::auth_log::share_event("web_login_ok", "code_issued");
     redirect(&format!(
-        "{}://{host}{SESSION_PATH}?{}",
-        pending.return_url.scheme(),
+        "{}://{}{SESSION_PATH}?{}",
+        relay.share_scheme(&HeaderMap::new()),
+        login.host,
         q.finish()
     ))
 }
@@ -803,18 +1079,21 @@ async fn exchange(relay: &Relay, code: &str, verifier: &str) -> Result<Identity,
         .map_err(|_| "token_endpoint_invalid")?;
     let access = body["access_token"].as_str().ok_or("no_access_token")?;
     let oidc = relay.config.oidc.as_ref().ok_or("disabled")?;
-    oidc.validate(access).await.map_err(|_| "token_invalid")
+    relay
+        .account_for_token(oidc, access)
+        .await
+        .map_err(|_| "token_invalid")
 }
 
 /// `GET /_cua/session?code&to` on a private share origin: trades the
-/// login code for the session cookie.
+/// login code for the session cookie, for the browser that started the
+/// sign-in.
 pub fn session(relay: &Relay, request: &Request) -> Response {
     let headers = request.headers();
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .unwrap_or("");
     let fail = |why: &'static str| {
         crate::auth_log::share_event("web_session_refused", why);
         page(
@@ -825,6 +1104,9 @@ pub fn session(relay: &Relay, request: &Request) -> Response {
     if request.method() != axum::http::Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
+    let Some(host) = relay.share_authority(host) else {
+        return fail("foreign_port");
+    };
     let Some((label, mid)) = relay
         .share_origin(&host)
         .filter(|(l, _)| l.kind == ShareKind::Private)
@@ -842,6 +1124,18 @@ pub fn session(relay: &Relay, request: &Request) -> Response {
         Ok(c) if c.live() && c.mid == mid && c.sid == label.sid && c.host == host => c,
         _ => return fail("bad_code"),
     };
+    let bind = claims.bind.as_deref().unwrap_or_default();
+    let (start_cookie, attrs) = relay.browser_cookie(&format!(
+        "{START_COOKIE}{}",
+        bind.get(..COOKIE_ID_LEN).unwrap_or_default()
+    ));
+    if !cookie_value(headers, &start_cookie).is_some_and(|s| same_secret(&sha256_hex(s), bind)) {
+        return fail("other_browser");
+    }
+    let who = claims.identity();
+    if relay.admit(&who).is_err() {
+        return fail("account_erased");
+    }
     {
         let mut used = relay.share.used_codes.lock().expect("used codes");
         let now = now_secs();
@@ -850,26 +1144,23 @@ pub fn session(relay: &Relay, request: &Request) -> Response {
             return fail("code_reused");
         }
     }
-    let who = claims.identity();
     let session = SessionClaims::new(&who, &mid, &label.sid, &host, SESSION_TTL_SECS);
     let token = relay.key.sign_json(TYP_SESSION, &session);
-    let secure = if relay.share_scheme(headers) == "https" {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}"
-    );
     let to = query
         .get("to")
         .map(String::as_str)
         .filter(|t| same_path_ok(t))
         .unwrap_or("/");
     let mut response = redirect(to);
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().append(header::SET_COOKIE, v);
-    }
+    let (name, _) = relay.browser_cookie(SESSION_COOKIE);
+    add_cookie(
+        &mut response,
+        &format!("{name}={token}; {attrs}; Max-Age={SESSION_TTL_SECS}"),
+    );
+    add_cookie(
+        &mut response,
+        &format!("{start_cookie}=; {attrs}; Max-Age=0"),
+    );
     crate::auth_log::share_event("web_session_issued", "cookie_set");
     response
 }
@@ -892,7 +1183,7 @@ mod tests {
         let private = format!("s{}-{}", "a".repeat(16), &MACHINE[..12]);
         let l = parse_label(&private).unwrap();
         assert_eq!(l.kind, ShareKind::Private);
-        assert_eq!(l.machine_prefix, &MACHINE[..12]);
+        assert_eq!(l.machine_label, &MACHINE[..12]);
         assert_eq!(
             machine_path(&l, "/app/x", Some("q=1")),
             format!("/share/{}/app/x?q=1", "a".repeat(16))
@@ -908,7 +1199,7 @@ mod tests {
             machine_path(&l, "/", None),
             format!("/share/pub/{}/", "b".repeat(40))
         );
-        // Wrong lengths, kinds, characters, too-short machine prefixes, and
+        // Wrong lengths, kinds, characters, too-short machine labels, and
         // labels past the DNS limit are not share labels.
         for bad in [
             format!("s{}-{}", "a".repeat(15), &MACHINE[..12]),
@@ -921,6 +1212,19 @@ mod tests {
         ] {
             assert!(parse_label(&bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn machine_labels_are_the_hex_start_of_an_id() {
+        assert_eq!(derived_label(MACHINE).as_deref(), Some(&MACHINE[..16]));
+        assert_eq!(
+            derived_label(&MACHINE[..12]).as_deref(),
+            Some(&MACHINE[..12])
+        );
+        for none in [&MACHINE[..11], "space-0123456789abcdef", "0123456789ab-mac"] {
+            assert_eq!(derived_label(none), None, "{none}");
+        }
+        assert!(!is_machine_label(MACHINE), "too long for a public share");
     }
 
     #[test]
@@ -939,16 +1243,142 @@ mod tests {
 
     #[test]
     fn token_buckets_refill_and_refuse() {
-        let mut map = HashMap::new();
+        let mut table = BucketTable::default();
         let t0 = Instant::now();
         for _ in 0..3 {
-            take(&mut map, "ip", 1.0, 3.0, t0).unwrap();
+            table.take("ip", 1.0, 3.0, t0).unwrap();
         }
-        let wait = take(&mut map, "ip", 1.0, 3.0, t0).unwrap_err();
+        let wait = table.take("ip", 1.0, 3.0, t0).unwrap_err();
         assert!(wait >= Duration::from_millis(900), "{wait:?}");
         // Another key has its own bucket; time refills.
-        take(&mut map, "other", 1.0, 3.0, t0).unwrap();
-        take(&mut map, "ip", 1.0, 3.0, t0 + Duration::from_secs(2)).unwrap();
+        table.take("other", 1.0, 3.0, t0).unwrap();
+        table
+            .take("ip", 1.0, 3.0, t0 + Duration::from_secs(2))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_bucket_table_is_bounded_and_keeps_buckets_in_use() {
+        let mut table = BucketTable::default();
+        let t0 = Instant::now();
+        table.take("busy", 0.001, 1.0, t0).unwrap();
+        for i in 0..MAX_BUCKETS * 3 {
+            table.take(&format!("k{i}"), 1.0, 3.0, t0).unwrap();
+            assert!(table.current.len() + table.previous.len() <= MAX_BUCKETS);
+            if i % 1000 == 0 {
+                assert!(table.take("busy", 0.001, 1.0, t0).is_err(), "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn clients_are_limited_per_ipv4_address_and_ipv6_64() {
+        for (client, key) in [
+            ("203.0.113.7", "203.0.113.7"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+            ("2001:db8:1:2::1", "2001:db8:1:2::/64"),
+            ("2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"),
+            ("2001:db8:1:3::1", "2001:db8:1:3::/64"),
+            ("::1", "::/64"),
+            ("unknown", "unknown"),
+        ] {
+            assert_eq!(ip_rate_key(client), key, "{client}");
+        }
+    }
+
+    fn relay_at(public_url: Option<&str>) -> Relay {
+        Relay::new(crate::server::RelayConfig {
+            host_domain: Some("relay.test".into()),
+            public_url: public_url.map(str::to_owned),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn share_authorities_are_on_the_relays_own_ports() {
+        let ok = |public: Option<&str>, host: &str| relay_at(public).share_authority(host);
+        let https = Some("https://relay.test");
+        assert_eq!(ok(https, "S.relay.test").as_deref(), Some("s.relay.test"));
+        assert_eq!(
+            ok(https, "s.relay.test:443").as_deref(),
+            Some("s.relay.test")
+        );
+        for port in ["80", "8443", "25565", "", "+443", "443:1", "65979"] {
+            assert_eq!(ok(https, &format!("s.relay.test:{port}")), None, "{port}");
+        }
+        let other = Some("HTTPS://relay.test:8443/");
+        assert_eq!(
+            ok(other, "s.relay.test:8443").as_deref(),
+            Some("s.relay.test:8443")
+        );
+        assert_eq!(
+            ok(other, "s.relay.test:443").as_deref(),
+            Some("s.relay.test")
+        );
+        assert_eq!(ok(other, "s.relay.test:8444"), None);
+        assert_eq!(
+            relay_at(other).browser_cookie("x"),
+            ("__Host-x".into(), "Path=/; HttpOnly; SameSite=Lax; Secure")
+        );
+        assert_eq!(ok(None, "s.relay.test").as_deref(), Some("s.relay.test"));
+        assert_eq!(ok(None, "s.relay.test:80"), None);
+    }
+
+    #[test]
+    fn started_logins_need_the_signed_live_cookie_of_their_state() {
+        let relay = relay_at(Some("https://relay.test"));
+        let state = "ab".repeat(24);
+        let claims = |state: &str, iat: u64, exp: u64| LoginClaims {
+            state: state.to_owned(),
+            host: "s.relay.test".into(),
+            to: "/".into(),
+            bind: "0".repeat(64),
+            iat,
+            exp,
+        };
+        let now = now_secs();
+        let found = |name: &str, token: &str, state: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{name}={token}")).unwrap(),
+            );
+            relay.started_login(&h, state).is_some()
+        };
+        let name = "__Host-cua_share_login_abababab";
+        let good = relay
+            .key
+            .sign_json(TYP_LOGIN, &claims(&state, now, now + 60));
+        assert!(found(name, &good, &state));
+        // Another state with the same start, or none; a cookie a sibling
+        // host could have set.
+        let near = format!("{}cd", &state[..46]);
+        for other in [
+            near.as_str(),
+            "abababab",
+            "",
+            "nope",
+            "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+        ] {
+            assert!(!found(name, &good, other), "{other}");
+        }
+        assert!(!found("cua_share_login_abababab", &good, &state));
+        // Expired, of another type, signed with another key.
+        for bad in [
+            relay
+                .key
+                .sign_json(TYP_LOGIN, &claims(&state, now - 700, now - 100)),
+            relay
+                .key
+                .sign_json(TYP_CODE, &claims(&state, now, now + 60)),
+            crate::assertion::RelayKey::generate()
+                .sign_json(TYP_LOGIN, &claims(&state, now, now + 60)),
+        ] {
+            assert!(!found(name, &bad, &state));
+        }
+        // The verifier is stable for a state, and only for it.
+        assert_eq!(relay.pkce_verifier(&state), relay.pkce_verifier(&state));
+        assert_ne!(relay.pkce_verifier(&state), relay.pkce_verifier(&near));
     }
 
     #[test]
@@ -956,7 +1386,11 @@ mod tests {
         let mut h = HeaderMap::new();
         h.append(
             header::COOKIE,
-            HeaderValue::from_str(&format!("a=1; {SESSION_COOKIE}=tok; b=2")).unwrap(),
+            HeaderValue::from_str(&format!(
+                "a=1; {SESSION_COOKIE}=tok; __Host-{SESSION_COOKIE}=tok; \
+                 __Host-{START_COOKIE}01234567=secret; b=2"
+            ))
+            .unwrap(),
         );
         strip_session_cookie(&mut h);
         assert_eq!(h.get(header::COOKIE).unwrap(), "a=1; b=2");
@@ -973,6 +1407,8 @@ mod tests {
             "sid=1; Domain=relay.example; Path=/; HttpOnly",
             "cua_share_session=evil; Path=/",
             "CUA_SHARE_SESSION=; Max-Age=0",
+            "__Host-cua_share_session=evil; Path=/; Secure",
+            "__Host-cua_share_start_01234567=evil; Path=/; Secure",
             "k=v; domain=.example.com; Secure",
         ] {
             r.append(header::SET_COOKIE, HeaderValue::from_str(c).unwrap());
@@ -1012,8 +1448,8 @@ mod tests {
         h
     }
 
-    #[test]
-    fn cookies_are_checked_for_machine_share_host_and_expiry() {
+    #[tokio::test]
+    async fn cookies_are_checked_for_machine_share_host_and_expiry() {
         let relay = Relay::new(crate::server::RelayConfig {
             host_domain: Some("relay.test".into()),
             ..Default::default()
@@ -1024,6 +1460,7 @@ mod tests {
             email: Some("ada@example.com".into()),
             name: None,
             auth_time: None,
+            issued_at: Some(1_700_000_000),
             mfa: false,
             azp: None,
             orgs: vec![OrgClaim {
@@ -1032,53 +1469,72 @@ mod tests {
                 role: "admin",
             }],
         };
-        let host = "sabc-0123456789ab.relay.test";
-        let good = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
-        let token = relay.key.sign_json(TYP_SESSION, &good);
-        let check = |token: &str, mid: &str, sid: &str, host: &str| {
-            relay.share_cookie(&cookie_headers(token), mid, sid, host)
-        };
-        // Valid for exactly this machine, share and host, and the identity
-        // (organizations included) round-trips.
-        match check(&token, "machine-1", "sid1", &host.to_uppercase()) {
-            Cookie::Valid(i) => assert_eq!(i, who),
-            other => panic!("{other:?}"),
-        }
-        for (mid, sid, host) in [
-            ("machine-2", "sid1", host),
-            ("machine-1", "sid2", host),
-            ("machine-1", "sid1", "sdef-0123456789ab.relay.test"),
-        ] {
-            assert!(
-                matches!(check(&token, mid, sid, host), Cookie::Invalid),
-                "{mid} {sid} {host}"
-            );
-        }
-        // Expired, from the future, longer than 12 hours, another type
-        // (a login code), another key.
-        let mut old = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
-        old.iat -= 600;
-        old.exp -= 600;
-        let mut future = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
-        future.iat += 3600;
-        future.exp += 3600;
-        let long = SessionClaims::new(&who, "machine-1", "sid1", host, SESSION_TTL_SECS + 3600);
-        for bad in [
-            relay.key.sign_json(TYP_SESSION, &old),
-            relay.key.sign_json(TYP_SESSION, &future),
-            relay.key.sign_json(TYP_SESSION, &long),
-            relay.key.sign_json(TYP_CODE, &good),
-            crate::assertion::RelayKey::generate().sign_json(TYP_SESSION, &good),
-            "garbage".to_owned(),
-        ] {
+        let checks = async {
+            let host = "sabc-0123456789ab.relay.test";
+            let good = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+            let token = relay.key.sign_json(TYP_SESSION, &good);
+            let check = |token: &str, mid: &str, sid: &str, host: &str| {
+                relay.share_cookie(&cookie_headers(token), mid, sid, host)
+            };
+            // Valid for exactly this machine, share and host, and the identity
+            // (organizations included) round-trips.
+            match check(&token, "machine-1", "sid1", &host.to_uppercase()) {
+                Cookie::Valid(i) => assert_eq!(i, who),
+                other => panic!("{other:?}"),
+            }
+            for (mid, sid, host) in [
+                ("machine-2", "sid1", host),
+                ("machine-1", "sid2", host),
+                ("machine-1", "sid1", "sdef-0123456789ab.relay.test"),
+            ] {
+                assert!(
+                    matches!(check(&token, mid, sid, host), Cookie::Invalid),
+                    "{mid} {sid} {host}"
+                );
+            }
+            // Expired, from the future, longer than 12 hours, another type
+            // (a login code), another key.
+            let mut old = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+            old.iat -= 600;
+            old.exp -= 600;
+            let mut future = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+            future.iat += 3600;
+            future.exp += 3600;
+            let long = SessionClaims::new(&who, "machine-1", "sid1", host, SESSION_TTL_SECS + 3600);
+            for bad in [
+                relay.key.sign_json(TYP_SESSION, &old),
+                relay.key.sign_json(TYP_SESSION, &future),
+                relay.key.sign_json(TYP_SESSION, &long),
+                relay.key.sign_json(TYP_CODE, &good),
+                crate::assertion::RelayKey::generate().sign_json(TYP_SESSION, &good),
+                "garbage".to_owned(),
+            ] {
+                assert!(matches!(
+                    check(&bad, "machine-1", "sid1", host),
+                    Cookie::Invalid
+                ));
+            }
             assert!(matches!(
-                check(&bad, "machine-1", "sid1", host),
-                Cookie::Invalid
+                relay.share_cookie(&HeaderMap::new(), "machine-1", "sid1", host),
+                Cookie::Absent
             ));
-        }
-        assert!(matches!(
-            relay.share_cookie(&HeaderMap::new(), "machine-1", "sid1", host),
-            Cookie::Absent
-        ));
+            // The account was erased: a sign-in from before it is no good,
+            // however new the session made from it, nor one that does not say
+            // when it was.
+            relay.grants.erase_account("ada", &[]).await.unwrap();
+            let at = |issued_at: Option<u64>| {
+                let who = Identity {
+                    issued_at,
+                    ..who.clone()
+                };
+                let c = SessionClaims::new(&who, "machine-1", "sid1", host, 60);
+                let token = relay.key.sign_json(TYP_SESSION, &c);
+                matches!(check(&token, "machine-1", "sid1", host), Cookie::Valid(_))
+            };
+            assert!(!at(who.issued_at));
+            assert!(!at(None));
+            assert!(at(Some(now_secs() + 1)), "signed up again");
+        };
+        relay.erasures.run(checks).await.unwrap();
     }
 }

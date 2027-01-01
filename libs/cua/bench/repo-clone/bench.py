@@ -47,6 +47,8 @@ import argparse
 import json
 import math
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -96,7 +98,7 @@ class Cua:
         self.binary = binary
         self.home = home
         self.env = dict(os.environ, CUA_HOME=home, DO_NOT_TRACK="1", CUA_TELEMETRY="0")
-        self.root = os.path.join(home, "job-cache", "repos")
+        self.root = os.path.join(home, "repo-cache")
 
     def __call__(self, *args, timeout=1800) -> subprocess.CompletedProcess:
         return run([self.binary, *args], env=self.env, timeout=timeout)
@@ -204,9 +206,24 @@ def prepare(cua: Cua, case: str, url: str, first: bool) -> None:
                 raise RuntimeError(f"the cache could not hold {url} (private, too big, or unreachable)")
 
 
+def discard(space, where: str) -> None:
+    """Deletes the clone this run made (in sim mode /tmp is this machine's)
+    and the Space, whatever state they are in."""
+    try:
+        space.exec(f"rm -rf {where}")
+    except Exception as e:
+        print(f"could not delete {where}: {e}", file=sys.stderr)
+    finally:
+        try:
+            space.delete()
+        except Exception as e:
+            print(f"could not delete the Space: {e}", file=sys.stderr)
+
+
 def trial(make_space, cua: Cua, case: str, url: str, agent_cmd: Optional[str]) -> dict:
     space = make_space()
     out: dict = {"ok": False}
+    where = f"/tmp/bench-clone-{uuid.uuid4().hex[:8]}"
     t0 = time.perf_counter()
     try:
         space.create()
@@ -217,8 +234,7 @@ def trial(make_space, cua: Cua, case: str, url: str, agent_cmd: Optional[str]) -
             t2 = time.perf_counter()
         space.exec("true")
         t3 = time.perf_counter()
-        where = f"/tmp/bench-clone-{uuid.uuid4().hex[:8]}"
-        r = space.exec(f"git clone --quiet {url} {where} 2>&1")
+        r = space.exec(f"git clone --quiet {shlex.quote(url)} {where} 2>&1")
         t4 = time.perf_counter()
         out.update(
             space_create_ms=ms(t0, t1),
@@ -251,23 +267,24 @@ def trial(make_space, cua: Cua, case: str, url: str, agent_cmd: Optional[str]) -
         out["error"] = str(e)[-300:]
         return out
     finally:
-        space.exec("rm -rf /tmp/bench-clone-*")
-        space.delete()
+        discard(space, where)
 
 
 def canary(make_space, cua: Cua, url: str) -> dict:
     """An object written in one clone is not visible in another clone, and
-    never reaches the mirror."""
+    never reaches the mirror. A check that could not be made is not a pass."""
     a, b = make_space(), make_space()
+    where_a = f"/tmp/bench-canary-{uuid.uuid4().hex[:8]}"
+    where_b = f"/tmp/bench-canary-{uuid.uuid4().hex[:8]}"
     try:
         a.create()
         b.create()
-        where_a = f"/tmp/bench-canary-{uuid.uuid4().hex[:8]}"
-        where_b = f"/tmp/bench-canary-{uuid.uuid4().hex[:8]}"
         for s, where in ((a, where_a), (b, where_b)):
-            if s.exec(f"git clone --quiet {url} {where}").returncode != 0:
-                return {"ran": False}
+            if s.exec(f"git clone --quiet {shlex.quote(url)} {where}").returncode != 0:
+                raise RuntimeError("a clone failed")
         h = a.exec(f"echo canary-$$-$(date +%s) | git -C {where_a} hash-object -w --stdin").stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", h):
+            raise RuntimeError("the canary object was not written")
         seen_b = b.exec(f"git -C {where_b} cat-file -e {h}").returncode == 0
         mirror_has = False
         if isinstance(a, SimSpace):
@@ -277,10 +294,11 @@ def canary(make_space, cua: Cua, url: str) -> dict:
                     if run(["git", "-C", d, "cat-file", "-e", h]).returncode == 0:
                         mirror_has = True
         return {"ran": True, "other_clone_sees_it": seen_b, "mirror_has_it": mirror_has, "ok": not seen_b and not mirror_has}
+    except Exception as e:
+        return {"ran": False, "ok": False, "error": str(e)[-300:]}
     finally:
-        for s in (a, b):
-            s.exec("rm -rf /tmp/bench-canary-*")
-            s.delete()
+        discard(a, where_a)
+        discard(b, where_b)
 
 
 def main(argv=None) -> int:
@@ -327,7 +345,7 @@ def main(argv=None) -> int:
             for i in range(args.n):
                 try:
                     prepare(cua, case, url, i == 0)
-                except RuntimeError as e:
+                except (RuntimeError, OSError, subprocess.SubprocessError) as e:
                     samples.append({"ok": False, "error": str(e)})
                     continue
                 samples.append(trial(make(case), cua, case, url, args.agent_cmd))
@@ -343,8 +361,13 @@ def main(argv=None) -> int:
                 file=sys.stderr,
             )
         if args.canary:
-            prepare(cua, "hit", url, True)
-            entry["canary"] = canary(make("hit"), cua, url)
+            try:
+                prepare(cua, "hit", url, True)
+                entry["canary"] = canary(make("hit"), cua, url)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                entry["canary"] = {"ran": False, "ok": False, "error": str(e)[-300:]}
+            if not entry["canary"]["ok"]:
+                print(f"{name}: the canary check did not pass: {entry['canary']}", file=sys.stderr)
         result["repos"][name] = {"url": url if name not in REPOS else name, **entry}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w") as f:
@@ -353,7 +376,8 @@ def main(argv=None) -> int:
     if not args.home:
         shutil.rmtree(home, ignore_errors=True)
     failed = sum(c["failed"] for r in result["repos"].values() for c in r["cases"].values())
-    return 1 if failed else 0
+    leaked = any(not r["canary"]["ok"] for r in result["repos"].values() if "canary" in r)
+    return 1 if failed or leaked else 0
 
 
 if __name__ == "__main__":

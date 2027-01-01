@@ -136,6 +136,72 @@ async fn files_report_their_own_codes_and_bulk_parts_are_matched_by_filename_sta
     );
 }
 
+/// A file is passed on as it is read, not held whole first: its body comes in
+/// pieces, and is all there.
+#[tokio::test]
+async fn a_bulk_download_streams_its_files() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const SIZE: usize = 20 << 20;
+    let g = start().await;
+    assert_eq!(g.upload("/tmp/big", &vec![b'z'; SIZE]).await, 200);
+    let body = json!({"paths": ["/tmp/big"]}).to_string();
+    let mut s = tokio::net::TcpStream::connect(g.gw.api_addr).await.unwrap();
+    let head = format!(
+        "POST /api/toolbox/{}/files/bulk-download HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        g.id,
+        g.gw.api_key,
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let start = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    // One HTTP chunk is what the gateway had in hand at once.
+    let (mut at, mut largest, mut whole) = (start, 0, Vec::new());
+    loop {
+        let end = at + raw[at..].windows(2).position(|w| w == b"\r\n").unwrap();
+        let line = std::str::from_utf8(&raw[at..end]).unwrap();
+        let n = usize::from_str_radix(line, 16).unwrap();
+        if n == 0 {
+            break;
+        }
+        whole.extend_from_slice(&raw[end + 2..end + 2 + n]);
+        largest = largest.max(n);
+        at = end + 2 + n + 2;
+    }
+    assert!(largest <= 4 << 20, "{largest} bytes at once");
+    assert_eq!(whole.iter().filter(|b| **b == b'z').count(), SIZE);
+    let text = String::from_utf8_lossy(&whole);
+    assert!(text.contains(&format!("Content-Length: {SIZE}\r\n")));
+}
+
+/// `/files/replace` holds the text it changes, so neither the file nor what
+/// it becomes may be of any size.
+#[tokio::test]
+async fn a_replace_refuses_what_it_could_not_hold() {
+    let g = start().await;
+    let replace = async |value: String| -> Value {
+        g.tb(reqwest::Method::POST, "/files/replace")
+            .json(&json!({"files": ["/tmp/big", "/tmp/small"], "pattern": "a", "newValue": value}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    g.upload("/tmp/big", &vec![b'a'; (64 << 20) + 1]).await;
+    g.upload("/tmp/small", b"banana").await;
+    let r = replace("o".into()).await;
+    assert_eq!(r[0]["success"], false);
+    assert!(r[0]["error"].as_str().unwrap().contains("larger than"));
+    assert_eq!(r[1]["success"], true, "{}", r[1]);
+    // A small file that would become a huge one.
+    g.upload("/tmp/big", &vec![b'a'; 1 << 20]).await;
+    let r = replace("0123456789".repeat(10)).await;
+    assert_eq!(r[0]["success"], false, "{}", r[0]);
+}
+
 #[tokio::test]
 async fn statuses_follow_the_generated_clients() {
     let g = start().await;
@@ -265,4 +331,83 @@ async fn file_calls_name_the_sandbox_user_to_an_agent_that_switches_users() {
     assert_eq!(o.run_as_of("Stat", "/tmp/m2"), ["alice"]);
     assert_eq!(o.run_as_of("Move", "/tmp/m1"), ["alice"]);
     assert_eq!(o.run_as_of("Remove", "/tmp/m2"), ["alice"]);
+}
+
+/// Deleting a session ends what waits in it too: a queued command does not
+/// start once the one before it is over. One worker: the delete must get
+/// through while the first command's start still holds the guest up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_deleted_session_starts_nothing_more() {
+    use std::time::Duration;
+    let g = start().await;
+    let name = g.mock.names().await[0].clone();
+    let state = g.mock.state(&name).await.unwrap();
+    let commands = |s: &cua_spacesd_client::testing::MockState| -> Vec<String> {
+        let all = s.started_processes().into_iter();
+        all.filter_map(|p| p.config?.env.get("CUA_SESSION_CMD").cloned())
+            .collect()
+    };
+    // The first command takes until it is let go, or gives up so that a delete
+    // that waits for it fails the test.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(Some(wait));
+    *state.script_handler.lock().unwrap() = Some(Arc::new(move |_, line| {
+        if !line.contains(".cua-sessions/") || !line.contains("eval") {
+            return None;
+        }
+        let held = wait.lock().unwrap().take();
+        if let Some(wait) = held {
+            let _ = wait.recv_timeout(Duration::from_secs(20));
+        }
+        Some((0, vec![], vec![]))
+    }));
+    let post = |path: &str, body: Value| g.tb(reqwest::Method::POST, path).json(&body).send();
+    post("/process/session", json!({"sessionId": "s"}))
+        .await
+        .unwrap();
+    for c in ["first", "second"] {
+        let body = json!({"command": c, "runAsync": true});
+        let r = post("/process/session/s/exec", body).await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    while commands(&state).is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let r = g
+        .tb(reqwest::Method::DELETE, "/process/session/s")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    go.send(()).expect("the delete waited for the command");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(commands(&state), ["first"]);
+}
+
+/// A language server sees the sandbox's environment, as its other processes do.
+#[tokio::test]
+async fn a_language_server_has_the_sandboxs_environment() {
+    let g = start().await;
+    let r = g
+        .tb(reqwest::Method::POST, "/env")
+        .json(&json!({"set": {"MY_SETTING": "x"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let name = g.mock.names().await[0].clone();
+    let state = g.mock.state(&name).await.unwrap();
+    // It is installed, and ends at once: only its start matters here.
+    *state.script_handler.lock().unwrap() = Some(Arc::new(|_, _| Some((0, vec![], vec![]))));
+    g.tb(reqwest::Method::POST, "/lsp/start")
+        .json(&json!({"languageId": "python", "pathToProject": "/tmp"}))
+        .send()
+        .await
+        .unwrap();
+    let started = state.started_processes();
+    let mut configs = started.iter().filter_map(|p| p.config.as_ref());
+    let server = configs
+        .find(|c| c.args.iter().any(|a| a.contains("exec pylsp")))
+        .expect("the server was started");
+    assert_eq!(server.env.get("MY_SETTING").map(String::as_str), Some("x"));
 }

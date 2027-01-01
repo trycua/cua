@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject Release Please manifest tags that are not on the target branch."""
+"""Check manifest tags against main, allowing one Driver metadata commit off it."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping, Sequence
+
+import cua_driver_release_pr_skip as driver
 
 
 class TagValidationError(RuntimeError):
@@ -70,6 +72,18 @@ def validate_tags(
         ).returncode:
             tag_sha = git("rev-parse", tag_ref, cwd=repo_root).stdout.strip()
             target_sha = git("rev-parse", target, cwd=repo_root).stdout.strip()
+            if path == "libs/cua-driver" and package.get("component") == "cua-driver-rs":
+                try:
+                    driver.local_metadata_parent(tag_sha, target_sha, cwd=repo_root)
+                    version = git("show", f"{tag_sha}:{driver.VERSION_FILE}", cwd=repo_root).stdout.strip()
+                    if version != manifest[path]:
+                        raise TagValidationError(f"{tag} does not match the tagged Driver VERSION")
+                except (driver.Refuse, subprocess.CalledProcessError) as error:
+                    raise TagValidationError(
+                        f"manifest tag {tag} is not an ancestor of {target} or a valid Driver release: {error}"
+                    ) from error
+                checked.append(tag)
+                continue
             raise TagValidationError(
                 f"manifest tag {tag} ({tag_sha}) for {path} is not an ancestor of "
                 f"{target} ({target_sha}); refusing to generate release history"
@@ -101,7 +115,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     if checked:
-        print(f"release manifest tags are on {args.target}: {', '.join(checked)}")
+        print(f"validated manifest tags against {args.target}: {', '.join(checked)}")
     else:
         print("release manifest tags do not exist yet; Release Please may create them")
     return 0

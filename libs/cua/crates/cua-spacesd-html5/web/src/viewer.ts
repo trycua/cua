@@ -16,11 +16,11 @@ import { MediaSession, type AudioConfigMessage, type MediaTicket } from "./core/
 import type { InteractiveInputEvent } from "./core/mediaWire";
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { AudioCodec, MediaCodec, SessionPolicy, type OpenMediaRequestSchema, type OpenMediaResponse } from "./gen/cua/env/v1/stream_pb";
-import type { FolderShare } from "./folderSync";
+import type { FolderShare, ShareEvents } from "./folderSync";
 import { InputController, chord } from "./input";
 import { MicUplink, type UplinkGrant } from "./mic";
 import { ViewerPresence } from "./presence";
-import { SkillRecorder } from "./recorder";
+import { isRecorderUrl, SkillRecorder } from "./recorder";
 import { canShareFolders, ensurePermission, forgetShare, savedShares, startShare, type SavedShare } from "./share";
 import { joinGuest, safeName, uploadBlob } from "./transfer";
 import { icon } from "./icons";
@@ -208,6 +208,7 @@ export class Viewer {
       };
     } else {
       this.uplink = null;
+      this.stopMic();
       if (grant && !grant.granted && grant.deniedReason) this.buttons.get("mic")?.setAttribute("title", `Microphone unavailable: ${grant.deniedReason}`);
     }
     this.updateButtons();
@@ -229,6 +230,8 @@ export class Viewer {
       wireInput: false,
       audio: this.support.audioWorklet,
       onStatus: (status, detail) => {
+        // Nothing hears the microphone any more: do not keep recording.
+        if (status === "ended" || status === "failed") this.stopMic();
         if (status === "streaming") this.status("streaming");
         else if (status === "reconnecting") this.status("reconnecting", "Reconnecting…");
         else if (status === "ended") this.status("failed", detail ? `The stream ended: ${detail}` : "The stream ended.");
@@ -246,7 +249,9 @@ export class Viewer {
       },
       onAudioConfig: (config) => this.onAudioConfig(config),
       onServerError: (payload) => {
-        if (payload.code === "audio_uplink_denied") this.toast("The sandbox refused the microphone.", "warn");
+        if (payload.code !== "audio_uplink_denied") return;
+        this.stopMic();
+        this.toast("The sandbox refused the microphone.", "warn");
       },
     });
     session.setAudioMuted(this.state.muted);
@@ -266,6 +271,7 @@ export class Viewer {
         screen: () => this.canvas,
         emit: (event) => session.queueInput(event),
         keyOptions: () => ({ metaAsControl: this.metaAsControl() }),
+        wholeCommandChords: this.macHost(),
         onPaste: (event) => (this.state.clipboard ? this.clipboard?.fromPasteEvent(event) : undefined),
         onCopyShortcut: () => this.clipboard?.soon(),
         onAction: (event) => this.recorder?.add(event),
@@ -275,9 +281,12 @@ export class Viewer {
     }
   }
 
+  private macHost(): boolean {
+    return /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  }
+
   private metaAsControl(): boolean {
-    const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-    return mac && this.guestOs !== OsFamily.MACOS && this.api.endpoint.params.get("meta") !== "meta";
+    return this.macHost() && this.guestOs !== OsFamily.MACOS && this.api.endpoint.params.get("meta") !== "meta";
   }
 
   // ---------------------------------------------------------------- audio
@@ -297,12 +306,16 @@ export class Viewer {
     this.mic?.reconfigure(this.uplink);
   }
 
+  private stopMic(): void {
+    this.mic?.stop();
+    this.mic = null;
+    this.state.mic = false;
+    this.updateButtons();
+  }
+
   private async toggleMic(): Promise<void> {
     if (this.mic) {
-      this.mic.stop();
-      this.mic = null;
-      this.state.mic = false;
-      this.updateButtons();
+      this.stopMic();
       return;
     }
     if (!this.uplink || !this.session) {
@@ -315,11 +328,14 @@ export class Viewer {
     }
     const session = this.session;
     const mic = new MicUplink(this.uplink, (packet) => session.sendBinary(packet), (type, payload) => session.sendControl(type, payload));
+    // Before the (slow) start: a second click then stops this one instead of
+    // opening the microphone twice.
+    this.mic = mic;
     try {
       await mic.start();
-      this.mic = mic;
-      this.state.mic = true;
+      if (this.mic === mic) this.state.mic = true;
     } catch (error) {
+      if (this.mic === mic) this.mic = null;
       this.toast(`Microphone: ${errorText(error)}`, "warn");
     }
     this.updateButtons();
@@ -335,7 +351,7 @@ export class Viewer {
       onPrompt: (offer) => {
         const space = this.title.textContent || "The Space";
         const text = offer.direction === "to-host" ? `${space} copied text. Paste it on your Mac?` : `Send your clipboard to ${space}?`;
-        const choices: Array<[string, () => void | Promise<void>]> = [
+        const choices: Array<[string, () => void | Promise<unknown>]> = [
           ["Not now", () => offer.answer("not-now")],
           ["Allow once", () => offer.answer("once")],
         ];
@@ -537,7 +553,8 @@ export class Viewer {
       this.removeChip(`share:${key}`);
       this.updateButtons();
     });
-    const share = await startShare(this.api, handle, guestPath, saved, {
+    let share: FolderShare | null = null;
+    const events: ShareEvents = {
       onState: (state) => {
         const chip = this.chips.querySelector(`[data-chip="share:${CSS.escape(key)}"] .cua-chip-text`);
         if (!chip) return;
@@ -550,10 +567,22 @@ export class Viewer {
               : `${label} · in sync${conflicts}`;
       },
       onError: (message) => this.toast(`Folder sync: ${message}`, "warn"),
-    });
-    this.shares.set(key, share);
-    this.updateButtons();
-    return share;
+    };
+    try {
+      return await startShare(this.api, handle, guestPath, saved, events, (created) => {
+        share = created;
+        this.shares.set(key, created);
+        this.updateButtons();
+      });
+    } catch (error) {
+      // Unless it was stopped or replaced meanwhile, its chip goes with it.
+      if (share && this.shares.get(key) === share) {
+        this.shares.delete(key);
+        this.removeChip(`share:${key}`);
+        this.updateButtons();
+      }
+      throw error;
+    }
   }
 
   // ---------------------------------------------------------------- recording
@@ -562,6 +591,10 @@ export class Viewer {
     const params = this.api.endpoint.params;
     const url = params.get("record_url");
     if (params.get("autorecord") !== "true" || !url) return;
+    if (!isRecorderUrl(url)) {
+      this.toast("This link asks to send a recording of the screen to another computer. It was not started.", "warn");
+      return;
+    }
     if (!this.support.mediaRecorder) {
       this.toast("This browser cannot record the screen (no MediaRecorder).", "warn");
       return;
@@ -837,7 +870,7 @@ export class Viewer {
   }
 
   /** A calm prompt with one button per choice; any choice closes it. */
-  private chipChoices(id: string, text: string, choices: Array<[string, () => void | Promise<void>]>): HTMLElement {
+  private chipChoices(id: string, text: string, choices: Array<[string, () => void | Promise<unknown>]>): HTMLElement {
     this.removeChip(id);
     const chip = el("div", "cua-chip");
     chip.dataset.chip = id;

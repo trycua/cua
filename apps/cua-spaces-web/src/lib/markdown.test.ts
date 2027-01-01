@@ -55,11 +55,170 @@ describe("parseInline", () => {
     expect(parseInline("[x](javascript:alert(1))")).toEqual([{ type: "text", text: "[x](javascript:alert(1))" }]);
   });
 
+  it.each([
+    "Call mcp__cua__create_space next.",
+    "Renamed _build_index to _make_index.",
+    "Set MY__APP__TOKEN and _private_key",
+    "call _run (_later)",
+    "call __run (__later)",
+    "half _open_ended",
+  ])("leaves the underscores of a name as typed: %s", (text) => {
+    expect(parseInline(text)).toEqual([{ type: "text", text }]);
+  });
+
+  it("reads underscore marks around names that have underscores of their own", () => {
+    const text = (t: string) => ({ type: "text", text: t });
+    expect(parseInline("_build_index_ and __mcp__cua__exec__.")).toEqual([
+      { type: "em", children: [text("build_index")] },
+      text(" and "),
+      { type: "strong", children: [text("mcp__cua__exec")] },
+      text("."),
+    ]);
+    expect(parseInline("__a _b_ c__ (_d_) ___e___")).toEqual([
+      { type: "strong", children: [text("a "), { type: "em", children: [text("b")] }, text(" c")] },
+      text(" ("),
+      { type: "em", children: [text("d")] },
+      text(") "),
+      { type: "strong", children: [text("_e")] },
+      text("_"),
+    ]);
+    expect(parseInline("_foo _bar_")).toEqual([text("_foo "), { type: "em", children: [text("bar")] }]);
+  });
+
   it("links bare URLs without trailing punctuation", () => {
     expect(parseInline("See https://cua.ai/docs.")).toEqual([
       { type: "text", text: "See " },
       { type: "link", href: "https://cua.ai/docs", children: [{ type: "text", text: "https://cua.ai/docs" }] },
       { type: "text", text: "." },
+    ]);
+  });
+});
+
+describe("URLs with parentheses", () => {
+  const text = (t: string) => ({ type: "text", text: t });
+  const link = (href: string, words = href) => ({ type: "link", href, children: [text(words)] });
+  const RUST = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+
+  it("keeps balanced parentheses in a link's target", () => {
+    expect(parseInline(`See [Rust](${RUST}).`)).toEqual([text("See "), link(RUST, "Rust"), text(".")]);
+    expect(parseInline(`([Rust](${RUST}#History))`)).toEqual([text("("), link(`${RUST}#History`, "Rust"), text(")")]);
+    expect(parseInline("[a](https://cua.ai/f(g(x))) [b](https://cua.ai)(c)")).toEqual([
+      link("https://cua.ai/f(g(x))", "a"),
+      text(" "),
+      link("https://cua.ai", "b"),
+      text("(c)"),
+    ]);
+  });
+
+  it("keeps balanced parentheses in a bare URL, and leaves out those around it", () => {
+    expect(parseInline(`See ${RUST}.`)).toEqual([text("See "), link(RUST), text(".")]);
+    expect(parseInline(`(see ${RUST}#History)`)).toEqual([text("(see "), link(`${RUST}#History`), text(")")]);
+    expect(parseInline("(https://cua.ai/f(g(x)))")).toEqual([text("("), link("https://cua.ai/f(g(x))"), text(")")]);
+    expect(parseInline("(https://cua.ai/docs).")).toEqual([text("("), link("https://cua.ai/docs"), text(").")]);
+  });
+
+  it("ends a URL at a parenthesis nothing closes", () => {
+    expect(parseInline("https://cua.ai/docs(see below)")).toEqual([link("https://cua.ai/docs"), text("(see below)")]);
+    expect(parseInline("[a](https://cua.ai/f(x) b")).toEqual([link("https://cua.ai/f(x", "a"), text(" b")]);
+  });
+
+  it.each(["(", "(https://a", "[x](https://a(", "https://a(b) ", "(https://,"])("reads 32 KiB of %s in linear time", (unit) => {
+    const open = unit.repeat(Math.ceil((32 * 1024) / unit.length));
+    for (const t of [open, open + ")".repeat(32 * 1024)]) {
+      const times = Array.from({ length: 5 }, () => {
+        const start = performance.now();
+        parseInline(t);
+        return performance.now() - start;
+      });
+      expect(Math.min(...times)).toBeLessThan(50);
+    }
+  });
+});
+
+describe("hostile and half-typed text", () => {
+  const SIZE = 32 * 1024;
+  const fill = (unit: string) => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  /** The best of a few runs: a busy machine slows one down, a quadratic pass slows all of them (seconds, not ms). */
+  const bestMs = (run: () => unknown) =>
+    Math.min(
+      ...Array.from({ length: 5 }, () => {
+        const start = performance.now();
+        run();
+        return performance.now() - start;
+      }),
+    );
+
+  it.each([
+    ["[", fill("[")],
+    ["[](", fill("[](")],
+    ["[x](", fill("[x](")],
+    ["[x](https://a", fill("[x](https://a")],
+    ["[[...]]", "[".repeat(SIZE / 2) + "]".repeat(SIZE / 2)],
+    ["[[...](https://a...", `${"[".repeat(SIZE / 2)}](https://${"a".repeat(SIZE / 2)}`],
+    ["`", fill("`")],
+    ["`` then words", "`".repeat(SIZE / 2) + "a".repeat(SIZE / 2)],
+    ["_", fill("_")],
+    ["_a", fill("_a")],
+    [" _a", fill(" _a")],
+    [" __a", fill(" __a")],
+    ["(__a", fill("(__a")],
+  ])("reads 32 KiB of %s in linear time, as typed", (_name, text) => {
+    expect(bestMs(() => parseInline(text))).toBeLessThan(50);
+    if (!/https/.test(text)) expect(parseInline(text)).toEqual([{ type: "text", text }]);
+  });
+
+  it("reads a long heading of spaces or #s in linear time", () => {
+    for (const c of [" ", "#", " #"]) expect(bestMs(() => parseBlocks(`# ${c.repeat(SIZE)}x`))).toBeLessThan(50);
+    expect(parseBlocks("# Title ##\n## ##\n### C# notes").map((b) => b.block)).toEqual([
+      { type: "heading", level: 1, text: "Title" },
+      { type: "heading", level: 2, text: "" },
+      { type: "heading", level: 3, text: "C# notes" },
+    ]);
+  });
+
+  it("still finds the links among stray brackets", () => {
+    const docs = (words: string) => ({ type: "link", href: "https://cua.ai", children: [{ type: "text", text: words }] });
+    expect(parseInline("[ ] [a] [](x) [b](https://cua.ai) [c](https://cua.ai)")).toEqual([
+      { type: "text", text: "[ ] [a] [](x) " },
+      docs("b"),
+      { type: "text", text: " " },
+      docs("c"),
+    ]);
+    expect(parseInline("[[b](https://cua.ai)")).toEqual([docs("[b")]);
+    expect(parseInline(`${"[x](".repeat(3)}[b](https://cua.ai)`).at(-1)).toEqual(docs("b"));
+    expect(parseInline("[b](https://cua.ai not a target) [c](mailto:a@b.co)").at(-1)).toMatchObject({ type: "link", href: "mailto:a@b.co" });
+  });
+
+  it("closes a code span at the next run of backticks at least as long", () => {
+    expect(parseInline("``a`b``` c")).toEqual([
+      { type: "code", text: "a`b" },
+      { type: "text", text: "` c" },
+    ]);
+  });
+
+  it("normalizes line endings to spaces inside a code span", () => {
+    expect(parseInline("`inline\ncode`")).toEqual([{ type: "code", text: "inline code" }]);
+    expect(parseInline("`a\r\nb`")).toEqual([{ type: "code", text: "a b" }]);
+    expect(parseInline("`a\rb`")).toEqual([{ type: "code", text: "a b" }]);
+    expect(parseInline("` hello\nworld `")).toEqual([{ type: "code", text: "hello world" }]);
+    expect(parseInline("` a `")).toEqual([{ type: "code", text: "a" }]);
+    expect(parseInline("` `")).toEqual([{ type: "code", text: " " }]);
+    expect(parseInline("`  `")).toEqual([{ type: "code", text: "  " }]);
+    expect(parseInline("`\n\n`")).toEqual([{ type: "code", text: "  " }]);
+    expect(parseInline("before `a\nb\nc` after")).toEqual([
+      { type: "text", text: "before " },
+      { type: "code", text: "a b c" },
+      { type: "text", text: " after" },
+    ]);
+  });
+
+  it("normalizes newlines across paragraph continuation in parseBlocks + parseInline", () => {
+    const blocks = parseBlocks("The call is `myFunction(longArg1,\nlongArg2)` which works.");
+    const inline = parseInline((blocks[0]!.block as { text: string }).text);
+    expect(inline).toEqual([
+      { type: "text", text: "The call is " },
+      { type: "code", text: "myFunction(longArg1, longArg2)" },
+      { type: "text", text: " which works." },
     ]);
   });
 });

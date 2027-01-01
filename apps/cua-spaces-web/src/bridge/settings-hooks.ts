@@ -139,7 +139,7 @@ export function useDevices(): DevicesHook {
     closeEnroll: () => now((f) => f.closeEnroll()),
     openApproval: (id) => now((f) => f.openApproval(id)),
     setApprovalCode: (code) => now((f) => f.setApprovalCode(code)),
-    approve: () => run((f) => f.approveDevice()),
+    approve: () => run((f) => f.approveDevice().then(() => undefined)),
     deny: () => run((f) => f.denyApproval()),
     closeApproval: () => now((f) => f.closeApproval()),
     addMachine: (id) => run((f) => f.addMachine(id)),

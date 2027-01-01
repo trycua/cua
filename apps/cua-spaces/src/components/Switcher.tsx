@@ -30,7 +30,7 @@ interface SwitcherProps {
   onPin?: (space: Space) => void;
   /** Start the "move a local app into this Space" consent flow. */
   onShareApp?: (space: Space) => void;
-  /** Delete a Space (a Space added by address is only removed). */
+  /** Ask to delete a Space (a Space added by address is only removed). */
   onDelete?: (space: Space) => void;
   /** Turn a Space off (`on` false) or back on: the power button next to Delete. */
   onPower?: (space: Space, on: boolean) => void;
@@ -111,6 +111,15 @@ export function Switcher({
   // Filter the visible Spaces by name, OS, status, location or detail: the
   // core's rule (`notch.filter`), the same the SwiftUI notch uses.
   const filtered = useMemo(() => filterSpaces(spaces, query), [spaces, query]);
+  const searching = query.trim() !== "";
+  // The tiles, in the order shown. While teleporting, drop "This Mac": you cannot teleport to the local machine.
+  // Spaces borrowing this Mac's network sort first.
+  const shown = (dropMode ? filtered.filter((s) => s.status !== "local") : filtered)
+    .slice()
+    .sort((a, b) => Number(b.id === hotspotSpaceId) - Number(a.id === hotspotSpaceId));
+  // A tile switches to its Space (opens its desktop); "This machine" opens its page in the main window. While a
+  // window-drag is in flight the tile is the teleport target.
+  const choose = (space: Space) => (!dropMode && space.status === "local" ? openList(space.id) : onSelect(space.id));
   useEffect(() => {
     if (focusIndex === NEW_TILE_INDEX && newRef.current && document.activeElement !== newRef.current) {
       newRef.current.focus({ preventScroll: true });
@@ -119,7 +128,11 @@ export function Switcher({
   }, [focusIndex]);
 
   return (
-    <section className="shelf switcher" aria-label={t("spaces.switcher.label")} data-drop-mode={dropMode ? "true" : undefined}>
+    <section
+      className="shelf switcher"
+      aria-label={t("spaces.switcher.label")}
+      data-drop-mode={dropMode ? "true" : undefined}
+    >
       <header className="shelf-header">
         {dropMode ? (
           <p className="shelf-drop-hint" role="status">
@@ -141,6 +154,8 @@ export function Switcher({
               // keys reach the portal's global handler (arrow tile nav, ⌘N,
               // Enter to switch, Escape to collapse) while plain typing stays
               // local. Escape clears the query first when there is one.
+              // With a query the tiles are another list than the portal's, so
+              // Enter opens the first one shown and the arrows move in the text.
               onKeyDown={(event) => {
                 if (event.key === "Escape" && query) {
                   event.stopPropagation();
@@ -148,6 +163,11 @@ export function Switcher({
                   return;
                 }
                 const isShortcut = event.metaKey || event.ctrlKey;
+                if (searching && !isShortcut && event.key !== "Escape") {
+                  event.stopPropagation();
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && shown[0]) choose(shown[0]);
+                  return;
+                }
                 const isNav =
                   event.key.startsWith("Arrow") ||
                   event.key === "Enter" ||
@@ -168,7 +188,7 @@ export function Switcher({
       </header>
 
       <div className="tile-row" role="listbox" aria-label={t("spaces.switcher.list_label")}>
-        {query.trim() && filtered.length === 0 ? (
+        {searching && filtered.length === 0 ? (
           // No matches: fold the "New" action into the empty message as a link.
           <p className="switcher-empty" role="status">
             {t("spaces.switcher.no_match", { query: query.trim() })}{" "}
@@ -192,7 +212,11 @@ export function Switcher({
               tabIndex={focusIndex === NEW_TILE_INDEX ? 0 : -1}
               onFocus={() => onFocus(NEW_TILE_INDEX)}
               onClick={onNew}
-              aria-label={dropMode ? t("spaces.switcher.new_drop_label") : t("spaces.switcher.new_label", { shortcut: `${MOD} N` })}
+              aria-label={
+                dropMode
+                  ? t("spaces.switcher.new_drop_label")
+                  : t("spaces.switcher.new_label", { shortcut: `${MOD} N` })
+              }
             >
               <span className="tile-frame tile-new-frame">
                 <span className="tile-plus" aria-hidden="true">
@@ -203,31 +227,21 @@ export function Switcher({
                 <span className="tile-name">{t("spaces.switcher.new_tile")}</span>
               </span>
             </button>
-            {/* While teleporting, drop "This Mac": you cannot teleport to the local machine.
-                Spaces borrowing this Mac's network sort first. */}
-            {(dropMode ? filtered.filter((s) => s.status !== "local") : filtered)
-              .slice()
-              .sort((a, b) => Number(b.id === hotspotSpaceId) - Number(a.id === hotspotSpaceId))
-              .map((space) => (
+            {shown.map((space) => (
               <SpaceTile
                 key={space.id}
                 space={space}
                 hotspot={space.id === hotspotSpaceId}
-                focused={query.trim() ? false : focusIndex === spaces.indexOf(space)}
+                focused={searching ? false : focusIndex === spaces.indexOf(space)}
                 onFocus={() => onFocus(spaces.indexOf(space))}
-                // A tile switches to its Space (opens its desktop); "This
-                // machine" opens its page in the main window. While a
-                // window-drag is in flight the tile is the teleport target.
-                onSelect={() =>
-                  !dropMode && space.status === "local" ? openList(space.id) : onSelect(space.id)
-                }
+                onSelect={() => choose(space)}
                 onPin={onPin ? () => onPin(space) : undefined}
                 onShareApp={onShareApp && space.status !== "local" ? () => onShareApp(space) : undefined}
                 onDelete={onDelete ? () => onDelete(space) : undefined}
                 onPower={onPower ? (on) => onPower(space, on) : undefined}
                 dropMode={dropMode}
                 dropTarget={dropMode && dropTargetId === space.id}
-                dropGhost={dropMode && dropTargetId === space.id ? dragGhost ?? null : null}
+                dropGhost={dropMode && dropTargetId === space.id ? (dragGhost ?? null) : null}
               />
             ))}
           </>
@@ -236,7 +250,7 @@ export function Switcher({
 
       {!dropMode && (
         <footer className="shelf-footer switcher-footer">
-          {(
+          {
             <div className="switcher-space-actions">
               {/* List first, gear second (the list sits left of Settings). */}
               <button
@@ -260,7 +274,7 @@ export function Switcher({
                 <GearGlyph className="glyph" />
               </button>
             </div>
-          )}
+          }
           <div className="switcher-footer-main">
             {hotspotActive && (
               <button
@@ -284,9 +298,6 @@ export function Switcher({
           </div>
         </footer>
       )}
-
-
     </section>
   );
 }
-

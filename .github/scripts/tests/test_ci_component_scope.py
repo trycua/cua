@@ -38,6 +38,16 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(run_)
         self.assertEqual(len(labels), 3)
 
+    def test_node_runtime_inputs_run_contract_clients(self):
+        for path in (
+            "libs/cua-driver/scripts/build-node-runtime.mjs",
+            "libs/cua-driver/scripts/node-runtime-Cargo.lock",
+            "libs/cua-driver/scripts/node-runtime-trampoline-cache.rs",
+        ):
+            run_, labels, _ = run("contract-clients", [path])
+            self.assertTrue(run_, path)
+            self.assertEqual(len(labels), 3, path)
+
     def test_driver_crate_outside_closure_skips_spacesd(self):
         self.assertFalse(run("spacesd", [D + "cua-driver-e2e/tests/a.rs"])[0])
         self.assertFalse(run("spacesd", [D + "cua-driver/src/main.rs"])[0])
@@ -46,7 +56,7 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(run("spacesd", ["libs/cua/crates/cua-mesh/src/lib.rs"])[0])
 
     def test_shared_inputs_run_everything(self):
-        for f in (".github/workflows/ci-cua-spacesd.yml", D + "../Cargo.lock", "libs/cua-driver/rust/Cargo.toml",
+        for f in (".github/workflows/ci-cua-spacesd.yml", "libs/cua-spacesd/Cargo.lock", "libs/cua-driver/rust/Cargo.toml",
                   "libs/cua/proto/a.proto", ".github/scripts/ci_component_scope.py"):
             run_, labels, _ = run("spacesd", [D + "platform-linux/a.rs", f])
             self.assertTrue(run_, f)
@@ -77,8 +87,31 @@ class RelayE2eScopeTests(unittest.TestCase):
         self.assertFalse(self.relay([D + "cua-driver-e2e/tests/a.rs"]))
         self.assertFalse(self.relay([D + "platform-macos/src/x.rs", D + "platform-windows/src/y.rs"]))
 
+    def test_driver_integration_tests_are_built_only_by_the_driver(self):
+        for extra in ["tests/contract_parity.rs", "tests/fixtures/input.json", "src/tests/embedded.rs"]:
+            files = [D + "cua-driver-core/" + extra]
+            self.assertTrue(run("contract-clients", files)[0])
+            self.assertEqual(run("spacesd", files)[0], extra != "tests/contract_parity.rs")
+            self.assertEqual(self.relay(files), extra != "tests/contract_parity.rs")
+
+    def test_driver_lockfile_follows_the_workspace_that_builds_with_it(self):
+        files = ["libs/cua-driver/rust/Cargo.lock", D + "cua-driver/src/main.rs"]
+        self.assertFalse(run("spacesd", files)[0])
+        self.assertFalse(self.relay(files))
+        self.assertEqual(len(run("contract-clients", files[:1])[1]), 3)
+        self.assertTrue(self.relay(files, event="push"))
+        self.assertTrue(run("spacesd", files, ref="release-please--branches--main")[0])
+
+        mac = files + [D + "platform-macos/src/lib.rs"]
+        self.assertEqual(run("spacesd", mac)[1], ["macos-26"])
+        self.assertFalse(self.relay(mac))
+        for path in (D + "cua-driver-core/src/lib.rs", "libs/cua-driver/rust/Skills/cua-driver/SKILL.md",
+                     "libs/cua-spacesd/Cargo.lock", ".github/scripts/ci_reuse_pr_result.py"):
+            self.assertEqual(len(run("spacesd", files + [path])[1]), 3, path)
+            self.assertTrue(self.relay(files + [path]), path)
+
     def test_spacesd_crates_outside_the_closure_skip(self):
-        self.assertFalse(self.relay(["libs/cua-spacesd/crates/cua-oidc/src/lib.rs"]))
+        self.assertFalse(self.relay(["libs/cua-spacesd/crates/cua-spacesd-test-apps/src/lib.rs"]))
 
     def test_relay_server_and_their_dependencies_run(self):
         for f in ("libs/cua-spacesd/crates/cua-relay/src/lib.rs",

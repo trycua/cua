@@ -8,9 +8,7 @@ from __future__ import annotations
 import builtins
 
 import pytest
-from cua_bench import sandboxes
 from cua_bench.cli.commands import interact
-from cua_bench.targets import EnvSpec, Target
 
 from .test_cli_golden import HELLO, cli_env, run_cb  # noqa: F401 - fixture
 
@@ -110,10 +108,24 @@ async def test_probe_is_bounded(monkeypatch):
     assert problem and "Connect" in problem
 
 
-def test_no_display_service_is_published():
-    assert not hasattr(sandboxes, "VIEWER_SERVICE")
-    spec = EnvSpec(provider="native")
-    windows = EnvSpec(provider="native", os_type="windows", kind="vm")
-    for env_spec, on in ((spec, "local"), (spec, "cloud"), (windows, "local")):
-        kwargs = sandboxes.ephemeral_kwargs(env_spec, Target(on=on))
-        assert "services" not in kwargs
+def test_interact_runs_plain_task_functions(cli_env, browser, tmp_path, capsys):
+    task = tmp_path / "plain"
+    task.mkdir()
+    (task / "main.py").write_text(
+        "import cua_bench as cb\n"
+        '@cb.tasks_config(split="train")\n'
+        "def load():\n"
+        '    return [cb.Task(description="d", computer={"provider": "native"})]\n'
+        '@cb.setup_task(split="train")\n'
+        "def setup(task_cfg, session):\n"
+        '    print("setup ran")\n'
+        '@cb.solve_task(split="train")\n'
+        "def solve(task_cfg, session):\n"
+        '    print("solve ran")\n'
+        '@cb.evaluate_task(split="train")\n'
+        "def evaluate(task_cfg, session):\n"
+        "    return 0.75\n"
+    )
+    assert run_cb(["interact", str(task), "--no-wait", "--oracle"]) == 0
+    out = capsys.readouterr().out
+    assert "setup ran" in out and "solve ran" in out and "0.75" in out

@@ -216,18 +216,7 @@ public struct LiveLocalNetworkProbe: LocalNetworkProbing {
     }
 
     public func routes() async -> String {
-        await Task.detached {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
-            process.arguments = ["-rn", "-f", "inet"]
-            let out = Pipe()
-            process.standardOutput = out
-            process.standardError = FileHandle.nullDevice
-            guard (try? process.run()) != nil else { return "" }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return String(decoding: data, as: UTF8.self)
-        }.value
+        await BoundedProcess.result("/usr/sbin/netstat", ["-rn", "-f", "inet"], timeout: 10).stdout
     }
 
     /// macOS's permission prompts are UserNotificationCenter's windows.

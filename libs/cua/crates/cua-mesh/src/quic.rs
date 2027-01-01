@@ -15,11 +15,12 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac as _};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tokio::io::AsyncWriteExt as _;
 
 use crate::key::NodeIdentity;
 use crate::packet::MAX_UDP_PAYLOAD;
@@ -34,7 +35,7 @@ const MAGIC: &[u8; 4] = b"CMS1";
 const SERVER_NAME: &str = "cua-mesh";
 
 /// What a stream asks for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StreamHeader {
     /// The service (`spacesd`, ...).
     pub service: String,
@@ -42,6 +43,21 @@ pub struct StreamHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
+
+impl std::fmt::Debug for StreamHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The session key is a credential: only whether there is one.
+        f.debug_struct("StreamHeader")
+            .field("service", &self.service)
+            .field("session", &self.session.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The QUIC code of a stream whose local connection broke.
+const ABORTED: quinn::VarInt = quinn::VarInt::from_u32(1);
+/// The largest stream header.
+const MAX_HEADER: usize = 4096;
 
 fn transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
@@ -67,6 +83,72 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// The key of the endpoint's stateless resets.
+struct ResetKey([u8; 32]);
+
+impl ResetKey {
+    fn mac(&self, data: &[u8]) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
+        mac.update(data);
+        mac
+    }
+}
+
+impl quinn::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
+        signature_out.copy_from_slice(&self.mac(data).finalize().into_bytes());
+    }
+
+    fn signature_len(&self) -> usize {
+        32
+    }
+
+    fn verify(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), quinn::crypto::CryptoError> {
+        self.mac(data)
+            .verify_slice(signature)
+            .map_err(|_| quinn::crypto::CryptoError)
+    }
+}
+
+/// Random connection ids. Any id may be one that this node gave out before a
+/// restart, so none is refused: a packet for a connection that is not there is
+/// answered with a stateless reset (which the endpoint paces, and which is
+/// shorter than the packet, so that no two nodes keep answering each other).
+struct ConnectionIds;
+
+impl quinn::ConnectionIdGenerator for ConnectionIds {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        quinn::ConnectionId::new(&crate::key::os_random::<8>())
+    }
+
+    fn cid_len(&self) -> usize {
+        8
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// The key of the endpoint's stateless resets is the same each time a node
+/// with this identity starts: a peer that still holds a connection to the node
+/// before a restart is told that it is gone and dials again. With a new key
+/// (and ids it only knows itself) every time, the peer's packets are dropped,
+/// and its streams hang until the idle timeout.
+fn endpoint_config(identity: &NodeIdentity) -> quinn::EndpointConfig {
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(b"cua-mesh-quic-v1"), &identity.cert_key_der)
+        .expand(b"stateless reset", &mut key)
+        .expect("a valid length");
+    let mut cfg = quinn::EndpointConfig::new(Arc::new(ResetKey(key)));
+    cfg.cid_generator(|| Box::new(ConnectionIds));
+    cfg
+}
+
 /// A QUIC endpoint on the mesh.
 pub(crate) fn endpoint(identity: &NodeIdentity, socket: Arc<VSocket>) -> Result<quinn::Endpoint> {
     let cert = CertificateDer::from(identity.cert_der.clone());
@@ -84,7 +166,7 @@ pub(crate) fn endpoint(identity: &NodeIdentity, socket: Arc<VSocket>) -> Result<
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(Arc::new(transport()));
     quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config(identity),
         Some(server),
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -131,9 +213,13 @@ pub(crate) async fn connect(
 /// Writes a stream header.
 pub(crate) async fn write_header(send: &mut quinn::SendStream, h: &StreamHeader) -> Result<()> {
     let json = serde_json::to_vec(h).map_err(|e| Error::Protocol(e.to_string()))?;
+    let len = u16::try_from(json.len())
+        .ok()
+        .filter(|n| usize::from(*n) <= MAX_HEADER)
+        .ok_or_else(|| Error::Protocol("stream header too large".into()))?;
     let mut buf = Vec::with_capacity(6 + json.len());
     buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&(json.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(&json);
     send.write_all(&buf)
         .await
@@ -150,7 +236,7 @@ pub(crate) async fn read_header(recv: &mut quinn::RecvStream) -> Result<StreamHe
         return Err(Error::Protocol("not a mesh stream".into()));
     }
     let len = u16::from_be_bytes([head[4], head[5]]) as usize;
-    if len > 4096 {
+    if len > MAX_HEADER {
         return Err(Error::Protocol("stream header too large".into()));
     }
     let mut json = vec![0u8; len];
@@ -232,9 +318,51 @@ pub fn join(send: quinn::SendStream, recv: quinn::RecvStream) -> MeshStream {
 
 /// Copies between a local TCP connection and a mesh stream until both
 /// sides finish.
-pub(crate) async fn splice(mut tcp: tokio::net::TcpStream, mut stream: MeshStream) {
+///
+/// A connection that breaks, or whose forward stops, is reset on both
+/// sides: closing it cleanly would pass off the bytes that made it as the
+/// whole transfer.
+pub(crate) async fn splice(tcp: tokio::net::TcpStream, stream: MeshStream) {
     let _ = tcp.set_nodelay(true);
-    let _ =
-        tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut stream, 64 << 10, 64 << 10).await;
-    let _ = stream.shutdown().await;
+    let mut s = Spliced {
+        tcp,
+        stream,
+        finished: false,
+    };
+    s.finished =
+        tokio::io::copy_bidirectional_with_sizes(&mut s.tcp, &mut s.stream, 64 << 10, 64 << 10)
+            .await
+            .is_ok();
+}
+
+/// Both ends of a [`splice`], reset on drop unless it finished: on their own
+/// a dropped QUIC stream and a dropped socket each end cleanly.
+struct Spliced {
+    tcp: tokio::net::TcpStream,
+    stream: MeshStream,
+    finished: bool,
+}
+
+impl Drop for Spliced {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.stream.writer_mut().reset(ABORTED);
+            let _ = self.tcp.set_zero_linger();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_never_prints_its_session_key() {
+        let h = StreamHeader {
+            service: "spacesd".into(),
+            session: Some("s3cret".into()),
+        };
+        let shown = format!("{h:?}");
+        assert!(shown.contains("spacesd") && !shown.contains("s3cret"));
+    }
 }

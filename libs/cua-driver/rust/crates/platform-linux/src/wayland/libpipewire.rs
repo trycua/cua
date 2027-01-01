@@ -5,21 +5,21 @@
 //!
 //! Linking it would stop cua-driver and the SDK library from loading at all on
 //! hosts without PipeWire, although only portal ScreenCast video uses it. The
-//! `spa_*` helpers the capture also calls are header-only and compiled in.
+//! types and the helpers its headers define inline are in
+//! [`super::pipewire_abi`], so neither a build nor a host needs the headers.
 
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
 
-use libspa::sys::{spa_dict, spa_direction, spa_hook, spa_pod};
-use pipewire_sys::{
+use super::pipewire_abi::{
     pw_buffer, pw_context, pw_core, pw_loop, pw_main_loop, pw_properties, pw_proxy, pw_stream,
-    pw_stream_events, pw_stream_flags,
+    pw_stream_events, pw_stream_flags, spa_dict, spa_direction, spa_hook, spa_pod,
 };
 
 const SONAME: &str = "libpipewire-0.3.so.0";
 
-super::dynamic_library::entry_points! { PipeWire, pipewire_sys, {
+super::dynamic_library::entry_points! { PipeWire, {
     pw_init: fn(*mut c_int, *mut *mut *mut c_char);
     pw_main_loop_new: fn(*const spa_dict) -> *mut pw_main_loop;
     pw_main_loop_get_loop: fn(*mut pw_main_loop) -> *mut pw_loop;

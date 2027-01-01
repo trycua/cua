@@ -19,11 +19,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import struct
 import tempfile
+import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from cua_sandbox import _qmp
 from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
@@ -89,8 +93,22 @@ _KEY_MAP: Dict[str, str] = {
     "`": "grave_accent",
 }
 
-# Mouse button mapping
-_BTN_MAP: Dict[str, int] = {"left": 0, "middle": 1, "right": 2}
+#: What each character is typed with on a US keyboard: a key, and whether Shift is held.
+_TEXT_KEYS: Dict[str, Tuple[str, bool]] = {
+    **{ch: (code, False) for ch, code in _KEY_MAP.items() if len(ch) == 1},
+    **{ch.upper(): (ch, True) for ch in "abcdefghijklmnopqrstuvwxyz"},
+    **{
+        shifted: (_KEY_MAP[plain], True)
+        for shifted, plain in zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./")
+    },
+    "\n": ("ret", False),
+    "\t": ("tab", False),
+}
+
+#: Seconds QEMU may take to answer a command.
+_REPLY_TIMEOUT = 30.0
+
+_BUTTONS = ("left", "middle", "right")
 
 
 class QMPTransport(Transport):
@@ -98,6 +116,12 @@ class QMPTransport(Transport):
 
     Provides screenshot, mouse, and keyboard control without any guest agent.
     Shell commands require QEMU Guest Agent (virtio-serial) in the guest.
+
+    ``qmp_socket`` is the path of the UNIX socket QMP listens on. Without it,
+    ``qmp_port`` is the number the runtime gave the VM (its socket is looked
+    up), or a real TCP port. Do not open QMP on TCP for a guest you do not
+    trust: with user-mode networking the guest reaches the host's loopback,
+    and QMP can run commands on the host.
     """
 
     def __init__(
@@ -105,30 +129,42 @@ class QMPTransport(Transport):
         qmp_host: str = "127.0.0.1",
         qmp_port: int = 4444,
         *,
+        qmp_socket: Optional[str | Path] = None,
         guest_agent_port: Optional[int] = None,
-        screen_width: int = 1280,
-        screen_height: int = 720,
+        screen_width: Optional[int] = None,
+        screen_height: Optional[int] = None,
         environment: str = "linux",
     ):
         self._host = qmp_host
         self._port = qmp_port
+        # A sandbox's number is looked up once: after the VM stops, it is just a free TCP port.
+        self._socket = qmp_socket or _qmp.local_socket(qmp_host, qmp_port)
         self._ga_port = guest_agent_port
+        # Measured before the first pointer event when not given.
         self._screen_w = screen_width
         self._screen_h = screen_height
         self._environment = environment
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
-        self._tmpdir = Path(tempfile.mkdtemp(prefix="cua-qmp-"))
+        self._lock = asyncio.Lock()  # one command at a time, so replies cannot be mixed up
 
     # ── Connection lifecycle ──────────────────────────────────────────────
 
     async def connect(self) -> None:
-        self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
-        # QMP greeting — read and discard
-        await self._read_response()
+        if self._socket is not None:
+            reader, writer = await _qmp.open_connection(self._socket)
+        else:
+            reader, writer = await _qmp.open_port(self._host, self._port, remote=True)
+        await _qmp.read_greeting(reader, writer, timeout=10)
+        self._reader, self._writer = reader, writer
         # Negotiate capabilities
-        await self._execute("qmp_capabilities")
-        logger.info(f"QMP connected to {self._host}:{self._port}")
+        try:
+            await self._execute("qmp_capabilities")
+        except BaseException:
+            self._reader = self._writer = None
+            writer.close()
+            raise
+        logger.info(f"QMP connected to {self._socket or f'{self._host}:{self._port}'}")
 
     async def disconnect(self) -> None:
         if self._writer:
@@ -139,34 +175,45 @@ class QMPTransport(Transport):
                 pass
             self._writer = None
             self._reader = None
-        # Clean up temp files
-        import shutil
-
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     # ── Low-level QMP protocol ────────────────────────────────────────────
 
     async def _execute(self, command: str, arguments: Optional[Dict] = None) -> Dict:
         """Send a QMP command and return the response."""
         assert self._writer and self._reader, "QMP not connected"
-        msg: Dict[str, Any] = {"execute": command}
+        # QEMU repeats the id in its reply. The reply to a command whose caller
+        # was cancelled or timed out is still to come, and must not answer the next one.
+        command_id = uuid.uuid4().hex
+        msg: Dict[str, Any] = {"execute": command, "id": command_id}
         if arguments:
             msg["arguments"] = arguments
         payload = json.dumps(msg).encode() + b"\n"
-        self._writer.write(payload)
-        await self._writer.drain()
-        return await self._read_response()
+        async with self._lock:
+            assert self._writer, "QMP not connected"
+            try:
+                async with asyncio.timeout(_REPLY_TIMEOUT):
+                    self._writer.write(payload)
+                    await self._writer.drain()
+                    return await self._read_response(command_id)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"QEMU did not answer {command} within {_REPLY_TIMEOUT:g}s"
+                ) from exc
 
-    async def _read_response(self) -> Dict:
-        """Read a single QMP JSON response, skipping async events."""
+    async def _read_response(self, command_id: Optional[str] = None) -> Dict:
+        """Read a single QMP JSON response, skipping async events and the
+        replies to other commands than ``command_id``."""
         assert self._reader
         while True:
             line = await self._reader.readline()
             if not line:
                 raise ConnectionError("QMP connection closed")
-            data = json.loads(line)
+            try:
+                data = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"Invalid QMP JSON response: {line!r}") from exc
             # Skip async events ({"event": ...}), return commands/greetings
-            if "event" not in data:
+            if "event" not in data and data.get("id", command_id) == command_id:
                 if "error" in data:
                     raise RuntimeError(f"QMP error: {data['error']}")
                 return data
@@ -183,32 +230,48 @@ class QMPTransport(Transport):
             f"Supported: {', '.join(sorted(_ACTION_DISPATCH.keys()))}"
         )
 
+    async def _screendump(self) -> bytes:
+        """The screen as a PPM file. Notes its size, which pointer events need."""
+        # A private directory of its own: a concurrent screenshot does not overwrite
+        # the file, and nothing is left when the transport is never closed.
+        with tempfile.TemporaryDirectory(prefix="cua-qmp-") as directory:
+            ppm_file = Path(directory) / "screen.ppm"
+            await self._execute("screendump", {"filename": str(ppm_file)})
+            # Give QEMU a moment to write the file
+            await asyncio.sleep(0.1)
+            if not ppm_file.exists():
+                raise RuntimeError(f"screendump failed — {ppm_file} not created")
+            ppm_data = ppm_file.read_bytes()
+        w, h = _ppm_dimensions(ppm_data)
+        if not w or not h:
+            raise RuntimeError("screendump failed: QEMU wrote no PPM image")
+        self._screen_w, self._screen_h = w, h
+        return ppm_data
+
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
         """Capture a screenshot via QMP screendump → PPM → PNG."""
-        ppm_path = str(self._tmpdir / "screen.ppm")
-        await self._execute("screendump", {"filename": ppm_path})
-        # Give QEMU a moment to write the file
-        await asyncio.sleep(0.1)
-        ppm_file = Path(ppm_path)
-        if not ppm_file.exists():
-            raise RuntimeError(f"screendump failed — {ppm_path} not created")
-        png_bytes = _ppm_to_png(ppm_file.read_bytes())
-        # Update screen dimensions from the PPM
-        w, h = _ppm_dimensions(ppm_file.read_bytes())
-        if w and h:
-            self._screen_w = w
-            self._screen_h = h
         from cua_sandbox.transport.base import convert_screenshot
 
-        return convert_screenshot(png_bytes, format, quality)
+        return convert_screenshot(_ppm_to_png(await self._screendump()), format, quality)
 
     async def get_screen_size(self) -> Dict[str, int]:
-        return {"width": self._screen_w, "height": self._screen_h}
+        w, h = _ppm_dimensions(await self._screendump())
+        return {"width": w, "height": h}
 
     async def get_environment(self) -> str:
         return self._environment
 
     # ── Mouse actions ─────────────────────────────────────────────────────
+
+    async def _position(self, x: int, y: int) -> List[Dict]:
+        """The events that put the pointer on the pixel (x, y)."""
+        if self._screen_w is None or self._screen_h is None:
+            await self._screendump()
+        assert self._screen_w is not None and self._screen_h is not None
+        return [
+            {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
+            {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
+        ]
 
     async def _mouse_move(self, x: int, y: int, **_: Any) -> None:
         """Move the mouse to absolute coordinates via input-send-event."""
@@ -216,26 +279,24 @@ class QMPTransport(Transport):
             "input-send-event",
             {
                 "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
+                    *await self._position(x, y),
                 ]
             },
         )
 
     async def _mouse_click(self, x: int, y: int, button: str = "left", **_: Any) -> None:
-        """Move to (x,y) then press+release a mouse button."""
-        btn = _BTN_MAP.get(button, 0)
-        await self._execute(
-            "input-send-event",
-            {
-                "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
-                    {"type": "btn", "data": {"down": True, "button": _qmp_btn(btn)}},
-                    {"type": "btn", "data": {"down": False, "button": _qmp_btn(btn)}},
-                ]
-            },
-        )
+        """Move to (x,y) then press+release a mouse button.
+
+        Two commands: the mouse reports its buttons to the guest once per command,
+        so a press that is released in the same one never happened for the guest.
+        """
+        try:
+            await self._mouse_down(x, y, button)
+            await self._mouse_up(x, y, button)
+        except (asyncio.CancelledError, TimeoutError):
+            # QEMU may have the press already, or run it later.
+            await self._release_button(x, y, button)
+            raise
 
     async def _mouse_double_click(self, x: int, y: int, **_: Any) -> None:
         await self._mouse_click(x, y, "left")
@@ -246,27 +307,25 @@ class QMPTransport(Transport):
         await self._mouse_click(x, y, "right")
 
     async def _mouse_down(self, x: int, y: int, button: str = "left", **_: Any) -> None:
-        btn = _BTN_MAP.get(button, 0)
+        btn = _qmp_btn(button)
         await self._execute(
             "input-send-event",
             {
                 "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
-                    {"type": "btn", "data": {"down": True, "button": _qmp_btn(btn)}},
+                    *await self._position(x, y),
+                    {"type": "btn", "data": {"down": True, "button": btn}},
                 ]
             },
         )
 
     async def _mouse_up(self, x: int, y: int, button: str = "left", **_: Any) -> None:
-        btn = _BTN_MAP.get(button, 0)
+        btn = _qmp_btn(button)
         await self._execute(
             "input-send-event",
             {
                 "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
-                    {"type": "btn", "data": {"down": False, "button": _qmp_btn(btn)}},
+                    *await self._position(x, y),
+                    {"type": "btn", "data": {"down": False, "button": btn}},
                 ]
             },
         )
@@ -274,17 +333,13 @@ class QMPTransport(Transport):
     async def _mouse_scroll(
         self, x: int, y: int, scroll_x: int = 0, scroll_y: int = 3, **_: Any
     ) -> None:
-        """Scroll via button 4/5 (up/down) presses."""
+        """Scroll by pressing the wheel buttons, once per notch: positive
+        ``scroll_y`` is up, positive ``scroll_x`` is right."""
         # Move to position first
         await self._mouse_move(x, y)
-        # QMP wheel: positive scroll_y = scroll up (button 4), negative = down (button 5)
-        if scroll_y > 0:
-            btn_name = "wheel-up"
-        elif scroll_y < 0:
-            btn_name = "wheel-down"
-        else:
-            return
-        for _ in range(abs(scroll_y)):
+        presses = ["wheel-up" if scroll_y > 0 else "wheel-down"] * _notches(scroll_y)
+        presses += ["wheel-right" if scroll_x > 0 else "wheel-left"] * _notches(scroll_x)
+        for btn_name in presses:
             await self._execute(
                 "input-send-event",
                 {
@@ -296,30 +351,72 @@ class QMPTransport(Transport):
             )
 
     async def _drag(
-        self, start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left", **_: Any
+        self,
+        path: Optional[Sequence[Sequence[int | float]]] = None,
+        start_x: Optional[int | float] = None,
+        start_y: Optional[int | float] = None,
+        end_x: Optional[int | float] = None,
+        end_y: Optional[int | float] = None,
+        button: str = "left",
+        **_: Any,
     ) -> None:
-        await self._mouse_down(start_x, start_y, button)
-        await asyncio.sleep(0.05)
-        # Interpolate a few intermediate points for smoother drag
-        steps = 10
-        for i in range(1, steps + 1):
-            ix = start_x + (end_x - start_x) * i // steps
-            iy = start_y + (end_y - start_y) * i // steps
-            await self._mouse_move(ix, iy)
-            await asyncio.sleep(0.01)
-        await self._mouse_up(end_x, end_y, button)
+        """Press at the first point, move through each segment, and release at the last.
+
+        Accepts ``path`` (the sequence of ``(x, y)`` waypoints sent by ``Mouse.drag``)
+        or legacy ``start_x``/``start_y``/``end_x``/``end_y`` coordinates when ``path``
+        is omitted.
+        """
+        points = _normalize_drag_path(path, start_x, start_y, end_x, end_y)
+        sx, sy = points[0]
+        ex, ey = points[-1]
+        try:
+            await self._mouse_down(sx, sy, button)
+        except (asyncio.CancelledError, TimeoutError):
+            # QEMU may have the command already, or run it later.
+            await self._release_button(sx, sy, button)
+            raise
+        last_x, last_y = sx, sy
+        try:
+            await asyncio.sleep(0.05)
+            # Interpolate a few intermediate points per segment for smoother drag
+            steps = 10
+            for (x0, y0), (x1, y1) in zip(points, points[1:]):
+                for i in range(1, steps + 1):
+                    ix = x0 + (x1 - x0) * i // steps
+                    iy = y0 + (y1 - y0) * i // steps
+                    await self._mouse_move(ix, iy)
+                    last_x, last_y = ix, iy
+                    await asyncio.sleep(0.01)
+        except BaseException:
+            await self._release_button(last_x, last_y, button)
+            raise
+        await self._mouse_up(ex, ey, button)
+
+    async def _release_button(self, x: int, y: int, button: str) -> None:
+        """Release the button of a click or drag that failed."""
+        try:
+            await self._mouse_up(x, y, button)
+        except Exception:
+            logger.debug("QMP: best-effort mouse_up during cleanup failed", exc_info=True)
 
     # ── Keyboard actions ──────────────────────────────────────────────────
 
     async def _type_text(self, text: str, **_: Any) -> None:
-        """Type text character by character via send-key."""
+        """Type text character by character via send-key, on a US keyboard.
+
+        Raises ``ValueError``, and types nothing, when a character has no key there.
+        """
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        unmapped = sum(ch not in _TEXT_KEYS for ch in text)
+        if unmapped:
+            raise ValueError(
+                f"{unmapped} character(s) of the text are not on a US keyboard, "
+                "the only one QMP can type on"
+            )
         for ch in text:
-            qcode = _KEY_MAP.get(ch.lower())
-            if qcode is None:
-                logger.warning(f"QMP: unmapped character {ch!r}, skipping")
-                continue
+            qcode, shift = _TEXT_KEYS[ch]
             keys: List[Dict] = []
-            if ch.isupper() or ch in '~!@#$%^&*()_+{}|:"<>?':
+            if shift:
                 keys.append({"type": "qcode", "data": "shift"})
             keys.append({"type": "qcode", "data": qcode})
             await self._execute("send-key", {"keys": keys, "hold-time": 50})
@@ -467,11 +564,73 @@ def _ppm_to_png(ppm_data: bytes) -> bytes:
 # ── Helpers ───────────────────────────────────────────────────────────────
 
 
-def _abs_coord(pixel: int, screen_max: int) -> int:
+def _coerce_coord(value: Any, label: str) -> int:
+    """Validate and coerce a numeric drag coordinate to an int."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Invalid drag {label}: expected a finite number, got {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Invalid drag {label}: expected a finite number, got {value!r}")
+    return int(round(value))
+
+
+def _normalize_drag_path(
+    path: Optional[Sequence[Sequence[int | float]]],
+    start_x: Optional[int | float],
+    start_y: Optional[int | float],
+    end_x: Optional[int | float],
+    end_y: Optional[int | float],
+) -> List[Tuple[int, int]]:
+    """Validate and normalize drag waypoints into integer ``(x, y)`` pairs."""
+    legacy = (start_x, start_y, end_x, end_y)
+    if path is None:
+        if any(v is None for v in legacy):
+            raise ValueError("drag requires 'path' or all four of start_x, start_y, end_x, end_y")
+        return [
+            (_coerce_coord(start_x, "start_x"), _coerce_coord(start_y, "start_y")),
+            (_coerce_coord(end_x, "end_x"), _coerce_coord(end_y, "end_y")),
+        ]
+    if any(v is not None for v in legacy):
+        raise ValueError(
+            "drag cannot mix 'path' with legacy start_x/start_y/end_x/end_y coordinates"
+        )
+    if not isinstance(path, Sequence) or isinstance(path, (str, bytes, bytearray)):
+        raise ValueError(
+            f"Invalid drag path: expected a sequence of (x, y) points, got {type(path).__name__}"
+        )
+    if len(path) < 2:
+        raise ValueError("drag requires at least 2 points in 'path'")
+    points: List[Tuple[int, int]] = []
+    for idx, point in enumerate(path):
+        if (
+            not isinstance(point, Sequence)
+            or isinstance(point, (str, bytes, bytearray))
+            or len(point) != 2
+        ):
+            raise ValueError(
+                f"Invalid drag point at index {idx}: expected a 2-element (x, y) sequence, "
+                f"got {point!r}"
+            )
+        points.append(
+            (
+                _coerce_coord(point[0], f"path[{idx}][0]"),
+                _coerce_coord(point[1], f"path[{idx}][1]"),
+            )
+        )
+    return points
+
+
+def _abs_coord(pixel: int | float, screen_max: int) -> int:
     """Convert pixel coordinate to QMP absolute input value (0–32767)."""
-    return max(0, min(32767, pixel * 32767 // max(screen_max, 1)))
+    return max(0, min(32767, int(pixel * 32767 // max(screen_max, 1))))
 
 
-def _qmp_btn(idx: int) -> str:
-    """Map button index to QMP button name."""
-    return {0: "left", 1: "middle", 2: "right"}.get(idx, "left")
+def _qmp_btn(button: str) -> str:
+    """``button``, or ``ValueError`` when the mouse has none of that name."""
+    if button not in _BUTTONS:
+        raise ValueError(f"Unknown mouse button {button!r}: use one of {', '.join(_BUTTONS)}")
+    return button
+
+
+def _notches(amount: int | float) -> int:
+    """How often the wheel turns for a scroll of ``amount``: at least once unless it is 0."""
+    return max(1, round(abs(amount))) if amount else 0

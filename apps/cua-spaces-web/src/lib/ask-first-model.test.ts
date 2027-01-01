@@ -124,6 +124,15 @@ describe("the reasoning level of a pick", () => {
     expect(s.effort).toBe("low");
     expect(pickOf(s).effort).toBe("low");
   });
+  it("survives a page reload (round-trips through localStorage)", () => {
+    const v = view([sonnet]);
+    const s = resolveAgent(v, { harness: "claude-code", env: "CLAUDE_CODE_OAUTH_TOKEN", effort: "max" })!;
+    rememberAgent(pickOf(s));
+    resetPickedAgent();
+    const restored = pickedAgent()!;
+    expect(restored.effort).toBe("max");
+    expect(resolveAgent(v, restored)!.effort).toBe("max");
+  });
   it("is none for a model without levels", () => {
     expect(resolveAgent(view([claude]), { harness: "claude-code", env: "CLAUDE_CODE_OAUTH_TOKEN", effort: "low" })!.effort).toBeNull();
   });

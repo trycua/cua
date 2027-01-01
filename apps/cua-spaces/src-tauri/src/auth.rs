@@ -78,20 +78,31 @@ impl SessionHandle {
         Ok(pending)
     }
 
-    /// Stores freshly issued credentials; returns the display identity.
-    pub async fn install(&self, c: Credentials) -> Result<Option<String>, String> {
-        self.session
-            .install(c)
+    /// Who the store says is signed in now: another cua client may have
+    /// signed in or out. An error means the store cannot be read (a locked
+    /// keychain), which says nothing about either.
+    pub async fn stored(self: &Arc<Self>) -> Result<Option<cua_auth::Identity>, String> {
+        let handle = self.clone();
+        tokio::task::spawn_blocking(move || handle.session.credentials())
             .await
-            .map(|i| i.display())
+            .map_err(|e| e.to_string())?
+            .map(|c| c.map(|c| c.identity()))
             .map_err(|e| e.to_string())
     }
 
-    /// Signs out (revokes best effort) everywhere.
-    pub async fn clear(&self) {
-        if let Err(e) = self.session.logout().await {
-            tracing::warn!("sign-out: {e}");
-        }
+    /// Stores freshly issued credentials; returns the display identity.
+    pub async fn install(&self, c: Credentials) -> cua_auth::Result<Option<String>> {
+        self.session.install(c).await.map(|i| i.display())
+    }
+
+    /// Signs out everywhere (the revocation is best effort). An error means
+    /// the session may still be stored: the user is not signed out.
+    pub async fn clear(&self) -> Result<(), String> {
+        self.session
+            .logout()
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// The current access token, refreshed when it expires or `force`d.
@@ -130,7 +141,7 @@ mod tests {
             store.clone(),
         );
         assert!(again, "another handle (the CLI) sees the same session");
-        h.clear().await;
+        h.clear().await.unwrap();
         assert!(store.load().unwrap().is_none());
     }
 }

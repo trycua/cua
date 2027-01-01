@@ -31,7 +31,10 @@ sudo_run ditto "$mnt/Google Chrome.app" "/Applications/Google Chrome.app"
 sudo_run xattr -dr com.apple.quarantine "/Applications/Google Chrome.app" 2>/dev/null || true
 # Google's signature (team EQHXZ8M8AV), on top of the pinned checksum.
 codesign --verify --deep "/Applications/Google Chrome.app"
-codesign -dv "/Applications/Google Chrome.app" 2>&1 | grep -qx 'TeamIdentifier=EQHXZ8M8AV' ||
+# Read whole before the match: grep -q ends a pipe early, and pipefail then
+# reports the writer's SIGPIPE as "not signed".
+signature="$(codesign -dv "/Applications/Google Chrome.app" 2>&1)"
+grep -qx 'TeamIdentifier=EQHXZ8M8AV' <<<"$signature" ||
     { echo "Google Chrome.app is not signed by Google" >&2; exit 1; }
 got="$(defaults read "/Applications/Google Chrome.app/Contents/Info" CFBundleShortVersionString)"
 [ "$got" = "$CHROME_VERSION" ] || { echo "Chrome is $got, not $CHROME_VERSION" >&2; exit 1; }

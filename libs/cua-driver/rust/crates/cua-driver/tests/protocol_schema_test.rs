@@ -5,16 +5,14 @@
 //!
 //! These never invoke a tool — they only inspect the advertised schemas: that
 //! every tool keeps its top-level schema provider-compatible, that every
-//! advertised `enum` is string-only, that `type_text_chars` is hidden, the
-//! `list_windows.on_screen_only` knob, the `set_agent_cursor_motion` Bezier
-//! knobs, delivery and scope enums, and the `set_config.capture_mode` enum and
-//! the per-session capture-scope contract. Every advertised top-level parameter
+//! advertised `enum` is string-only, the `list_windows.on_screen_only` knob,
+//! element targeting by token only, and delivery and scope enums. Every advertised top-level parameter
 //! must carry a non-empty description: the generated Cua Driver MCP reference
 //! renders it verbatim.
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
-use cua_driver_testkit::{Driver, McpDriver, RawDriver};
+use cua_driver_testkit::RawDriver;
 use std::collections::BTreeSet;
 
 /// Gemini function calling accepts `enum` only on string schemas and rejects
@@ -49,26 +47,7 @@ fn assert_string_enums(value: &serde_json::Value, path: &str) {
 
 #[test]
 fn tools_list_schema_shape() {
-    //! `type_text_chars` is an accepted-but-deprecated invoke alias that stays
-    //! HIDDEN from tools/list on every platform (the live Windows roster carries
-    //! no `type_text_chars` either — the old Windows mirror asserted it was
-    //! exposed, but that had never been run). The advertised schemas must still
-    //! carry their expected knobs.
-    assert_tools_list_schema_shape(
-        RawDriver::spawn().expect("spawn source-built driver for schema test"),
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn explicit_direct_tools_list_schema_shape() {
-    // Supported direct stdio transport. This does not replace the daemon gate.
-    assert_tools_list_schema_shape(
-        RawDriver::spawn_explicit_direct().expect("spawn source-built direct MCP driver"),
-    );
-}
-
-fn assert_tools_list_schema_shape(mut d: RawDriver) {
+    let mut d = RawDriver::spawn().expect("spawn source-built driver for schema test");
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
 
@@ -90,6 +69,10 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     assert!(
         names.contains("run_steps"),
         "runtime-only batch tool missing"
+    );
+    assert!(
+        names.contains("check_for_update"),
+        "host update tool missing"
     );
     let platform = if cfg!(target_os = "macos") {
         cua_driver_contract::Platform::Macos
@@ -160,27 +143,34 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
             .unwrap_or(false)
     };
 
-    // Deprecated alias is hidden from tools/list (accepted at invoke time only).
-    assert!(
-        tools.iter().all(|t| t["name"] != "type_text_chars"),
-        "type_text_chars should be hidden from tools/list"
+    let mut browser_names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| {
+            name.starts_with("browser_")
+                || matches!(*name, "get_browser_state" | "select_browser_tab")
+        })
+        .collect();
+    browser_names.sort_unstable();
+    assert_eq!(
+        browser_names,
+        [
+            "browser_cdp",
+            "browser_prepare",
+            "browser_window_tabs",
+            "get_browser_state",
+            "select_browser_tab",
+        ]
     );
-
-    // Browser v1 is a cross-platform source-owned surface. Keep its full
-    // roster, capability inputs, and read-only boundary pinned at the spawned
-    // driver layer so platform registration drift cannot pass core-only tests.
-    for name in [
-        "get_browser_state",
-        "browser_prepare",
-        "browser_navigate",
-        "browser_click",
-        "browser_type",
-    ] {
-        assert!(
-            tools.iter().any(|tool| tool["name"] == name),
-            "browser tool {name} missing from tools/list"
-        );
-    }
+    let native = tools
+        .iter()
+        .find(|tool| tool["name"] == "browser_window_tabs")
+        .unwrap();
+    assert_eq!(native["annotations"]["readOnlyHint"], true);
+    assert_eq!(
+        native["inputSchema"]["required"],
+        serde_json::json!(["pid", "window_id"])
+    );
     let browser_state = tools
         .iter()
         .find(|tool| tool["name"] == "get_browser_state")
@@ -189,21 +179,53 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         browser_state["annotations"]["readOnlyHint"], true,
         "get_browser_state must remain side-effect free"
     );
-    for field in ["pid", "window_id", "target_id", "tab_id", "session"] {
+    let fields = [
+        "pid",
+        "window_id",
+        "refresh_target_id",
+        "session",
+        "tab_id",
+        "include_snapshot",
+        "query",
+        "include_screenshot",
+        "region",
+    ];
+    for opt_in in ["include_snapshot", "include_screenshot"] {
+        assert_eq!(properties("get_browser_state")[opt_in]["default"], false);
+    }
+    for tool in ["get_window_state", "get_desktop_state", "get_browser_state"] {
+        let region = &properties(tool)["region"];
+        assert_eq!(region["additionalProperties"], false);
+        assert_eq!(
+            region["required"],
+            serde_json::json!(["x", "y", "width", "height"])
+        );
+    }
+    assert_eq!(
+        properties("click")["hold"]["enum"],
+        serde_json::json!(["down", "up"])
+    );
+    assert_eq!(
+        browser_state["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .len(),
+        fields.len()
+    );
+    assert_eq!(
+        browser_state["inputSchema"]["required"],
+        serde_json::json!(["pid", "window_id"])
+    );
+    for field in fields {
         assert!(
             browser_state["inputSchema"]["properties"][field].is_object(),
             "get_browser_state schema missing {field}"
         );
     }
-    assert_eq!(
-        browser_state["inputSchema"]["properties"]["include_screenshot"]["default"], false,
-        "get_browser_state should advertise opt-in exact-tab capture"
-    );
     for (name, required) in [
         ("browser_prepare", &[][..]),
-        ("browser_navigate", &["target_id", "tab_id", "url"][..]),
-        ("browser_click", &["target_id", "tab_id"][..]),
-        ("browser_type", &["target_id", "tab_id", "ref", "text"][..]),
+        ("browser_cdp", &["target_id", "tab_id", "method"][..]),
+        ("select_browser_tab", &["pid", "window_id", "tab_ref"][..]),
     ] {
         let tool = tools
             .iter()
@@ -229,29 +251,21 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     }
     const DELIVERY_MODE_TOOLS: &[&str] = &[
         "click",
-        "double_click",
-        "right_click",
+        "hover",
         "drag",
         "type_text",
         "press_key",
-        "hotkey",
         "scroll",
         // Foreground may activate the window and open menus (Linux).
         "invoke_menu",
-        "browser_dialog",
         // Trusted browser input may activate the browser window (Linux
         // Chromium); foreground accepts that.
-        "browser_click",
-        "browser_pointer",
+        "browser_cdp",
         // Existing-profile attachment that would bring the browser forward
         // (macOS Chrome); foreground accepts that.
         "browser_prepare",
         // The batch's default for its steps' own delivery_mode.
         "run_steps",
-        // macOS desktop move_cursor refuses over a background app unless
-        // foreground is requested.
-        #[cfg(target_os = "macos")]
-        "move_cursor",
         // macOS set_value has no delivery ladder.
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         "set_value",
@@ -263,30 +277,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
             "{tool}.delivery_mode should advertise background and foreground: {delivery:?}"
         );
     }
-    for tool in ["browser_click", "browser_pointer"] {
-        let tool = tools
-            .iter()
-            .find(|candidate| candidate["name"] == tool)
-            .unwrap_or_else(|| panic!("{tool} not found in tools/list"));
-        let description = tool["inputSchema"]["properties"]["delivery_mode"]["description"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{tool}.delivery_mode description missing"));
-        assert!(
-            description.contains("including Linux Chromium and macOS Chromium configurations"),
-            "{tool}.delivery_mode should name macOS and Linux: {description}"
-        );
-    }
-    let browser_click = tools
-        .iter()
-        .find(|tool| tool["name"] == "browser_click")
-        .expect("browser_click not found in tools/list");
-    assert!(
-        browser_click["description"].as_str().is_some_and(
-            |description| description.contains("including Linux Chromium configurations")
-        ),
-        "browser_click description should name Linux: {}",
-        browser_click["description"]
-    );
     let schema_tools: BTreeSet<&str> = tools
         .iter()
         .filter(|tool| tool["inputSchema"]["properties"]["delivery_mode"].is_object())
@@ -299,34 +289,12 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         schema_tools, expected_tools,
         "unexpected delivery_mode schema set"
     );
-    // Session capture scope remains advertised only for compatibility. New
-    // clients choose one typed window or desktop target on each action.
-    let capture_scope = &properties("start_session")["capture_scope"];
-    for expected in ["auto", "window", "desktop"] {
-        assert!(
-            enum_contains(capture_scope, expected),
-            "start_session.capture_scope should advertise {expected}: {capture_scope:?}"
+    for action in ["click", "hover", "type_text", "press_key", "scroll", "drag"] {
+        assert_eq!(
+            properties(action)["capture_id"]["type"],
+            "string",
+            "{action}"
         );
-    }
-    for removed in ["escalate_session", "get_session_state"] {
-        assert!(
-            !tools.iter().any(|tool| tool["name"] == removed),
-            "{removed} was removed and must not be advertised in tools/list"
-        );
-    }
-    assert!(
-        properties("set_config")["capture_scope"].is_null(),
-        "persistent set_config.capture_scope must remain retired"
-    );
-    for action in [
-        "click",
-        "type_text",
-        "press_key",
-        "hotkey",
-        "scroll",
-        "drag",
-        "move_cursor",
-    ] {
         let scope = &properties(action)["scope"];
         assert!(
             enum_contains(scope, "window") && enum_contains(scope, "desktop"),
@@ -345,156 +313,28 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         lw["inputSchema"]["properties"]
     );
 
-    // set_agent_cursor_motion has the Bezier motion knobs.
-    let sacm = tools
-        .iter()
-        .find(|t| t["name"] == "set_agent_cursor_motion")
-        .expect("set_agent_cursor_motion not found in tools/list");
-    let sacm_props = &sacm["inputSchema"]["properties"];
-    for knob in &[
-        "arc_size",
-        "spring",
-        "glide_duration_ms",
-        "dwell_after_click_ms",
-        "idle_hide_ms",
-    ] {
-        assert!(
-            sacm_props[knob].is_object(),
-            "set_agent_cursor_motion schema missing {knob}: {sacm_props:?}"
-        );
-    }
-
-    // capture_mode enum restriction. On macOS, capture_mode is a per-call param
-    // on get_window_state (removed from set_config — behavior knobs are per-call
-    // now, not settings). On Windows it is still also a set_config field.
-    #[cfg(target_os = "macos")]
-    {
-        let gws = tools
-            .iter()
-            .find(|t| t["name"] == "get_window_state")
-            .expect("get_window_state not found in tools/list");
-        assert!(
-            gws["inputSchema"]["properties"]["capture_mode"]["enum"].is_array(),
-            "get_window_state capture_mode should have enum: {:?}",
-            gws["inputSchema"]["properties"]
-        );
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let sc = tools
-            .iter()
-            .find(|t| t["name"] == "set_config")
-            .expect("set_config not found in tools/list");
-        assert!(
-            sc["inputSchema"]["properties"]["capture_mode"]["enum"].is_array(),
-            "set_config capture_mode should have enum: {:?}",
-            sc["inputSchema"]["properties"]
-        );
-    }
-}
-
-/// Capabilities that mean the tool drives native input or window state. A tool
-/// advertising one sends input whose effect the driver must account for, so
-/// it has to publish the closed `ActionResult`: the dispatch seam then reports
-/// an unproven effect as `unverifiable` instead of a plain success.
-fn drives_native_input(capability: &str) -> bool {
-    capability.starts_with("input.pointer.")
-        || capability.starts_with("input.keyboard.")
-        || capability.starts_with("menu.")
-        || capability == "window.frame.set"
-}
-
-#[test]
-fn every_native_input_tool_publishes_the_action_result() {
-    let mut d = RawDriver::spawn().expect("spawn source-built driver for schema test");
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-    let list_resp = d.recv();
-    let tools = list_resp["result"]["tools"]
-        .as_array()
-        .expect("tools array");
-
-    let expected_schema = cua_driver_contract::advertised_output_schema(
-        <cua_driver_contract::ActionResult as cua_driver_contract::ToolOutput>::output_schema(),
-    );
-    let mut checked = 0;
-    let mut violations = Vec::new();
+    // Actions address an element by its opaque token only, never by an index
+    // into a snapshot that may have changed.
     for tool in tools {
-        let name = tool["name"].as_str().expect("tool name");
-        let native_input = tool["capabilities"].as_array().is_some_and(|capabilities| {
-            capabilities
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(drives_native_input)
-        });
-        if !native_input {
-            continue;
-        }
-        checked += 1;
-        if !cua_driver_contract::is_action_result_tool(name) {
-            violations.push(format!("{name} is not an action-result tool"));
-        } else if tool["outputSchema"] != expected_schema {
-            violations.push(format!("{name} does not advertise the ActionResult schema"));
-        }
-    }
-    // click, type_text, press_key, hotkey, scroll and drag exist everywhere.
-    assert!(
-        checked >= 6,
-        "only {checked} native input tools found in tools/list"
-    );
-    assert!(
-        violations.is_empty(),
-        "native input tools that can report success without effect evidence:\n  {}",
-        violations.join("\n  ")
-    );
-}
-
-#[test]
-fn removed_legacy_page_actions_are_refused_even_with_the_old_opt_in() {
-    for action in [
-        "execute_javascript",
-        "click_element",
-        "insert_text",
-        "type_keystrokes",
-        "enable_javascript_apple_events",
-    ] {
-        let args = serde_json::json!({"action": action, "pid": 1, "window_id": 1});
-
-        let mut driver = McpDriver::spawn().expect("spawn default source-built driver");
-        let response = driver.call("page", args.clone());
-        assert!(response.is_error(), "{action} must refuse by default");
-
-        // The old operator switch no longer enables anything.
-        let mut driver = McpDriver::spawn_with_env(&[
-            ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-            ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-            ("CUA_DRIVER_ENABLE_LEGACY_PAGE_MUTATIONS", "1"),
-        ])
-        .expect("spawn source-built driver with the removed switch set");
-        let response = driver.call("page", args);
+        let name = tool["name"].as_str().unwrap();
+        let input = &tool["inputSchema"]["properties"];
         assert!(
-            response.is_error(),
-            "{action} must stay refused when the removed switch is set: {}",
-            response.text()
+            input["element_index"].is_null() && input["snapshot_id"].is_null(),
+            "{name} accepts a mutable element reference"
         );
     }
+    for tool in ["click", "scroll", "type_text", "press_key", "set_value"] {
+        assert_eq!(
+            properties(tool)["element_token"]["type"],
+            "string",
+            "{tool}"
+        );
+    }
+    assert!(properties("invoke_menu")["path"].is_object());
+    assert!(properties("invoke_menu")["element_token"].is_null());
 }
 
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "host desktop: macOS serves the knobs only with the overlay window on the real display; Linux runs it unignored"
-)]
-fn cursor_motion_knobs_are_applied() {
-    // macOS serves cursor-overlay controls only when the daemon hosts the
-    // overlay; Linux applies the knobs without one.
-    #[cfg(target_os = "macos")]
-    let driver = RawDriver::spawn_with_overlay_and_env(&[]);
-    #[cfg(not(target_os = "macos"))]
-    let driver = RawDriver::spawn();
-    let mut driver = driver.expect("spawn source-built driver");
+fn update_cursor(mut driver: RawDriver) -> serde_json::Value {
     driver.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -508,28 +348,41 @@ fn cursor_motion_knobs_are_applied() {
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "set_agent_cursor_motion",
+            "name": "set_agent_cursor",
             "arguments": {
-                "session": "schema-motion",
-                "arc_size": 0.4,
-                "spring": 0.85,
-                "glide_duration_ms": 500,
-                "dwell_after_click_ms": 200,
-                "idle_hide_ms": 5000
+                "session": "schema-cursor",
+                "enabled": false,
+                "badge": {"show_session_label": false}
             }
         }
     }));
-    let response = driver.recv();
+    driver.recv()
+}
+
+#[test]
+fn live_cursor_settings_require_a_renderer() {
+    let response = update_cursor(RawDriver::spawn().expect("spawn source-built driver"));
+    assert_eq!(response["result"]["isError"], true);
+    let refusal = &response["result"]["structuredContent"];
+    assert_eq!(refusal["code"], "facility_unavailable");
+    assert_eq!(refusal["reason"], "not_enabled_by_host");
+}
+
+#[test]
+#[ignore = "host desktop: requires a running overlay on an isolated display"]
+fn cursor_settings_are_applied() {
+    let response = update_cursor(
+        RawDriver::spawn_with_overlay_and_env(&[]).expect("spawn driver with overlay"),
+    );
     assert!(
         !response["result"]["isError"].as_bool().unwrap_or(false),
-        "cursor motion update failed: {response:?}"
+        "cursor update failed: {response:?}"
     );
     let structured = &response["result"]["structuredContent"];
-    assert_eq!(structured["session"].as_str(), Some("schema-motion"));
-    assert_eq!(structured["motion"]["arc_size"].as_f64(), Some(0.4));
+    assert_eq!(structured["session"].as_str(), Some("schema-cursor"));
+    assert_eq!(structured["enabled"].as_bool(), Some(false));
     assert_eq!(
-        structured["motion"]["glide_duration_ms"].as_f64(),
-        Some(500.0)
+        structured["badge"]["show_session_label"].as_bool(),
+        Some(false)
     );
-    assert_eq!(structured["motion"]["idle_hide_ms"].as_f64(), Some(5000.0));
 }

@@ -1,44 +1,38 @@
 //! The Linux half of the init (see the crate docs).
 
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::io::{BufReader, Read, Write};
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use base64::Engine as _;
+use cua_microvm_init::children::{Children, deadline, exit_code};
 use cua_microvm_init::{
-    BootConfig, Exec, ExecFrame, Identity, PORT, Reply, Request, TOKEN_FILE, group_lookup,
-    passwd_lookup, split_user, table_listens,
+    BootConfig, Exec, ExecFrame, Identity, MAX_AUTH, MAX_REQUEST, PORT, Reply, Request, TOKEN_FILE,
+    group_lookup, has_symlink_parent, is_host_peer, kernel_gateway, merge_env, passwd_lookup,
+    read_line, resolve_xattr_path, split_user, table_listens,
 };
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// Exit statuses collected by the reaper, by pid.
-struct Reaped {
-    statuses: Mutex<HashMap<i32, i32>>,
-    changed: Condvar,
-}
-
-static REAPED: OnceLock<Reaped> = OnceLock::new();
 /// The workload's pid (0 until booted).
 static WORKLOAD: AtomicI32 = AtomicI32::new(0);
-/// Set by SIGINT (Ctrl-Alt-Del) and SIGTERM: shut down.
-static STOP: AtomicBool = AtomicBool::new(false);
 /// The workload's environment, also the base of `exec` requests.
 static ENV: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
 
-fn reaped() -> &'static Reaped {
-    REAPED.get_or_init(|| Reaped {
-        statuses: Mutex::new(HashMap::new()),
-        changed: Condvar::new(),
-    })
+/// How long a client has to send (each part of) its request.
+const REQUEST_TIME: Duration = Duration::from_secs(30);
+
+fn children() -> &'static Children {
+    static CHILDREN: OnceLock<Children> = OnceLock::new();
+    CHILDREN.get_or_init(Children::default)
 }
 
 fn env_store() -> &'static Mutex<Vec<(String, String)>> {
@@ -46,7 +40,9 @@ fn env_store() -> &'static Mutex<Vec<(String, String)>> {
 }
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("cua-init: {}", msg.as_ref());
+    // Not `eprintln!`: it panics when the console cannot be written, and a
+    // panic of PID 1's main thread is a kernel panic.
+    let _ = writeln!(std::io::stderr(), "cua-init: {}", msg.as_ref());
 }
 
 fn cstr(s: &str) -> CString {
@@ -176,10 +172,22 @@ fn apply_xattrs(root: &str) {
         Ok(e) => e,
         Err(e) => return log(format!("{list}: {e}")),
     };
+    let root_path = Path::new(root);
     for x in &entries {
+        let Some(resolved) = resolve_xattr_path(root, &x.path) else {
+            log(format!("xattr {} on {:?}: rejected path", x.name, x.path));
+            continue;
+        };
+        if has_symlink_parent(root_path, &resolved) {
+            log(format!(
+                "xattr {} on {:?}: rejected symlink parent",
+                x.name, x.path
+            ));
+            continue;
+        }
         let (Ok(value), Ok(path), Ok(name)) = (
             B64.decode(&x.value),
-            CString::new(format!("{root}/{}", x.path)),
+            CString::new(resolved.as_os_str().as_encoded_bytes()),
             CString::new(x.name.as_str()),
         ) else {
             continue;
@@ -211,7 +219,6 @@ fn apply_xattrs(root: &str) {
 /// sparse file. Nothing to do when it already fills the device. The
 /// filesystem grows in the background.
 fn grow_scratch(dev: &str, mnt: &str) {
-    use std::os::fd::AsRawFd;
     let size = || -> std::io::Result<(u64, u64, u64)> {
         let mut f = File::open(dev)?;
         let mut bytes: u64 = 0;
@@ -360,6 +367,9 @@ fn set_hostname(name: &str) {
 }
 
 fn apply_identity(id: &Identity) -> Result<(), String> {
+    // One at a time: two would write the same files.
+    static APPLYING: Mutex<()> = Mutex::new(());
+    let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(n) = &id.unix_nanos {
         let tv = libc::timeval {
             tv_sec: (*n / 1_000_000_000) as _,
@@ -401,10 +411,7 @@ fn apply_identity(id: &Identity) -> Result<(), String> {
     }
     if !id.env.is_empty() {
         let mut env = env_store().lock().unwrap_or_else(|e| e.into_inner());
-        for (k, v) in &id.env {
-            env.retain(|(key, _)| key != k);
-            env.push((k.clone(), v.clone()));
-        }
+        merge_env(&mut env, &id.env);
     }
     Ok(())
 }
@@ -449,7 +456,6 @@ fn add_entropy(bytes: &[u8]) {
     // _IO('R', 0x07)
     const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open("/dev/random") {
-        use std::os::fd::AsRawFd;
         unsafe {
             if libc::ioctl(f.as_raw_fd(), RNDADDENTROPY as _, &info) != 0 {
                 log(format!(
@@ -539,6 +545,9 @@ fn apply_user(cmd: &mut Command, spec: Option<&str>) -> Result<Option<String>, S
 }
 
 fn boot(cfg: &BootConfig) -> Result<(), String> {
+    // One at a time: two must not both find no workload and start one.
+    static BOOTING: Mutex<()> = Mutex::new(());
+    let _one = BOOTING.lock().unwrap_or_else(|e| e.into_inner());
     if WORKLOAD.load(Ordering::SeqCst) != 0 {
         return Err("the workload is already running".into());
     }
@@ -551,7 +560,7 @@ fn boot(cfg: &BootConfig) -> Result<(), String> {
         .ok_or_else(|| "the image has no command (ENTRYPOINT/CMD)".to_string())?;
     {
         let mut env = env_store().lock().unwrap_or_else(|e| e.into_inner());
-        *env = cfg.env.clone();
+        *env = cfg.exec_env();
     }
     // Await-token-file mode: an empty token file from the start, so
     // cua-spacesd follows this file (not the token-sync copy) and sees the
@@ -587,64 +596,16 @@ fn boot(cfg: &BootConfig) -> Result<(), String> {
             .filter(|w| !w.is_empty())
             .unwrap_or("/"),
     );
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            // PID 1 ignores nothing for its children: restore defaults.
-            for s in [libc::SIGINT, libc::SIGTERM, libc::SIGCHLD, libc::SIGPIPE] {
-                libc::signal(s, libc::SIG_DFL);
-            }
-            Ok(())
-        });
-    }
-    let child = cmd
-        .stdin(Stdio::null())
-        .spawn()
+    // The reaper owns the exit status, and must know the workload when it
+    // reaps it, however soon it exits.
+    let child = children()
+        .spawn(cmd.stdin(Stdio::null()), |pid| {
+            WORKLOAD.store(pid, Ordering::SeqCst);
+        })
         .map_err(|e| format!("start {prog}: {e}"))?;
-    WORKLOAD.store(child.id() as i32, Ordering::SeqCst);
-    log(format!(
-        "started {} (pid {})",
-        cfg.argv.join(" "),
-        child.id()
-    ));
-    // The reaper owns the exit status; never wait on `child`.
-    std::mem::forget(child);
+    // Not its arguments: they can hold secrets, and the console is a log.
+    log(format!("started {prog} (pid {})", child.pid));
     Ok(())
-}
-
-/// Waits for `pid`'s exit status from the reaper, until `deadline`.
-fn wait_pid(pid: i32, deadline: Option<Instant>) -> Option<i32> {
-    let r = reaped();
-    let mut st = r.statuses.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(s) = st.remove(&pid) {
-            return Some(s);
-        }
-        match deadline {
-            Some(d) => {
-                let now = Instant::now();
-                if now >= d {
-                    return None;
-                }
-                st = r
-                    .changed
-                    .wait_timeout(st, d - now)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-            None => st = r.changed.wait(st).unwrap_or_else(|e| e.into_inner()),
-        }
-    }
-}
-
-fn exit_code(status: i32) -> i64 {
-    if libc::WIFEXITED(status) {
-        i64::from(libc::WEXITSTATUS(status))
-    } else if libc::WIFSIGNALED(status) {
-        128 + i64::from(libc::WTERMSIG(status))
-    } else {
-        -1
-    }
 }
 
 fn send(w: &Mutex<File>, line: &impl serde::Serialize) {
@@ -654,7 +615,9 @@ fn send(w: &Mutex<File>, line: &impl serde::Serialize) {
     let _ = f.write_all(&s);
 }
 
-fn exec(req: &Exec, w: &Arc<Mutex<File>>) {
+/// Runs [`Request::Exec`]. The connection closes with the last frame, even
+/// when something the command left running still holds its output.
+fn exec(req: &Exec, w: &Mutex<File>) {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(&req.script).env_clear();
     {
@@ -669,15 +632,6 @@ fn exec(req: &Exec, w: &Arc<Mutex<File>>) {
         Ok(None) => {}
         Err(e) => return send(w, &ExecFrame::Error(e)),
     }
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            for s in [libc::SIGINT, libc::SIGTERM, libc::SIGCHLD, libc::SIGPIPE] {
-                libc::signal(s, libc::SIG_DFL);
-            }
-            Ok(())
-        });
-    }
     let stdin = match &req.stdin {
         Some(b) => match B64.decode(b) {
             Ok(v) => Some(v),
@@ -685,72 +639,13 @@ fn exec(req: &Exec, w: &Arc<Mutex<File>>) {
         },
         None => None,
     };
-    cmd.stdin(if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .current_dir("/");
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return send(w, &ExecFrame::Error(format!("/bin/sh: {e}"))),
+    cmd.current_dir("/");
+    let to = match w.lock().unwrap_or_else(|e| e.into_inner()).try_clone() {
+        Ok(f) => f,
+        Err(e) => return send(w, &ExecFrame::Error(e.to_string())),
     };
-    let pid = child.id() as i32;
-    if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
-        std::thread::spawn(move || {
-            let _ = si.write_all(&data);
-        });
-    }
-    let pump = |mut r: Box<dyn Read + Send>, err: bool, w: Arc<Mutex<File>>| {
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                match r.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let data = B64.encode(&buf[..n]);
-                        send(
-                            &w,
-                            &if err {
-                                ExecFrame::Stderr(data)
-                            } else {
-                                ExecFrame::Stdout(data)
-                            },
-                        );
-                    }
-                }
-            }
-        })
-    };
-    let out = child
-        .stdout
-        .take()
-        .map(|o| pump(Box::new(o), false, w.clone()));
-    let err = child
-        .stderr
-        .take()
-        .map(|e| pump(Box::new(e), true, w.clone()));
-    std::mem::forget(child);
-    let deadline = req
-        .timeout_ms
-        .map(|ms| Instant::now() + Duration::from_millis(ms));
-    let status = match wait_pid(pid, deadline) {
-        Some(s) => exit_code(s),
-        None => {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
-            }
-            wait_pid(pid, Some(Instant::now() + Duration::from_secs(5)));
-            124
-        }
-    };
-    for t in [out, err].into_iter().flatten() {
-        let _ = t.join();
-    }
-    send(w, &ExecFrame::Exit(status));
+    let timeout = req.timeout_ms.map(Duration::from_millis);
+    cua_microvm_init::exec::run(children(), &mut cmd, stdin, timeout, to);
 }
 
 fn listening(port: u16) -> bool {
@@ -764,11 +659,8 @@ fn listening(port: u16) -> bool {
 fn power_off(grace: Duration) -> ! {
     let pid = WORKLOAD.load(Ordering::SeqCst);
     if pid > 0 {
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-            libc::kill(pid, libc::SIGTERM);
-        }
-        let _ = wait_pid(pid, Some(Instant::now() + grace));
+        children().signal(pid, libc::SIGTERM);
+        let _ = children().wait(pid, deadline(grace));
     }
     unsafe {
         libc::kill(-1, libc::SIGTERM);
@@ -791,11 +683,13 @@ fn power_off(grace: Duration) -> ! {
 }
 
 /// What the kernel command line says about the host link (`cua.agent=tcp:PORT`,
-/// `cua.key=HEX`, `cua.dns=ADDR`): a VM without vsock (QEMU on Windows) reaches
-/// the init over a TCP port its user-mode network forwards to the host's
-/// loopback, and each connection starts with the key.
+/// `cua.key=HEX`, `cua.dns=ADDR`, `ip=`): a VM without vsock (QEMU on Windows)
+/// reaches the init over a TCP port its user-mode network forwards to the
+/// host's loopback, and each connection starts with the key.
 struct Link {
     tcp_port: Option<u16>,
+    /// Where the connections the host forwards come from.
+    gateway: Option<Ipv4Addr>,
     key: Option<String>,
     dns: Option<String>,
 }
@@ -811,29 +705,52 @@ fn link() -> &'static Link {
         };
         Link {
             tcp_port: get("cua.agent=tcp:").and_then(|p| p.parse().ok()),
+            gateway: kernel_gateway(&cmdline),
             key: get("cua.key="),
             dns: get("cua.dns="),
         }
     })
 }
 
+/// Bounds how long a read of `f` waits (`None`: no bound).
+fn read_timeout(f: &File, limit: Option<Duration>) {
+    let time = libc::timeval {
+        tv_sec: limit.map_or(0, |l| l.as_secs()) as _,
+        tv_usec: 0,
+    };
+    // SAFETY: `time` is a timeval of the size given.
+    unsafe {
+        libc::setsockopt(
+            f.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&time as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+}
+
 fn handle(conn: OwnedFd) {
     let file = File::from(conn);
+    // A client that sends nothing must not hold a thread forever.
+    read_timeout(&file, Some(REQUEST_TIME));
     let Ok(reader) = file.try_clone() else { return };
     let w = Arc::new(Mutex::new(file));
-    let mut line = String::new();
     let mut reader = BufReader::new(reader);
     if let Some(key) = &link().key {
         // A TCP link is on the host's loopback: only a client that knows the
         // key (given on the kernel command line) may speak to the init.
-        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim() != format!("AUTH {key}") {
-            return;
+        match read_line(&mut reader, MAX_AUTH) {
+            Ok(Some(line)) if line.trim() == format!("AUTH {key}") => {}
+            _ => return,
         }
-        line.clear();
     }
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-        return;
-    }
+    let line = match read_line(&mut reader, MAX_REQUEST) {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(e) => return send(&w, &Reply::err(format!("bad request: {e}"))),
+    };
+    read_timeout(reader.get_ref(), None);
     let req: Request = match serde_json::from_str(line.trim()) {
         Ok(r) => r,
         Err(e) => return send(&w, &Reply::err(format!("bad request: {e}"))),
@@ -910,7 +827,6 @@ fn forward(port: u16, mut reader: BufReader<File>, w: &Arc<Mutex<File>>) {
         let _ = std::io::copy(&mut from_guest, &mut out);
         // Half-close toward the host: vsock stream sockets support it.
         unsafe {
-            use std::os::fd::AsRawFd;
             libc::shutdown(out.as_raw_fd(), libc::SHUT_WR);
         }
     }
@@ -929,7 +845,6 @@ fn vsock_listener() -> std::io::Result<OwnedFd> {
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_port = PORT;
         addr.svm_cid = libc::VMADDR_CID_ANY;
-        use std::os::fd::AsRawFd;
         if libc::bind(
             fd.as_raw_fd(),
             (&addr as *const libc::sockaddr_vm).cast(),
@@ -943,85 +858,127 @@ fn vsock_listener() -> std::io::Result<OwnedFd> {
     }
 }
 
-/// The agent over TCP (`cua.agent=tcp:PORT`), for a guest with no vsock.
+/// The agent over TCP (`cua.agent=tcp:PORT`), for a guest with no vsock. Only
+/// with a key: without one, any process that reaches the port would be root.
 fn tcp_listener(port: u16) -> std::io::Result<OwnedFd> {
+    if link().key.as_ref().is_none_or(|k| k.is_empty()) {
+        return Err(std::io::Error::other(
+            "cua.agent=tcp needs cua.key; not listening",
+        ));
+    }
+    if link().gateway.is_none() {
+        return Err(std::io::Error::other(
+            "cua.agent=tcp needs a gateway in ip=; not listening",
+        ));
+    }
     let l = std::net::TcpListener::bind(("0.0.0.0", port))?;
     Ok(OwnedFd::from(l))
 }
 
-fn serve(listener: OwnedFd) {
-    use std::os::fd::AsRawFd;
-    loop {
-        let c = unsafe {
-            libc::accept4(
-                listener.as_raw_fd(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                libc::SOCK_CLOEXEC,
-            )
-        };
-        if c < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                log(format!("vsock accept: {e}"));
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            continue;
+/// Accepts one connection from the host. On vsock that is its peer address;
+/// a guest process (which vsock's loopback lets connect too) would otherwise
+/// have the init run anything as root. On TCP it is the gateway's address: the
+/// key alone does not tell the host from a guest process, because every process
+/// can read the kernel command line.
+fn accept(listener: &OwnedFd) -> std::io::Result<Option<OwnedFd>> {
+    // SAFETY: `peer` is large enough for either address family, `len` says so.
+    unsafe {
+        let mut peer: libc::sockaddr_storage = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let fd = libc::accept4(
+            listener.as_raw_fd(),
+            (&mut peer as *mut libc::sockaddr_storage).cast(),
+            &mut len,
+            libc::SOCK_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        let conn = unsafe { OwnedFd::from_raw_fd(c) };
-        std::thread::spawn(move || handle(conn));
+        let conn = OwnedFd::from_raw_fd(fd);
+        if libc::c_int::from(peer.ss_family) == libc::AF_VSOCK {
+            let cid =
+                (*(&peer as *const libc::sockaddr_storage).cast::<libc::sockaddr_vm>()).svm_cid;
+            if cid != libc::VMADDR_CID_HOST {
+                log(format!("refused a connection from vsock cid {cid}"));
+                return Ok(None);
+            }
+        } else {
+            let from = (libc::c_int::from(peer.ss_family) == libc::AF_INET).then(|| {
+                let v4 = &*(&peer as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>();
+                Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))
+            });
+            if !is_host_peer(link().gateway, from) {
+                log(format!("refused a connection from {from:?}"));
+                return Ok(None);
+            }
+        }
+        Ok(Some(conn))
     }
 }
 
-extern "C" fn on_stop(_: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
+fn serve(listener: OwnedFd) {
+    loop {
+        match accept(&listener) {
+            Ok(Some(conn)) => {
+                // Not `thread::spawn`: it panics when there is no thread to
+                // be had, and no connection would be accepted again.
+                let thread = std::thread::Builder::new().spawn(move || handle(conn));
+                if let Err(e) = thread {
+                    log(format!("no thread for a connection: {e}"));
+                }
+            }
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                log(format!("accept: {e}"));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
+/// Shuts down on SIGINT (Ctrl-Alt-Del, which Firecracker's SendCtrlAltDel
+/// sends PID 1 instead of rebooting at once) and SIGTERM. They are blocked
+/// here, before any other thread starts, and taken by a thread of their own:
+/// none is lost, and the reaper keeps reaping while the workload stops.
 fn install_signals() {
-    unsafe {
-        // Ctrl-Alt-Del (Firecracker's SendCtrlAltDel) signals PID 1
-        // instead of rebooting at once.
+    // SAFETY: plain libc calls on a set initialised here.
+    let stop = unsafe {
         libc::reboot(libc::LINUX_REBOOT_CMD_CAD_OFF);
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_stop as *const () as usize;
-        // No SA_RESTART: waitpid returns EINTR so the reaper sees STOP.
-        sa.sa_flags = 0;
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut stop: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut stop);
+        libc::sigaddset(&mut stop, libc::SIGINT);
+        libc::sigaddset(&mut stop, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &stop, std::ptr::null_mut());
+        stop
+    };
+    let thread = std::thread::Builder::new().spawn(move || {
+        let mut signal = 0;
+        // SAFETY: both point to live values.
+        while unsafe { libc::sigwait(&stop, &mut signal) } != 0 {}
+        log("shutdown requested");
+        power_off(Duration::from_secs(10));
+    });
+    if let Err(e) = thread {
+        log(format!("no thread for signals: {e}"));
     }
 }
 
 /// Reaps every child (PID 1 inherits orphans), hands statuses to waiters,
-/// and powers off when the workload exits or on Ctrl-Alt-Del.
+/// and powers off when the workload exits.
 fn reap_forever() -> ! {
     loop {
-        if STOP.load(Ordering::SeqCst) {
-            log("shutdown requested");
-            power_off(Duration::from_secs(10));
+        match children().reap() {
+            Ok((pid, status)) if pid == WORKLOAD.load(Ordering::SeqCst) => {
+                log(format!("workload exited ({})", exit_code(status)));
+                WORKLOAD.store(-1, Ordering::SeqCst);
+                power_off(Duration::from_secs(5));
+            }
+            Ok(_) => {}
+            // No children yet (before the workload), or a signal.
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
-        let mut status = 0;
-        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
-        if pid < 0 {
-            // No children yet (before the workload), or EINTR.
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-        let r = reaped();
-        let workload = WORKLOAD.load(Ordering::SeqCst);
-        if pid == workload {
-            log(format!("workload exited ({})", exit_code(status)));
-            WORKLOAD.store(-1, Ordering::SeqCst);
-            power_off(Duration::from_secs(5));
-        }
-        let mut st = r.statuses.lock().unwrap_or_else(|e| e.into_inner());
-        st.insert(pid, status);
-        // Orphans nobody waits for would pile up: keep the map bounded.
-        if st.len() > 4096 {
-            st.clear();
-        }
-        drop(st);
-        r.changed.notify_all();
     }
 }
 
@@ -1063,7 +1020,7 @@ pub fn main() {
         Ok(l) => {
             std::thread::spawn(move || serve(l));
         }
-        Err(e) => log(format!("vsock: {e}")),
+        Err(e) => log(format!("host link: {e}")),
     }
     log("ready");
     reap_forever();

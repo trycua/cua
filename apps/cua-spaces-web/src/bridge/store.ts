@@ -9,8 +9,10 @@
  * `state/cloud.tsx` does. Hooks read it with `useSyncExternalStore`.
  */
 
+import { accountOf, accountWatch, onAccountLeft, setStorageAccount, signOutStorage } from "../lib/account-storage";
 import { getDriver, hiddenSpaceIdsNow, onHiddenSpacesChange } from "../lib/prepare/store";
 import { cloudsInput, cloudsView } from "./clouds";
+import { Reads } from "./reads";
 import { spokenName } from "./space-names";
 import { isUnsupported, type DataAdapter } from "./adapter";
 import type { AgentMessageSent, AgentRunStatus, AgentSetupRow, AgentStarted, AgentStartRequest, PersistentAgent, SpaceAgentRun } from "./contracts/agents";
@@ -22,6 +24,7 @@ import { createReport, reportMailto, type CreateReport, type ReportSend } from "
 import type { AboutInput } from "./contracts/settings";
 import { passedSteps } from "./onboarding";
 import type {
+  HostStatus,
   MachineRow,
   MachinesView,
   OnboardingMode,
@@ -57,6 +60,7 @@ import {
   groupByApp,
   hostPanelFromState,
   hostState,
+  isThisMachine,
   machinesView,
   keyvaultViews,
   reduceCreates,
@@ -196,6 +200,13 @@ interface TimelineEntry {
   busy: boolean;
 }
 
+/** A conversation nothing was read of yet. */
+const newTimeline = (): Pick<TimelineEntry, "transcript" | "cursor" | "view"> => ({
+  transcript: new Transcript(),
+  cursor: 0,
+  view: { items: [], status: null, phase: "", caughtUp: false, isLoading: true, error: null, unsupported: false, lastEventMs: null },
+});
+
 const timelineKey = (r: RunRef) => `${r.spaceId}\n${r.runId}`;
 
 /** `createSpace`'s request: the SDK's create config, plus the OS when the image doesn't say. */
@@ -232,6 +243,9 @@ const EVENTS_LIVE_MS = 500;
 const EVENTS_IDLE_MS = 4_000;
 /** Most pages read in one go when a run has a backlog. */
 const EVENTS_MAX_PAGES = 20;
+
+/** What the host answers for the account signed in: another account's is never shown (settings and the Keyvault are this device's). */
+const ACCOUNT_RESOURCES: readonly ResourceName[] = ["spaces", "machines", "agents"];
 
 const idle = <T>(): Resource<T> => ({ data: undefined, isLoading: false, error: null });
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -285,6 +299,13 @@ export class BridgeStore {
   private creates: CreatesState = { ...NO_CREATES, streaks: loadCreateStreaks() };
   private machineRows: MachineRow[] = [];
   private settingsSnap: SettingsSnapshot | undefined;
+  /** The settings as the host last said them, without the choices still on their way to it. */
+  private settingsSaved: SettingsValues | undefined;
+  /** Each setting's newest choice the host has not answered yet: shown over whatever else it answers meanwhile. */
+  private readonly settingsPending = new Map<SettingKey, { value: SettingsValues[SettingKey] }>();
+  /** Counts the settings asked for, and the newest of those shown: an older answer that comes late is not. */
+  private settingsAsked = 0;
+  private settingsShown = 0;
   private sessionSnap: SessionSnapshot | undefined;
   private signInPhase: SignInPhase = { kind: "idle" };
   /** Settings, AI agents (`AppModel.agentRows`, `agentsBusy`, `agentsPending`): null until read. */
@@ -298,6 +319,10 @@ export class BridgeStore {
   /** Counts `session.signIn` answers: a session read started before the
    * latest one says nothing about it (an earlier attempt's failure). */
   private signInEpoch = 0;
+  /** The sign-in attempt in progress; moves on when it ends, is cancelled or is started again. */
+  private signInAttempt = 0;
+  /** Counts sign-outs: a session read started before one is out of date. */
+  private signOuts = 0;
   private readonly signInTimeoutMs: number;
   private overview: KeyvaultOverview | undefined;
   private vaultState: VaultState = INITIAL_VAULT_STATE;
@@ -315,7 +340,7 @@ export class BridgeStore {
   private cloudsStatus: CloudStatusWire | null = null;
   /** The Machines page as drawn (`machinesView`). */
   private machinesViewSnap: MachinesView | null = null;
-  private inflight = new Map<ResourceName, Promise<void>>();
+  private readonly reads = new Reads<ResourceName>((name) => this.load(name));
   private timelines = new Map<string, TimelineEntry>();
   private unsubscribe: (() => void) | undefined;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -338,9 +363,11 @@ export class BridgeStore {
     this.offHidden = onHiddenSpacesChange(() => {
       if (!this.disposed && this.resources.spaces.data) this.publishMachines();
     });
+    this.offAccount = onAccountLeft(() => this.accountLeft());
   }
 
   private offHidden?: () => void;
+  private readonly offAccount: () => void;
 
   /* ---- usage events (telemetry.ts) ---- */
 
@@ -355,7 +382,7 @@ export class BridgeStore {
     try {
       if (!this.sessionSnap) {
         this.ensure("session");
-        await this.inflight.get("session");
+        await this.reads.current("session");
       }
       const done = this.sessionSnap?.onboarding?.completed;
       return typeof done === "boolean" ? !done : null;
@@ -394,7 +421,7 @@ export class BridgeStore {
   private async telemetryView(): Promise<TelemetryView | null> {
     if (!this.settingsSnap) {
       this.ensure("settings");
-      await this.inflight.get("settings");
+      await this.reads.current("settings");
     }
     return this.settingsSnap?.telemetry ?? null;
   }
@@ -476,26 +503,26 @@ export class BridgeStore {
     if (name === "settings") this.ensure("session");
     if (name === "agents") this.ensure("spaces");
     if (name === "spaces" && this.adapter.pollSpacesMs) {
-      this.pollTimer = setInterval(() => void this.refresh("spaces"), this.adapter.pollSpacesMs);
+      this.pollTimer = setInterval(() => void this.reads.join("spaces"), this.adapter.pollSpacesMs);
     }
-    void this.refresh(name);
+    void this.reads.join(name);
   }
 
-  /** Refetches `name` from the host (deduplicated while one is in flight). */
+  /** Refetches `name` from the host: its answer is never from before this call (`Reads.fresh`). */
   refresh(name: ResourceName): Promise<void> {
-    const running = this.inflight.get(name);
-    if (running) return running;
-    const p = this.load(name).finally(() => this.inflight.delete(name));
-    this.inflight.set(name, p);
-    return p;
+    return this.reads.fresh(name);
   }
 
   private async load(name: ResourceName): Promise<void> {
+    if (this.disposed) return;
+    const left = accountWatch();
     this.set(name, { isLoading: this.resources[name].data === undefined, error: null });
     try {
       switch (name) {
         case "spaces": {
           const rows = await this.adapter.call("spaces.list", {});
+          // Asked for the account that left: `accountLeft` reads again.
+          if (left()) return;
           this.listNoticeText = this.adapter.listNotice?.() ?? null;
           this.listStatusValue = this.adapter.listStatus?.() ?? LIST_COMPLETE;
           this.creatingElsewhereValue = this.adapter.creatingElsewhere?.() ?? [];
@@ -506,6 +533,7 @@ export class BridgeStore {
         case "machines": {
           if (!this.machinesPinned) {
             const rows = await this.adapter.call("machines.list", {});
+            if (left()) return;
             // Rows shown meanwhile (`showMachines`, parity) must not lose to a listing that was already in flight.
             if (!this.machinesPinned) this.machineRows = rows;
           }
@@ -515,6 +543,7 @@ export class BridgeStore {
             .call("clouds.status", {})
             .catch(() => null)
             .then((status) => {
+              if (left()) return;
               if (JSON.stringify(status) === JSON.stringify(this.cloudsStatus)) return;
               this.cloudsStatus = status;
               if (this.resources.machines.data !== undefined) this.publishMachines();
@@ -522,7 +551,7 @@ export class BridgeStore {
           break;
         }
         case "settings": {
-          this.settingsSnap = await this.adapter.call("settings.get", {});
+          await this.askSettings(() => this.adapter.call("settings.get", {}));
           this.publishSettings();
           break;
         }
@@ -532,21 +561,75 @@ export class BridgeStore {
           break;
         }
         case "session": {
-          const epoch = this.signInEpoch;
-          this.sessionSnap = await this.adapter.call("session.get", {});
-          this.followHostSignIn(this.sessionSnap.hostSignIn, epoch === this.signInEpoch ? this.sessionSnap.hostSignInFailure : null);
+          let epoch: number;
+          let signOuts: number;
+          let snap: SessionSnapshot;
+          do {
+            epoch = this.signInEpoch;
+            signOuts = this.signOuts;
+            snap = await this.adapter.call("session.get", {});
+            // An answer from before a sign-out would bring the account back: ask again.
+          } while (signOuts !== this.signOuts && !this.disposed);
+          if (this.disposed) break;
+          this.sessionSnap = snap;
+          setStorageAccount(accountOf(snap.account));
+          this.followHostSignIn(snap.hostSignIn, epoch === this.signInEpoch ? snap.hostSignInFailure : null);
           this.publishSession();
           if (this.settingsSnap) this.publishSettings();
           break;
         }
         case "agents": {
-          this.set("agents", { data: await this.loadAgents(), isLoading: false, error: null });
+          const data = await this.loadAgents();
+          if (left()) return;
+          this.set("agents", { data, isLoading: false, error: null });
           break;
         }
       }
     } catch (e) {
-      if (!this.disposed) this.set(name, { isLoading: false, error: toError(e) });
+      if (this.disposed || (left() && ACCOUNT_RESOURCES.includes(name))) return;
+      this.set(name, { isLoading: false, error: toError(e) });
     }
+  }
+
+  /**
+   * The account that was signed in is not any more (a sign-out here or in another window, or another account in its
+   * place): its Spaces, computers, agents and conversations leave the screen at once, whatever the next read says, and
+   * are read again for whoever is here now.
+   */
+  private accountLeft(): void {
+    if (this.disposed) return;
+    this.registry = [];
+    this.listNoticeText = null;
+    this.listStatusValue = { loaded: false, incomplete: false, reaching: 0, stale: false };
+    this.creatingElsewhereValue = [];
+    // What it was creating, or could not create, too. A create still running goes on at the host; its end finds no row.
+    this.creates = { ...NO_CREATES, streaks: this.creates.streaks };
+    this.createRequests.clear();
+    this.createFailures.clear();
+    this.createdIds.clear();
+    this.pendingHosts.clear();
+    this.syncTick();
+    if (!this.machinesPinned) {
+      this.machineRows = [];
+      this.machinesViewSnap = null;
+    }
+    this.cloudsStatus = null;
+    for (const [key, t] of this.timelines) {
+      if (t.watchers === 0) this.timelines.delete(key);
+      else {
+        Object.assign(t, newTimeline());
+        clearTimeout(t.timer);
+        if (!t.busy) void this.pollTimeline(t);
+      }
+    }
+    const resources = { ...this.resources };
+    for (const name of ACCOUNT_RESOURCES) {
+      if (name === "machines" && this.machinesPinned) continue;
+      resources[name] = { data: undefined, isLoading: this.ensured.has(name), error: null };
+    }
+    this.resources = resources;
+    this.notify();
+    for (const name of ACCOUNT_RESOURCES) if (this.ensured.has(name)) void this.refresh(name);
   }
 
   /* ---- spaces ---- */
@@ -616,6 +699,8 @@ export class BridgeStore {
       // Why, in the words the failed row shows.
       // The warming home's failure is Home's to say (Try again there), not a notification.
       if (hiddenSpaceIdsNow(this.core).includes(p.id)) continue;
+      // Nor is a create of an account that left the next one's news.
+      if (this.createLeft.get(p.id)?.()) continue;
       this.extras.record({ kind: "error", title: `Couldn't create ${name}`, body: shown?.progress?.error ?? p.error });
     }
   }
@@ -634,6 +719,9 @@ export class BridgeStore {
   async createSpace(req: CreateSpaceRequest = {}, pendingId?: string): Promise<Space> {
     return this.beginCreate(req, pendingId).done;
   }
+
+  /** Whether the account that started each create has left since (by pending id). */
+  private readonly createLeft = new Map<string, () => boolean>();
 
   /** What each create asked for (by pending id), for Try again. */
   private readonly createRequests = new Map<string, CreateSpaceRequest>();
@@ -692,6 +780,8 @@ export class BridgeStore {
     const host = on.startsWith("host:") ? on.slice(5) : null;
     const machine = host ? (this.resources.machines.data as { id: string; name: string }[] | undefined)?.find((m) => m.id === host) : undefined;
     if (machine) this.pendingHosts.set(pendingId, machine.name);
+    const left = accountWatch();
+    this.createLeft.set(pendingId, left);
     this.dispatch({
       type: "start",
       id: pendingId,
@@ -708,7 +798,7 @@ export class BridgeStore {
     const args = notifyWhenReady ? { config, pendingId, os, notifyWhenReady } : { config, pendingId, os };
     try {
       const row = await this.createOnHost(args, pendingId);
-      this.createdIds.set(pendingId, row.id);
+      if (!left()) this.createdIds.set(pendingId, row.id);
       this.dispatch({ type: "finish", id: pendingId, spaceId: row.id });
       this.createRequests.delete(pendingId);
       await this.refresh("spaces");
@@ -716,13 +806,13 @@ export class BridgeStore {
       // The title names it; what a Space is was said once, in setup.
       const body = "Ready for your agent.";
       // Nor is the warming home "ready" news until a person wrote into it.
-      if (!hiddenSpaceIdsNow(this.core).some((h) => h === space.id || h === pendingId))
+      if (!left() && !hiddenSpaceIdsNow(this.core).some((h) => h === space.id || h === pendingId))
         this.extras.record({ kind: "message", title: `${spokenName(space.name)} is ready`, ...(!machine ? { body } : {}), space: space.id });
       return space;
     } catch (e) {
       const message = toError(e).message;
       // The words it failed with, for a diagnostic report the person may send.
-      this.createFailures.set(pendingId, { error: message, at: this.now() });
+      if (!left()) this.createFailures.set(pendingId, { error: message, at: this.now() });
       if (message.startsWith("cancelled")) this.dispatch({ type: "cancel-done", id: pendingId });
       // The failed row (already shown by `createOnHost`), and its one
       // notification (`noteFailures`).
@@ -828,8 +918,6 @@ export class BridgeStore {
       // keeps the power state in its daemon, not in spaces.json) would never
       // read again, leaving the row stuck.
       this.dispatch({ type: "power-done", id: spaceId });
-      // A read already in flight may predate the change: wait it out, then read again.
-      await this.inflight.get("spaces");
       await this.refresh("spaces");
     } catch (e) {
       this.dispatch({ type: "power-fail", id: spaceId, error: toError(e).message });
@@ -897,8 +985,6 @@ export class BridgeStore {
     } catch (e) {
       throw toError(e);
     }
-    // A read already in flight may predate the rename: wait it out, then read again.
-    await this.inflight.get("spaces");
     await this.refresh("spaces");
   }
 
@@ -946,24 +1032,52 @@ export class BridgeStore {
     this.set("settings", { data, isLoading: false, error: null });
   }
 
+  /** Asks the host for the settings (or to change one) and takes its answer, unless a later one is already shown. */
+  private async askSettings(call: () => Promise<SettingsSnapshot>): Promise<void> {
+    const mine = ++this.settingsAsked;
+    const snap = await call();
+    if (mine < this.settingsShown) return;
+    this.settingsShown = mine;
+    this.settingsSaved = snap.values;
+    const values: SettingsValues = { ...snap.values };
+    for (const [key, p] of this.settingsPending) Object.assign(values, { [key]: p.value });
+    this.settingsSnap = { ...snap, values };
+  }
+
   /** Picks an option on one of the host's own rows (`settings.choose`). */
   async chooseSetting(row: string, option: string): Promise<void> {
-    this.settingsSnap = await this.adapter.call("settings.choose", { row, option });
+    await this.askSettings(() => this.adapter.call("settings.choose", { row, option }));
     this.publishSettings();
   }
 
   async updateSetting<K extends SettingKey>(key: K, value: SettingsValues[K]): Promise<void> {
-    const before = this.settingsSnap;
-    if (before) {
-      this.settingsSnap = { ...before, values: { ...before.values, [key]: value } };
+    const mine = { value };
+    this.settingsPending.set(key, mine);
+    const now = this.settingsSnap;
+    if (now) {
+      this.settingsSnap = { ...now, values: { ...now.values, [key]: value } };
       this.publishSettings();
     }
+    // Only the newest choice for a setting decides what it shows.
+    const answered = () => this.settingsPending.get(key) === mine && this.settingsPending.delete(key);
     try {
-      this.settingsSnap = await this.adapter.call("settings.set", { key, value });
+      await this.askSettings(async () => {
+        const snap = await this.adapter.call("settings.set", { key, value });
+        // What the host made of this choice is shown even when a later answer is already there and this one is not taken.
+        if (answered() && this.settingsSnap && this.settingsSaved) {
+          this.settingsSaved = { ...this.settingsSaved, [key]: snap.values[key] };
+          this.settingsSnap = { ...this.settingsSnap, values: { ...this.settingsSnap.values, [key]: snap.values[key] } };
+        }
+        return snap;
+      });
       this.publishSettings();
     } catch (e) {
-      this.settingsSnap = before;
-      this.publishSettings();
+      // Only this setting goes back, to what the host last said: another one changed meanwhile stays.
+      const shown = this.settingsSnap;
+      if (answered() && shown && this.settingsSaved) {
+        this.settingsSnap = { ...shown, values: { ...shown.values, [key]: this.settingsSaved[key] } };
+        this.publishSettings();
+      }
       throw toError(e);
     }
   }
@@ -1143,7 +1257,7 @@ export class BridgeStore {
     // it) finished: the wait is over.
     const snap = this.sessionSnap;
     if (snap && snap.hostSignIn !== undefined && snap.account.authMode === "user" && snap.account.identity) {
-      this.stopSignInTimer();
+      this.nextSignInAttempt();
       this.signInPhase = { kind: "idle" };
       return;
     }
@@ -1179,15 +1293,15 @@ export class BridgeStore {
   /** `code`: sign in with a code to enter on any device, for when the
    * browser never gets back to the app. */
   async signIn(opts: { code?: boolean } = {}): Promise<SignInStart> {
-    this.stopSignInTimer();
+    const attempt = this.nextSignInAttempt();
     this.signInByCode = opts.code === true;
     if (opts.code) this.trackFeature("sign_in_code_instead");
     this.setSignIn({ kind: "starting" });
     try {
       const start = await this.adapter.call("session.signIn", opts.code ? { code: true } : {});
       this.signInEpoch += 1;
-      // Cancelled while it started: leave it.
-      if (this.signInPhase.kind !== "starting") return start;
+      // Cancelled (and perhaps started again) while it started: leave it.
+      if (attempt !== this.signInAttempt || this.signInPhase.kind !== "starting") return start;
       this.signInUrl = start.verificationUri || null;
       // The way it actually runs: a code when the host gave one (also its own fallback).
       this.signInByCode = Boolean(start.userCode) || start.method === "device" || opts.code === true;
@@ -1199,8 +1313,9 @@ export class BridgeStore {
       return start;
     } catch (e) {
       // Shown in the sidebar's foot with its reason (and a toast there),
-      // so callers need not say it again.
-      this.signInFailed(signInFailedFromError(this.core, e));
+      // so callers need not say it again. Not one that was cancelled or
+      // started again meanwhile: the attempt shown now is still going.
+      if (attempt === this.signInAttempt) this.signInFailed(signInFailedFromError(this.core, e));
       throw toError(e);
     }
   }
@@ -1208,7 +1323,7 @@ export class BridgeStore {
   /** Stops waiting for the browser (the page can start again). */
   cancelSignIn(): void {
     if (this.signInPhase.kind !== "starting" && this.signInPhase.kind !== "waiting") return;
-    this.stopSignInTimer();
+    this.nextSignInAttempt();
     void this.telemetry.track(telemetrySignInFailure(this.core, null));
     this.setSignIn({ kind: "idle" });
   }
@@ -1216,7 +1331,7 @@ export class BridgeStore {
   /** A sign-in failed: shown with its reason, and counted by its kind
    * (never its words). */
   private signInFailed(phase: FailedPhase, counted = false): void {
-    this.stopSignInTimer();
+    this.nextSignInAttempt();
     // The reason's kind, and the way it was tried (browser or code). A host
     // that ran the sign-in has counted the reason itself.
     if (!counted) void this.telemetry.track(telemetrySignInFailure(this.core, phase.reason ?? "unknown"));
@@ -1228,9 +1343,11 @@ export class BridgeStore {
     void this.telemetry.track([{ type: "feature", feature }]);
   }
 
-  private stopSignInTimer(): void {
+  /** Leaves the sign-in attempt in progress (its late answer is dropped, its wait ends) and numbers the next. */
+  private nextSignInAttempt(): number {
     if (this.signInTimer) clearTimeout(this.signInTimer);
     this.signInTimer = undefined;
+    return ++this.signInAttempt;
   }
 
   /** Opens the Space's own desktop window in the host. */
@@ -1241,8 +1358,16 @@ export class BridgeStore {
 
   async signOut(): Promise<void> {
     await this.adapter.call("session.signOut", {});
+    this.forgetAccount();
+    this.nextSignInAttempt();
     this.setSignIn({ kind: "idle" });
     await this.refresh("session");
+  }
+
+  /** Signed out: what this device kept for the account goes (its tasks, transcripts and approvals). */
+  private forgetAccount(): void {
+    this.signOuts++;
+    signOutStorage();
   }
 
   async completeOnboarding(mode: OnboardingMode, launchAtLogin?: boolean): Promise<void> {
@@ -1333,19 +1458,28 @@ export class BridgeStore {
 
   /* ---- agents ---- */
 
+  /** This machine as a host, from the machines list when it is loaded; null when the host does not say. */
+  private async thisHost(): Promise<HostStatus | null> {
+    const listed = this.machineRows.find((m) => m.current && !m.device)?.host;
+    return listed ?? this.adapter.call("host.status", {}).catch(() => null);
+  }
+
   /** Persistent agents, and the runs in every running Space. */
   private async loadAgents(): Promise<AgentsData> {
-    const spacesLoading = this.inflight.get("spaces");
-    if (spacesLoading) await spacesLoading;
-    else if (this.resources.spaces.data === undefined) await this.refresh("spaces");
+    await this.reads.current("spaces");
+    // Not read yet, or that read was for an account that left.
+    if (this.resources.spaces.data === undefined) await this.refresh("spaces");
     const spaces = (this.resources.spaces.data as Space[] | undefined) ?? [];
     // A machine that does not share its desktop (a spare Mac that only
     // provides Spaces) refuses the processes a run list starts: not asked.
-    // Nor is this machine's own entry: it is not a Space with runs.
+    // Nor is this machine's own entry: it is not a Space with runs, however
+    // it is listed.
+    const host = spaces.some((s) => s.provider === "direct" || s.provider === "relay") ? await this.thisHost() : null;
     const live = spaces.filter(
       (s) =>
         !s.id.startsWith("pending:") &&
         s.id !== THIS_MACHINE_ID &&
+        !isThisMachine(s, host) &&
         (s.status === "running" || s.status === "approval" || s.status === "local") &&
         !s.power?.off &&
         sharesDesktop(this.core, s) !== false,
@@ -1500,7 +1634,7 @@ export class BridgeStore {
     this.agentsPending = [...this.agentsPending, id];
     this.publishSettings();
     try {
-      this.settingsSnap = await this.adapter.call("settings.choose", { row, option: "press" });
+      await this.askSettings(() => this.adapter.call("settings.choose", { row, option: "press" }));
       this.setAgentRows(await this.adapter.call("agents.setup", {}));
     } finally {
       this.agentsPending = this.agentsPending.filter((x) => x !== id);
@@ -1524,11 +1658,9 @@ export class BridgeStore {
     if (!entry) {
       entry = {
         ref,
-        transcript: new Transcript(),
-        cursor: 0,
         watchers: 0,
         busy: false,
-        view: { items: [], status: null, phase: "", caughtUp: false, isLoading: true, error: null, unsupported: false, lastEventMs: null },
+        ...newTimeline(),
       };
       this.timelines.set(key, entry);
     }
@@ -1551,12 +1683,18 @@ export class BridgeStore {
   private async pollTimeline(entry: TimelineEntry): Promise<void> {
     if (this.disposed || entry.watchers === 0) return;
     entry.busy = true;
+    const left = accountWatch();
     const before = entry.view.status;
     let next = this.eventsPollMs.idle;
     try {
       for (let page = 0; page < EVENTS_MAX_PAGES; page++) {
         const r = await this.adapter.call("agents.events", { ...entry.ref, cursor: entry.cursor });
         if (this.disposed) return;
+        // Asked for the account that left: read from the start for this one, on the next turn.
+        if (left()) {
+          next = this.eventsPollMs.live;
+          break;
+        }
         entry.cursor = r.cursor;
         const changed = entry.transcript.absorbAll(r.events);
         const last = r.events[r.events.length - 1];
@@ -1574,12 +1712,12 @@ export class BridgeStore {
       }
     } catch (e) {
       if (this.disposed) return;
-      if (isUnsupported(e)) {
+      if (left()) next = this.eventsPollMs.live;
+      else if (isUnsupported(e)) {
         this.publishTimeline(entry, { isLoading: false, unsupported: true, error: null });
         entry.busy = false;
         return;
-      }
-      this.publishTimeline(entry, { isLoading: false, error: toError(e) });
+      } else this.publishTimeline(entry, { isLoading: false, error: toError(e) });
     }
     entry.busy = false;
     // A turn started or ended: the lists show it too.
@@ -1640,17 +1778,20 @@ export class BridgeStore {
         }
         break;
       case "session.signedIn":
-        this.stopSignInTimer();
+        this.nextSignInAttempt();
         this.signInPhase = { kind: "idle" };
         reload("session");
         reload("spaces");
         reload("machines");
+        reload("agents");
         break;
       case "session.signInFailed":
         // A host that only has words (the Tauri app): the core reads them.
         this.signInFailed(signInFailedFromError(this.core, new Error(e.reason)));
         break;
       case "session.signedOut":
+        // Another window, or the host's own menu, signed out.
+        this.forgetAccount();
         this.signInPhase = { kind: "idle" };
         reload("session");
         break;
@@ -1667,10 +1808,11 @@ export class BridgeStore {
   dispose(): void {
     this.disposed = true;
     this.offHidden?.();
+    this.offAccount();
     this.extras.dispose();
     this.unsubscribe?.();
     this.details.dispose();
-    this.stopSignInTimer();
+    this.nextSignInAttempt();
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.tickTimer) clearInterval(this.tickTimer);
     for (const t of this.timelines.values()) if (t.timer) clearTimeout(t.timer);

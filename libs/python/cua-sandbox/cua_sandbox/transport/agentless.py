@@ -12,11 +12,13 @@ cua-spacesd.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, Optional
 
 from cua_sandbox._sdk import millis
 from cua_sandbox.transport.base import Transport, convert_screenshot
+from cua_sandbox.transport.env import _output_dict
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +54,7 @@ class AgentlessTransport(Transport):
             out = await self._handle.guest_sh(
                 str(params["command"]), millis(float(timeout)) if timeout else None
             )
-            return {
-                "stdout": bytes(out.stdout).decode("utf-8", "replace"),
-                "stderr": bytes(out.stderr).decode("utf-8", "replace"),
-                "returncode": out.exit.code if out.exit.code is not None else -1,
-            }
+            return _output_dict(out)
         raise NotImplementedError(
             f"{action} needs cua-spacesd; this sandbox has none and is driven "
             "via SSH and VNC (shell commands and screenshots only)"
@@ -66,7 +64,7 @@ class AgentlessTransport(Transport):
         shot = await self._handle.guest_screenshot()
         data = bytes(shot.image)
         if format.lower() in ("jpeg", "jpg"):
-            data = convert_screenshot(data, "jpeg", quality)
+            data = await asyncio.to_thread(convert_screenshot, data, "jpeg", quality)
         return data
 
     async def get_screen_size(self) -> Dict[str, int]:

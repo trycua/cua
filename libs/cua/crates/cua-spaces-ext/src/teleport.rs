@@ -195,12 +195,21 @@ impl TeleportManifest {
     /// provider (Slack, Claude Code, ...) has no separate sign-in opt-in:
     /// its default-checked, sensitive item already *is* the session move,
     /// so that case falls through to the previous rule unchanged.
+    ///
+    /// Edge's items are Chrome's (its bundle is in Chrome's layout), so its
+    /// sign-in is looked up as Chrome's.
     pub fn login_only_selection(&self) -> Vec<TeleportItem> {
+        use cua_teleport::layout::chrome;
+        let provider = if chrome::is_edge(&self.app) {
+            chrome::ID
+        } else {
+            self.app.as_str()
+        };
         let sign_ins: Vec<TeleportItem> = self
             .items
             .iter()
             .filter(|i| {
-                cua_teleport::ux::SensitiveGroup::of_item(&self.app, &i.relative_path)
+                cua_teleport::ux::SensitiveGroup::of_item(provider, &i.relative_path)
                     == Some(cua_teleport::ux::SensitiveGroup::SignIns)
             })
             .cloned()
@@ -550,9 +559,20 @@ pub struct ImportOptions {
     /// The caller already resolved and acknowledged
     /// [`cua_teleport::ux::TeleportPlan::relay_unsealed`] (an
     /// [`cua_teleport::ux::ApprovedPlan`] can only exist when that was
-    /// either false or acknowledged); threaded straight through as
+    /// either false or acknowledged); it reaches the upload as
     /// [`cua_teleport::SendOptions::relay_plaintext_ack`] (S1).
     pub relay_plaintext_ack: bool,
+}
+
+impl ImportOptions {
+    /// The choices the Keyvault carries to the delivery it makes.
+    /// `replace_existing` is not one of them: no receiver acts on it.
+    fn delivery(self) -> cua_keyvault::broker::DeliveryOptions {
+        cua_keyvault::broker::DeliveryOptions {
+            close_running_app: self.close_running_app,
+            relay_plaintext_ack: self.relay_plaintext_ack,
+        }
+    }
 }
 
 /// What the review chose beyond the approved paths: which sites' cookies to
@@ -679,22 +699,6 @@ impl SpaceTeleport for Space {
         &self,
         sessions: Arc<AppSessions>,
         approval: &Approval,
-        // `replace_existing` and `close_running_app` are already inert on
-        // the direct upload path too (`replace_existing` has no
-        // receiver-side effect at all; `close_running_app` is accepted and
-        // reported back as "not supported by this driver" --
-        // `cua-spacesd-server`'s `services/teleport.rs`), so routing
-        // through the Keyvault changes nothing about them. `launch_after`
-        // is threaded through the Keyvault's `import_and_teleport` (the
-        // receiver launches the app in the Space's GUI session and the
-        // receipt reports whether it did). `relay_plaintext_ack`
-        // (S1) is the direct upload path's own concern -- it answers
-        // whether *this* connection crosses an unsealed relay
-        // (`self.spacesd()`); the Keyvault's own delivery is a separate
-        // connection the broker makes on its own, which does not yet have
-        // (or need, pending its own transport) an equivalent check. All
-        // three are tracked as follow-up work, not specific to this path.
-        // `save_to_keyvault` is honored below.
         options: ImportOptions,
         stage: &mut (dyn FnMut(cua_keyvault::broker::TeleportStage) + Send),
     ) -> Result<TeleportReceipt> {
@@ -774,13 +778,16 @@ impl SpaceTeleport for Space {
             Some(items) => {
                 stage(cua_keyvault::broker::TeleportStage::Packing);
                 let out = client
-                    .teleport(cua_keyvault::broker::TeleportRequest {
-                        token: None,
-                        items: items.clone(),
-                        target: self.id().to_string(),
-                        include_passwords: selection.include_passwords,
-                        launch: options.launch_after,
-                    })
+                    .teleport_with_options(
+                        cua_keyvault::broker::TeleportRequest {
+                            token: None,
+                            items: items.clone(),
+                            target: self.id().to_string(),
+                            include_passwords: selection.include_passwords,
+                            launch: options.launch_after,
+                        },
+                        options.delivery(),
+                    )
                     .await
                     .map_err(|e| Error::TeleportRefused(format!("{}: {e}", approval.app)))?;
                 stage(cua_keyvault::broker::TeleportStage::Importing);
@@ -799,11 +806,12 @@ impl SpaceTeleport for Space {
                         .map_err(|e| Error::TeleportRefused(format!("{}: {e}", approval.app)))?;
                 }
                 client
-                    .import_and_teleport_launching(
+                    .import_and_teleport_with_options(
                         spec,
                         self.id().to_string(),
                         options.save_to_keyvault,
                         options.launch_after,
+                        options.delivery(),
                         stage,
                     )
                     .await
@@ -1378,6 +1386,39 @@ mod tests {
             .map(|i| i.relative_path)
             .collect();
         assert_eq!(login, vec!["firefox/cookies.sqlite"]);
+    }
+
+    /// Edge offers Chrome's items under its own id: its login-only selection
+    /// is its cookies too, not the bookmarks its manifest checks by default.
+    #[test]
+    fn login_only_selection_finds_edges_cookies() {
+        let item = |path: &str, sensitive: bool| TeleportItem {
+            relative_path: path.into(),
+            label: path.into(),
+            estimated_bytes: 1,
+            is_sensitive: sensitive,
+            is_checked_by_default: !sensitive,
+            count: None,
+            count_noun: None,
+        };
+        let m = TeleportManifest {
+            app: "edge".into(),
+            display_name: "Microsoft Edge".into(),
+            scope: TeleportScope::Full,
+            total_estimated_bytes: 3,
+            notes: vec![],
+            items: vec![
+                item("Default/Bookmarks", false),
+                item("Default/Cookies", true),
+                item("Default/Login Data", true),
+            ],
+        };
+        let login: Vec<String> = m
+            .login_only_selection()
+            .into_iter()
+            .map(|i| i.relative_path)
+            .collect();
+        assert_eq!(login, vec!["Default/Cookies"]);
     }
 
     #[test]

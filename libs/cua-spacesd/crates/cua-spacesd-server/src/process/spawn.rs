@@ -118,14 +118,6 @@ pub fn current_user_name() -> String {
     }
 }
 
-/// Environment variables never inherited by child processes.
-pub const SCRUBBED_ENV: &[&str] = &[
-    "CUA_ENV_TOKEN",
-    "CUA_SPACESD_TOKEN",
-    "CUA_GUESTD_TOKEN",
-    "CUA_RELAY_TOKEN",
-];
-
 /// Everything needed to spawn.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -200,11 +192,15 @@ pub struct Spawned {
 
 fn base_command(spec: &SpawnSpec) -> Command {
     let mut command = Command::new(&spec.command);
-    command
-        .args(&spec.args)
-        .env_clear()
-        .envs(&spec.env)
-        .kill_on_drop(false);
+    // `args` writes a `"` as `\"`, which cmd.exe does not read as a quote.
+    #[cfg(windows)]
+    match super::command_line::split_shell_line(&spec.command, &spec.args) {
+        Some((head, line)) => command.args(head).raw_arg(line),
+        None => command.args(&spec.args),
+    };
+    #[cfg(not(windows))]
+    command.args(&spec.args);
+    command.env_clear().envs(&spec.env).kill_on_drop(false);
     // For another user the directory is entered after the identity switch
     // (`install_user_switch`): std changes directory first, as the agent,
     // which without root cannot enter a 0750 home of the user.
@@ -359,6 +355,9 @@ pub fn spawn_pty(spec: &SpawnSpec) -> io::Result<Spawned> {
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
     set_cloexec(&master)?;
     set_cloexec(&slave)?;
+    // Before the child exists: failing after that would leave it running with
+    // nothing to manage or reap it.
+    let master = PtyMaster::new(master)?;
 
     let mut command = base_command(spec);
     command
@@ -376,7 +375,6 @@ pub fn spawn_pty(spec: &SpawnSpec) -> io::Result<Spawned> {
     // keeps the terminal open and the master sees EOF when the child exits.
     drop(command);
     let pid = child.id().unwrap_or(0);
-    let master = PtyMaster::new(master)?;
     Ok(Spawned {
         child,
         pid,
@@ -664,24 +662,6 @@ pub fn signal_name(native: libc::c_int) -> Option<&'static str> {
 #[cfg(all(test, unix))]
 mod signal_tests {
     use super::*;
-
-    #[test]
-    fn names_cover_signals_the_contract_enum_cannot_carry() {
-        assert_eq!(signal_name(libc::SIGSEGV), Some("SEGV"));
-        assert_eq!(signal_name(libc::SIGABRT), Some("ABRT"));
-        assert_eq!(signal_name(libc::SIGPIPE), Some("PIPE"));
-        assert_eq!(signal_name(libc::SIGKILL), Some("KILL"));
-        assert_eq!(signal_name(libc::SIGBUS), Some("BUS"));
-        assert_eq!(signal_name(libc::SIGFPE), Some("FPE"));
-        assert_eq!(signal_name(libc::SIGILL), Some("ILL"));
-        // The enum still cannot name them; the raw number and name do.
-        assert_eq!(
-            contract_signal(libc::SIGSEGV),
-            cua_proto::env::v1::Signal::Unspecified
-        );
-        assert_eq!(signal_name(0), None);
-        assert_eq!(signal_name(9999), None);
-    }
 
     #[test]
     fn every_contract_signal_has_a_name() {

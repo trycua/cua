@@ -7,7 +7,7 @@ import httpx
 import pytest
 from cua_sandbox.interfaces.driver import DriverConnectionError
 
-from ._driver_env_support import McpTransport
+from ._driver_env_support import McpTransport, display_input
 from ._driver_env_support import records as _records_fixture
 from ._driver_env_support import sandbox
 from .test_typed_driver_native import sdk as _sdk_fixture
@@ -75,13 +75,13 @@ async def test_lost_exchange_never_retries_or_reinitializes(sdk, records, caplog
     async with sb.driver.connect() as driver:
         transport.fail_exchange = True
         with pytest.raises(sdk.DriverError.ActionInterrupted) as interrupted:
-            await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            await driver.get_desktop_state(display_input(sdk))
         assert interrupted.value.completion == sdk.ActionCompletion.UNKNOWN
         with pytest.raises(sdk.DriverError.Remote, match="closed"):
             sb.driver.session_name(driver)
         before = len(transport.events)
         with pytest.raises(sdk.DriverError.Remote):
-            await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            await driver.get_desktop_state(display_input(sdk))
         assert not any(
             (event[3] or {}).get("method") == "cua/driver/v1/exchange"
             for event in transport.events[before:]
@@ -116,7 +116,7 @@ async def test_malformed_or_failed_response_closes_without_replay(sdk, records, 
     async with sb.driver.connect() as driver:
         transport.mutate = mutate
         with pytest.raises(sdk.DriverError.ActionInterrupted) as error:
-            await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            await driver.get_desktop_state(display_input(sdk))
         assert error.value.completion == sdk.ActionCompletion.UNKNOWN
         assert "private" not in str(error.value)
     assert not transport.sessions
@@ -200,7 +200,7 @@ async def test_shared_decoder_refuses_ambiguous_incomplete_or_non_json_responses
     sb = await sandbox(transport)
     async with sb.driver.connect() as driver:
         with pytest.raises(sdk.DriverError.ActionInterrupted) as error:
-            await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            await driver.get_desktop_state(display_input(sdk))
         assert error.value.completion == sdk.ActionCompletion.UNKNOWN
     assert not transport.sessions
     await sb.disconnect()

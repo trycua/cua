@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import math
+import shutil
 import time
 from dataclasses import dataclass, field
+from numbers import Real
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 @dataclass
@@ -62,19 +65,68 @@ class EpisodeError(RuntimeError):
     pass
 
 
-def reward_of(evaluation: Any) -> Optional[float]:
-    """Scalar reward from an evaluate() result (a number or a list of numbers)."""
+def _unwrap_scalar(value: Any) -> Any:
+    if getattr(value, "ndim", None) == 0:
+        return value.item()  # a numpy scalar
+    return value
+
+
+def _check_finite(value: Any) -> None:
+    value = _unwrap_scalar(value)
+    if isinstance(value, Real):
+        if not math.isfinite(value):
+            raise EpisodeError(f"evaluation returned a reward that is not finite: {value}")
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_finite(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_finite(item)
+
+
+def _extract_reward(value: Any) -> Optional[float]:
+    value = _unwrap_scalar(value)
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, dict) and "reward" in value:
+        return _reward_of_finite(value["reward"])
+    if isinstance(value, (list, tuple, dict)):
+        values = value.values() if isinstance(value, dict) else value
+        numbers = [score for item in values if (score := _extract_reward(item)) is not None]
+        return sum(numbers) / len(numbers) if numbers else None
+    return None
+
+
+def _reward_of_finite(evaluation: Any) -> Optional[float]:
+    evaluation = _unwrap_scalar(evaluation)
     if evaluation is None:
         return None
-    if isinstance(evaluation, bool):
-        return 1.0 if evaluation else 0.0
-    if isinstance(evaluation, (int, float)):
+    if isinstance(evaluation, Real):
         return float(evaluation)
-    if isinstance(evaluation, (list, tuple)) and evaluation:
-        values = [reward_of(v) for v in evaluation]
-        values = [v for v in values if v is not None]
-        return sum(values) / len(values) if values else None
-    return None
+    if isinstance(evaluation, dict) and "reward" in evaluation:
+        return _reward_of_finite(evaluation["reward"])
+    if isinstance(evaluation, (list, tuple, dict)):
+        values = evaluation.values() if isinstance(evaluation, dict) else evaluation
+        score = _extract_reward(evaluation)
+        if score is not None:
+            return score
+        if all(v is None for v in values):
+            return None
+    raise EpisodeError(f"evaluation returned no usable reward: {evaluation!r:.200}")
+
+
+def reward_of(evaluation: Any) -> Optional[float]:
+    """Scalar reward from an evaluate() result.
+
+    A number (or bool), a list (the mean of its numbers), or a dict: its
+    ``reward`` when it has one, else the mean of its numbers. Nested metadata
+    without numbers (such as strings, log lists, or detail dicts) is ignored,
+    while ``None`` and an empty container mean "no verdict". Anything else, or
+    any nested number that is not finite, is a grader error: it must not pass
+    for a finished task.
+    """
+    _check_finite(evaluation)
+    return _reward_of_finite(evaluation)
 
 
 def load_agent_class(opts: AgentOptions) -> Any:
@@ -121,28 +173,19 @@ def _record(env: Any, name: str, data: dict, shots: Optional[list] = None) -> No
         print(f"Warning: failed to record {name} event: {error}")
 
 
-async def run_episode(
+async def _run_phases(
     env: Any,
     task_index: int,
     opts: AgentOptions,
     output_dir: Path,
-    *,
-    session: Any = None,
-) -> EpisodeResult:
-    """Run one variant of ``env`` and save its trace under ``output_dir``.
+    session: Any,
+    on_agent_start: Optional[Callable[[], None]],
+    result: EpisodeResult,
+) -> None:
+    """Setup, agent and evaluation; fills ``result`` as each phase ends."""
+    from ..environment import call_function
 
-    ``session`` is a connected desktop session; ``None`` opens the task's
-    sandbox through ``env.reset`` (and ``env.close`` releases it).
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    env.headless = True
-    try:
-        tid = env.tracing.start()
-        print(f"Tracing started. trajectory_id={tid}")
-    except Exception:  # noqa: BLE001
-        print("Failed to start tracing; continuing without trace.")
-
-    timing: dict = {}
+    timing = result.timing
     setup_started = _now()
     if session is None:
         _, task_cfg = await env.reset(task_id=task_index)
@@ -152,7 +195,7 @@ async def run_episode(
         if env.tasks_config_fn is None:
             raise EpisodeError("no @cb.tasks_config function found")
         tasks = env.tasks_config_fn()
-        if task_index >= len(tasks):
+        if not 0 <= task_index < len(tasks):
             raise EpisodeError(f"variant {task_index} out of range ({len(tasks)} variants)")
         task_cfg = tasks[task_index]
         env.current_task = task_cfg
@@ -165,7 +208,7 @@ async def run_episode(
             print(f"✓ Desktop ready in {time.perf_counter() - waited:.2f}s")
         t0 = time.perf_counter()
         if env.setup_task_fn:
-            await env.setup_task_fn(task_cfg, session)
+            await call_function(env.setup_task_fn, task_cfg, session)
         await asyncio.sleep(2.0)
         shot = await _screenshot(session)
         elapsed = time.perf_counter() - t0
@@ -178,13 +221,15 @@ async def run_episode(
         )
 
     timing["setup"] = (setup_started, _now())
-    result = EpisodeResult(success=True, timing=timing, description=task_cfg.description)
+    result.description = task_cfg.description
     agent_started = _now()
+    if on_agent_start is not None:
+        on_agent_start()
     if opts.dump:
         print("ℹ Dump mode: skipping solver")
     elif opts.oracle:
         if env.solve_task_fn:
-            await env.solve_task_fn(task_cfg, session)
+            await call_function(env.solve_task_fn, task_cfg, session)
             shot = await _screenshot(session)
             print("✓ Solution complete")
             _record(env, "solve", {"completed": True}, [shot])
@@ -221,13 +266,18 @@ async def run_episode(
     timing["agent"] = (agent_started, _now())
     if env.evaluate_task_fn:
         verify_started = _now()
-        evaluation = await env.evaluate_task_fn(task_cfg, session)
+        evaluation = await call_function(env.evaluate_task_fn, task_cfg, session)
         timing["verifier"] = (verify_started, _now())
         result.evaluation = evaluation
         result.reward = reward_of(evaluation)
         print(f"✓ Evaluation result: {evaluation}")
         _record(env, "evaluate", {"result": evaluation})
 
+
+def _save_traces(
+    env: Any, task_index: int, opts: AgentOptions, output_dir: Path, result: EpisodeResult
+) -> None:
+    """Write the trace dataset and ``trajectory.json``; neither can fail a task."""
     trace_dir = output_dir / f"task_{task_index}_trace"
     try:
         env.tracing.save_to_disk(
@@ -250,7 +300,7 @@ async def run_episode(
             session_id=getattr(env.tracing, "trajectory_id", None),
             agent_name=opts.label,
             model_name=opts.model,
-            description=task_cfg.description,
+            description=result.description or "",
             evaluation=result.evaluation,
             reward=result.reward,
         )
@@ -258,4 +308,56 @@ async def run_episode(
     except Exception as error:  # noqa: BLE001 - optional export
         print(f"Warning: Failed to write trajectory.json: {error}")
 
+
+def discard_evidence(output_dir: Path, task_index: int) -> None:
+    """Remove what an earlier :func:`run_episode` of this variant left in ``output_dir``.
+
+    Only for a directory that is the variant's own: ``trajectory.json`` and
+    ``imgs`` carry no task index. Raises ``OSError`` if something has to stay.
+    """
+    for name in (
+        "trajectory.json",
+        "imgs",
+        f"task_{task_index}_trace",
+        f"task_{task_index}_agent_logs",
+    ):
+        path = output_dir / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+
+
+async def run_episode(
+    env: Any,
+    task_index: int,
+    opts: AgentOptions,
+    output_dir: Path,
+    *,
+    session: Any = None,
+    on_agent_start: Optional[Callable[[], None]] = None,
+) -> EpisodeResult:
+    """Run one variant of ``env`` and save its trace under ``output_dir``.
+
+    ``session`` is a connected desktop session; ``None`` opens the task's
+    sandbox through ``env.reset`` (and ``env.close`` releases it).
+    ``on_agent_start`` is called once setup is done and the attempt begins.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    env.headless = True
+    try:
+        tid = env.tracing.start()
+        print(f"Tracing started. trajectory_id={tid}")
+    except Exception:  # noqa: BLE001
+        print("Failed to start tracing; continuing without trace.")
+
+    result = EpisodeResult(success=True)
+    finished = False
+    try:
+        await _run_phases(env, task_index, opts, output_dir, session, on_agent_start, result)
+        finished = True
+    finally:
+        # A failed or cancelled attempt keeps the steps it recorded.
+        if finished or getattr(getattr(env, "tracing", None), "_rows", None):
+            _save_traces(env, task_index, opts, output_dir, result)
     return result

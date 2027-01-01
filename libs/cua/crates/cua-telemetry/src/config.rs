@@ -3,12 +3,13 @@
 //! One decision for every Cua program, highest precedence first:
 //!
 //! 1. `DO_NOT_TRACK` set to anything but `0` or empty: off.
-//! 2. `CUA_TELEMETRY`: `0/false/no/off` off, `1/true/yes/on` on.
-//! 3. Legacy switches, off only: `CUA_TELEMETRY_ENABLED=false`,
-//!    `CUA_TELEMETRY_DISABLED=1`.
+//! 2. `CUA_TELEMETRY`: `1/true/yes/on` on, anything else but empty off.
+//! 3. Legacy switches, off only: `CUA_TELEMETRY_ENABLED` set to anything but
+//!    a yes or blank, `CUA_TELEMETRY_DISABLED` to anything but a no or blank.
 //! 4. `$CUA_HOME/config.toml`, `[telemetry] enabled = "off"` (what
 //!    `cua config set telemetry off`, `cua telemetry off` and the Spaces app's
-//!    Settings write).
+//!    Settings write). A file that cannot be read or parsed, or a home whose
+//!    name is not Unicode: off.
 //! 5. A CI environment: off (turn it on with `CUA_TELEMETRY=1`; events are
 //!    then marked `is_ci`).
 //! 6. Otherwise on.
@@ -132,9 +133,15 @@ pub struct Decision {
 /// An environment lookup (the process environment, or a map in tests).
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// The process environment.
+/// The process environment. What is not Unicode in a value becomes U+FFFD: a
+/// switch set to it is set, not missing.
 pub fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// Whether [`process_env`] could not give `path` as it is.
+fn undecodable(path: &str) -> bool {
+    path.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// `0/false/no/off` → false, `1/true/yes/on` → true.
@@ -169,15 +176,30 @@ pub fn is_test_run(env: Env<'_>) -> bool {
         || env("NODE_ENV").is_some_and(|s| s.trim().eq_ignore_ascii_case("test"))
 }
 
-/// The cua home: `$CUA_HOME`, else `~/.cua`.
+/// The cua home: `$CUA_HOME`, else `~/.cua`. A variable that is blank or not
+/// Unicode is passed over; [`decide`] is off for the latter.
 pub fn cua_home(env: Env<'_>) -> Option<PathBuf> {
-    if let Some(h) = env("CUA_HOME").filter(|h| !h.trim().is_empty()) {
+    let usable = |name: &str| env(name).filter(|h| !h.trim().is_empty() && !undecodable(h));
+    if let Some(h) = usable("CUA_HOME") {
         return Some(PathBuf::from(h));
     }
-    env("HOME")
-        .or_else(|| env("USERPROFILE"))
-        .filter(|h| !h.trim().is_empty())
+    usable("HOME")
+        .or_else(|| usable("USERPROFILE"))
         .map(|h| PathBuf::from(h).join(".cua"))
+}
+
+/// The config file of a cua home that is set and not Unicode, so that it
+/// cannot be read (its path as far as it is known).
+fn unreadable_config(env: Env<'_>) -> Option<PathBuf> {
+    let set = |name: &str| env(name).filter(|h| !h.trim().is_empty());
+    let home = match set("CUA_HOME") {
+        Some(h) => undecodable(&h).then(|| PathBuf::from(h)),
+        None => set("HOME")
+            .or_else(|| set("USERPROFILE"))
+            .filter(|h| undecodable(h))
+            .map(|h| PathBuf::from(h).join(".cua")),
+    };
+    home.map(|h| config_path(&h))
 }
 
 /// `$CUA_HOME/config.toml`.
@@ -190,17 +212,32 @@ pub fn state_dir(home: &Path) -> PathBuf {
     home.join("telemetry")
 }
 
-/// The `[telemetry] enabled` value in the config file, if set.
+/// The `[telemetry] enabled` value in the config file, if set (`telemetry =
+/// "off"` works too).
+///
+/// The file may hold an opt-out, so doubt means off: one that exists but
+/// cannot be read or parsed, or a value that is neither on nor off, never
+/// turns usage data back on.
 pub fn config_value(home: &Path) -> Option<bool> {
-    let text = std::fs::read_to_string(config_path(home)).ok()?;
-    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
-    let v = doc.get("telemetry")?.get("enabled")?.as_value()?;
-    match v {
-        toml_edit::Value::Boolean(b) => Some(*b.value()),
-        toml_edit::Value::String(s) => parse_bool(s.value()),
-        toml_edit::Value::Integer(i) => Some(*i.value() != 0),
-        _ => None,
-    }
+    let text = match std::fs::read_to_string(config_path(home)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(false),
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return Some(false);
+    };
+    let telemetry = doc.get("telemetry")?;
+    let value = match telemetry.as_table_like() {
+        Some(table) => table.get("enabled")?.as_value(),
+        None => telemetry.as_value(),
+    };
+    Some(match value {
+        Some(toml_edit::Value::Boolean(b)) => *b.value(),
+        Some(toml_edit::Value::String(s)) => parse_bool(s.value()).unwrap_or(false),
+        Some(toml_edit::Value::Integer(i)) => *i.value() != 0,
+        _ => false,
+    })
 }
 
 /// Writes `[telemetry] enabled = "on"|"off"` to the config file, keeping
@@ -215,10 +252,19 @@ pub fn write_config_value(home: &Path, enabled: bool) -> std::io::Result<PathBuf
     let mut doc = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    if !doc.contains_table("telemetry") {
-        doc["telemetry"] = toml_edit::table();
+    let value = toml_edit::value(if enabled { "on" } else { "off" });
+    match doc
+        .get_mut("telemetry")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        Some(table) => {
+            table.insert("enabled", value);
+        }
+        None => {
+            doc["telemetry"] = toml_edit::table();
+            doc["telemetry"]["enabled"] = value;
+        }
     }
-    doc["telemetry"]["enabled"] = toml_edit::value(if enabled { "on" } else { "off" });
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -271,14 +317,18 @@ pub fn decide(env: Env<'_>, home: Option<&Path>) -> Decision {
     }) {
         return d(false, Source::DoNotTrack);
     }
-    if let Some(b) = env(ENV_TELEMETRY).as_deref().and_then(parse_bool) {
-        return d(b, Source::Env);
+    if let Some(v) = env(ENV_TELEMETRY).filter(|v| !v.trim().is_empty()) {
+        // Somebody set the switch: a word it does not know is not a yes.
+        return d(parse_bool(&v).unwrap_or(false), Source::Env);
     }
-    if env(ENV_LEGACY_ENABLED).as_deref().and_then(parse_bool) == Some(false) {
-        return d(false, Source::LegacyEnv(ENV_LEGACY_ENABLED));
+    // The legacy switches only turn it off, by the same rule.
+    for (name, harmless) in [(ENV_LEGACY_ENABLED, true), (ENV_LEGACY_DISABLED, false)] {
+        if env(name).is_some_and(|v| !v.trim().is_empty() && parse_bool(&v) != Some(harmless)) {
+            return d(false, Source::LegacyEnv(name));
+        }
     }
-    if env(ENV_LEGACY_DISABLED).as_deref().and_then(parse_bool) == Some(true) {
-        return d(false, Source::LegacyEnv(ENV_LEGACY_DISABLED));
+    if let Some(path) = unreadable_config(env) {
+        return d(false, Source::Config(path));
     }
     if let Some(home) = home
         && let Some(b) = config_value(home)

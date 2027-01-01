@@ -35,11 +35,12 @@ SETUP="$(mktemp -d "${TMPDIR:-/tmp}/cua-input-gate.XXXXXX")/setup"
 mkdir -m 700 "$SETUP"
 (umask 077; openssl rand -hex 32 >"$SETUP/env-token")
 log() { echo "[macos-input $(date +%T)] $*" >&2; }
+# shellcheck source=lume-run.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lume-run.sh"
 cleanup() {
     rm -rf "$(dirname "$SETUP")"
     lume stop "$NAME" >/dev/null 2>&1 || true
-    local pid
-    for pid in $(pgrep -f "lume run $NAME --display none" || true); do kill "$pid" 2>/dev/null || true; done
+    end_lume_run
     lume delete "$NAME" --force >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -51,7 +52,7 @@ log "building the e2e_macos_input test"
 log "cloning $VM -> $NAME"
 lume clone "$VM" "$NAME"
 lume set "$NAME" --memory "$MEMORY"
-lume run "$NAME" --display none --detach --shared-dir "$SETUP:ro" --log-file "$OUT/lume.log" >/dev/null
+start_lume_run "$NAME" --display none --shared-dir "$SETUP:ro" --log-file "$OUT/lume.log"
 guest() { lume ssh "$NAME" -t "${2:-60}" "$1" </dev/null; }
 up=0
 for _ in $(seq 1 $((TIMEOUT / 5))); do guest 'echo up' 2>/dev/null | grep -q up && { up=1; break; }; sleep 5; done

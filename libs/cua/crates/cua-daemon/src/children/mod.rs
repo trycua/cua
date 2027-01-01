@@ -4,6 +4,7 @@
 //! - [`capability`]: the per-Space spawn capability this host mints.
 //! - [`home`]: what an agent home (a Space made on the first ask-first request and reused)
 //!   may reach beyond its own tree, and what the person must approve.
+//! - [`image`]: what a Space may start a child or a pool job from.
 //! - [`tree`]: who is whose child; every answer stays inside the caller's
 //!   subtree.
 //! - [`api`]: `SpaceService` and `DaemonService` answered for one Space's
@@ -20,6 +21,7 @@ pub mod bridge;
 pub mod budget;
 pub mod capability;
 pub mod home;
+mod image;
 pub mod reaper;
 pub mod runs;
 #[cfg(test)]
@@ -38,6 +40,16 @@ use crate::server::Shared;
 
 /// The feature a daemon reached on a spawn channel reports.
 pub const CHILDREN_FEATURE: &str = "children";
+
+/// Creates `dir` without recreating missing ancestor directories, so a
+/// background writer cannot bring a deleted home directory back.
+pub(crate) fn ensure_spawn_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 /// The capability a request presented (for the passthrough's bearer).
 #[derive(Clone, Debug)]
@@ -67,6 +79,9 @@ pub struct Children {
     pub authority: capability::Authority,
     /// Trees' budgets and the reservations of creates in flight.
     pub budget: budget::Ledger,
+    /// Runs the pool said are over and no longer lists: not asked about
+    /// again ([`bridge::write_job_rows`]).
+    pub(crate) runs_over: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Children {
@@ -80,6 +95,7 @@ impl Children {
         Ok(Self {
             authority: capability::Authority::open(home)?,
             budget: budget::Ledger::open(home),
+            runs_over: Default::default(),
         })
     }
 }
@@ -100,29 +116,66 @@ impl Drop for Held {
 }
 
 /// What the children of `root`'s tree hold now: each counts as a Space;
-/// the ones not stopped hold their vCPUs and memory.
-pub(crate) fn tree_usage(shared: &Shared, root: &str) -> budget::Usage {
+/// the ones not stopped hold their vCPUs and memory. An error when the
+/// records can't be read: that is no empty tree.
+pub(crate) fn tree_usage(shared: &Shared, root: &str) -> cua_spaces::Result<budget::Usage> {
     let spaces = shared.runtime.spaces();
-    let links = api::links_of(spaces);
+    let links = api::links_of(spaces)?;
     let mut u = budget::Usage::default();
     let ledger = shared.children.as_deref().map(|c| &c.budget);
     for id in tree::subtree(&links, root) {
-        u.spaces += 1;
-        let (power, _) = spaces.power_of(&id);
-        if power == "stopped" {
+        u.spaces = u.spaces.saturating_add(1);
+        if is_stopped(spaces, &id) {
             continue;
         }
-        let (cpus, mem) = match ledger.and_then(|l| l.cost(&id)) {
-            Some(c) => (c.vcpus, c.memory_mb),
-            None => local_size(shared, &id),
-        };
-        u.vcpus += cpus;
-        u.memory_mb += mem;
+        let (cpus, mem) = size_of(shared, &id);
+        u.vcpus = u.vcpus.saturating_add(cpus);
+        u.memory_mb = u.memory_mb.saturating_add(mem);
     }
     if let Some(l) = ledger {
         (u.usd_per_hour, u.usd_spent) = l.spend(root, unix_now());
     }
-    u
+    Ok(u)
+}
+
+/// Whether the Space `id` is stopped, holding no vCPUs and no memory. A
+/// suspended one keeps its memory, so it is not.
+fn is_stopped(spaces: &cua_spaces::Spaces, id: &str) -> bool {
+    spaces.power_of(id).1 == cua_sandbox_core::PowerState::Stopped.as_str()
+}
+
+/// The vCPUs and memory (MiB) the child `id` holds while it is on: what it
+/// was made with, else its recorded size.
+fn size_of(shared: &Shared, id: &str) -> (u32, u64) {
+    match shared.children.as_deref().and_then(|c| c.budget.cost(id)) {
+        Some(c) => (c.vcpus, c.memory_mb),
+        None => local_size(shared, id),
+    }
+}
+
+/// Reserves what turning on `space` takes from `root`'s tree: the size of
+/// each stopped Space among it and its children, which start with it.
+/// `None` when none of them is stopped.
+pub(crate) fn admit_start(
+    shared: &Arc<Shared>,
+    root: &str,
+    space: &str,
+) -> Result<Option<Held>, tonic::Status> {
+    let spaces = shared.runtime.spaces();
+    let links = api::links_of(spaces).map_err(api::records_unread)?;
+    let mut ask = budget::Ask::default();
+    let mut any = false;
+    for id in tree::subtree(&links, space)
+        .into_iter()
+        .chain([space.to_owned()])
+        .filter(|id| is_stopped(spaces, id))
+    {
+        any = true;
+        let (cpus, mem) = size_of(shared, &id);
+        ask.vcpus = ask.vcpus.saturating_add(cpus);
+        ask.memory_mb = ask.memory_mb.saturating_add(mem);
+    }
+    any.then(|| admit(shared, root, ask)).transpose()
 }
 
 fn unix_now() -> u64 {
@@ -168,10 +221,19 @@ pub(crate) fn admit(
         });
     };
     let limits = c.budget.budget(root).effective();
-    let used = tree_usage(shared, root);
+    let used = || {
+        tree_usage(shared, root).map_err(|e| {
+            tracing::warn!(%root, error = %e, "refused a child: what its tree uses could not be read");
+            budget::Refusal(
+                "what this tree uses could not be read on this computer, so no child is made; \
+                 try again, and tell the owner if it stays"
+                    .into(),
+            )
+        })
+    };
     let ticket = c
         .budget
-        .reserve(root, &limits, &used, ask)
+        .reserve(root, &limits, used, ask)
         .map_err(|r| tonic::Status::resource_exhausted(r.0))?;
     Ok(Held {
         shared: shared.clone(),
@@ -360,7 +422,7 @@ async fn child_env_passthrough(
         Ok(env) => env,
         Err(e) => return crate::passthrough::error_response(e.into(), grpc),
     };
-    crate::passthrough::forward(env, headers, &rest, req, ws).await
+    crate::passthrough::forward(env, headers, req, ws).await
 }
 
 /// Serves `app` on one relayed stream (HTTP/1.1 or h2c).

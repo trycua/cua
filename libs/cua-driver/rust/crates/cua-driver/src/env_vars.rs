@@ -8,8 +8,7 @@
 //! `environ` array while another thread walks it, and libc's own readers (the
 //! resolver inside `getaddrinfo`, libX11) take no lock, so the test binary
 //! crashes with SIGSEGV. Tests use [`Overrides`] instead; it only affects the
-//! calling thread and the child processes it configures with
-//! [`Overrides::apply`].
+//! calling thread.
 
 use std::ffi::OsString;
 
@@ -25,6 +24,15 @@ pub(crate) fn var_os(name: &str) -> Option<OsString> {
 /// `std::env::var(name).ok()`, seen through the calling test thread's overrides.
 pub(crate) fn var(name: &str) -> Option<String> {
     var_os(name).and_then(|value| value.into_string().ok())
+}
+
+/// A boolean variable, or `None` when it is unset or unrecognized.
+pub(crate) fn flag(name: &str) -> Option<bool> {
+    match var(name)?.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -71,18 +79,6 @@ mod overrides {
             }
             self
         }
-
-        /// Give a child process this thread's view of the environment.
-        pub(crate) fn apply(command: &mut std::process::Command) {
-            OVERRIDES.with(|map| {
-                for (name, value) in map.borrow().iter() {
-                    match value {
-                        Some(value) => command.env(name, value),
-                        None => command.env_remove(name),
-                    };
-                }
-            });
-        }
     }
 
     impl Drop for Overrides {
@@ -118,5 +114,28 @@ mod overrides {
             assert_eq!(super::var(name), None);
         }
         assert_eq!(get(name), None);
+    }
+
+    #[test]
+    fn flags_ignore_case_and_whitespace_and_nothing_else() {
+        let name = "CUA_DRIVER_ENV_VARS_TEST_FLAG";
+        let mut env = Overrides::new();
+        for (value, flag) in [
+            ("TRUE", Some(true)),
+            (" 1 ", Some(true)),
+            ("Yes", Some(true)),
+            ("on", Some(true)),
+            ("0", Some(false)),
+            ("Off", Some(false)),
+            ("no", Some(false)),
+            ("false", Some(false)),
+            ("", None),
+            ("2", None),
+        ] {
+            env.set(name, value);
+            assert_eq!(super::flag(name), flag, "{value:?}");
+        }
+        env.unset(name);
+        assert_eq!(super::flag(name), None);
     }
 }

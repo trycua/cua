@@ -442,3 +442,98 @@ async fn a_sealed_modal_token_signs_in_the_helper_and_nothing_else_sees_it() {
     );
     assert!(cua_byoc::modal::profile_token(toml, Some("c")).is_none());
 }
+
+/// Modal shows a finished sandbox without its tags. Deleting one is done, not
+/// refused as somebody else's: every Modal sandbox ends within a day.
+#[tokio::test]
+async fn a_finished_modal_sandbox_can_be_deleted() {
+    let (_dir, fake, sandboxes) = world().await;
+    let clouds = sandboxes.clouds().unwrap();
+    clouds.connect(&target(), false, None).await.unwrap();
+    sandboxes.create(create("box")).await.unwrap();
+    for sb in fake.sandboxes.lock().unwrap().values_mut() {
+        *sb = json!({"id": sb["id"], "status": "stopped"});
+    }
+    sandboxes.delete("box").await.unwrap();
+    assert!(clouds.status(None).await.unwrap().resources.is_empty());
+}
+
+/// A sealed link never signs in with this device's own Modal profile, which
+/// may be another workspace's.
+#[tokio::test]
+async fn a_sealed_link_never_uses_the_devices_own_sign_in() {
+    use cua_byoc::CloudApi as _;
+    let fake = Arc::new(FakeModal::default());
+    let api = ModalApi::with(
+        fake.clone(),
+        Arc::new(FixedConfigSource(ImageConfig::default())),
+        None,
+    );
+    let sealed = cua_byoc::Connection {
+        provider: "modal".into(),
+        auth: cua_byoc::Auth::Sealed {
+            conn_id: "conn_1".into(),
+        },
+        ..Default::default()
+    };
+    let e = api.list_owned(&sealed, "me").await.unwrap_err();
+    assert!(e.to_string().contains("sealed"), "{e}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+/// A connect or test in flight holds a token that may be of another
+/// workspace: only its checks sign in with it, never a call for the
+/// existing link (a delete would "succeed" and leave the sandbox billing).
+#[tokio::test]
+async fn a_token_being_checked_is_not_used_by_other_calls() {
+    use cua_byoc::api::CloudApi as _;
+    let fake = Arc::new(FakeModal::default());
+    fake.sandboxes.lock().unwrap().insert(
+        "sb-1".into(),
+        json!({"id": "sb-1", "status": "running", "tags": cua_byoc::model::tags("owner1", "box", "cloud-1", 1_900_000_000)}),
+    );
+    let api = ModalApi::with(
+        fake.clone(),
+        Arc::new(FixedConfigSource(ImageConfig::default())),
+        None,
+    );
+    let conn = api.resolve(&target()).unwrap();
+    api.stage_secret(&Target {
+        token: Some("ak-other:as-other".into()),
+        ..target()
+    });
+    let ours = api.list_owned(&conn, "owner1").await.unwrap();
+    assert_eq!(ours.len(), 1);
+    assert!(api.describe(&conn, &ours[0]).await.unwrap().is_some());
+    api.delete(&conn, &ours[0], "owner1").await.unwrap();
+    let used = fake.with_token.lock().unwrap().clone();
+    assert!(used.is_empty(), "{used:?}");
+    // The checks themselves do use it.
+    assert!(api.test(&conn).await.ok());
+    let used = fake.with_token.lock().unwrap().clone();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].1, "ak-other");
+}
+
+/// The machine types and the prices of the images are of the same sandboxes.
+#[tokio::test]
+async fn machine_types_cost_what_a_sandbox_of_their_size_costs() {
+    use cua_byoc::api::CloudApi as _;
+    let api = ModalApi::with(
+        Arc::new(FakeModal::default()),
+        Arc::new(FixedConfigSource(ImageConfig::default())),
+        None,
+    );
+    let conn = api.resolve(&target()).unwrap();
+    let types = api.host_types(&conn).await.unwrap();
+    assert!(!types.is_empty());
+    for t in types {
+        let want = cua_byoc::modal::usd_per_hour(t.vcpus, t.memory_mb);
+        assert!(
+            (t.usd_per_hour - want).abs() < 0.0001,
+            "{}: {} is not {want}",
+            t.name,
+            t.usd_per_hour
+        );
+    }
+}

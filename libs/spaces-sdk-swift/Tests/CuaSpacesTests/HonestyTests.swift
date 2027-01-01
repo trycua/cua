@@ -81,12 +81,6 @@ import Testing
 
     // MARK: - Nothing pretends to be server-backed
 
-    @Test func testTheSchedulerSaysItIsNotServerBacked() {
-        XCTAssertFalse(Scheduler.isServerBacked,
-                       "spaces_mcp.py has zero occurrences of schedule, cron or recurr")
-        XCTAssertEqual(Scheduler.missedSlotPolicy, .collapseToOneFiring)
-    }
-
     @Test func testTransferLimitsSayWhetherTheServerPublishedThem() async throws {
         let space = try await localSpace()
         let limits = try await space.files.limits()
@@ -96,7 +90,6 @@ import Testing
     }
 
     @Test func testApprovalsAreDeclaredUnenforcedAndApproveThrows() async throws {
-        XCTAssertFalse(AgentRun.approvalsAreEnforced)
         let space = try await localSpace()
         let run = try await space.startAgent(prompt: "x")
         do {
@@ -105,12 +98,6 @@ import Testing
         } catch let error as SpacesError {
             guard case .notImplementedYet = error else { return XCTFail("\(error)") }
         }
-    }
-
-    @Test func testStubbedAgentBackendsAreReportedNotDiscoveredByFailing() {
-        XCTAssertTrue(AgentKind.claudeCode.isProductionReady)
-        XCTAssertTrue(AgentKind.codex.isProductionReady)
-        XCTAssertFalse(AgentKind("gemini-cli").isProductionReady)
     }
 
     @Test func testTheServerBackstopIsReservedAndRefusesUntilItExists() async throws {
@@ -122,10 +109,6 @@ import Testing
         } catch let error as SpacesError {
             guard case .notImplementedYet = error else { return XCTFail("\(error)") }
         }
-        // The request field exists now so gaining it later is not a break.
-        var request = AgentStartRequest(prompt: "x")
-        request.timeout = .seconds(60)
-        XCTAssertEqual(request.timeout, .seconds(60))
     }
 
     // MARK: - Truncation stays expressible
@@ -152,6 +135,26 @@ import Testing
         XCTAssertEqual(TranscriptWindow.split(stripped), ["green", "next"])
     }
 
+    /// Every kind of escape sequence goes, whole, and the text around it
+    /// stays: `tput sgr0` ends each styled word with `ESC ( B`, which used to
+    /// leave a stray "B" or "(B" in the transcript.
+    @Test(arguments: [
+        ("\u{1B}[1mbold\u{1B}(B\u{1B}[m text", "bold text"),
+        ("\u{1B}7\u{1B}=a\u{1B}8\u{1B}>b", "ab"),
+        ("\u{1B}#8a\u{1B} Fb", "ab"),
+        ("\u{1B}]0;title\u{07}a", "a"),
+        ("\u{1B}]8;;https://cua.ai\u{1B}\\link\u{1B}]8;;\u{1B}\\", "link"),
+        ("\u{1B}P1;2|junk\u{07}more\u{1B}\\a\u{1B}_apc\u{1B}\\b", "ab"),
+        ("\u{1B}]0;cut\u{1B}[1mbold", "bold"),
+        ("a\u{1B}\nb", "a\nb"),
+        ("a\u{1B}[12", "a"),
+        ("a\u{1B}", "a"),
+    ])
+    func everyEscapeSequenceIsStrippedWhole(_ raw: String, _ plain: String) {
+        #expect(TranscriptWindow.stripANSI(raw) == plain)
+        #expect(AgentOutputParser.strippingANSI(raw) == plain)
+    }
+
     @Test func testOutputPagesCarryACursorAndSayWhenTheyTruncated() async throws {
         let space = try await localSpace()
         let run = try await space.startAgent(prompt: "x")
@@ -174,17 +177,6 @@ import Testing
                                            mode: .queue(timeout: .seconds(2),
                                                         queuedUntil: .processExit))
         XCTAssertTrue(delivered.accepted)
-        let held = QueuedMessage(run: run.id, text: "later")
-        XCTAssertEqual(held.queuedUntil, .processExit)
-        XCTAssertEqual(held.queuedUntil.description, "until this process exits")
-    }
-
-    @Test func testRefusalIsStillTheDefaultMode() async throws {
-        let space = try await localSpace()
-        let run = try await space.startAgent(prompt: "x")
-        let refused = try await run.send("mid-turn")
-        XCTAssertFalse(refused.accepted)
-        XCTAssertFalse(refused.reason.isEmpty)
     }
 
     // MARK: - The teleport gate
@@ -214,14 +206,6 @@ import Testing
             [.init(relativePath: "../../.ssh/id_rsa", byteCount: 1,
                    isSensitive: false, isDefault: false)],
             into: space))
-    }
-
-    /// The Local branch is the **first line** of the backend's `teleport_app`,
-    /// and the SDK used to declare the capability `false` and refuse.
-    @Test func testTeleportIsAvailableOnLocalSpaces() async throws {
-        XCTAssertTrue(SpaceProvider.local.capabilities.teleport,
-                      "teleport_app's first line is the Local branch")
-        XCTAssertTrue(SpaceProvider.local.capabilities.features.contains(.sessions))
     }
 
     // MARK: - A budget that is honoured

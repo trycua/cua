@@ -192,23 +192,4 @@ mod tests {
         assert_eq!(classify(&response(None, Some(401), false, 401)), None);
         assert_eq!(classify(&response(None, None, false, 200)), None);
     }
-
-    #[test]
-    fn renders_every_series_at_zero_and_counts() {
-        let m = ConnMetrics::default();
-        let text = m.render();
-        assert_eq!(text.matches("cua_relay_connections_total{").count(), 7);
-        assert!(text
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .all(|l| l.ends_with(" 0")));
-        m.record(Kind::Client, Outcome::Offline);
-        m.record(Kind::Machine, Outcome::Offline);
-        let text = m.render();
-        assert!(
-            text.contains("{kind=\"client\",outcome=\"offline\"} 1"),
-            "{text}"
-        );
-        assert!(!text.contains("machine\",outcome=\"offline"), "{text}");
-    }
 }

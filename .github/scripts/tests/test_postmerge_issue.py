@@ -43,7 +43,7 @@ class PostMerge(unittest.TestCase):
         self.assertTrue([c for c in calls if c[:3] == ("issue", "comment", "7")])
 
     def test_other_workflows_issue_is_not_reused(self):
-        run, _ = runner([{"number": 7, "title": pm.title_for("CI: Cua Spaces")}])
+        run, _ = runner([{"number": 7, "title": pm.title_for("CI: Cua Spaces web UI and Electron shell")}])
         self.assertEqual(pm.act(a(), run), "opened")
 
     def test_green_closes_the_open_issue(self):

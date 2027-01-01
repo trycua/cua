@@ -233,3 +233,39 @@ def test_record_writes_summary_only(env, capsys):
     (d / "x.json").write_text(json.dumps({"suite": "s", "run_id": "9", "run_attempt": "2", "flaky": [{"id": "t::x"}]}))
     assert flaky.main(["record", "--dir", str(d)]) == 0
     assert "t::x" in (env / "summary.md").read_text()
+
+
+def run_log(env, first, *extra):
+    """A fake `swift test`: the first run logs `first` and fails, a rerun (--filter) passes."""
+    script = (
+        "import sys\n"
+        "if '--filter' in sys.argv: print('\u2714 Test racy() passed after 0.1 seconds.'); raise SystemExit(0)\n"
+        f"print({first!r}); raise SystemExit(1)"
+    )
+    return flaky.main(["run", "--suite", "t", "--format", "log", *extra, "--", sys.executable, "-c", script])
+
+
+RACY = "\u25c7 Test racy() started.\n\u2718 Test racy() failed after 0.1 seconds with 1 issue.\n"
+
+
+def test_log_rerun_forgives_a_test_that_passes_on_retry(env):
+    skipped = "\u279c Test off() skipped.\n"
+    cases = "\u25c7 Test many(x:) started.\n\u2714 Test many(x:) with 3 test cases passed after 0.1 seconds.\n"
+    xctest = "Test Case '-[L.X testY]' started.\nTest Case '-[L.X testY]' skipped (0.1 seconds).\n"
+    end = "\u25c7 Test run started.\n\u2718 Test run with 3 tests failed after 0.1 seconds with 1 issue."
+    assert run_log(env, RACY + skipped + cases + xctest + end, "--rerun-failed") == 0
+
+
+@pytest.mark.parametrize("crash", [
+    "\u25c7 Test crashes() started.",
+    "Test Case '-[L.X testCrash]' started.",
+    "error: Exited with unexpected signal code 11",
+])
+def test_log_rerun_does_not_hide_a_crash(env, crash):
+    assert run_log(env, RACY + crash, "--rerun-failed") == 1
+
+
+def test_quarantined_log_failure_does_not_hide_a_crash(env):
+    flaky.QUARANTINE_FILE.write_text(json.dumps({"entries": [entry(test="racy()")]}))
+    assert run_log(env, RACY) == 0
+    assert run_log(env, RACY + "\u25c7 Test crashes() started.") == 1

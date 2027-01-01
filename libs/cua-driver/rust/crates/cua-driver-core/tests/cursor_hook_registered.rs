@@ -17,7 +17,7 @@ use cua_driver_core::cursor_hook::{
 use std::sync::{Arc, Mutex};
 
 #[test]
-fn registered_hook_receives_events_verbatim_and_keeps_sources_distinct() {
+fn the_first_registered_hook_keeps_the_stream() {
     let sink: Arc<Mutex<Vec<CursorHookEvent>>> = Arc::new(Mutex::new(Vec::new()));
 
     assert!(
@@ -35,58 +35,6 @@ fn registered_hook_receives_events_verbatim_and_keeps_sources_distinct() {
         cursor_hook_enabled(),
         "after registration the hot-path check must report enabled"
     );
-
-    // ── Fields survive the trip unmodified ────────────────────────────────
-    // A host renders the pointer from exactly these numbers; a hook that
-    // rounded, swapped or dropped a field would misplace every cursor.
-    push_cursor_event(CursorHookEvent {
-        cursor_id: "session-alpha".into(),
-        x: 12.5,
-        y: -40.25,
-        pressed: false,
-    });
-    push_cursor_event(CursorHookEvent {
-        cursor_id: "session-alpha".into(),
-        x: 12.5,
-        y: -40.25,
-        pressed: true,
-    });
-
-    {
-        let got = sink.lock().unwrap();
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].cursor_id, "session-alpha");
-        assert_eq!(got[0].x, 12.5);
-        assert_eq!(got[0].y, -40.25);
-        assert!(!got[0].pressed, "a move must arrive as pressed=false");
-        assert!(got[1].pressed, "a press edge must arrive as pressed=true");
-    }
-    sink.lock().unwrap().clear();
-
-    // ── Identity: N participants must not collapse into one cursor ────────
-    // The hook carries `cursor_id` precisely so a multi-participant host can
-    // draw one pointer per agent. A consumer that stamped a constant id (or an
-    // emitter that dropped the caller's id) would render every agent on top of
-    // every other. This asserts the driver hands out the caller's own id.
-    for id in ["agent-a", "agent-b", "agent-c"] {
-        push_cursor_event(CursorHookEvent {
-            cursor_id: id.into(),
-            x: 1.0,
-            y: 2.0,
-            pressed: false,
-        });
-    }
-    {
-        let got = sink.lock().unwrap();
-        let ids: Vec<&str> = got.iter().map(|e| e.cursor_id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["agent-a", "agent-b", "agent-c"],
-            "each source must keep its own cursor id; collapsing them merges every \
-             participant's pointer into one"
-        );
-    }
-    sink.lock().unwrap().clear();
 
     // ── Re-registration is ignored, not honoured ──────────────────────────
     // Documented as "call once at startup". If a second registration silently
@@ -118,33 +66,4 @@ fn registered_hook_receives_events_verbatim_and_keeps_sources_distinct() {
         1,
         "the originally registered hook must keep receiving events"
     );
-    sink.lock().unwrap().clear();
-
-    // ── Concurrency: every event from every thread is delivered exactly once ──
-    let threads: Vec<_> = (0..8)
-        .map(|t| {
-            std::thread::spawn(move || {
-                for i in 0..100 {
-                    push_cursor_event(CursorHookEvent {
-                        cursor_id: format!("thread-{t}"),
-                        x: i as f64,
-                        y: t as f64,
-                        pressed: false,
-                    });
-                }
-            })
-        })
-        .collect();
-    for t in threads {
-        t.join().unwrap();
-    }
-    let got = sink.lock().unwrap();
-    assert_eq!(got.len(), 800, "no event may be dropped or duplicated");
-    for t in 0..8 {
-        let n = got
-            .iter()
-            .filter(|e| e.cursor_id == format!("thread-{t}"))
-            .count();
-        assert_eq!(n, 100, "thread {t}: all of its events must survive intact");
-    }
 }

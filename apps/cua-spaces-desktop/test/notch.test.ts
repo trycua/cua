@@ -13,7 +13,6 @@ import { fakeCore, manualClock, MOTION } from "./fakeNotchCore";
 
 const require = createRequire(import.meta.url);
 const config = require("../electron-builder.config.cjs");
-const pkg = require("../package.json");
 
 describe("where the notch runs", () => {
   it("runs on macOS 26 and later only (the SwiftUI app's minimum)", () => {
@@ -37,8 +36,7 @@ describe("where the notch runs", () => {
 });
 
 describe("packaging the notch", () => {
-  it("builds the helper with pnpm notch and ships it in Contents/Helpers when built", () => {
-    expect(pkg.scripts.notch).toBe("node scripts/build-notch.mjs");
+  it("ships the helper in Contents/Helpers when built", () => {
     const files = config.mac.extraFiles as { from: string; to: string }[];
     for (const f of files) {
       expect(f.from.endsWith(path.join("native", "notch", "Cua Spaces Notch.app"))).toBe(true);
@@ -60,7 +58,10 @@ class FakeChild extends EventEmitter {
     this.stdin.on("data", (c: string) => (this.written += c));
   }
   get received(): { type: string; [k: string]: unknown }[] {
-    return this.written.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    return this.written
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
   }
   say(m: unknown) {
     this.stdout.write(`${JSON.stringify(m)}\n`);
@@ -185,6 +186,23 @@ describe("the notch end to end (fake helper)", () => {
     await vi.waitFor(() => expect(again.received.map((m) => m.type)).toEqual(["hello", "state", "thumbnail"]));
   });
 
+  it("clears a dropped thumbnail in the helper, and a restarted helper does not get it back", async () => {
+    const { notch, children, clock } = setup();
+    const c = children[0]!;
+    c.say({ type: "stage", open: true });
+    await vi.waitFor(() => expect(c.received.some((m) => m.type === "thumbnail")).toBe(true));
+    c.say({ type: "stage", open: false });
+    notch.dropThumbnail("local:aurora");
+    await vi.waitFor(() => expect(c.received.at(-1)).toEqual({ type: "thumbnail", id: "local:aurora" }));
+    c.exitCode = 1;
+    c.emit("exit", 1, null);
+    clock.advance(500);
+    const again = children[1]!;
+    await vi.waitFor(() => expect(again.received.map((m) => m.type)).toContain("state"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(again.received.some((m) => m.type === "thumbnail")).toBe(false);
+  });
+
   // The recheck on a Mac without a notch: the setting taken over from the
   // SwiftUI app hides the notch at launch, the helper reports a screen with
   // no notch, and turning the setting on shows it with a layout for that
@@ -261,29 +279,35 @@ describe("window drags onto the app's own Space tiles (fake helper)", () => {
 });
 
 describe("window drags onto the notch", () => {
-    it("follows window drags with the SDK's teleport handle once there is one", async () => {
-      let handle: { windowDragSupported(): boolean; windowDragPermitted(): boolean; requestWindowDragPermission(): boolean; startWindowDrag: ReturnType<typeof vi.fn>; captureWindowThumbnail(): ArrayBuffer } | null = null;
-      const t = notchTeleport(() => handle as never);
-      expect(t.windowDragSupported()).toBe(false);
-      expect(t.windowDragPermitted()).toBe(false);
-      await expect(t.startWindowDrag({ onEvent() {} })).rejects.toThrow(/not running/);
-      const monitor = { stop: vi.fn() };
-      handle = {
-        windowDragSupported: () => true,
-        windowDragPermitted: () => true,
-        requestWindowDragPermission: () => true,
-        startWindowDrag: vi.fn(() => monitor),
-        captureWindowThumbnail: () => new ArrayBuffer(3),
-      };
-      expect(t.windowDragSupported()).toBe(true);
-      const listener = { onEvent() {} };
-      const started = t.startWindowDrag(listener);
-      // Not inside the caller's own call: the event tap may take a while to start.
-      expect(handle.startWindowDrag).not.toHaveBeenCalled();
-      expect(await started).toBe(monitor);
-      expect(handle.startWindowDrag).toHaveBeenCalledWith(listener);
-      expect((t.captureWindowThumbnail(7, 320) as ArrayBuffer).byteLength).toBe(3);
-    });
+  it("follows window drags with the SDK's teleport handle once there is one", async () => {
+    let handle: {
+      windowDragSupported(): boolean;
+      windowDragPermitted(): boolean;
+      requestWindowDragPermission(): boolean;
+      startWindowDrag: ReturnType<typeof vi.fn>;
+      captureWindowThumbnail(): ArrayBuffer;
+    } | null = null;
+    const t = notchTeleport(() => handle as never);
+    expect(t.windowDragSupported()).toBe(false);
+    expect(t.windowDragPermitted()).toBe(false);
+    await expect(t.startWindowDrag({ onEvent() {} })).rejects.toThrow(/not running/);
+    const monitor = { stop: vi.fn() };
+    handle = {
+      windowDragSupported: () => true,
+      windowDragPermitted: () => true,
+      requestWindowDragPermission: () => true,
+      startWindowDrag: vi.fn(() => monitor),
+      captureWindowThumbnail: () => new ArrayBuffer(3),
+    };
+    expect(t.windowDragSupported()).toBe(true);
+    const listener = { onEvent() {} };
+    const started = t.startWindowDrag(listener);
+    // Not inside the caller's own call: the event tap may take a while to start.
+    expect(handle.startWindowDrag).not.toHaveBeenCalled();
+    expect(await started).toBe(monitor);
+    expect(handle.startWindowDrag).toHaveBeenCalledWith(listener);
+    expect((t.captureWindowThumbnail(7, 320) as ArrayBuffer).byteLength).toBe(3);
+  });
 });
 
 // CUA-1618: window-drag tracking needs both the SDK (the launch's end) and

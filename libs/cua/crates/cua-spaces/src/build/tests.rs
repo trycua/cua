@@ -24,6 +24,8 @@ struct State {
     /// Every command run, with the builder it ran in.
     execs: Vec<(String, ExecSpec)>,
     puts: Vec<(String, String)>,
+    /// What `put` wrote, by path.
+    files: BTreeMap<String, Vec<u8>>,
     /// Layer a builder was forked from (None: started from the base).
     started_from: Vec<Option<String>>,
     /// Commands containing this text fail with the exit code.
@@ -134,21 +136,14 @@ impl BuildHost for Fake {
             ..Default::default()
         })
     }
-    async fn put(&self, builder: &str, path: &str, _data: Vec<u8>, _mode: u32) -> Result<()> {
-        self.st
-            .lock()
-            .unwrap()
-            .puts
-            .push((builder.to_string(), path.to_string()));
+    async fn put(&self, builder: &str, path: &str, data: Vec<u8>, _mode: u32) -> Result<()> {
+        let mut s = self.st.lock().unwrap();
+        s.puts.push((builder.to_string(), path.to_string()));
+        s.files.insert(path.to_string(), data);
         Ok(())
     }
-    async fn put_file(&self, builder: &str, path: &str, _host: &Path) -> Result<()> {
-        self.st
-            .lock()
-            .unwrap()
-            .puts
-            .push((builder.to_string(), path.to_string()));
-        Ok(())
+    async fn put_file(&self, builder: &str, path: &str, host: &Path) -> Result<()> {
+        self.put(builder, path, std::fs::read(host)?, 0o644).await
     }
     async fn save_layer(&self, _builder: &str, name: &str) -> Result<()> {
         let mut s = self.st.lock().unwrap();
@@ -540,10 +535,10 @@ async fn commands_run_as_the_steps_user_in_its_directory_with_its_env() {
         .into_iter()
         .filter(|e| e.program != "id")
         .collect();
-    // WORKDIR: mkdir as root (the driver is `cua`, so through sudo).
+    // WORKDIR: made as root (the driver is `cua`, so through sudo).
     assert_eq!(execs[0].program, "sudo");
     assert!(
-        execs[0].args.join(" ").contains("mkdir -p -- /srv/app"),
+        execs[0].args.join(" ").contains("make_dir /srv/app"),
         "{:?}",
         execs[0]
     );
@@ -625,7 +620,12 @@ async fn copy_uploads_a_tar_and_applies_owner_and_mode_as_root() {
         .await
         .unwrap();
     let st = fake.st.lock().unwrap();
-    assert_eq!(st.puts.len(), 2, "the tar and the path list: {:?}", st.puts);
+    assert_eq!(
+        st.puts.len(),
+        3,
+        "the tar and two path lists: {:?}",
+        st.puts
+    );
     assert!(st.puts.iter().any(|(_, p)| p.ends_with(".tar")));
     drop(st);
     let line = fake
@@ -635,6 +635,331 @@ async fn copy_uploads_a_tar_and_applies_owner_and_mode_as_root() {
         .unwrap();
     assert!(line.contains("chown -h -- cua:cua"), "{line}");
     assert!(line.contains("MODE=640"), "{line}");
+}
+
+/// Steps run for real: an image below a temporary directory, the steps'
+/// scripts in this computer's shell, `chown` only noted down.
+#[cfg(unix)]
+struct CopyRun {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl CopyRun {
+    /// `None` where tar is not GNU tar, as it is in the images (macOS).
+    fn new() -> Option<Self> {
+        let gnu = ["tar", "gtar"].into_iter().find(|t| {
+            std::process::Command::new(t)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU tar"))
+        });
+        let Some(gnu) = gnu else {
+            if cfg!(target_os = "linux") {
+                panic!("GNU tar is missing");
+            }
+            eprintln!("skipped: needs GNU tar");
+            return None;
+        };
+        let run = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        run.write("context/.keep", 0o644);
+        run.write("image/.keep", 0o644);
+        run.write("tmp/chowned", 0o644);
+        let log = run.path("tmp/chowned");
+        run.tool(
+            "chown",
+            &format!("shift 3; printf '%s\\n' \"$@\" >> '{}'", log.display()),
+        );
+        // What a step packs in the image is kept in `packed.tar`.
+        let real = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("command -v {gnu}")])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        run.tool(
+            "tar",
+            &format!(
+                "tar='{}'\n[ \"$1\" = -cf ] || exec \"$tar\" \"$@\"\n\"$tar\" \"$@\" | tee '{}'",
+                real.trim(),
+                run.path("packed.tar").display()
+            ),
+        );
+        Some(run)
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn write(&self, rel: &str, mode: u32) {
+        let p = self.path(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "").unwrap();
+        self.chmod(rel, mode);
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        let rel = format!("bin/{name}");
+        self.write(&rel, 0o755);
+        std::fs::write(self.path(&rel), format!("#!/bin/sh\n{body}\n")).unwrap();
+    }
+
+    fn chmod(&self, rel: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(self.path(rel), mode).unwrap();
+    }
+
+    fn mode(&self, rel: &str) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(self.path(rel)).unwrap();
+        meta.permissions().mode() & 0o7777
+    }
+
+    /// `COPY --chown=app:app --chmod=<mode> <src> <image>/<dest>`; the paths
+    /// in the image that `chown` got.
+    async fn copy(&self, mode: &str, src: &str, dest: &str) -> Vec<String> {
+        self.steps(vec![BuildStep::Copy {
+            sources: vec![src.into()],
+            dest: self.in_image(dest),
+            owner: Some("app:app".into()),
+            mode: Some(mode.into()),
+            unpack: false,
+        }])
+        .await;
+        let mut chowned = self.chowned();
+        chowned.sort();
+        chowned
+    }
+
+    fn in_image(&self, rel: &str) -> String {
+        format!("{}/{rel}", self.path("image").display())
+    }
+
+    /// Runs the scripts of `steps`.
+    async fn steps(&self, steps: Vec<BuildStep>) {
+        let fake = Fake::new();
+        build(
+            &fake,
+            &recipe(steps),
+            Some(&self.path("context")),
+            &opts(None),
+        )
+        .await
+        .unwrap();
+        // The step's temporary files go below this run's directory.
+        let here = |s: &str| {
+            let tmp = self.path("tmp/build");
+            s.replace("/tmp/.cua-build", tmp.to_str().unwrap())
+        };
+        for (path, data) in &fake.st.lock().unwrap().files {
+            std::fs::write(here(path), data).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        for script in fake.lines() {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &here(&script)])
+                .env("PATH", format!("{}:{path}", self.path("bin").display()))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let left = std::fs::read_dir(self.path("tmp")).unwrap().count();
+        assert_eq!(left, 1, "temporary files stay behind");
+    }
+
+    /// The paths in the image that `chown` got, in order.
+    fn chowned(&self) -> Vec<String> {
+        let image = self.in_image("");
+        let log = std::fs::read_to_string(self.path("tmp/chowned")).unwrap();
+        log.lines()
+            .filter_map(|l| l.strip_prefix(&image).map(str::to_string))
+            .collect()
+    }
+}
+
+/// `COPY --chmod=644 conf/ /etc/` must not close `/etc`, nor give it away
+/// with `--chown`.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_keeps_the_owner_and_mode_of_directories_the_image_has() {
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/etc/app.d/old.conf", 0o600);
+    run.chmod("image/etc", 0o755);
+    run.chmod("image/etc/app.d", 0o711);
+    for f in ["main.conf", "app.d/a.conf", "new/b.conf"] {
+        run.write(&format!("context/conf/{f}"), 0o644);
+    }
+    let chowned = run.copy("750", "conf", "etc/").await;
+    assert_eq!(run.mode("image/etc"), 0o755);
+    assert_eq!(run.mode("image/etc/app.d"), 0o711);
+    assert_eq!(run.mode("image/etc/app.d/old.conf"), 0o600);
+    // What the step created has the owner and mode it asked for.
+    let created = [
+        "etc/app.d/a.conf",
+        "etc/main.conf",
+        "etc/new",
+        "etc/new/b.conf",
+    ];
+    for p in created {
+        assert_eq!(run.mode(&format!("image/{p}")), 0o750, "{p}");
+    }
+    assert_eq!(chowned, created);
+}
+
+/// The parents a `COPY` has to create belong to `--chown`; `--chmod` is for
+/// what is copied, so a file's mode does not close them.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_gives_the_parents_it_creates_the_owner_only() {
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/srv/.keep", 0o644);
+    run.chmod("image/srv", 0o755);
+    run.write("context/main.py", 0o644);
+    let chowned = run.copy("640", "main.py", "srv/app/src/").await;
+    assert_eq!(
+        chowned,
+        ["srv/app", "srv/app/src", "srv/app/src/main.py"],
+        "not /srv, which the image has"
+    );
+    assert_eq!(run.mode("image/srv"), 0o755);
+    assert_eq!(run.mode("image/srv/app/src") & 0o700, 0o700);
+    assert_eq!(run.mode("image/srv/app/src/main.py"), 0o640);
+}
+
+/// `COPY tools/ /bin/` with `/bin -> usr/bin` copies into `/usr/bin`; it does
+/// not put a new directory in place of the symlink.
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_goes_through_a_symlink_to_a_directory_the_image_has() {
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/usr/bin/sh", 0o755);
+    run.chmod("image/usr/bin", 0o755);
+    std::os::unix::fs::symlink("usr/bin", run.path("image/bin")).unwrap();
+    run.write("context/tools/tool", 0o644);
+    let chowned = run.copy("750", "tools", "bin/").await;
+    let target = std::fs::read_link(run.path("image/bin")).unwrap();
+    assert_eq!(target, Path::new("usr/bin"));
+    assert_eq!(run.mode("image/usr/bin"), 0o755);
+    assert_eq!(run.mode("image/usr/bin/sh"), 0o755);
+    assert_eq!(run.mode("image/usr/bin/tool"), 0o750);
+    assert_eq!(chowned, ["bin/tool"]);
+}
+
+/// After `USER app`, the directories a `WORKDIR` makes are the user's, those
+/// on the way too; one the image has is not given away.
+#[cfg(unix)]
+#[tokio::test]
+async fn workdir_gives_the_directories_it_makes_to_the_user() {
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/etc/passwd", 0o644);
+    run.write("image/srv/.keep", 0o644);
+    let workdir = |p: &str| BuildStep::Workdir {
+        path: run.in_image(p),
+    };
+    run.steps(vec![workdir("root")]).await;
+    assert!(run.path("image/root").is_dir());
+    assert!(run.chowned().is_empty(), "root's without a USER");
+    let user = BuildStep::User { user: "app".into() };
+    run.steps(vec![user, workdir("etc"), workdir("srv/my app/src")])
+        .await;
+    assert!(run.path("image/srv/my app/src").is_dir());
+    assert_eq!(run.chowned(), ["srv/my app", "srv/my app/src"]);
+}
+
+#[tokio::test]
+async fn an_owner_without_a_group_gets_one_as_in_docker() {
+    for (user, owner) in [
+        ("app", "app:"),
+        ("app:", "app:"),
+        ("1000", "1000:1000"),
+        ("1000:", "1000:1000"),
+        ("app:staff", "app:staff"),
+        ("root", "''"),
+    ] {
+        let fake = Fake::new();
+        let r = recipe(vec![
+            BuildStep::User { user: user.into() },
+            BuildStep::Workdir { path: "/w".into() },
+        ]);
+        build(&fake, &r, None, &opts(None)).await.unwrap();
+        let line = fake.lines().pop().unwrap();
+        assert!(line.ends_with(&format!("make_dir /w {owner}")), "{line}");
+    }
+}
+
+/// `ADD --chown=app x.tar <dir>`: what the archive holds is the owner's, with
+/// its modes; directories and links to them that the image has stay.
+#[cfg(unix)]
+#[tokio::test]
+async fn add_gives_what_it_unpacks_the_owner() {
+    use std::os::unix::fs::symlink;
+    let Some(run) = CopyRun::new() else { return };
+    run.write("image/opt/usr/bin/sh", 0o755);
+    run.chmod("image/opt/usr/bin", 0o711);
+    symlink("usr/bin", run.path("image/opt/bin")).unwrap();
+
+    let mut ar = tar::Builder::new(Vec::new());
+    let mut add = |kind: tar::EntryType, path: &str, mode: u32| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_mode(mode);
+        h.set_size(0);
+        h.set_uid(7);
+        h.set_gid(7);
+        if kind == tar::EntryType::Symlink {
+            ar.append_link(&mut h, path, "/etc/passwd").unwrap();
+        } else {
+            ar.append_data(&mut h, path, std::io::empty()).unwrap();
+        }
+    };
+    add(tar::EntryType::Directory, "bin/", 0o700);
+    add(tar::EntryType::Regular, "bin/tool", 0o4755);
+    add(tar::EntryType::Regular, "new/a\nfile", 0o640);
+    add(tar::EntryType::Symlink, "link", 0o777);
+    std::fs::write(run.path("context/x.tar"), ar.into_inner().unwrap()).unwrap();
+
+    // The ids of `app` in the image.
+    run.tool("stat", "[ \"$2\" = %u ] && echo 4242 || echo 4343");
+    run.steps(vec![BuildStep::Copy {
+        sources: vec!["x.tar".into()],
+        dest: run.in_image("opt"),
+        owner: Some("app".into()),
+        mode: None,
+        unpack: true,
+    }])
+    .await;
+    assert!(run.chowned().is_empty(), "/opt is the image's");
+    let packed = std::fs::read(run.path("packed.tar")).unwrap_or_default();
+    let mut owners = BTreeMap::new();
+    for e in tar::Archive::new(&packed[..]).entries().unwrap() {
+        let e = e.unwrap();
+        let ids = (e.header().uid().unwrap(), e.header().gid().unwrap());
+        owners.insert(e.path().unwrap().display().to_string(), ids);
+    }
+    let names: Vec<&str> = owners.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "./",
+            "./bin/",
+            "./bin/tool",
+            "./link",
+            "./new/",
+            "./new/a\nfile"
+        ]
+    );
+    assert!(owners.values().all(|o| *o == (4242, 4343)), "{owners:?}");
+
+    let target = |p: &str| std::fs::read_link(run.path(p)).unwrap();
+    assert_eq!(target("image/opt/bin"), Path::new("usr/bin"));
+    assert_eq!(target("image/opt/link"), Path::new("/etc/passwd"));
+    assert_eq!(run.mode("image/opt/usr/bin"), 0o711);
+    assert_eq!(run.mode("image/opt/usr/bin/sh"), 0o755);
+    assert_eq!(run.mode("image/opt/usr/bin/tool"), 0o4755);
+    assert_eq!(run.mode("image/opt/new/a\nfile"), 0o640);
 }
 
 #[tokio::test]
@@ -857,6 +1182,33 @@ fn dockerfiles_become_recipes() {
     );
 }
 
+/// Quotes around a path, a user or a flag's value are the Dockerfile's, not
+/// the value's: the build works in `/srv/my app`, not in `/"/srv/my app"`.
+#[test]
+fn quoted_dockerfile_values_reach_the_recipe_without_their_quotes() {
+    let text = "FROM linux\nARG APP=app\nWORKDIR \"/srv/my $APP\"\nCOPY --chown=\"${APP}:${APP}\" --chmod='644' a.txt ./\nUSER \"$APP\"\nSTOPSIGNAL 'SIGINT'";
+    let r = BuildRecipe::from_dockerfile(text, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        r.steps,
+        [
+            BuildStep::Workdir {
+                path: "/srv/my app".into()
+            },
+            BuildStep::Copy {
+                sources: vec!["a.txt".into()],
+                dest: "./".into(),
+                owner: Some("app:app".into()),
+                mode: Some("644".into()),
+                unpack: false,
+            },
+            BuildStep::User { user: "app".into() },
+            BuildStep::StopSignal {
+                signal: "SIGINT".into()
+            },
+        ]
+    );
+}
+
 #[test]
 fn bases_map_to_cua_images_or_say_what_works() {
     use super::classify_base;
@@ -895,7 +1247,9 @@ fn bases_map_to_cua_images_or_say_what_works() {
     assert!(classify_base("scratch").is_err());
     assert!(classify_base("ubuntu:jammy").is_err());
     assert!(classify_base("").is_err());
-    assert!(super::python_script("3.12").contains("uv python install"));
+    let script = super::python_script("3.12");
+    assert!(script.contains(&cua_image::pinned::install_uv("")));
+    assert!(script.contains("uv python install"));
     assert_eq!(super::python_version("3.13t"), "3.13");
     assert_eq!(super::python_version("latest"), "3");
 }

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { PromptBox } from "@/components/ui/prompt-box";
 import { toast } from "@/components/ui/toast";
+import { useCopy } from "@/hooks/use-copy";
 
 /** What to ask the agent: one request that works in a Space with nothing else set up. */
 export const runAgentPrompt = (spaceName: string) => `Open the Cua Space "${spaceName}" and tell me what's on its screen.`;
@@ -39,7 +40,7 @@ export function RunAgentDialog({
   const navigate = useNavigate();
   const [rows, setRows] = useState<AgentSetupRow[] | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy(1500);
 
   useEffect(() => {
     if (!open) return;
@@ -71,13 +72,13 @@ export function RunAgentDialog({
       .catch((e: unknown) => toast("Couldn't connect your agent", { description: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
   };
-  // The prompt box copies; this is what follows a copy (and "Copy and see Agents" copies too).
-  const copy = () => {
+  // "Copy and see Agents" leaves only with the prompt on the clipboard: otherwise it stays here, selected, to copy by hand.
+  const copyAndSee = async () => {
+    if (!(await copy(prompt))) return document.querySelector<HTMLTextAreaElement>("[data-run-agent-prompt]")?.focus();
     onConnected?.();
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    onOpenChange(false);
+    void navigate({ to: "/agents/all" });
   };
-  const copyPrompt = () => void navigator.clipboard?.writeText(prompt).then(copy, copy);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -94,20 +95,21 @@ export function RunAgentDialog({
               <DialogDescription className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
                 {first.name} is connected. Open it, paste this, and watch it work in {space.name}.
               </DialogDescription>
-              <PromptBox className="mt-4" id="run-agent-prompt" aria-label="Prompt" data-run-agent-prompt="" value={prompt} copied={copied} onCopy={copy} />
+              <PromptBox
+                className="mt-4"
+                id="run-agent-prompt"
+                aria-label="Prompt"
+                data-run-agent-prompt=""
+                value={prompt}
+                copied={copied}
+                onCopy={onConnected}
+              />
               <p className="mt-3 text-xs text-muted-foreground">If {first.name} was already open, restart it first so it can see Cua.</p>
               <div className="mt-5 flex justify-end gap-2">
                 <Button variant="secondary" onClick={() => onOpenChange(false)}>
                   Close
                 </Button>
-                <Button
-                  data-run-agent-watch=""
-                  onClick={() => {
-                    copyPrompt();
-                    onOpenChange(false);
-                    void navigate({ to: "/agents/all" });
-                  }}
-                >
+                <Button data-run-agent-watch="" onClick={() => void copyAndSee()}>
                   Copy and see Agents
                 </Button>
               </div>

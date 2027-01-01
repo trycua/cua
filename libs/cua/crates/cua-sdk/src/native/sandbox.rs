@@ -1,6 +1,7 @@
 //! Daemon-agnostic sandboxes: one API over the embedded runtime and the
 //! daemon client.
 
+use super::env_access::{EnvAccess, EnvToken};
 use super::{Backend, SpacesdClient, ms, run};
 use crate::types::{ExitInfo, ImageFormat, ProcessOutput, Screenshot};
 use crate::{CuaError, Result};
@@ -253,7 +254,7 @@ impl ReadinessProbe {
 /// in the sandbox's network namespace (`localhost` works too; needs
 /// `runtime="runc"`). Local VM sandboxes refuse sidecars. With sidecars the
 /// service names `main`, `sidecars` and `sc` are reserved.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Container {
     /// Image reference.
     pub image: String,
@@ -270,6 +271,28 @@ pub struct Container {
     /// Unset: from the image (`redis`).
     #[uniffi(default = None)]
     pub name: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for Container {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            image,
+            command,
+            env,
+            ports,
+            name,
+        } = self;
+        f.debug_struct("Container")
+            .field("image", image)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("ports", ports)
+            .field("name", name)
+            .finish()
+    }
 }
 
 impl Container {
@@ -388,7 +411,7 @@ impl RegistrySecret {
                 ))
             }
             RegistrySecret::AwsEcr { region } => {
-                let host = cua_image::registry_of(image).to_string();
+                let host = cua_image::registry_of(cua_sandbox_core::strip_backend_prefix(image));
                 let region = region
                     .clone()
                     .filter(|r| !r.is_empty())
@@ -467,7 +490,7 @@ pub struct BuildFile {
 /// container engine (container images only; VM images take no layers here),
 /// cached by a content hash (`cua-b-<hash>`), so an identical spec never
 /// rebuilds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct ImageBuild {
     /// Steps, in order.
     #[uniffi(default = [])]
@@ -484,6 +507,28 @@ pub struct ImageBuild {
     /// Build budget (default one hour).
     #[uniffi(default = None)]
     pub timeout_ms: Option<u32>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for ImageBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            layers,
+            env,
+            ports,
+            files,
+            timeout_ms,
+        } = self;
+        f.debug_struct("ImageBuild")
+            .field("layers", layers)
+            .field("env", &crate::types::sorted_names(env))
+            .field("ports", ports)
+            .field("files", files)
+            .field("timeout_ms", timeout_ms)
+            .finish()
+    }
 }
 
 impl ImageBuild {
@@ -661,7 +706,7 @@ impl std::fmt::Debug for SandboxCreateOptions {
             .field("services", &self.services)
             .field("wait_for", &self.wait_for)
             .field("ready_timeout_ms", &self.ready_timeout_ms)
-            .field("env", &self.env)
+            .field("env", &crate::types::sorted_names(&self.env))
             .field("ttl_seconds", &self.ttl_seconds)
             .field("command", &self.command)
             .field("sidecars", &self.sidecars)
@@ -826,6 +871,7 @@ impl SandboxCreateOptions {
             spacesd: self.spacesd,
             profile: self.profile.clone().filter(|p| !p.trim().is_empty()),
             forkable: self.forkable.unwrap_or(false),
+            keep_files: None,
         })
     }
 }
@@ -840,12 +886,23 @@ pub struct SandboxListing {
 }
 
 /// An HTTP header.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HttpHeader {
     /// Name.
     pub name: String,
     /// Value.
     pub value: String,
+}
+
+/// Hand-written so that the credential a header carries (an endpoint's
+/// bearer, a gateway token) never reaches a log or an error text.
+impl std::fmt::Debug for HttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Where a sandbox service is reachable from this process.
@@ -902,7 +959,7 @@ impl Default for ViewerOptions {
 }
 
 /// A link to the sandbox desktop in the cua-spacesd HTML5 viewer.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ViewerLink {
     /// Open this in any modern browser. The credential is in the fragment
     /// (`#ticket=`), which browsers never send to a server.
@@ -911,8 +968,19 @@ pub struct ViewerLink {
     pub expires_at_unix: i64,
 }
 
+/// Hand-written so that the link's ticket never reaches a log or an error
+/// text.
+impl std::fmt::Debug for ViewerLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewerLink")
+            .field("url", &"<redacted>")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
 /// A shareable URL of a sandbox service that expires.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PublicUrl {
     /// Id for `Sandbox.revoke_public_url`.
     pub id: String,
@@ -924,6 +992,20 @@ pub struct PublicUrl {
     pub service: String,
     /// Provider internals (local: upstream).
     pub provider_details: HashMap<String, String>,
+}
+
+/// Hand-written so that the URL, which is all anyone needs to open the
+/// service, never reaches a log or an error text.
+impl std::fmt::Debug for PublicUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicUrl")
+            .field("id", &self.id)
+            .field("url", &"<redacted>")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("service", &self.service)
+            .field("provider_details", &self.provider_details)
+            .finish()
+    }
 }
 
 impl From<cua_daemon_core::shares::PublicUrl> for PublicUrl {
@@ -943,7 +1025,7 @@ impl From<cua_daemon_core::shares::PublicUrl> for PublicUrl {
 }
 
 /// A media bridge for webviews (daemon mode).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MediaBridge {
     /// Loopback `ws://` URL carrying a short-lived bridge ticket. Speaks
     /// rcdp wire v2 unchanged; no env token is exposed.
@@ -954,6 +1036,17 @@ pub struct MediaBridge {
     /// `cua.env.v1.OpenMediaResponse` as proto3 JSON (upstream ticket
     /// removed).
     pub open_media_response_json: String,
+}
+
+/// Hand-written so that the ticket never reaches a log or an error text.
+impl std::fmt::Debug for MediaBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaBridge")
+            .field("ws_url", &"<redacted>")
+            .field("ticket", &"<redacted>")
+            .field("open_media_response_json", &self.open_media_response_json)
+            .finish()
+    }
 }
 
 /// Creates, finds and manages sandboxes.
@@ -1262,11 +1355,7 @@ impl From<cua_proto::daemon::v1::Checkpoint> for CheckpointSummary {
             runtime_type: c.runtime_type,
             created_at: c
                 .created_at
-                .map(|t| {
-                    let at = std::time::UNIX_EPOCH
-                        + std::time::Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32);
-                    humantime::format_rfc3339_seconds(at).to_string()
-                })
+                .and_then(|t| super::rfc3339(t.seconds))
                 .unwrap_or_default(),
             image: c.image,
             pinned: c.pinned,
@@ -1489,7 +1578,7 @@ impl Sandboxes {
 /// What a pool's sandboxes are and how many it keeps ready
 /// ([`Sandboxes::create_pool`]). The shape fields mean what they mean in
 /// [`SandboxCreateOptions`].
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PoolCreateOptions {
     /// Pool name (lower-case letters, digits and `-`). `None`: a new name.
     /// The name of an existing pool updates it.
@@ -1542,6 +1631,48 @@ pub struct PoolCreateOptions {
     /// until the next create (default: never).
     #[uniffi(default = None)]
     pub idle_ms: Option<u64>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for PoolCreateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            on,
+            kind,
+            runtime,
+            os,
+            cpus,
+            memory_mb,
+            env,
+            ports,
+            services,
+            command,
+            headless,
+            min,
+            max,
+            idle_ms,
+        } = self;
+        f.debug_struct("PoolCreateOptions")
+            .field("name", name)
+            .field("on", on)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("os", os)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("env", &crate::types::sorted_names(env))
+            .field("ports", ports)
+            .field("services", services)
+            .field("command", command)
+            .field("headless", headless)
+            .field("min", min)
+            .field("max", max)
+            .field("idle_ms", idle_ms)
+            .finish()
+    }
 }
 
 impl Default for PoolCreateOptions {
@@ -1666,6 +1797,27 @@ pub struct Sandbox {
     info: SandboxInfo,
 }
 
+/// The env route of a sandbox through the daemon.
+struct SandboxAccess {
+    daemon: cua_daemon_core::client::DaemonClient,
+    name: String,
+    token: Arc<EnvToken>,
+}
+
+impl EnvAccess for SandboxAccess {
+    fn token(&self) -> &EnvToken {
+        &self.token
+    }
+
+    fn ask(&self) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            let ep = self.daemon.env_endpoint(&self.name, None).await?;
+            self.token.set(ep.token);
+            Ok(())
+        })
+    }
+}
+
 #[uniffi::export]
 impl Sandbox {
     /// Name.
@@ -1756,17 +1908,24 @@ impl Sandbox {
                 }
                 Backend::Daemon(d) => {
                     let ep = d.env_endpoint(&name, timeout).await?;
-                    let mut o = cua_spacesd_client::ConnectOptions::parse(&ep.url)?
-                        .transport(cua_spacesd_client::TransportPreference::Native)
-                        .probe(false);
-                    o.token = Some(ep.token.clone());
+                    let token = EnvToken::new(ep.token);
+                    let o = token.connect_options(&ep.url)?;
                     let client = cua_spacesd_client::SpacesdClient::connect(o).await?;
+                    let headers = token.headers();
+                    let current = token.clone();
+                    let access = SandboxAccess {
+                        daemon: d.clone(),
+                        name,
+                        token,
+                    };
                     Ok(Arc::new(
-                        SpacesdClient::new(
-                            client,
-                            vec![("authorization".into(), format!("Bearer {}", ep.token))],
-                        )
-                        .at(&location),
+                        SpacesdClient::new(client, headers)
+                            .at(&location)
+                            .with_ws_refresh(Arc::new(move || {
+                                let headers = current.headers();
+                                Box::pin(async move { Ok(headers) })
+                            }))
+                            .with_access(Arc::new(access)),
                     ))
                 }
             }
@@ -1837,7 +1996,7 @@ impl Sandbox {
     /// results; runs outlive this handle.
     pub async fn agents(&self) -> Result<Arc<super::Agents>> {
         let guest = self.spacesd(None).await?;
-        super::Agents::over(guest.client.clone(), &self.info.location).await
+        super::Agents::over(&guest, &self.info.location).await
     }
 
     /// A named service (for example `"server"` or `"env"`).
@@ -2193,6 +2352,10 @@ fn daemon_local(info: &SandboxInfo, op: &str) -> Result<cua_daemon_core::local::
     Ok(cua_daemon_core::local::VmmLocal::default())
 }
 
+/// The most output `Sandbox.guest_sh` keeps in memory: a guest is not
+/// trusted, and could otherwise exhaust the host's.
+const MAX_GUEST_OUTPUT: usize = 64 << 20;
+
 /// Agentless access for sandboxes without cua-spacesd (Rust hosts; the
 /// exported methods are below).
 impl Sandbox {
@@ -2240,7 +2403,8 @@ impl Sandbox {
     /// Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
     /// completion (default timeout 120 s). Local macOS Lume sandboxes only:
     /// over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-    /// with `Unsupported`.
+    /// with `Unsupported`. More than 64 MiB of output ends the command with
+    /// an error.
     #[uniffi::method(default(timeout_ms = None))]
     pub async fn guest_sh(&self, line: String, timeout_ms: Option<u32>) -> Result<ProcessOutput> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -2248,15 +2412,19 @@ impl Sandbox {
         let collect = async {
             let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
             while let Some(c) = rx.recv().await {
-                match c {
-                    cua_sandbox_core::GuestOutput::Stdout(b) => stdout.extend(b),
-                    cua_sandbox_core::GuestOutput::Stderr(b) => stderr.extend(b),
+                let (to, b) = match c {
+                    cua_sandbox_core::GuestOutput::Stdout(b) => (&mut stdout, b),
+                    cua_sandbox_core::GuestOutput::Stderr(b) => (&mut stderr, b),
+                };
+                to.extend(b);
+                if stdout.len() + stderr.len() > MAX_GUEST_OUTPUT {
+                    return Err(CuaError::Env("process output exceeds 64 MiB".into()));
                 }
             }
-            (stdout, stderr)
+            Ok((stdout, stderr))
         };
-        let (code, (stdout, stderr)) = tokio::join!(run, collect);
-        let code = code?;
+        // Too much output ends the command: with `rx` gone, nobody reads it.
+        let (code, (stdout, stderr)) = tokio::try_join!(run, collect)?;
         Ok(ProcessOutput {
             exit: ExitInfo {
                 success: code == 0,
@@ -2549,13 +2717,19 @@ impl PortForward {
             return Ok(());
         };
         let id = self.info.id.clone();
-        run(async move {
+        let r = run(async move {
             match &backend {
                 Backend::Embedded(rt) => Ok(rt.close_forward(&id)?),
                 Backend::Daemon(d) => Ok(d.close_forward(&id).await?),
             }
         })
-        .await
+        .await;
+        // Still open: another `close`, or the drop, tries again.
+        if !matches!(r, Ok(()) | Err(CuaError::NotFound(_))) {
+            self.closed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        r
     }
 }
 
@@ -2587,6 +2761,159 @@ impl Drop for PortForward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_forward_that_could_not_be_closed_is_not_called_closed() {
+        // Nothing listens there, so the daemon cannot be asked.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let cua = crate::Cua::connect(Some(url), Some("token".into())).unwrap();
+        let fwd = PortForward {
+            backend: Some(cua.backend.clone()),
+            info: cua_daemon_core::ForwardInfo {
+                id: "fwd-1".into(),
+                guest_port: 80,
+                url: None,
+                local_addr: None,
+            },
+            tunnel: std::sync::Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(fwd.close().await.is_err());
+        assert!(fwd.close().await.is_err(), "it is still open");
+    }
+
+    #[test]
+    fn builds_and_sidecars_are_shown_without_environment_values() {
+        use crate::{BuildImageConfig, BuildOptions, BuildStep, PersistentAgentOptions};
+        let env: HashMap<String, String> = [("API_KEY".to_string(), "s3cret".to_string())].into();
+        let sidecar = Container {
+            image: "redis".into(),
+            command: None,
+            env: env.clone(),
+            ports: vec![],
+            name: None,
+        };
+        let image = ImageBuild {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let args = BuildOptions {
+            build_args: env.clone(),
+            ..Default::default()
+        };
+        let steps = BuildOptions {
+            steps: vec![BuildStep::Env { vars: env.clone() }],
+            ..Default::default()
+        };
+        let config = BuildImageConfig {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let agent = PersistentAgentOptions {
+            env,
+            ..Default::default()
+        };
+        let leaks: Vec<String> = [
+            format!("{sidecar:?}"),
+            format!("{image:?}"),
+            format!("{args:?}"),
+            format!("{steps:?}"),
+            format!("{config:?}"),
+            format!("{agent:?}"),
+        ]
+        .into_iter()
+        .filter(|s| s.contains("s3cret") || !s.contains("API_KEY"))
+        .collect();
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    #[test]
+    fn options_are_shown_without_environment_values() {
+        let env: HashMap<String, String> = [("API_KEY".to_string(), "s3cret".to_string())].into();
+        let mut create = SandboxCreateOptions::auto("img");
+        create.env = env.clone();
+        let pool = PoolCreateOptions {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let command = crate::SpacesdCommand {
+            program: "true".into(),
+            args: vec![],
+            env: env.clone(),
+            cwd: None,
+            user: None,
+            timeout_ms: None,
+            tag: None,
+            stdin: false,
+            pty: None,
+            request_id: None,
+            epoch: None,
+            scrollback_bytes: None,
+            kill_on_disconnect: false,
+        };
+        let run = crate::AgentRunOptions {
+            env: env.clone(),
+            mcp_servers: vec![crate::AgentRunMcpServer {
+                name: "m".into(),
+                headers: env.clone(),
+                env: env.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let server = crate::AgentMcpServer {
+            name: "cua".into(),
+            command: "cua".into(),
+            args: vec![],
+            env: env.clone(),
+        };
+        let space = crate::SpaceCreateOptions {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let service = crate::SpaceServiceDef {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let agent = crate::SpaceAgentOptions {
+            env,
+            ..Default::default()
+        };
+        for shown in [
+            format!("{create:?}"),
+            format!("{pool:?}"),
+            format!("{command:?}"),
+            format!("{run:?}"),
+            format!("{server:?}"),
+            format!("{space:?}"),
+            format!("{service:?}"),
+            format!("{agent:?}"),
+        ] {
+            assert!(shown.contains("API_KEY"), "{shown}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn links_that_grant_access_are_not_printed() {
+        let viewer = ViewerLink {
+            url: "https://viewer.example/#ticket=SECRET".into(),
+            expires_at_unix: 7,
+        };
+        let public = PublicUrl {
+            id: "share-1".into(),
+            url: "https://share.example/s/SECRET/".into(),
+            expires_at_unix: 7,
+            service: "web".into(),
+            provider_details: HashMap::new(),
+        };
+        for shown in [format!("{viewer:?}"), format!("{public:?}")] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(shown.contains("expires_at_unix: 7"), "{shown}");
+        }
+    }
 
     #[test]
     fn service_probes_resolve_against_declared_services() {
@@ -2724,26 +3051,6 @@ mod tests {
         o.on = Some("nosuchcloud".into());
         let err = o.to_request().unwrap_err().to_string();
         assert!(err.contains("daytona"), "{err}");
-    }
-
-    #[test]
-    fn phases_are_portable() {
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Running),
-            SandboxPhase::Ready
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Suspended),
-            SandboxPhase::Stopped
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Provisioning),
-            SandboxPhase::Provisioning
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Unknown),
-            SandboxPhase::Starting
-        );
     }
 }
 

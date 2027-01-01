@@ -1,25 +1,5 @@
 #!/usr/bin/env bash
-# cua-driver uninstaller (Rust implementation only). Mirrors uninstall.ps1 on
-# Windows: one canonical script per shell, no private `_uninstall-rust.sh`
-# helper.
-#
-# Behaviour by host + flag:
-#   all hosts + no flag             → Rust uninstall
-#   --backend=rust/swift            → no-op (Rust is the only supported backend)
-#   --experimental-rust             → legacy alias (no-op)
-#
-# Swift uninstall removes:
-#   - ~/.local/bin/cua-driver symlink (+ legacy /usr/local/bin/cua-driver)
-#   - /Applications/CuaDriver.app bundle
-#   - ~/.cua-driver/ (telemetry id + install marker)
-#   - ~/Library/Application Support/Cua Driver/ (config.json)
-#   - ~/Library/Caches/cua-driver/ (daemon/cache state)
-#   - Skill symlinks under ~/.claude/skills/cua-driver, ~/.agents/skills/
-#     cua-driver, ~/.openclaw/skills/cua-driver, ~/.config/opencode/
-#     skills/cua-driver (only when they point at our app bundle)
-#   - Claude MCP registrations in ~/.claude.json (cua-driver / cua-computer-use)
-#
-# Rust uninstall removes:
+# Uninstall the released driver and its integrations.
 #   Linux:
 #     - ~/.local/bin/cua-driver symlink (only when it resolves to a
 #       cua-driver path — a Swift-driver symlink is left in place)
@@ -59,57 +39,30 @@
 # an accidental or deliberate uninstall followed by a reinstall of the same
 # signed app needs no new approval. Pass --reset-permissions to revoke them
 # (Accessibility, Screen Recording and Automation for com.trycua.driver).
-# --reset-tcc is the older spelling; --keep-tcc is accepted and does nothing.
+# Pass --purge to also remove saved identity, preferences and files left by older releases.
 #
 # Usage:
 #   /bin/bash -c "$(curl -fsSL https://cua.ai/driver/uninstall.sh)"
 #   /bin/bash -c "$(curl -fsSL https://cua.ai/driver/uninstall.sh)" -- --purge
 #
 # Env overrides (mirror install side):
-#   CUA_DRIVER_HOME       Rust package home to remove (default ~/.cua-driver)
-#   CUA_DRIVER_RS_HOME    Legacy alias for CUA_DRIVER_HOME
+#   CUA_DRIVER_RS_HOME    Package home used by the installer and driver
+#   CUA_DRIVER_HOME       Select a different package home for this uninstall only
 set -euo pipefail
 
-# ----------------------------------------------------------------------
-# Flag parsing — same two-pass shape as install.sh so the argv shapes
-# stay bit-compatible across install/uninstall and a future Rust-only
-# flag flows through without edits.
-# ----------------------------------------------------------------------
-USE_RUST_BACKEND=1
 RESET_TCC=0
 PURGE_DATA=0
-FORWARDED_ARGS=()
-PASSTHROUGH=0
 while [[ $# -gt 0 ]]; do
-    if [[ "$PASSTHROUGH" == "1" ]]; then
-        FORWARDED_ARGS+=("$1"); shift; continue
-    fi
     case "$1" in
-        --experimental-rust) shift ;;  # legacy alias for default Rust path
-        --backend=rust)      shift ;;
-        --backend=swift)     shift ;;  # retired Swift (no-op)
-        --reset-permissions) RESET_TCC=1; shift ;;  # opt in: revoke the macOS permissions
-        --reset-tcc)         RESET_TCC=1; shift ;;  # older spelling of --reset-permissions
-        --keep-tcc)          RESET_TCC=0; shift ;;  # the default; accepted for old callers
-        --purge)             PURGE_DATA=1; shift ;;  # also delete pseudonymous identity + preference
-        --backend=*)
-            printf 'error: unknown backend %q; supported: rust\n' "${1#*=}" >&2
-            exit 2
-            ;;
-        --)                  PASSTHROUGH=1; shift ;;  # forward the rest verbatim
-        *)                   FORWARDED_ARGS+=("$1"); shift ;;
+        --reset-permissions) RESET_TCC=1 ;;
+        --purge) PURGE_DATA=1 ;;
+        --) ;;
+        *) printf 'error: unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
+    shift
 done
 
-# Legacy --backend=swift is accepted as a no-op for backward compat.
 OS="$(uname -s 2>/dev/null || echo unknown)"
-if [[ "$USE_RUST_BACKEND" == "1" ]]; then
-    if [[ "$OS" != "Darwin" ]]; then
-        printf 'note: detected non-macOS host (%s); uninstalling cua-driver via the Rust implementation.\n' "$OS" >&2
-    else
-        printf 'note: uninstalling cua-driver via the Rust implementation.\n' >&2
-    fi
-fi
 
 # ----------------------------------------------------------------------
 # Shared helpers
@@ -145,35 +98,6 @@ To remove it, run from your Cua checkout:
 
   ./libs/cua-driver/scripts/uninstall-local.sh
 LOCALUNMSG
-}
-
-purge_macos_history() {
-    local app_bundle="$1"
-    local helper="$2"
-    local rust_install_present="$3"
-    local codesign_tool="$4"
-    if [[ "$rust_install_present" != "1" || ! -x "$helper" ]] \
-        || ! "$codesign_tool" --verify --deep --strict "$app_bundle" >/dev/null 2>&1; then
-        printf 'history_purge_incomplete: installed signed Cua Driver helper unavailable; preserved history state for retry\n' >&2
-        return 1
-    fi
-    if ! "$helper" history purge-offline --yes; then
-        printf 'history_purge_incomplete: exact-namespace key destruction was not verified; preserved history state and app for retry\n' >&2
-        return 1
-    fi
-}
-
-purge_linux_history() {
-    local helper="$1"
-    local rust_install_present="$2"
-    if [[ "$rust_install_present" != "1" || ! -x "$helper" ]]; then
-        printf 'history_purge_incomplete: installed Cua Driver helper unavailable; preserved history state for retry\n' >&2
-        return 1
-    fi
-    if ! "$helper" history purge-offline --yes; then
-        printf 'history_purge_incomplete: exact-namespace Secret Service key destruction was not verified; preserved history state and runtime for retry\n' >&2
-        return 1
-    fi
 }
 
 daemon_pid_file_path() {
@@ -509,7 +433,7 @@ stop_release_daemon() {
 reject_root_invocation() {
     local effective_uid="$1"
     if [[ "$effective_uid" == "0" ]]; then
-        printf 'error: do not run the Cua Driver uninstaller with sudo; run it as the login user so Computer History is purged from the correct home directory and native credential store. The script elevates only protected app removal when needed.\n' >&2
+        printf 'error: do not run the Cua Driver uninstaller with sudo. Run it as the login user to remove files from the correct home directory. The script elevates only protected app removal when needed.\n' >&2
         return 77
     fi
 }
@@ -792,14 +716,9 @@ if ! reject_root_invocation "$(id -u)"; then
     exit 77
 fi
 
-# ----------------------------------------------------------------------
-# Rust uninstall branch (default on Linux + macOS).
-# ----------------------------------------------------------------------
-if [[ "$USE_RUST_BACKEND" == "1" ]]; then
+uninstall_driver() {
     USER_BIN_LINK="$HOME/.local/bin/cua-driver"
-    # Canonical bundle path (post-rename — shares bundle id
-    # `com.trycua.driver` with the Swift driver). The Rust install
-    # replaces Swift here; both uninstallers target this path.
+    # The canonical bundle path is shared with older releases.
     APP_BUNDLE="/Applications/CuaDriver.app"
     # Legacy bundle path from earlier Rust releases that coexisted with
     # Swift under a separate name. Cleaned up if found.
@@ -820,15 +739,13 @@ if [[ "$USE_RUST_BACKEND" == "1" ]]; then
     SYSTEMD_USER_UNIT="$HOME/.config/systemd/user/cua-driver.service"
     LEGACY_SYSTEMD_USER_UNIT="$HOME/.config/systemd/user/cua-driver-rs.service"
     SKILL_PACK_NAME="cua-driver"
-    # Pre-rename skill pack name — swept alongside the current one so
-    # users who installed under the legacy name end up clean after
-    # `uninstall.sh --backend=rust`.
+    # Also clean up the pre-rename skill pack.
     LEGACY_SKILL_PACK_NAME="cua-driver-rs"
 
     # Rust-install marker. The Rust bundle path `/Applications/CuaDriver.app`
     # is shared with the Swift driver (same bundle id `com.trycua.driver`),
     # so we can't use that path alone as a discriminator — a Swift-only Mac
-    # that runs `uninstall.sh --backend=rust` by mistake would lose its
+    # that runs the uninstaller by mistake would lose its
     # Swift bundle, symlink, and Claude MCP registrations. This marker says
     # "there's at least one unambiguously-Rust artifact on disk." We gate
     # every shared-path removal below on it.
@@ -918,29 +835,6 @@ if [[ "$USE_RUST_BACKEND" == "1" ]]; then
         log "no Rust install marker; leaving any running cua-driver process untouched"
     fi
 
-    # Cryptographic history purge must run while the exact installed helper
-    # executable still exists. The helper uses the production KeyProvider and
-    # its own bundle-derived namespace, then takes the exclusive writer lease;
-    # failure leaves the runtime and all retryable history state in place.
-    if [[ "$OS" == "Darwin" && "$PURGE_DATA" == "1" ]]; then
-        HISTORY_PURGE_HELPER="$APP_BUNDLE/Contents/MacOS/cua-driver"
-        if ! purge_macos_history \
-            "$APP_BUNDLE" "$HISTORY_PURGE_HELPER" "$RUST_INSTALL_PRESENT" /usr/bin/codesign; then
-            exit 1
-        fi
-        log "cryptographically purged release Computer History key and local history state"
-    elif [[ "$OS" == "Darwin" ]]; then
-        log "preserved encrypted Computer History if present; reinstall to reopen it or run uninstall.sh --purge to destroy it"
-    elif [[ "$OS" == "Linux" && "$PURGE_DATA" == "1" ]]; then
-        HISTORY_PURGE_HELPER="$PACKAGES_DIR/current/cua-driver"
-        if ! purge_linux_history "$HISTORY_PURGE_HELPER" "$RUST_INSTALL_PRESENT"; then
-            exit 1
-        fi
-        log "cryptographically purged release Computer History Secret Service key and local history state"
-    elif [[ "$OS" == "Linux" ]]; then
-        log "preserved encrypted Computer History if present; reinstall to reopen it or run uninstall.sh --purge to destroy it"
-    fi
-
     # Fresh proof while payloads still exist. No name-only CLI fallback may
     # bypass this per-entry decision, including for the legacy server name.
     claude_release_config apply "$APP_PAYLOAD" "$LEGACY_APP_PAYLOAD" "$HOME_PAYLOAD" "$LEGACY_HOME_PAYLOAD" || exit 1
@@ -1008,6 +902,18 @@ if [[ "$USE_RUST_BACKEND" == "1" ]]; then
         $SUDO rm -rf -- "$PAYLOAD"
         log "removed $PAYLOAD"
     done
+    # --purge also removes files left by older releases. An explicit driver
+    # home holds these files inside the package tree removed below.
+    if [[ "$PURGE_DATA" == "1" && -z "${CUA_DRIVER_HOME:-}" && -z "${CUA_DRIVER_RS_HOME:-}" ]]; then
+        STATE_DIR=""
+        case "$OS" in
+            Darwin) STATE_DIR="$HOME/Library/Application Support/cua-driver" ;;
+            Linux)  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cua-driver" ;;
+        esac
+        if [[ -n "${STATE_DIR:-}" && ! -L "$STATE_DIR" ]]; then
+            rm -rf -- "$STATE_DIR/computer-history"
+        fi
+    fi
 
     # --- Package home ---
     # A normal uninstall deliberately keeps the pseudonymous installation ID,
@@ -1040,14 +946,8 @@ if [[ "$USE_RUST_BACKEND" == "1" ]]; then
         fi
     fi
 
-    # --- Swift-era macOS data dirs (leave nothing behind) ---
-    # The .app bundle + bundle id are shared with the retired Swift driver,
-    # so a default (Rust) uninstall already removes the shared bundle. Sweep
-    # the two Swift-only support/cache dirs here too so one `uninstall.sh`
-    # leaves nothing behind regardless of which backend originally installed
-    # — no second `--backend=swift` pass needed. Gated on the Rust marker
-    # for the same reason the shared bundle is: a Swift-only Mac that runs
-    # the default uninstall by mistake keeps its data.
+    # Sweep support and cache directories on migrated Macs only. The
+    # marker protects shared paths on Macs that never installed this driver.
     if [[ "$OS" == "Darwin" && "$RUST_INSTALL_PRESENT" == "1" ]]; then
         for SWIFT_DATA_DIR in \
             "$HOME/Library/Application Support/Cua Driver" \
@@ -1155,230 +1055,6 @@ TELEMETRYUNMSG
         fi
     fi
     report_surviving_local_install
-    exit 0
-fi
+}
 
-USER_BIN_LINK="$HOME/.local/bin/cua-driver"
-SYSTEM_BIN_LINK="/usr/local/bin/cua-driver"
-APP_BUNDLE="/Applications/CuaDriver.app"
-USER_DATA="$HOME/.cua-driver"
-CONFIG_DIR="$HOME/Library/Application Support/Cua Driver"
-CACHE_DIR="$HOME/Library/Caches/cua-driver"
-# Legacy — remove if present from older installs.
-LEGACY_UPDATE_SCRIPT="/usr/local/bin/cua-driver-update"
-LEGACY_UPDATER_PLIST="$HOME/Library/LaunchAgents/com.trycua.cua_driver_updater.plist"
-
-# CLI symlinks. Try the user-bin first (no sudo), then the legacy
-# /usr/local/bin path (needs sudo on default macOS).
-for BIN_LINK in "$USER_BIN_LINK" "$SYSTEM_BIN_LINK"; do
-    if [[ -L "$BIN_LINK" ]] || [[ -e "$BIN_LINK" ]]; then
-        SUDO=""
-        [[ ! -w "$(dirname "$BIN_LINK")" ]] && SUDO="sudo"
-        $SUDO rm -f "$BIN_LINK"
-        log "removed $BIN_LINK"
-    fi
-done
-
-# Legacy update script + LaunchAgent (present in installs before 0.0.6).
-if [[ -f "$LEGACY_UPDATE_SCRIPT" ]]; then
-    SUDO=""; [[ ! -w "$(dirname "$LEGACY_UPDATE_SCRIPT")" ]] && SUDO="sudo"
-    $SUDO rm -f "$LEGACY_UPDATE_SCRIPT"
-    log "removed legacy $LEGACY_UPDATE_SCRIPT"
-fi
-if [[ -f "$LEGACY_UPDATER_PLIST" ]]; then
-    launchctl unload "$LEGACY_UPDATER_PLIST" 2>/dev/null || true
-    rm -f "$LEGACY_UPDATER_PLIST"
-    log "removed legacy $LEGACY_UPDATER_PLIST"
-fi
-
-# .app bundle (in /Applications, usually writable by the user).
-if [[ -d "$APP_BUNDLE" ]]; then
-    SUDO=""
-    if [[ ! -w "$(dirname "$APP_BUNDLE")" ]]; then
-        SUDO="sudo"
-    fi
-    $SUDO rm -rf "$APP_BUNDLE"
-    log "removed $APP_BUNDLE"
-else
-    log "no app bundle at $APP_BUNDLE (skipping)"
-fi
-
-# User-data directory (telemetry id + install marker).
-if [[ -d "$USER_DATA" ]]; then
-    rm -rf "$USER_DATA"
-    log "removed $USER_DATA"
-else
-    log "no user data at $USER_DATA (skipping)"
-fi
-
-# Persisted config.
-if [[ -d "$CONFIG_DIR" ]]; then
-    rm -rf "$CONFIG_DIR"
-    log "removed $CONFIG_DIR"
-else
-    log "no config at $CONFIG_DIR (skipping)"
-fi
-
-# Cache / daemon state.
-if [[ -d "$CACHE_DIR" ]]; then
-    rm -rf "$CACHE_DIR"
-    log "removed $CACHE_DIR"
-else
-    log "no cache at $CACHE_DIR (skipping)"
-fi
-
-# Agent skill symlinks (Claude Code + Codex). Only remove when the link
-# is ours — a dev user pointing the symlink at a working copy of the
-# repo keeps theirs untouched.
-SKILL_TARGET_EXPECTED="$APP_BUNDLE/Contents/Resources/Skills/cua-driver"
-for SKILL_LINK in \
-    "$HOME/.claude/skills/cua-driver" \
-    "$HOME/.agents/skills/cua-driver" \
-    "$HOME/.openclaw/skills/cua-driver" \
-    "$HOME/.config/opencode/skills/cua-driver" \
-    "$HOME/.gemini/config/skills/cua-driver" \
-    "$HOME/.gemini/antigravity/skills/cua-driver" \
-    "$HOME/.gemini/antigravity-cli/skills/cua-driver" \
-    "$HOME/.gemini/skills/cua-driver" \
-    "$HOME/.hermes/skills/cua-driver"; do
-    if [[ -L "$SKILL_LINK" ]] && [[ "$(readlink "$SKILL_LINK")" == "$SKILL_TARGET_EXPECTED" ]]; then
-        rm -f "$SKILL_LINK"
-        log "removed $SKILL_LINK"
-    else
-        log "no install-created skill symlink at $SKILL_LINK (skipping)"
-    fi
-done
-
-# Claude Code MCP registrations. `claude mcp remove` only removes from
-# the current project / user scopes, while ~/.claude.json can also
-# contain stale project entries for other directories. Scrub only
-# registrations explicitly named cua-driver or whose command points at
-# a cua-driver binary, so unrelated servers named "computer-use" are
-# left alone.
-CLAUDE_JSON="$HOME/.claude.json"
-if [[ -f "$CLAUDE_JSON" ]] && command -v python3 >/dev/null 2>&1; then
-    PY_OUTPUT="$(
-        CLAUDE_JSON="$CLAUDE_JSON" python3 <<'PY'
-import json
-import os
-import shutil
-import sys
-import tempfile
-import time
-
-path = os.environ["CLAUDE_JSON"]
-
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-except Exception as exc:
-    print(f"could not read Claude config {path}: {exc}", file=sys.stderr)
-    raise SystemExit(0)
-
-removed = []
-
-def text_parts(value):
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        return [item for item in value if isinstance(item, str)]
-    return []
-
-def invokes_cua_driver(server):
-    if not isinstance(server, dict):
-        return False
-    parts = []
-    parts.extend(text_parts(server.get("command")))
-    parts.extend(text_parts(server.get("args")))
-    joined = " ".join(parts)
-    return "cua-driver" in joined or "CuaDriver.app" in joined
-
-def should_remove(name, server):
-    return name in {"cua-driver", "cua-computer-use"} or invokes_cua_driver(server)
-
-def scrub_servers(servers, scope):
-    if not isinstance(servers, dict):
-        return
-    for name in list(servers.keys()):
-        if should_remove(name, servers[name]):
-            del servers[name]
-            removed.append(f"{scope}:{name}")
-
-scrub_servers(data.get("mcpServers"), "user")
-
-projects = data.get("projects")
-if isinstance(projects, dict):
-    for project in projects.values():
-        if isinstance(project, dict):
-            scrub_servers(project.get("mcpServers"), "project")
-
-if not removed:
-    raise SystemExit(0)
-
-backup = f"{path}.bak-cua-driver-uninstall-{int(time.time())}"
-shutil.copy2(path, backup)
-
-directory = os.path.dirname(path) or "."
-fd, tmp_path = tempfile.mkstemp(
-    prefix=".claude.json.",
-    suffix=".tmp",
-    dir=directory,
-    text=True,
-)
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp_path, path)
-except Exception:
-    try:
-        os.unlink(tmp_path)
-    except OSError:
-        pass
-    raise
-
-print(f"removed Claude MCP registration(s): {', '.join(removed)}")
-print(f"backed up Claude config to {backup}")
-PY
-    )"
-    if [[ -n "$PY_OUTPUT" ]]; then
-        while IFS= read -r line; do
-            log "$line"
-        done <<< "$PY_OUTPUT"
-    else
-        log "no Claude MCP registrations for cua-driver found in $CLAUDE_JSON"
-    fi
-else
-    log "no Claude config cleanup via python3 (missing $CLAUDE_JSON or python3)"
-fi
-
-# Best-effort CLI cleanup for the active Claude project. This covers
-# .mcp.json / current-working-directory scopes when present and is
-# harmless when the entries were already removed above.
-if command -v claude >/dev/null 2>&1; then
-    for SERVER in cua-driver cua-computer-use; do
-        for SCOPE in local project user; do
-            if claude mcp remove "$SERVER" -s "$SCOPE" >/dev/null 2>&1; then
-                log "removed Claude MCP server $SERVER from $SCOPE scope"
-            fi
-        done
-    done
-else
-    log "claude CLI not found (skipping Claude MCP CLI cleanup)"
-fi
-
-maybe_reset_tcc
-
-echo ""
-echo "cua-driver uninstalled."
-if [[ "$RESET_TCC" != "1" ]]; then
-    cat << 'FINALUNMSG'
-
-macOS permissions (Accessibility + Screen Recording) were kept, so
-reinstalling Cua Driver needs no new approval. To revoke them as well,
-re-run with --reset-permissions, or run:
-
-  tccutil reset Accessibility com.trycua.driver
-  tccutil reset ScreenCapture com.trycua.driver
-FINALUNMSG
-fi
+uninstall_driver

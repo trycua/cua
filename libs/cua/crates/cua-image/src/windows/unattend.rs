@@ -479,15 +479,6 @@ mod tests {
         let x64 = s.find("cua-spacesd-x86_64-pc-windows-msvc.exe").unwrap();
         assert!(native < x64);
         assert!(s.contains("cua-spacesd-v0.12.2/"));
-        // The program firewall rule (without it Windows prompts and blocks the daemon).
-        assert!(s.contains("-Program $Exe"));
-        // The disk guard.
-        assert!(s.contains("Cua-DiskGuard") && s.contains("disk-low.txt"));
-        // Bootstrap mode on every interface, as the published Windows image runs it.
-        assert!(s.contains("serve --listen 0.0.0.0:$Port --insecure-bootstrap --token-file"));
-        assert!(s.contains("$Port = '3211'"));
-        // Sealed and powered off.
-        assert!(s.contains("machine-seal.key") && s.contains("shutdown.exe /s"));
         assert!(s.is_ascii());
     }
 

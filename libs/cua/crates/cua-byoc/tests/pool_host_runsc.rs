@@ -10,6 +10,8 @@
 //! Opt-in (it registers a Docker runtime, needs root, Docker and runsc):
 //! `CUA_TEST_POOL_RUNSC=1 cargo test -p cua-byoc --test pool_host_runsc -- --ignored`.
 
+#![cfg(unix)]
+
 use std::io::{BufRead, Write};
 use std::process::Command;
 

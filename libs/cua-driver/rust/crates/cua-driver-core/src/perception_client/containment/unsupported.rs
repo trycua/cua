@@ -1,50 +1,30 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Fallback for targets with no perception worker containment implementation.
-//!
-//! Launching an unconstrained worker would be a silent downgrade of the
-//! cross-platform containment contract, so the launch fails instead.
-//! [`super::capabilities`] reports every boundary as absent, which makes
-//! [`super::spawn`] fail closed before it ever reaches this module.
+//! Fallback for targets with no perception worker containment: the launch fails
+//! rather than running an unconstrained worker.
 
 use std::path::Path;
+use std::process::ExitStatus;
 
 use cua_driver_contract::VisualParseError;
 
-use super::{unsupported_error, ContainedChild, ContainmentLimits, FilesystemBoundary, RawExit};
-
-/// Duplex streams stand in for the protocol pipes so the cross-platform client
-/// type-checks on a target that never launches a worker.
-pub(super) type WorkerStdin = tokio::io::DuplexStream;
-pub(super) type WorkerStdout = tokio::io::DuplexStream;
+use super::{unsupported_error, ContainedChild, ContainmentLimits};
 
 pub(super) struct Guard;
 
 impl Guard {
     pub(super) fn note_reaped(&mut self) {}
 
-    pub(super) fn memory_ceiling_exceeded(&self) -> bool {
+    pub(super) fn resource_limited(&self, _status: &ExitStatus) -> bool {
         false
     }
 }
 
-pub(super) struct Process;
-
-impl Process {
-    pub(super) async fn wait(&mut self) -> std::io::Result<RawExit> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "this platform never launches a contained perception worker",
-        ))
-    }
-}
-
-pub(super) async fn spawn(
+pub(super) fn spawn(
     _executable: &Path,
     _args: &[String],
     _working_directory: &Path,
-    _boundary: &FilesystemBoundary,
     _limits: &ContainmentLimits,
 ) -> Result<ContainedChild, VisualParseError> {
     Err(unsupported_error(

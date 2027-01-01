@@ -4,8 +4,7 @@ name: "CI: openkoalabot-example (Tauri)"
 # (libs/cua), so an SDK change can break it without touching the sample.
 # This compiles the whole workspace (core + the Tauri shell), runs the
 # headless core tests (in-process spacesd through spaces-e2e; nothing touches
-# host apps) and the UI unit tests. apps/cua-spaces has its own workflow
-# (ci-cua-spaces.yml).
+# host apps) and the UI unit tests.
 
 on:
   pull_request:
@@ -51,7 +50,7 @@ jobs:
     needs: quick
     if: ${{ !failure() && !cancelled() && (!startsWith(github.head_ref, 'release-please--branches--')) && needs.quick.outputs.skip != 'true' }}
     name: cargo check + core tests + vitest
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 4
@@ -59,12 +58,12 @@ jobs:
       # fills the runner disk; line tables keep backtraces useful.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
         with:
           install-deps: "false"
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm

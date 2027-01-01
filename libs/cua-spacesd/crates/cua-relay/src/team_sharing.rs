@@ -7,11 +7,15 @@
 //! team (Keycloak organizations, with Stripe Entitlements for the plan) and
 //! the relay enforces the answer:
 //!
-//! - when a share is created (`PATCH` of `allow` or `viewers`), through
-//!   `POST /internal/v1/share-check` ([`OrgAccess::share_check`]);
+//! - when a share is created (`PATCH` of `allow` or `viewers`, or `allow` in
+//!   the `POST` that registers a computer), through
+//!   `POST /internal/v1/share-check` ([`OrgAccess::new_share_check`]). A
+//!   cached yes is used, a cached refusal never is: the owner may have just
+//!   started a team;
 //! - each time a shared person connects (same call, cached 60 s, fail closed
 //!   for a person never asked about while the API is down);
-//! - on start and daily, [`sweep`] sends every computer's shares to
+//! - on start, daily and after a membership push ([`spawn`]), [`sweep`]
+//!   sends every computer's shares to
 //!   `POST /internal/v1/share-sweep`, removes the people it names from
 //!   `allow` and `viewers` and cuts their open sessions. A repeat finds
 //!   nobody left to remove.
@@ -19,6 +23,7 @@
 //! Switched on with `CUA_RELAY_TEAM_ONLY_SHARING`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -29,6 +34,9 @@ use crate::directory::{MachinePatch, MachineRecord};
 use crate::oidc::Identity;
 use crate::org_access::OrgAccess;
 use crate::server::Relay;
+
+/// Wait before another try after a clean-up that failed.
+const SWEEP_RETRY: Duration = Duration::from_secs(30);
 
 /// What one clean-up run did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -111,15 +119,28 @@ pub async fn sweep(relay: &Relay) -> Result<SweepReport, String> {
     }
     let mut touched = Vec::new();
     for (id, who) in &remove {
-        match relay.directory.remove_shares(id, who).await {
-            Ok(Some(record)) => {
+        let clean = async {
+            // Nothing to clean, and no audit log to write to, once the owner
+            // is erased.
+            if relay.machine_record(id).is_none() {
+                return Ok(None);
+            }
+            let changed = relay.directory.remove_shares(id, who).await?;
+            if let Some(record) = &changed {
+                audit_sweep(relay, record, who);
+            }
+            Ok(changed)
+        };
+        match relay.erasures.run(clean).await.unwrap_or(Ok(None)) {
+            Ok(Some(_)) => {
                 report.removed += who.len();
                 touched.push(id.clone());
                 tracing::info!(machine = %id, people = who.len(), "outside shares removed (team-only sharing)");
-                audit_sweep(relay, &record, who);
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!(machine = %id, error = %e, "share sweep: could not save"),
+            Err::<_, crate::directory::DirectoryError>(e) => {
+                tracing::warn!(machine = %id, error = %e, "share sweep: could not save")
+            }
         }
     }
     if !touched.is_empty() {
@@ -129,8 +150,11 @@ pub async fn sweep(relay: &Relay) -> Result<SweepReport, String> {
     Ok(report)
 }
 
-/// Runs [`sweep`] once now and then every `sweep_every`, until the process
-/// ends. Does nothing unless team-only sharing is on and an API is set.
+/// Runs [`sweep`] once now, then every `sweep_every` and as soon as a
+/// membership push comes in (pushes during a run share the next one), until
+/// the process ends. One that failed is tried again after [`SWEEP_RETRY`]:
+/// until it succeeds, someone who left the team keeps the sessions they have
+/// open. Does nothing unless team-only sharing is on and an API is set.
 pub fn spawn(relay: &Relay) {
     let org: &OrgAccess = &relay.org;
     if !org.team_only_sharing() || !org.has_api() {
@@ -138,28 +162,36 @@ pub fn spawn(relay: &Relay) {
     }
     let relay = relay.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(relay.org.sweep_every());
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let every = relay.org.sweep_every();
         loop {
-            interval.tick().await;
-            match sweep(&relay).await {
+            let wait = match sweep(&relay).await {
                 Ok(r) => {
-                    tracing::info!(checked = r.checked, removed = r.removed, "share sweep done")
+                    tracing::info!(checked = r.checked, removed = r.removed, "share sweep done");
+                    every
                 }
-                Err(e) => tracing::warn!(error = %e, "share sweep failed; nobody removed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "share sweep failed; nobody removed");
+                    every.min(SWEEP_RETRY)
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = relay.org.memberships_changed() => {}
             }
         }
     });
 }
 
-/// Refuses a `PATCH` that shares `before` with someone outside the owner's
-/// team, when team-only sharing is on: the Spaces API says who is in the
-/// owner's team. Removing people is never refused.
+/// Refuses a `patch` to a computer of `owner` that shares it with someone
+/// outside the owner's team, when team-only sharing is on: the Spaces API says
+/// who is in the owner's team. `before` is the computer as it was, `None` for
+/// one being registered. Removing people is never refused.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn check_added_shares(
     relay: &Relay,
     id: &str,
-    before: &MachineRecord,
+    owner: &str,
+    before: Option<&MachineRecord>,
     patch: &MachinePatch,
 ) -> Result<(), Response> {
     if !relay.org.team_only_sharing() {
@@ -169,7 +201,7 @@ pub(crate) async fn check_added_shares(
     if added.is_empty() {
         return Ok(());
     }
-    match relay.org.share_check(&before.owner.id, &added).await {
+    match relay.org.new_share_check(owner, &added).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(crate::org_access::ShareRefusal::NeedsTeam)) => Err(error_code(
             StatusCode::FORBIDDEN,
@@ -207,12 +239,11 @@ fn outside_team_message(who: &[String]) -> String {
     }
 }
 
-fn added_shares(before: &MachineRecord, patch: &MachinePatch) -> Vec<String> {
+fn added_shares(before: Option<&MachineRecord>, patch: &MachinePatch) -> Vec<String> {
     let known = |n: &String| {
         before
-            .allow
             .iter()
-            .chain(before.viewers.iter())
+            .flat_map(|b| b.allow.iter().chain(b.viewers.iter()))
             .any(|b| b.eq_ignore_ascii_case(n))
     };
     let mut added: Vec<String> = Vec::new();

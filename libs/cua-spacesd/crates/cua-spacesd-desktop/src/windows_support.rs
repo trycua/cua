@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use cua_media_protocol::SurfaceGeometry;
+use cursor_overlay::{OverlayCommand, OVERLAY};
 use platform_windows as pw;
 
 use crate::{NativeTarget, NativeWindow};
@@ -161,35 +162,24 @@ pub(crate) fn frame_point_to_screen(hwnd: u64, x: f64, y: f64) -> Option<(f64, f
     }
 }
 
-/// Start the cursor-overlay render thread once per process. Every remote
-/// user's cursor is a keyed overlay instance with its own palette.
+/// Start the cursor overlay once per process. Every remote user has a keyed
+/// cursor with its own colour.
 pub(crate) fn activate_overlay() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
         pw::overlay::init(cursor_overlay::CursorConfig::default());
-        pw::overlay::run_on_thread();
     });
 }
 
 pub(crate) fn overlay_move(key: &str, x: f64, y: f64) {
-    pw::overlay::send_command(
-        key.to_owned(),
-        cursor_overlay::OverlayCommand::SnapTo {
-            x,
-            y,
-            heading_radians: None,
-        },
-    );
+    OVERLAY.send(key, OverlayCommand::SnapTo { x, y });
 }
 
 /// Keep the overlay window stacked just above the window the cursor is over.
 /// Without a pin the overlay never re-raises itself, so windows created after
 /// the daemon bury it and cursors paint invisibly underneath.
 pub(crate) fn overlay_pin_above(key: &str, hwnd: u64) {
-    pw::overlay::send_command(
-        key.to_owned(),
-        cursor_overlay::OverlayCommand::PinAbove(hwnd),
-    );
+    OVERLAY.send(key, OverlayCommand::PinAbove(hwnd));
 }
 
 /// The host's physical cursor resolved to a window-local position: the root
@@ -234,25 +224,16 @@ pub(crate) fn host_cursor() -> Option<(u32, u64, f64, f64, bool)> {
 }
 
 pub(crate) fn overlay_set_visible(key: &str, visible: bool) {
-    pw::overlay::send_command(
-        key.to_owned(),
-        cursor_overlay::OverlayCommand::SetEnabled(visible),
-    );
+    OVERLAY.send(key, OverlayCommand::SetEnabled(visible));
 }
 
 pub(crate) fn overlay_set_pressed(key: &str, pressed: bool, x: f64, y: f64) {
     if pressed {
-        pw::overlay::send_command(
-            key.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x, y },
-        );
+        OVERLAY.send(key, OverlayCommand::ClickPulse { x, y });
     }
-    pw::overlay::send_command(
-        key.to_owned(),
-        cursor_overlay::OverlayCommand::SetPressed(pressed),
-    );
+    OVERLAY.send(key, OverlayCommand::SetPressed(pressed));
 }
 
 pub(crate) fn overlay_remove(key: &str) {
-    pw::overlay::remove_cursor(key.to_owned());
+    OVERLAY.remove(key);
 }

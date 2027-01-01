@@ -127,6 +127,12 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
+/// A turn as this crate counts them; one past the range stays the last, not
+/// an early one.
+fn turn_number(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 fn content_text(v: &Value) -> Option<String> {
     match v.get("content") {
         Some(Value::Object(c)) => c.get("text").and_then(Value::as_str).map(str::to_string),
@@ -152,7 +158,7 @@ impl AgentEvent {
         let mut e = AgentEvent {
             seq: raw.get("seq").and_then(Value::as_u64).unwrap_or(0),
             ts_ms: raw.get("ts").and_then(Value::as_u64).unwrap_or(0),
-            turn: raw.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32,
+            turn: turn_number(raw.get("turn").and_then(Value::as_u64).unwrap_or(0)),
             kind: "other",
             text: None,
             tool_id: None,
@@ -275,7 +281,7 @@ impl AgentEvent {
         let mut e = AgentEvent {
             seq: n("seq"),
             ts_ms: n("ts_ms"),
-            turn: n("turn") as u32,
+            turn: turn_number(n("turn")),
             kind: KINDS
                 .iter()
                 .copied()
@@ -399,6 +405,7 @@ impl AgentEvent {
                     format!("Plan: {}", entries.join("; "))
                 }
             }
+            "permission" if self.refused() => format!("Refused {}", tool()),
             "permission" => match &self.text {
                 Some(c) => format!("Allowed {} ({c})", tool()),
                 None => format!("Permission for {}", tool()),
@@ -417,6 +424,12 @@ impl AgentEvent {
             _ => return None,
         };
         Some(one_line(&line, SUMMARY_MAX))
+    }
+
+    /// Whether a `permission` event is the runner's refusal of the call (a
+    /// durable run's repeat, or an intent that was not saved in time).
+    fn refused(&self) -> bool {
+        self.raw["action"] == "deny"
     }
 
     /// One human-readable line (CLI logs, the MCP `output_tail`).
@@ -469,6 +482,7 @@ impl AgentEvent {
                     .unwrap_or_default();
                 format!("[plan] {entries}")
             }
+            "permission" if self.refused() => format!("[refused] {}", t(&self.tool_title)),
             "permission" => format!("[approved {}] {}", t(&self.text), t(&self.tool_title)),
             "install" => format!("[install] {}", t(&self.text)),
             "error" => format!("[error] {}", t(&self.text)),
@@ -523,9 +537,11 @@ pub const MAX_WINDOW: u64 = 256 * 1024 * 1024;
 /// (offset, length) fetches a window of `first` bytes, and when the window
 /// holds no complete line yet the file goes on (an event with an image in it
 /// is bigger than a window), the window grows (x4, up to [`MAX_WINDOW`]) and
-/// the read repeats. `caught_up` is false while a window ended inside a line.
+/// the read repeats. A line that fills even the largest window is no event
+/// (the computer can write anything there): it is skipped, not read again
+/// forever. `caught_up` is false while a window ended inside a line.
 pub async fn read_page<E, F, Fut>(
-    mut read: F,
+    read: F,
     cursor: u64,
     max: usize,
     first: u64,
@@ -534,15 +550,34 @@ where
     F: FnMut(u64, u64) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<Option<Vec<u8>>, E>>,
 {
-    let mut want = first.max(1);
+    read_page_within(read, cursor, max, first, MAX_WINDOW).await
+}
+
+/// [`read_page`] with windows of at most `largest` bytes.
+async fn read_page_within<E, F, Fut>(
+    mut read: F,
+    cursor: u64,
+    max: usize,
+    first: u64,
+    largest: u64,
+) -> std::result::Result<EventPage, E>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Option<Vec<u8>>, E>>,
+{
+    let mut want = first.clamp(1, largest);
     loop {
         let bytes = read(cursor, want).await?.unwrap_or_default();
         let mut p = page(&bytes, cursor, max);
         let full = bytes.len() as u64 >= want;
         let left = bytes.len() as u64 - (p.cursor - cursor);
-        if full && left > 0 && p.events.is_empty() && p.cursor == cursor && want < MAX_WINDOW {
-            want = (want * 4).min(MAX_WINDOW);
-            continue;
+        if max > 0 && full && left > 0 && p.events.is_empty() && p.cursor == cursor {
+            if want < largest {
+                want = (want * 4).min(largest);
+                continue;
+            }
+            // What is left of the line parses as no event either.
+            p.cursor = cursor + bytes.len() as u64;
         }
         if full && left > 0 {
             // The window ended inside a line: there is more to read.
@@ -606,6 +641,25 @@ mod tests {
         assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
     }
 
+    /// A durable run refuses a repeat of a call that may have run, and records
+    /// the reject option it chose: that is not an approval.
+    #[test]
+    fn a_refused_tool_call_does_not_read_as_allowed() {
+        let line = |chosen: &str, action: &str| {
+            format!(
+                r#"{{"seq":1,"type":"permission","toolCall":{{"toolCallId":"t","title":"rm x"}},"chosen":{chosen},"action":"{action}"}}"#
+            )
+        };
+        for chosen in [r#""reject""#, "null"] {
+            let e = AgentEvent::parse(&line(chosen, "deny")).unwrap();
+            assert_eq!(e.summary.as_deref(), Some("Refused rm x"));
+            assert_eq!(e.render().unwrap(), "[refused] rm x");
+        }
+        let e = AgentEvent::parse(&line(r#""allow""#, "approve")).unwrap();
+        assert_eq!(e.summary.as_deref(), Some("Allowed rm x (allow)"));
+        assert_eq!(e.render().unwrap(), "[approved allow] rm x");
+    }
+
     #[test]
     fn a_partial_last_line_is_left_for_next_time() {
         let a = b"{\"seq\":1,\"type\":\"notice\",\"message\":\"a\"}\n{\"seq\":2,\"ty";
@@ -661,6 +715,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_bigger_than_the_largest_window_is_skipped() {
+        // One line over the limit, still without its end at first.
+        let mut data = format!("{}\n", line(1, 10)).into_bytes();
+        data.extend_from_slice(line(2, 5000).as_bytes());
+        let file = std::cell::RefCell::new(data);
+        let reads = std::cell::Cell::new(0u64);
+        let read = |off: u64, len: u64| {
+            assert!(len <= 1024, "a window of {len}");
+            reads.set(reads.get() + 1);
+            let d = file.borrow();
+            let a = (off as usize).min(d.len());
+            let b = ((off + len) as usize).min(d.len());
+            let bytes = d[a..b].to_vec();
+            async move { Ok::<_, ()>(Some(bytes)) }
+        };
+        let (mut cursor, mut seqs) = (0u64, vec![]);
+        for _ in 0..20 {
+            let p = read_page_within(read, cursor, 500, 256, 1024)
+                .await
+                .unwrap();
+            seqs.extend(p.events.iter().map(|e| e.seq));
+            cursor = p.cursor;
+            if p.caught_up {
+                break;
+            }
+        }
+        assert_eq!(seqs, [1]);
+        assert!(cursor > 4096, "the reader stopped at {cursor}");
+        file.borrow_mut()
+            .extend_from_slice(format!("\n{}\n", line(3, 10)).as_bytes());
+        for _ in 0..20 {
+            let p = read_page_within(read, cursor, 500, 256, 1024)
+                .await
+                .unwrap();
+            seqs.extend(p.events.iter().map(|e| e.seq));
+            cursor = p.cursor;
+            if p.caught_up {
+                break;
+            }
+        }
+        assert_eq!(seqs, [1, 3]);
+        assert_eq!(cursor, file.borrow().len() as u64);
+        assert!(reads.get() < 40, "{} reads", reads.get());
+    }
+
+    #[tokio::test]
+    async fn zero_max_does_not_skip_data() {
+        let data = format!("{}\n{}\n{}\n", line(1, 500), line(2, 500), line(3, 500)).into_bytes();
+        assert!(data.len() > 1024, "the data must exceed the max window");
+        let read = |off: u64, len: u64| {
+            let d = data.clone();
+            async move {
+                let a = (off as usize).min(d.len());
+                let b = ((off + len) as usize).min(d.len());
+                Ok::<_, ()>(Some(d[a..b].to_vec()))
+            }
+        };
+        let p = read_page_within(read, 0, 0, 256, 1024).await.unwrap();
+        assert!(p.events.is_empty());
+        assert_eq!(p.cursor, 0, "zero max must not advance the cursor");
+        let mut cursor = 0u64;
+        let mut seqs = vec![];
+        for _ in 0..20 {
+            let p = read_page_within(read, cursor, 500, 256, 1024)
+                .await
+                .unwrap();
+            seqs.extend(p.events.iter().map(|e| e.seq));
+            if p.cursor == cursor {
+                break;
+            }
+            cursor = p.cursor;
+        }
+        assert_eq!(
+            seqs,
+            [1, 2, 3],
+            "the data is still there after a zero-max read"
+        );
+    }
+
+    #[tokio::test]
     async fn a_window_that_ends_inside_a_line_is_not_caught_up() {
         let data = format!("{}\n{}\n", line(1, 10), line(2, 400)).into_bytes();
         let read = |off: u64, len: u64| {
@@ -677,5 +811,18 @@ mod tests {
         let p = read_page(read, p.cursor, 500, 200).await.unwrap();
         assert_eq!(p.events.len(), 1);
         assert!(p.caught_up);
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_past_the_range_does_not_read_as_an_early_one() {
+        let line = r#"{"seq":1,"turn":4294967297,"type":"turn_ended"}"#;
+        assert_eq!(AgentEvent::parse(line).unwrap().turn, u32::MAX);
+        let v = serde_json::json!({"kind": "turn_ended", "turn": 4294967297u64});
+        assert_eq!(AgentEvent::from_value(&v).unwrap().turn, u32::MAX);
     }
 }

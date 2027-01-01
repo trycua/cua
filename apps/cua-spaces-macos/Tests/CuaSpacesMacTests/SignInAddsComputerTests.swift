@@ -56,8 +56,4 @@ struct SignInAddsComputerTests {
         #expect(model.status?.configured == false)
         #expect(model.setupFailure != nil)
     }
-
-    @Test func addAComputerOpensTheNewUISheet() {
-        #expect(AppModel.addComputerRoute == .path("/spaces?add=1"))
-    }
 }

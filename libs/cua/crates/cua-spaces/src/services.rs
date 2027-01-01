@@ -80,6 +80,47 @@ impl ServiceRoute {
     }
 }
 
+/// Pages of tools read from one MCP server. The server is a program in the
+/// Space: it can say for ever that there is another page.
+const MAX_TOOL_PAGES: usize = 256;
+/// Most bytes of tool descriptions (as JSON) kept of one server.
+const MAX_TOOLS_BYTES: usize = 16 << 20;
+/// How long a server has to list its tools.
+const LIST_TOOLS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Every tool of the server behind `client`, as the JSON it described them
+/// with, within the limits above.
+async fn all_tools(client: &McpClient) -> Result<Vec<(rmcp::model::Tool, Value)>> {
+    let mut tools = Vec::new();
+    let mut bytes = 0usize;
+    let mut cursor = None;
+    for _ in 0..MAX_TOOL_PAGES {
+        let params = rmcp::model::PaginatedRequestParams::default().with_cursor(cursor);
+        let page = client
+            .peer()
+            .list_tools(Some(params))
+            .await
+            .map_err(|e| Error::Mcp(e.to_string()))?;
+        for tool in page.tools {
+            let v = serde_json::to_value(&tool)?;
+            bytes = bytes.saturating_add(v.to_string().len());
+            if bytes > MAX_TOOLS_BYTES {
+                return Err(Error::Mcp(format!(
+                    "the server describes more than {MAX_TOOLS_BYTES} bytes of tools"
+                )));
+            }
+            tools.push((tool, v));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(tools);
+        }
+    }
+    Err(Error::Mcp(format!(
+        "the server lists its tools over more than {MAX_TOOL_PAGES} pages"
+    )))
+}
+
 fn parse_json(text: &str) -> Value {
     if text.trim().is_empty() {
         return Value::Null;
@@ -172,11 +213,18 @@ impl Space {
             ServiceRoute::Driver => self.list_driver_tools().await,
             ServiceRoute::Mcp(name) => {
                 let client = self.mcp(&name).await?;
-                let tools = match client.peer().list_all_tools().await {
+                let listed = tokio::time::timeout(LIST_TOOLS_TIMEOUT, all_tools(&client))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(Error::Timeout(format!(
+                            "{name} listing its tools after {LIST_TOOLS_TIMEOUT:?}"
+                        )))
+                    });
+                let tools = match listed {
                     Ok(t) => t,
                     Err(e) => {
                         self.drop_mcp(&name).await;
-                        return Err(Error::Mcp(e.to_string()));
+                        return Err(e);
                     }
                 };
                 let version = client
@@ -185,8 +233,7 @@ impl Space {
                     .unwrap_or_default();
                 let tools = tools
                     .into_iter()
-                    .map(|t| {
-                        let v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                    .map(|(t, v)| {
                         let hint = |k: &str| {
                             v.pointer(&format!("/annotations/{k}"))
                                 .and_then(Value::as_bool)
@@ -280,7 +327,10 @@ impl Space {
                 let r = match r {
                     Ok(r) => r,
                     Err(e) => {
-                        if client.is_closed() {
+                        // Anything but the server's own answer leaves the
+                        // connection in doubt (its credential ends when the
+                        // Space stops): the next call opens a new one.
+                        if !matches!(e, rmcp::ServiceError::McpError(_)) {
                             self.drop_mcp(&name).await;
                         }
                         return Err(Error::Mcp(e.to_string()));

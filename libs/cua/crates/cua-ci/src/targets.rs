@@ -539,16 +539,85 @@ pub fn ssh_args(address: &str, remote: &str) -> std::result::Result<Vec<String>,
     Ok(v)
 }
 
+/// The cua release a computer without cua gets.
+pub const CUA_VERSION: &str = "0.36.7";
+
+/// SHA-256 of [`CUA_VERSION`]'s `cua-cli-<version>-<platform>.tar.gz`, by
+/// `uname -sm`. Each is the digest of an asset whose Sigstore signature
+/// verifies as `cd-cua-sdk.yml` at the release's tag; update them together
+/// with the version.
+pub const CUA_SHA256: [(&str, &str, &str); 4] = [
+    (
+        "Linux x86_64",
+        "linux-x64",
+        "846740640bf0ca8cb782db53529d5b865aefe0dce303527f16806be659a806ad",
+    ),
+    (
+        "Linux aarch64",
+        "linux-arm64",
+        "abe3783699683f8a2b3c7b0c5657884f540fb24367a92ea15de372a419da5f7a",
+    ),
+    (
+        "Darwin arm64",
+        "darwin-arm64",
+        "428c69d71a6eb3e95c494eb7c3a83c0da48216d022ffdb559fb650582784e6f6",
+    ),
+    (
+        "Darwin x86_64",
+        "darwin-x64",
+        "cdcea2d4cd2c9adffb447063d220da0cf4786ba7d6152fcecc7f3fdaf0e64981",
+    ),
+];
+
+/// Installs the pinned cua ([`CUA_VERSION`]) and the helpers it finds next
+/// to itself: into `/usr/local/bin` as root, else `~/.local/bin`. Nothing is
+/// unpacked unless the archive has the pinned SHA-256; another platform, or a
+/// computer with no tool to check it, is refused.
+fn cua_install_script() -> String {
+    let platforms: String = CUA_SHA256
+        .iter()
+        .map(|(uname, platform, sha)| format!("  '{uname}') platform={platform} want={sha} ;;\n"))
+        .collect();
+    format!(
+        r#"case "$(uname -sm)" in
+{platforms}  *) echo "cua: no cua {CUA_VERSION} for $(uname -sm)" >&2; exit 1 ;;
+esac
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 -o "$work/cua.tar.gz" "https://github.com/trycua/cua/releases/download/cua-sdk-v{CUA_VERSION}/cua-cli-{CUA_VERSION}-$platform.tar.gz"
+if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum <"$work/cua.tar.gz")"
+elif command -v shasum >/dev/null 2>&1; then got="$(shasum -a 256 <"$work/cua.tar.gz")"
+else echo "cua: sha256sum or shasum is needed to check the download" >&2; exit 1
+fi
+if [ "${{got%% *}}" != "$want" ]; then
+  echo "cua: the cua {CUA_VERSION} download does not match its pinned SHA-256; not installed" >&2
+  exit 1
+fi
+mkdir "$work/cua"
+tar -xzf "$work/cua.tar.gz" -C "$work/cua"
+if [ "$(id -u)" = 0 ]; then bin=/usr/local/bin; else bin="$HOME/.local/bin"; fi
+mkdir -p "$bin"
+for f in "$work"/cua/*; do install -m 0755 "$f" "$bin/"; done
+"#
+    )
+}
+
 /// What runs on a rented or owned computer: install cua when it is missing,
 /// then connect that computer as one more computer of the account.
 pub fn host_install_script(machine_name: Option<&str>) -> String {
     let name = machine_name
         .map(|n| format!(" --name {}", crate::guest::sh_quote(n)))
         .unwrap_or_default();
-    format!(
-        "set -e; command -v cua >/dev/null 2>&1 || {{ curl -fsSL https://cua.ai/install.sh | sh -s -- --cli-only; \
-         export PATH=\"$HOME/.local/bin:$HOME/.cua/bin:$PATH\"; }}; cua ci connect --no-browser{name}"
-    )
+    // cua's directories first, so a cua already there is found (and kept)
+    // over ssh, whose PATH often lacks them.
+    let script = format!(
+        "set -e\n\
+         export PATH=\"$HOME/.local/bin:$HOME/.cua/bin:$PATH:/usr/local/bin\"\n\
+         if ! command -v cua >/dev/null 2>&1; then\n(\n{})\nfi\n\
+         cua ci connect --no-browser{name}\n",
+        cua_install_script()
+    );
+    format!("sh -c {}", crate::guest::sh_quote(&script))
 }
 
 /// What runs on a host to take it out again.
@@ -1321,13 +1390,134 @@ mod tests {
     }
 
     #[test]
-    fn the_host_script_installs_only_when_missing_and_quotes_the_name() {
+    fn the_host_script_installs_only_the_pinned_cua() {
         let s = host_install_script(None);
         assert!(s.contains("command -v cua") && s.contains("cua ci connect --no-browser"));
-        assert!(s.contains("https://cua.ai/install.sh"));
-        let s = host_install_script(Some("it's; rm -rf /"));
-        assert!(s.contains("--name 'it'\\''s; rm -rf /'"), "{s}");
-        assert!(HOST_REMOVE_SCRIPT.contains("cua ci disconnect --yes"));
+        assert!(!s.contains("install.sh") && !s.contains("| sh"), "{s}");
+        assert!(s.contains(&format!(
+            "/cua-sdk-v{CUA_VERSION}/cua-cli-{CUA_VERSION}-$platform"
+        )));
+        for (uname, _, sha) in CUA_SHA256 {
+            assert!(s.contains(uname) && s.contains(sha), "{uname}");
+            assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    /// The real script in a fake home with stub tools. `uname -sm` says
+    /// `platform`, `curl` copies `archive`, and the SHA-256 tool reports
+    /// `sum` (the real one when `None`).
+    #[cfg(unix)]
+    struct FakeHost(tempfile::TempDir);
+
+    #[cfg(unix)]
+    impl FakeHost {
+        fn new(platform: &str, sum: Option<&str>) -> Self {
+            let d = tempfile::tempdir().unwrap();
+            let h = Self(d);
+            std::fs::create_dir_all(h.path("tools")).unwrap();
+            std::fs::create_dir_all(h.path("payload")).unwrap();
+            h.exe("payload/cua", "echo \"installed $*\"");
+            h.exe("payload/cua-netgw", "exit 0");
+            let ok = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(h.path("cua.tar.gz"))
+                .arg("-C")
+                .arg(h.path("payload"))
+                .args(["cua", "cua-netgw"])
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            h.exe("tools/uname", &format!("echo '{platform}'"));
+            h.exe("tools/id", "echo 501");
+            h.exe(
+                "tools/curl",
+                &format!(
+                    "echo \"$*\" >> '{}'\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && cp '{}' \"$2\"; shift; done; exit 0",
+                    h.path("curl.log").display(),
+                    h.path("cua.tar.gz").display()
+                ),
+            );
+            if let Some(sum) = sum {
+                h.exe(
+                    "tools/sha256sum",
+                    &format!("cat >/dev/null; echo '{sum}  -'"),
+                );
+            }
+            h
+        }
+
+        fn path(&self, p: &str) -> std::path::PathBuf {
+            self.0.path().join(p)
+        }
+
+        fn exe(&self, p: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(self.path(p), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(self.path(p), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Runs the script the way sshd does: a login shell's `-c`.
+        /// This machine's own `/usr/local/bin` stays out of it.
+        fn run(&self, name: Option<&str>) -> (bool, String) {
+            let local = self.path("usr-local-bin").display().to_string();
+            let script = host_install_script(name).replace("/usr/local/bin", &local);
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("HOME", self.path("home"))
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.path("tools").display()),
+                )
+                .output()
+                .unwrap();
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            (out.status.success(), text)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_without_cua_gets_the_checked_release_and_connects() {
+        for (uname, platform, sha) in CUA_SHA256 {
+            let h = FakeHost::new(uname, Some(sha));
+            let (ok, out) = h.run(Some("it's; rm -rf /"));
+            assert!(ok, "{uname}: {out}");
+            assert!(
+                out.contains("installed ci connect --no-browser --name it's; rm -rf /"),
+                "{out}"
+            );
+            assert!(h.path("home/.local/bin/cua-netgw").is_file());
+            let log = std::fs::read_to_string(h.path("curl.log")).unwrap();
+            assert!(log.contains(&format!("-{platform}.tar.gz")), "{log}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_download_or_an_unknown_platform_installs_nothing() {
+        // The archive's real SHA-256, which is not the pinned one.
+        let h = FakeHost::new("Linux x86_64", None);
+        let (ok, out) = h.run(None);
+        assert!(!ok && out.contains("pinned SHA-256"), "{out}");
+        assert!(!out.contains("installed ci connect"), "{out}");
+        assert!(!h.path("home/.local/bin/cua").exists());
+
+        let h = FakeHost::new("Linux riscv64", None);
+        let (ok, out) = h.run(None);
+        assert!(!ok && out.contains("no cua"), "{out}");
+        assert!(!h.path("curl.log").exists(), "nothing is downloaded");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_with_cua_keeps_it() {
+        let h = FakeHost::new("Linux x86_64", None);
+        std::fs::create_dir_all(h.path("home/.local/bin")).unwrap();
+        h.exe("home/.local/bin/cua", "echo \"kept $*\"");
+        let (ok, out) = h.run(None);
+        assert!(ok && out.contains("kept ci connect --no-browser"), "{out}");
+        assert!(!h.path("curl.log").exists(), "nothing is downloaded");
     }
 
     #[test]

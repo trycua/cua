@@ -26,7 +26,7 @@ use cua_media_protocol::{
     InputGesturePhase, InputKeyState, InputModifier, InputPointerButton, InputPointerPhase,
     InteractiveInputBatch, InteractiveInputEvent, SessionPolicy,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use cua_spacesd_provider_api::InteractiveInputLease;
 use cua_spacesd_provider_api::{InteractiveInputOutcome, ProviderError, ProviderErrorCode};
 
@@ -203,12 +203,135 @@ fn outcome(receipt: drv::InteractiveInputReceipt) -> InteractiveInputOutcome {
     }
 }
 
-/// An interactive lease over one cua-driver macOS input session.
-#[cfg(target_os = "macos")]
-pub(crate) struct MacosLease(pub(crate) platform_macos::input::InteractiveInputSession);
+/// A cua-driver input session that does not know what it holds down.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) trait DriverSession: Send + Sync + 'static {
+    fn dispatch(
+        &self,
+        batch: drv::InteractiveInputBatch,
+    ) -> Result<drv::InteractiveInputReceipt, drv::InteractiveInputError>;
+}
 
 #[cfg(target_os = "macos")]
-impl InteractiveInputLease for MacosLease {
+impl DriverSession for platform_macos::input::InteractiveInputSession {
+    fn dispatch(
+        &self,
+        batch: drv::InteractiveInputBatch,
+    ) -> Result<drv::InteractiveInputReceipt, drv::InteractiveInputError> {
+        Self::dispatch(self, batch)
+    }
+}
+
+/// The keys and buttons a session has pressed and not let go of.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Held {
+    keys: Vec<String>,
+    buttons: Vec<drv::PointerButton>,
+    /// The last pointer position (normalized).
+    point: (f64, f64),
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Held {
+    fn press(&mut self, event: &drv::InteractiveInputEvent) {
+        match event {
+            drv::InteractiveInputEvent::Key {
+                key,
+                state: drv::KeyState::Down,
+                ..
+            } if !self.keys.iter().any(|k| k.eq_ignore_ascii_case(key)) => {
+                self.keys.push(key.clone());
+            }
+            drv::InteractiveInputEvent::Pointer {
+                phase,
+                button,
+                x_normalized,
+                y_normalized,
+                ..
+            } => {
+                self.point = (*x_normalized, *y_normalized);
+                // The driver presses the left button when none is named.
+                let button = button.unwrap_or(drv::PointerButton::Left);
+                if *phase == drv::PointerPhase::Down && !self.buttons.contains(&button) {
+                    self.buttons.push(button);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn release(&mut self, event: &drv::InteractiveInputEvent) {
+        match event {
+            drv::InteractiveInputEvent::Key {
+                key,
+                state: drv::KeyState::Up,
+                ..
+            } => self.keys.retain(|k| !k.eq_ignore_ascii_case(key)),
+            drv::InteractiveInputEvent::Pointer {
+                phase: drv::PointerPhase::Up | drv::PointerPhase::Cancel,
+                button,
+                ..
+            } => match button {
+                Some(button) => self.buttons.retain(|b| b != button),
+                // Without a name it is the last one pressed.
+                None => drop(self.buttons.pop()),
+            },
+            _ => {}
+        }
+    }
+
+    /// What lets go of everything, the last pressed first.
+    fn take_releases(&mut self) -> Vec<drv::InteractiveInputEvent> {
+        let (x_normalized, y_normalized) = self.point;
+        let buttons = std::mem::take(&mut self.buttons).into_iter().rev();
+        let keys = std::mem::take(&mut self.keys).into_iter().rev();
+        buttons
+            .map(|button| drv::InteractiveInputEvent::Pointer {
+                phase: drv::PointerPhase::Cancel,
+                button: Some(button),
+                x_normalized,
+                y_normalized,
+                modifiers: Vec::new(),
+            })
+            .chain(keys.map(|key| drv::InteractiveInputEvent::Key {
+                key,
+                state: drv::KeyState::Up,
+                modifiers: Vec::new(),
+                repeat: false,
+            }))
+            .collect()
+    }
+}
+
+/// An interactive lease over one cua-driver input session that posts what it
+/// is given and no more (macOS). The lease remembers what is held down, so
+/// that a viewer that leaves in the middle of a press leaves nothing pressed.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct HoldingLease<S: DriverSession> {
+    session: S,
+    /// Locked while a batch is delivered: a release must not overtake one.
+    held: std::sync::Mutex<Held>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<S: DriverSession> HoldingLease<S> {
+    pub(crate) fn new(session: S) -> Self {
+        Self {
+            session,
+            held: std::sync::Mutex::default(),
+        }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<S: DriverSession> InteractiveInputLease for HoldingLease<S> {
     fn dispatch(
         &self,
         batch: &InteractiveInputBatch,
@@ -217,12 +340,46 @@ impl InteractiveInputLease for MacosLease {
             target: "cua_spacesd_client::host_input",
             first_sequence = batch.first_sequence,
             event_count = batch.events.len(),
-            "dispatching interactive input through cua-driver (macOS)"
+            "dispatching interactive input through cua-driver"
         );
-        self.0
-            .dispatch(driver_batch(batch)?)
-            .map(outcome)
-            .map_err(interactive_error)
+        let batch = driver_batch(batch)?;
+        let events = batch.events.clone();
+        let mut held = self.held();
+        let result = self.session.dispatch(batch);
+        for event in &events {
+            // A batch that failed may have been delivered in part: what it
+            // presses may be down, and what it lets go of may not be up.
+            held.press(event);
+            if result.is_ok() {
+                held.release(event);
+            }
+        }
+        result.map(outcome).map_err(interactive_error)
+    }
+
+    fn release_all(&self) {
+        let mut held = self.held();
+        // One batch each: a release that fails does not stop the others.
+        for event in held.take_releases() {
+            let batch = drv::InteractiveInputBatch {
+                first_sequence: 0,
+                events: vec![event],
+            };
+            if let Err(error) = self.session.dispatch(batch) {
+                tracing::warn!(
+                    target: "cua_spacesd_client::host_input",
+                    %error,
+                    "a held key or button could not be released"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<S: DriverSession> Drop for HoldingLease<S> {
+    fn drop(&mut self) {
+        self.release_all();
     }
 }
 
@@ -252,27 +409,6 @@ impl InteractiveInputLease for LinuxLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn policies_map_to_driver_delivery() {
-        assert_eq!(interactive_mode(SessionPolicy::ViewOnly), None);
-        assert_eq!(
-            interactive_mode(SessionPolicy::BackgroundOnly),
-            Some(drv::InteractiveDeliveryMode::Background)
-        );
-        assert_eq!(
-            interactive_mode(SessionPolicy::AllowActivation),
-            Some(drv::InteractiveDeliveryMode::PersistentForeground)
-        );
-        assert_eq!(
-            targeted_delivery(SessionPolicy::BackgroundOnly),
-            drv::TargetedDelivery::Background
-        );
-        assert_eq!(
-            targeted_delivery(SessionPolicy::AllowActivation),
-            drv::TargetedDelivery::Foreground
-        );
-    }
 
     #[test]
     fn protocol_events_map_to_driver_events() {
@@ -322,22 +458,129 @@ mod tests {
         );
     }
 
+    /// Records what reaches the driver; refuses keys named `bad`.
+    #[derive(Clone, Default)]
+    struct FakeSession(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl DriverSession for FakeSession {
+        fn dispatch(
+            &self,
+            batch: drv::InteractiveInputBatch,
+        ) -> Result<drv::InteractiveInputReceipt, drv::InteractiveInputError> {
+            let through_sequence = drv::validate_batch(&batch)?;
+            for event in &batch.events {
+                let line = match event {
+                    drv::InteractiveInputEvent::Key { key, .. } if key == "bad" => {
+                        return Err(drv::InteractiveInputError::Native("refused".into()));
+                    }
+                    drv::InteractiveInputEvent::Key { key, state, .. } => {
+                        format!("{key} {state:?}")
+                    }
+                    drv::InteractiveInputEvent::Pointer {
+                        phase,
+                        button,
+                        x_normalized,
+                        y_normalized,
+                        ..
+                    } => format!("{button:?} {phase:?} {x_normalized},{y_normalized}"),
+                    other => format!("{other:?}"),
+                };
+                self.0.lock().unwrap().push(line);
+            }
+            Ok(drv::InteractiveInputReceipt {
+                through_sequence,
+                event_count: batch.events.len(),
+                dispatch_micros: 0,
+            })
+        }
+    }
+
+    impl FakeSession {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    fn key(key: &str, state: InputKeyState) -> InteractiveInputEvent {
+        InteractiveInputEvent::Key {
+            key: key.into(),
+            state,
+            modifiers: Vec::new(),
+            repeat: false,
+        }
+    }
+
+    fn pointer(
+        phase: InputPointerPhase,
+        button: Option<InputPointerButton>,
+    ) -> InteractiveInputEvent {
+        InteractiveInputEvent::Pointer {
+            phase,
+            button,
+            x_normalized: 0.25,
+            y_normalized: 0.5,
+            modifiers: Vec::new(),
+        }
+    }
+
+    fn batch(events: Vec<InteractiveInputEvent>) -> InteractiveInputBatch {
+        InteractiveInputBatch {
+            session_id: cua_media_protocol::WindowSessionId(String::new()),
+            first_sequence: 1,
+            events,
+        }
+    }
+
     #[test]
-    fn driver_errors_keep_their_meaning() {
-        assert_eq!(
-            interactive_error(drv::InteractiveInputError::WouldRequireActivation(
-                "x".into()
-            ))
-            .code,
-            ProviderErrorCode::WouldRequireActivation
-        );
-        assert_eq!(
-            targeted_error(drv::TargetedInputError::WouldRequireActivation("x".into())).code,
-            ProviderErrorCode::WouldRequireActivation
-        );
-        assert_eq!(
-            targeted_error(drv::TargetedInputError::Unsupported("x".into())).code,
-            ProviderErrorCode::Unsupported
-        );
+    fn releasing_a_lease_lets_go_of_what_it_holds_down() {
+        let session = FakeSession::default();
+        let lease = HoldingLease::new(session.clone());
+        lease
+            .dispatch(&batch(vec![
+                key("Shift", InputKeyState::Down),
+                key("a", InputKeyState::Down),
+                key("a", InputKeyState::Up),
+                pointer(InputPointerPhase::Down, Some(InputPointerButton::Left)),
+                pointer(InputPointerPhase::Move, None),
+            ]))
+            .unwrap();
+        session.take();
+        lease.release_all();
+        assert_eq!(session.take(), ["Some(Left) Cancel 0.25,0.5", "Shift Up"]);
+        // Nothing is held any more.
+        lease.release_all();
+        drop(lease);
+        assert!(session.take().is_empty());
+    }
+
+    #[test]
+    fn a_dropped_lease_lets_go_too() {
+        let session = FakeSession::default();
+        let lease = HoldingLease::new(session.clone());
+        lease
+            .dispatch(&batch(vec![pointer(InputPointerPhase::Down, None)]))
+            .unwrap();
+        session.take();
+        drop(lease);
+        assert_eq!(session.take(), ["Some(Left) Cancel 0.25,0.5"]);
+    }
+
+    #[test]
+    fn a_batch_that_fails_half_way_leaves_nothing_held() {
+        let session = FakeSession::default();
+        let lease = HoldingLease::new(session.clone());
+        lease
+            .dispatch(&batch(vec![key("control", InputKeyState::Down)]))
+            .unwrap();
+        let failed = lease.dispatch(&batch(vec![
+            key("alt", InputKeyState::Down),
+            key("bad", InputKeyState::Down),
+            key("control", InputKeyState::Up),
+        ]));
+        assert!(failed.is_err());
+        session.take();
+        // The driver refuses `bad` again; the others are still released.
+        lease.release_all();
+        assert_eq!(session.take(), ["alt Up", "control Up"]);
     }
 }

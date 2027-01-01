@@ -7,7 +7,8 @@ import Foundation
 /// Modal profile), and Cua stores only these names. The one exception is
 /// Hetzner, which has no CLI sign-in: its project API token goes in `token`
 /// for one `cloudTest` / `cloudConnect` call, and is never printed.
-public struct CloudTarget: Sendable, Hashable, CustomStringConvertible, CustomDebugStringConvertible {
+public struct CloudTarget: Sendable, Hashable, CustomStringConvertible, CustomDebugStringConvertible,
+                           CustomReflectable {
     /// `aws`, `gcp`, `hetzner` or `modal`.
     public var provider: String
     public var profile: String?
@@ -36,6 +37,11 @@ public struct CloudTarget: Sendable, Hashable, CustomStringConvertible, CustomDe
         "CloudTarget(\(provider), token: \(token == nil ? "none" : "<redacted>"))"
     }
     public var debugDescription: String { description }
+    /// `dump` and crash reporters read the mirror, not the description.
+    public var customMirror: Mirror {
+        Mirror(self, children: ["provider": provider, "token": token == nil ? "none" : "<redacted>"],
+               displayStyle: .struct)
+    }
 
     var arguments: [String: JSONValue] {
         var a: [String: JSONValue] = ["provider": .string(provider)]
@@ -317,12 +323,14 @@ public struct CloudTestReport: Sendable, Hashable {
 
     init(_ d: [String: JSONValue]) {
         provider = d["provider"]?.stringValue ?? d["name"]?.stringValue ?? ""
-        ok = d["ok"]?.boolValue ?? true
         account = d["account"]?.stringValue ?? ""
-        checks = (d["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.map {
+        let checks = (d["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.map {
             CloudCheck(name: $0["name"]?.stringValue ?? "", ok: $0["ok"]?.boolValue ?? false,
                        detail: $0["detail"]?.stringValue ?? "")
         }
+        self.checks = checks
+        // `cloud_connect` sends no verdict: its checks are the verdict.
+        ok = d["ok"]?.boolValue ?? checks.allSatisfy(\.ok)
     }
 }
 
@@ -398,7 +406,7 @@ public struct CloudCostRow: Sendable, Hashable {
         key = d["key"]?.stringValue ?? ""
         usd = d["usd"]?.doubleValue ?? 0
         hours = d["hours"]?.doubleValue ?? 0
-        machines = Int(d["machines"]?.doubleValue ?? 0)
+        machines = d["machines"]?.intValue ?? 0
     }
 }
 
@@ -615,7 +623,7 @@ public struct ElasticBudget: Sendable, Hashable {
     }
 }
 
-/// The fields `cloud_budget` sets; those left nil stay as they are.
+/// The fields `cloud_budget_set` sets; those left nil stay as they are.
 public struct ElasticBudgetUpdate: Sendable, Hashable {
     public var maxUsdPerHour: Double?
     public var monthlyUsd: Double?
@@ -792,11 +800,13 @@ extension Cloud {
         try await connection.array("cloud_hosts", [:]).compactMap { $0.objectValue }.map(ElasticHost.init)
     }
 
-    /// `cloud_budget`: reads the caps and the spend, after setting the
-    /// fields `update` gives.
+    /// `cloud_budget`: reads the caps and the spend. With fields in `update`,
+    /// `cloud_budget_set` sets them first: for a person only, never an agent.
     @discardableResult
     public func budget(_ update: ElasticBudgetUpdate = ElasticBudgetUpdate()) async throws -> ElasticBudget {
-        ElasticBudget(try await connection.object("cloud_budget", update.arguments))
+        let arguments = update.arguments
+        let tool = arguments.isEmpty ? "cloud_budget" : "cloud_budget_set"
+        return ElasticBudget(try await connection.object(tool, arguments))
     }
 
     /// `cloud_plan`: what the pool would do (and with `apply`, does).

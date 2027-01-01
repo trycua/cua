@@ -27,6 +27,7 @@ import type { SpacesBridge, HotspotStatus, ViewerConfig } from "../native/spaces
 import { createTransferBridge, type TransferBridge } from "../native/transfer";
 import { HotspotGlyph } from "../components/HotspotGlyph";
 import type { MediaStatus, MediaTicket } from "@cua/spacesd-html5/core/mediaSession";
+import { syncClipboardOnPaste } from "./clipboard";
 import { MediaCanvas, toMediaTicket } from "./WindowStream";
 import { useAppDropTeleport } from "./useAppDrop";
 import { PresenceOverlay } from "./presence/PresenceOverlay";
@@ -492,6 +493,7 @@ function ViewerSession({
             interactive={view === "space"}
             audio={view === "space"}
             generation={attempt}
+            onBeforePaste={view === "space" ? () => syncClipboardOnPaste(bridge, space.id) : undefined}
             onStatus={(status, detail) => {
               // A spacesd without desktop capture: say so instead of retrying.
               if (status === "failed" && detail && /desktop_stream|capability/i.test(detail)) {

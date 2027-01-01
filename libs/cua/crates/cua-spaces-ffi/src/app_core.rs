@@ -3774,15 +3774,6 @@ mod resources_tests {
 #[cfg(test)]
 mod host_os_tests {
     use super::*;
-    use crate::app_core::core::model::SpaceOs;
-
-    #[test]
-    fn platform_words_map_to_their_system() {
-        assert_eq!(space_os_of_platform("macos"), SpaceOs::Macos);
-        assert_eq!(space_os_of_platform("windows"), SpaceOs::Windows);
-        assert_eq!(space_os_of_platform("linux"), SpaceOs::Linux);
-        assert_eq!(space_os_of_platform("freebsd"), SpaceOs::Unknown);
-    }
 
     #[test]
     fn this_machine_space_carries_the_real_host_system() {

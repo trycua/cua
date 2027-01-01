@@ -87,7 +87,10 @@ export function useComputerActions(spaceId: string): { settings: HeaderAction; r
   const sharing = Boolean(view && view.status !== t("computers.row.not_sharing"));
   // Signed out, this computer's page is no longer yours: back to the list.
   const signOutNow = () => void signOut().then(() => void navigate({ to: "/spaces" }), fail(t("shell.account.sign_out_failed")));
-  const stopSharing = () => host.run("stop-sharing").catch(fail(t("computers.page.stop_sharing_failed", { name })));
+  const stopFailed = fail(t("computers.page.stop_sharing_failed", { name }));
+  const stopSharing = () => void host.run("stop-sharing").catch(stopFailed);
+  // Still shared: stay signed in, where stopping it can be tried again.
+  const stopSharingAndSignOut = () => void host.run("stop-sharing").then(signOutNow, stopFailed);
   const removeOther = () => {
     void navigate({ to: "/spaces" });
     void machines
@@ -97,8 +100,8 @@ export function useComputerActions(spaceId: string): { settings: HeaderAction; r
   const text = removePrompt({ current: node.current, sharing, name });
   const ask = {
     ...text,
-    onConfirm: node.current ? (sharing ? () => void stopSharing() : signOutNow) : removeOther,
-    alternative: text.alternative ? { label: text.alternative, onClick: () => void stopSharing().then(signOutNow) } : null,
+    onConfirm: node.current ? (sharing ? stopSharing : signOutNow) : removeOther,
+    alternative: text.alternative ? { label: text.alternative, onClick: stopSharingAndSignOut } : null,
   };
   const dialogs = (
     <ConfirmDialog

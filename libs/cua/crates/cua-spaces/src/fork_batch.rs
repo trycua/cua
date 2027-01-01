@@ -114,28 +114,67 @@ pub(crate) fn batch_growth(on: &str, overflow: bool) -> Option<bool> {
 /// `name` is what `connect` and `delete` take. A long prefix gives way to
 /// the number, so the forks of a group never share a name.
 fn fork_name(prefix: &str, index: u32, exact: bool) -> String {
-    let clean = crate::sanitize_label(prefix);
     if exact {
-        return clean;
+        return crate::sanitize_label(prefix);
     }
-    let suffix = format!("-{index}");
-    let room = 63 - suffix.len();
-    let head = &clean[..clean.len().min(room)];
-    format!("{}{suffix}", head.trim_end_matches('-'))
+    with_suffix(prefix, &index.to_string(), MAX_NAME)
+}
+
+/// `<prefix>-<suffix>` as a label of at most `max` characters: a long prefix
+/// gives way to the suffix, which tells the names apart (alone when nothing of
+/// the prefix is left).
+fn with_suffix(prefix: &str, suffix: &str, max: usize) -> String {
+    let clean = crate::sanitize_label(prefix);
+    let room = max.saturating_sub(suffix.len() + 1);
+    let head = clean[..clean.len().min(room)].trim_end_matches('-');
+    if head.is_empty() {
+        return suffix.to_string();
+    }
+    format!("{head}-{suffix}")
 }
 
 fn hex6() -> String {
     format!("{:06x}", rand::random::<u32>() & 0xff_ffff)
 }
 
+/// Forks one batch makes at most.
+const MAX_FORKS: u32 = 4096;
+/// The longest Space name.
+const MAX_NAME: usize = 63;
+/// The longest prefix a group is given: its forks' numbers still fit after it.
+const MAX_GROUP_PREFIX: usize = MAX_NAME - "-4095".len();
+/// The most memory one fork may be counted as (MiB, a pebibyte): a whole
+/// batch of them still adds up.
+const MAX_FORK_MEMORY_MB: u64 = 1 << 30;
+
 impl BatchSpec {
     /// The batch a `ForkSandboxBatchRequest` asks for.
     pub fn from_request(r: dpb::ForkSandboxBatchRequest) -> Result<BatchSpec> {
         let mut groups = r.groups;
-        if !r.source.trim().is_empty() {
-            if r.count == 0 {
-                return Err(Error::invalid("count must be at least 1"));
-            }
+        let from_source = !r.source.trim().is_empty();
+        if from_source && r.count == 0 {
+            return Err(Error::invalid("count must be at least 1"));
+        }
+        if !from_source && groups.is_empty() {
+            return Err(Error::invalid(
+                "a batch needs a source and count, or groups",
+            ));
+        }
+        // Before the count is split: its groups are as many as it says.
+        let total = groups.iter().map(|g| u64::from(g.count)).sum::<u64>()
+            + if from_source { u64::from(r.count) } else { 0 };
+        if total == 0 || total > u64::from(MAX_FORKS) {
+            return Err(Error::invalid(format!(
+                "a batch forks 1 to {MAX_FORKS} sandboxes, not {total}"
+            )));
+        }
+        if r.memory_mb > MAX_FORK_MEMORY_MB {
+            return Err(Error::invalid(format!(
+                "memory_mb is at most {MAX_FORK_MEMORY_MB} per fork, not {}",
+                r.memory_mb
+            )));
+        }
+        if from_source {
             for n in cua_cluster::batch::split_into_groups(r.count, r.group_size) {
                 groups.push(dpb::ForkBatchGroup {
                     source: r.source.trim().to_string(),
@@ -144,29 +183,24 @@ impl BatchSpec {
                 });
             }
         }
-        if groups.is_empty() {
-            return Err(Error::invalid(
-                "a batch needs a source and count, or groups",
-            ));
-        }
-        let total: u64 = groups.iter().map(|g| u64::from(g.count)).sum();
-        if total == 0 || total > 4096 {
-            return Err(Error::invalid(format!(
-                "a batch forks 1 to 4096 sandboxes, not {total}"
-            )));
-        }
-        let batch_prefix = r.name_prefix.trim().to_string();
+        let batch_prefix = crate::sanitize_label(&r.name_prefix);
+        let mut drawn = HashSet::new();
         for (gi, g) in groups.iter_mut().enumerate() {
             if g.source.trim().is_empty() || g.count == 0 {
                 return Err(Error::invalid(format!(
                     "group {gi} needs a source and a count"
                 )));
             }
-            if g.name_prefix.trim().is_empty() {
+            // One with no letter or digit names nothing.
+            if crate::sanitize_label(&g.name_prefix).is_empty() {
                 g.name_prefix = if batch_prefix.is_empty() {
-                    format!("{}-{}", g.source, hex6())
+                    let mut tag = hex6();
+                    while !drawn.insert(tag.clone()) {
+                        tag = hex6();
+                    }
+                    with_suffix(&g.source, &tag, MAX_GROUP_PREFIX)
                 } else {
-                    format!("{batch_prefix}-g{gi}")
+                    with_suffix(&batch_prefix, &format!("g{gi}"), MAX_GROUP_PREFIX)
                 };
             }
         }
@@ -176,7 +210,7 @@ impl BatchSpec {
                 "on must be local, auto or host:<machine>, not {on:?}"
             )));
         }
-        Ok(BatchSpec {
+        let spec = BatchSpec {
             groups,
             on,
             max_parallel_per_host: if r.max_parallel_per_host == 0 {
@@ -197,7 +231,17 @@ impl BatchSpec {
                 r.retries.min(8)
             },
             exact_names: false,
-        })
+        };
+        let mut names = HashSet::new();
+        for (gi, _, name) in spec.items() {
+            if let Some(name) = names.replace(name) {
+                return Err(Error::invalid(format!(
+                    "group {gi} makes a second fork named {name}: give each group a name_prefix \
+                     of its own (names keep {MAX_NAME} characters)"
+                )));
+            }
+        }
+        Ok(spec)
     }
 
     /// What one fork of `world` is counted as: vCPUs and MiB.
@@ -209,6 +253,17 @@ impl BatchSpec {
                 .or(known.map(|k| k.1))
                 .unwrap_or(DEFAULT_FORK_MEMORY_MB),
         )
+    }
+
+    /// What one fork of `world` asks of a machine.
+    fn need_of(&self, world: &str) -> Need {
+        let (cpus, memory_mb) = self.size_of(world);
+        Need {
+            kind: self.kind_of(world),
+            millicpus: cpus.saturating_mul(1000),
+            memory_mb,
+            ..Default::default()
+        }
     }
 
     /// The kind of Space the forks of `world` are (empty: not known).
@@ -434,18 +489,11 @@ pub async fn run(
             .map(|g| {
                 let items = &by_group[g];
                 let world = items[0].source.clone();
-                let (cpus, memory_mb) = spec.size_of(&world);
-                let kind = spec.kind_of(&world);
                 BatchGroup {
                     abi: abis.get(&world).cloned().unwrap_or_default(),
+                    member: spec.need_of(&world),
                     world,
                     count: items.len() as u32,
-                    member: Need {
-                        kind,
-                        millicpus: cpus * 1000,
-                        memory_mb,
-                        ..Default::default()
-                    },
                     shared_memory_mb: 0,
                 }
             })
@@ -689,6 +737,7 @@ impl BatchHost for LocalHost {
             .pull_snapshot(
                 manifest_of(&from.manifest)?,
                 source,
+                cua_snapshot_sync::pull::NamedBy::Owner,
                 &from.sources,
                 from.fallback.as_ref(),
                 Some(progress),
@@ -1111,15 +1160,10 @@ impl crate::spaces::Spaces {
                 &hosts.iter().map(|h| h.candidate()).collect::<Vec<_>>(),
                 &worlds
                     .iter()
-                    .map(|(w, abi, n, cpus, mem)| BatchGroup {
+                    .map(|(w, abi, n, _, _)| BatchGroup {
                         world: w.clone(),
                         count: *n,
-                        member: Need {
-                            kind: spec.kind_of(w),
-                            millicpus: cpus * 1000,
-                            memory_mb: *mem,
-                            ..Default::default()
-                        },
+                        member: spec.need_of(w),
                         shared_memory_mb: 0,
                         abi: abi.clone(),
                     })
@@ -1632,6 +1676,77 @@ mod tests {
         assert_eq!(s.items()[0].2, "run-a-0");
         s.exact_names = true;
         assert_eq!(s.items()[0].2, "run-a");
+    }
+
+    /// Every fork of a batch has a name of its own: long prefixes and sources
+    /// give way to what tells the groups apart, and groups that ask for the
+    /// same names are refused.
+    #[test]
+    fn no_two_forks_of_a_batch_share_a_name() {
+        let long = "x".repeat(80);
+        let request = |source: &str, name_prefix: &str| dpb::ForkSandboxBatchRequest {
+            source: source.into(),
+            count: 24,
+            group_size: 2,
+            name_prefix: name_prefix.into(),
+            ..Default::default()
+        };
+        for r in [
+            request("w", &long),
+            request(&long, ""),
+            request("w", "\u{65e5}\u{672c}"),
+            request("\u{65e5}\u{672c}", ""),
+        ] {
+            let what = format!("{:?} {:?}", r.source, r.name_prefix);
+            let names: Vec<String> = BatchSpec::from_request(r)
+                .unwrap()
+                .items()
+                .into_iter()
+                .map(|i| i.2)
+                .collect();
+            let unique: std::collections::BTreeSet<_> = names.iter().collect();
+            assert_eq!(unique.len(), 24, "{what}: {names:?}");
+            for n in &names {
+                assert_eq!(&crate::sanitize_label(n), n, "{what}");
+            }
+        }
+        let twice = BatchSpec::from_request(dpb::ForkSandboxBatchRequest {
+            groups: ["a", "b"]
+                .map(|w| dpb::ForkBatchGroup {
+                    source: w.into(),
+                    count: 1,
+                    name_prefix: "same".into(),
+                })
+                .to_vec(),
+            ..Default::default()
+        });
+        assert!(twice.is_err(), "{twice:?}");
+    }
+
+    /// A size no machine has neither stops the batch with a panic nor counts
+    /// as a small one: every fork is answered.
+    #[tokio::test]
+    async fn a_fork_larger_than_any_machine_is_answered() {
+        let ask = |cpus, memory_mb| {
+            BatchSpec::from_request(dpb::ForkSandboxBatchRequest {
+                source: "w".into(),
+                count: 2,
+                cpus,
+                memory_mb,
+                ..Default::default()
+            })
+        };
+        // 4294968 vCPUs are 704 thousandths of one, wrapped.
+        let s = ask(4_294_968, 1024).unwrap();
+        let host = Arc::new(Fake {
+            name: "a".into(),
+            holds: vec!["w".into()],
+            mem_gb: 64,
+            ..Default::default()
+        });
+        let (sum, _, _) = go(vec![host], s).await;
+        assert_eq!(sum.ok + sum.failed, 2);
+        assert!(ask(1, u64::MAX).is_err());
     }
 
     #[test]

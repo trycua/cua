@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 
 import pytest
 
 import cua
-
-
-def test_native_handle_is_always_available():
-    assert cua.SandboxHandle is cua._native.Sandbox
 
 
 @pytest.mark.skipif(
@@ -24,27 +21,9 @@ def test_sandbox_falls_back_to_the_native_handle_without_the_extra():
     assert cua.Image is Image
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("cua_agent") is not None, reason="cua-agent is installed"
-)
-def test_agent_names_point_at_the_agent_extra():
-    with pytest.raises(ImportError, match=r"cua\[agent\]"):
-        cua.ComputerAgent  # noqa: B018
-
-
 def test_unknown_names_still_raise_attribute_error():
     with pytest.raises(AttributeError):
         cua.definitely_not_a_name  # noqa: B018
-
-
-def test_env_driver_era_names_are_gone():
-    # The env-driver names never shipped in a release; there are no aliases.
-    for name in ("EnvClient", "EnvProcess", "EnvDriverNotAvailable"):
-        assert not hasattr(cua, name), name
-    assert not hasattr(cua.CuaError, "EnvDriverNotAvailable")
-    assert cua.SpaceCreateOptions(spacesd=False).spacesd is False
-    with pytest.raises(TypeError):
-        cua.SpaceCreateOptions(env_driver=False)
 
 
 def test_sandbox_refs_parse_qualify_and_carry_candidates():
@@ -89,3 +68,17 @@ def test_listing_and_lookup_use_refs(tmp_path):
             await sbx.get("moon:x")
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("name", ["Sandbox", "Image", "Shell"])
+def test_a_broken_cua_sandbox_is_reported_not_hidden(monkeypatch, tmp_path, name):
+    """An installed cua-sandbox that fails to import is not "not installed"."""
+    package = tmp_path / "cua_sandbox"
+    package.mkdir()
+    (package / "__init__.py").write_text("import a_dependency_that_is_missing\n")
+    for module in [m for m in sys.modules if m.split(".")[0] == "cua_sandbox"]:
+        monkeypatch.delitem(sys.modules, module)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(ModuleNotFoundError) as error:
+        getattr(cua, name)
+    assert error.value.name == "a_dependency_that_is_missing"

@@ -12,6 +12,7 @@ use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
 use crate::auth_log::Reason;
+use crate::connector::{ConnectorClient, CLIENT_CLAIM, CONNECTOR_PARTY};
 
 /// Default audience relay account tokens must carry.
 pub const DEFAULT_AUDIENCE: &str = "cua-relay";
@@ -86,6 +87,9 @@ pub struct Identity {
     /// issuer says. Refreshing a session keeps it, so it tells a fresh
     /// sign-in from a long-lived session (device bootstrap).
     pub auth_time: Option<u64>,
+    /// When the token was issued (`iat`), if the issuer says: tells a token
+    /// from before an account's erasure ([`crate::grants`]) from a later one.
+    pub issued_at: Option<u64>,
     /// Whether this token's authentication context proves a second factor
     /// (`acr` in [`OidcConfig::mfa_acr_values`], or `amr` intersecting
     /// [`OidcConfig::mfa_amr_values`]). Used to enroll a brand-new device on
@@ -391,26 +395,66 @@ impl OidcValidator {
             .find_map(|k| DecodingKey::from_jwk(k).ok())
     }
 
-    /// Validates an account token.
+    /// Validates an account token. A request handler asks
+    /// `Relay::account_for_token`, which also knows about erased accounts.
+    /// The remote gateway's token is not one ([`Self::validate_connector`]).
     pub async fn validate(&self, token: &str) -> Result<Identity, TokenError> {
-        self.validate_inner(token)
-            .await
-            .map_err(|(reason, message)| {
-                let facts = crate::auth_log::TokenFacts::from_token(
-                    token,
-                    reason,
-                    &self.config.issuer,
-                    &self.config.audiences,
-                );
-                TokenError {
-                    reason,
-                    message,
-                    facts,
-                }
-            })
+        let checked = self.validate_inner(token).await.and_then(|(who, _)| {
+            if who.azp.as_deref() == Some(CONNECTOR_PARTY) {
+                return Err(unauthorized_party(crate::connector::ONLY_ITS_CALL));
+            }
+            Ok(who)
+        });
+        checked.map_err(|(reason, message)| self.refusal(token, reason, message))
     }
 
-    async fn validate_inner(&self, token: &str) -> Result<Identity, (Reason, String)> {
+    /// Validates the remote gateway's token: whose it is, and which chat it is
+    /// for. A request handler asks `Relay::connector_for_token`.
+    pub async fn validate_connector(
+        &self,
+        token: &str,
+    ) -> Result<(Identity, ConnectorClient), TokenError> {
+        let checked = self.validate_inner(token).await.and_then(|(who, claims)| {
+            // Listed by name: accepting any client does not turn this on.
+            if who.azp.as_deref() != Some(CONNECTOR_PARTY)
+                || !self
+                    .config
+                    .authorized_parties
+                    .iter()
+                    .any(|p| p == CONNECTOR_PARTY)
+            {
+                return Err(unauthorized_party(crate::connector::ONLY_FOR_CHATS));
+            }
+            claims
+                .get(CLIENT_CLAIM)
+                .and_then(|v| v.as_str())
+                .and_then(ConnectorClient::parse)
+                .map(|client| (who, client))
+                .ok_or_else(|| unauthorized_party("this chat cannot be connected"))
+        });
+        checked.map_err(|(reason, message)| self.refusal(token, reason, message))
+    }
+
+    /// Why `token` is refused, with what is safe to log about it.
+    pub(crate) fn refusal(&self, token: &str, reason: Reason, message: String) -> TokenError {
+        let facts = crate::auth_log::TokenFacts::from_token(
+            token,
+            reason,
+            &self.config.issuer,
+            &self.config.audiences,
+        );
+        TokenError {
+            reason,
+            message,
+            facts,
+        }
+    }
+
+    /// The identity a token proves, and the claims it was read from.
+    async fn validate_inner(
+        &self,
+        token: &str,
+    ) -> Result<(Identity, serde_json::Value), (Reason, String)> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|_| (Reason::Malformed, "not a JWT".to_owned()))?;
         if matches!(
@@ -426,13 +470,22 @@ impl OidcValidator {
         // refresher renews them. Only a first request (no keys) or an
         // unknown key id waits, for a bounded time and at most once per
         // cooldown.
-        let _ = self.refresh(Why::Missing).await;
+        let jwks_unavailable = |e: String| {
+            tracing::warn!(
+                issuer = %self.config.issuer,
+                error = %e,
+                "OIDC signing keys unavailable"
+            );
+            (
+                Reason::JwksUnavailable,
+                "signing keys unavailable".to_owned(),
+            )
+        };
+        self.refresh(Why::Missing).await.map_err(jwks_unavailable)?;
         let key = match self.key_for(header.kid.as_deref(), header.alg) {
             Some(key) => key,
             None => {
-                self.refresh(Why::Unknown)
-                    .await
-                    .map_err(|e| (Reason::JwksUnavailable, e))?;
+                self.refresh(Why::Unknown).await.map_err(jwks_unavailable)?;
                 self.key_for(header.kid.as_deref(), header.alg)
                     .ok_or((Reason::UnknownSigningKey, "unknown signing key".to_owned()))?
             }
@@ -447,8 +500,12 @@ impl OidcValidator {
         validation.leeway = 30;
         // A token that is not valid yet is not valid.
         validation.validate_nbf = self.config.validate_nbf;
-        let data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
-            .map_err(|e| (jwt_reason(e.kind()), format!("account token: {e}")))?;
+        let data =
+            jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation).map_err(|e| {
+                let reason = jwt_reason(e.kind());
+                tracing::debug!(jwt_error = %e, "OIDC token verification failed");
+                (reason, jwt_error_message(e.kind()).to_owned())
+            })?;
         let claims = data.claims;
         let azp = claims
             .get("azp")
@@ -460,10 +517,7 @@ impl OidcValidator {
                 .as_deref()
                 .is_some_and(|a| self.config.authorized_parties.iter().any(|p| p == a))
         {
-            return Err((
-                Reason::UnauthorizedParty,
-                "account token: this client may not use this relay".to_owned(),
-            ));
+            return Err(unauthorized_party("this client may not use this relay"));
         }
         let text = |name: &str| {
             claims
@@ -472,8 +526,7 @@ impl OidcValidator {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
-        let user =
-            text("sub").ok_or((Reason::MissingClaim, "account token has no sub".to_owned()))?;
+        let user = text("sub").ok_or((Reason::MissingClaim, "missing sub".to_owned()))?;
         let account = text(&self.config.account_claim).unwrap_or_else(|| user.clone());
         // Sharing by email grants access, so only an address the issuer
         // verified counts (some issuers encode the flag as a string).
@@ -500,7 +553,7 @@ impl OidcValidator {
                     .iter()
                     .any(|v| v.eq_ignore_ascii_case(m))
             });
-        Ok(Identity {
+        let who = Identity {
             user,
             account,
             email: text("email")
@@ -508,14 +561,21 @@ impl OidcValidator {
                 .map(|e| e.to_ascii_lowercase()),
             name: text("name").or_else(|| text("preferred_username")),
             auth_time: claims.get("auth_time").and_then(|v| v.as_u64()),
+            issued_at: claims.get("iat").and_then(|v| v.as_u64()),
             mfa,
             orgs: org_claims(&claims),
             azp,
-        })
+        };
+        Ok((who, claims))
     }
 }
 
-/// A refused account token: the message (shown to the caller, as before)
+fn unauthorized_party(message: &str) -> (Reason, String) {
+    (Reason::UnauthorizedParty, message.to_owned())
+}
+
+/// A refused account token: the bare reason message (without a leading
+/// `"account token: "` prefix; callers prepend `"invalid account token: "`)
 /// and the facts the relay logs about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenError {
@@ -525,6 +585,20 @@ pub struct TokenError {
     pub message: String,
     /// Safe-to-log token details.
     pub facts: crate::auth_log::TokenFacts,
+}
+
+impl TokenError {
+    /// Client-facing 401 error message. Preserves explicit policy refusals
+    /// (erased account, disallowed OAuth client) while collapsing internal
+    /// OIDC/JWKS and JWT verification diagnostics into a fixed phrase.
+    pub fn client_message(&self) -> String {
+        match self.reason {
+            Reason::AccountErased | Reason::UnauthorizedParty => {
+                format!("invalid account token: {}", self.message)
+            }
+            _ => "invalid or expired account token".to_owned(),
+        }
+    }
 }
 
 impl std::fmt::Display for TokenError {
@@ -549,6 +623,20 @@ fn jwt_reason(kind: &jsonwebtoken::errors::ErrorKind) -> Reason {
     }
 }
 
+fn jwt_error_message(kind: &jsonwebtoken::errors::ErrorKind) -> &'static str {
+    use jsonwebtoken::errors::ErrorKind as K;
+    match kind {
+        K::InvalidSignature => "invalid signature",
+        K::ExpiredSignature => "token expired",
+        K::ImmatureSignature => "token not yet valid",
+        K::InvalidIssuer => "invalid issuer",
+        K::InvalidAudience => "invalid audience",
+        K::MissingRequiredClaim(_) => "missing required claim",
+        K::InvalidAlgorithm | K::MissingAlgorithm => "unsupported algorithm",
+        _ => "malformed token",
+    }
+}
+
 /// A fake OIDC issuer for tests: ES256 keys generated in-process.
 pub mod testing {
     use super::*;
@@ -560,13 +648,15 @@ pub mod testing {
         /// Issuer URL (`iss`).
         pub issuer: String,
         /// `auth_time` claims per subject (none by default).
-        auth_times: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+        auth_times: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
         /// `amr` claims per subject (none by default): set to prove MFA.
         amrs: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
         /// `acr` claims per subject (none by default).
         acrs: std::sync::Mutex<std::collections::HashMap<String, String>>,
         /// `organization` claims per subject (none by default).
         orgs: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+        /// [`CLIENT_CLAIM`]s per subject (none by default).
+        clients: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
         kid: String,
         encoding: jsonwebtoken::EncodingKey,
         public: Vec<u8>,
@@ -586,6 +676,7 @@ pub mod testing {
                 amrs: std::sync::Mutex::default(),
                 acrs: std::sync::Mutex::default(),
                 orgs: std::sync::Mutex::default(),
+                clients: std::sync::Mutex::default(),
                 kid: format!("fake-{}", uuid::Uuid::new_v4().simple()),
                 encoding: jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref()),
                 public: pair.public_key().as_ref().to_vec(),
@@ -595,18 +686,23 @@ pub mod testing {
         /// Tokens for `sub` carry `auth_time` = `at` (Unix seconds) from now
         /// on: a fresh interactive sign-in when `at` is recent.
         pub fn set_auth_time(&self, sub: &str, at: i64) {
+            self.set_auth_time_claim(sub, at.into());
+        }
+
+        /// [`Self::set_auth_time`] with any JSON, as an odd issuer might.
+        pub fn set_auth_time_claim(&self, sub: &str, claim: serde_json::Value) {
             self.auth_times
                 .lock()
                 .expect("auth times")
-                .insert(sub.to_owned(), at);
+                .insert(sub.to_owned(), claim);
         }
 
-        fn auth_time(&self, sub: &str) -> Option<i64> {
+        fn auth_time(&self, sub: &str) -> Option<serde_json::Value> {
             self.auth_times
                 .lock()
                 .expect("auth times")
                 .get(sub)
-                .copied()
+                .cloned()
         }
 
         /// Tokens for `sub` carry `amr` = `methods` from now on (e.g.
@@ -643,6 +739,15 @@ pub mod testing {
                 .lock()
                 .expect("orgs")
                 .insert(sub.to_owned(), organization);
+        }
+
+        /// Tokens for `sub` carry this [`CLIENT_CLAIM`] from now on, the way
+        /// the remote gateway's do (`null` for none).
+        pub fn set_client(&self, sub: &str, client: serde_json::Value) {
+            self.clients
+                .lock()
+                .expect("clients")
+                .insert(sub.to_owned(), client);
         }
 
         /// The issuer's JWKS as JSON.
@@ -718,7 +823,7 @@ pub mod testing {
                 claims["nbf"] = (now + nbf).into();
             }
             if let Some(auth_time) = self.auth_time(sub) {
-                claims["auth_time"] = auth_time.into();
+                claims["auth_time"] = auth_time;
             }
             if let Some(amr) = self.amr(sub) {
                 claims["amr"] = amr.into();
@@ -728,6 +833,9 @@ pub mod testing {
             }
             if let Some(orgs) = self.orgs.lock().expect("orgs").get(sub).cloned() {
                 claims["organization"] = orgs;
+            }
+            if let Some(client) = self.clients.lock().expect("clients").get(sub).cloned() {
+                claims[CLIENT_CLAIM] = client;
             }
             if let Some(email) = email {
                 claims["email"] = email.into();
@@ -807,6 +915,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auth_time_is_read_when_it_is_unix_seconds_and_never_refuses_a_token() {
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let v = OidcValidator::with_jwks(OidcConfig::new(issuer.issuer.clone()), issuer.jwks());
+        let read = |claim: Option<serde_json::Value>| {
+            if let Some(claim) = claim {
+                issuer.set_auth_time_claim("u1", claim);
+            }
+            let token = issuer.token("u1", None, "cua-relay", 300);
+            let v = &v;
+            async move { v.validate(&token).await }
+        };
+        assert_eq!(read(None).await.unwrap().auth_time, None);
+        let at = serde_json::json!(1_700_000_000u64);
+        assert_eq!(read(Some(at)).await.unwrap().auth_time, Some(1_700_000_000));
+        // Anything else is no sign-in time, so never a fresh one.
+        for odd in [
+            serde_json::Value::Null,
+            serde_json::json!("1700000000"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+        ] {
+            let id = read(Some(odd.clone())).await.unwrap();
+            assert_eq!(id.auth_time, None, "{odd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gateways_token_is_for_a_known_chat_and_never_an_account_sign_in() {
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let validator = |parties: &[&str]| {
+            let mut config = OidcConfig::new(issuer.issuer.clone());
+            config.authorized_parties = parties.iter().map(|p| p.to_string()).collect();
+            OidcValidator::with_jwks(config, issuer.jwks())
+        };
+        let on = validator(&["cua-cli", CONNECTOR_PARTY]);
+        let token = |azp: &str| issuer.token_for_client("u1", None, "cua-relay", 300, azp);
+        for client in [ConnectorClient::ChatGpt, ConnectorClient::Claude] {
+            issuer.set_client("u1", client.as_str().into());
+            let (who, said) = on
+                .validate_connector(&token(CONNECTOR_PARTY))
+                .await
+                .unwrap();
+            assert_eq!((who.account.as_str(), said), ("u1", client));
+            assert!(on.validate(&token(CONNECTOR_PARTY)).await.is_err());
+            // Another client that names a chat is still an account.
+            assert!(on.validate_connector(&token("cua-cli")).await.is_err());
+            assert!(on.validate(&token("cua-cli")).await.is_ok());
+            // Not listed by name, it is off, for a relay that takes any client too.
+            for off in [validator(&[]), validator(&["cua-cli"])] {
+                for refused in [
+                    off.validate_connector(&token(CONNECTOR_PARTY)).await.err(),
+                    off.validate(&token(CONNECTOR_PARTY)).await.err(),
+                ] {
+                    assert_eq!(refused.unwrap().reason, Reason::UnauthorizedParty);
+                }
+            }
+        }
+        for odd in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("ChatGPT"),
+            serde_json::json!("gemini"),
+            serde_json::json!(["claude"]),
+            serde_json::json!(true),
+        ] {
+            issuer.set_client("u1", odd.clone());
+            let refused = on
+                .validate_connector(&token(CONNECTOR_PARTY))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.reason, Reason::UnauthorizedParty, "{odd}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_token_not_valid_yet_is_refused() {
         let issuer = FakeIssuer::new("https://auth.example/realms/cua");
         let mut config = OidcConfig::new(issuer.issuer.clone());
@@ -841,10 +1025,7 @@ mod tests {
         ] {
             let e = v.validate(&token).await.unwrap_err();
             assert_eq!(e.reason, Reason::UnauthorizedParty);
-            assert_eq!(
-                e.message,
-                "account token: this client may not use this relay"
-            );
+            assert_eq!(e.message, "this client may not use this relay");
         }
         // Not set: any client, as before.
         let any = OidcValidator::with_jwks(OidcConfig::new(issuer.issuer.clone()), issuer.jwks());
@@ -942,5 +1123,114 @@ mod tests {
             .await
             .unwrap();
         assert!(!id.mfa);
+    }
+
+    #[tokio::test]
+    async fn error_messages_omit_account_token_prefix() {
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let mut config = OidcConfig::new(issuer.issuer.clone());
+        config.authorized_parties = vec!["allowed-client".into()];
+        let v = OidcValidator::with_jwks(config, issuer.jwks());
+
+        let valid = issuer.token_for_client("u1", None, "cua-relay", 300, "allowed-client");
+        let mut parts: Vec<&str> = valid.split('.').collect();
+        let mut sig = parts[2].as_bytes().to_vec();
+        sig[0] = if sig[0] == b'A' { b'B' } else { b'A' };
+        let bad_sig_part = String::from_utf8(sig).unwrap();
+        parts[2] = &bad_sig_part;
+        let bad_sig = parts.join(".");
+
+        let cases = [
+            (
+                v.validate("nope").await.unwrap_err(),
+                Reason::Malformed,
+                "not a JWT",
+            ),
+            (
+                v.validate(&bad_sig).await.unwrap_err(),
+                Reason::BadSignature,
+                "invalid signature",
+            ),
+            (
+                v.validate(&issuer.token_for_client(
+                    "u1",
+                    None,
+                    "cua-relay",
+                    -120,
+                    "allowed-client",
+                ))
+                .await
+                .unwrap_err(),
+                Reason::Expired,
+                "token expired",
+            ),
+            (
+                v.validate(&issuer.token_for_client(
+                    "u1",
+                    None,
+                    "wrong-aud",
+                    300,
+                    "allowed-client",
+                ))
+                .await
+                .unwrap_err(),
+                Reason::WrongAudience,
+                "invalid audience",
+            ),
+            (
+                v.validate(&issuer.token_for_client("u1", None, "cua-relay", 300, "other"))
+                    .await
+                    .unwrap_err(),
+                Reason::UnauthorizedParty,
+                "this client may not use this relay",
+            ),
+            (
+                v.validate(&issuer.token_for_client("", None, "cua-relay", 300, "allowed-client"))
+                    .await
+                    .unwrap_err(),
+                Reason::MissingClaim,
+                "missing sub",
+            ),
+        ];
+        for (err, reason, expected) in cases {
+            assert_eq!(err.reason, reason, "{err:?}");
+            assert_eq!(err.message, expected);
+            assert!(
+                !err.message.to_ascii_lowercase().contains("account token"),
+                "unexpected prefix in {:?}",
+                err.message
+            );
+            let client = err.client_message();
+            if reason == Reason::UnauthorizedParty {
+                assert_eq!(
+                    client,
+                    "invalid account token: this client may not use this relay"
+                );
+            } else {
+                assert_eq!(client, "invalid or expired account token");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn jwks_fetch_failure_does_not_leak_internal_urls_or_reqwest_errors() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let secret_url = format!("http://{closed}/internal-jwks-endpoint");
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let mut config = OidcConfig::new(issuer.issuer.clone());
+        config.jwks_url = Some(secret_url.clone());
+        let v = OidcValidator::new(config);
+        let token = issuer.token("u1", None, "cua-relay", 300);
+
+        let err = v.validate(&token).await.unwrap_err();
+        assert_eq!(err.reason, Reason::JwksUnavailable);
+        assert_eq!(err.message, "signing keys unavailable");
+        assert_eq!(err.client_message(), "invalid or expired account token");
+        assert!(!err.message.contains(&secret_url), "{err:?}");
+        assert!(!err.message.contains("127.0.0.1"), "{err:?}");
+        assert!(!err.message.contains("http://"), "{err:?}");
     }
 }

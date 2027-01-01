@@ -127,9 +127,11 @@ pub fn endpoint_for(
         let Some(m) = p.key_method() else {
             continue;
         };
-        let key_present = present(m.env) || m.aliases.iter().any(|a| present(a));
-        let optional = m.secret_optional;
-        if !key_present && !optional {
+        // The name the key is saved under: its own, else an alias.
+        let key_src = std::iter::once(m.env)
+            .chain(m.aliases.iter().copied())
+            .find(|n| present(n));
+        if key_src.is_none() && !m.secret_optional {
             continue;
         }
         let (base_url, model) = if custom {
@@ -154,7 +156,7 @@ pub fn endpoint_for(
             base_url,
             wire,
             model,
-            key_src: key_present.then_some(m.env),
+            key_src,
         });
     }
     None

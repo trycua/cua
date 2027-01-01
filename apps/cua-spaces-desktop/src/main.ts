@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { app, BrowserWindow, dialog, nativeTheme, Notification, screen, shell } from "electron";
+import { AfterStart } from "./after-start";
 import { initCrashReporting } from "./crash-reporting-main";
 import { createBridge } from "./bridge";
 import { hasBrowser } from "./browser";
@@ -14,7 +15,7 @@ import { channel, localCuaHome } from "./channel";
 import { ELECTRON_EVENT_CHANNEL } from "./channels";
 import { applyChromiumKeychainSwitches } from "./chromium-keychain";
 import { installGlobalShortcut, type GlobalShortcut } from "./global-shortcut";
-import { applyVideoDecodeSwitches } from "./gpu";
+import { applyGpuSwitches, isGpuFailure, safeGpuMode } from "./gpu";
 import { menuItems, realSpaces, startHost } from "./bridge/host-start";
 import { installBridgeIpc } from "./bridge/ipc";
 import { installMenu } from "./menu";
@@ -86,13 +87,28 @@ else if (channel.isLocal) app.setPath("userData", path.join(app.getPath("appData
 // Crash reporting as early as the app's name and data folder are settled (Sentry keeps its queue
 // and the Crashpad reports there) and before the native library loads, which reads CUA_CRASH_*.
 initCrashReporting();
-// The page decodes Spaces' video with WebCodecs: on the GPU where it can (gpu.ts).
-applyVideoDecodeSwitches(app.commandLine, process.platform, process.env);
+// The page decodes Spaces' video with WebCodecs: on the GPU where it can (gpu.ts). On Linux, a GPU
+// process that failed under this Chromium turns the GPU off from the next launch, before Chromium
+// gives up on it and ends the app (#6113).
+const SAFE_GPU = safeGpuMode(process.platform, process.env, readSettings().gpuFailure, process.versions.chrome);
+applyGpuSwitches(app.commandLine, process.platform, process.env, SAFE_GPU);
+if (SAFE_GPU) {
+  app.disableHardwareAcceleration();
+  console.warn("[cua-spaces] starting with the GPU off (safe GPU mode)");
+}
+app.on("child-process-gone", (_event, details) => {
+  if (process.platform !== "linux" || SAFE_GPU || isQuitting() || !isGpuFailure(details)) return;
+  console.warn(`[cua-spaces] the GPU process failed (${details.reason}); the next launch starts with the GPU off`);
+  if (readSettings().gpuFailure?.chrome === process.versions.chrome) return;
+  writeSettings({ gpuFailure: { chrome: process.versions.chrome, reason: details.reason, at: new Date().toISOString() } });
+});
 // macOS: Chromium's cookie key stays out of the keychain, so its prompt can't freeze the app (chromium-keychain.ts).
 applyChromiumKeychainSwitches(app.commandLine, process.platform);
 const VIDEO_BENCH = videoBenchEnv(process.env);
 // The Spaces' viewer windows ("Open in window"); the bench's own placement is never remembered.
 const viewers = createViewerWindows({ remember: !VIDEO_BENCH.bench });
+// Anything that opens a window while the app starts waits here (after-start.ts).
+const afterStart = new AfterStart();
 
 /** macOS, packaged: take over the Swift app's settings once (migrate-swift.ts). */
 function migrateSwiftApp() {
@@ -175,7 +191,7 @@ async function startNativeHost(showRoute: (route: string) => void, globalShortcu
   app.on("will-quit", () => {
     pip.closeAll();
     viewers.closeAll();
-    // Closing the last window quits on Windows and Linux: send the usage
+    // Closing the last window quits on Linux, Quit everywhere: send the usage
     // events still queued (at most 1 s; the rest go with the next launch).
     try {
       native.telemetryFlush(1000);
@@ -253,10 +269,11 @@ async function startNativeHost(showRoute: (route: string) => void, globalShortcu
   // are in `<cua home>/spaces-control.json` (open_space_viewer); without it the tool says the app isn't running.
   const control = await startControlServer(path.join(cuaHome(process.env), "spaces-control.json"), {
     resolve: (requested) => resolveSpace(env.model.spaces, requested),
-    openViewer: (spaceId) => {
-      const space = env.model.spaces.find((s) => s.id === spaceId);
-      viewers.open(spaceId, space?.name ?? spaceId, space ? String(space.os) : undefined);
-    },
+    openViewer: (spaceId) =>
+      afterStart.run(() => {
+        const space = env.model.spaces.find((s) => s.id === spaceId);
+        viewers.open(spaceId, space?.name ?? spaceId, space ? String(space.os) : undefined);
+      }),
   });
   if (control) app.on("will-quit", () => void control.stop());
   // A deleted Space's viewer closes (a loaded list only: an empty one is a launch).
@@ -346,53 +363,49 @@ if (!app.requestSingleInstanceLock()) {
   };
 
   /** The main window on a route of the app (the notch's and the tray's clicks). */
-  const showRoute = (route: string) => {
-    const win = showMain();
-    void win.loadURL(`${APP_ORIGIN}${route}`);
-  };
+  const showRoute = (route: string) =>
+    afterStart.run(() => {
+      const win = showMain();
+      void win.loadURL(`${APP_ORIGIN}${route}`);
+    });
 
   /** A host event to the main window's page once it is loaded (New Space, Settings… from the menus). */
-  const tellMain = (event: string, payload: unknown = null) => {
-    const fresh = !mainWindow || mainWindow.isDestroyed();
-    const win = showMain();
-    const send = () => {
-      if (!win.isDestroyed()) win.webContents.send(ELECTRON_EVENT_CHANNEL, { event, payload });
-    };
-    if (fresh || win.webContents.isLoading()) win.webContents.once("did-finish-load", () => setTimeout(send, 500));
-    else send();
-  };
+  const tellMain = (event: string, payload: unknown = null) =>
+    afterStart.run(() => {
+      const fresh = !mainWindow || mainWindow.isDestroyed();
+      const win = showMain();
+      const send = () => {
+        if (!win.isDestroyed()) win.webContents.send(ELECTRON_EVENT_CHANNEL, { event, payload });
+      };
+      if (fresh || win.webContents.isLoading()) win.webContents.once("did-finish-load", () => setTimeout(send, 500));
+      else send();
+    });
   // The page's New Space wizard; Settings (the page's own route, without reloading it).
   const newSpace = () => tellMain("spaces.newRequested", { on: null });
   const openSettings = () => tellMain("settings.openRequested");
   const gettingStarted = () => tellMain("checklist.openRequested");
 
-  // A `cua://add/<code>` link: the app on Machines, Join with a code filled in. Links that
-  // arrive before the app is ready wait for it.
-  let ready = false;
-  const pendingLinks: string[] = [];
-  const openLink = (link: string) => {
-    if (!ready) {
-      pendingLinks.push(link);
-      return;
-    }
-    const route = routeForDeepLink(link);
-    if (route) {
-      app.focus({ steal: true });
-      showRoute(route);
-    }
-  };
+  // A `cua://add/<code>` link: the app on Machines, Join with a code filled in.
+  const openLink = (link: string) =>
+    afterStart.run(() => {
+      const route = routeForDeepLink(link);
+      if (route) {
+        app.focus({ steal: true });
+        showRoute(route);
+      }
+    });
   // Windows and Linux start a second copy with the link as an argument; macOS sends open-url.
   app.on("second-instance", (_event, argv) => {
     const link = deepLinkInArgv(argv);
     if (link) openLink(link);
-    else showMain();
+    else afterStart.run(showMain);
   });
   app.on("open-url", (event, url) => {
     event.preventDefault();
     openLink(url);
   });
   const firstLink = deepLinkInArgv(process.argv);
-  if (firstLink) pendingLinks.push(firstLink);
+  if (firstLink) openLink(firstLink);
 
   app.whenReady().then(async () => {
     // Docker was installed and the user added to its group after this session began: start again with the group, so no logout or reboot is needed.
@@ -413,10 +426,11 @@ if (!app.requestSingleInstanceLock()) {
       ? null
       : installGlobalShortcut(
           process.platform,
-          () => {
-            app.focus({ steal: true });
-            showMain();
-          },
+          () =>
+            afterStart.run(() => {
+              app.focus({ steal: true });
+              showMain();
+            }),
           { read: () => readSettings().globalShortcut, write: (accelerator) => writeSettings({ globalShortcut: accelerator }) },
         );
     let host: Awaited<ReturnType<typeof startNativeHost>> | null = null;
@@ -480,12 +494,13 @@ if (!app.requestSingleInstanceLock()) {
     // Make this app the one `cua://` links open (the installer registers it on macOS and in the Linux
     // package; Windows only learns it here). A development run is not an installed app: leave links alone.
     if (app.isPackaged) app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME);
-    ready = true;
-    for (const link of pendingLinks.splice(0)) openLink(link);
+    afterStart.started();
   });
 
+  // On Windows the app stays in the tray, as when the main window is closed: after a quiet launch at
+  // login there is no hidden main window, and a Space's viewer may be the only window there was.
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    if (process.platform !== "darwin" && !closesToTray()) app.quit();
   });
 }
 

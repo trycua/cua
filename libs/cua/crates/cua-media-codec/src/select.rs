@@ -307,11 +307,21 @@ impl FallbackEncoder {
         )))
     }
 
-    fn fail_over(&mut self, error: &CodecError) -> Result<()> {
-        let cand = self.candidates[self.index].clone();
-        self.failed.push((cand.backend, error.to_string()));
-        self.current = None;
-        self.open_from(self.index + 1)
+    fn fail_over(&mut self, error: CodecError) -> Result<()> {
+        let failed_before = self.failed.len();
+        self.failed
+            .push((self.candidates[self.index].backend, error.to_string()));
+        let current = self.current.take();
+        let opened = self.open_from(self.index + 1);
+        if opened.is_err() && matches!(error, CodecError::Unsupported(_)) {
+            // It refused this frame or configuration and still works with the
+            // ones it had. With no other backend to take over, keep it.
+            self.current = current;
+            self.failed.truncate(failed_before);
+            self.failures = 0;
+            return Err(error);
+        }
+        opened
     }
 
     fn map_epoch(&mut self, inner: u64) -> u64 {
@@ -355,8 +365,11 @@ impl VideoEncoder for FallbackEncoder {
                 })
             }
             Err(e) if e.is_backend_failure() => {
-                self.config = cfg;
-                self.fail_over(&e)?;
+                let previous = std::mem::replace(&mut self.config, cfg);
+                if let Err(e) = self.fail_over(e) {
+                    self.config = previous;
+                    return Err(e);
+                }
                 Ok(Reconfigured::Restarted {
                     codec_epoch: self.codec_epoch(),
                 })
@@ -380,6 +393,9 @@ impl VideoEncoder for FallbackEncoder {
             match enc.encode(frame) {
                 Ok(mut units) => {
                     self.failures = 0;
+                    // A frame of another size restarted the backend at it.
+                    self.config.width = enc.config().width;
+                    self.config.height = enc.config().height;
                     for au in &mut units {
                         au.codec_epoch += self.epoch_base;
                         self.last_inner_epoch =
@@ -393,7 +409,7 @@ impl VideoEncoder for FallbackEncoder {
                         return Err(e);
                     }
                     tracing::warn!(error = %e, "encoder failed; falling back");
-                    self.fail_over(&e)?;
+                    self.fail_over(e)?;
                     // Retry the same frame on the next backend.
                 }
                 Err(e) => return Err(e),

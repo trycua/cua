@@ -16,9 +16,17 @@ pub fn timestamp(time: SystemTime) -> wkt::Timestamp {
         },
         Err(before) => {
             let before = before.duration();
-            wkt::Timestamp {
-                seconds: -(before.as_secs() as i64),
-                nanos: 0,
+            let subsec = before.subsec_nanos();
+            if subsec == 0 {
+                wkt::Timestamp {
+                    seconds: -(before.as_secs() as i64),
+                    nanos: 0,
+                }
+            } else {
+                wkt::Timestamp {
+                    seconds: -(before.as_secs() as i64) - 1,
+                    nanos: (1_000_000_000 - subsec) as i32,
+                }
             }
         }
     }
@@ -34,7 +42,31 @@ pub fn system_time(ts: &wkt::Timestamp) -> SystemTime {
     if ts.seconds < 0 {
         return UNIX_EPOCH;
     }
-    UNIX_EPOCH + Duration::new(ts.seconds as u64, ts.nanos.max(0) as u32)
+    // Not `Duration::new`: it panics when out-of-range nanos overflow.
+    since_epoch(
+        Duration::from_secs(ts.seconds as u64)
+            .saturating_add(Duration::from_nanos(ts.nanos.max(0) as u64)),
+    )
+}
+
+/// The time `since` after the Unix epoch. A time the platform cannot hold,
+/// which only a nonsensical request or file asks for, is the epoch.
+pub fn since_epoch(since: Duration) -> SystemTime {
+    UNIX_EPOCH.checked_add(since).unwrap_or(UNIX_EPOCH)
+}
+
+/// Time between keepalives on a stream whose client asked for none.
+const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
+/// Longest time between keepalives a client may ask for.
+const MAX_KEEPALIVE: Duration = Duration::from_secs(60 * 60);
+
+/// The keepalive interval of a stream: 30 seconds unless asked for, within
+/// what an `Instant` can be advanced by.
+pub fn keepalive(asked: Option<Duration>) -> Duration {
+    asked
+        .filter(|d| !d.is_zero())
+        .unwrap_or(DEFAULT_KEEPALIVE)
+        .clamp(Duration::from_millis(100), MAX_KEEPALIVE)
 }
 
 /// Optional protobuf `Duration` → `Duration`; negative or absent → `None`.
@@ -43,7 +75,11 @@ pub fn duration(value: Option<&wkt::Duration>) -> Option<Duration> {
     if value.seconds < 0 || value.nanos < 0 {
         return None;
     }
-    Some(Duration::new(value.seconds as u64, value.nanos as u32))
+    // Not `Duration::new`: it panics when out-of-range nanos overflow.
+    Some(
+        Duration::from_secs(value.seconds as u64)
+            .saturating_add(Duration::from_nanos(value.nanos as u64)),
+    )
 }
 
 /// `Duration` → protobuf `Duration`.
@@ -80,4 +116,41 @@ pub fn random_id(bytes: usize) -> String {
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq as _;
     a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_a_client_makes_up_do_not_panic() {
+        let time = |seconds, nanos| system_time(&wkt::Timestamp { seconds, nanos });
+        assert_eq!(time(5, 0), UNIX_EPOCH + Duration::from_secs(5));
+        assert_eq!(time(-5, 0), UNIX_EPOCH);
+        assert_eq!(time(i64::MAX, i32::MAX), UNIX_EPOCH);
+        let span = duration(Some(&wkt::Duration {
+            seconds: i64::MAX,
+            nanos: i32::MAX,
+        }));
+        assert!(span.unwrap() > Duration::from_secs(i64::MAX as u64));
+    }
+
+    #[test]
+    fn pre_epoch_timestamp_keeps_subsecond_precision() {
+        let half_before = UNIX_EPOCH - Duration::from_millis(1500);
+        let ts = timestamp(half_before);
+        assert_eq!(ts.seconds, -2);
+        assert_eq!(ts.nanos, 500_000_000);
+
+        let exact = UNIX_EPOCH - Duration::from_secs(3);
+        let ts = timestamp(exact);
+        assert_eq!(ts.seconds, -3);
+        assert_eq!(ts.nanos, 0);
+
+        // 100ns is the finest SystemTime tick on Windows (FILETIME).
+        let tiny = UNIX_EPOCH - Duration::from_nanos(100);
+        let ts = timestamp(tiny);
+        assert_eq!(ts.seconds, -1);
+        assert_eq!(ts.nanos, 999_999_900);
+    }
 }

@@ -3,13 +3,17 @@
 Telemetry is OFF when any of these hold:
 
 * ``DO_NOT_TRACK`` is set to a non-empty value other than ``0``
-* ``CUA_TELEMETRY`` is ``0``/``false``/``no``/``off``
+* ``CUA_TELEMETRY`` is set to anything but ``1``/``true``/``yes``/``on``
 * legacy ``CUA_TELEMETRY_ENABLED`` is ``0``/``false``/``no``/``off``
 * legacy ``CUA_TELEMETRY_DISABLED`` is truthy
 * the machine setting is off: ``[telemetry] enabled = "off"`` in
   ``$CUA_HOME/config.toml`` (default ``~/.cua/config.toml``), which
   ``cua telemetry off`` and the Cua Spaces app write; ``CUA_TELEMETRY=1``
-  still wins over it, as in every other Cua program
+  still wins over it, as in every other Cua program. The file may hold an
+  opt-out, so one that cannot be read or parsed, or a value that is neither
+  on nor off, counts as off
+
+``enable``/``enabled`` and ``disable``/``disabled`` are accepted for on and off.
 
 In CI (``CI``, ``GITHUB_ACTIONS``, ...) telemetry defaults to OFF unless
 ``CUA_TELEMETRY`` is explicitly ``1``/``true``/``yes``/``on``. Otherwise it
@@ -20,16 +24,12 @@ from __future__ import annotations
 
 import os
 import re
+import tomllib
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
-try:
-    import tomllib as _tomllib
-except ImportError:  # pragma: no cover - Python < 3.11
-    _tomllib = None  # type: ignore[assignment]
-
-_FALSY = {"0", "false", "no", "off"}
-_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off", "disable", "disabled"}
+_TRUTHY = {"1", "true", "yes", "on", "enable", "enabled"}
 
 CI_ENV_VARS = (
     "CI",
@@ -40,6 +40,13 @@ CI_ENV_VARS = (
     "JENKINS_URL",
     "TF_BUILD",
     "CONTINUOUS_INTEGRATION",
+    "TEAMCITY_VERSION",
+    "TRAVIS",
+    "APPVEYOR",
+    "BITBUCKET_BUILD_NUMBER",
+    "CODEBUILD_BUILD_ID",
+    "DRONE",
+    "HUDSON_URL",
 )
 
 
@@ -61,40 +68,52 @@ def _config_home(env: Mapping[str, str]) -> Optional[Path]:
     home = (env.get("CUA_HOME") or "").strip()
     if home:
         return Path(home)
-    user_home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
-    return Path(user_home) / ".cua" if user_home else None
+    for name in ("HOME", "USERPROFILE"):
+        user_home = (env.get(name) or "").strip()
+        if user_home:
+            return Path(user_home) / ".cua"
+    # A service or container may run without HOME; the account still has one,
+    # and the opt-out may be in it.
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cua"
+    except (ImportError, KeyError):
+        return None
+
+
+def _switch(value: Any) -> bool:
+    """A value of the config file; one that is neither on nor off is off."""
+    if isinstance(value, str):
+        return _norm(value) in _TRUTHY
+    return isinstance(value, int) and value != 0  # bool is an int
 
 
 def machine_setting(env: Optional[Mapping[str, str]] = None) -> Optional[bool]:
-    """The ``[telemetry] enabled`` value in ``$CUA_HOME/config.toml``, if set.
+    """The ``[telemetry] enabled`` value in ``$CUA_HOME/config.toml``, if set
+    (``telemetry = "off"`` works too).
 
     This is the machine-wide switch the ``cua`` CLI and the Cua Spaces app
-    write. ``$CUA_HOME`` and the home directory are read from ``env``.
+    write. ``$CUA_HOME`` and the home directory are read from ``env``. A file
+    that exists but cannot be read or parsed is off.
     """
     env = os.environ if env is None else env
     home = _config_home(env)
-    if home is None or _tomllib is None:
+    if home is None:
         return None
     try:
         with open(home / "config.toml", "rb") as f:
-            doc = _tomllib.load(f)
-    except (OSError, ValueError):
+            doc = tomllib.load(f)
+    except FileNotFoundError:
         return None
-    table = doc.get("telemetry")
-    if not isinstance(table, dict) or "enabled" not in table:
+    except (OSError, ValueError, RecursionError):
+        return False
+    if "telemetry" not in doc:
         return None
-    value = table["enabled"]
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value != 0
-    if isinstance(value, str):
-        v = _norm(value)
-        if v in _FALSY or v in {"disable", "disabled"}:
-            return False
-        if v in _TRUTHY or v in {"enable", "enabled"}:
-            return True
-    return None
+    telemetry = doc["telemetry"]
+    if not isinstance(telemetry, dict):
+        return _switch(telemetry)
+    return _switch(telemetry["enabled"]) if "enabled" in telemetry else None
 
 
 def telemetry_enabled_from_env(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -106,14 +125,14 @@ def telemetry_enabled_from_env(env: Optional[Mapping[str, str]] = None) -> bool:
         return False
 
     cua = _norm(env.get("CUA_TELEMETRY"))
-    if cua in _FALSY:
+    if cua and cua not in _TRUTHY:
         return False
     if _norm(env.get("CUA_TELEMETRY_ENABLED")) in _FALSY:
         return False
     if _norm(env.get("CUA_TELEMETRY_DISABLED")) in _TRUTHY:
         return False
 
-    if cua in _TRUTHY:
+    if cua:
         return True
     machine = machine_setting(env)
     if machine is not None:
@@ -124,6 +143,10 @@ def telemetry_enabled_from_env(env: Optional[Mapping[str, str]] = None) -> bool:
 
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._:@\-]+$")
+
+# Ids that name an account: OpenAI fine-tunes (``ft:<base>:<org>:<suffix>:<id>``)
+# and AWS ARNs (``arn:aws:bedrock:<region>:<account id>:...``).
+_ACCOUNT_SEGMENT = re.compile(r"^(ft|arn):", re.IGNORECASE)
 
 # Provider prefixes that may appear before a "/" in a model id (LiteLLM and
 # Cua routing prefixes). Anything else before a "/" may be a user or org name.
@@ -164,12 +187,13 @@ def _sanitize_model_part(part: str) -> str:
     segments = part.split("/")
     if not all(seg and _SAFE_SEGMENT.match(seg) for seg in segments):
         return "custom"
+    names_account = any(_ACCOUNT_SEGMENT.match(seg) for seg in segments)
     if len(segments) == 1:
-        return part
+        return "custom" if names_account else part
     provider = segments[0].lower()
     if provider not in KNOWN_MODEL_PROVIDERS:
         return "custom"
-    if len(segments) == 2:
+    if len(segments) == 2 and not names_account:
         return part
     # provider/org/model: org may be a private user or organisation name.
     return f"{segments[0]}/custom"
@@ -184,6 +208,7 @@ def sanitize_model_name(model: Optional[str], max_len: int = 64) -> Optional[str
     (leading ``/``, ``~`` or ``.``, a backslash, ``://``), with an unknown
     prefix before ``/``, with unusual characters, or longer than ``max_len``
     becomes ``"custom"``. ``provider/org/model`` becomes ``provider/custom``.
+    Fine-tune ids and ARNs name the account of the user and become ``custom`` too.
     """
     if model is None:
         return None

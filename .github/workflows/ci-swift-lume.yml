@@ -31,8 +31,9 @@ jobs:
     if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
     name: Test
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: uname -a
       - run: sudo xcode-select -s /Applications/Xcode_16.3.app # Swift 6.1
       - run: swift test
@@ -42,8 +43,9 @@ jobs:
     if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
     name: Release build
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: uname -a
       - run: sudo xcode-select -s /Applications/Xcode_16.3.app # Swift 6.1
       - run: swift build --configuration release

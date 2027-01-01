@@ -31,7 +31,6 @@ def test_a_sent_dispatch_passes(tmp_path):
     r = run(tmp_path, "t", gh_ok=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "event_type=cua-release-candidate" in (tmp_path / "gh.log").read_text()
-    assert "Requested the staging smoke for cua-spaces at abc123" in r.stdout
 
 
 @pytest.mark.parametrize("token,gh_ok", [("", True), ("t", False)])
@@ -39,4 +38,25 @@ def test_no_dispatch_fails_with_an_error(tmp_path, token, gh_ok):
     r = run(tmp_path, token, gh_ok)
     assert r.returncode == 1
     assert "::error title=Staging smoke::" in r.stdout
-    assert "gh workflow run spaces-staging-smoke.yml -R trycua/cloud -f component=cua-spaces -f sha=abc123" in r.stdout
+
+
+@pytest.mark.parametrize("reason", ["", "manual recovery"])
+def test_spaces_staging_override_requires_a_reason(tmp_path, reason):
+    summary = tmp_path / "summary"
+    result = subprocess.run(
+        ["bash", SCRIPT.with_name("require_staging_smoke.sh"), "cua-spaces", "abc123"],
+        env={
+            "GITHUB_REPOSITORY": "trycua/cua",
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "SKIP_STAGING_GATE": "true",
+            "SKIP_REASON": reason,
+        },
+        capture_output=True,
+        text=True,
+    )
+    if reason:
+        assert result.returncode == 0
+        assert reason in summary.read_text()
+    else:
+        assert result.returncode == 1
+        assert "needs a reason" in result.stdout

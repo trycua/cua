@@ -5,6 +5,8 @@ import { app } from "electron";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import * as path from "node:path";
 import type { ThemeSource } from "./channels";
+import { keepDamaged } from "./damaged";
+import type { GpuFailure } from "./gpu";
 
 export interface WindowBounds {
   x?: number;
@@ -49,26 +51,56 @@ export interface Settings {
   globalShortcut?: string;
   /** Present once the Swift app's state was taken over (macOS). */
   swiftMigration?: SwiftMigration;
+  /** Linux: the GPU process failed under this Chromium, so launches start with the GPU off (gpu.ts). */
+  gpuFailure?: GpuFailure;
 }
 
 const file = () => path.join(app.getPath("userData"), "settings.json");
 let cache: Settings | null = null;
+/** Changes made while the file could not be read: they join it once it can. */
+let unsaved: Partial<Settings> = {};
+
+/** What the file holds: `{}` for none, or a damaged one (kept as `.damaged`); null when it is there but could not be read. */
+function load(): Settings | null {
+  let text: string;
+  try {
+    text = readFileSync(file(), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    console.warn("[cua-spaces] could not read settings:", error);
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Settings;
+  } catch {
+    // damaged: below
+  }
+  keepDamaged(file());
+  return {};
+}
 
 export function readSettings(): Settings {
   if (cache) return cache;
-  try {
-    cache = JSON.parse(readFileSync(file(), "utf8")) as Settings;
-  } catch {
-    cache = {};
-  }
+  const loaded = load();
+  // Not read this time: read again on the next call.
+  if (!loaded) return unsaved;
+  cache = { ...loaded, ...unsaved };
+  unsaved = {};
   return cache;
 }
 
 export function writeSettings(patch: Partial<Settings>): void {
-  cache = { ...readSettings(), ...patch };
+  const next = { ...readSettings(), ...patch };
+  if (!cache) {
+    // Saving now would replace settings nobody has seen.
+    unsaved = next;
+    return;
+  }
+  cache = next;
   try {
     mkdirSync(path.dirname(file()), { recursive: true });
-    const tmp = `${file()}.tmp`;
+    const tmp = `${file()}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(cache, null, 2));
     renameSync(tmp, file());
   } catch (error) {

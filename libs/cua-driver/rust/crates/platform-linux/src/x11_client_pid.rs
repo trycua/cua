@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure selection rules for attributing an X11 toplevel to a local process
-//! when the client does not publish `_NET_WM_PID`.
+//! Pure selection rules for attributing an X11 toplevel to a local process.
 //!
-//! Tk, many Java/AWT builds, Wine, and legacy Xlib/Xt clients never set
-//! `_NET_WM_PID`. The X-Resource extension (`XResQueryClientIds` with
-//! `XRES_CLIENT_ID_PID_MASK`, XRes >= 1.2) lets the X server report the PID
-//! of the connection that created a resource, which it learns from the Unix
-//! socket peer credentials. That answer is only trustworthy when all of the
-//! following hold, and these rules fail closed otherwise:
+//! `_NET_WM_PID` is what the client says about itself. Tk, many Java/AWT
+//! builds, Wine, and legacy Xlib/Xt clients never set it, and an app in its
+//! own PID namespace (Qt in a Flatpak) writes the PID it has in there, which
+//! names an unrelated process out here. The X-Resource extension
+//! (`XResQueryClientIds` with `XRES_CLIENT_ID_PID_MASK`, XRes >= 1.2) lets the
+//! X server report the PID of the connection that created a resource, which it
+//! learns from the Unix socket peer credentials, so it is asked first. That
+//! answer is only trustworthy when all of the following hold:
 //!
 //! - the server reports our own connection's PID as our real PID, which proves
 //!   the driver is a local client in the same PID namespace as the server (a
@@ -18,7 +19,12 @@
 //!   window, never the server itself (client 0 owns the root window);
 //! - the window does not name a different host in `WM_CLIENT_MACHINE`, which
 //!   is how an SSH-forwarded client (whose socket peer is the local `ssh`
-//!   process, not the application) identifies itself.
+//!   process, not the application) identifies itself. A container has a host
+//!   name of its own too, but the kernel lists the published PID among those
+//!   of the reported process (`NSpid`).
+//!
+//! Otherwise a published `_NET_WM_PID` stands, unless `WM_CLIENT_MACHINE` says
+//! it counts processes of another host.
 //!
 //! The X11 I/O lives in `crate::x11`; everything here is platform-independent
 //! so it is unit-tested on every host.
@@ -77,6 +83,35 @@ pub(crate) fn select_owner_pid(
         return None;
     }
     reported_pid(values, target_base)
+}
+
+/// The process that owns a window: `peer` as [`select_owner_pid`] chose it,
+/// else the `published` `_NET_WM_PID`. `namespace_pids` answers the PIDs a
+/// process has in each of its PID namespaces, and is only asked about the
+/// peer of a client that names another host.
+pub(crate) fn attribute_owner(
+    peer: Option<u32>,
+    published: Option<u32>,
+    client_is_local: bool,
+    namespace_pids: impl FnOnce(u32) -> Vec<u32>,
+) -> Option<u32> {
+    let is_client = |peer: &u32| {
+        client_is_local || published.is_some_and(|pid| namespace_pids(*peer).contains(&pid))
+    };
+    peer.filter(is_client)
+        .or(published.filter(|_| client_is_local))
+}
+
+/// `NSpid` of a `/proc/<pid>/status`: the PID in our namespace, then the one
+/// in each nested namespace.
+pub(crate) fn namespace_pids(status: &str) -> Vec<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter_map(|pid| pid.parse().ok())
+        .collect()
 }
 
 /// Whether `WM_CLIENT_MACHINE` allows a local-socket PID to stand for the
@@ -257,6 +292,69 @@ mod tests {
             select_owner_pid(&values, OWN_BASE, OWN_PID, OWN_BASE),
             Some(OWN_PID)
         );
+    }
+
+    fn no_lookup(_: u32) -> Vec<u32> {
+        panic!("a local client needs no namespace lookup")
+    }
+
+    #[test]
+    fn the_server_outranks_the_pid_a_sandboxed_app_publishes() {
+        // KCalc from Flathub: 2 is a kernel thread on the host. The inner PID
+        // may also name no host process at all.
+        for inner in [2, 1, 30000] {
+            assert_eq!(
+                attribute_owner(Some(7096), Some(inner), true, no_lookup),
+                Some(7096)
+            );
+        }
+        // An unsandboxed app, and one that publishes nothing.
+        for published in [Some(7081), None] {
+            assert_eq!(
+                attribute_owner(Some(7081), published, true, no_lookup),
+                Some(7081)
+            );
+        }
+    }
+
+    #[test]
+    fn a_published_pid_stands_when_the_server_names_no_process() {
+        assert_eq!(
+            attribute_owner(None, Some(7081), true, no_lookup),
+            Some(7081)
+        );
+        assert_eq!(attribute_owner(None, None, true, no_lookup), None);
+    }
+
+    #[test]
+    fn a_pid_of_another_host_never_names_a_local_process() {
+        // Forwarded over SSH: the peer is the local ssh process.
+        let ssh = |peer| vec![peer];
+        assert_eq!(attribute_owner(Some(6000), Some(812), false, ssh), None);
+        assert_eq!(attribute_owner(Some(6000), None, false, ssh), None);
+        assert_eq!(attribute_owner(None, Some(812), false, no_lookup), None);
+        // The process ended before its namespaces were read.
+        assert_eq!(
+            attribute_owner(Some(6000), Some(812), false, |_| vec![]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_container_with_its_own_host_name_is_known_by_its_inner_pid() {
+        let status = "Name:\tkcalc\nPid:\t7096\nNSpid:\t7096\t41\t2\nNSpgid:\t7096\t41\t1\n";
+        assert_eq!(namespace_pids(status), [7096, 41, 2]);
+        let lookup = |peer| {
+            assert_eq!(peer, 7096);
+            namespace_pids(status)
+        };
+        assert_eq!(
+            attribute_owner(Some(7096), Some(2), false, lookup),
+            Some(7096)
+        );
+        assert_eq!(attribute_owner(Some(7096), Some(1), false, lookup), None);
+        // Kernels before 4.1 have no such line.
+        assert!(namespace_pids("Name:\tkcalc\nPid:\t7096\n").is_empty());
     }
 
     #[test]

@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
-use crate::{Error, Result, SpaceId, Spaces};
+use crate::{Result, SpaceId, Spaces};
 
 /// Who a Space belongs to and who else has it, as this account sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +236,62 @@ impl TeamFacts {
     }
 }
 
+/// How long a Space list waits for the team facts: they only add names and
+/// roles to it, so a slow Spaces API must not hold it up.
+const FACTS_WAIT: Duration = Duration::from_secs(1);
+
+/// How long one read of the team facts may take.
+const FACTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The team facts as last read, and the read in flight.
+#[derive(Default)]
+pub(crate) struct TeamFactsState {
+    facts: TeamFacts,
+    /// Its sender lives as long as the read runs.
+    read: Option<watch::Receiver<()>>,
+    /// Counts the relay accounts: a read started for an earlier one is
+    /// dropped.
+    epoch: u64,
+}
+
+impl TeamFactsState {
+    /// Another account: its facts are still to be read.
+    pub(crate) fn reset(&mut self) {
+        *self = Self {
+            epoch: self.epoch + 1,
+            ..Self::default()
+        };
+    }
+}
+
+async fn read_team_facts(
+    relay: &crate::relay::RelayAccount,
+    teams_on: bool,
+    via_team: &[String],
+) -> Result<TeamFacts> {
+    let token = relay.tokens.access_token().await?;
+    let api = relay.spaces_api()?;
+    let me = api.me(&token).await?;
+    let mut machines = Vec::new();
+    for org in &me.orgs {
+        let referenced = via_team.iter().any(|t| t == &org.id || t == &org.alias);
+        if !(referenced || (teams_on && org.has("team_machines"))) {
+            continue;
+        }
+        if let Ok(ms) = api.org_machines(&token, &org.id).await {
+            machines.extend(
+                ms.into_iter()
+                    .map(|m| (org.id.clone(), m.machine_id, m.role)),
+            );
+        }
+    }
+    let orgs = me
+        .orgs
+        .iter()
+        .map(|o| (o.id.clone(), o.alias.clone(), o.label().to_string()));
+    Ok(TeamFacts::from_answers(orgs, machines))
+}
+
 /// The sharing facts of relay machine `m` as this account sees it.
 pub fn sharing_of(m: &crate::relay::RelayMachine, facts: &TeamFacts) -> SpaceSharing {
     let team = m.team.clone().unwrap_or_default();
@@ -292,18 +349,29 @@ fn leave_error(name: &str, why: &str) -> String {
 impl Spaces {
     /// The team facts as last read.
     pub(crate) fn team_facts(&self) -> TeamFacts {
-        self.inner.team_facts.lock().expect("team facts").clone()
+        self.inner
+            .team_facts
+            .lock()
+            .expect("team facts")
+            .facts
+            .clone()
     }
 
     /// Reads the team facts again when they are older than
     /// [`TeamFacts::MAX_AGE`] and something needs them: Teams are on, or
-    /// the directory lists a machine reached through a team. Best effort
-    /// and bounded: a failed read keeps the last answer (team keys stand
+    /// the directory lists a machine reached through a team. Best effort:
+    /// a list waits at most [`FACTS_WAIT`] for the read, which goes on
+    /// after it, and a failed read keeps the last answer (team keys stand
     /// in for names) until the next try.
     pub(crate) async fn refresh_team_facts(&self) {
-        let Some(relay) = self.relay_account() else {
-            return;
-        };
+        if let Some(mut read) = self.team_facts_read() {
+            // Nothing is ever sent: the read is over when its sender is gone.
+            let _ = tokio::time::timeout(FACTS_WAIT, read.changed()).await;
+        }
+    }
+
+    /// The read of the team facts in flight, or a new one when they are due.
+    pub(crate) fn team_facts_read(&self) -> Option<watch::Receiver<()>> {
         let teams_on = cua_home::experimental::teams_enabled();
         let via_team: Vec<String> = self
             .inner
@@ -314,50 +382,41 @@ impl Spaces {
             .filter_map(|m| m.team.clone())
             .collect();
         if !teams_on && via_team.is_empty() {
-            return;
+            return None;
         }
-        if self.inner.team_facts.lock().expect("team facts").fresh() {
-            return;
+        let mut state = self.inner.team_facts.lock().expect("team facts");
+        // Read under the lock: `set_relay` changes the account first and
+        // then resets this state, so `epoch` is never newer than `relay`.
+        let relay = self.relay_account()?;
+        if state.facts.fresh() {
+            return None;
         }
-        let read = async {
-            let token = relay.tokens.access_token().await?;
-            let api = relay.spaces_api()?;
-            let me = api.me(&token).await?;
-            let mut machines = Vec::new();
-            for org in &me.orgs {
-                let referenced = via_team.iter().any(|t| t == &org.id || t == &org.alias);
-                if !(referenced || (teams_on && org.has("team_machines"))) {
-                    continue;
-                }
-                if let Ok(ms) = api.org_machines(&token, &org.id).await {
-                    machines.extend(
-                        ms.into_iter()
-                            .map(|m| (org.id.clone(), m.machine_id, m.role)),
-                    );
-                }
-            }
-            let orgs = me
-                .orgs
-                .iter()
-                .map(|o| (o.id.clone(), o.alias.clone(), o.label().to_string()));
-            Ok::<_, Error>(TeamFacts::from_answers(orgs, machines))
-        };
-        let answer = tokio::time::timeout(Duration::from_secs(5), read).await;
-        let mut facts = self.inner.team_facts.lock().expect("team facts");
-        match answer {
-            Ok(Ok(mut read)) => {
-                read.read_at = Some(Instant::now());
-                *facts = read;
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, "team facts not read");
-                facts.read_at = Some(Instant::now());
-            }
-            Err(_) => {
-                tracing::debug!("team facts read timed out");
-                facts.read_at = Some(Instant::now());
-            }
+        if let Some(read) = state.read.as_ref().filter(|r| r.has_changed().is_ok()) {
+            return Some(read.clone());
         }
+        let (running, read) = watch::channel(());
+        state.read = Some(read.clone());
+        let epoch = state.epoch;
+        drop(state);
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _running = running;
+            let answer =
+                tokio::time::timeout(FACTS_TIMEOUT, read_team_facts(&relay, teams_on, &via_team))
+                    .await;
+            let mut state = this.inner.team_facts.lock().expect("team facts");
+            if state.epoch != epoch {
+                // Another account's by now.
+                return;
+            }
+            match answer {
+                Ok(Ok(facts)) => state.facts = facts,
+                Ok(Err(e)) => tracing::debug!(error = %e, "team facts not read"),
+                Err(_) => tracing::debug!("team facts read timed out"),
+            }
+            state.facts.read_at = Some(Instant::now());
+        });
+        Some(read)
     }
 
     /// Takes this account off each Space in `ids` that is shared with it
@@ -405,6 +464,17 @@ impl Spaces {
             .client()
             .await
             .map_err(|e| leave_error(&name, &e.to_string()))?;
+        // Its owner can't leave it (the relay says so below), and keeps what
+        // the Keyvault holds for it.
+        let own = self
+            .relay_row(machine_id)
+            .await
+            .is_some_and(|m| m.role == "owner");
+        if !own {
+            self.end_instance(&id)
+                .await
+                .map_err(|e| leave_error(&name, &e.to_string()))?;
+        }
         match client.leave(&token, machine_id).await {
             Ok(_) => {}
             Err(e) if cua_host::relay::is_relay_outdated(&e) => {
@@ -419,6 +489,7 @@ impl Spaces {
             Err(e) => return Err(leave_error(&name, &e.to_string())),
         }
         // Gone from this device too: its row, connection and thumbnail.
+        self.forget_trust(&id, None);
         self.drop_connection(&id).await;
         self.relay_forget(machine_id);
         let _ = self.inner.registry.remove(&id.to_string());

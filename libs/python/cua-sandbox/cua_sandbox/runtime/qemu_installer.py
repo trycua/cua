@@ -6,12 +6,15 @@ import hashlib
 import logging
 import os
 import platform
+import re
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
+from typing import Any, Optional
 
 import httpx
+from cua_sandbox._atomic import publish_dir
 from cua_sandbox._paths import cua_home
 
 logger = logging.getLogger(__name__)
@@ -29,8 +32,49 @@ WIMLIB_SHA256 = "2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d26
 WIMLIB_DIR = cua_home() / "cua-sandbox" / "wimlib"
 
 
+_QEMU_ARCH_ALIASES: dict[str, str] = {
+    "arm64": "aarch64",
+    "arm64e": "aarch64",
+    "aarch64": "aarch64",
+    "amd64": "x86_64",
+    "x86-64": "x86_64",
+    "x64": "x86_64",
+    "x86_64": "x86_64",
+}
+
+
+_QEMU_ARCH_RE = re.compile(r"[a-z0-9_]+")
+
+
+def normalize_qemu_arch(arch: str) -> str:
+    """Normalize common CPU architecture aliases to QEMU's ``qemu-system-*`` suffix.
+
+    The result names a binary and is part of a shell command under WSL2, so
+    anything but a plain identifier raises ``ValueError``.
+    """
+    if not isinstance(arch, str):
+        raise ValueError(f"QEMU arch must be a string, got {arch!r}")
+    key = arch.strip().lower()
+    key = _QEMU_ARCH_ALIASES.get(key, key)
+    if not _QEMU_ARCH_RE.fullmatch(key):
+        raise ValueError(
+            f"Invalid QEMU arch {arch!r}: expected a name such as 'aarch64' or 'x86_64'"
+        )
+    return key
+
+
+def optional_qemu_arch(arch: Any) -> Optional[str]:
+    """Normalize *arch*, or return ``None`` when it is unset (``None`` or blank)."""
+    if arch is None or (isinstance(arch, str) and not arch.strip()):
+        return None
+    return normalize_qemu_arch(arch)
+
+
 def qemu_bin(arch: str = "x86_64") -> str:
     """Return the path to qemu-system-{arch}, installing if needed on Windows.
+
+    Common architecture aliases (such as ``arm64`` -> ``aarch64`` and
+    ``amd64`` -> ``x86_64``) are normalized before probing.
 
     Resolution order:
       1. Already on PATH → use it
@@ -39,7 +83,7 @@ def qemu_bin(arch: str = "x86_64") -> str:
       4. Windows only: download portable zip → extract → use it
       5. Raise RuntimeError with install instructions
     """
-    binary = f"qemu-system-{arch}"
+    binary = f"qemu-system-{normalize_qemu_arch(arch)}"
 
     # 1. On PATH
     found = shutil.which(binary)
@@ -114,8 +158,11 @@ def wimlib_imagex() -> str:
     )
 
 
-def _download_zip(url: str, dest_dir: Path, description: str, sha256: str) -> None:
+def _download_zip(url: str, dest_dir: Path, description: str, sha256: str, marker: Path) -> None:
     """Download a zip, check its SHA-256 and extract it to dest_dir.
+
+    dest_dir appears complete or not at all. ``marker`` is the relative path of
+    the file whose presence means that it is installed.
 
     The archive is staged in a fresh private directory (mode 0700, random name)
     next to dest_dir, inside the user's own cua home, and opened with exclusive
@@ -123,7 +170,7 @@ def _download_zip(url: str, dest_dir: Path, description: str, sha256: str) -> No
     directory, so another local user cannot redirect the write through a planted
     link or swap the archive before it is checked and extracted.
     """
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"Downloading {description} from {url} ...")
     with tempfile.TemporaryDirectory(prefix=".download-", dir=dest_dir.parent) as staging:
@@ -152,23 +199,27 @@ def _download_zip(url: str, dest_dir: Path, description: str, sha256: str) -> No
             )
 
         logger.info(f"Extracting to {dest_dir} ...")
+        unpacked = Path(staging) / "unpacked"
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest_dir)
+            zf.extractall(unpacked)
+        if not (unpacked / marker).exists():
+            raise RuntimeError(f"{marker} not found in the {description} archive")
+        publish_dir(unpacked, dest_dir, marker)
 
     logger.info(f"{description} installed successfully")
 
 
 def _download_portable() -> None:
     """Download and extract QEMU portable to ~/.cua/cua-sandbox/qemu/."""
-    marker = QEMU_DIR / QEMU_INNER_DIR / "qemu-system-x86_64.exe"
-    if marker.exists():
+    marker = Path(QEMU_INNER_DIR) / "qemu-system-x86_64.exe"
+    if (QEMU_DIR / marker).exists():
         return
-    _download_zip(QEMU_PORTABLE_URL, QEMU_DIR, "QEMU portable", QEMU_PORTABLE_SHA256)
+    _download_zip(QEMU_PORTABLE_URL, QEMU_DIR, "QEMU portable", QEMU_PORTABLE_SHA256, marker)
 
 
 def _download_wimlib() -> None:
     """Download and extract wimlib to ~/.cua/cua-sandbox/wimlib/."""
-    marker = WIMLIB_DIR / "wimlib-imagex.exe"
-    if marker.exists():
+    marker = Path("wimlib-imagex.exe")
+    if (WIMLIB_DIR / marker).exists():
         return
-    _download_zip(WIMLIB_URL, WIMLIB_DIR, "wimlib", WIMLIB_SHA256)
+    _download_zip(WIMLIB_URL, WIMLIB_DIR, "wimlib", WIMLIB_SHA256, marker)

@@ -28,7 +28,7 @@ on:
         description: "Build interpreter required by the selected package"
         required: false
         type: string
-        default: "3.11"
+        default: "3.12"
     secrets:
       PYPI_TOKEN:
         required: true
@@ -48,7 +48,7 @@ jobs:
     outputs:
       version: ${{ steps.set-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_sha || 'main' }}
           fetch-depth: 0 # Full history for release creation
@@ -70,7 +70,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ inputs.python_version }}
 
@@ -80,31 +80,37 @@ jobs:
           touch pdm.lock
 
       - name: Install PDM
-        uses: pdm-project/setup-pdm@ddc33ca746b5716353581f988b29464200212702 # v3
+        uses: pdm-project/setup-pdm@544d7237314ee09c256785bd360f6b30add38b37 # v4.6
         with:
           python-version: ${{ inputs.python_version }}
           cache: true
 
       - name: Set version
         id: set-version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          echo "VERSION=${{ inputs.version }}" >> $GITHUB_ENV
-          echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          # A line break here would add a variable of its own to every later step.
+          [[ "$INPUT_VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || { echo "::error::invalid package version" >&2; exit 1; }
+          echo "VERSION=${INPUT_VERSION}" >> $GITHUB_ENV
+          echo "version=${INPUT_VERSION}" >> $GITHUB_OUTPUT
 
       - name: Verify version consistency
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          # Install toml parser
-          pip install toml
-
           # Verify version matches using script (exits with error if mismatch)
           python ${GITHUB_WORKSPACE}/.github/scripts/get_pyproject_version.py \
-            ${GITHUB_WORKSPACE}/${{ inputs.package_dir }}/pyproject.toml \
-            ${{ inputs.version }}
+            "${GITHUB_WORKSPACE}/${INPUT_PACKAGE_DIR}/pyproject.toml" \
+            "$INPUT_VERSION"
 
       - name: Initialize PDM in package directory
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
         run: |
           # Make sure we're working with a properly initialized PDM project
-          cd ${{ inputs.package_dir }}
+          cd "$INPUT_PACKAGE_DIR"
 
           # Create pdm.lock if it doesn't exist
           if [ ! -f "pdm.lock" ]; then
@@ -114,17 +120,19 @@ jobs:
 
       - name: Build and publish
         env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
+          INPUT_BASE_PACKAGE_NAME: ${{ inputs.base_package_name }}
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
         run: |
-          cd ${{ inputs.package_dir }}
+          cd "$INPUT_PACKAGE_DIR"
           # Build with PDM
           pdm build
 
-          echo "Publishing ${{ inputs.base_package_name }} ${VERSION}"
+          echo "Publishing ${INPUT_BASE_PACKAGE_NAME} ${VERSION}"
 
           # Install and use twine directly instead of PDM publish
           echo "Installing twine for direct publishing..."
-          pip install twine
+          pip install --require-hashes -r "$GITHUB_WORKSPACE/.github/scripts/requirements-pypi-publish.txt"
 
           echo "Publishing to PyPI using twine..."
           TWINE_USERNAME="__token__" TWINE_PASSWORD="$PYPI_TOKEN" python -m twine upload dist/*

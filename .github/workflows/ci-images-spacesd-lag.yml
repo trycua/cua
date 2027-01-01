@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Does this PR release cua-spacesd itself?
@@ -58,7 +58,7 @@ jobs:
       - name: Install crane and oras
         if: steps.scope.outputs.skip != 'true'
         run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - name: Catalog digests vs libs/cua-spacesd/VERSION

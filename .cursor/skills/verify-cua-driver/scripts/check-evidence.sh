@@ -67,8 +67,7 @@ while IFS=$'\t' read -r label harness delivery action expected oracles; do
   # Only click cells have a fixed journal marker and MCP tool; the other
   # actions rely on the runner's state oracle and any screenshot pair.
   case "$action" in
-    left_click) tool=click ;;
-    right_click | double_click) tool="$action" ;;
+    left_click | right_click | double_click) tool=click ;;
     *) tool= ;;
   esac
   if [[ -n "$tool" && "$expected" == deliver ]] && (( journal == 1 )); then
@@ -82,7 +81,12 @@ while IFS=$'\t' read -r label harness delivery action expected oracles; do
   paired=0
   for turn in "$directory"/turn-*; do
     [[ -s "$turn/before.png" && -s "$turn/after.png" ]] || continue
-    if [[ -z "$tool" ]] || jq -e --arg tool "$tool" '.tool == $tool' "$turn/action.json" >/dev/null; then
+    if [[ -z "$tool" ]] || jq -e --arg action "$action" '
+      .tool == "click" and
+      (if $action == "right_click" then .arguments.button == "right"
+       elif $action == "double_click" then .arguments.count == 2
+       else (.arguments.button // "left") == "left" and (.arguments.count // 1) == 1 end)
+    ' "$turn/action.json" >/dev/null; then
       paired=1
     fi
   done

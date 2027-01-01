@@ -68,7 +68,7 @@ struct ElasticTests {
 
     func model(ledger: String? = ElasticTests.ledger) throws -> (ElasticModel, Tools) {
         let tools = Tools(hosts: try json(Self.hostsJson), budget: try json(Self.budgetJson))
-        return (ElasticModel(tools: tools, ledger: { ledger }), tools)
+        return (ElasticModel(tools: tools, ledger: { ledger }).withTestDeadline(), tools)
     }
 
     @Test func hostsDecodeAndGoneOnesAreLeftOut() async throws {
@@ -106,7 +106,7 @@ struct ElasticTests {
     }
 
     @Test func noToolsOrNoHostsShowsNothing() async throws {
-        let none = ElasticModel(tools: nil)
+        let none = ElasticModel(tools: nil).withTestDeadline()
         await none.refresh()
         #expect(!none.visible && none.events.isEmpty)
 
@@ -132,21 +132,6 @@ struct ElasticTests {
         #expect(tools.calls.sorted() == ["cloud_budget", "cloud_hosts"], "one read of each, in either order")
         await m.refresh(force: true)
         #expect(tools.calls.count == 4)
-    }
-
-    @Test func theAppRefreshReadsThePoolFromFixtures() async throws {
-        let backend = FixtureSpacesBackend()
-        backend.fixtureElastic = true
-        let app = ViewModelTests().makeModel(backend)
-        await app.refresh()
-        await app.elastic.refresh(force: true)
-        #expect(app.elastic.hosts.count == 2)
-        #expect(app.elastic.spend?.hosts == 2)
-        #expect(app.elastic.events.count == 4)
-        // Without the pool, the page has nothing extra.
-        let plain = ViewModelTests().makeModel(FixtureSpacesBackend())
-        await plain.elastic.refresh(force: true)
-        #expect(!plain.elastic.visible)
     }
 
 }

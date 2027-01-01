@@ -280,15 +280,6 @@ class TestBatchRunner:
         )
         assert ("s0", "running") in statuses and ("s2", "failed") in statuses
 
-    def test_local_batch_uses_local_sandboxes(self, fake_sdk, task_dir, tmp_path):
-        runner = BatchRunner(
-            Target(on="local", concurrency=3, memory_mb=2048), AgentOptions(oracle=True)
-        )
-        results = asyncio.run(runner.run(_jobs(task_dir, tmp_path / "out", n=2)))
-        assert [r.status for r in results] == ["completed", "completed"]
-        assert all(c["on"] == "local" and c["memory_mb"] == 2048 for c in fake_sdk.calls)
-        assert results[0].backend == "local-gvisor"
-
     def test_cancel_releases_every_sandbox(self, fake_sdk, task_dir, tmp_path):
         fake_sdk.delay = 30  # hold the sandboxes until cancelled
         runner = BatchRunner(Target(on="local", concurrency=3), AgentOptions(oracle=True))
@@ -362,6 +353,15 @@ def test_build_jobs_resolves_specs(task_dir, tmp_path, monkeypatch):
         (1, IMG, "local-gvisor"),
     ]
     assert jobs[0].session_id == "task-r1-write_env-v0"
+
+
+@pytest.mark.parametrize("count", [0, -1])
+def test_build_jobs_refuses_fewer_than_one_variant(task_dir, tmp_path, count):
+    from cua_bench.cli.commands import run as run_cmd
+
+    args = SimpleNamespace(dataset_path=str(task_dir.parent), task_filter=None, max_variants=count)
+    with pytest.raises(ValueError, match="--max-variants must be at least 1"):
+        run_cmd.build_jobs(args, "r1", tmp_path / "out", Target(on="local"), "dataset")
 
 
 def test_session_status_without_docker(tmp_path):

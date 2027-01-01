@@ -1,6 +1,6 @@
 {
   "name": "@trycua/cua",
-  "version": "0.31.7",
+  "version": "0.36.34",
   "description": "The cua SDK for Node and the browser: sandboxes, cua-spacesd, media streaming, Spaces and the cua daemon, on a Rust core",
   "type": "module",
   "license": "MIT",
@@ -38,6 +38,10 @@
     "./spaces/routines": {
       "types": "./dist/spaces/routines.d.ts",
       "import": "./dist/spaces/routines.js"
+    },
+    "./spaces/routines-file": {
+      "types": "./dist/spaces/routines-file.d.ts",
+      "import": "./dist/spaces/routines-file.js"
     },
     "./spaces/groups": {
       "types": "./dist/spaces/groups.d.ts",
@@ -80,14 +84,14 @@
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0",
     "uniffi-bindgen-react-native": "0.31.0-3",
-    "@modelcontextprotocol/client": "2.2.0"
+    "@modelcontextprotocol/client": "2.6.0"
   },
   "dependencies": {
     "@ubjs/core": "0.31.0-3",
     "@ubjs/node": "0.31.0-3"
   },
   "peerDependencies": {
-    "@modelcontextprotocol/client": "^2.2.0"
+    "@modelcontextprotocol/client": "^2.3.0"
   },
   "peerDependenciesMeta": {
     "@modelcontextprotocol/client": {

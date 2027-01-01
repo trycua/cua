@@ -4,11 +4,17 @@ errors of `sandbox.files` (over the in-memory backend)."""
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
+import os
 import posixpath
+import subprocess
 import sys
+import tempfile
+import threading
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -16,8 +22,11 @@ import pytest
 from e2b import (
     AsyncSandbox,
     FileNotFoundException,
+    FileType,
     InvalidArgumentException,
+    Sandbox,
     SandboxException,
+    TimeoutException,
 )
 from e2b._backend import CuaMachine, FileStat, set_backend
 from e2b.exceptions import AuthenticationException
@@ -180,6 +189,31 @@ class Guest:
             return json.dumps({"entry": self._entry(r["destination"])})
         raise AssertionError(method)
 
+    def _mv(self, script, args):
+        """Runs the script on real files standing for its two paths."""
+        with tempfile.TemporaryDirectory() as tmp:
+            real = [os.path.join(tmp, str(i), "x") for i in range(2)]
+            for path, file in zip(args, real):
+                kind = self.nodes.get(self._follow(path), {}).get("type")
+                if kind:
+                    os.mkdir(os.path.dirname(file))
+                if kind == "dir":
+                    os.mkdir(file)
+                elif kind:
+                    open(file, "w").close()
+            done = subprocess.run(["sh", "-c", script, "_", *real], capture_output=True)
+            if done.returncode:
+                return _Out(code=done.returncode, stderr=done.stderr)
+            # The path that is gone was moved, to the other one or into it.
+            old, new = args if not os.path.exists(real[0]) else args[::-1]
+            if self.nodes.get(self._follow(new), {}).get("type") == "dir":
+                new = posixpath.join(new, posixpath.basename(old))
+        self._mkparents(new, "root")
+        self.nodes[new] = self.nodes.pop(old)
+        if ".cua-e2b-" in old:
+            self.nodes[new]["owner"] = "root"
+        return _Out()
+
     async def run(self, cmd):
         self.ran.append(cmd)
         a = cmd.args
@@ -202,17 +236,11 @@ class Guest:
             return _Out()
         if cmd.program == "sh":
             script, args = a[1], a[3:]
-            if 'mv -f -- "$2" "$1"' in script:  # staged upload
-                path, stage = args
-                self._mkparents(path, "root")
-                self.nodes[path] = self.nodes.pop(stage) | {"owner": "root"}
-            elif "cp --" in script:  # staged download
+            if "mv " in script:  # staged upload, rename
+                return self._mv(script, args)
+            if "cp --" in script:  # staged download
                 path, stage, me = args
                 self.nodes[stage] = dict(self.nodes[path], owner=me)
-            elif 'mv -f -- "$1" "$2"' in script:
-                old, new = args
-                self._mkparents(new, "root")
-                self.nodes[new] = self.nodes.pop(old)
             else:
                 raise AssertionError(script)
             return _Out()
@@ -399,6 +427,40 @@ async def test_write_streams_a_local_file(guest, tmp_path):
     assert guest.nodes["/tmp/dst"]["data"] == b"\x00\x01"
 
 
+async def test_a_refused_move_leaves_no_staged_file(guest, monkeypatch):
+    if isinstance(guest, NativeGuest):
+        pytest.skip("the native guest writes as root and stages nothing")
+    guest.add("/etc", "dir", owner="root")
+    guest.locked.add("/etc")
+    m = machine(guest)
+
+    async def refuse(user, argv):
+        assert any(".cua-e2b-" in p for p in guest.nodes)
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(m, "_as", refuse)
+    with pytest.raises(PermissionError, match="read-only"):
+        await m.upload("/etc/token", b"secret", None)
+    assert not [p for p in guest.nodes if ".cua-e2b-" in p]
+
+
+@pytest.mark.parametrize("call", ["upload", "rename"])
+async def test_a_file_never_replaces_or_enters_a_directory(guest, call):
+    if isinstance(guest, NativeGuest):
+        pytest.skip("the native guest moves files itself")
+    guest.add("/locked", "dir", owner="root")
+    guest.add("/locked/conf", "dir", owner="root")
+    guest.add("/locked/f", data=b"x")
+    guest.locked.add("/locked")
+    before = {path: dict(node) for path, node in guest.nodes.items()}
+    with pytest.raises(PermissionError, match="is a directory"):
+        if call == "upload":
+            await machine(guest).upload("/locked/conf", b"x", None)
+        else:
+            await machine(guest).rename("/locked/f", "/locked/conf")
+    assert guest.nodes == before  # nothing inside it, and it is still root's
+
+
 async def test_reads_removes_and_stats_run_as_root_when_refused(guest):
     guest.add("/secret", data=b"s", owner="root")
     guest.locked.add("/secret")
@@ -409,6 +471,25 @@ async def test_reads_removes_and_stats_run_as_root_when_refused(guest):
     assert (await m.stat("/secret")).owner == "root"
     await m.remove("/secret", None)
     assert "/secret" not in guest.nodes
+
+
+async def test_a_read_that_fails_after_staging_leaves_no_copy(guest, monkeypatch):
+    if isinstance(guest, NativeGuest):
+        pytest.skip("the native guest reads as root and stages nothing")
+    guest.add("/secret", data=b"s", owner="root")
+    guest.locked.add("/secret")
+    real = guest.open_download
+
+    async def fail_on_the_copy(path, *args):
+        if ".cua-e2b-" in path:
+            assert path in guest.nodes
+            raise ConnectionError("the agent went away")
+        return await real(path, *args)
+
+    monkeypatch.setattr(guest, "open_download", fail_on_the_copy)
+    with pytest.raises(ConnectionError):
+        await machine(guest).open_download("/secret", None)
+    assert not [p for p in guest.nodes if ".cua-e2b-" in p]
 
 
 async def test_make_dir_as_root_after_a_refusal_is_given_to_the_user(guest):
@@ -783,3 +864,187 @@ async def test_watchers_open_as_the_user_on_a_native_agent(native, monkeypatch):
     assert native.calls[-1][3] == "nobody" and native.calls[-1][2]["recursive"] is True
     await m.watch("/tmp", False, None)
     assert native.calls[-1][3] is None
+
+
+async def test_a_cancelled_upload_leaves_no_local_copy(backend, monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    reading, go_on = threading.Event(), threading.Event()
+
+    class Slow(io.BytesIO):
+        def read(self, *args):
+            reading.set()
+            go_on.wait(10)
+            return super().read(*args)
+
+    sb = await _sb(backend)
+    upload = asyncio.create_task(sb.files.write("/d/a", Slow(b"private")))
+    await asyncio.to_thread(reading.wait, 10)
+    assert len(list(tmp_path.iterdir())) == 1
+    upload.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await upload
+    go_on.set()
+    for _ in range(200):  # the thread still finishes its copy
+        if not list(tmp_path.iterdir()):
+            break
+        await asyncio.sleep(0.01)
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_link_to_nothing_has_info_and_can_be_renamed(backend):
+    """`stat` of what it names fails: the link itself is there."""
+    backend.features = frozenset({"fs.run_as", "fs.xattr", "process.run_as"})
+    sb = await AsyncSandbox.create("w")
+    m = backend.machines[sb.sandbox_id]
+    m.files["/tmp/ln"] = b""
+    real = m.stat
+
+    async def stat(path, user=None, *, follow=False):
+        if follow:
+            raise NotFound(f"{path}: no such file")
+        return replace(await real(path, user), type="symlink", symlink_target="gone")
+
+    m.stat = stat
+    assert (await sb.files.get_info("/tmp/ln")).type == FileType.SYMLINK
+    assert (await sb.files.rename("/tmp/ln", "/tmp/moved")).path == "/tmp/moved"
+    assert list(m.files) == ["/tmp/moved"]
+
+
+# ── request_timeout and the lookups around a call ──────────────────────────
+
+
+async def _stalled(*_, **__):
+    await asyncio.sleep(3600)
+
+
+_T = {"request_timeout": 0.05}
+_FILE_CALLS = {
+    "read": lambda f, p, **k: f.read(p, **k),
+    "read-stream": lambda f, p, **k: f.read(p, format="stream", **k),
+    "write": lambda f, p, **k: f.write(p, "new", **k),
+    "write_files": lambda f, p, **k: f.write_files([{"path": p, "data": "new"}], **k),
+    "list": lambda f, p, **k: f.list(p, **k),
+    "exists": lambda f, p, **k: f.exists(p, **k),
+    "get_info": lambda f, p, **k: f.get_info(p, **k),
+    "remove": lambda f, p, **k: f.remove(p, **k),
+    "rename": lambda f, p, **k: f.rename(p, p + ".new", **k),
+    "make_dir": lambda f, p, **k: f.make_dir(p, **k),
+    "watch_dir": lambda f, p, **k: f.watch_dir(p, lambda _: None, **k),
+}
+
+
+async def _times_out(call):
+    """`call` ends at its own request_timeout: the outer limit, which only
+    keeps a hang from blocking the suite, raises a different error."""
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(call, 2)
+
+
+@pytest.mark.parametrize("call", _FILE_CALLS)
+async def test_request_timeout_bounds_the_lookup_of_the_home(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/home/cua/a"] = b"old"
+    m.spawn = _stalled  # the home directory is asked of a shell in the sandbox
+    await _times_out(_FILE_CALLS[call](sb.files, "a", **_T))
+    assert m.files == {"/home/cua/a": b"old"}
+
+
+@pytest.mark.parametrize("call", [c for c in _FILE_CALLS if c != "watch_dir"])
+async def test_request_timeout_bounds_the_lookup_of_the_user(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/a"] = b"old"
+    m.has_user = _stalled
+    await _times_out(_FILE_CALLS[call](sb.files, "/a", user="root", **_T))
+    assert m.files == {"/a": b"old"}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda f: f.get_info("/d/a", **_T),
+        lambda f: f.list("/d", **_T),
+        lambda f: f.rename("/d/a", "/d/b", **_T),
+        lambda f: f.rename("/d/a", "/d/a", **_T),
+        lambda f: f.write("/d/b", "x", metadata={"k": "v"}, **_T),
+    ],
+    ids=["get_info", "list", "rename", "rename-to-itself", "write"],
+)
+async def test_request_timeout_bounds_the_metadata_of_an_older_agent(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/d/a"] = b"old"
+    m.spawn = _stalled  # the metadata is read and set by a script in the sandbox
+    await _times_out(call(sb.files))
+
+
+async def test_request_timeout_bounds_the_metadata_of_a_current_agent(backend):
+    backend.features = frozenset({"fs.xattr"})
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/d/a"] = b"old"
+    stat, entries = m.stat, await m.list_dir("/d", 1)
+
+    async def stat_of_the_link_only(path, user=None, *, follow=False):
+        return await (_stalled() if follow else stat(path, user))
+
+    async def list_dir(*_):
+        return entries
+
+    m.stat, m.list_dir = stat_of_the_link_only, list_dir
+    await _times_out(sb.files.get_info("/d/a", **_T))
+    m.xattr_native = _stalled
+    await _times_out(sb.files.list("/d", **_T))
+    await _times_out(sb.files.write("/d/b", "x", metadata={"k": "v"}, **_T))
+    assert "/d/b" not in m.files
+
+
+@pytest.mark.parametrize("call", ["read", "write", "list"])
+async def test_a_stalled_look_at_a_failed_path_reports_the_failure(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+
+    class Internal(CuaError):
+        pass
+
+    async def fails(*_, **__):
+        raise Internal("open /d/a: not a directory")
+
+    m.download = m.upload = m.list_dir = fails
+    m.stat = _stalled
+    with pytest.raises(SandboxException, match="Internal: open /d/a: not a directory"):
+        await asyncio.wait_for(_FILE_CALLS[call](sb.files, "/d/a", **_T), 2)
+
+
+async def test_request_timeout_zero_does_not_limit_the_lookups(backend, monkeypatch):
+    monkeypatch.setattr("e2b.sandbox_async.utils.DEFAULT_REQUEST_TIMEOUT", 0.05)
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/a"] = b"old"
+
+    async def slow(_):
+        await asyncio.sleep(0.2)
+        return True
+
+    m.has_user = slow
+    await _times_out(sb.files.read("/a", user="root"))  # the default applies
+    assert await sb.files.read("/a", user="root", request_timeout=0) == "old"
+
+
+def test_sync_watch_dir_ends_at_its_request_timeout(backend):
+    sb = Sandbox.create()
+    backend.machines[sb.sandbox_id].spawn = _stalled
+    raised = []
+
+    def work():
+        try:
+            sb.files.watch_dir("rel", **_T)
+        except Exception as e:  # noqa: BLE001
+            raised.append(e)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(3)
+    assert not t.is_alive(), "the call ignored request_timeout"
+    assert isinstance(raised[0], TimeoutException)

@@ -176,9 +176,10 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
     );
   };
 
-  // Construct file path from slug; shared by the TOC footer (desktop) and the
+  // The page's own source file: a section's index page is `<section>/index.mdx`,
+  // which its slug cannot tell. Shared by the TOC footer (desktop) and the
   // mobile actions block below.
-  const filePath = slug.length === 0 ? 'index.mdx' : `${slug.join('/')}.mdx`;
+  const filePath = page.path;
 
   const tocFooter = () => (
     <div className="mt-4">

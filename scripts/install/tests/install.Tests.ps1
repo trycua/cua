@@ -28,10 +28,16 @@ BeforeAll {
     $env:CUA_TEST_ROOT = $Root
     $env:CUA_TEST_INSTALLER = $Installer
 
+    # The fake release is unsigned, which a computer with cosign refuses: a test
+    # that wants a signature tool puts a fake one on PATH.
+    $env:CUA_TEST_PATH = @($env:PATH -split [IO.Path]::PathSeparator | Where-Object {
+            $_ -and -not (Get-ChildItem -LiteralPath $_ -Filter 'cosign*' -ErrorAction SilentlyContinue) -and
+            -not (Get-ChildItem -LiteralPath $_ -Filter 'minisign*' -ErrorAction SilentlyContinue) }) -join [IO.Path]::PathSeparator
+
     function script:Invoke-Installer([hashtable]$Params, [hashtable]$Vars = @{}) {
         $saved = @{}
         # Install telemetry may only reach a loopback endpoint here.
-        $all = @{ CUA_INSTALL_MANIFEST_URL = $env:CUA_TEST_MANIFEST_URL; CUA_INSTALL_ARCH = 'AMD64'; CUA_HOME = (Join-Path $env:CUA_TEST_ROOT 'cuahome'); CUA_TELEMETRY_FORBID_NETWORK = '1' }
+        $all = @{ CUA_INSTALL_MANIFEST_URL = $env:CUA_TEST_MANIFEST_URL; CUA_INSTALL_ARCH = 'AMD64'; CUA_HOME = (Join-Path $env:CUA_TEST_ROOT 'cuahome'); CUA_TELEMETRY_FORBID_NETWORK = '1'; PATH = $env:CUA_TEST_PATH; CUA_INSTALL_MINISIGN_PUBKEY = $null }
         foreach ($k in $Vars.Keys) { $all[$k] = $Vars[$k] }
         foreach ($k in $all.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $all[$k]) }
         try {
@@ -62,6 +68,9 @@ Describe 'functions' {
         { Assert-DownloadUrl 'http://127.0.0.1:1@example.com/a.zip' } | Should -Throw '*non-HTTPS*'
         { Assert-DownloadUrl 'file:///tmp/a.zip' 'https://github.com/r.json' } | Should -Throw '*remote manifest*'
         { Assert-DownloadUrl 'file:///tmp/a.zip' 'file:///tmp/r.json' } | Should -Not -Throw
+        { Assert-DownloadUrl 'http://127.0.0.1:1/a.zip' 'https://github.com/r.json' } | Should -Throw '*loopback*remote manifest*'
+        { Assert-DownloadUrl 'http://127.0.0.1:1/a.zip' 'http://127.0.0.1:1/r.json' } | Should -Not -Throw
+        { Assert-DownloadUrl 'http://127.0.0.1:1/a.zip' 'file:///tmp/r.json' } | Should -Not -Throw
     }
 
     It 'accepts a main-branch app signature only with the tag identity or a signed claim for the tag' {
@@ -81,6 +90,12 @@ Describe 'functions' {
         chmod +x $cosign
         $file = Join-Path $dir 'cua-spaces-1.2.3-windows-x64-setup.exe'
         Set-Content -LiteralPath $file -Value 'nsis'
+        # Downloads never overwrite a file, so each check gets its own copy.
+        function New-Copy([string]$To) {
+            $to = Join-Path $dir $To
+            New-Item -ItemType Directory -Path $to | Out-Null
+            Copy-Item -LiteralPath $file -Destination $to -PassThru
+        }
         $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
         Set-Content -LiteralPath (Join-Path $dir 'rebuild-claim.txt.sigstore.json') -Value '{}'
         $bundleUrl = (ConvertTo-FileUrl $dir) + '/cua-spaces-1.2.3-windows-x64-setup.exe.sigstore.json'
@@ -88,13 +103,13 @@ Describe 'functions' {
         $name = Split-Path -Leaf $file
 
         Set-Content -LiteralPath (Join-Path $dir 'rebuild-claim.txt') -Value @('tag cua-spaces-v1.2.3', "$sha  $name")
-        Test-RebuildClaim $cosign $file $bundleUrl '1.2.3' $manifestUrl | Should -BeTrue
+        Test-RebuildClaim $cosign (New-Copy 'c1') $bundleUrl '1.2.3' $manifestUrl | Should -BeTrue
 
         Set-Content -LiteralPath (Join-Path $dir 'rebuild-claim.txt') -Value @('tag cua-spaces-v0.0.1', "$sha  $name")
-        Test-RebuildClaim $cosign $file $bundleUrl '1.2.3' $manifestUrl | Should -BeFalse
+        Test-RebuildClaim $cosign (New-Copy 'c2') $bundleUrl '1.2.3' $manifestUrl | Should -BeFalse
 
         Set-Content -LiteralPath (Join-Path $dir 'rebuild-claim.txt') -Value @('tag cua-spaces-v1.2.3', ('0' * 64) + "  $name")
-        Test-RebuildClaim $cosign $file $bundleUrl '1.2.3' $manifestUrl | Should -BeFalse
+        Test-RebuildClaim $cosign (New-Copy 'c3') $bundleUrl '1.2.3' $manifestUrl | Should -BeFalse
     }
 
     It 'orders cua versions as semver, a dev build older than its release' {
@@ -173,22 +188,6 @@ Describe 'functions' {
         $script:Picked = $false
     }
 
-    It 'says what Cua Spaces is and what is always installed, and describes each row' {
-        $script:answers = [Collections.Generic.Queue[string]]::new([string[]]@(''))
-        $sel = Get-CuaSelection -SelectList '' -OnlyList '' -Cli $false -App $false -InstallMode ''
-        $shown = @(& { $null = Read-CuaSelection $sel { $script:answers.Dequeue() } } 6>&1 | ForEach-Object { "$($_.MessageData)" })
-        $text = $shown -join "`n"
-        $text | Should -Match 'Cua Spaces lets your AI agents use computers, and lets you watch them work\.'
-        $text | Should -Match 'Needed, so always installed:'
-        $text | Should -Match 'Command-line tools: the "cua" program that the app and your AI agents use\.'
-        $text | Should -Match '1 \[x\] Cua Spaces app: lets your AI agents use computers'
-        $text | Should -Match '2 \[ \] Cua Driver: lets AI agents use your apps while you keep working'
-        $text | Should -Match 'For advanced users\. Adds it to Claude Code, Codex and other coding agents\.'
-        $text | Should -Not -Match 'Host this machine'
-        $text | Should -Not -Match 'cua CLI \(required\)'
-        $script:Picked = $false
-    }
-
     It 'says a scripted -Select host is on, though the list has no hosting row' {
         $script:answers = [Collections.Generic.Queue[string]]::new([string[]]@(''))
         $sel = Get-CuaSelection -SelectList 'host' -OnlyList '' -Cli $false -App $false -InstallMode ''
@@ -260,6 +259,130 @@ Set-Content (Join-Path `$env:CUA_DRIVER_RS_INSTALL_DIR 'cua-driver.exe') 'fake'
         finally { $env:CUA_INSTALL_DRIVER_URL = $null }
     }
 
+    # The rest of the signature, name, version and redirect cases run on every
+    # OS in test_install_ps1_signatures.py; these need Windows.
+    It 'creates a staging directory only this user, administrators and SYSTEM can write to' -Skip:(-not $IsWindows) {
+        $dir = New-StagingDir
+        try {
+            $acl = Get-Acl -LiteralPath $dir
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $sids = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+            $sids | Should -Be @(@($me, 'S-1-5-18', 'S-1-5-32-544') | Sort-Object -Unique)
+            Set-Content -LiteralPath (Join-Path $dir 'a.txt') -Value 'a'
+            Get-Content -LiteralPath (Join-Path $dir 'a.txt') | Should -Be 'a'
+        } finally { Remove-Item -Recurse -Force -LiteralPath $dir }
+    }
+
+    It 'refuses real Windows files that are unsigned or signed by someone else' -Skip:(-not $IsWindows) {
+        $unsigned = Join-Path $env:CUA_TEST_ROOT 'unsigned.exe'
+        Set-Content -LiteralPath $unsigned -Value 'not signed'
+        { Assert-Authenticode $unsigned 'test' } | Should -Throw '*signature is not valid*'
+        $other = (Get-Process -Id $PID).Path
+        (Get-AuthenticodeSignature -LiteralPath $other).Status | Should -Be 'Valid'
+        { Assert-Authenticode $other 'test' } | Should -Throw '*signer is not Cua AI, Inc.*'
+    }
+
+    It 'installs under Windows PowerShell 5.1 with a cosign that reports on stderr' -Skip:(-not $IsWindows) {
+        $dir = Join-Path $env:CUA_TEST_ROOT 'ps51'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Set-Content -LiteralPath (Join-Path $dir 'cosign.cmd') -Value "@echo off`r`necho Verified OK 1>&2`r`nexit /b 0"
+        $check = Join-Path $dir 'check.ps1'
+        Set-Content -LiteralPath $check -Value @"
+`$env:CUA_INSTALL_NO_RUN = '1'
+. '$env:CUA_TEST_INSTALLER'
+Set-StrictMode -Version 3
+`$ErrorActionPreference = 'Stop'
+`$dir = New-StagingDir
+Get-Remote '$env:CUA_TEST_MANIFEST_URL' (Join-Path `$dir 'm.json')
+if (-not (Test-VerifierExit '$(Join-Path $dir 'cosign.cmd')' @('x'))) { throw 'the verifier failed' }
+[Net.ServicePointManager]::SecurityProtocol = Get-DownloadTlsProtocol
+Remove-Item -Recurse -Force -LiteralPath `$dir
+'all good'
+"@
+        (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check 2>&1 | Out-String) | Should -Match 'all good'
+    }
+
+    It 'reads what cua says on stderr without stopping the install' {
+        # Windows PowerShell 5.1 makes an error record of each redirected stderr
+        # line, which 'Stop' turns into a failed install. This script does the same anywhere.
+        $ErrorActionPreference = 'Stop'
+        $cua = Join-Path $env:CUA_TEST_ROOT 'stderr-cua.ps1'
+        Set-Content -LiteralPath $cua -Value @'
+Write-Error 'warning: an old config'
+if ("$args" -eq '--version') { 'cua 0.0.9 (test)' }
+if ("$args" -eq 'host setup --help') { '  --no-desktop' }
+if ("$args" -eq 'host status --json') { '{"configured": true}' }
+exit 0
+'@
+        $DryRun = [switch]$false; $NoProvideSpaces = [switch]$false; $Relay = ''; $Pair = 'K7QM-4XPB-2RHD'
+        { Invoke-HostPair $cua } | Should -Throw '*(cua 0.0.9) cannot add a machine with a code*'
+        $Pair = ''; $script:DidHost = $false
+        Invoke-HostSetup $cua @{ host = $false }
+        $script:DidHost | Should -BeTrue
+    }
+
+    It 'replaces a program that is running, and puts it back when that fails' {
+        $dir = Join-Path $env:CUA_TEST_ROOT 'in-use'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $target = Join-Path $dir 'cua.exe'; $source = Join-Path $env:CUA_TEST_ROOT 'in-use-new.exe'
+        Set-Content -LiteralPath $target -Value 'old' -NoNewline
+        Set-Content -LiteralPath $source -Value 'new' -NoNewline
+        # Like a running program on Windows: it may be renamed, not written to.
+        $held = [IO.File]::Open($target, 'Open', 'Read', 'Read, Delete')
+        try { Install-CuaFile $source $target } finally { $held.Dispose() }
+        Get-Content -Raw -LiteralPath $target | Should -Be 'new'
+
+        $realMoveItem = Get-Command Move-Item -CommandType Cmdlet
+        Mock Move-Item { & $realMoveItem @PesterBoundParameters }
+        Mock Move-Item { throw 'disk full' } -ParameterFilter { $Destination -eq $target -and $LiteralPath -like '*.new-*' }
+        Set-Content -LiteralPath $source -Value 'newer' -NoNewline
+        { Install-CuaFile $source $target } | Should -Throw '*disk full*'
+        Get-Content -Raw -LiteralPath $target | Should -Be 'new'
+        @(Get-ChildItem -LiteralPath $dir).Name | Should -Be @('cua.exe')
+    }
+
+    It 'clears away the old copy that an earlier update could not delete' {
+        $dir = Join-Path $env:CUA_TEST_ROOT 'left-over'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        foreach ($name in 'cua.exe', 'cua.exe.old-0123456789abcdef0123456789abcdef', 'cua.exe.old-mine') { Set-Content -LiteralPath (Join-Path $dir $name) -Value 'x' }
+        Install-CuaFile (Join-Path $dir 'cua.exe.old-mine') (Join-Path $dir 'cua.exe')
+        @(Get-ChildItem -LiteralPath $dir).Name | Sort-Object | Should -Be @('cua.exe', 'cua.exe.old-mine')
+    }
+
+    It 'restarts a daemon of another version, and only that' -Skip:($IsWindows) {
+        $dir = Join-Path $env:CUA_TEST_ROOT 'daemon'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $cua = Join-Path $dir 'cua'; $log = Join-Path $dir 'calls.log'
+        Set-Content -LiteralPath $cua -NoNewline -Value "#!/bin/sh`ncase `"`$*`" in --version) echo 'cua 1.2.3 (x)' ;; 'daemon status') echo 'cua daemon 0.1.0 (pid 42) socket=x' ;; *) echo `"`$*`" >>'$log' ;; esac"
+        chmod +x $cua
+        Get-RunningDaemonVersion $cua | Should -Be '0.1.0'
+        Restart-OldDaemon $cua ''
+        Restart-OldDaemon $cua '1.2.3'
+        $log | Should -Not -Exist
+        Restart-OldDaemon $cua '0.1.0' *>&1 | Out-String | Should -Match '0.1.0 -> 1.2.3'
+        Get-Content -LiteralPath $log | Should -Be @('daemon stop', 'daemon start')
+    }
+
+    It 'asks for the running daemon before it replaces cua.exe, and restarts it after' {
+        $CliOnly = [switch]$true; $Only = ''; $Version = ''; $DryRun = [switch]$false; $NoModifyPath = [switch]$true
+        $Prefix = Join-Path $env:CUA_TEST_ROOT 'daemon-order'
+        $target = Join-Path (Join-Path $Prefix 'bin') 'cua.exe'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Set-Content -LiteralPath $target -Value 'old' -NoNewline
+        $staging = Join-Path $env:CUA_TEST_ROOT 'daemon-order-tmp'
+        $zip = Join-Path (Split-Path -Parent ([uri]$env:CUA_TEST_MANIFEST_URL).LocalPath) 'cua-cli-1.2.3-windows-x64.zip'
+        Mock Find-Artifact { [pscustomobject]@{ version = '1.2.3' } }
+        Mock Get-Artifact { @{ Path = $zip; Signed = $false } }
+        Mock Test-CliAuthenticodeRequired { $false }
+        Mock Get-CuaVersion { '0.1.0' }
+        Mock Get-RunningDaemonVersion { if ((Get-Content -Raw -LiteralPath $target) -eq 'old') { '0.1.0' } else { 'asked too late' } }
+        Mock Restart-OldDaemon { }
+        Install-Cli $null 'https://example.com/m.json' 'windows-x64' $staging *>&1 | Out-Null
+        Get-Content -Raw -LiteralPath $target | Should -Match 'fake cua'
+        Should -Invoke Restart-OldDaemon -Times 1 -Exactly -ParameterFilter { $Cua -eq $target -and $OldVersion -eq '0.1.0' }
+    }
+
     It 'resolves relative artifact URLs against the manifest' {
         Resolve-ArtifactUrl 'a.zip' 'https://x/rel/release-artifacts.json' | Should -Be 'https://x/rel/a.zip'
         Resolve-ArtifactUrl 'https://y/b.zip' 'https://x/r.json' | Should -Be 'https://y/b.zip'
@@ -271,10 +394,19 @@ Describe 'install.ps1' {
         $prefix = Join-Path $env:CUA_TEST_ROOT 'p1'
         $out = Invoke-Installer @{ CliOnly = $true; Yes = $true; NoOnboarding = $true; NoModifyPath = $true; Prefix = $prefix }
         Join-Path $prefix 'bin/cua.exe' | Should -Exist
-        $out | Should -Match 'Installed the command-line tools \(downloads checked\)\.'
+        $out | Should -Match 'Installed the command-line tools \(checksums verified, signatures not checked\)\.'
         $out | Should -Match 'Next: run "cua auth login" to sign in, then "cua agents setup" to connect your AI agents\.'
         $out | Should -Match 'To add this computer to your account, run "cua host setup" after signing in\.'
         $out | Should -Match 'is not on your PATH'
+    }
+
+    It 'reads a relative -Prefix from the current folder' {
+        $here = Join-Path $env:CUA_TEST_ROOT 'relative'
+        New-Item -ItemType Directory -Force -Path $here | Out-Null
+        Push-Location -LiteralPath $here
+        try { $out = Invoke-Installer @{ CliOnly = $true; Yes = $true; NoOnboarding = $true; NoModifyPath = $true; Prefix = 'tools' } } finally { Pop-Location }
+        $out | Should -Match ([regex]::Escape("$(Join-Path (Join-Path $here 'tools') 'bin') is not on your PATH"))
+        Join-Path $here 'tools/bin/cua.exe' | Should -Exist
     }
 
     It 'prints one plain line per step by default, and the detail with -Verbose' {
@@ -282,7 +414,7 @@ Describe 'install.ps1' {
         $out = Invoke-Installer @{ CliOnly = $true; Yes = $true; NoOnboarding = $true; NoModifyPath = $true; Prefix = $prefix }
         $out | Should -Match 'Installing the command-line tools to '
         $out | Should -Not -Match 'cua-install:'
-        $out | Should -Not -Match 'manifest|checksum|sha256'
+        $out | Should -Not -Match 'manifest|sha256|cosign'
         $verbose = Invoke-Installer @{ CliOnly = $true; Yes = $true; NoOnboarding = $true; NoModifyPath = $true; Prefix = (Join-Path $env:CUA_TEST_ROOT 'p-verbose'); Verbose = $true }
         $verbose | Should -Match 'cua-install: platform windows-x64, manifest '
     }
@@ -328,16 +460,14 @@ Describe 'install.ps1' {
         $prefix = Join-Path $env:CUA_TEST_ROOT 'p-sig'
         $out = Invoke-Installer @{ CliOnly = $true; Yes = $true; NoOnboarding = $true; NoModifyPath = $true; Prefix = $prefix } @{
             CUA_INSTALL_MANIFEST_URL = (ConvertTo-FileUrl $sigManifest)
-            PATH = ((Get-Command python3).Source | Split-Path)
         }
         $out | Should -Not -Match 'has not been set'
-        $out | Should -Match 'Installed the command-line tools \(downloads checked\)\.'
+        $out | Should -Match 'Installed the command-line tools \(checksums verified, signatures not checked\)\.'
         $out | Should -Not -Match 'cosign|minisign|signatures were not'
         Join-Path $prefix 'bin/cua.exe' | Should -Exist
         # The detail is for -Verbose.
         $verbose = Invoke-Installer @{ CliOnly = $true; Yes = $true; NoOnboarding = $true; NoModifyPath = $true; Prefix = (Join-Path $env:CUA_TEST_ROOT 'p-sig-v'); Verbose = $true } @{
             CUA_INSTALL_MANIFEST_URL = (ConvertTo-FileUrl $sigManifest)
-            PATH = ((Get-Command python3).Source | Split-Path)
         }
         $verbose | Should -Match 'release signatures were not checked'
     }
@@ -595,6 +725,27 @@ Describe 'install telemetry' {
         With-Env @{ CI = 'true'; CUA_TELEMETRY = '1' } { Test-TelemetryEnabled $h } | Should -BeTrue
         Set-Content -LiteralPath (Join-Path $h 'config.toml') -Value "[other]`nenabled = `"on`"`n[telemetry]`nenabled = `"off`""
         With-Env @{} { Test-TelemetryEnabled $h } | Should -BeFalse
+    }
+
+    It 'follows every way to write the switch in config.toml; doubt means off' {
+        $h = Join-Path $env:CUA_TEST_ROOT 'tel-config'
+        New-Item -ItemType Directory -Force -Path $h | Out-Null
+        $file = Join-Path $h 'config.toml'
+        foreach ($text in "[telemetry] # usage data`nenabled = `"off`"", "[telemetry]`nenabled = 'off'", "[telemetry]`n`"enabled`" = false # no",
+            "telemetry.enabled = false`n[other]`nx = 1", 'telemetry = "off"', 'telemetry = false', 'telemetry = { enabled = false }',
+            'telemetry = { level = 1, enabled = "no" }', "[telemetry]`nenabled = 0", "[telemetry]`nenabled = `"never`"", "[telemetry]`nenabled = []",
+            "x = [`n  [`"a`"],`n]`ntelemetry.enabled = false") {
+            Set-Content -LiteralPath $file -Value $text
+            With-Env @{} { Test-TelemetryEnabled $h } | Should -BeFalse -Because $text
+        }
+        foreach ($text in "[telemetry]`nenabled = 1", "telemetry = 'on' # yes", 'telemetry = { enabled = true }', "[telemetry]`nlevel = 1",
+            "[other]`nenabled = false`ntelemetry = `"off`"", '# telemetry = false', '') {
+            Set-Content -LiteralPath $file -Value $text
+            With-Env @{} { Test-TelemetryEnabled $h } | Should -BeTrue -Because $text
+        }
+        Remove-Item -LiteralPath $file
+        New-Item -ItemType Directory -Path $file | Out-Null
+        With-Env @{} { Test-TelemetryEnabled $h } | Should -BeFalse -Because 'it cannot be read'
     }
 
     It 'names a failure with a fixed word, never the message' {

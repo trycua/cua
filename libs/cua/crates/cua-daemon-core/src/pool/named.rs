@@ -91,7 +91,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 /// `create` with the shape of pool `np`: its image, OS, size, ports,
 /// services, environment, command, kind, runtime and network; the
 /// create's own name, token, labels and readiness stay. A create that asks
-/// for another image or size than the pool's is refused.
+/// for another image, size or network than the pool's is refused.
 pub fn merge_into(create: CreateRequest, np: &NamedPool) -> Result<CreateRequest> {
     let pool = np.request()?;
     let differs = |what: &str, given: String, pool_has: String| -> Result<()> {
@@ -143,6 +143,15 @@ pub fn merge_into(create: CreateRequest, np: &NamedPool) -> Result<CreateRequest
             .unwrap_or(super::DEFAULT_SIZE.1)
             .to_string(),
     )?;
+    if let Some(asked) = create.network.as_deref().filter(|n| !n.trim().is_empty()) {
+        use cua_sandbox_core::NetworkMode;
+        let has = NetworkMode::parse(pool.network.as_deref().unwrap_or_default())?;
+        differs(
+            "network",
+            NetworkMode::parse(asked)?.as_str().into(),
+            has.as_str().into(),
+        )?;
+    }
     let mut env: BTreeMap<String, String> = pool.env.clone();
     // The create's token (if any) is its own; nothing else of its
     // environment may change the shape.
@@ -176,12 +185,13 @@ pub fn file(dir: &Path) -> PathBuf {
     dir.join("pools.json")
 }
 
-/// Every stored pool.
-pub fn load(dir: &Path) -> Vec<NamedPool> {
-    std::fs::read(file(dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// Every stored pool (none when there is no file).
+pub fn load(dir: &Path) -> std::io::Result<Vec<NamedPool>> {
+    match std::fs::read(file(dir)) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Stores `pools` (0600).
@@ -249,6 +259,43 @@ mod tests {
         assert_eq!(merge_into(prefixed, &np).unwrap().image, "img:1");
     }
 
+    /// The pool's network is the one the sandbox gets, so a create that asks
+    /// for another is refused: never handed one with outbound network when it
+    /// asked for none.
+    #[test]
+    fn a_create_that_asks_for_another_network_than_the_pools_is_refused() {
+        let pool = |network: Option<&str>| {
+            let spec = CreateRequest {
+                network: network.map(Into::into),
+                ..req("img:1")
+            };
+            NamedPool::new("agents", spec, 1, 1, None).unwrap()
+        };
+        let from = |np: &NamedPool, network: Option<&str>| {
+            let create = CreateRequest {
+                network: network.map(Into::into),
+                ..Default::default()
+            };
+            merge_into(create, np).map(|r| r.network)
+        };
+        for open in [pool(None), pool(Some("default"))] {
+            let e = from(&open, Some("none")).unwrap_err().to_string();
+            assert!(e.contains("network"), "{e}");
+            assert!(from(&open, Some("default")).is_ok());
+            assert!(from(&open, None).is_ok());
+        }
+        let closed = pool(Some("none"));
+        assert!(from(&closed, Some("default")).is_err());
+        for asked in [None, Some(""), Some("none"), Some("None")] {
+            assert_eq!(
+                from(&closed, asked).unwrap().as_deref(),
+                Some("none"),
+                "{asked:?}"
+            );
+        }
+        assert!(from(&closed, Some("open")).is_err());
+    }
+
     #[test]
     fn pools_are_stored_owner_only() {
         let d = tempfile::tempdir().unwrap();
@@ -261,7 +308,7 @@ mod tests {
         )
         .unwrap();
         save(d.path(), std::slice::from_ref(&np)).unwrap();
-        assert_eq!(load(d.path()), vec![np]);
+        assert_eq!(load(d.path()).unwrap(), vec![np]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

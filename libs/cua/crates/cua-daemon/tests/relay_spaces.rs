@@ -167,12 +167,15 @@ async fn the_daemon_lists_and_unlists_spaces_on_the_account() {
     };
 
     // Created: on the account within moments, with nobody calling anything.
+    // The daemon registers the row first and the Space's driver dials it
+    // afterwards, so the row is offline for a moment before it is online:
+    // wait for the online row, never assert on the first one seen.
     let id = make("phone-visible", None).await;
-    until("the Space is on the relay", async || {
-        (rows().await.len() == 1).then_some(())
+    until("the Space is online on the relay", async || {
+        let rows = rows().await;
+        (rows.len() == 1 && rows[0].online).then_some(())
     })
     .await;
-    assert!(rows().await[0].online);
 
     // Opted out: never listed.
     make("private", Some(false)).await;
@@ -188,8 +191,9 @@ async fn the_daemon_lists_and_unlists_spaces_on_the_account() {
 
     // Started again: back.
     spaces.start(&id).await.unwrap();
-    until("the started Space is back", async || {
-        (rows().await.len() == 1).then_some(())
+    until("the started Space is back online", async || {
+        let rows = rows().await;
+        (rows.len() == 1 && rows[0].online).then_some(())
     })
     .await;
 

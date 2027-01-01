@@ -224,6 +224,27 @@ describe("child Spaces in the tree", () => {
     expect([studio.tasks, build.tasks]).toEqual(["5 running", "4 running"]);
   });
 
+  it("includes people from nested Spaces on the computer's card", () => {
+    const sharedGrand = {
+      ...GRAND,
+      access: {
+        kind: "mine" as const,
+        role: "owner" as const,
+        place: "Studio Mac mini",
+        people: [{ who: "sam@example.com", name: "Sam", role: "editor" as const }],
+        canPower: false,
+        canTeleport: false,
+        canShare: false,
+        canRename: false,
+        canDelete: false,
+        canLeave: false,
+      },
+    };
+    const t = withKids({ spaces: [...SPACES, KID_A, KID_B, sharedGrand], me: "f@trycua.com" });
+    const studio = t.roots[1]!;
+    expect(studio.people).toContain("Sam");
+  });
+
   it("reads Offline with its computer, not Stopped with its parent, when the parent is stopped", () => {
     const stoppedParent = SPACES.map((s) => (s.id === BUILD ? { ...s, power: { control: "stop" as const, off: true } } : s));
     const t = withKids({ spaces: [...stoppedParent, KID_A, KID_B, GRAND] });
@@ -245,6 +266,19 @@ describe("child Spaces in the tree", () => {
       ]),
     });
     expect(loop.roots[1]!.children.map((c) => c.name)).toEqual(["Safari check", "Build box", "Release runner", "Build A", "Build B"]);
+  });
+
+  it("shows Service stopped for the current computer when its host service is down without marking local Spaces offline", () => {
+    const t = tree({
+      machines: [{ ...THIS_MAC, os: "windows", serviceStopped: true, status: "Service stopped" }, STUDIO, DILLON],
+    });
+    const here = t.roots[0]!;
+    expect(here.online).toBe(false);
+    expect(here.tone).toBe("stopped");
+    expect(here.status).toBe("Service stopped");
+    expect(here.tasks).toBe("1 running");
+    expect(here.children[0]!.status).toBe("Online");
+    expect(here.children[0]!.tasks).toBe("1 running");
   });
 
   it("is the same tree as before when no Space has a parent", () => {

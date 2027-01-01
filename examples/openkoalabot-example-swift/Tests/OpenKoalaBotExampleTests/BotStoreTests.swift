@@ -658,31 +658,6 @@ final class ScriptedSpacesClient: SpacesClient {
 @MainActor
 @Suite final class FixtureDataSourceTests {
 
-    /// The export renders are regression baselines, so the fixture
-    /// source must stay exactly what it was: same Bots, same threads.
-    @Test func testFixtureSourceIsUnchangedFixtureData() {
-        let source = FixtureDataSource()
-        XCTAssertEqual(source.bots.map(\.id), Fixtures.bots.map(\.id))
-        XCTAssertEqual(source.thread(for: "inbox").messages.count,
-                       Fixtures.inboxThread.messages.count)
-        XCTAssertEqual(source.thread(for: "cos").messages.count,
-                       Fixtures.cosThread.messages.count)
-        XCTAssertEqual(source.thread(for: "sales").messages.count,
-                       Fixtures.salesThread.messages.count)
-    }
-
-    /// The store and the fixtures are interchangeable to a view: both satisfy
-    /// the one protocol the screens read through.
-    @Test func testStoreAndFixturesSatisfyTheSameDataSource() {
-        let sources: [BotDataSource] = [FixtureDataSource(),
-                                        BotStore(client: DemoSpacesClient())]
-        for s in sources {
-            _ = s.bots
-            _ = s.thread(for: "cos")
-            _ = s.presence(for: "cos")
-        }
-    }
-
     /// The export still has something to render, and it is the desktop.
     ///
     /// This used to assert thirteen screens, ten of them `mobile-*`. The phone

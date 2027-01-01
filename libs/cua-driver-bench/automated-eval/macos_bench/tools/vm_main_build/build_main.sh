@@ -12,7 +12,7 @@ export CUA_DRIVER_RS_TELEMETRY_ENABLED=false
 cd ~/bench-work/cua-main/src/libs/cua-driver/rust
 date -u
 rustup show active-toolchain 2>&1 | tail -1
-cargo build --locked --release -p cua-driver -p cursor-theme-cli > ~/bench-work/cua-main/build.log 2>&1
+cargo build --locked --release -p cua-driver > ~/bench-work/cua-main/build.log 2>&1
 echo "build exit $?"
 date -u
 

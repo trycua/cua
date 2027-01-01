@@ -29,11 +29,20 @@ out="$(cd "$out" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/var/tmp}/runtime-gvisor.XXXXXX")"
 mnt="$work/root"
 loop=""
+# The amd64 build mounts the host's /dev and the disk's boot partitions inside
+# $mnt, so unmount recursively. While anything is still mounted $work is left
+# alone: deleting it would delete what is mounted there, the host's /dev
+# included.
 cleanup() {
-    mountpoint -q "$work/boot" 2>/dev/null && umount "$work/boot"
-    mountpoint -q "$mnt" 2>/dev/null && umount "$mnt"
-    [ -n "$loop" ] && losetup -d "$loop" 2>/dev/null
-    rm -rf "$work"
+    local m left=0
+    for m in "$work/boot" "$mnt"; do
+        mountpoint -q "$m" 2>/dev/null || continue
+        umount -R "$m" || true
+        ! mountpoint -q "$m" || { echo "$m is still mounted" >&2; left=1; }
+    done
+    [ "$left" = 0 ] || { echo "not removing $work: unmount it, then delete it" >&2; return 0; }
+    [ -z "$loop" ] || losetup -d "$loop" 2>/dev/null || true
+    rm -rf --one-file-system "$work"
 }
 trap cleanup EXIT
 

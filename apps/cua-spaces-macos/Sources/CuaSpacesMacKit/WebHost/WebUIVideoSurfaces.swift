@@ -73,6 +73,14 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     /// (`ProcessInfo.systemUptime`, s): when a frame reaches the layer, for
     /// the video bench. Tests fix it.
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Runs `work` after `delay` (grace timers for prewarm, slot return and
+    /// picture-in-picture hand-back). Tests swap in a manual clock.
+    var after: (Duration, @escaping @MainActor () -> Void) -> Void = { delay, work in
+        Task { @MainActor in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            work()
+        }
+    }
 
     private var streams: [StreamKey: Stream] = [:]
     private(set) var surfaces: [String: Surface] = [:]
@@ -152,7 +160,12 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
 
     // MARK: - Messages
 
+    /// Which messages count: the bridge's rule (`WebUIBridge.accepts`), so a
+    /// frame inside the page cannot open a Space's stream or take the keyboard.
+    var accepts: (WKScriptMessage) -> Bool = { _ in false }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard accepts(message) else { return }
         handle(message.body)
     }
 
@@ -191,6 +204,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     /// `prewarmGrace` if no slot takes it; a stream that fails to open is
     /// forgotten when its slot comes, which opens it again.
     func prewarm(spaceId: String) {
+        resumeIfVisible(webView?.window)
         guard !paused else { return }
         let key = StreamKey(spaceId: spaceId, tier: .full)
         guard streams[key] == nil else { return }
@@ -201,8 +215,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
         streams[key] = stream
         openStream(stream, key: key)
         goWarm(key)
-        Task { @MainActor [weak self, weak stream] in
-            try? await Task.sleep(for: self?.prewarmGrace ?? .zero)
+        after(prewarmGrace) { [weak self, weak stream] in
             guard let self, let stream else { return }
             self.letGo(stream, key: key)
         }
@@ -509,8 +522,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
         }
         let key = surface.key
         goWarm(key)
-        Task { @MainActor [weak self, weak stream] in
-            try? await Task.sleep(for: self?.slotGrace ?? .zero)
+        after(slotGrace) { [weak self, weak stream] in
             guard let self, let stream else { return }
             self.letGo(stream, key: key)
         }
@@ -619,13 +631,12 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     func releaseViewer(spaceId: String, after grace: Duration = handBackGrace) {
         let key = StreamKey(spaceId: spaceId, tier: .full)
         guard let stream = streams[key], stream.holds > 0 else { return }
-        Task { @MainActor [weak self, weak stream] in
-            if grace > .zero { try? await Task.sleep(for: grace) }
+        after(grace) { [weak self, weak stream] in
             guard let self, let stream else { return }
             stream.holds -= 1
             self.letGo(stream, key: key)
             if self.paused, stream.holds == 0, self.streams[key] === stream, let session = stream.session {
-                await session.stop()
+                Task { await session.stop() }
             }
         }
     }
@@ -677,6 +688,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     private func watchWindow(_ window: NSWindow?) {
         guard let window, observedWindow !== window else { return }
         unwatchWindow()
+        resumeIfVisible(window)
         observedWindow = window
         responderObservation = window.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.responderChanged() }
@@ -702,6 +714,13 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
         occlusionObserver = nil
         observedWindow = nil
+    }
+
+    /// Nothing watches the window while it has no surface, so it may have been
+    /// shown again since it paused: without this, every stream opened after
+    /// that stayed on "Connecting…".
+    private func resumeIfVisible(_ window: NSWindow?) {
+        if paused, window?.occlusionState.contains(.visible) == true { setPaused(false) }
     }
 
     /// Stops every session while the window can't be seen; opens them again when it can.

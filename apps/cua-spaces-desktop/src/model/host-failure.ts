@@ -9,7 +9,7 @@
 // that runs the host service.
 import type { PresentedFailure } from "../bridge/host";
 
-export type HostFailureKind = "download" | "network" | "throttled" | "guiSession" | "signedOut" | "service" | "needsProof" | "other";
+export type HostFailureKind = "download" | "network" | "throttled" | "guiSession" | "signedOut" | "service" | "needsProof" | "busy" | "other";
 
 export interface HostSetupFailure extends PresentedFailure {
   kind: HostFailureKind;
@@ -156,9 +156,17 @@ export function failureWords(kind: HostFailureKind, platform: NodeJS.Platform = 
         `To add ${here} to your account, enter a code from a computer you already added. ` +
           "On that computer, open Cua Spaces, go to Computers and click Add a computer.",
       ];
+    case "busy":
+      return ["Another change is still running", `Cua Spaces is still making another change to ${here}. Try again when it finishes.`];
     case "other":
       return [`Couldn’t set up ${here} for access`, "Something went wrong. Try again, or open Details to see what happened."];
   }
+}
+
+/** A change that did not run, as another one is still running. */
+export function hostBusy(platform: NodeJS.Platform): HostSetupFailure {
+  const [title, message] = failureWords("busy", platform);
+  return { kind: "busy", title, message, details: message, actionLabel: RETRY_LABEL };
 }
 
 /** The failure for a raw error (its kind read from the words, or given: the account refused, whatever its words). */

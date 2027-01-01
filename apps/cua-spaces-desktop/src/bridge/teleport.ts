@@ -10,6 +10,7 @@ import { dataURL, groupsOf, iconRequest, liveSources, moveOf, rememberChoice, ru
 import { object, optionalString, string } from "./args";
 import { spaceStreams } from "./space-detail";
 import type { BridgeContext } from "./context";
+import { fileOffers } from "./files";
 import { Failure, type BridgeArgs, type Handlers } from "./host";
 import { encode } from "./value";
 
@@ -87,11 +88,13 @@ export function teleportMethods(ctx: BridgeContext): Handlers {
       }
     },
     "teleport.plan": async (args) => {
+      const files = Array.isArray(args.files) && args.files.every((f) => typeof f === "string") ? (args.files as string[]) : [];
+      fileOffers(model).check(files);
+      const keep = cache.startPlan(spaceId(args));
       const { teleport, space } = await context(args);
       const entry = object(args, "entry");
       const sdk = cache.entry(string(entry, "id"));
       if (!sdk) throw Failure.notFound("Read the catalog again");
-      const files = Array.isArray(args.files) && args.files.every((f) => typeof f === "string") ? (args.files as string[]) : [];
       const plan = await teleport.plan(sdk, space, {
         moves: moveOf(native, string(args, "move")),
         files,
@@ -101,33 +104,28 @@ export function teleportMethods(ctx: BridgeContext): Handlers {
         launch: true,
       });
       const view = native.appTeleportPlan(plan);
-      cache.keepPlan(spaceId(args), { json: view.json, plan, providerId: view.app.providerId });
+      keep({ json: view.json, plan, providerId: view.app.providerId });
       return encode(view);
     },
     "teleport.run": async (args) => {
       const { teleport, space } = await context(args);
       const planArg = object(args, "plan");
       const planKey = spaceId(args);
-      const kept = cache.plan(planKey);
-      if (!kept || kept.json !== string(planArg, "json")) throw Failure.notFound("Plan the teleport again");
-      try {
-        const runId = string(args, "runId");
-        const consentArgs = object(args, "consent");
-        const consent = teleportConsent(consentArgs);
-        // Next time the review starts from the sites sent now, and the notch
-        // shows the transfer while it runs, as the native sheet does.
-        rememberChoice(model, kept.providerId, planKey, consentArgs);
-        foreground();
-        const report = await model.activity.during(() =>
-          teleport.run(kept.plan, space, consent, {
-            onEvent: (event) => events.emit("teleport.progress", { runId, event: encode(native.appTeleportRunEvent(event)) }),
-          }),
-        );
-        return runReport(report);
-      } finally {
-        // Finished, failed or cancelled: the plan is spent.
-        cache.dropPlan(planKey, kept.json);
-      }
+      const kept = cache.takePlan(planKey, string(planArg, "json"));
+      if (!kept) throw Failure.notFound("Plan the teleport again");
+      const runId = string(args, "runId");
+      const consentArgs = object(args, "consent");
+      const consent = teleportConsent(consentArgs);
+      // Next time the review starts from the sites sent now, and the notch
+      // shows the transfer while it runs, as the native sheet does.
+      rememberChoice(model, kept.providerId, planKey, consentArgs);
+      foreground();
+      const report = await model.activity.during(() =>
+        teleport.run(kept.plan, space, consent, {
+          onEvent: (event) => events.emit("teleport.progress", { runId, event: encode(native.appTeleportRunEvent(event)) }),
+        }),
+      );
+      return runReport(report);
     },
     "teleport.sites": async (args) => {
       // Counts per site, never values; the daemon asks for presence before it

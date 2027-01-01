@@ -19,14 +19,15 @@
 //! and anyone never allowed (cache miss) is refused (fail closed). Personal
 //! machines never depend on the API. The API pushes `POST /internal/v1/membership-
 //! changed {org, sub?}` when a member is removed or their role changes: the
-//! relay drops what it cached for them and re-checks their open sessions.
+//! relay drops what it cached for them, asks again where it was still waiting
+//! for an answer, and re-checks their open sessions.
 //!
 //! [`TeamsSource`] picks where team access comes from: `file` (the relay's
 //! own `teams.json`, the default), `shadow` (still `teams.json`, while the
 //! organization path is evaluated beside it and every disagreement is
 //! logged), or `org` (this module only; `/v1/teams/*` answers 410).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -81,6 +82,8 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 /// an explicit "no" is always honoured at once, and a caller never allowed
 /// before fails closed straight away.
 pub const DEFAULT_STALE_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Times one lookup asks when membership pushes keep overtaking its answer.
+const ASK_ROUNDS: usize = 3;
 /// Most cached access answers kept (expired ones are swept first).
 const MAX_ENTRIES: usize = 50_000;
 /// How often the clean-up of outside shares runs.
@@ -88,6 +91,35 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Start of the error for a 401 the Spaces API gave a freshly minted
 /// service token: a configuration problem, never worth asking again.
 pub const TOKEN_REFUSED: &str = "Spaces API refused the relay's service token";
+
+/// How long the relay waits to open a connection to the Spaces API. One lost
+/// first packet on the cross-node pod network costs the TCP retransmit
+/// (1 s) and must not fail the call (CUA-4952).
+const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Whole-request timeout for one attempt.
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra attempts after a connect-phase error (connect timeout, connection
+/// refused, reset while connecting), for idempotent GETs only.
+const API_CONNECT_RETRIES: u32 = 2;
+/// Pause before a connect retry: 100-300 ms, jittered.
+const API_CONNECT_RETRY_PAUSE: (u64, u64) = (100, 300);
+/// Total time one call may spend, retries included. The caller is served the
+/// last-known-good answer only after this.
+const API_CALL_BUDGET: Duration = Duration::from_secs(7);
+/// An attempt is not started with less than this left of the budget.
+const API_MIN_ATTEMPT: Duration = Duration::from_secs(1);
+/// Idle connections to the API are kept this long, so steady traffic reuses
+/// a warm connection instead of paying a fresh connect.
+const API_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// TCP keepalive on API connections, so idle ones are not dropped by NAT
+/// and dead ones are noticed.
+const API_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// The pause before a connect retry, for `unit` in `[0, 1]`.
+fn connect_retry_pause(unit: f64) -> Duration {
+    let (lo, hi) = API_CONNECT_RETRY_PAUSE;
+    Duration::from_millis(lo + ((hi - lo) as f64 * unit.clamp(0.0, 1.0)) as u64)
+}
 
 /// By when a service token is replaced: half its lifetime (`expires_in`,
 /// 60 s when absent), at least one second. The background refresher starts
@@ -261,6 +293,8 @@ struct ShareEntry {
     allowed: bool,
     /// The owner is in no team that can share.
     no_team: bool,
+    /// When the question was sent. The answer is no older than this.
+    asked: Instant,
     at: Instant,
     ttl: Duration,
 }
@@ -268,6 +302,72 @@ struct ShareEntry {
 impl ShareEntry {
     fn fresh(&self) -> bool {
         self.at.elapsed() < self.ttl
+    }
+
+    /// Fresh, and not a refusal asked for before `refusals_since`.
+    fn usable(&self, refusals_since: Option<Instant>) -> bool {
+        self.fresh() && (self.allowed || refusals_since.is_none_or(|t| self.asked >= t))
+    }
+}
+
+/// The questions the Spaces API has yet to answer. A change that drops cached
+/// answers also marks the matching questions overtaken: their answers may
+/// predate it, so they are not kept or used. Both that and keeping an answer
+/// happen under the cache's lock.
+#[derive(Debug)]
+struct Asking<K>(Mutex<Questions<K>>);
+
+#[derive(Debug)]
+struct Questions<K> {
+    next: u64,
+    /// What each is about, and whether it was overtaken.
+    open: HashMap<u64, (K, bool)>,
+}
+
+impl<K> Default for Asking<K> {
+    fn default() -> Self {
+        Self(Mutex::new(Questions {
+            next: 0,
+            open: HashMap::new(),
+        }))
+    }
+}
+
+impl<K> Asking<K> {
+    /// Call before the request is sent.
+    fn begin(&self, about: K) -> Question<'_, K> {
+        let mut q = self.0.lock().expect("open questions");
+        let id = q.next;
+        q.next += 1;
+        q.open.insert(id, (about, false));
+        Question { all: self, id }
+    }
+
+    fn overtake(&self, hit: impl Fn(&K) -> bool) {
+        let mut q = self.0.lock().expect("open questions");
+        for (about, overtaken) in q.open.values_mut() {
+            *overtaken |= hit(about);
+        }
+    }
+}
+
+/// One open question, until it is dropped.
+struct Question<'a, K> {
+    all: &'a Asking<K>,
+    id: u64,
+}
+
+impl<K> Question<'_, K> {
+    fn overtaken(&self) -> bool {
+        let q = self.all.0.lock().expect("open questions");
+        q.open.get(&self.id).is_none_or(|(_, overtaken)| *overtaken)
+    }
+}
+
+impl<K> Drop for Question<'_, K> {
+    fn drop(&mut self) {
+        let mut q = self.all.0.lock().expect("open questions");
+        q.open.remove(&self.id);
     }
 }
 
@@ -306,6 +406,85 @@ pub struct OrgCounters {
     /// 401s to a cached service token, answered by minting a new one and
     /// asking again (not API errors; see [`OrgAccess::send_authed`]).
     pub token_refused: AtomicU64,
+    /// Calls to the Spaces API repeated after a connect-phase error.
+    pub connect_retries: AtomicU64,
+}
+
+type NestedSets = HashMap<String, HashMap<String, HashSet<String>>>;
+type MachineUserRoles = HashMap<String, HashMap<String, BTreeMap<String, bool>>>;
+
+/// Point-in-time indexed view of cached organization access entries for one
+/// mesh map recomputation pass.
+#[derive(Default)]
+pub(crate) struct OrgSnapshot {
+    /// `machine -> owner -> { org }` for `device == ""` entries with `member`.
+    owner_members: NestedSets,
+    /// `machine -> sub -> { org -> viewer_only }` for `member && machine_in_org`.
+    roles: MachineUserRoles,
+    /// `sub -> [machine]` (each machine once per sub).
+    machines_by_sub: HashMap<String, Vec<String>>,
+    /// `sub -> device -> { org }` for entries with `device_approved`.
+    approved_devices: NestedSets,
+    /// `owner -> person_lower -> allowed`.
+    shares: HashMap<String, HashMap<String, bool>>,
+}
+
+impl OrgSnapshot {
+    pub(crate) fn org_roles(&self, sub: &str, owner: &str, machine: &str) -> Vec<(&str, bool)> {
+        let Some(orgs) = self.roles.get(machine).and_then(|by_sub| by_sub.get(sub)) else {
+            return Vec::new();
+        };
+        let Some(owner_orgs) = self
+            .owner_members
+            .get(machine)
+            .and_then(|by_owner| by_owner.get(owner))
+        else {
+            return Vec::new();
+        };
+        orgs.iter()
+            .filter(|(org, _)| owner_orgs.contains(org.as_str()))
+            .map(|(org, viewer)| (org.as_str(), *viewer))
+            .collect()
+    }
+
+    pub(crate) fn subs_for_machine(&self, machine: &str) -> impl Iterator<Item = &str> {
+        self.roles
+            .get(machine)
+            .into_iter()
+            .flat_map(|by_sub| by_sub.keys().map(String::as_str))
+    }
+
+    pub(crate) fn machines_for_sub(&self, sub: &str) -> impl Iterator<Item = &str> {
+        self.machines_by_sub
+            .get(sub)
+            .into_iter()
+            .flat_map(|machines| machines.iter().map(String::as_str))
+    }
+
+    pub(crate) fn device_approved(&self, sub: &str, orgs: &[(&str, bool)], device: &str) -> bool {
+        let Some(approved) = self
+            .approved_devices
+            .get(sub)
+            .and_then(|by_device| by_device.get(device))
+        else {
+            return false;
+        };
+        orgs.iter().any(|(org, _)| approved.contains(*org))
+    }
+
+    pub(crate) fn share_allowed(&self, owner: &str, who_keys: &[String]) -> Option<bool> {
+        let by_owner = self.shares.get(owner)?;
+        let mut seen = false;
+        for w in who_keys {
+            if let Some(&allowed) = by_owner.get(&w.to_ascii_lowercase()) {
+                if allowed {
+                    return Some(true);
+                }
+                seen = true;
+            }
+        }
+        seen.then_some(false)
+    }
 }
 
 /// The organization access path: API client plus caches.
@@ -317,9 +496,16 @@ pub struct OrgAccess {
     /// token endpoint or secret (a test API without auth).
     tokens: Option<Arc<ServiceTokens>>,
     entries: Mutex<HashMap<Key, Entry>>,
+    asking_access: Asking<Key>,
     machines: Mutex<HashMap<String, MachineList>>,
+    /// By organization.
+    asking_machines: Asking<String>,
     /// (owner, person) -> may the owner share with them.
     shares: Mutex<HashMap<(String, String), ShareEntry>>,
+    /// Of any owner: a push does not say whose answers it changes.
+    asking_shares: Asking<()>,
+    /// Told of every membership push ([`Self::memberships_changed`]).
+    membership_push: tokio::sync::Notify,
     /// One share-check in flight per owner: callers that miss together
     /// wait (bounded) for its answer or its error instead of each asking
     /// in turn.
@@ -597,8 +783,11 @@ impl OrgAccess {
 
     fn with_token_budget(config: OrgAccessConfig, budget: Duration) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .connect_timeout(Duration::from_secs(2))
+            .timeout(API_REQUEST_TIMEOUT)
+            .connect_timeout(API_CONNECT_TIMEOUT)
+            .pool_idle_timeout(API_POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(API_TCP_KEEPALIVE)
+            .tcp_nodelay(true)
             .build()
             .unwrap_or_default();
         let counters = Arc::new(OrgCounters::default());
@@ -621,8 +810,12 @@ impl OrgAccess {
             http,
             tokens,
             entries: Mutex::default(),
+            asking_access: Asking::default(),
             machines: Mutex::default(),
+            asking_machines: Asking::default(),
             shares: Mutex::default(),
+            asking_shares: Asking::default(),
+            membership_push: tokio::sync::Notify::new(),
             flights: Mutex::default(),
             logged: Mutex::default(),
             counters,
@@ -721,10 +914,19 @@ impl OrgAccess {
     /// returned as such ([`TOKEN_REFUSED`]): that is a configuration
     /// problem (client secret, `SPACES_CP_SERVICE_CLIENTS`), not something
     /// to retry.
+    ///
+    /// With `retry_connect` (idempotent GETs only) a connect-phase error
+    /// (connect timeout, connection refused, reset while connecting) is
+    /// retried up to [`API_CONNECT_RETRIES`] times after a short jittered
+    /// pause, inside [`API_CALL_BUDGET`]: one lost first packet is not a
+    /// failed call (CUA-4952). Each retry is counted and logged.
     async fn send_authed(
         &self,
+        retry_connect: bool,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, String> {
+        let started = Instant::now();
+        let mut connect_retries = 0u32;
         let mut token = self.service_token().await?;
         let mut refreshed = false;
         loop {
@@ -732,11 +934,44 @@ impl OrgAccess {
             if let Some(t) = &token {
                 req = req.bearer_auth(t);
             }
+            if retry_connect {
+                let left = API_CALL_BUDGET.saturating_sub(started.elapsed());
+                req = req.timeout(API_REQUEST_TIMEOUT.min(left));
+            }
             self.counters.api_calls.fetch_add(1, Ordering::Relaxed);
-            let r = req.send().await.map_err(|e| {
-                self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
-                format!("Spaces API: {}", error_chain(&e.without_url()))
-            })?;
+            let r = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if retry_connect && e.is_connect() && connect_retries < API_CONNECT_RETRIES {
+                        let pause = connect_retry_pause(rand::random::<f64>());
+                        if started.elapsed() + pause + API_MIN_ATTEMPT <= API_CALL_BUDGET {
+                            connect_retries += 1;
+                            self.counters
+                                .connect_retries
+                                .fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                connect_retries,
+                                pause_ms = pause.as_millis() as u64,
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                error = %error_chain(&e.without_url()),
+                                "Spaces API connect failed; retrying"
+                            );
+                            tokio::time::sleep(pause).await;
+                            continue;
+                        }
+                    }
+                    self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(format!(
+                        "Spaces API: {}{}",
+                        error_chain(&e.without_url()),
+                        if connect_retries > 0 {
+                            format!(" (after {connect_retries} connect retries)")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+            };
             if r.status() != reqwest::StatusCode::UNAUTHORIZED {
                 return Ok(r);
             }
@@ -769,7 +1004,7 @@ impl OrgAccess {
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
         let r = self
-            .send_authed(|http| {
+            .send_authed(true, |http| {
                 let req = http.get(&url);
                 match etag {
                     Some(e) => req.header(reqwest::header::IF_NONE_MATCH, e),
@@ -801,7 +1036,9 @@ impl OrgAccess {
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
-        let r = self.send_authed(|http| http.post(&url).json(body)).await?;
+        let r = self
+            .send_authed(false, |http| http.post(&url).json(body))
+            .await?;
         if !r.status().is_success() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -821,7 +1058,9 @@ impl OrgAccess {
             .as_deref()
             .ok_or_else(|| "no Spaces API configured".to_owned())?;
         let url = format!("{}{path}", base.trim_end_matches('/'));
-        let r = self.send_authed(|http| http.post(&url).json(body)).await?;
+        let r = self
+            .send_authed(false, |http| http.post(&url).json(body))
+            .await?;
         let status = r.status();
         if status.is_server_error() {
             self.counters.api_errors.fetch_add(1, Ordering::Relaxed);
@@ -857,22 +1096,81 @@ impl OrgAccess {
         owner: &str,
         who: &[String],
     ) -> Result<Result<(), ShareRefusal>, String> {
+        self.share_check_since(owner, who, None).await
+    }
+
+    /// [`Self::share_check`] for a share being made. A refusal asked for
+    /// before this call is not used: the owner may have started a team, or
+    /// its plan may have become active, since then, and the Spaces API
+    /// pushes neither. Once the share is allowed, the owner's other cached
+    /// refusals are asked for again before their next use, so the person can
+    /// open the computer under any of their names.
+    pub async fn new_share_check(
+        &self,
+        owner: &str,
+        who: &[String],
+    ) -> Result<Result<(), ShareRefusal>, String> {
+        let since = Instant::now();
+        let verdict = self.share_check_since(owner, who, Some(since)).await?;
+        if verdict.is_ok() {
+            let mut shares = self.shares.lock().expect("share entries");
+            for ((o, _), e) in shares.iter_mut() {
+                if o == owner && !e.usable(Some(since)) {
+                    e.ttl = Duration::ZERO;
+                }
+            }
+        }
+        Ok(verdict)
+    }
+
+    async fn share_check_since(
+        &self,
+        owner: &str,
+        who: &[String],
+        refusals_since: Option<Instant>,
+    ) -> Result<Result<(), ShareRefusal>, String> {
         let key = |w: &String| (owner.to_owned(), w.to_ascii_lowercase());
         let missing_now = || -> Vec<String> {
             let shares = self.shares.lock().expect("share entries");
             who.iter()
-                .filter(|w| shares.get(&key(w)).is_none_or(|e| !e.fresh()))
+                .filter(|w| {
+                    shares
+                        .get(&key(w))
+                        .is_none_or(|e| !e.usable(refusals_since))
+                })
                 .cloned()
                 .collect()
         };
+        // From the answers held; `None` when one is missing (forgotten since
+        // it was given).
+        let verdict = || {
+            let shares = self.shares.lock().expect("share entries");
+            let mut outside = Vec::new();
+            let mut no_team = false;
+            for w in who {
+                let e = shares.get(&key(w))?;
+                if !e.allowed {
+                    no_team |= e.no_team;
+                    outside.push(w.clone());
+                }
+            }
+            Some(if outside.is_empty() {
+                Ok(())
+            } else if no_team {
+                Err(ShareRefusal::NeedsTeam)
+            } else {
+                Err(ShareRefusal::OutsideTeam(outside))
+            })
+        };
         // At most a few rounds: a follower whose people the leader's call
         // did not cover leads the next one.
-        let mut settled = false;
         for _ in 0..4 {
             let missing = missing_now();
             if missing.is_empty() {
-                settled = true;
-                break;
+                match verdict() {
+                    Some(v) => return Ok(v),
+                    None => continue,
+                }
             }
             let follow = {
                 let mut flights = self.flights.lock().expect("share flights");
@@ -911,8 +1209,9 @@ impl OrgAccess {
                     flight.tx.send_replace(Some(r.clone()));
                     drop(flight);
                     if r.is_ok() {
-                        settled = true;
-                        break;
+                        if let Some(v) = verdict() {
+                            return Ok(v);
+                        }
                     }
                     r
                 }
@@ -923,30 +1222,25 @@ impl OrgAccess {
                 return Err(e);
             }
         }
-        if !settled {
-            self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
-            return Err("Spaces API: share check did not settle".into());
-        }
-        let shares = self.shares.lock().expect("share entries");
-        let outside: Vec<String> = who
-            .iter()
-            .filter(|w| !shares.get(&key(w)).is_some_and(|e| e.allowed))
-            .cloned()
-            .collect();
-        if outside.is_empty() {
-            Ok(Ok(()))
-        } else if outside
-            .iter()
-            .any(|w| shares.get(&key(w)).is_some_and(|e| e.no_team))
-        {
-            Ok(Err(ShareRefusal::NeedsTeam))
-        } else {
-            Ok(Err(ShareRefusal::OutsideTeam(outside)))
-        }
+        self.counters.fail_closed.fetch_add(1, Ordering::Relaxed);
+        Err("Spaces API: share check did not settle".into())
     }
 
-    /// One `/internal/v1/share-check` call for `missing`; caches the answers.
+    /// Asks `/internal/v1/share-check` about `missing` and caches the
+    /// answers, again when a change overtook them.
     async fn ask_share(&self, owner: &str, missing: &[String]) -> Result<(), String> {
+        for _ in 0..ASK_ROUNDS {
+            if self.ask_share_once(owner, missing).await? {
+                return Ok(());
+            }
+        }
+        Err("Spaces API: team membership kept changing during the share check".into())
+    }
+
+    /// One call; false when its answers were overtaken and not kept.
+    async fn ask_share_once(&self, owner: &str, missing: &[String]) -> Result<bool, String> {
+        let question = self.asking_shares.begin(());
+        let asked = Instant::now();
         let key = |w: &String| (owner.to_owned(), w.to_ascii_lowercase());
         let body = serde_json::json!({"owner_sub": owner, "who": missing});
         match self
@@ -967,6 +1261,9 @@ impl OrgAccess {
                     .cloned()
                     .unwrap_or_default();
                 let mut shares = self.shares.lock().expect("share entries");
+                if question.overtaken() {
+                    return Ok(false);
+                }
                 if shares.len() >= MAX_ENTRIES {
                     shares.retain(|_, e| e.fresh());
                     if shares.len() >= MAX_ENTRIES {
@@ -985,12 +1282,13 @@ impl OrgAccess {
                         ShareEntry {
                             allowed,
                             no_team: needs_team,
+                            asked,
                             at: Instant::now(),
                             ttl,
                         },
                     );
                 }
-                Ok(())
+                Ok(true)
             }
             Ok((status, _)) => Err(format!("Spaces API: HTTP {status}")),
             Err(e) => Err(e),
@@ -1023,11 +1321,15 @@ impl OrgAccess {
         let mut n = 0;
         let mut entries = self.entries.lock().expect("org entries");
         let before = entries.len();
-        entries.retain(|k, _| k.sub != sub && !machines.contains(&k.machine));
+        let of_account = |k: &Key| k.sub == sub || machines.contains(&k.machine);
+        self.asking_access.overtake(of_account);
+        entries.retain(|k, _| !of_account(k));
         n += before - entries.len();
         drop(entries);
         let mut shares = self.shares.lock().expect("share entries");
         let before = shares.len();
+        // Any of them may be asking about the account as the person.
+        self.asking_shares.overtake(|()| true);
         shares.retain(|(owner, person), _| !mine(owner) && !mine(person));
         n += before - shares.len();
         drop(shares);
@@ -1039,7 +1341,9 @@ impl OrgAccess {
             .lock()
             .expect("shadow log")
             .retain(|k, _| !k.contains(sub) && !emails.iter().any(|e| k.contains(e.as_str())));
-        for list in self.machines.lock().expect("org machines").values_mut() {
+        let mut lists = self.machines.lock().expect("org machines");
+        self.asking_machines.overtake(|_| true);
+        for list in lists.values_mut() {
             list.machines.retain(|m| !machines.contains(m));
         }
         n
@@ -1065,17 +1369,34 @@ impl OrgAccess {
             machine: machine.to_owned(),
             device: device.unwrap_or_default().to_owned(),
         };
-        if let Some(e) = self.entries.lock().expect("org entries").get(&key) {
-            if e.fresh(self.config.clock.now()) {
-                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(e.answer.clone());
+        for _ in 0..ASK_ROUNDS {
+            if let Some(answer) = self.access_once(&key, device).await? {
+                return Ok(answer);
             }
         }
+        Err("Spaces API: team membership kept changing during the access check".into())
+    }
+
+    /// One try of [`Self::access`]; `None` when a change overtook the answer,
+    /// which is then not kept.
+    async fn access_once(
+        &self,
+        key: &Key,
+        device: Option<&str>,
+    ) -> Result<Option<AccessAnswer>, String> {
+        if let Some(e) = self.entries.lock().expect("org entries").get(key) {
+            if e.fresh(self.config.clock.now()) {
+                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(e.answer.clone()));
+            }
+        }
+        let question = self.asking_access.begin(key.clone());
+        let asked = self.config.clock.now();
         let query = {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
-            q.append_pair("sub", sub)
-                .append_pair("org", org)
-                .append_pair("machine", machine);
+            q.append_pair("sub", &key.sub)
+                .append_pair("org", &key.org)
+                .append_pair("machine", &key.machine);
             if let Some(d) = device {
                 q.append_pair("device", d);
             }
@@ -1090,8 +1411,8 @@ impl OrgAccess {
                 // The API could not be reached (network, timeout, 5xx): the
                 // last "allowed" holds for the stale window; anything else
                 // fails closed.
-                return match self.stale_allowed(&key, &e) {
-                    Some(a) => Ok(a),
+                return match self.stale_allowed(key, &e) {
+                    Some(a) => Ok(Some(a)),
                     None => Err(e),
                 };
             }
@@ -1104,7 +1425,7 @@ impl OrgAccess {
                 .map_err(|e| format!("Spaces API access answer: {}", e.without_url()))?
         } else {
             // An unexpected 4xx is not an outage and not a yes: fail closed.
-            self.entries.lock().expect("org entries").remove(&key);
+            self.entries.lock().expect("org entries").remove(key);
             return Err(format!("Spaces API: HTTP {}", r.status()));
         };
         let ttl = answer
@@ -1113,6 +1434,9 @@ impl OrgAccess {
             .unwrap_or(self.ttl())
             .min(self.ttl());
         let mut entries = self.entries.lock().expect("org entries");
+        if question.overtaken() {
+            return Ok(None);
+        }
         if entries.len() >= MAX_ENTRIES {
             let now = self.config.clock.now();
             let window = self.stale_window();
@@ -1121,15 +1445,32 @@ impl OrgAccess {
                 entries.clear();
             }
         }
+        // Only the device's approval is about the device: older answers from
+        // the person's other devices take the rest, so a removal or a lower
+        // role holds for them too.
+        for (k, e) in entries.iter_mut() {
+            if k.sub == key.sub
+                && k.org == key.org
+                && k.machine == key.machine
+                && k.device != key.device
+                && e.at <= asked
+            {
+                e.answer = AccessAnswer {
+                    device_approved: e.answer.device_approved && answer.member,
+                    ttl: e.answer.ttl,
+                    ..answer.clone()
+                };
+            }
+        }
         entries.insert(
-            key,
+            key.clone(),
             Entry {
                 answer: answer.clone(),
                 at: self.config.clock.now(),
                 ttl,
             },
         );
-        Ok(answer)
+        Ok(Some(answer))
     }
 
     /// What the organization path says about `sub` (in `orgs`) opening
@@ -1244,9 +1585,124 @@ impl OrgAccess {
         })
     }
 
+    /// Indexed snapshot of the cached organization access and share tables for
+    /// one mesh map recomputation pass (at most one lock per table, avoiding
+    /// per-pair scans during [`crate::mesh`]).
+    pub(crate) fn mesh_snapshot(
+        &self,
+        include_orgs: bool,
+        include_shares: bool,
+        has_machine: impl Fn(&str) -> bool,
+        has_user: impl Fn(&str) -> bool,
+    ) -> OrgSnapshot {
+        let mut snap = OrgSnapshot::default();
+        if include_orgs {
+            let entries = self.entries.lock().expect("org entries");
+            for (k, e) in entries.iter() {
+                if e.answer.member && k.device.is_empty() && has_machine(&k.machine) {
+                    snap.owner_members
+                        .entry(k.machine.clone())
+                        .or_default()
+                        .entry(k.sub.clone())
+                        .or_default()
+                        .insert(k.org.clone());
+                }
+                if e.answer.member
+                    && e.answer.machine_in_org
+                    && has_machine(&k.machine)
+                    && has_user(&k.sub)
+                {
+                    snap.roles
+                        .entry(k.machine.clone())
+                        .or_default()
+                        .entry(k.sub.clone())
+                        .or_default()
+                        .insert(k.org.clone(), e.answer.viewer_only());
+                }
+                if e.answer.device_approved && has_user(&k.sub) {
+                    snap.approved_devices
+                        .entry(k.sub.clone())
+                        .or_default()
+                        .entry(k.device.clone())
+                        .or_default()
+                        .insert(k.org.clone());
+                }
+            }
+            drop(entries);
+            for (machine, by_sub) in &snap.roles {
+                for sub in by_sub.keys() {
+                    snap.machines_by_sub
+                        .entry(sub.clone())
+                        .or_default()
+                        .push(machine.clone());
+                }
+            }
+        }
+        if include_shares {
+            let shares = self.shares.lock().expect("share entries");
+            for ((owner, person), e) in shares.iter() {
+                snap.shares
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(person.clone(), e.allowed);
+            }
+        }
+        snap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_cached_for_test(
+        &self,
+        sub: &str,
+        org: &str,
+        machine: &str,
+        device: &str,
+        answer: AccessAnswer,
+    ) {
+        self.entries.lock().expect("org entries").insert(
+            Key {
+                sub: sub.to_owned(),
+                org: org.to_owned(),
+                machine: machine.to_owned(),
+                device: device.to_owned(),
+            },
+            Entry {
+                answer,
+                at: self.config.clock.now(),
+                ttl: self.ttl(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_share_for_test(&self, owner: &str, person: &str, allowed: bool) {
+        self.shares.lock().expect("share entries").insert(
+            (owner.to_owned(), person.to_ascii_lowercase()),
+            ShareEntry {
+                allowed,
+                no_team: false,
+                asked: Instant::now(),
+                at: Instant::now(),
+                ttl: self.ttl(),
+            },
+        );
+    }
+
     /// The machines of organization `org` (ETag-revalidated once the
     /// cached list is older than the TTL).
     pub async fn org_machines(&self, org: &str) -> Result<Vec<String>, String> {
+        for _ in 0..ASK_ROUNDS {
+            if let Some(machines) = self.org_machines_once(org).await? {
+                return Ok(machines);
+            }
+        }
+        Err("Spaces API: the team kept changing while its computers were listed".into())
+    }
+
+    /// One try of [`Self::org_machines`]; `None` when a change overtook the
+    /// answer, which is then not kept.
+    async fn org_machines_once(&self, org: &str) -> Result<Option<Vec<String>>, String> {
+        let question = self.asking_machines.begin(org.to_owned());
         let cached = self
             .machines
             .lock()
@@ -1256,7 +1712,7 @@ impl OrgAccess {
         if let Some(c) = &cached {
             if self.config.clock.now().saturating_duration_since(c.at) < self.ttl() {
                 self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(c.machines.clone());
+                return Ok(Some(c.machines.clone()));
             }
         }
         let path = format!(
@@ -1269,11 +1725,11 @@ impl OrgAccess {
         {
             Ok(r) => r,
             Err(e) => {
-                if let Some(c) = &cached {
+                if let Some(c) = cached.as_ref().filter(|_| !question.overtaken()) {
                     let age = self.config.clock.now().saturating_duration_since(c.at);
                     if age < self.stale_window() {
                         self.note_stale("org_machines", org, age, &e);
-                        return Ok(c.machines.clone());
+                        return Ok(Some(c.machines.clone()));
                     }
                 }
                 self.machines.lock().expect("org machines").remove(org);
@@ -1299,7 +1755,11 @@ impl OrgAccess {
         } else {
             return Err(format!("Spaces API: HTTP {status}"));
         };
-        self.machines.lock().expect("org machines").insert(
+        let mut lists = self.machines.lock().expect("org machines");
+        if question.overtaken() {
+            return Ok(None);
+        }
+        lists.insert(
             org.to_owned(),
             MachineList {
                 machines: machines.clone(),
@@ -1307,27 +1767,50 @@ impl OrgAccess {
                 at: self.config.clock.now(),
             },
         );
-        Ok(machines)
+        Ok(Some(machines))
+    }
+
+    /// Returns after the next membership push, or at once when one came in
+    /// since the last call returned.
+    pub(crate) async fn memberships_changed(&self) {
+        self.membership_push.notified().await;
     }
 
     /// A membership push: drops what is cached for `sub` in `org` (every
-    /// member when `sub` is `None`) and that org's machine list. Returns the
-    /// machines whose sessions must be re-checked.
+    /// member when `sub` is `None`) and that org's machine list. Every share
+    /// answer is asked for again before its next use: the push names neither
+    /// the owners concerned nor the person's emails. Until then it stands for
+    /// the synchronous re-checks, which leave access as it is without one.
+    /// Returns the machines whose sessions must be re-checked.
     pub fn membership_changed(&self, org: &str, sub: Option<&str>) -> Vec<String> {
         self.counters
             .membership_pushes
             .fetch_add(1, Ordering::Relaxed);
         let mut machines: BTreeSet<String> = BTreeSet::new();
-        self.entries.lock().expect("org entries").retain(|k, _| {
-            let hit = k.org == org && sub.is_none_or(|s| k.sub == s);
+        let changed = |k: &Key| k.org == org && sub.is_none_or(|s| k.sub == s);
+        let mut entries = self.entries.lock().expect("org entries");
+        self.asking_access.overtake(changed);
+        entries.retain(|k, _| {
+            let hit = changed(k);
             if hit {
                 machines.insert(k.machine.clone());
             }
             !hit
         });
-        if let Some(list) = self.machines.lock().expect("org machines").remove(org) {
+        drop(entries);
+        let mut lists = self.machines.lock().expect("org machines");
+        self.asking_machines.overtake(|o| o == org);
+        if let Some(list) = lists.remove(org) {
             machines.extend(list.machines);
         }
+        drop(lists);
+        let mut shares = self.shares.lock().expect("share entries");
+        self.asking_shares.overtake(|()| true);
+        for e in shares.values_mut() {
+            e.ttl = Duration::ZERO;
+        }
+        drop(shares);
+        self.membership_push.notify_one();
         machines.into_iter().collect()
     }
 
@@ -1389,7 +1872,8 @@ impl OrgAccess {
              # TYPE cua_relay_org_membership_pushes_total counter\ncua_relay_org_membership_pushes_total {}\n\
              # TYPE cua_relay_org_service_token_fetches_total counter\ncua_relay_org_service_token_fetches_total {}\n\
              # TYPE cua_relay_org_service_token_errors_total counter\ncua_relay_org_service_token_errors_total {}\n\
-             # TYPE cua_relay_org_service_token_refused_total counter\ncua_relay_org_service_token_refused_total {}\n",
+             # TYPE cua_relay_org_service_token_refused_total counter\ncua_relay_org_service_token_refused_total {}\n\
+             # TYPE cua_relay_org_api_connect_retries_total counter\ncua_relay_org_api_connect_retries_total {}\n",
             self.config.source.as_str(),
             get(&c.api_calls),
             get(&c.api_errors),
@@ -1402,6 +1886,7 @@ impl OrgAccess {
             get(&c.token_fetches),
             get(&c.token_errors),
             get(&c.token_refused),
+            get(&c.connect_retries),
         )
     }
 }
@@ -1751,6 +2236,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_for_one_device_updates_the_persons_other_devices() {
+        let (url, mode, members) = fake_api().await;
+        members.lock().unwrap().extend(["ada".into(), "bob".into()]);
+        let o = org_for(&url, 20, 60_000);
+        o.access("ada", "o1", "m1", None).await.unwrap();
+        assert!(
+            o.access("bob", "o1", "m1", Some("d1"))
+                .await
+                .unwrap()
+                .device_approved
+        );
+        assert_eq!(o.cached_orgs("bob", "ada", "m1"), vec!["o1"]);
+        // Removed from the team, which his other device learns first.
+        members.lock().unwrap().retain(|m| m != "bob");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let d2 = o.access("bob", "o1", "m1", Some("d2")).await.unwrap();
+        assert!(!d2.member);
+        assert!(o.cached_orgs("bob", "ada", "m1").is_empty());
+        assert!(!o.cached_device_approved("bob", &["o1".into()], "d1"));
+        // An outage does not bring the first device's old "yes" back.
+        *mode.lock().unwrap() = Some(503);
+        assert!(o.access("bob", "o1", "m1", Some("d1")).await.is_err());
+        assert_eq!(stale(&o), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lower_machine_role_holds_for_the_persons_other_devices() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let app = axum::Router::new().fallback(move || {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                axum::Json(serde_json::json!({
+                    "member": true, "machine_in_org": true, "device_approved": first,
+                    "machine_role": if first { "editor" } else { "viewer" },
+                }))
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let o = org_for(&url, 60_000, 60_000);
+        for device in ["d1", "d2"] {
+            o.access("bob", "o1", "m1", Some(device)).await.unwrap();
+        }
+        // The first device's answer is still fresh, so it is not asked again.
+        let d1 = o.access("bob", "o1", "m1", Some("d1")).await.unwrap();
+        assert!(d1.viewer_only());
+        assert!(d1.device_approved, "its approval is its own");
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// A Spaces API that says yes to the first question on each route, but
+    /// only once `answer` is notified, and no to later ones. `asked` is
+    /// notified when the first question arrives.
+    async fn slow_yes_then_no() -> (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let (asked, answer): (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) =
+            Default::default();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (a, b) = (asked.clone(), answer.clone());
+        let app = axum::Router::new().fallback(move || {
+            let (asked, answer, calls) = (a.clone(), b.clone(), calls.clone());
+            async move {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    asked.notify_one();
+                    answer.notified().await;
+                }
+                axum::Json(serde_json::json!({
+                    "member": first, "machine_in_org": first, "device_approved": first,
+                    "machines": if first { vec!["m1"] } else { vec![] },
+                    "can_share": true,
+                    "results": [{"who": "bob@team.test", "allowed": first}],
+                }))
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (url, asked, answer)
+    }
+
+    #[tokio::test]
+    async fn an_answer_a_membership_push_overtook_is_not_kept() {
+        // Access.
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let (got, ()) = tokio::join!(o.access("bob", "o1", "m1", None), async {
+            asked.notified().await;
+            o.membership_changed("o1", Some("bob"));
+            answer.notify_one();
+        });
+        assert!(!got.unwrap().member, "the yes predates the push");
+        assert!(!o.access("bob", "o1", "m1", None).await.unwrap().member);
+
+        // An organization's computers.
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let (got, ()) = tokio::join!(o.org_machines("o1"), async {
+            asked.notified().await;
+            o.membership_changed("o1", None);
+            answer.notify_one();
+        });
+        assert!(got.unwrap().is_empty());
+
+        // A direct share.
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let bob = ["bob@team.test".to_owned()];
+        let (got, ()) = tokio::join!(o.share_check("ada", &bob), async {
+            asked.notified().await;
+            o.membership_changed("o1", Some("bob"));
+            answer.notify_one();
+        });
+        assert_eq!(
+            got.unwrap(),
+            Err(ShareRefusal::OutsideTeam(bob.to_vec())),
+            "the yes predates the push"
+        );
+        assert_eq!(o.cached_share_allowed("ada", &bob), Some(false));
+    }
+
+    /// A question sent before a share was made may have been answered before
+    /// the owner's team existed: its refusal does not decide the share.
+    #[tokio::test]
+    async fn a_new_share_does_not_use_a_refusal_asked_for_before_it() {
+        let (asked, answer): (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) =
+            Default::default();
+        let calls = Arc::new(AtomicU64::new(0));
+        let (a, b, c) = (asked.clone(), answer.clone(), calls.clone());
+        let app = axum::Router::new().fallback(move || {
+            let (asked, answer, calls) = (a.clone(), b.clone(), c.clone());
+            async move {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    asked.notify_one();
+                    answer.notified().await;
+                }
+                axum::Json(serde_json::json!({
+                    "can_share": !first,
+                    "results": [{"who": "bob@team.test", "allowed": !first}],
+                }))
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let o = org_for(&url, 60_000, 60_000);
+        let bob = ["bob@team.test".to_owned()];
+        let (open, share, ()) = tokio::join!(
+            o.share_check("ada", &bob),
+            async {
+                asked.notified().await;
+                o.new_share_check("ada", &bob).await
+            },
+            async {
+                // The new share is waiting for the open question by now.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                answer.notify_one();
+            }
+        );
+        assert_eq!(open.unwrap(), Err(ShareRefusal::NeedsTeam));
+        assert_eq!(share.unwrap(), Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The yes is cached for both kinds of question.
+        assert_eq!(o.share_check("ada", &bob).await.unwrap(), Ok(()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_push_about_someone_else_leaves_an_answer_alone() {
+        let (url, asked, answer) = slow_yes_then_no().await;
+        let o = org_for(&url, 60_000, 60_000);
+        let (got, ()) = tokio::join!(o.access("bob", "o1", "m1", None), async {
+            asked.notified().await;
+            o.membership_changed("o1", Some("eve"));
+            o.membership_changed("o2", None);
+            answer.notify_one();
+        });
+        assert!(got.unwrap().member);
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn new_user_during_the_outage_denies() {
         let (url, mode, members) = fake_api().await;
         members.lock().unwrap().push("ada".into());
@@ -1764,6 +2432,91 @@ mod tests {
     }
 
     #[allow(dead_code)]
+    fn retries(o: &OrgAccess) -> u64 {
+        o.counters.connect_retries.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn connect_retry_pause_is_100_to_300_ms() {
+        assert_eq!(connect_retry_pause(0.0), Duration::from_millis(100));
+        assert_eq!(connect_retry_pause(1.0), Duration::from_millis(300));
+        assert_eq!(connect_retry_pause(7.0), Duration::from_millis(300));
+    }
+
+    /// The first connect is refused (nothing listens), the API comes up
+    /// only once that failure has been counted as a retry: the call
+    /// succeeds and the retry is counted. The API is started by the retry
+    /// itself, not by a timer, so the test does not depend on how long the
+    /// OS takes to refuse a connection (Windows retries the SYN for about
+    /// 2 s before reporting "refused"; Linux and macOS refuse at once).
+    #[tokio::test]
+    async fn connect_error_then_success_is_retried() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let o = Arc::new(org_for(&format!("http://{addr}"), 30, 60_000));
+        let watcher = o.clone();
+        tokio::spawn(async move {
+            while retries(&watcher) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let l = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let app = axum::Router::new().route(
+                "/internal/v1/access",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "member": true, "machine_in_org": true, "device_approved": true
+                    }))
+                }),
+            );
+            axum::serve(l, app).await.unwrap();
+        });
+        let a = o.access("ada", "o1", "m1", None).await.unwrap();
+        assert!(a.member);
+        assert!(retries(&o) >= 1 && retries(&o) <= API_CONNECT_RETRIES as u64);
+        assert_eq!(o.counters.api_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(stale(&o), 0);
+        assert!(o.metrics().contains(&format!(
+            "cua_relay_org_api_connect_retries_total {}",
+            retries(&o)
+        )));
+    }
+
+    /// An API that never accepts a connection: two extra attempts, then one
+    /// error, within the call budget.
+    #[tokio::test]
+    async fn persistent_connect_failure_is_two_retries_then_one_error() {
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let o = org_for(&dead, 30, 60_000);
+        let started = Instant::now();
+        let err = o.get("/internal/v1/access", None).await.unwrap_err();
+        assert!(started.elapsed() < API_CALL_BUDGET);
+        assert!(err.starts_with("Spaces API:"), "{err}");
+        assert!(err.contains("after 2 connect retries"), "{err}");
+        assert_eq!(retries(&o), 2);
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(o.counters.api_errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// POSTs are not idempotent: never retried.
+    #[tokio::test]
+    async fn posts_are_not_retried_on_connect_errors() {
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let o = org_for(&dead, 30, 60_000);
+        assert!(o
+            .post_json_reply("/internal/v1/share-check", &serde_json::json!({}))
+            .await
+            .is_err());
+        assert_eq!(retries(&o), 0);
+        assert_eq!(o.counters.api_calls.load(Ordering::Relaxed), 1);
+    }
+
     fn _send_check(o: &'static OrgAccess) {
         fn is_send<T: Send>(_: T) {}
         is_send(o.decide("a", "o", &[], "m", None, true));
@@ -1851,7 +2604,8 @@ mod token_refresh_tests {
         let tokens = org.tokens.as_ref().unwrap();
         let mut s = tokens.state.lock().unwrap();
         let c = s.current.as_mut().unwrap();
-        let past = Instant::now() - Duration::from_secs(1);
+        let past = Instant::now().checked_sub(Duration::from_secs(1));
+        let past = past.expect("the clock is old enough");
         c.refresh_at = past;
         if expired {
             c.expires_at = past;

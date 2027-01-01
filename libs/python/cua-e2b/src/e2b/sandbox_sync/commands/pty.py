@@ -8,7 +8,7 @@ from e2b.exceptions import InvalidArgumentException
 from e2b.sandbox.commands.command_handle import PtySize
 from e2b.sandbox_async.commands.command_handle import AsyncCommandHandle
 from e2b.sandbox_async.commands.pty import Pty as AsyncPty
-from e2b.sandbox_sync._loop import Loop, proxy
+from e2b.sandbox_sync._loop import Loop, proxy, send_chunks
 from e2b.sandbox_sync.commands.command_handle import CommandHandle
 
 STREAM_INPUT_TIMEOUT = 60.0
@@ -95,13 +95,7 @@ class Pty:
                 "chunk; wrap it in a list, e.g. `stream_input(pid, [data])`."
             )
 
-        async def send():
-            handle = self._p.stream_input(pid, timeout=timeout)
-            for chunk in data:
-                await handle.send(chunk)
-            await handle.close()
-
-        Loop.run(send())
+        send_chunks(lambda: self._p.stream_input(pid, timeout=timeout), data)
 
 
 __all__ = ["Pty"]

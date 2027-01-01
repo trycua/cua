@@ -18,91 +18,53 @@ use crate::util::{hint_line, line};
 /// end without asking anything but what only a person knows.
 const CONNECT_HELP: &str = "\
 How it ends (every run, also with --json):
-  status   connected | needs-trust | checking | waiting-for-approval | failed
-  next     run: the exact command to run next, or
-           open: a page a person opens (paste: what they paste there)
+  status   connected | failed
+  next     run: the exact command to run next, when one applies
            why: what it is for, in plain words
   verify   the command that confirms it: cua cloud status <cloud>
   checks   what the check found
-Exit code: 0 connected, 10 the next step is yours (run it), 11 it waits on a
-person (send them `next`), 1 error.
+Exit code: 0 connected, 10 failed with a next command in `next.run`, 1 error.
 
-AWS without a stored key (for agents: follow `next` until connected):
-  1. Ask the person for a monthly budget (US dollars), the region and the
-     largest machine, then run:
-       cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16
-  2. status needs-trust: send the person `next.open` (AWS CloudShell, or the
-     CloudFormation quick-create link) and `next.paste`. It creates one
-     stack, cua-spaces: an OIDC provider and the cua-spaces role, scoped to
-     what Cua tags cua-managed=true. No keys. Ask them for the 12-digit AWS
-     account id when it shows CREATE_COMPLETE.
-  3. Run `next.run` (the same command with --account-id <ID> --check). It
-     gets a check token, exchanges it with AWS STS and dry-runs a machine.
-     Nothing is created.
-  4. status connected: done. status waiting-for-approval: an agent made the
-     link (or raised a limit), so a person approves it in the Cua Spaces
-     app; then `cua cloud status aws` says connected.
+Cua's hosted OIDC issuer (--oidc) and synced sealed tokens (--sealed) have been
+retired. Connect clouds using local credentials on this device:
+
+AWS (local AWS CLI sign-in, ~/.aws profile, SSO or assumed role):
+  cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16
   Verify: cua cloud status aws
 
-Hetzner and Modal: the API token is sealed to your devices (only devices of
-your account open it; Cua's servers keep ciphertext). Ask the person for a
-budget and the token (Hetzner: Read & Write, Cloud Console, Security, API
-tokens; Modal: `modal token new`, given as <token id>:<token secret>), then:
-  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
-  It seals by default on a device with the account's pool keys when a
-  budget is given; --sealed insists on it, --no-sealed keeps the token on
-  this device only (as before). --sealed without a token seals the one this
-  device already has.
-  Verify: cua cloud status hetzner (its line says which devices can open it)
-
-Google Cloud without a stored key:
-  1. cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200 --max-size 4x16
-  2. status needs-trust: a person opens `next.open` (Google Cloud Shell with
-     Cua's trust script) and pastes `next.paste`: it creates the workload
-     identity pool cua, its provider, the role cuaSpaces and one binding. No
-     keys, no service accounts. It prints the project number. An agent on a
-     machine signed in to gcloud gets `next.run` instead (the same script).
-  3. Run `next.run` (with --project-number <N> --check): Google's STS
-     exchanges a check token and the role's permissions are checked.
+Google Cloud (local gcloud CLI sign-in, `gcloud auth login`):
+  cua cloud connect gcp --project my-project --region us-central1 --budget 200 --max-size 4x16
   Verify: cua cloud status gcp
 
-Azure (always without a stored key):
-  1. cua cloud connect azure --region westus2 --budget 200 --max-size 4x16
-  2. status needs-trust: a person opens `next.open` (Deploy to Azure) and
-     deploys into resource group cua-spaces: the cua-spaces managed identity
-     trusting Cua's tokens, with Virtual Machine Contributor and Network
-     Contributor on that group only. No keys. Ask for the outputs
-     subscriptionId, tenantId and clientId. An agent on a machine signed in
-     to the az CLI gets `next.run` instead.
-  3. Run `next.run` (with --subscription --tenant --client-id --check):
-     Microsoft Entra exchanges a check token, the resource group is read
-     and a machine is validated.
-  Verify: cua cloud status azure
+Hetzner (Read & Write project API token, Cloud Console -> Security -> API tokens):
+  Pass the token on stdin (--token-stdin), via HCLOUD_TOKEN, or from the hcloud
+  CLI context. It is checked first and saved in this device's Cua credential store.
+  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
+  Verify: cua cloud status hetzner
 
-Other clouds use their own CLI sign-in on this device.
-`cua cloud trust <cloud>` prints the trust setup file (aws, gcp, azure).
+Modal (local ~/.modal.toml sign-in from `modal token new`):
+  Do not pass --token-stdin for Modal.
+  cua cloud connect modal --budget 50
+  Verify: cua cloud status modal
+
+Azure: currently unavailable (hosted OIDC was retired and Azure CLI sign-in is
+not supported yet).
+
+Re-running `cua cloud connect <cloud>` replaces a stale retired OIDC/sealed link
+and preserves any existing --budget and --max-size you omit. --no-sealed is kept
+as a compatibility flag (local storage is now the default).
 Docs for agents: https://cua.ai/docs/spaces/guides/connect-a-cloud
 
 Examples:
-  # AWS without a stored key: start, then check with the account id
-  cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16
-  cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16 --account-id 123456789012 --check
-  # Google Cloud without a stored key: start, then check with the project number
-  cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200
-  cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200 --project-number 123456789012 --check
-  # Azure: start, then check with the template's outputs
-  cua cloud connect azure --region westus2 --budget 200 --max-size 4x16
-  cua cloud connect azure --region westus2 --budget 200 --subscription 00000000-0000-0000-0000-000000000000 --tenant 11111111-1111-1111-1111-111111111111 --client-id 22222222-2222-2222-2222-222222222222 --check
-  # The cloud CLI's sign-in on this device, with the same limits
+  # AWS: local AWS CLI sign-in (~/.aws)
+  cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16
   cua cloud connect aws --profile sandbox --region us-west-2 --budget 50 --default
-  cua cloud connect gcp --project my-project --region us-central1
-  cua cloud connect modal --environment spaces
-  # Hetzner: the project's API token on standard input, sealed to your devices
+  # Google Cloud: local gcloud CLI sign-in
+  cua cloud connect gcp --project my-project --region us-central1 --budget 200 --max-size 4x16
+  # Hetzner: Read & Write project API token on stdin, stored locally
   cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
-  # Modal: <token id>:<token secret> on standard input, sealed to your devices
-  cua cloud connect modal --token-stdin --budget 50
-  # Seal the Hetzner token this device already has
-  cua cloud connect hetzner --sealed --budget 50
+  # Modal: local ~/.modal.toml sign-in
+  cua cloud connect modal --environment spaces --budget 50
   # Spaces there delete themselves after 4 hours (default 8; 0: never)
   cua cloud connect aws --ttl-hours 4";
 
@@ -127,23 +89,38 @@ pub struct TargetArgs {
     /// Modal environment (default: the profile's).
     #[arg(long)]
     pub environment: Option<String>,
-    /// Hetzner or Modal: read the API token from stdin (Hetzner: a Read &
-    /// Write project token, otherwise `HCLOUD_TOKEN`, the saved token or the
-    /// hcloud CLI's context; Modal: `<token id>:<token secret>`). Once the
-    /// checks pass it is sealed to your devices, or with --no-sealed saved
-    /// in this device's Cua credential store (Hetzner).
+    /// Hetzner: read a Read & Write project API token from stdin (otherwise
+    /// `HCLOUD_TOKEN`, the saved token or the hcloud CLI's context). Saved in
+    /// this device's Cua credential store once the checks pass.
     #[arg(long)]
     pub token_stdin: bool,
 }
 
 impl TargetArgs {
-    fn target(&self) -> CloudTarget {
-        let token = self
-            .token_stdin
-            .then(|| std::io::read_to_string(std::io::stdin()).unwrap_or_default())
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-        CloudTarget {
+    fn target(&self) -> Result<CloudTarget, CuaError> {
+        self.target_with(|| crate::providers::read_secret("API token: "))
+    }
+
+    /// [`TargetArgs::target`] with `stdin` for `--token-stdin`. A token asked
+    /// for there and missing is an error: going on without it would use
+    /// another token (`HCLOUD_TOKEN`, the saved one), perhaps of another
+    /// account.
+    fn target_with(
+        &self,
+        stdin: impl FnOnce() -> Result<String, CuaError>,
+    ) -> Result<CloudTarget, CuaError> {
+        let token = if self.token_stdin {
+            let token = stdin()?.trim().to_string();
+            if token.is_empty() {
+                return Err(CuaError::InvalidArgument(
+                    "--token-stdin: no API token on stdin".into(),
+                ));
+            }
+            Some(token)
+        } else {
+            None
+        };
+        Ok(CloudTarget {
             token,
             provider: self.provider.trim().to_ascii_lowercase(),
             profile: self.profile.clone(),
@@ -151,7 +128,7 @@ impl TargetArgs {
             zone: self.zone.clone(),
             project: self.project.clone(),
             environment: self.environment.clone(),
-        }
+        })
     }
 }
 
@@ -172,12 +149,10 @@ pub enum CloudCmd {
     },
     /// Connect a cloud account Spaces can be created in. Never prompts and
     /// is safe to run again: every run ends with a status, the next step and
-    /// the command that verifies it. With --oidc, AWS and Google Cloud are
-    /// linked without any key: Cua signs short-lived tokens that your
-    /// account trusts. Azure is always linked that way. Without it, the
-    /// cloud's own CLI sign-in on this device is used (Cua stores only the
-    /// profile, region, project or environment names; Hetzner's API token
-    /// goes to the Cua credential store).
+    /// the command that verifies it. Uses the cloud's own local CLI sign-in on
+    /// this device (Cua stores only the profile, region, project or
+    /// environment names; Hetzner's API token goes to the Cua credential
+    /// store).
     #[command(after_help = CONNECT_HELP)]
     Connect {
         #[command(flatten)]
@@ -190,22 +165,21 @@ pub enum CloudCmd {
         /// down then and `cua cloud sweep --delete` removes it).
         #[arg(long)]
         ttl_hours: Option<u32>,
-        /// Link without a stored key: Cua's issuer signs 15-minute tokens
-        /// your account trusts (AWS, Google Cloud; Azure always).
+        /// Retired: Cua's hosted OIDC issuer has been retired; use local CLI
+        /// credentials instead.
         #[arg(long, conflicts_with_all = ["sealed", "no_sealed"])]
         oidc: bool,
-        /// Hetzner, Modal: seal the API token to your devices (the token
-        /// given on stdin, else the one this device has). The default when
-        /// this device has the account's pool keys and a budget is given.
+        /// Retired: synced sealed tokens have been retired; use local
+        /// credentials instead.
         #[arg(long, conflicts_with = "no_sealed")]
         sealed: bool,
-        /// Hetzner: keep the API token on this device only (in the Cua
-        /// credential store), as before sealing.
+        /// Keep the token on this device only (now the default; kept for
+        /// compatibility).
         #[arg(long)]
         no_sealed: bool,
         /// The most Cua may spend there per calendar month, in US dollars.
         /// New machines are refused once it is reached; stopping and
-        /// deleting always works. Needed with --oidc.
+        /// deleting always works.
         #[arg(long, value_name = "USD")]
         budget: Option<f64>,
         /// The largest machine Cua may create there: vCPUs x GB, for
@@ -358,7 +332,8 @@ pub enum CloudCmd {
     #[command(after_help = "Examples:
   cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6
   cua cloud add aws --list
-  cua cloud add aws --down")]
+  cua cloud add aws --down --name aws-1
+  cua cloud add aws --down --all")]
     Add {
         #[command(subcommand)]
         cloud: AddCloud,
@@ -380,7 +355,8 @@ pub enum CloudCmd {
     Hosts(HostsCmd),
     /// The elastic pool's budget: a $/hour cap, a monthly cap, the
     /// autoscale switch. Without flags, shows them and what the clouds cost
-    /// now.
+    /// now. Only a person can change them: in an agent's shell it only shows
+    /// them.
     #[command(after_help = "Examples:
   cua cloud budget
   cua cloud budget --max-per-hour 2 --monthly 40
@@ -466,7 +442,7 @@ pub struct PlanArgs {
     /// Only your own devices.
     #[arg(long)]
     pub devices_only: bool,
-    /// A $/hour cap for this plan.
+    /// A $/hour cap for this plan, below the budget's.
     #[arg(long = "max-per-hour")]
     pub max_usd_per_hour: Option<f64>,
     /// Add the machines the plan needs.
@@ -555,7 +531,8 @@ pub enum AddCloud {
   cua cloud add aws --count 2 --type c7i.large
   cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml
   cua cloud add aws --list
-  cua cloud add aws --down")]
+  cua cloud add aws --down --name aws-1
+  cua cloud add aws --down --all")]
     Aws(crate::onboard::AwsArgs),
 }
 
@@ -629,7 +606,6 @@ pub async fn run(
             resource_group,
             check,
         } => {
-            let t = target.target();
             let options = cua_sdk::CloudConnectOptions {
                 auth: if oidc {
                     Some("oidc".to_string())
@@ -653,10 +629,15 @@ pub async fn run(
                 check,
                 agent: cua_sandbox_core::byoc::caller_agent(),
             };
-            let provider = t.provider.clone();
-            let result = spaces
-                .cloud_connect(t, make_default, ttl_hours, Some(options))
-                .await;
+            let provider = target.provider.trim().to_ascii_lowercase();
+            let result = match target.target() {
+                Ok(t) => {
+                    spaces
+                        .cloud_connect(t, make_default, ttl_hours, Some(options))
+                        .await
+                }
+                Err(e) => Err(e),
+            };
             link_event(
                 "connect",
                 &provider,
@@ -692,7 +673,7 @@ pub async fn run(
             return Ok(code);
         }
         CloudCmd::Test { target } => {
-            let r = spaces.cloud_test(target.target()).await?;
+            let r = spaces.cloud_test(target.target()?).await?;
             if json {
                 json_line(
                     out,
@@ -862,41 +843,7 @@ pub async fn run(
             let r = spaces
                 .cloud_sweep(provider.map(|p| p.to_ascii_lowercase()), !delete, all)
                 .await?;
-            if json {
-                json_line(
-                    out,
-                    serde_json::json!({
-                        "dry_run": r.dry_run,
-                        "resources": r.resources.iter().map(|i| {
-                            let mut v = resource_json(&i.resource);
-                            v["action"] = i.action.clone().into();
-                            v["reason"] = i.reason.clone().into();
-                            v
-                        }).collect::<Vec<_>>(),
-                    }),
-                );
-                return Ok(0);
-            }
-            if r.resources.is_empty() {
-                line(out, "Nothing to clean up.");
-            }
-            for i in &r.resources {
-                line(
-                    out,
-                    format!(
-                        "{:<8} {}  ({})",
-                        i.action,
-                        resource_line(&i.resource).trim_start(),
-                        i.reason
-                    ),
-                );
-            }
-            if r.dry_run && r.resources.iter().any(|i| i.action == "delete") {
-                line(out, "Dry run: add --delete to delete these.");
-            }
-            if r.resources.iter().any(|i| i.action == "failed") {
-                return Ok(1);
-            }
+            return Ok(print_sweep(out, &r, json));
         }
         CloudCmd::Plan(a) => {
             let p = spaces
@@ -1091,6 +1038,45 @@ pub async fn run(
         }
     }
     Ok(0)
+}
+
+/// Prints a sweep and returns its exit code, the same with `--json`: 1 when
+/// something it was to delete is still there (and may still cost money).
+fn print_sweep(out: &mut dyn Write, r: &cua_sdk::CloudSweepReport, json: bool) -> i32 {
+    let code = i32::from(r.resources.iter().any(|i| i.action == "failed"));
+    if json {
+        json_line(
+            out,
+            serde_json::json!({
+                "dry_run": r.dry_run,
+                "resources": r.resources.iter().map(|i| {
+                    let mut v = resource_json(&i.resource);
+                    v["action"] = i.action.clone().into();
+                    v["reason"] = i.reason.clone().into();
+                    v
+                }).collect::<Vec<_>>(),
+            }),
+        );
+        return code;
+    }
+    if r.resources.is_empty() {
+        line(out, "Nothing to clean up.");
+    }
+    for i in &r.resources {
+        line(
+            out,
+            format!(
+                "{:<8} {}  ({})",
+                i.action,
+                resource_line(&i.resource).trim_start(),
+                i.reason
+            ),
+        );
+    }
+    if r.dry_run && r.resources.iter().any(|i| i.action == "delete") {
+        line(out, "Dry run: add --delete to delete these.");
+    }
+    code
 }
 
 fn provider_line(p: &cua_sdk::CloudProvider) -> String {
@@ -1553,6 +1539,23 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// `--token-stdin` that cannot be read never turns into "no token", which
+    /// would use the cloud's own sign-in instead.
+    #[test]
+    fn a_token_that_cannot_be_read_is_an_error() {
+        let CloudCmd::Test { target } = parse(&["test", "modal", "--token-stdin"]) else {
+            panic!("not a test");
+        };
+        let read = |b: &[u8]| {
+            target
+                .target_with(|| crate::providers::secret_line(b))
+                .map(|t| t.token)
+        };
+        assert_eq!(read(b" tok\n").unwrap().as_deref(), Some("tok"));
+        assert!(read(b"\xff\xfe").is_err());
+        assert!(read(&vec![b'a'; 1 << 20]).is_err());
+    }
+
     #[derive(Parser)]
     struct T {
         #[command(subcommand)]
@@ -1589,6 +1592,44 @@ mod tests {
             "{l}"
         );
         assert_eq!(audit_json(&e)["actor"], "auto-sweep");
+    }
+
+    #[test]
+    fn a_missing_stdin_token_never_falls_back_to_another() {
+        let CloudCmd::Connect { target, .. } = parse(&["connect", "hetzner", "--token-stdin"])
+        else {
+            panic!("connect");
+        };
+        let token = |s: &str| target.target_with(|| Ok(s.into())).map(|t| t.token);
+        assert_eq!(token(" tok\n").unwrap().as_deref(), Some("tok"));
+        for empty in ["", " \n"] {
+            assert!(
+                matches!(token(empty), Err(CuaError::InvalidArgument(_))),
+                "{empty:?}"
+            );
+        }
+        let unreadable = target.target_with(|| Err(CuaError::Internal("stdin".into())));
+        assert!(unreadable.is_err());
+    }
+
+    #[test]
+    fn a_sweep_that_left_something_fails() {
+        let report = |actions: &[&str]| cua_sdk::CloudSweepReport {
+            dry_run: false,
+            resources: actions
+                .iter()
+                .map(|a| cua_sdk::CloudSweepItem {
+                    resource: Default::default(),
+                    action: a.to_string(),
+                    reason: String::new(),
+                })
+                .collect(),
+        };
+        for json in [false, true] {
+            let code = |r| print_sweep(&mut Vec::new(), &r, json);
+            assert_eq!(code(report(&["deleted", "keep"])), 0, "json: {json}");
+            assert_eq!(code(report(&["deleted", "failed"])), 1, "json: {json}");
+        }
     }
 
     #[test]
@@ -1672,139 +1713,6 @@ mod tests {
     }
 
     #[test]
-    fn connect_takes_the_agent_flags_and_never_prompts() {
-        match parse(&[
-            "connect",
-            "aws",
-            "--oidc",
-            "--region",
-            "us-west-2",
-            "--budget",
-            "200",
-            "--max-size",
-            "4x16",
-            "--account-id",
-            "123456789012",
-            "--check",
-        ]) {
-            CloudCmd::Connect {
-                target,
-                oidc,
-                budget,
-                max_size,
-                account_id,
-                check,
-                role_arn,
-                ..
-            } => {
-                assert_eq!(target.provider, "aws");
-                assert!(oidc && check);
-                assert_eq!(budget, Some(200.0));
-                assert_eq!(max_size.as_deref(), Some("4x16"));
-                assert_eq!(account_id.as_deref(), Some("123456789012"));
-                assert_eq!(role_arn, None);
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(parse_err(&["connect", "aws", "--budget", "lots"]));
-        match parse(&[
-            "connect",
-            "gcp",
-            "--oidc",
-            "--project",
-            "my-project",
-            "--project-number",
-            "123456789012",
-            "--service-account",
-            "cua@my-project.iam.gserviceaccount.com",
-            "--budget",
-            "200",
-            "--check",
-        ]) {
-            CloudCmd::Connect {
-                target,
-                project_number,
-                service_account,
-                ..
-            } => {
-                assert_eq!(target.project.as_deref(), Some("my-project"));
-                assert_eq!(project_number.as_deref(), Some("123456789012"));
-                assert_eq!(
-                    service_account.as_deref(),
-                    Some("cua@my-project.iam.gserviceaccount.com")
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        match parse(&[
-            "connect",
-            "azure",
-            "--region",
-            "westus2",
-            "--budget",
-            "200",
-            "--subscription",
-            "s",
-            "--tenant",
-            "t",
-            "--client-id",
-            "c",
-            "--resource-group",
-            "rg",
-            "--check",
-        ]) {
-            CloudCmd::Connect {
-                target,
-                oidc,
-                subscription_id,
-                tenant_id,
-                client_id,
-                resource_group,
-                check,
-                ..
-            } => {
-                assert_eq!(target.provider, "azure");
-                // Azure needs no --oidc: it has no other way.
-                assert!(!oidc && check);
-                assert_eq!(
-                    (
-                        subscription_id.as_deref(),
-                        tenant_id.as_deref(),
-                        client_id.as_deref(),
-                        resource_group.as_deref()
-                    ),
-                    (Some("s"), Some("t"), Some("c"), Some("rg"))
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(
-            parse(&["trust", "gcp"]),
-            CloudCmd::Trust { cloud } if cloud == "gcp"
-        ));
-        // The help an agent follows names every status, the exit codes and
-        // the steps.
-        for word in [
-            "needs-trust",
-            "checking",
-            "waiting-for-approval",
-            "connected",
-            "failed",
-            "0 connected, 10",
-            "11 it waits on a",
-            "--account-id <ID> --check",
-            "cua cloud status aws",
-            "--project-number <N> --check",
-            "cua cloud status gcp",
-            "--subscription --tenant --client-id --check",
-            "cua cloud status azure",
-            "https://cua.ai/docs/spaces/guides/connect-a-cloud",
-        ] {
-            assert!(CONNECT_HELP.contains(word), "{word}");
-        }
-    }
-
-    #[test]
     fn hetzner_and_modal_seal_their_token_unless_told_not_to() {
         match parse(&[
             "connect",
@@ -1850,15 +1758,6 @@ mod tests {
             "--no-sealed"
         ]));
         assert!(parse_err(&["connect", "aws", "--oidc", "--sealed"]));
-        for word in [
-            "--token-stdin --region fsn1 --budget 50",
-            "--no-sealed",
-            "<token id>:<token secret>",
-            "can open it",
-            "--sealed without a token",
-        ] {
-            assert!(CONNECT_HELP.contains(word), "{word}");
-        }
         // Status says who can open it.
         let p = cua_sdk::CloudProvider {
             name: "hetzner".into(),
@@ -1970,7 +1869,7 @@ mod tests {
                 ttl_hours,
                 ..
             } => {
-                assert_eq!(target.target().provider, "aws");
+                assert_eq!(target.target().unwrap().provider, "aws");
                 assert_eq!(target.region.as_deref(), Some("us-west-2"));
                 assert!(make_default);
                 assert_eq!(ttl_hours, None);
@@ -2016,6 +1915,15 @@ mod tests {
             CloudCmd::Add { cloud: AddCloud::Aws(a) } if a.down && a.name.as_deref() == Some("aws-3")
         ));
         assert!(parse_err(&["add", "aws", "--list", "--down"]));
+        assert!(matches!(
+            parse(&["add", "aws", "--down", "--all", "-y"]),
+            CloudCmd::Add { cloud: AddCloud::Aws(a) } if a.down && a.all && a.yes && a.name.is_none()
+        ));
+        assert!(parse_err(&[
+            "add", "aws", "--down", "--all", "--name", "aws-3"
+        ]));
+        assert!(parse_err(&["add", "aws", "--all"]));
+        assert!(parse_err(&["add", "aws", "--yes"]));
         assert!(matches!(
             parse(&["disconnect", "AWS"]),
             CloudCmd::Disconnect { provider, delete: false } if provider == "AWS"
@@ -2063,13 +1971,13 @@ mod tests {
         match parse(&["connect", "hetzner"]) {
             CloudCmd::Connect { target, .. } => {
                 assert!(!target.token_stdin);
-                assert_eq!(target.target().token, None);
+                assert_eq!(target.target().unwrap().token, None);
             }
             other => panic!("{other:?}"),
         }
         assert!(matches!(
             parse(&["test", "MODAL", "--environment", "e"]),
-            CloudCmd::Test { target } if target.target().provider == "modal"
+            CloudCmd::Test { target } if target.target().unwrap().provider == "modal"
         ));
     }
 
@@ -2118,5 +2026,26 @@ mod tests {
         };
         assert_eq!(cost_table(&empty), vec!["Nothing ran since 2026-10-01."]);
         assert_eq!(cost_json(&r)["rows"][0]["key"], "research");
+    }
+
+    #[test]
+    fn a_token_that_did_not_arrive_never_falls_back_to_another_sign_in() {
+        let t = TargetArgs {
+            provider: "hetzner".into(),
+            token_stdin: true,
+            ..Default::default()
+        };
+        let e = t.target_with(|| Ok("\n".into())).unwrap_err();
+        assert!(e.to_string().contains("no API token on stdin"), "{e}");
+        let broken = || Err(CuaError::Internal("the pipe broke".into()));
+        let e = t.target_with(broken).unwrap_err();
+        assert!(e.to_string().contains("the pipe broke"), "{e}");
+        // Without the flag stdin is left alone.
+        let t = TargetArgs {
+            token_stdin: false,
+            ..t
+        };
+        let unread = || panic!("stdin was read without --token-stdin");
+        assert_eq!(t.target_with(unread).unwrap().token, None);
     }
 }

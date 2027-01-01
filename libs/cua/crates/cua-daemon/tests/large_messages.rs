@@ -85,3 +85,42 @@ async fn a_tool_call_larger_than_4_mib_round_trips_through_the_daemon() {
     assert_eq!(shot.image.len(), 5 << 20);
     handle.shutdown();
 }
+
+/// An error that quotes a long name in another script reaches the client as
+/// what it is. Encoded for HTTP/2 headers it outgrew what a client accepts,
+/// and the client reported that the daemon had stopped.
+#[tokio::test]
+async fn a_long_error_that_is_not_ascii_reaches_the_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = DaemonRuntime::new(RuntimeConfig {
+        state_dir: Some(dir.path().join("sandboxes")),
+        spaces_home: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = start(
+        runtime,
+        ServerConfig {
+            socket_path: None,
+            loopback: Some(([127, 0, 0, 1], 0).into()),
+            token: "t0k3n".into(),
+            discovery_path: None,
+            bridge_ticket_ttl: Duration::from_secs(60),
+        },
+    )
+    .await
+    .unwrap();
+    let client = DaemonClient::new(DaemonAddress::Url {
+        url: handle.loopback_url.clone().unwrap(),
+        token: handle.token.clone(),
+    })
+    .unwrap();
+    let name = "箱 ".repeat(2000);
+    let err = client.delete(&name).await.unwrap_err();
+    assert!(
+        matches!(&err, cua_daemon::Error::InvalidArgument(m) if m.contains("箱 箱")),
+        "{err:?}"
+    );
+    assert!(client.info().await.is_ok());
+    handle.shutdown();
+}

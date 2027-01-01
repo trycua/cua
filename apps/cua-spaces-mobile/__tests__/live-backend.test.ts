@@ -3,7 +3,9 @@
 
 import { createLiveBackend } from "../src/data/live/backend";
 import { ControlNotAllowedError, NeedsUpdateError } from "../src/data/types";
+import { Key } from "../src/data/live/gen/cua/env/v1/computer_pb";
 import { RelayClient } from "../src/data/live/relay";
+import { isNetworkError } from "../src/store/network";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
 import { fakeRelay } from "./helpers/fakeDaemon";
 
@@ -47,6 +49,7 @@ const entry = (seq: number, text: string, author = { kind: "person", id: "acct:s
 
 function setup(
   extra: {
+    machines?: unknown[];
     touchRefused?: string;
     threadRefused?: string;
     tools?: (n: string, a: Record<string, unknown>) => unknown;
@@ -54,8 +57,9 @@ function setup(
     rest?: Parameters<typeof fakeRelay>[0]["rest"];
   } = {},
 ) {
+  const listed = extra.machines ?? machines;
   const fake = fakeRelay({
-    machines,
+    machines: listed,
     tools: (name, args) => {
       if (extra.tools) return extra.tools(name, args);
       if (name === "agent_members")
@@ -86,7 +90,7 @@ function setup(
     fetcher: fake.fetcher as never,
     now: () => 2_000_000,
   });
-  return { fake, backend };
+  return { fake: { ...fake, machines: listed }, backend };
 }
 
 beforeAll(installFixtureCore);
@@ -129,6 +133,16 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
     await expect(backend.post("relay:space-aaaa1111", "hi")).rejects.toThrow("You can watch this Space only.");
   });
 
+  it("a refusal is the computer's answer, not a lost connection, whatever its words", async () => {
+    for (const words of ["the agent is offline", "the command timed out", "no socket for that agent"]) {
+      const { backend } = setup({ isError: (n) => n === "thread_post", tools: () => words });
+      await backend.listSpaces().catch(() => {});
+      const e = await backend.post("relay:space-aaaa1111", "hi").catch((x: unknown) => x);
+      expect((e as Error).message).toContain(words);
+      expect(isNetworkError(e)).toBe(false);
+    }
+  });
+
   it("mints a viewer ticket on the Space's own machine and builds the page URL", async () => {
     const { backend, fake } = setup();
     await backend.listSpaces();
@@ -156,6 +170,17 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
     expect(fake.seen.at(-1)!.keyboard!.action).toMatchObject({ case: "type", value: { text: "ls" } });
     await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "escape", modifiers: ["cmd"] });
     expect(fake.seen.at(-1)!.keyboard!.action.case).toBe("press");
+    // A shortcut's letter is the key that types it.
+    await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "c", modifiers: ["ctrl"] });
+    expect(fake.seen.at(-1)!.keyboard!.action).toMatchObject({
+      case: "press",
+      value: { key: { key: { case: "character", value: "c" } }, modifiers: [Key.CONTROL] },
+    });
+    await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "backspace" });
+    expect(fake.seen.at(-1)!.keyboard!.action).toMatchObject({ case: "press", value: { key: { key: { case: "named", value: Key.BACKSPACE } } } });
+    const calls = fake.seen.length;
+    await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "no-such-key" });
+    expect(fake.seen.length).toBe(calls);
   });
 
   it("says a Space needs an update when its computer predates phones, and passes other refusals on", async () => {
@@ -210,16 +235,24 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
     expect(fake.seen.at(-1)!.tool).toMatchObject({ name: "agent_interrupt", args: { name: "claude" } });
   });
 
+  it("taking control interrupts every working agent, also when one of them cannot be interrupted", async () => {
+    const working = (name: string) => ({ name, harness: "claude-code", status: { state: "working", activity: "" }, sessions: 1 });
+    const { backend, fake } = setup({
+      tools: (name, args) => {
+        if (name === "agent_members") return { members: [working("claude"), working("codex"), working("cursor")] };
+        if (name === "agent_interrupt" && args.name === "claude") throw new Error("claude has no turn to interrupt");
+        return {};
+      },
+    });
+    await backend.takeControl("relay:space-aaaa1111", true);
+    const asked = fake.seen.filter((x) => x.tool?.name === "agent_interrupt").map((x) => x.tool!.args.name);
+    expect(asked).toEqual(["claude", "codex", "cursor"]);
+  });
+
   it("taking control still works in a Space that has no thread to pause", async () => {
     const { backend } = setup({ isError: (n) => n === "agent_members" });
     await backend.listSpaces();
     await expect(backend.takeControl("relay:space-aaaa1111", true)).resolves.toBeUndefined();
-  });
-
-  it("does not offer what the daemon cannot do from a phone", () => {
-    const { backend } = setup();
-    expect(backend.capabilities.sleep).toBe(false);
-    expect(backend.capabilities.why.sleep).toMatch(/not available yet/);
   });
 });
 
@@ -371,5 +404,75 @@ describe("what the phone needs beyond the thread, against a fake relay and a fak
     expect(put.headers.authorization).toBe("Bearer acct-token");
     await backend.push!.unregister();
     expect(fake.seen.at(-1)!.method).toBe("DELETE");
+  });
+
+  it("a message sent right after a start finds its Space by itself, before any list was read", async () => {
+    const { backend } = setup();
+    expect((await backend.post(SPACE, "@claude go"))?.text).toBe("@claude go");
+    await expect(backend.post("relay:space-gone0000", "hello")).rejects.toThrow("not in your list any more");
+  });
+
+  it("a task Cua places is asked for again on the computer that first took it, whatever is first in the list by then", async () => {
+    const { backend, fake } = setup({ tools: () => ({ space: "relay:space-new1", created: true, state: "ready", entry_seq: 1 }) });
+    await backend.listSpaces();
+    // What is written down with the task when it is sent.
+    expect(backend.taskHost!()).toBe("studio");
+    const req = { client_id: "task-0009", agent: "claude-code", prompt: "x", message: "@claude x", where: { kind: "auto" as const }, os: "linux" };
+    // Another launch: the task was first sent to "mini", and only that computer can know it already has it.
+    await backend.startTask!(req, { host: "mini" });
+    expect(fake.seen.filter((s) => s.tool?.name === "task_start").map((s) => s.tool!.space)).toEqual(["relay:mini"]);
+  });
+
+  it("shares by adding to the list as it is now, and changes nothing when that list cannot be read", async () => {
+    const space = { ...machines[1]!, allow: ["ada@example.test"], viewers: ["sam@example.test"] };
+    const patches: unknown[] = [];
+    const rest = (method: string, path: string, body: unknown) => {
+      if (method !== "PATCH" || !path.startsWith("/v1/machines/")) return undefined;
+      patches.push(body);
+      return { status: 200, body: {} };
+    };
+    const { backend, fake } = setup({ machines: [...machines], rest });
+    await backend.listSpaces();
+    fake.machines.splice(0, fake.machines.length, machines[0]!, space);
+    await backend.share(SPACE, "new@example.test", "editor");
+    expect(patches).toEqual([{ allow: ["ada@example.test", "new@example.test"], viewers: ["sam@example.test"] }]);
+    fake.machines.splice(0, fake.machines.length, machines[0]!);
+    await expect(backend.share(SPACE, "other@example.test", "editor")).rejects.toThrow("Could not read who this Space is shared with");
+    expect(patches).toHaveLength(1);
+  });
+
+  it("changes what someone may do however their address is capitalized", async () => {
+    const space = { ...machines[1]!, allow: ["ada@example.test"], viewers: ["sam@example.test"] };
+    const patches: unknown[] = [];
+    const rest = (method: string, path: string, body: unknown) => {
+      if (method !== "PATCH" || !path.startsWith("/v1/machines/")) return undefined;
+      patches.push(body);
+      return { status: 200, body: {} };
+    };
+    const { backend, fake } = setup({ machines: [...machines], rest });
+    await backend.listSpaces();
+    fake.machines.splice(0, fake.machines.length, machines[0]!, space);
+    await backend.share(SPACE, "Sam@Example.test", "editor");
+    await backend.share(SPACE, "ADA@example.test", "viewer");
+    expect(patches).toEqual([
+      { allow: ["ada@example.test", "sam@example.test"], viewers: [] },
+      { allow: [], viewers: ["sam@example.test", "ada@example.test"] },
+    ]);
+  });
+
+  it("two shares made at once both stay", async () => {
+    const space = { ...machines[1]!, allow: ["ada@example.test"], viewers: [] as string[] };
+    const { backend, fake } = setup({
+      machines: [...machines],
+      rest: (method: string, path: string, body: unknown) => {
+        if (method !== "PATCH" || !path.startsWith("/v1/machines/")) return undefined;
+        fake.machines.splice(1, 1, { ...fake.machines[1]!, ...(body as object) });
+        return { status: 200, body: {} };
+      },
+    });
+    await backend.listSpaces();
+    fake.machines.splice(0, fake.machines.length, machines[0]!, space);
+    await Promise.all([backend.share(SPACE, "ben@example.test", "editor"), backend.share(SPACE, "cy@example.test", "viewer")]);
+    expect(fake.machines[1]).toMatchObject({ allow: ["ada@example.test", "ben@example.test"], viewers: ["cy@example.test"] });
   });
 });

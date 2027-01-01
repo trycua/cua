@@ -59,7 +59,11 @@ impl Sleep {
             "auto" | "on" => return Some(Sleep::Auto),
             _ => {}
         }
-        let (digits, unit) = w.split_at(w.find(|c: char| !c.is_ascii_digit())?.min(w.len()));
+        let split = w.find(|c: char| !c.is_ascii_digit()).unwrap_or(w.len());
+        if split == 0 {
+            return None;
+        }
+        let (digits, unit) = w.split_at(split);
         let n: u64 = digits.parse().ok()?;
         let secs = match unit {
             "" | "s" => n,
@@ -157,6 +161,10 @@ mod tests {
         assert_eq!(Sleep::parse(" Auto "), Some(Sleep::Auto));
         assert_eq!(
             Sleep::parse("90s"),
+            Some(Sleep::After(Duration::from_secs(90)))
+        );
+        assert_eq!(
+            Sleep::parse("90"),
             Some(Sleep::After(Duration::from_secs(90)))
         );
         assert_eq!(

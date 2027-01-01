@@ -3,6 +3,7 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { accountKey, setStorageAccount } from "./account-storage";
 import { chooseRepo, clearRepo, parseRepo, resetRepos } from "./ask-first-repo";
 
 const repo = (url: string, label: string) => ({ url, label });
@@ -30,6 +31,7 @@ describe("what a typed repo means", () => {
 describe("the repo of the next task", () => {
   beforeEach(() => {
     localStorage.clear();
+    setStorageAccount("ada@example.com");
     resetRepos();
   });
 
@@ -37,17 +39,17 @@ describe("the repo of the next task", () => {
     chooseRepo(repo("https://github.com/a/one", "a/one"));
     chooseRepo(repo("https://github.com/b/two", "b/two"));
     chooseRepo(repo("https://github.com/a/one", "a/one"));
-    const saved = JSON.parse(localStorage.getItem("cua.askFirst.repos")!);
+    const saved = JSON.parse(localStorage.getItem(accountKey("cua.askFirst.repos", "ada@example.com"))!);
     expect(saved.current.label).toBe("a/one");
     expect(saved.recent.map((r: { label: string }) => r.label)).toEqual(["a/one", "b/two"]);
     clearRepo();
-    const after = JSON.parse(localStorage.getItem("cua.askFirst.repos")!);
+    const after = JSON.parse(localStorage.getItem(accountKey("cua.askFirst.repos", "ada@example.com"))!);
     expect(after.current).toBeNull();
     expect(after.recent).toHaveLength(2);
   });
 
   it("keeps five", () => {
     for (let i = 0; i < 8; i++) chooseRepo(repo(`https://github.com/o/r${i}`, `o/r${i}`));
-    expect(JSON.parse(localStorage.getItem("cua.askFirst.repos")!).recent).toHaveLength(5);
+    expect(JSON.parse(localStorage.getItem(accountKey("cua.askFirst.repos", "ada@example.com"))!).recent).toHaveLength(5);
   });
 });

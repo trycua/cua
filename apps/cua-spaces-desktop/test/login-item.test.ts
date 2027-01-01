@@ -12,7 +12,7 @@ import { osLine } from "../src/model/updates";
 
 describe("launch at login on Linux", () => {
   const dirs: string[] = [];
-  const autostart = (exec = "/opt/Cua Spaces/cua-spaces") => {
+  const autostart = (exec = "/opt/Cua Spaces/cua-spaces-app") => {
     const d = mkdtempSync(path.join(tmpdir(), "cua-autostart-"));
     dirs.push(d);
     const opened: string[] = [];
@@ -26,9 +26,9 @@ describe("launch at login on Linux", () => {
     item.register();
     expect(item.status()).toBe("enabled");
     const text = readFileSync(item.file, "utf8");
-    expect(text).toContain('Exec="/opt/Cua Spaces/cua-spaces" --hidden');
+    expect(text).toContain('Exec="/opt/Cua Spaces/cua-spaces-app" --hidden');
     // Desktops skip the entry once the app is removed (a package leaves home folders alone).
-    expect(text).toContain("TryExec=/opt/Cua Spaces/cua-spaces\n");
+    expect(text).toContain("TryExec=/opt/Cua Spaces/cua-spaces-app\n");
     expect(text).toContain("Name=Cua Spaces");
     item.openSystemSettings();
     expect(opened).toEqual([item.dir]);
@@ -37,11 +37,38 @@ describe("launch at login on Linux", () => {
   });
 
   it("reads an entry a desktop turned off as off", () => {
-    const { item } = autostart("/usr/bin/cua-spaces");
+    const { item } = autostart("/usr/bin/cua-spaces-app");
     item.register();
-    expect(readFileSync(item.file, "utf8")).toContain("Exec=/usr/bin/cua-spaces --hidden");
+    expect(readFileSync(item.file, "utf8")).toContain("Exec=/usr/bin/cua-spaces-app --hidden");
     writeFileSync(item.file, readFileSync(item.file, "utf8").replace("X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=false"));
     expect(item.status()).toBe("notRegistered");
+  });
+});
+
+/** A desktop entry's `Exec` or `TryExec` as a desktop reads it (Desktop Entry spec): the string's escapes, then for `Exec` the quotes and field codes. */
+function desktopReads(text: string, key: string): string[] {
+  const line = text.split("\n").find((l) => l.startsWith(`${key}=`))!;
+  const value = line.slice(key.length + 1).replace(/\\(.)/g, (_, c: string) => ({ s: " ", n: "\n", t: "\t", r: "\r", "\\": "\\" })[c] ?? `<bad escape ${c}>`);
+  if (key === "TryExec") return [value];
+  return [...value.matchAll(/"((?:[^"\\`$]|\\["\\`$])*)"|([^\s"'\\><~|&;$*?#()`]+)/g)].map(([, quoted, plain]) =>
+    (quoted !== undefined ? quoted.replace(/\\(.)/g, "$1") : plain!).replace(/%(.)/g, (_, c: string) => (c === "%" ? "%" : `<field ${c}>`)),
+  );
+}
+
+describe("the autostart entry's paths", () => {
+  it.each([
+    "/opt/Cua Spaces/app",
+    "/opt/100%free/app",
+    "/opt/a$HOME/app",
+    "/opt/back`tick/app",
+    '/opt/"q"/app',
+    "/opt/back\\slash/app",
+    "/opt/a(1)&b;c/app",
+    "/opt/it's/app",
+  ])("start the app at %s", (exec) => {
+    const text = LinuxAutostart.entry(exec);
+    expect(desktopReads(text, "Exec")).toEqual([exec, "--hidden"]);
+    expect(desktopReads(text, "TryExec")).toEqual([exec]);
   });
 });
 

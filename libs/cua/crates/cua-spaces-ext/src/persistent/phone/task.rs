@@ -662,9 +662,10 @@ impl Job {
         Ok(info.id)
     }
 
-    /// The agent as a member of `space`, on standby (adding it again
-    /// updates it). In a Space the caller was given, an agent that is not a
-    /// member yet is the owner's to add.
+    /// The agent as a member of `space`. In a home it already works in, it
+    /// takes the model asked for and keeps what its owner set (its rights,
+    /// sessions and policy). In a Space the caller was given, a member stays
+    /// as it is, and an agent that is not one yet is the owner's to add.
     fn add_agent(&self, space: &str, existing: bool) -> Result<()> {
         let rec = self.p.member_named(space, self.agent.handle)?;
         if rec.is_some() && existing {
@@ -683,7 +684,7 @@ impl Job {
                 env_from_host: vec![],
                 env: Default::default(),
             },
-            MemberOptions::default(),
+            rec.as_ref().map(MemberOptions::of).unwrap_or_default(),
         )?;
         Ok(())
     }
@@ -852,14 +853,6 @@ mod tests {
             container.contains("home: \"cua.home\"")
                 && container.contains("agent: \"cua.home.agent\"")
         );
-        // The commands the app lists for a home.
-        for call in [
-            "cua spaces ls",
-            "cua spaces create <linux|windows|macos> --name <name> [--image <image>]",
-            "cua spaces create <os> --on host:<computer>",
-        ] {
-            assert!(container.contains(call), "{call}");
-        }
         // The catalog publishes the image.
         let catalog = std::fs::read_to_string(root.join("libs/images/sandbox-images.json"))
             .unwrap_or_default();

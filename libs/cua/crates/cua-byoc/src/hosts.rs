@@ -34,6 +34,7 @@ use cua_sandbox_core::byoc::{AddHost, CloudHost, HostTypeOffer};
 
 use crate::api::{CloudApi, Result};
 use crate::audit;
+use crate::bootstrap::{sh_quote, sh_word};
 use crate::model::{self, Connection, HostType, ProvisionSpec, ROLE_HOST, Resource, Supplies};
 use crate::relay::RelayAccess;
 use crate::state::Store;
@@ -161,7 +162,7 @@ impl Source {
 }
 
 /// What one host's first boot does.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HostBoot<'a> {
     /// Where cua comes from.
     pub source: &'a Source,
@@ -190,6 +191,26 @@ pub struct HostBoot<'a> {
     pub expires: u64,
     /// Images pulled right after it joined.
     pub prepull: &'a [String],
+}
+
+/// Without the pairing code.
+impl std::fmt::Debug for HostBoot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostBoot")
+            .field("source", &self.source)
+            .field("code", &"<redacted>")
+            .field("name", &self.name)
+            .field("relay", &self.relay)
+            .field("provider", &self.provider)
+            .field("nested_virtualization", &self.nested_virtualization)
+            .field("env", &self.env)
+            .field("usd_per_hour", &self.usd_per_hour)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("idle_poweroff_secs", &self.idle_poweroff_secs)
+            .field("expires", &self.expires)
+            .field("prepull", &self.prepull)
+            .finish()
+    }
 }
 
 /// Whether this EC2 instance type documents nested virtualization, so a
@@ -235,8 +256,11 @@ fn nested_kvm_when(on: bool, provider: &str, machine_type: &str) -> bool {
     on && provider == "aws" && supports_nested_virtualization(machine_type)
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
+/// Whether `k` can be exported by a shell.
+fn is_env_name(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// The host's first-boot script (cloud-init runs it once as root).
@@ -248,20 +272,28 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
             "curl -fsSL --retry 5 {INSTALL_SH} | CUA_INSTALL_NONINTERACTIVE=1 sh -s -- --cli-only --no-onboarding --version {}\n",
             env!("CARGO_PKG_VERSION")
         ),
+        // In a new directory only root can enter, so no other user can
+        // replace the file between its check and its use. The subshell's
+        // trap removes it on failure too.
         Source::Tarball { url, sha256 } => format!(
-            "curl -fsSL --retry 5 -o /tmp/cua-linux.tgz {}\n\
-             echo '{sha256}  /tmp/cua-linux.tgz' | sha256sum -c -\n\
-             tar -xzf /tmp/cua-linux.tgz -C /usr/local/bin cua cua-spacesd\n\
-             rm -f /tmp/cua-linux.tgz\n\
+            "(\n\
+             work=\"$(mktemp -d)\"\n\
+             trap 'rm -rf \"${{work:?}}\"' EXIT\n\
+             curl -fsSL --retry 5 -o \"$work/cua-linux.tgz\" {url}\n\
+             printf '%s  %s\\n' {sha256} \"$work/cua-linux.tgz\" | sha256sum -c -\n\
+             tar -xzf \"$work/cua-linux.tgz\" -C /usr/local/bin cua cua-spacesd\n\
+             )\n\
              export CUA_SPACESD_BIN=/usr/local/bin/cua-spacesd\n",
-            sh_quote(url)
+            url = sh_quote(url),
+            sha256 = sh_quote(sha256),
         ),
     };
     let env: String = b
         .env
         .iter()
-        .filter(|kv| kv.contains('=') && !kv.contains('\'') && !kv.contains('\n'))
-        .map(|kv| format!("export {kv}\n"))
+        .filter_map(|kv| kv.split_once('='))
+        .filter(|(k, _)| is_env_name(k))
+        .map(|(k, v)| format!("export {k}={}\n", sh_word(v)))
         .collect();
     let qemu = if b.nested_virtualization {
         " qemu-system-x86 qemu-utils ovmf"
@@ -339,9 +371,11 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
          # container's root filesystem on the host so it survives stop and start;\n\
          # --host-uds=create lets the Space create Unix sockets there (its\n\
          # supervisord's); --allow-suid lets the Space user sudo.\n\
-         ( curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg \\\n\
-           && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main\" > /etc/apt/sources.list.d/gvisor.list \\\n\
-           && apt-get update -qq && apt-get install -y -qq runsc && runsc install -- {runsc_args} && systemctl reload docker ) \\\n\
+         # It is the release cua pins, checked against its SHA-512.\n\
+         cat > /run/cua-install-gvisor.sh <<'GVISOR'\n\
+         {gvisor}\
+         GVISOR\n\
+         ( sh /run/cua-install-gvisor.sh && runsc install -- {runsc_args} && systemctl reload docker ) \\\n\
            || {{ echo 'cua: gVisor could not be installed; refusing to run Spaces on runc (shared host)'; exit 1; }}\n\
          export CUA_REQUIRE_GVISOR=1\n\
          {install}\
@@ -356,6 +390,7 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
          {idle}\
          {prepull}\
          echo 'cua: host ready'\n",
+        gvisor = cua_vmm::container::gvisor::install_release_script(),
         runsc_args = RUNSC_ARGS,
         hostnet = if cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure {
             crate::hostnet::install_snippet(&crate::hostnet::HostNet {
@@ -438,7 +473,8 @@ pub struct HostOptions {
     pub image_parameter: String,
     /// TCP ports hosts of this kind open to each other only.
     pub peer_ports: Option<(u16, u16)>,
-    /// The user's own tags.
+    /// Extra user-supplied tags, merged into [`ProvisionSpec::tags`] for each
+    /// created host (not applied to shared, reused infrastructure).
     pub extra_tags: BTreeMap<String, String>,
     /// Extra `K=V` environment for the host's cua (`CUA_ENV=staging`).
     pub env: Vec<String>,
@@ -677,9 +713,11 @@ impl Hosts {
             }
             let entry = machines.as_ref().and_then(|m| m.get(&h.machine));
             h.state = match (r.pending(), entry) {
+                // Serving, whatever its record says: a create whose last
+                // write failed left a pending record of a working host.
+                (_, Some((true, true))) => "joined".into(),
+                (_, Some((true, false))) => "cordoned".into(),
                 (true, _) => "creating".into(),
-                (false, Some((true, true))) => "joined".into(),
-                (false, Some((true, false))) => "cordoned".into(),
                 _ if r.state == "gone" => "gone".into(),
                 // Not answering: lost when its cloud says the machine is
                 // terminated or not found, or when the relay no longer
@@ -687,9 +725,7 @@ impl Hosts {
                 (false, entry) => {
                     let forgotten = entry.is_none() && !h.machine.is_empty() && machines.is_some();
                     if forgotten || self.terminated(&r, entry.is_some()).await {
-                        let mut gone = r.clone();
-                        gone.state = "gone".into();
-                        if let Err(e) = self.store.record(gone) {
+                        if let Err(e) = self.store.modify(&r, |x| x.state = "gone".into()) {
                             tracing::warn!(host = h.name, "lost host not recorded: {e}");
                         }
                         self.audit(
@@ -754,13 +790,14 @@ impl Hosts {
         let Ok(api) = self.api(&r.provider) else {
             return false;
         };
-        let Ok(mut conn) = self.connection(&r.provider) else {
+        let Ok(conn) = self.connection(&r.provider) else {
             return false;
         };
-        if !r.region.is_empty() {
-            conn.region = r.region.clone();
-        }
-        match api.describe(&conn, r).await {
+        // Linked to another account by now: nobody here can say.
+        let Ok(there) = conn.reach(r) else {
+            return false;
+        };
+        match api.describe(&there, r).await {
             // Not listed: lost, unless it was only just created (its
             // cloud may not list it yet). A cloud that ended it says
             // "terminated" for a while, which counts at once.
@@ -908,6 +945,19 @@ impl Hosts {
             let name = if req.name.is_empty() {
                 self.next_name(&req.provider)?
             } else {
+                // One name, one host: a removal by name deletes every machine
+                // that has it.
+                if self
+                    .records()?
+                    .iter()
+                    .any(|r| r.extra.get("host") == Some(&req.name))
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "host {} already exists: pick another name, or remove it first \
+                         (`cua cloud hosts rm {}`)",
+                        req.name, req.name
+                    )));
+                }
                 req.name.clone()
             };
             match relay.mint_pairing_code(&name, CODE_TTL_SECS).await {
@@ -932,7 +982,7 @@ impl Hosts {
             }
         };
         let created = model::now();
-        let expires = created + ttl;
+        let expires = created.saturating_add(ttl);
         let mut tags = model::tags(&owner, &format!("host:{name}"), "", expires);
         tags.insert(model::tag::ROLE.into(), ROLE_HOST.into());
         for (k, v) in &opts.extra_tags {
@@ -964,22 +1014,29 @@ impl Hosts {
             ("kvm".to_string(), t.kvm.to_string()),
             ("quota_pool".to_string(), t.quota_pool.clone()),
         ]);
-        let pending = Resource {
+        let mut pending = Resource {
             provider: req.provider.clone(),
             resource_type: "instance".into(),
             name: resource_name.clone(),
             region: region.clone(),
+            project: conn.project.clone(),
             sandbox: format!("host:{name}"),
             created,
             expires,
             tags: tags.clone(),
             state: "pending".into(),
-            extra: extra.clone(),
+            extra,
             ..Default::default()
         };
+        conn.stamp(&mut pending);
+        let extra = pending.extra.clone();
         // Recorded before the cloud call: a create that dies half way is
         // still found (`cua cloud sweep`); the name is taken from here on.
-        self.store.record(pending.clone()).map_err(Self::io)?;
+        if let Err(e) = self.store.record(pending.clone()) {
+            // Nothing will use the code, and the relay caps unused ones.
+            let _ = relay.revoke_pairing_code(&code_id).await;
+            return Err(Self::io(e));
+        }
         self.audit(
             "host_recorded",
             &pending,
@@ -1027,15 +1084,16 @@ impl Hosts {
         let made = match api.provision(&conn, &spec).await {
             Ok(made) => made,
             Err(e) => {
-                let _ = self.store.forget(&pending);
+                self.end_failed(api.as_ref(), &conn, &owner, &pending).await;
                 let _ = relay.revoke_pairing_code(&code_id).await;
                 self.audit("host_create_failed", &pending, "failed", &e.to_string());
                 return Err(e);
             }
         };
-        let _ = self.store.forget(&pending);
         let mut host = None;
+        let mut records = Vec::with_capacity(made.len());
         for mut r in made {
+            conn.stamp(&mut r);
             if r.resource_type == "instance" && host.is_none() {
                 r.sandbox = pending.sandbox.clone();
                 let mut e = extra.clone();
@@ -1052,13 +1110,28 @@ impl Hosts {
             }
             // Shared resources (the outbound-only firewall) are recorded as
             // the provider made them.
-            if let Err(e) = self.store.record(r) {
-                tracing::warn!("cloud state not written: {e}");
-            }
+            records.push(r);
         }
-        let host = host.ok_or_else(|| {
-            Error::Cloud(format!("{}: the create returned no machine", api.title()))
-        })?;
+        let Some(host) = host else {
+            for r in records {
+                self.store.record(r).map_err(Self::io)?;
+            }
+            self.end_failed(api.as_ref(), &conn, &owner, &pending).await;
+            return Err(Error::Cloud(format!(
+                "{}: the create returned no machine",
+                api.title()
+            )));
+        };
+        if let Err(e) = self.store.commit(&pending, records) {
+            self.audit("host_created", &host, "failed", &e.to_string());
+            return Err(Error::Cloud(format!(
+                "{} created {} for host {name}, but cua could not save its record ({e}). It is \
+                 running and still recorded as being created: `cua cloud hosts rm {name}` \
+                 deletes it",
+                api.title(),
+                host.id
+            )));
+        }
         self.audit(
             "host_created",
             &host,
@@ -1069,6 +1142,33 @@ impl Hosts {
         h.state = "booting".into();
         *self.offers.lock().unwrap() = None;
         Ok(h)
+    }
+
+    /// Closes the pending record of a create that failed: forgotten when the
+    /// cloud says nothing of that name exists, else kept as failed, which a
+    /// sweep deletes at once (an error can hide a machine that was made).
+    async fn end_failed(
+        &self,
+        api: &dyn CloudApi,
+        conn: &Connection,
+        owner: &str,
+        pending: &Resource,
+    ) {
+        let ended = match api.list_owned(&conn.at(pending), owner).await {
+            Ok(listed) if !listed.iter().any(|x| x.same(pending)) => {
+                self.store.forget_unchanged(pending)
+            }
+            _ => self.store.modify(pending, |x| x.state = "failed".into()),
+        };
+        match ended {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(name = %pending.name, "failed create: its record changed meanwhile and is left alone")
+            }
+            Err(e) => {
+                tracing::warn!(name = %pending.name, "failed create still recorded as pending: {e}")
+            }
+        }
     }
 
     /// Adds `count` hosts, all or none: when one cannot be created, the ones
@@ -1167,18 +1267,48 @@ impl Hosts {
         let owner = self.store.owner_id().map_err(Self::io)?;
         for r in recs {
             let api = self.api(&r.provider)?.clone();
-            let mut conn = self.connection(&r.provider)?;
-            if !r.region.is_empty() {
-                conn.region = r.region.clone();
+            let conn = self.connection(&r.provider)?.reach(&r)?;
+            // A pending record may still have a machine (its create died, or
+            // could not write the id): the cloud knows it by name.
+            let machine = if r.pending() {
+                api.list_owned(&conn, &owner)
+                    .await?
+                    .into_iter()
+                    .find(|x| x.same(&r))
+            } else {
+                Some(r.clone())
+            };
+            match &machine {
+                Some(m) => {
+                    if let Err(e) = api.delete(&conn, m, &owner).await {
+                        self.audit("host_removed", &r, "failed", &e.to_string());
+                        return Err(e);
+                    }
+                    self.drop_relay(&r, name).await;
+                    self.store.forget(&r).map_err(Self::io)?;
+                }
+                // Nothing there when the cloud was asked, but its create may
+                // have finished since: that machine keeps its record and its
+                // relay entry. No record at all is a removal done elsewhere.
+                None => {
+                    if !self.store.forget_unchanged(&r).map_err(Self::io)?
+                        && let Some(now) = self
+                            .records()?
+                            .into_iter()
+                            .find(|x| x.extra.get("host").map(String::as_str) == Some(name))
+                    {
+                        let e = Error::Cloud(format!(
+                            "host {name} finished being created ({}) while it was being removed: \
+                             it is running and still recorded; `cua cloud hosts rm {name}` again \
+                             deletes it",
+                            now.id
+                        ));
+                        self.audit("host_removed", &now, "failed", &e.to_string());
+                        return Err(e);
+                    }
+                    self.drop_relay(&r, name).await;
+                }
             }
-            if !r.pending()
-                && let Err(e) = api.delete(&conn, &r, &owner).await
-            {
-                self.audit("host_removed", &r, "failed", &e.to_string());
-                return Err(e);
-            }
-            self.drop_relay(&r, name).await;
-            self.store.forget(&r).map_err(Self::io)?;
             self.audit("host_removed", &r, "ok", &format!("host {name}"));
         }
         *self.offers.lock().unwrap() = None;
@@ -1346,6 +1476,23 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_holds_the_pairing_code() {
+        let b = boot(&Source::Release, &[]);
+        let shown = format!("{b:?}");
+        assert!(!shown.contains(b.code), "{shown}");
+    }
+
+    #[test]
+    fn a_setting_never_runs_as_a_command() {
+        let env = ["A=x; touch /tmp/owned", "B=it's", "C;id=1", "D=ok"].map(String::from);
+        let ud = user_data(&boot(&Source::Release, &env));
+        assert!(ud.contains("export A='x; touch /tmp/owned'\n"));
+        assert!(ud.contains("export B='it'\\''s'\n"));
+        assert!(ud.contains("export D=ok\n"));
+        assert!(!ud.contains("C;id"));
+    }
+
+    #[test]
     fn the_first_boot_joins_the_pool_and_ends() {
         let env = vec!["CUA_ENV=staging".to_string()];
         let ud = user_data(&boot(&Source::Release, &env));
@@ -1391,6 +1538,23 @@ mod tests {
             "{ud}"
         );
         assert!(ud.contains("runsc install"), "gVisor for containers");
+        // The pinned, checked release, whole, before it is registered.
+        let gvisor = cua_vmm::container::gvisor::install_release_script();
+        let at = ud
+            .find(&format!("<<'GVISOR'\n{gvisor}GVISOR\n"))
+            .expect("the pinned gVisor install");
+        let run = ud
+            .find("( sh /run/cua-install-gvisor.sh && runsc install")
+            .unwrap();
+        assert!(at < run);
+        assert!(!ud.contains("gvisor.dev/archive.key") && !ud.contains("releases release main"));
+        // EC2 takes at most 16 KiB of user data, the network rules included.
+        let hostnet = crate::hostnet::install_snippet(&crate::hostnet::HostNet {
+            provider: "aws",
+            extra_cidrs: &[],
+        });
+        let most = ud.len() + hostnet.len();
+        assert!(most < 16 * 1024, "{most} bytes");
         // J-E6: the container root filesystem must outlive stop and start,
         // so runsc is not left on its (sandbox-lifetime) default overlay.
         assert!(
@@ -1443,6 +1607,89 @@ mod tests {
         let mut b = boot(&Source::Release, &[]);
         b.idle_poweroff_secs = 0;
         assert!(!user_data(&b).contains("cua-idle-poweroff"));
+    }
+
+    /// Runs the tarball install of the first-boot script with stand-ins for
+    /// `curl`, `sha256sum` and `tar` that record what they were given.
+    /// Returns whether it succeeded and the directory of the records.
+    #[cfg(unix)]
+    fn run_tarball_install(source: &Source, checksum_ok: bool) -> (bool, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let curl = "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = -o ]; then out=$2; shift; fi\n\
+               url=$1; shift\n\
+             done\n\
+             printf %s \"$out\" > out; printf %s \"$url\" > url\n\
+             ls -ld \"$(dirname \"$out\")\" | cut -c1-10 > mode\n\
+             echo archive > \"$out\"\n";
+        let sum = format!("#!/bin/sh\ncat > sum\nexit {}\n", i32::from(!checksum_ok));
+        let tar = "#!/bin/sh\ncat \"$2\" > unpacked\n";
+        for (name, body) in [("curl", curl), ("sha256sum", &sum), ("tar", tar)] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let ud = user_data(&boot(source, &[]));
+        let (_, rest) = ud.split_once("export CUA_REQUIRE_GVISOR=1\n").unwrap();
+        let (install, _) = rest.split_once("# Your devices reach").unwrap();
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("set -euo pipefail\n{install}"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .status()
+            .unwrap();
+        (status.success(), dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tarball_is_checked_and_unpacked_in_a_private_directory() {
+        let source = Source::Tarball {
+            url: "https://example.com/cua.tgz?a=1&b=2".into(),
+            sha256: "a".repeat(64),
+        };
+        let mut downloads = Vec::new();
+        for checksum_ok in [true, false] {
+            let (ok, dir) = run_tarball_install(&source, checksum_ok);
+            let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(ok, checksum_ok);
+            assert_eq!(read("url"), "https://example.com/cua.tgz?a=1&b=2");
+            assert_eq!(
+                read("mode").trim(),
+                "drwx------",
+                "only its owner may enter"
+            );
+            let out = read("out");
+            assert_eq!(read("sum"), format!("{}  {out}\n", "a".repeat(64)));
+            // Unpacked only after the check, and removed either way.
+            assert_eq!(dir.path().join("unpacked").exists(), checksum_ok);
+            let private = std::path::Path::new(&out).parent().unwrap();
+            assert!(!private.exists(), "{} is left behind", private.display());
+            downloads.push(out);
+        }
+        assert_ne!(downloads[0], downloads[1], "a new directory every time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tarball_source_never_runs_as_a_command() {
+        let url = "https://example.com/a'; touch owned; '";
+        let sha256 = "b'; touch owned; echo '";
+        let source = Source::Tarball {
+            url: url.into(),
+            sha256: sha256.into(),
+        };
+        let (ok, dir) = run_tarball_install(&source, true);
+        assert!(!dir.path().join("owned").exists());
+        assert!(ok);
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("url"), url);
+        assert!(read("sum").starts_with(&format!("{sha256}  /")));
     }
 
     /// A full linked region falls back to the provider's nearby ones,
@@ -1565,5 +1812,39 @@ mod tests {
         };
         assert!(mk(true).contains("qemu-system-x86 qemu-utils ovmf"));
         assert!(!mk(false).contains("qemu-system-x86"));
+    }
+
+    #[test]
+    fn user_tags_parses_valid_entries_and_rejects_reserved_or_malformed() {
+        let parsed = user_tags(&[
+            " team =ml".into(),
+            "expr=a=b".into(),
+            "empty=".into(),
+            "team=infra".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.get("team").map(String::as_str), Some("infra"));
+        assert_eq!(parsed.get("expr").map(String::as_str), Some("a=b"));
+        assert_eq!(parsed.get("empty").map(String::as_str), Some(""));
+        assert_eq!(parsed.len(), 3);
+
+        let long_key = format!("{}=v", "k".repeat(129));
+        let long_val = format!("k={}", "v".repeat(257));
+        for bad in [
+            "missing-equals",
+            "=value",
+            "   =value",
+            "cua-managed=false",
+            "cua-custom=1",
+            "aws:cloudformation:stack-name=x",
+            "Name=override",
+            &long_key,
+            &long_val,
+        ] {
+            assert!(
+                user_tags(&[bad.to_string()]).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

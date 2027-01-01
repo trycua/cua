@@ -41,7 +41,7 @@
 // Handlers short-circuit with ready-made responses.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -53,6 +53,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::api::error;
 use crate::assertion::{now_secs, remove_stale_temps};
 use crate::auth_log::{self, Reason, Route};
 use crate::clock::Clock;
@@ -376,7 +377,7 @@ struct State {
     teams: HashMap<String, HashSet<String>>,
     dirty: bool,
     /// Usage events waiting to be sent (bounded by [`MAX_EVENTS`]).
-    events: Vec<serde_json::Value>,
+    events: VecDeque<serde_json::Value>,
 }
 
 /// Most usage events held for sending; older ones are dropped.
@@ -663,15 +664,17 @@ impl Meter {
     /// Replaces where plans and teams come from (a team directory).
     pub fn set_plan_source(&self, source: Arc<dyn PlanSource>) {
         *self.source.write().expect("plan source") = source;
-        let users: Vec<_> = {
+        self.refresh_users();
+    }
+
+    /// Re-reads the plan and team of everyone metered.
+    fn refresh_users(&self) {
+        let users: Vec<String> = {
             let st = self.state.lock().expect("meter");
-            st.users
-                .iter()
-                .map(|(u, x)| (u.clone(), x.email.clone()))
-                .collect()
+            st.users.keys().cloned().collect()
         };
-        for (user, email) in users {
-            self.resolve(&user, email.as_deref());
+        for user in users {
+            self.refresh_user(&user);
         }
     }
 
@@ -718,12 +721,19 @@ impl Meter {
                 None => return,
             }
         };
-        self.resolve(user, email.as_deref());
+        let a = self.assignment(user, email.as_deref());
+        let mut st = self.state.lock().expect("meter");
+        // Not put back when they were erased meanwhile.
+        if st.users.contains_key(user) {
+            apply(&mut st, user, email.as_deref(), a);
+        }
     }
 
-    /// Where relay teams come from, so a paying team pools its members.
+    /// Where relay teams come from, so a paying team pools its members
+    /// (those restored from the usage file included).
     pub fn set_team_directory(&self, directory: Arc<dyn TeamDirectory>) {
         *self.directory.write().expect("team directory") = Some(directory);
+        self.refresh_users();
     }
 
     /// Records a proxied stream of `who` to `machine` opening. Returns the
@@ -1184,7 +1194,7 @@ impl Meter {
                 u.reported = u.secs;
             }
         }
-        std::mem::take(&mut st.events)
+        Vec::from(std::mem::take(&mut st.events))
     }
 
     /// Writes the usage file when something changed (at most every
@@ -1391,9 +1401,9 @@ fn apply(st: &mut State, user: &str, email: Option<&str>, a: Assignment) {
 
 fn push_event(st: &mut State, event: serde_json::Value) {
     if st.events.len() >= MAX_EVENTS {
-        st.events.remove(0);
+        st.events.pop_front();
     }
-    st.events.push(event);
+    st.events.push_back(event);
 }
 
 impl TeamDirectory for crate::teams::Teams {
@@ -1430,10 +1440,6 @@ pub(crate) fn routes() -> Router<Relay> {
         .route("/relay/v1/usage", get(admin_usage))
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
-    (status, Json(serde_json::json!({"error": message.into()}))).into_response()
-}
-
 /// `GET /v1/usage`: the caller's computers in use at once and relay hours against its
 /// allowance. Needs the account token only (no enrolled device): it shows
 /// nothing but the caller's own counts.
@@ -1453,7 +1459,7 @@ async fn usage(Extract(relay): Extract<Relay>, headers: HeaderMap) -> Response {
         auth_log::rejected(&headers, Route::Machines, Reason::MissingToken, None);
         return error(StatusCode::UNAUTHORIZED, "missing account token");
     };
-    match oidc.validate(token).await {
+    match relay.account_for_token(oidc, token).await {
         Ok(who) => {
             // The first read after a purchase or a restart asks the Spaces
             // API before answering, so the app shows the real plan.
@@ -1464,10 +1470,7 @@ async fn usage(Extract(relay): Extract<Relay>, headers: HeaderMap) -> Response {
         }
         Err(e) => {
             auth_log::rejected(&headers, Route::Machines, e.reason, Some(&e.facts));
-            error(
-                StatusCode::UNAUTHORIZED,
-                format!("invalid account token: {e}"),
-            )
+            error(StatusCode::UNAUTHORIZED, e.client_message())
         }
     }
 }
@@ -1499,6 +1502,7 @@ mod tests {
             email: Some(email.into()),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -1518,6 +1522,29 @@ mod tests {
 
     const OCT: u64 = 1_791_000_000; // 2026-10-03
     const NOV: u64 = 1_793_800_000; // 2026-11-04
+
+    /// Everybody is erased while their plan is looked up.
+    struct ErasesMeanwhile(std::sync::Weak<Meter>);
+
+    impl PlanSource for ErasesMeanwhile {
+        fn assignment(&self, _: &str, _: Option<&str>, _: &[Membership]) -> Assignment {
+            let meter = self.0.upgrade().unwrap();
+            meter.state.lock().unwrap().users.clear();
+            Assignment::default()
+        }
+    }
+
+    #[test]
+    fn new_plans_do_not_bring_an_erased_user_back() {
+        let m = meter(fast());
+        for user in ["ada", "bob"] {
+            drop(m.enter(&who(user, "someone@example.com"), "m0"));
+        }
+        assert_eq!(m.all().len(), 2);
+        m.set_plan_source(Arc::new(ErasesMeanwhile(Arc::downgrade(&m))));
+        assert!(m.all().is_empty());
+        assert!(m.state.lock().unwrap().teams.is_empty());
+    }
 
     #[test]
     fn pro_is_refused_at_the_sixth_session_and_teams_is_not() {
@@ -1890,6 +1917,50 @@ mod tests {
         assert_eq!(m.usage(&ada).hours_used, 1.5);
     }
 
+    #[test]
+    fn hours_restored_after_a_restart_count_in_the_team_pool() {
+        struct Dir;
+        impl TeamDirectory for Dir {
+            fn memberships(&self, _: &str) -> Vec<Membership> {
+                vec![Membership {
+                    team: "team-x".into(),
+                    members: 2,
+                }]
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plans = dir.path().join("plans.json");
+        std::fs::write(
+            &plans,
+            r#"{"teams": {"team-x": {"plan": "teams", "seats": 1}}}"#,
+        )
+        .unwrap();
+        let config = MeterConfig {
+            usage_file: Some(dir.path().join("machines.usage.json")),
+            plans_file: Some(plans),
+            allowances: parse_allowances("free=2/20,teams=5/1").unwrap(),
+            enforce_plans: parse_plan_set("teams"),
+            ..fast()
+        };
+        let (ada, bob) = (who("ada", "ada@x.io"), who("bob", "bob@x.io"));
+        let m = meter(config.clone());
+        m.set_team_directory(Arc::new(Dir));
+        let (g, _) = m.enter(&bob, "mach-1").unwrap();
+        let now = now_secs();
+        m.tick(Duration::ZERO, now);
+        m.tick(Duration::from_secs(7200), now);
+        m.persist(true);
+        m.flush_blocking(Duration::from_secs(10));
+        drop((g, m));
+
+        // Bob does not connect again; his two hours still fill the pool's one.
+        let m = meter(config);
+        m.set_team_directory(Arc::new(Dir));
+        assert_eq!(m.usage(&ada).hours_used, 2.0);
+        let refused = m.enter_enforced(&ada, "mach-2").unwrap_err();
+        assert_eq!(refused.code, "plan_limit_hours");
+    }
+
     #[tokio::test]
     async fn erasing_a_user_drops_usage_events_and_the_file_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -2020,6 +2091,12 @@ mod tests {
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.0));
     }
 
+    /// The instant `age` ago.
+    fn ago(age: Duration) -> Instant {
+        let at = Instant::now().checked_sub(age);
+        at.expect("the clock is old enough")
+    }
+
     #[test]
     fn a_relayed_mesh_session_accrues_hours_while_its_packets_cross_the_relay() {
         let m = meter(fast());
@@ -2031,7 +2108,7 @@ mod tests {
         assert_eq!(m.usage(&ada).hours_used, 0.5);
         // The path went direct: relayed packets stop, and LINGER after the
         // last one so do the hours (the session stays live).
-        let long_ago = Instant::now() - LINGER - Duration::from_secs(1);
+        let long_ago = ago(LINGER + Duration::from_secs(1));
         m.state
             .lock()
             .unwrap()
@@ -2042,7 +2119,7 @@ mod tests {
             .get_mut("mach-1")
             .unwrap()
             .relay_seen = Some(long_ago);
-        m.relayed("ada", "mach-1", long_ago - Duration::from_secs(5)); // older: ignored
+        m.relayed("ada", "mach-1", ago(LINGER + Duration::from_secs(6))); // older: ignored
         m.tick(Duration::from_secs(1800), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.5));
@@ -2074,7 +2151,7 @@ mod tests {
             .sessions
             .get_mut("mach-1")
             .unwrap()
-            .relay_seen = Some(Instant::now() - LINGER - Duration::from_secs(1));
+            .relay_seen = Some(ago(LINGER + Duration::from_secs(1)));
         m.tick(Duration::from_secs(3600), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 1.0));
@@ -2104,6 +2181,23 @@ mod tests {
         );
         assert_eq!(v.reasons, vec!["sessions"]);
         assert!(m.usage(&ada).soft_limit_reached);
+    }
+
+    #[test]
+    fn events_at_capacity_drop_the_oldest_and_keep_the_newest() {
+        let m = meter(fast());
+        let mut st = m.state.lock().unwrap();
+        for i in 0..MAX_EVENTS + 50 {
+            push_event(&mut st, serde_json::json!({"n": i}));
+        }
+        assert_eq!(st.events.len(), MAX_EVENTS);
+        assert_eq!(st.events.front().unwrap()["n"], 50);
+        assert_eq!(st.events.back().unwrap()["n"], MAX_EVENTS + 49);
+        drop(st);
+        let taken = m.take_events(false);
+        assert_eq!(taken.len(), MAX_EVENTS);
+        assert_eq!(taken[0]["n"], 50);
+        assert_eq!(taken[MAX_EVENTS - 1]["n"], MAX_EVENTS + 49);
     }
 
     #[test]

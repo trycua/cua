@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "libs/cua-bench/**"
-      - "libs/cua-bench-rl/**"
       - "libs/python/cua-sandbox/**"
       - ".github/workflows/ci-py-bench.yml"
       - ".github/workflows/py-reusable-build.yml"
@@ -37,7 +36,9 @@ jobs:
         working-directory: libs/cua-bench
     steps:
       - name: Check out Cua
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -63,29 +64,3 @@ jobs:
         if: always()
         with:
           suite: pytest-cua-bench
-
-  test-rl:
-    name: cua-bench-rl (workers, dataloader) tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      CUA_TELEMETRY_ENABLED: "false"
-    defaults:
-      run:
-        working-directory: libs/cua-bench-rl
-    steps:
-      - name: Check out Cua
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: Set up uv and Python
-        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
-        with:
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: libs/cua-bench-rl/uv.lock
-
-      - name: Install
-        run: uv sync --frozen --extra dev
-
-      - name: Tests
-        run: uv run --frozen pytest -q

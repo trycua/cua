@@ -5,19 +5,12 @@
 //!
 //! Used to authorize sensitive settings changes — currently the
 //! unattended-teleport permissions, so they cannot be loosened without the
-//! device owner present. Mirrors rcdp's app-session biometric gate.
-//!
-//! `CUA_SKIP_BIOMETRIC=1` bypasses the gate (tests only; never in shipping use).
+//! device owner present. Mirrors rcdp's app-session biometric gate. There is
+//! no bypass, in any build.
 
 /// Authorize a sensitive action with the OS. Returns `Ok(())` when the device
 /// owner authenticates, else a human-readable error.
 pub fn authorize(reason: &str) -> Result<(), String> {
-    if std::env::var("CUA_SKIP_BIOMETRIC")
-        .map(|v| v == "1")
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
     #[cfg(target_os = "macos")]
     {
         macos::authorize(reason)

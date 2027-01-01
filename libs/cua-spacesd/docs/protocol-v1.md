@@ -53,8 +53,8 @@ datagrams with this 24-byte network-order header:
 | `20..24` | complete length-prefixed packet size |
 
 The receiver accepts fragments out of order but allocates only one newest
-incomplete packet. A newer packet or the 150 ms deadline discards an incomplete
-older packet. Losing keyframe fragments triggers `RequestKeyframe` on the
+incomplete packet. A newer packet, or 150 ms without a new fragment, discards an
+incomplete older packet. Losing keyframe fragments triggers `RequestKeyframe` on the
 reliable stream. QUIC's non-waiting datagram queue may evict older media so
 input and current video never wait behind obsolete frames. The same protocol
 token is still required for a non-loopback listener and is encrypted by QUIC.

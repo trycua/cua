@@ -96,8 +96,67 @@ fn timeout_in(phase: &str) -> &'static str {
     }
 }
 
+/// What to do about [`untrusted_certificate`], for the end of the error a
+/// person reads.
+pub const UNTRUSTED_CERTIFICATE_HINT: &str = "The container engine does not trust the \
+     registry's TLS certificate. If a corporate proxy or VPN (such as Cloudflare WARP or \
+     Zscaler) inspects HTTPS here, its CA certificate has to be trusted on this computer: on a \
+     Mac, set it to Always Trust in the System keychain. Then stop your Linux Spaces and create \
+     this one again";
+
+/// Whether an error says a TLS certificate comes from a CA this side does
+/// not trust. Trying again fails the same way until the CA is trusted,
+/// unlike a handshake the network cut short.
+pub fn untrusted_certificate(message: &str) -> bool {
+    has(
+        &message.to_ascii_lowercase(),
+        &[
+            // Go (Docker, containerd).
+            "unknown authority",
+            "certificate is not trusted",
+            // OpenSSL, Node and curl.
+            "certificate verify failed",
+            "unable to verify the first certificate",
+            "unable to get local issuer certificate",
+            "self-signed certificate",
+            "self signed certificate",
+            // rustls.
+            "unknownissuer",
+        ],
+    )
+}
+
 fn has(l: &str, any: &[&str]) -> bool {
     any.iter().any(|n| l.contains(n))
+}
+
+/// Whether the text gives one of these HTTP status codes: the number on its
+/// own, not part of a larger one (`13402`) and not an amount (`401 MB`).
+fn says_status(l: &str, codes: &[&str]) -> bool {
+    const UNITS: &[&str] = &[
+        "b", "kb", "mb", "gb", "kib", "mib", "gib", "bytes", "ms", "s", "sec", "seconds",
+    ];
+    codes.iter().any(|code| {
+        l.match_indices(code).any(|(i, _)| {
+            let (before, after) = (&l[..i], &l[i + code.len()..]);
+            let starts = before
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '=' | '"' | '\''));
+            let mut next = after.chars();
+            let ends = match next.next() {
+                Some('.') => !next.next().is_some_and(|c| c.is_ascii_digit()),
+                Some(c) => !c.is_alphanumeric() && !matches!(c, '/' | '%' | '_'),
+                None => true,
+            };
+            let unit = after
+                .trim_start()
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            starts && ends && !UNITS.contains(&unit)
+        })
+    })
 }
 
 /// The cause the text names, if it names one.
@@ -158,9 +217,9 @@ fn from_text(message: &str, phase: &str, local: bool) -> Option<&'static str> {
             "payment required",
             "plan limit",
             "seat limit",
-            "402 ",
         ],
-    ) {
+    ) || says_status(&l, &["402"])
+    {
         return Some("quota_exceeded");
     }
     if has(
@@ -274,11 +333,11 @@ fn from_text(message: &str, phase: &str, local: bool) -> Option<&'static str> {
             "network is unreachable",
             "no internet",
             "tls handshake",
-            "certificate verify failed",
             "proxyconnect",
             "failed to lookup address",
         ],
-    ) {
+    ) || untrusted_certificate(&l)
+    {
         return Some("network");
     }
     // The Space booted but its service (cua-spacesd, the computer server)
@@ -322,8 +381,8 @@ fn from_text(message: &str, phase: &str, local: bool) -> Option<&'static str> {
 }
 
 /// An image download failure split by why: the image is not there, the
-/// registry refused, the network failed, the registry rate-limited, or it
-/// stopped partway.
+/// registry refused, its TLS certificate is not trusted, the network failed,
+/// the registry rate-limited, or it stopped partway.
 fn image_pull(l: &str, phase: &str) -> Option<&'static str> {
     let about_pull = phase == "pulling"
         || has(
@@ -344,10 +403,10 @@ fn image_pull(l: &str, phase: &str) -> Option<&'static str> {
     if !about_pull {
         return None;
     }
-    if has(
-        l,
-        &["toomanyrequests", "too many requests", "rate limit", " 429"],
-    ) {
+    if untrusted_certificate(l) {
+        return Some("image_pull_tls");
+    }
+    if has(l, &["toomanyrequests", "too many requests", "rate limit"]) || says_status(l, &["429"]) {
         return Some("image_pull_rate_limited");
     }
     if has(
@@ -358,11 +417,10 @@ fn image_pull(l: &str, phase: &str) -> Option<&'static str> {
             "unauthorized",
             "authentication required",
             "denied: ",
-            " 401",
-            " 403",
             "forbidden",
         ],
-    ) {
+    ) || says_status(l, &["401", "403"])
+    {
         return Some("image_pull_auth");
     }
     if has(
@@ -375,11 +433,11 @@ fn image_pull(l: &str, phase: &str) -> Option<&'static str> {
             "repository does not exist",
             "no such image",
             "lume api 404",
-            " 404",
             "no matching manifest",
             "manifest in image index",
         ],
-    ) {
+    ) || says_status(l, &["404"])
+    {
         return Some("image_pull_not_found");
     }
     if has(
@@ -430,6 +488,7 @@ pub const TEXT_KINDS: &[&str] = &[
     "image_pull_rate_limited",
     "image_pull_auth",
     "image_pull_not_found",
+    "image_pull_tls",
     "image_pull_network",
     "image_pull",
     "runtime_permission",
@@ -455,6 +514,34 @@ mod tests {
 
     fn kind<'a>(message: &'a str, phase: &'a str, variant: &'a str) -> &'a str {
         create_failure_kind(message, phase, variant, true)
+    }
+
+    /// A download that broke off names how far it got; the number is not the
+    /// registry's answer, and the pull is worth another try.
+    #[test]
+    fn a_number_that_is_not_a_status_is_not_read_as_one() {
+        for message in [
+            "read 13402 of 90000: connection reset by peer",
+            "failed to pull: got 40312 of 90000 bytes: connection reset by peer",
+            "failed to pull: 403 MB of 900 MB: connection reset by peer",
+            "failed to pull: layer 404/900: connection reset by peer",
+            "failed to pull: stopped at 4290 of 9000: connection reset by peer",
+        ] {
+            assert_eq!(
+                kind(message, "pulling", "Runtime"),
+                "image_pull_network",
+                "{message}"
+            );
+        }
+        for (message, want) in [
+            ("registry: HTTP 401", "image_pull_auth"),
+            ("registry: status 403: no", "image_pull_auth"),
+            ("registry: (404) gone", "image_pull_not_found"),
+            ("registry: HTTP 429.", "image_pull_rate_limited"),
+            ("relay: 402 pay first", "quota_exceeded"),
+        ] {
+            assert_eq!(kind(message, "pulling", "Runtime"), want, "{message}");
+        }
     }
 
     /// The rest of a local `runtime` failure is named by cause, and the
@@ -685,6 +772,41 @@ mod tests {
             "image_pull"
         );
         assert_eq!(kind("boom", p, ""), "image_pull");
+    }
+
+    /// A certificate from an unknown CA (a TLS-inspecting proxy's) is its own
+    /// cause; a handshake the network cut short stays a network failure.
+    #[test]
+    fn an_untrusted_certificate_is_not_a_network_failure() {
+        // What Docker says behind such a proxy, as a create carries it.
+        let docker = "local runtime: container engine: pull ghcr.io/x/y@sha256:1eb4444fdc81: \
+             Docker responded with status code 500: failed to resolve reference \
+             \"ghcr.io/x/y@sha256:1eb4444fdc81\": failed to do request: Head \
+             \"https://ghcr.io/v2/x/y/manifests/sha256:1eb4444fdc81\": tls: failed to verify \
+             certificate: x509: certificate signed by unknown authority";
+        assert_eq!(kind(docker, "", "Runtime"), "image_pull_tls");
+        let hinted = format!("{docker}. {UNTRUSTED_CERTIFICATE_HINT}");
+        assert_eq!(kind(&hinted, "pulling", "Runtime"), "image_pull_tls");
+        for m in [
+            "x509: certificate signed by unknown authority",
+            "SSL: CERTIFICATE_VERIFY_FAILED certificate verify failed",
+            "unable to verify the first certificate",
+            "self-signed certificate in certificate chain",
+            "unable to get local issuer certificate",
+            "invalid peer certificate: UnknownIssuer",
+        ] {
+            assert_eq!(kind(m, "pulling", ""), "image_pull_tls", "{m}");
+            // Outside an image pull it stays the plain network word.
+            assert_eq!(kind(m, "preparing", "Runtime"), "network", "{m}");
+        }
+        for m in [
+            "net/http: TLS handshake timeout",
+            "read tcp 10.0.0.2:443: i/o timeout",
+            "remote error: connection reset by peer",
+        ] {
+            assert!(!untrusted_certificate(m), "{m}");
+            assert_eq!(kind(m, "pulling", ""), "image_pull_network", "{m}");
+        }
     }
 
     #[test]

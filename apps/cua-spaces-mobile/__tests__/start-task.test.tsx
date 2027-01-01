@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
+import { useState } from "react";
 
 import { StartTaskSheet } from "../src/features/task/StartTaskSheet";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
@@ -126,5 +127,36 @@ describe("starting a task from the phone", () => {
     await act(async () => demo.sample!.setOffline(false));
     await fireEvent.press(screen.getByTestId("task-options-retry"));
     expect(await screen.findByText("What do you want to do?")).toBeTruthy();
+  });
+});
+
+describe("a sheet closed while its task is on the way", () => {
+  it("does not move the person from where they went", async () => {
+    const close = jest.fn();
+    const started = jest.fn();
+    let answer!: () => void;
+    let leave!: () => void;
+    function Home() {
+      const [open, setOpen] = useState(true);
+      leave = () => setOpen(false);
+      return open ? <StartTaskSheet onClose={close} onStarted={started} newId={() => "task-0001"} /> : null;
+    }
+    const { demo } = await renderWithApp(<Home />, {
+      wrap: (b) => ({ ...b, startTask: (r) => new Promise((ok, no) => (answer = () => void b.startTask!(r).then(ok, no))) }),
+    });
+    await screen.findByText("What do you want to do?");
+    await fireEvent.changeText(screen.getByTestId("task-input"), "Once only");
+    // Not awaited: the press ends when the task does.
+    void fireEvent.press(screen.getByTestId("task-start"));
+    await waitFor(() => expect(answer).toBeDefined());
+    await act(async () => leave());
+    await act(async () => {
+      answer();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    // The job itself started, once.
+    expect(demo.record.started).toHaveLength(1);
+    expect(started).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
   });
 });

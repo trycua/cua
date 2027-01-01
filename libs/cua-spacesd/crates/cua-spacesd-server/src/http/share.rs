@@ -43,7 +43,7 @@ use crate::context::ServerContext;
 pub const SHARE_PATH: &str = "/share";
 /// Prefix of public (token) shares.
 pub const PUBLIC_PREFIX: &str = "/share/pub/";
-/// The verified caller, as JSON, for the gateway.
+/// The verified caller, as ASCII-only JSON, for the gateway.
 pub const CALLER_HEADER: &str = "x-cua-share-caller";
 
 /// The verified caller the gateway receives.
@@ -90,29 +90,136 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
-/// The request path with a public token cut to its first six characters,
-/// for logs.
-pub fn redact(path: &str) -> String {
+/// The share a request path names, for logs: `/share/<id>`, or a public
+/// token cut to its first six characters. Never the rest of the path, which
+/// is the caller's to choose.
+fn label(path: &str) -> String {
+    let first = |rest: &str| rest.split('/').next().unwrap_or_default().to_owned();
     match path.strip_prefix(PUBLIC_PREFIX) {
         Some(rest) => {
-            let (token, tail) = match rest.find('/') {
-                Some(i) => rest.split_at(i),
-                None => (rest, ""),
-            };
-            let head: String = token.chars().take(6).collect();
-            format!("{PUBLIC_PREFIX}{head}…{tail}")
+            let head: String = first(rest).chars().take(6).collect();
+            format!("{PUBLIC_PREFIX}{head}…")
         }
-        None => path.to_owned(),
+        None => {
+            let rest = path.strip_prefix(SHARE_PATH).unwrap_or_default();
+            format!("{SHARE_PATH}/{}", first(rest.trim_start_matches('/')))
+        }
     }
+}
+
+/// One request's line in the access log, written when this is dropped: a
+/// caller that hangs up before the answer is still recorded.
+///
+/// The log is short and drops its oldest lines, and it folds repeated lines
+/// into one. So it names a share only once the gateway knew it: anybody can
+/// make up links, and a new line for each would push everyone else's out.
+struct Access {
+    ctx: ServerContext,
+    via: &'static str,
+    who: String,
+    what: String,
+}
+
+impl Access {
+    fn new(ctx: &ServerContext, caller: Option<&ShareCaller>) -> Self {
+        let (via, who) = caller.map_or(("public", "anonymous"), |c| (c.via, &c.account));
+        Self {
+            ctx: ctx.clone(),
+            via,
+            who: who.to_owned(),
+            what: "share (no answer)".into(),
+        }
+    }
+
+    fn answered(&mut self, path: &str, status: StatusCode) {
+        self.what = match status {
+            // What the gateway says of a link it does not know, and what this
+            // machine says when it could not ask.
+            StatusCode::NOT_FOUND
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::NOT_IMPLEMENTED
+            | StatusCode::BAD_GATEWAY => "share (not opened)".into(),
+            _ => format!("share {}", label(path)),
+        };
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        self.ctx
+            .auth()
+            .record_access(self.via, &self.who, &self.what);
+    }
+}
+
+/// `headers` as the caller's credentials on this route. An app opened through
+/// its link posts to itself and opens WebSockets with this host's origin,
+/// which identifies nobody elsewhere on this server (see `crate::tailnet`);
+/// here it only reaches a share whose id the page already has.
+fn credentials(headers: &HeaderMap) -> HeaderMap {
+    let mut headers = headers.clone();
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let own = match (origins.next().map(|v| v.to_str()), origins.next(), host) {
+        (Some(Ok(origin)), None, Some(host)) => origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host)),
+        _ => false,
+    };
+    if own {
+        headers.remove(header::ORIGIN);
+    }
+    headers
 }
 
 fn refuse(status: StatusCode, message: &'static str) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], message).into_response()
 }
 
+/// `value` as JSON in printable ASCII only: every other character becomes a
+/// `\uXXXX` escape (a surrogate pair above U+FFFF), which any JSON parser
+/// reads back as the same text. In compact JSON such characters occur only
+/// inside strings, so escaping them never touches the structure.
+#[cfg(unix)]
+fn ascii_json(value: &impl Serialize) -> serde_json::Result<String> {
+    let json = serde_json::to_string(value)?;
+    let mut out = String::with_capacity(json.len());
+    let mut units = [0u16; 2];
+    for c in json.chars() {
+        if matches!(c, ' '..='~') {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The [`CALLER_HEADER`] value for `caller`. A caller that cannot be written
+/// is an error of this machine: sent on without the header, the gateway would
+/// take a signed-in account for an anonymous one.
+#[cfg(unix)]
+#[allow(clippy::result_large_err)]
+fn caller_header(caller: &impl Serialize) -> Result<HeaderValue, Response> {
+    ascii_json(caller)
+        .ok()
+        .and_then(|json| HeaderValue::from_str(&json).ok())
+        .ok_or_else(|| {
+            tracing::error!("could not write the verified share caller as a header");
+            refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not pass your account to the share gateway",
+            )
+        })
+}
+
 /// `ANY /share` and `/share/{*rest}`.
 pub async fn handle(State(ctx): State<ServerContext>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
+    // From before the caller is checked, so no revocation is missed.
+    let revoked = ctx.connection_revocations();
     let gateway = match ctx.auth().share_gateway() {
         Ok(Some(socket)) => socket,
         Ok(None) => return refuse(StatusCode::NOT_FOUND, "not found"),
@@ -122,21 +229,15 @@ pub async fn handle(State(ctx): State<ServerContext>, request: Request) -> Respo
     let caller = if path.starts_with(PUBLIC_PREFIX) {
         None
     } else {
-        match caller_of(&ctx, headers) {
+        match caller_of(&ctx, &credentials(headers)) {
             Ok(caller) => Some(caller),
             Err(response) => return response,
         }
     };
-    match &caller {
-        Some(c) => ctx
-            .auth()
-            .record_access(c.via, &c.account, &format!("share {}", redact(&path))),
-        None => {
-            ctx.auth()
-                .record_access("public", "anonymous", &format!("share {}", redact(&path)))
-        }
-    }
-    proxy(gateway, request, caller).await
+    let mut access = Access::new(&ctx, caller.as_ref());
+    let response = proxy(gateway, request, caller, revoked).await;
+    access.answered(&path, response.status());
+    response
 }
 
 #[allow(clippy::result_large_err)]
@@ -146,6 +247,14 @@ fn caller_of(ctx: &ServerContext, headers: &HeaderMap) -> Result<ShareCaller, Re
             let Some(account) = grant.account else {
                 return Err(refuse(StatusCode::FORBIDDEN, "no account on this call"));
             };
+            // Neither reaches a plain HTTP route, whatever its account opens
+            // from a computer.
+            if account.phone.is_some() || account.space.is_some() {
+                return Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    "this link cannot be opened from a phone or with access to one Space's thread",
+                ));
+            }
             Ok(ShareCaller {
                 account: account.account,
                 email: account.email,
@@ -186,6 +295,7 @@ async fn proxy(
     socket: std::path::PathBuf,
     request: Request,
     caller: Option<ShareCaller>,
+    mut revoked: tokio::sync::watch::Receiver<u64>,
 ) -> Response {
     use hyper_util::rt::TokioIo;
 
@@ -221,11 +331,10 @@ async fn proxy(
         }
     }
     if let Some(caller) = &caller {
-        if let Ok(json) = serde_json::to_string(caller) {
-            if let Ok(v) = HeaderValue::from_str(&json) {
-                headers.insert(HeaderName::from_static(CALLER_HEADER), v);
-            }
-        }
+        match caller_header(caller) {
+            Ok(v) => headers.insert(HeaderName::from_static(CALLER_HEADER), v),
+            Err(response) => return response,
+        };
     }
     let path_and_query = parts
         .uri
@@ -269,11 +378,19 @@ async fn proxy(
             return refuse(StatusCode::BAD_GATEWAY, "unexpected protocol switch");
         };
         let gateway_upgrade = hyper::upgrade::on(&mut response);
-        tokio::spawn(async move {
+        let splice = async move {
             if let (Ok(client), Ok(gateway)) = (client_upgrade.await, gateway_upgrade.await) {
                 let mut client = TokioIo::new(client);
                 let mut gateway = TokioIo::new(gateway);
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut gateway).await;
+            }
+        };
+        // An upgraded connection is no longer the server's to drop when the
+        // access that opened it is revoked.
+        tokio::spawn(async move {
+            tokio::select! {
+                () = splice => {}
+                _ = revoked.changed() => {}
             }
         });
         let (head, _) = response.into_parts();
@@ -292,7 +409,12 @@ async fn proxy(
 }
 
 #[cfg(not(unix))]
-async fn proxy(_: std::path::PathBuf, _: Request, _: Option<ShareCaller>) -> Response {
+async fn proxy(
+    _: std::path::PathBuf,
+    _: Request,
+    _: Option<ShareCaller>,
+    _: tokio::sync::watch::Receiver<u64>,
+) -> Response {
     refuse(
         StatusCode::NOT_IMPLEMENTED,
         "shares need a Unix socket gateway; not available on this OS",
@@ -304,15 +426,161 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_are_cut_in_logs() {
+    fn logs_name_the_share_and_nothing_else() {
+        for (path, name) in [
+            ("/share/pub/abcdef0123456789/x/y", "/share/pub/abcdef…"),
+            ("/share/pub/ab", "/share/pub/ab…"),
+            ("/share/0123456789abcdef/", "/share/0123456789abcdef"),
+            ("/share/0123456789abcdef/x/y", "/share/0123456789abcdef"),
+            ("/share", "/share/"),
+        ] {
+            assert_eq!(label(path), name);
+        }
+    }
+
+    /// A phone and a thread grant reach their short lists of calls and no
+    /// plain HTTP route, whatever their account opens from a computer.
+    #[test]
+    fn a_phone_and_a_thread_grant_open_no_share() {
+        use crate::auth::{ExternalAuthenticator, ExternalGrant, PhoneCaller, RelayCaller};
+        struct As(RelayCaller);
+        impl ExternalAuthenticator for As {
+            fn authenticate(&self, _: &HeaderMap) -> Option<Result<ExternalGrant, String>> {
+                Some(Ok(ExternalGrant {
+                    host_only: true,
+                    account: Some(self.0.clone()),
+                    ..ExternalGrant::full(Default::default())
+                }))
+            }
+        }
+        let ctx = ServerContext::new(crate::config::ServerConfig::default(), None);
+        let opened = |account: RelayCaller| {
+            ctx.auth().set_external(std::sync::Arc::new(As(account)));
+            caller_of(&ctx, &HeaderMap::new()).map_err(|r| r.status())
+        };
+        let computer = RelayCaller {
+            account: "ada".into(),
+            role: "owner".into(),
+            teams: vec!["t1".into()],
+            ..Default::default()
+        };
+        assert_eq!(opened(computer.clone()).unwrap().role, "owner");
+        let phone = RelayCaller {
+            phone: Some(PhoneCaller {
+                device: "dev_1".into(),
+            }),
+            ..computer.clone()
+        };
+        assert_eq!(opened(phone).unwrap_err(), StatusCode::FORBIDDEN);
+        let guest = RelayCaller {
+            role: "shared".into(),
+            space: Some("space-1".into()),
+            ..computer
+        };
+        assert_eq!(opened(guest).unwrap_err(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn only_the_hosts_own_origin_is_set_aside() {
+        let kept = |host: &str, origins: &[&str]| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, host.parse().unwrap());
+            for origin in origins {
+                h.append(header::ORIGIN, origin.parse().unwrap());
+            }
+            credentials(&h).contains_key(header::ORIGIN)
+        };
+        assert!(!kept("mini:3211", &["http://mini:3211"]));
+        assert!(!kept("mini:3211", &["http://MINI:3211"]));
+        for other in [
+            "https://evil.example",
+            "http://mini:80",
+            "http://mini",
+            "null",
+        ] {
+            assert!(kept("mini:3211", &[other]), "{other}");
+        }
+        assert!(kept("mini:3211", &["http://mini:3211", "null"]));
+    }
+
+    #[cfg(unix)]
+    fn named(name: &str) -> ShareCaller {
+        ShareCaller {
+            account: "ada".into(),
+            email: None,
+            name: Some(name.into()),
+            role: "owner".into(),
+            teams: vec!["t1".into()],
+            via: "relay",
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_name_becomes_a_printable_ascii_header() {
+        for (name, wire) in [
+            ("Ada \"A\" \\ Byron", r#"Ada \"A\" \\ Byron"#),
+            ("Zo\u{eb}", r"Zo\u00eb"),
+            ("Fran\u{e7}ois", r"Fran\u00e7ois"),
+            ("\u{7530}\u{4e2d}", r"\u7530\u4e2d"),
+            // Above U+FFFF: an emoji and a CJK extension B character.
+            ("\u{1f980}\u{20bb7}", r"\ud83e\udd80\ud842\udfb7"),
+            // The edges of one and two UTF-16 units.
+            (
+                "\u{ffff}\u{10000}\u{10ffff}",
+                r"\uffff\ud800\udc00\udbff\udfff",
+            ),
+            // JSON leaves DEL and the C1 controls alone; a header may not.
+            (
+                "\0\t\r\n\u{1f}\u{7f}\u{80}",
+                r"\u0000\t\r\n\u001f\u007f\u0080",
+            ),
+        ] {
+            let caller = named(name);
+            let value = caller_header(&caller).expect("a header");
+            // `to_str` is how the gateway reads it.
+            let text = value.to_str().expect("visible ASCII");
+            assert_eq!(
+                text,
+                format!(
+                    r#"{{"account":"ada","name":"{wire}","role":"owner","teams":["t1"],"via":"relay"}}"#
+                )
+            );
+            assert!(text.bytes().all(|b| (0x20..0x7f).contains(&b)), "{text}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).unwrap(),
+                serde_json::to_value(&caller).unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_field_is_escaped() {
+        let caller = ShareCaller {
+            account: "\u{e9}1".into(),
+            email: Some("zo\u{eb}@example.com".into()),
+            name: None,
+            role: "shared".into(),
+            teams: vec!["\u{7530}".into()],
+            via: "relay",
+        };
         assert_eq!(
-            redact("/share/pub/abcdef0123456789/x/y"),
-            "/share/pub/abcdef…/x/y"
+            caller_header(&caller).unwrap(),
+            r#"{"account":"\u00e91","email":"zo\u00eb@example.com","role":"shared","teams":["\u7530"],"via":"relay"}"#
         );
-        assert_eq!(redact("/share/pub/ab"), "/share/pub/ab…");
-        assert_eq!(
-            redact("/share/0123456789abcdef/"),
-            "/share/0123456789abcdef/"
-        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_that_cannot_be_written_is_an_error() {
+        struct Unwritable;
+        impl Serialize for Unwritable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("unwritable"))
+            }
+        }
+        let response = caller_header(&Unwritable).unwrap_err();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

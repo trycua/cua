@@ -8,7 +8,7 @@ import types
 from dataclasses import dataclass, field
 
 import pytest
-from cua_bench.agents import FailureMode, get_agent
+from cua_bench.agents import FailureMode
 from cua_bench.agents.harness_agent import (
     HarnessAgent,
     failure_mode,
@@ -133,11 +133,6 @@ def fake_cua(monkeypatch):
     return mod
 
 
-def test_registered_as_harness():
-    assert get_agent("harness") is HarnessAgent
-    assert HarnessAgent.name() == "harness"
-
-
 async def test_runs_the_task_in_the_sessions_sandbox(tmp_path):
     run = FakeRun()
     agents = FakeAgents(run)
@@ -179,7 +174,7 @@ async def test_settings_from_the_environment(monkeypatch):
 async def test_a_direct_spacesd(fake_cua):
     fake_cua.direct_agents = FakeAgents(FakeRun())
     agent = HarnessAgent(spacesd_url="http://10.0.0.5:3211", spacesd_token="t")
-    r = await agent.perform_task("t", session=object())
+    r = await agent.perform_task("t", session=types.SimpleNamespace())
     assert r.failure_mode == FailureMode.NONE
     assert fake_cua.guests == [("http://10.0.0.5:3211", "t")]
 

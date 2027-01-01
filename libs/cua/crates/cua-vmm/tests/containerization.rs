@@ -78,7 +78,13 @@ async fn a_space_runs_stops_resumes_and_is_deleted() {
         Some("CUA_ENV_TOKEN=tok-0123456789\n")
     );
     assert_eq!(f.file("c/sb-one.envmode").unwrap().trim(), "600");
-    assert!(!rt.config().root.join("run").join("sb-one.env").exists());
+    assert_eq!(
+        std::fs::read_dir(rt.config().root.join("run"))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        0,
+        "temporary env file must be removed"
+    );
 
     // Lookups.
     assert_eq!(rt.status("sb-one").await.unwrap(), Status::Running);
@@ -166,6 +172,39 @@ async fn the_image_command_replaces_entrypoint_and_cmd() {
         "{run}"
     );
     assert!(!run.contains("--env-file"), "{run}");
+}
+
+/// A container the user made in cua's application root is no Space: nothing
+/// starts, stops, claims or deletes it, and a create under its name fails
+/// without removing it.
+#[tokio::test]
+async fn a_container_cua_did_not_create_is_never_touched() {
+    let f = FakeContainer::new();
+    let rt = f.runtime();
+    rt.start(&spec("sb-ours")).await.unwrap();
+    f.touch("c/postgres.image", "postgres:17");
+    f.touch("c/postgres.labels", "");
+    f.touch("c/postgres.state", "running");
+    let n = "postgres";
+    for (what, r) in [
+        ("delete", rt.delete(n).await),
+        ("stop", rt.stop(n).await),
+        ("suspend", rt.suspend(n).await),
+        ("resume", rt.resume(n).await.map(drop)),
+        ("status", rt.status(n).await.map(drop)),
+        (
+            "claim",
+            rt.claim(n, "sb-new", &cua_vmm::ClaimIdentity::default())
+                .await
+                .map(drop),
+        ),
+    ] {
+        assert!(matches!(r, Err(VmmError::NotFound(_))), "{what}: {r:?}");
+    }
+    rt.start(&spec(n)).await.unwrap_err();
+    assert_eq!(f.file("c/postgres.state").as_deref(), Some("running"));
+    assert_eq!(f.file("c/postgres.image").as_deref(), Some("postgres:17"));
+    rt.delete("sb-ours").await.unwrap();
 }
 
 #[tokio::test]

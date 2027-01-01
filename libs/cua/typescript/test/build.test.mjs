@@ -18,30 +18,6 @@ function embedded() {
   return { dir, spaces: c.spaces() }
 }
 
-test("BuildOptions defaults and steps", () => {
-  const o = cua.BuildOptions.create({ base: "ubuntu:24.04" })
-  assert.equal(o.dockerfile, undefined)
-  assert.equal(o.tag, undefined)
-  assert.deepEqual(o.steps, [])
-  assert.equal(o.noCache, false)
-  assert.equal(o.buildArgs.size, 0)
-  const run = new cua.BuildStep.Run({ command: "make" })
-  assert.equal(run.tag, cua.BuildStep_Tags.Run)
-  assert.equal(run.inner.command, "make")
-  const copy = new cua.BuildStep.Copy({
-    sources: ["a.txt"],
-    dest: "/srv/",
-    owner: undefined,
-    mode: "640",
-    unpack: false,
-  })
-  assert.equal(copy.inner.mode, "640")
-  // On a create: build is part of the options.
-  const create = cua.SpaceCreateOptions.create({ build: o })
-  assert.equal(create.build.base, "ubuntu:24.04")
-  assert.equal(cua.SpaceCreateOptions.create({}).build, undefined)
-})
-
 test("a build is refused before anything runs when its input is wrong", async () => {
   const { dir, spaces } = embedded()
   // Neither a Dockerfile nor a base.

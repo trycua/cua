@@ -6,10 +6,17 @@
 //! stream breaks). Resumable uploads derive a deterministic upload id from
 //! the destination and content hash, so an interrupted transfer — even from
 //! a new process — continues from the server's `received_bytes`.
+//!
+//! An append reaches the file as it is sent, so nothing of it may be sent
+//! twice: it uses the resumable protocol on either transport, under an id of
+//! its own, and an interrupted chunk is repeated at its offset, which the
+//! guest takes at most once. Never started over, it fails when the guest no
+//! longer knows it.
 
 use crate::{
     client::SpacesdClient,
-    error::{Error, ErrorDetails, Result},
+    error::{Error, ErrorDetails, Result, printable},
+    host_path::{new_host_file_under, publish_new},
     process::duration_pb,
     transport::Transport,
 };
@@ -189,10 +196,12 @@ pub struct UploadOptions {
     /// Chunk size (0 = server preferred, else 1 MiB).
     pub chunk_size: usize,
     /// Force (`Some(true)`) or forbid (`Some(false)`) the resumable protocol.
-    /// `None` picks `WriteFile` on native gRPC and resumable on gRPC-Web.
+    /// `None` picks `WriteFile` on native gRPC and resumable on gRPC-Web
+    /// and for an append.
     pub resumable: Option<bool>,
     /// Explicit upload id (resumable protocol). Default: derived from the
-    /// path and SHA-256.
+    /// path and SHA-256, or random for an append (two of the same bytes are
+    /// two appends).
     pub upload_id: Option<String>,
     /// Partial-upload TTL on the server.
     pub ttl: Option<Duration>,
@@ -253,6 +262,9 @@ pub struct DownloadResult {
 /// From this size an upload uses the driver's largest chunk.
 const LARGE_UPLOAD_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Entries kept from one listing at most.
+const MAX_LISTED_ENTRIES: usize = 2_000_000;
+
 fn resumable_id(path: &str, sha: &str) -> String {
     let mut h = Sha256::new();
     h.update(path.as_bytes());
@@ -283,9 +295,12 @@ impl SpacesdClient {
             n => n.min(max),
         }
         .max(1);
+        let append = options.mode == pb::WriteMode::Append;
         #[cfg(unix)]
         if size >= cua_proto::bulk::MIN_BYTES
             && options.resumable != Some(true)
+            // What the lane leaves undone is sent again from the start.
+            && !append
             // The bulk lane writes as cua-spacesd's own user: not for a
             // write as another user.
             && options.run_as.as_deref().is_none_or(str::is_empty)
@@ -299,7 +314,7 @@ impl SpacesdClient {
         }
         let resumable = options
             .resumable
-            .unwrap_or(self.transport() == Transport::GrpcWeb);
+            .unwrap_or(append || self.transport() == Transport::GrpcWeb);
         if resumable || self.transport() == Transport::GrpcWeb {
             return self
                 .upload_resumable(path, &source, size, &sha, chunk, &options, 0)
@@ -358,9 +373,11 @@ impl SpacesdClient {
     ) -> Result<UploadResult> {
         let header = Self::upload_header(path, size, sha, options);
         let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteFileRequest>(4);
-        let producer = {
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut producer = {
             let source = source.clone();
             let progress = options.progress.clone();
+            let sent = sent.clone();
             tokio::spawn(async move {
                 if tx
                     .send(pb::WriteFileRequest {
@@ -395,6 +412,7 @@ impl SpacesdClient {
                     {
                         break;
                     }
+                    sent.store(offset, Ordering::Relaxed);
                     if let Some(p) = &progress {
                         p.store(offset, Ordering::Relaxed);
                     }
@@ -402,13 +420,35 @@ impl SpacesdClient {
                 Ok::<_, Error>(())
             })
         };
-        let resp = self
-            .filesystem()
-            .write_file(tokio_stream::wrappers::ReceiverStream::new(rx))
-            .await;
-        let produced = producer.await.map_err(|e| Error::Protocol(e.to_string()))?;
-        let resp = resp?.into_inner();
-        produced?;
+        // The guest may take as long as the data needs, but not stop taking
+        // it, nor answer and leave the rest hanging.
+        let mut client = self.filesystem();
+        let answer = while_moving(
+            client.write_file(tokio_stream::wrappers::ReceiverStream::new(rx)),
+            &sent,
+            self.long_call_timeout(),
+        )
+        .await;
+        let resp = match answer {
+            Ok(Ok(resp)) => resp.into_inner(),
+            Ok(Err(status)) => {
+                producer.abort();
+                return Err(status.into());
+            }
+            Err(e) => {
+                producer.abort();
+                return Err(e);
+            }
+        };
+        match tokio::time::timeout(self.inner.options.call_timeout, &mut producer).await {
+            Ok(produced) => produced.map_err(|e| Error::Protocol(e.to_string()))??,
+            Err(_) => {
+                producer.abort();
+                return Err(Error::Protocol(
+                    "the Space answered an upload before taking all of it".into(),
+                ));
+            }
+        }
         verify(sha, &resp.sha256)?;
         Ok(UploadResult {
             entry: resp.entry,
@@ -430,10 +470,14 @@ impl SpacesdClient {
         options: &UploadOptions,
         mut resumes: u32,
     ) -> Result<UploadResult> {
-        let upload_id = options
-            .upload_id
-            .clone()
-            .unwrap_or_else(|| resumable_id(path, sha));
+        let append = options.mode == pb::WriteMode::Append;
+        let upload_id = options.upload_id.clone().unwrap_or_else(|| {
+            if append {
+                format!("cua-{:032x}", rand::random::<u128>())
+            } else {
+                resumable_id(path, sha)
+            }
+        });
         let policy = self.retry_policy();
         let begin_req = pb::BeginUploadRequest {
             header: Some(Self::upload_header(path, size, sha, options)),
@@ -444,7 +488,7 @@ impl SpacesdClient {
             policy
                 .run(|_| {
                     let req = req.clone();
-                    async move { Ok(self.filesystem().begin_upload(req).await?.into_inner()) }
+                    async move { self.call(self.filesystem().begin_upload(req)).await }
                 })
                 .await
         };
@@ -460,6 +504,9 @@ impl SpacesdClient {
             resumes = resumes.max(1);
         }
         let mut failures = 0u32;
+        // Only bytes the guest never held before count as progress: one that
+        // goes back and forth, or stands still, runs out of attempts.
+        let mut furthest = offset;
         while offset < size {
             let data = source.read_at(offset, chunk).await?;
             if data.is_empty() {
@@ -473,34 +520,42 @@ impl SpacesdClient {
                 data,
                 ..Default::default()
             };
-            match self.filesystem().upload_chunk(req).await {
-                Ok(resp) => {
-                    failures = 0;
-                    offset = resp.into_inner().received_bytes;
-                    if let Some(p) = &options.progress {
-                        p.store(offset, Ordering::Relaxed);
+            let (held, moved) = match self.long_call(self.filesystem().upload_chunk(req)).await {
+                Ok(resp) => (resp.received_bytes, resp.received_bytes > offset),
+                Err(Error::OffsetMismatch {
+                    expected_offset: Some(expected),
+                    ..
+                }) => (expected, false),
+                Err(e) if e.is_retryable() && failures + 1 < policy.max_attempts => {
+                    failures += 1;
+                    resumes += 1;
+                    tracing::debug!(offset, error = %e, "upload interrupted; resuming");
+                    tokio::time::sleep(policy.backoff(failures)).await;
+                    // Ask the server where it is. One that lost the upload
+                    // begins it anew, which must not happen to an append: its
+                    // chunk is repeated instead.
+                    if !append {
+                        offset = begin(begin_req.clone()).await?.received_bytes;
                     }
+                    continue;
                 }
-                Err(status) => {
-                    let err = Error::from(status);
-                    match err {
-                        Error::OffsetMismatch {
-                            expected_offset: Some(expected),
-                            ..
-                        } => {
-                            offset = expected;
-                        }
-                        e if e.is_retryable() && failures + 1 < policy.max_attempts => {
-                            failures += 1;
-                            resumes += 1;
-                            tracing::debug!(offset, error = %e, "upload interrupted; resuming");
-                            tokio::time::sleep(policy.backoff(failures)).await;
-                            // Ask the server where it is.
-                            offset = begin(begin_req.clone()).await?.received_bytes;
-                        }
-                        e => return Err(e),
-                    }
+                Err(e) => return Err(e),
+            };
+            offset = held;
+            if offset > furthest {
+                furthest = offset;
+                failures = 0;
+            } else if !moved {
+                failures += 1;
+                if failures >= policy.max_attempts {
+                    return Err(Error::Protocol(format!(
+                        "the Space stopped taking the upload at {offset} of {size} bytes"
+                    )));
                 }
+                tokio::time::sleep(policy.backoff(failures)).await;
+            }
+            if let Some(p) = &options.progress {
+                p.store(offset, Ordering::Relaxed);
             }
         }
         let committed = policy
@@ -509,7 +564,7 @@ impl SpacesdClient {
                     upload_id: upload_id.clone(),
                     sha256: sha.to_string(),
                 };
-                async move { Ok(self.filesystem().commit_upload(req).await?.into_inner()) }
+                async move { self.long_call(self.filesystem().commit_upload(req)).await }
             })
             .await?;
         verify(sha, &committed.sha256)?;
@@ -522,7 +577,8 @@ impl SpacesdClient {
         })
     }
 
-    /// Downloads `path` into memory, verifying SHA-256 per segment.
+    /// Downloads `path` into memory, verifying SHA-256 per segment. At most
+    /// [`crate::ConnectOptions::max_collected_bytes`].
     pub async fn download(&self, path: &str) -> Result<Bytes> {
         Ok(self.download_vec(path).await?.into())
     }
@@ -530,16 +586,22 @@ impl SpacesdClient {
     /// [`SpacesdClient::download`] into a `Vec` (sized from the file's
     /// entry up front, so the bytes are copied once).
     pub async fn download_vec(&self, path: &str) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        self.download_with(path, DownloadOptions::default(), &mut buf)
+        let mut sink = InMemory {
+            client: self,
+            bytes: Vec::new(),
+        };
+        self.download_with(path, DownloadOptions::default(), &mut sink)
             .await?;
-        Ok(buf)
+        Ok(sink.bytes)
     }
 
-    /// Downloads `path` to a local file. The bytes land in a fresh temp file
+    /// Downloads `path` to the exact local file named, replacing it. For a
+    /// name that came from the guest use [`SpacesdClient::download_under`],
+    /// which checks it and never replaces. The bytes land in a fresh temp file
     /// next to `local` that is renamed over it only once the whole download
     /// verified, so a failed or interrupted download leaves any existing
-    /// `local` untouched.
+    /// `local` untouched. On Unix a file it replaces keeps its permission
+    /// bits; a new one is readable by its owner only (0600).
     pub async fn download_to_file(
         &self,
         path: &str,
@@ -550,6 +612,8 @@ impl SpacesdClient {
         let written = async {
             let res = self.download_with(path, options, &mut f).await?;
             f.flush().await?;
+            #[cfg(unix)]
+            keep_permissions(&f, local).await?;
             f.sync_all().await?;
             drop(f);
             tokio::fs::rename(&tmp, local).await?;
@@ -562,9 +626,39 @@ impl SpacesdClient {
         written
     }
 
+    /// Downloads `path` to the new file `rel` (`/`-separated) under the
+    /// existing host folder `root`, creating the folders between them. `rel`
+    /// may come from the guest: a name that is not a plain file name on every
+    /// host is refused ([`crate::check_host_relative_path`]), a symlink below
+    /// `root` is never followed and an existing file is never replaced. The
+    /// file appears only once the whole download verified, readable by its
+    /// owner only (0600) on Unix.
+    pub async fn download_under(
+        &self,
+        path: &str,
+        root: &Path,
+        rel: &str,
+        options: DownloadOptions,
+    ) -> Result<DownloadResult> {
+        let local = new_host_file_under(root, rel).await?;
+        let (tmp, mut f) = create_download_temp(&local).await?;
+        let written = async {
+            let res = self.download_with(path, options, &mut f).await?;
+            f.flush().await?;
+            f.sync_all().await?;
+            drop(f);
+            publish_new(&tmp, &local).await?;
+            Ok::<_, Error>(res)
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        written
+    }
+
     /// Streams `path` into `sink`. On a dropped stream the download resumes
     /// at the next offset; each segment's SHA-256 is checked against the
-    /// server's.
+    /// server's. A file that was replaced or cut short before the download
+    /// resumed is an error: the parts would be of different contents.
     pub async fn download_with<S: DownloadSink>(
         &self,
         path: &str,
@@ -580,9 +674,13 @@ impl SpacesdClient {
         let mut total = Sha256::new();
         let mut received = 0u64;
         let mut sized = false;
+        let mut version = FileVersion::default();
         let mut resumes = 0u32;
         let mut failures = 0u32;
-        let end_limit = (options.length > 0).then(|| options.offset + options.length);
+        let end_limit = range_end(&options)?;
+        let idle = self.inner.options.idle_timeout;
+        // A sink that failed did not take its chunk: never resumed past it.
+        let mut sink_failed = false;
         // A file big enough to be worth the bulk lane (a Linux VM on this
         // machine) moves through it: the first reply says how big the file
         // is, and small files never leave the network. Whatever the lane
@@ -611,12 +709,17 @@ impl SpacesdClient {
             };
             #[cfg(unix)]
             let mut to_lane = false;
+            let before = received;
             let outcome: Result<bool> = async {
-                let mut stream = self.filesystem().read_file(req).await?.into_inner();
+                let mut stream = tokio::time::timeout(idle, self.filesystem().read_file(req))
+                    .await
+                    .map_err(|_| Error::Timeout(idle))??
+                    .into_inner();
                 let mut segment = (received > 0).then(Sha256::new);
-                while let Some(msg) = stream.message().await? {
+                while let Some(msg) = next_message(&mut stream, idle).await? {
                     match msg.message {
                         Some(ReadMsg::Entry(e)) => {
+                            version.check(&e)?;
                             let rest = e.size.saturating_sub(options.offset);
                             let want = end_limit.map_or(rest, |_| options.length.min(rest));
                             #[cfg(unix)]
@@ -640,6 +743,14 @@ impl SpacesdClient {
                                     options.offset + received
                                 )));
                             }
+                            // Never more than was asked for.
+                            let left = end_limit.map(|e| e - options.offset - received);
+                            if left.is_some_and(|left| c.data.len() as u64 > left) {
+                                return Err(Error::Protocol(format!(
+                                    "the Space sent more than the {} bytes asked for",
+                                    options.length
+                                )));
+                            }
                             if let Some(segment) = segment.as_mut() {
                                 segment.update(&c.data);
                             }
@@ -648,7 +759,10 @@ impl SpacesdClient {
                             if let Some(p) = &options.progress {
                                 p.store(received, Ordering::Relaxed);
                             }
-                            sink.write(c.data.into()).await?;
+                            if let Err(e) = sink.write(c.data.into()).await {
+                                sink_failed = true;
+                                return Err(e);
+                            }
                         }
                         Some(ReadMsg::End(end)) => {
                             if !end.sha256.is_empty() {
@@ -672,7 +786,9 @@ impl SpacesdClient {
             #[cfg(unix)]
             if to_lane {
                 let taken = lane.take().expect("the lane was seen");
-                if let Ok(true) = self
+                // An error is final: the sink lost a chunk, or the file is
+                // no longer the one the download began with.
+                if self
                     .bulk_pull(
                         &taken,
                         path,
@@ -681,17 +797,25 @@ impl SpacesdClient {
                         &mut total,
                         &mut received,
                         &mut sized,
+                        &mut version,
                     )
-                    .await
+                    .await?
                 {
                     break;
                 }
                 // Not (all) delivered: the network resumes from `received`.
                 continue;
             }
+            // Attempts are for a Space that sends nothing more: a long download
+            // may be cut any number of times as long as it moves on.
+            if received > before {
+                failures = 0;
+            }
             match outcome {
                 Ok(_) => break,
-                Err(e) if e.is_retryable() && failures + 1 < policy.max_attempts => {
+                Err(e)
+                    if !sink_failed && e.is_retryable() && failures + 1 < policy.max_attempts =>
+                {
                     failures += 1;
                     resumes += 1;
                     tracing::debug!(received, error = %e, "download interrupted; resuming");
@@ -734,11 +858,11 @@ impl SpacesdClient {
         let capabilities = self.capabilities().await?;
         let message = match capabilities.features.iter().find(|f| f.name == feature) {
             Some(f) if f.supported => return Ok(()),
-            Some(f) if !f.limitation.is_empty() => f.limitation.clone(),
+            Some(f) if !f.limitation.is_empty() => printable(&f.limitation),
             Some(_) => format!("{feature} is not supported on this guest"),
             None => format!(
                 "{older} (this guest runs cua-spacesd {}); use an image with a newer agent",
-                capabilities.version
+                printable(&capabilities.version)
             ),
         };
         Err(Error::FeatureUnsupported {
@@ -766,17 +890,15 @@ impl SpacesdClient {
     ) -> Result<pb::EntryInfo> {
         self.require_file_features(access.run_as.as_deref(), false)
             .await?;
-        self.filesystem()
-            .stat(pb::StatRequest {
-                path: path.into(),
-                no_follow_symlinks: no_follow,
-                xattr_namespace: access.namespace_string(),
-                run_as: access.run_as_string(),
-            })
-            .await?
-            .into_inner()
-            .entry
-            .ok_or_else(|| Error::Protocol("Stat without entry".into()))
+        self.call(self.filesystem().stat(pb::StatRequest {
+            path: path.into(),
+            no_follow_symlinks: no_follow,
+            xattr_namespace: access.namespace_string(),
+            run_as: access.run_as_string(),
+        }))
+        .await?
+        .entry
+        .ok_or_else(|| Error::Protocol("Stat without entry".into()))
     }
 
     /// `ListDir` (all pages).
@@ -798,8 +920,7 @@ impl SpacesdClient {
         let mut token = String::new();
         loop {
             let resp = self
-                .filesystem()
-                .list_dir(pb::ListDirRequest {
+                .long_call(self.filesystem().list_dir(pb::ListDirRequest {
                     path: path.into(),
                     depth,
                     include_hidden: true,
@@ -807,12 +928,24 @@ impl SpacesdClient {
                     page_token: token.clone(),
                     xattr_namespace: access.namespace_string(),
                     run_as: access.run_as_string(),
-                })
-                .await?
-                .into_inner();
+                }))
+                .await?;
+            let empty = resp.entries.is_empty();
             out.extend(resp.entries);
+            if out.len() > MAX_LISTED_ENTRIES {
+                return Err(Error::Protocol(format!(
+                    "the Space listed more than {MAX_LISTED_ENTRIES} entries"
+                )));
+            }
             if resp.next_page_token.is_empty() {
                 return Ok(out);
+            }
+            // The next page starts after this one's entries: with none, or
+            // with the same start, the listing never ends.
+            if empty || resp.next_page_token == token {
+                return Err(Error::Protocol(
+                    "the Space's directory listing does not advance".into(),
+                ));
             }
             token = resp.next_page_token;
         }
@@ -828,17 +961,15 @@ impl SpacesdClient {
     pub async fn make_dir_with(&self, path: &str, access: &FileAccess) -> Result<pb::EntryInfo> {
         self.require_file_features(access.run_as.as_deref(), false)
             .await?;
-        self.filesystem()
-            .make_dir(pb::MakeDirRequest {
-                path: path.into(),
-                parents: true,
-                mode: 0,
-                run_as: access.run_as_string(),
-            })
-            .await?
-            .into_inner()
-            .entry
-            .ok_or_else(|| Error::Protocol("MakeDir without entry".into()))
+        self.call(self.filesystem().make_dir(pb::MakeDirRequest {
+            path: path.into(),
+            parents: true,
+            mode: 0,
+            run_as: access.run_as_string(),
+        }))
+        .await?
+        .entry
+        .ok_or_else(|| Error::Protocol("MakeDir without entry".into()))
     }
 
     /// `Remove`.
@@ -856,14 +987,13 @@ impl SpacesdClient {
     ) -> Result<()> {
         self.require_file_features(access.run_as.as_deref(), false)
             .await?;
-        self.filesystem()
-            .remove(pb::RemoveRequest {
-                path: path.into(),
-                recursive,
-                missing_ok: false,
-                run_as: access.run_as_string(),
-            })
-            .await?;
+        self.long_call(self.filesystem().remove(pb::RemoveRequest {
+            path: path.into(),
+            recursive,
+            missing_ok: false,
+            run_as: access.run_as_string(),
+        }))
+        .await?;
         Ok(())
     }
 
@@ -880,41 +1010,74 @@ impl SpacesdClient {
     ) -> Result<pb::EntryInfo> {
         self.require_file_features(access.run_as.as_deref(), false)
             .await?;
-        self.filesystem()
-            .r#move(pb::MoveRequest {
-                source: source.into(),
-                destination: destination.into(),
-                overwrite,
-                create_parents,
-                run_as: access.run_as_string(),
-            })
-            .await?
-            .into_inner()
-            .entry
-            .ok_or_else(|| Error::Protocol("Move without entry".into()))
+        self.long_call(self.filesystem().r#move(pb::MoveRequest {
+            source: source.into(),
+            destination: destination.into(),
+            overwrite,
+            create_parents,
+            run_as: access.run_as_string(),
+        }))
+        .await?
+        .entry
+        .ok_or_else(|| Error::Protocol("Move without entry".into()))
     }
 }
 
+/// Creates `path` exclusively (never an existing file or symlink). On Unix
+/// only its owner can open it, from the moment it exists.
+pub(crate) async fn create_private(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).await
+}
+
+/// Gives the finished download `f` the permission bits of the regular file at
+/// `local` it is about to replace. Nothing there, or a symlink (the rename
+/// replaces the link, not its target), leaves `f` private. Set-id bits are not
+/// carried over to new contents.
+#[cfg(unix)]
+async fn keep_permissions(f: &tokio::fs::File, local: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let old = match tokio::fs::symlink_metadata(local).await {
+        Ok(old) if old.is_file() => old,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut mode = old.permissions().mode() & 0o777;
+    // Group bits are meant for the old file's group, not for whichever one
+    // the new file got.
+    if f.metadata().await?.gid() != old.gid() {
+        let file = f.try_clone().await?.into_std().await;
+        let gid = old.gid();
+        let moved =
+            tokio::task::spawn_blocking(move || std::os::unix::fs::fchown(&file, None, Some(gid)))
+                .await
+                .map_err(std::io::Error::other)?;
+        if moved.is_err() {
+            mode &= !0o070;
+        }
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+        .await?;
+    Ok(())
+}
+
 /// A fresh, exclusively created temp file beside `local` (never an existing
-/// file or symlink) for [`SpacesdClient::download_to_file`] to fill.
+/// file or symlink) for a download to fill.
 async fn create_download_temp(local: &Path) -> Result<(PathBuf, tokio::fs::File)> {
     let dir = match local.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let name = local
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".into());
     let mut last = None;
     for _ in 0..16 {
-        let tmp = dir.join(format!(".{name}.{:016x}.part", rand::random::<u64>()));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await
-        {
+        // Not named after `local`: a name near the filesystem's limit leaves
+        // no room for a suffix.
+        let tmp = dir.join(format!(".cua-dl-{:016x}.part", rand::random::<u64>()));
+        match create_private(&tmp).await {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(e.into()),
@@ -955,6 +1118,63 @@ impl DownloadSink for tokio::fs::File {
     }
 }
 
+/// The file a download began with, to tell whether the path still holds it
+/// when it is opened again.
+#[derive(Default)]
+pub(crate) struct FileVersion(Option<(u64, Option<pbjson_types::Timestamp>)>);
+
+impl FileVersion {
+    /// Fails when `now` is not the file seen first: it is shorter, or as long
+    /// but written since. One that grew (a log) still begins with the same
+    /// bytes. A size of 0 says nothing: files the kernel makes up have none.
+    pub(crate) fn check(&mut self, now: &pb::EntryInfo) -> Result<()> {
+        let (size, modified_at) = self.0.get_or_insert((now.size, now.modified_at));
+        if now.size < *size || (now.size == *size && *size > 0 && now.modified_at != *modified_at) {
+            return Err(Error::Protocol(format!(
+                "{} changed while it was being downloaded; download it again",
+                printable(&now.path)
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A download kept in memory, up to the client's limit.
+struct InMemory<'a> {
+    client: &'a SpacesdClient,
+    bytes: Vec<u8>,
+}
+
+impl DownloadSink for InMemory<'_> {
+    async fn write(&mut self, chunk: Bytes) -> Result<()> {
+        self.client
+            .check_collected((self.bytes.len() + chunk.len()) as u64)?;
+        DownloadSink::write(&mut self.bytes, chunk).await
+    }
+
+    fn size_hint(&mut self, bytes: u64) {
+        self.bytes
+            .size_hint(bytes.min(self.client.inner.options.max_collected_bytes));
+    }
+}
+
+/// Awaits `work` for as long as `moved` keeps changing: [`Error::Timeout`]
+/// after `idle` without a change.
+async fn while_moving<F: Future>(work: F, moved: &AtomicU64, idle: Duration) -> Result<F::Output> {
+    tokio::pin!(work);
+    let mut last = moved.load(Ordering::Relaxed);
+    loop {
+        if let Ok(done) = tokio::time::timeout(idle, &mut work).await {
+            return Ok(done);
+        }
+        let now = moved.load(Ordering::Relaxed);
+        if now == last {
+            return Err(Error::Timeout(idle));
+        }
+        last = now;
+    }
+}
+
 /// Up to `len` bytes from where `f` is (short only at its end).
 async fn read_chunk(f: &mut tokio::fs::File, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
@@ -970,7 +1190,29 @@ async fn read_chunk(f: &mut tokio::fs::File, len: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn verify(expected: &str, actual: &str) -> Result<()> {
+/// Where the asked range ends, if it does.
+fn range_end(options: &DownloadOptions) -> Result<Option<u64>> {
+    if options.length == 0 {
+        return Ok(None);
+    }
+    let end = options.offset.checked_add(options.length);
+    end.map(Some)
+        .ok_or_else(|| Error::Protocol("the download range is too large".into()))
+}
+
+/// The next message of `stream`, or [`Error::Timeout`] after `idle` without
+/// one.
+pub(crate) async fn next_message<T>(
+    stream: &mut tonic::Streaming<T>,
+    idle: Duration,
+) -> Result<Option<T>> {
+    match tokio::time::timeout(idle, stream.message()).await {
+        Ok(message) => Ok(message?),
+        Err(_) => Err(Error::Timeout(idle)),
+    }
+}
+
+pub(crate) fn verify(expected: &str, actual: &str) -> Result<()> {
     if expected.eq_ignore_ascii_case(actual) {
         Ok(())
     } else {
@@ -978,5 +1220,47 @@ fn verify(expected: &str, actual: &str) -> Result<()> {
             expected: expected.to_string(),
             actual: actual.to_string(),
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn mode(path: &Path) -> u32 {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        meta.permissions().mode() & 0o7777
+    }
+
+    #[tokio::test]
+    async fn a_download_temp_file_is_private_from_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, _f) = create_download_temp(&dir.path().join("out")).await.unwrap();
+        assert_eq!(mode(&tmp), 0o600);
+    }
+
+    #[tokio::test]
+    async fn only_a_replaced_regular_file_passes_its_mode_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out");
+        let link = dir.path().join("link");
+        std::fs::write(&local, "old").unwrap();
+        std::os::unix::fs::symlink(&local, &link).unwrap();
+        for (old, new) in [
+            (0o600, 0o600),
+            (0o755, 0o755),
+            (0o444, 0o444),
+            (0o4755, 0o755),
+        ] {
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(old)).unwrap();
+            let (tmp, f) = create_download_temp(&local).await.unwrap();
+            for other in [&link, &dir.path().join("missing"), &dir.path().into()] {
+                keep_permissions(&f, other).await.unwrap();
+                assert_eq!(mode(&tmp), 0o600, "{other:?}");
+            }
+            keep_permissions(&f, &local).await.unwrap();
+            assert_eq!(mode(&tmp), new, "{old:o}");
+        }
     }
 }

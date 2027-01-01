@@ -188,6 +188,7 @@ export function MiniPlayer({
             onPointerDown={onGripDown}
             onPointerMove={onGripMove}
             onPointerUp={onGripUp}
+            onPointerCancel={() => setResize(null)}
             className={cn("size-4 shrink-0 touch-none outline-none", inward < 0 ? "cursor-nesw-resize" : "cursor-nwse-resize")}
           >
             <svg viewBox="0 0 16 16" className={cn("size-4 text-muted-foreground/60", inward < 0 && "-scale-x-100")} aria-hidden>

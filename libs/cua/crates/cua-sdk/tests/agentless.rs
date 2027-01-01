@@ -101,6 +101,19 @@ impl LocalRuntime for Fake {
             .lock()
             .unwrap()
             .push((script.to_string(), timeout));
+        if script == "yes" {
+            // More than guest_sh keeps, until nobody listens.
+            for _ in 0..80 {
+                if sink
+                    .send(GuestOutput::Stdout(vec![b'y'; 1 << 20]))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            return Ok(0);
+        }
         for c in [
             GuestOutput::Stdout(b"one\n".to_vec()),
             GuestOutput::Stderr(b"warn\n".to_vec()),
@@ -151,6 +164,15 @@ fn opts(name: &str) -> SandboxCreateOptions {
         name: Some(name.into()),
         ..SandboxCreateOptions::new("local", "container:img")
     }
+}
+
+/// A guest that never stops printing must not fill the host's memory.
+#[tokio::test]
+async fn guest_sh_refuses_endless_output() {
+    let (cua, _dirs) = sdk(Fake::new(true)).await;
+    let sb = cua.sandboxes().create(opts("cua-e2e-flood")).await.unwrap();
+    let e = sb.guest_sh("yes".into(), None).await.unwrap_err();
+    assert!(e.to_string().contains("exceeds 64 MiB"), "{e}");
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 //! The contract is trycua/cloud `src/services/spaces-control-plane`. The
 //! bearer is the account's access token (audience `cua-spaces-api`).
 
+use crate::relay::seg;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -269,6 +270,15 @@ pub fn is_teams_unavailable(e: &Error) -> bool {
     e.to_string().starts_with(TEAMS_NOT_AVAILABLE)
 }
 
+/// Whether the server itself answered that it has no Teams. Unlike
+/// [`is_teams_unavailable`], not so when it could not be reached: a team may
+/// then still have what is asked about.
+pub fn server_has_no_teams(e: &Error) -> bool {
+    e.to_string()
+        .strip_prefix(TEAMS_NOT_AVAILABLE)
+        .is_some_and(|why| why.starts_with(" (HTTP "))
+}
+
 /// Whether `e` is worth retrying: a just-paid plan (402 feature_required)
 /// or a dependency of the API that is down for a moment (503).
 fn is_retryable(e: &Error) -> bool {
@@ -326,7 +336,7 @@ pub struct ApiInvite {
 }
 
 /// A one-time pairing code (`POST /v1/pairing-codes`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiPairing {
     #[serde(default)]
     pub id: String,
@@ -334,6 +344,16 @@ pub struct ApiPairing {
     pub code: String,
     #[serde(default)]
     pub expires_at: String,
+}
+
+impl std::fmt::Debug for ApiPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiPairing")
+            .field("id", &self.id)
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// One org with its people.
@@ -353,12 +373,6 @@ pub struct TeamsSnapshot {
     pub teams: Vec<TeamDetail>,
 }
 
-/// A path segment (org ids, aliases, device and machine ids are plain, but
-/// never trust them into a URL as is).
-fn seg(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.trim().as_bytes()).collect()
-}
-
 /// Whether `id` is a team id of the relay's retired teams
 /// (`team-<16 hex>`), which the clients no longer use.
 pub fn is_legacy_team_id(id: &str) -> bool {
@@ -376,6 +390,9 @@ pub fn is_org_ref(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
+
+/// How long one call may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A Spaces API client.
 #[derive(Clone)]
@@ -450,13 +467,7 @@ impl SpacesApiClient {
                 "Spaces API URL {base:?}: use https"
             )));
         }
-        // Shared (cua_auth::http): one is made per Teams call (F53).
-        let http = cua_auth::http::shared(cua_auth::http::Shape {
-            connect_timeout: Duration::from_secs(15),
-            timeout: Duration::from_secs(15),
-            user_agent: None,
-        })
-        .map_err(|e| Error::Internal(e.to_string()))?;
+        let http = crate::http::client().map_err(|e| Error::Internal(e.to_string()))?;
         Ok(Self {
             base: base.trim().trim_end_matches('/').to_string(),
             http,
@@ -493,7 +504,8 @@ impl SpacesApiClient {
         token: &str,
         org: bool,
     ) -> Result<T> {
-        let resp = req.bearer_auth(token).send().await.map_err(|e| {
+        let req = req.bearer_auth(token).timeout(CALL_TIMEOUT);
+        let resp = req.send().await.map_err(|e| {
             if org {
                 Error::Internal(format!(
                     "{TEAMS_NOT_AVAILABLE} (the Spaces API at {} cannot be reached: {e})",
@@ -504,10 +516,9 @@ impl SpacesApiClient {
             }
         })?;
         let status = resp.status();
-        let body = resp
-            .text()
+        let body = crate::http::read_text(resp, crate::http::MAX_RESPONSE_BYTES)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
+            .map_err(|e| Error::Internal(format!("Spaces API {}: {e}", self.base)))?;
         if !status.is_success() {
             return Err(if org {
                 org_error(status.as_u16(), &body)
@@ -570,7 +581,7 @@ impl SpacesApiClient {
             members: Vec<ApiMember>,
         }
         Ok(self
-            .org_get::<R>(&format!("/v1/orgs/{}/members", seg(org)), token)
+            .org_get::<R>(&format!("/v1/orgs/{}/members", seg(org)?), token)
             .await?
             .members)
     }
@@ -583,7 +594,7 @@ impl SpacesApiClient {
             invites: Vec<ApiInvite>,
         }
         Ok(self
-            .org_get::<R>(&format!("/v1/orgs/{}/invites", seg(org)), token)
+            .org_get::<R>(&format!("/v1/orgs/{}/invites", seg(org)?), token)
             .await?
             .invites)
     }
@@ -649,19 +660,20 @@ impl SpacesApiClient {
 
     /// `GET /v1/orgs/{org}`.
     pub async fn org(&self, token: &str, org: &str) -> Result<ApiOrgDetail> {
-        self.org_get(&format!("/v1/orgs/{}", seg(org)), token).await
+        self.org_get(&format!("/v1/orgs/{}", seg(org)?), token)
+            .await
     }
 
     /// `DELETE /v1/orgs/{org}` (owner; only without a live subscription).
     pub async fn delete_org(&self, token: &str, org: &str) -> Result<()> {
-        self.org_delete(&format!("/v1/orgs/{}", seg(org)), token)
+        self.org_delete(&format!("/v1/orgs/{}", seg(org)?), token)
             .await
     }
 
     /// `POST /v1/orgs/{org}/leave`.
     pub async fn leave_org(&self, token: &str, org: &str) -> Result<()> {
         self.org_post::<serde_json::Value>(
-            &format!("/v1/orgs/{}/leave", seg(org)),
+            &format!("/v1/orgs/{}/leave", seg(org)?),
             token,
             serde_json::json!({}),
         )
@@ -673,7 +685,7 @@ impl SpacesApiClient {
     /// invitation.
     pub async fn invite(&self, token: &str, org: &str, email: &str, role: &str) -> Result<()> {
         self.org_post::<serde_json::Value>(
-            &format!("/v1/orgs/{}/invites", seg(org)),
+            &format!("/v1/orgs/{}/invites", seg(org)?),
             token,
             serde_json::json!({ "email": email, "role": role }),
         )
@@ -683,8 +695,11 @@ impl SpacesApiClient {
 
     /// `DELETE /v1/orgs/{org}/invites/{id}`.
     pub async fn revoke_invite(&self, token: &str, org: &str, id: &str) -> Result<()> {
-        self.org_delete(&format!("/v1/orgs/{}/invites/{}", seg(org), seg(id)), token)
-            .await
+        self.org_delete(
+            &format!("/v1/orgs/{}/invites/{}", seg(org)?, seg(id)?),
+            token,
+        )
+        .await
     }
 
     /// `POST /v1/orgs/{org}/invites/claim`: after joining from the mailed
@@ -697,7 +712,7 @@ impl SpacesApiClient {
         }
         Ok(self
             .org_post::<R>(
-                &format!("/v1/orgs/{}/invites/claim", seg(org)),
+                &format!("/v1/orgs/{}/invites/claim", seg(org)?),
                 token,
                 serde_json::json!({}),
             )
@@ -715,7 +730,7 @@ impl SpacesApiClient {
     ) -> Result<()> {
         self.send_org::<serde_json::Value>(
             self.http
-                .patch(self.url(&format!("/v1/orgs/{}/members/{}", seg(org), seg(sub))))
+                .patch(self.url(&format!("/v1/orgs/{}/members/{}", seg(org)?, seg(sub)?)))
                 .json(&serde_json::json!({ "role": role })),
             token,
         )
@@ -726,7 +741,7 @@ impl SpacesApiClient {
     /// `DELETE /v1/orgs/{org}/members/{sub}` (owner or admin).
     pub async fn remove_member(&self, token: &str, org: &str, sub: &str) -> Result<()> {
         self.org_delete(
-            &format!("/v1/orgs/{}/members/{}", seg(org), seg(sub)),
+            &format!("/v1/orgs/{}/members/{}", seg(org)?, seg(sub)?),
             token,
         )
         .await
@@ -740,7 +755,7 @@ impl SpacesApiClient {
             machines: Vec<ApiOrgMachine>,
         }
         Ok(self
-            .org_get::<R>(&format!("/v1/orgs/{}/machines", seg(org)), token)
+            .org_get::<R>(&format!("/v1/orgs/{}/machines", seg(org)?), token)
             .await?
             .machines)
     }
@@ -760,7 +775,7 @@ impl SpacesApiClient {
         let label: String = label.chars().take(120).collect();
         match self
             .org_post::<serde_json::Value>(
-                &format!("/v1/orgs/{}/machines", seg(org)),
+                &format!("/v1/orgs/{}/machines", seg(org)?),
                 token,
                 serde_json::json!({ "machine_id": machine_id, "platform": platform, "label": label }),
             )
@@ -787,7 +802,7 @@ impl SpacesApiClient {
         let label: String = label.chars().take(120).collect();
         match self
             .org_post::<serde_json::Value>(
-                &format!("/v1/orgs/{}/machines", seg(org)),
+                &format!("/v1/orgs/{}/machines", seg(org)?),
                 token,
                 serde_json::json!({ "machine_id": machine_id, "platform": platform, "label": label, "role": role }),
             )
@@ -814,8 +829,8 @@ impl SpacesApiClient {
             self.http
                 .patch(self.url(&format!(
                     "/v1/orgs/{}/machines/{}",
-                    seg(org),
-                    seg(machine_id)
+                    seg(org)?,
+                    seg(machine_id)?
                 )))
                 .json(&serde_json::json!({ "role": role })),
             token,
@@ -860,7 +875,7 @@ impl SpacesApiClient {
     /// `DELETE /v1/orgs/{org}/machines/{id}` (owner or admin).
     pub async fn remove_org_machine(&self, token: &str, org: &str, machine_id: &str) -> Result<()> {
         self.org_delete(
-            &format!("/v1/orgs/{}/machines/{}", seg(org), seg(machine_id)),
+            &format!("/v1/orgs/{}/machines/{}", seg(org)?, seg(machine_id)?),
             token,
         )
         .await
@@ -875,7 +890,7 @@ impl SpacesApiClient {
             devices: Vec<ApiDeviceApproval>,
         }
         Ok(self
-            .org_get::<R>(&format!("/v1/orgs/{}/devices", seg(org)), token)
+            .org_get::<R>(&format!("/v1/orgs/{}/devices", seg(org)?), token)
             .await?
             .devices)
     }
@@ -889,7 +904,7 @@ impl SpacesApiClient {
         device_id: &str,
     ) -> Result<ApiDeviceApproval> {
         self.org_post(
-            &format!("/v1/orgs/{}/devices/request", seg(org)),
+            &format!("/v1/orgs/{}/devices/request", seg(org)?),
             token,
             serde_json::json!({ "device_id": device_id }),
         )
@@ -909,8 +924,8 @@ impl SpacesApiClient {
         self.org_post(
             &format!(
                 "/v1/orgs/{}/devices/{}/{}",
-                seg(org),
-                seg(device_id),
+                seg(org)?,
+                seg(device_id)?,
                 if approve { "approve" } else { "deny" }
             ),
             token,
@@ -921,7 +936,7 @@ impl SpacesApiClient {
 
     /// `GET /v1/pairing-codes/{id}`.
     pub async fn pairing(&self, token: &str, id: &str) -> Result<ApiPairingState> {
-        self.get(&format!("/v1/pairing-codes/{}", seg(id)), token)
+        self.get(&format!("/v1/pairing-codes/{}", seg(id)?), token)
             .await
     }
 
@@ -1451,10 +1466,12 @@ mod tests {
         assert!(is_teams_unavailable(&e), "{e}");
         let e = c.resolve_org("ada", "acme").await.unwrap_err();
         assert!(is_teams_unavailable(&e), "{e}");
-        // Unreachable is the same answer.
+        assert!(server_has_no_teams(&e), "{e}");
+        // Unreachable is the same answer, but not the server's.
         let c = SpacesApiClient::new("http://127.0.0.1:1").unwrap();
         let e = c.org_machines("ada", "acme").await.unwrap_err();
         assert!(is_teams_unavailable(&e), "{e}");
+        assert!(!server_has_no_teams(&e), "{e}");
     }
 
     #[test]

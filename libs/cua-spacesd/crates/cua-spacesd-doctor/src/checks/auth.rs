@@ -484,10 +484,9 @@ async fn macos_token_file(ctx: &Ctx, rec: &mut Recorder<'_>) {
     let dir = Path::new(&home).join(".cua").join("spacesd");
     let file = dir.join("token");
     let detail = ctx
-        .client
-        .health()
+        .within(Duration::from_secs(10), ctx.client.health())
         .await
-        .ok()
+        .and_then(Result::ok)
         .and_then(|h| h.components.into_iter().find(|c| c.name == "auth"))
         .map(|c| c.detail)
         .unwrap_or_default();
@@ -551,7 +550,10 @@ pub fn macos_contract(
 }
 
 async fn service_token_source(ctx: &Ctx) -> Option<String> {
-    let health = ctx.client.health().await.ok()?;
+    let health = ctx
+        .within(Duration::from_secs(10), ctx.client.health())
+        .await?
+        .ok()?;
     let detail = health
         .components
         .into_iter()

@@ -570,3 +570,38 @@ async fn a_token_the_host_refuses_is_said_so() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A person's "off" holds when the store can't be read just now: no token is
+/// used, and the page says what is wrong.
+#[test]
+#[cfg(unix)]
+fn a_switch_that_cannot_be_read_does_not_turn_a_host_on() {
+    let (keys, dir) = temp_keys();
+    let f = Fake::new("2.101.0", ACCOUNTS);
+    let a = auth(&keys, &f, &[("GH_TOKEN", "ghp_ENV_SECRET")]);
+    a.set_enabled(DEFAULT_HOST, false).unwrap();
+    let item = dir.join(SETTINGS_NAME);
+    std::fs::remove_file(&item).unwrap();
+    std::fs::create_dir(&item).unwrap();
+    // `Off`, which callers with another way in (git's own sign-in) obey too.
+    let unreadable = Unavailable::Off(DEFAULT_HOST.into());
+    assert_eq!(a.plan(DEFAULT_HOST).unwrap_err(), unreadable);
+    assert_eq!(a.token(DEFAULT_HOST).unwrap_err(), unreadable);
+    assert!(a.is_off(DEFAULT_HOST));
+    let s = a.status();
+    assert!(s.hosts[0].problem && s.hosts[0].source.is_none() && !s.hosts[0].enabled);
+    assert!(
+        s.hosts[0].line.contains("can't read"),
+        "{}",
+        s.hosts[0].line
+    );
+    // Nor does a change of another host write over it.
+    assert!(a.set_enabled("ghe.example.com", false).is_err());
+    std::fs::remove_dir(&item).unwrap();
+    // Damaged choices refuse too, until the person chooses again.
+    keys.aux_save(SETTINGS_NAME, b"{\"hosts\": ").unwrap();
+    assert_eq!(a.plan(DEFAULT_HOST).unwrap_err(), unreadable);
+    a.set_enabled(DEFAULT_HOST, true).unwrap();
+    assert!(a.plan(DEFAULT_HOST).is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}

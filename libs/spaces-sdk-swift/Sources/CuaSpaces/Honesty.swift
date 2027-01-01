@@ -87,6 +87,8 @@ public struct ScheduledAgent: Sendable, Hashable, Identifiable, Codable {
     public var metadata: [String: String]
     public internal(set) var lastFired: Date?
     public internal(set) var lastRun: RunID?
+    /// When a scheduler took it on: a slot before that was never missed.
+    public internal(set) var addedAt: Date?
 
     public init(id: ID = ID(UUID().uuidString), title: String, prompt: String,
                 agent: AgentKind = .claudeCode, cadence: Cadence,
@@ -140,6 +142,9 @@ public actor Scheduler {
     private var schedules: [ScheduledAgent] = []
     private var tick: Task<Void, Never>?
     private var firings: [(ScheduledAgent.ID, RunID)] = []
+    /// A firing the store does not have yet. Lost, it would fire again after
+    /// a relaunch, so every pass tries the save until it takes.
+    private var hasUnsavedFiring = false
 
     init(space: Space, store: ScheduleStore) {
         self.space = space
@@ -150,6 +155,8 @@ public actor Scheduler {
 
     @discardableResult
     public func add(_ schedule: ScheduledAgent) async throws -> ScheduledAgent {
+        var schedule = schedule
+        if schedule.addedAt == nil { schedule.addedAt = Date() }
         schedules.removeAll { $0.id == schedule.id }
         schedules.append(schedule)
         try await store.save(schedules)
@@ -175,6 +182,8 @@ public actor Scheduler {
         tick = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.fireDue()
+                // Released without `stop()`: nothing is left to fire.
+                guard self != nil else { return }
                 try? await Task.sleep(for: interval)
             }
         }
@@ -187,18 +196,39 @@ public actor Scheduler {
 
     private func fireDue() async {
         let now = Date()
-        for (index, schedule) in schedules.enumerated() where Scheduler.isDue(schedule, at: now) {
+        for id in schedules.map(\.id) {
+            // Stopped while an earlier one was starting: no more start.
+            guard !Task.isCancelled else { break }
+            // Looked up by id on each side of the await: this actor takes an
+            // `add` or `remove` while a run starts, so a position (or the due
+            // answer) from before it is not true after it.
+            guard let index = schedules.firstIndex(where: { $0.id == id }),
+                  Scheduler.isDue(schedules[index], at: now) else { continue }
+            let schedule = schedules[index]
+            // Taken before the run starts, so an overlapping pass skips it.
+            schedules[index].lastFired = now
             // `.collapseToOneFiring`: one firing however many slots elapsed.
             guard let run = try? await space.startAgent(
                 prompt: schedule.prompt,
                 agent: schedule.agent.rawValue,
                 metadata: schedule.metadata.merging(["cua.schedule": schedule.id.rawValue]) { a, _ in a })
-            else { continue }
-            schedules[index].lastFired = now
-            schedules[index].lastRun = run.id
-            firings.append((schedule.id, run.id))
+            else {
+                // Still due, unless it was replaced meanwhile.
+                if let index = schedules.firstIndex(where: { $0.id == id }), schedules[index].lastFired == now {
+                    schedules[index].lastFired = schedule.lastFired
+                }
+                continue
+            }
+            firings.append((id, run.id))
+            hasUnsavedFiring = true
+            if let index = schedules.firstIndex(where: { $0.id == id }) {
+                schedules[index].lastFired = now
+                schedules[index].lastRun = run.id
+            }
         }
-        try? await store.save(schedules)
+        guard hasUnsavedFiring else { return }
+        hasUnsavedFiring = false
+        do { try await store.save(schedules) } catch { hasUnsavedFiring = true }
     }
 
     static func isDue(_ schedule: ScheduledAgent, at now: Date,
@@ -208,13 +238,36 @@ public actor Scheduler {
             guard let last = schedule.lastFired else { return true }
             return now.timeIntervalSince(last) >= seconds
         case let .dailyAt(hour, minute), let .weekdaysAt(hour, minute):
-            let parts = calendar.dateComponents([.hour, .minute, .weekday], from: now)
-            if case .weekdaysAt = schedule.cadence,
-               let weekday = parts.weekday, weekday == 1 || weekday == 7 { return false }
-            guard (parts.hour ?? -1) == hour, (parts.minute ?? -1) >= minute else { return false }
-            guard let last = schedule.lastFired else { return true }
-            return !calendar.isDate(last, inSameDayAs: now)
+            let parts = calendar.dateComponents([.hour, .minute], from: now)
+            guard runs(schedule.cadence, on: now, calendar: calendar) else { return false }
+            // The latest slot since the last firing, however late: a Mac that
+            // slept through the whole hour still runs it, once.
+            if let since = schedule.lastFired ?? schedule.addedAt,
+               let slot = lastSlot(of: schedule.cadence, hour: hour, minute: minute, at: now, calendar: calendar),
+               since < slot { return true }
+            guard schedule.lastFired == nil else { return false }
+            // Never fired: added within its hour, it starts today.
+            return (parts.hour ?? -1) == hour && (parts.minute ?? -1) >= minute
         }
+    }
+
+    /// The newest `hour:minute` not after `now`, on a day the cadence runs.
+    private static func lastSlot(of cadence: Cadence, hour: Int, minute: Int, at now: Date,
+                                 calendar: Calendar) -> Date? {
+        for back in 0...7 {
+            guard let day = calendar.date(byAdding: .day, value: -back, to: now),
+                  let slot = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day)
+            else { return nil }
+            if slot <= now, runs(cadence, on: slot, calendar: calendar) { return slot }
+        }
+        return nil
+    }
+
+    /// Whether the cadence runs on the day of `date`. Weekdays are Monday to
+    /// Friday wherever the Mac is: `isDateInWeekend` follows its region.
+    private static func runs(_ cadence: Cadence, on date: Date, calendar: Calendar) -> Bool {
+        guard case .weekdaysAt = cadence else { return true }
+        return (2...6).contains(calendar.component(.weekday, from: date))
     }
 }
 

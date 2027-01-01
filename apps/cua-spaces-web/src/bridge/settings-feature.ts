@@ -39,6 +39,7 @@ import type {
   UpdateState,
 } from "./contracts/settings";
 import type { HostEvent, SettingsValues } from "./protocol";
+import { Reads } from "./reads";
 import {
   aboutView,
   approveOpen,
@@ -62,6 +63,7 @@ import {
   storageReduce,
   storageSection,
 } from "./settings-derive";
+import { accountStore, accountWatch, onAccountLeft } from "../lib/account-storage";
 
 export type FeatureName = "about" | "update" | "experiments" | "loginItem" | "devices" | "storage" | "notifications";
 
@@ -152,19 +154,13 @@ const ENROLL_POLL_MS = 3_000;
 const ENROLL_POLL_LIMIT = 200;
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 const SEEN_KEY = "cua-spaces:notifications-seen";
-/** This app's own entries (a Space ready, a create failed): the daemon's
- * feed only carries agents' notes, so these are kept here, newest last. */
-const LOCAL_KEY = "cua-spaces:notifications-local";
 const LOCAL_LIMIT = 50;
 
-function readLocalNotes(storage: FeatureOptions["storage"]): NotificationInput[] {
-  try {
-    const parsed: unknown = JSON.parse(storage?.getItem(LOCAL_KEY) ?? "[]");
-    return Array.isArray(parsed) ? (parsed as NotificationInput[]).filter((n) => n && typeof n.id === "string" && typeof n.atMs === "number") : [];
-  } catch {
-    return [];
-  }
-}
+/** This app's own entries (a Space ready, a create failed): the daemon's
+ * feed only carries agents' notes, so these are kept here, newest last. */
+const localNotes = accountStore<NotificationInput[]>("cua-spaces:notifications-local", (stored) =>
+  Array.isArray(stored) ? (stored as NotificationInput[]).filter((n) => n && typeof n.id === "string" && typeof n.atMs === "number") : [],
+);
 
 const idle = <T>(): FeatureResource<T> => ({ data: undefined, isLoading: false, error: null, unsupported: false });
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -174,6 +170,46 @@ const message = (e: unknown) => toError(e).message;
 const failedCheck = (detail: string): DriveCheckInput => ({ ok: false, reachable: false, authorized: false, versioning: false, detail, applied: false });
 
 const EMPTY_STORAGE_STATE: StorageState = { form: {}, dirty: false, busy: false, request: null, check: null, error: null };
+
+/**
+ * Choices saved one by one, each answered with the whole setting: an older
+ * choice's answer never shows over a newer one, and a refused one goes back
+ * to what was last saved, not to what showed before it.
+ */
+class Choices<T> {
+  private made = 0;
+  private answered = 0;
+  private pending = 0;
+
+  constructor(public saved: T) {}
+
+  /** A read starts: whether its answer is still current, as no choice was under way or made since. */
+  reading(): () => boolean {
+    const at = this.made;
+    const quiet = this.pending === 0;
+    return () => quiet && at === this.made;
+  }
+
+  /** A choice was made. Both answers say whether to show `saved` now (no newer choice is shown). */
+  choose(): { saved(value: T): boolean; refused(): boolean } {
+    const mine = ++this.made;
+    this.pending++;
+    return {
+      saved: (value) => {
+        this.pending--;
+        if (mine > this.answered) {
+          this.answered = mine;
+          this.saved = value;
+        }
+        return mine === this.made;
+      },
+      refused: () => {
+        this.pending--;
+        return mine === this.made;
+      },
+    };
+  }
+}
 
 export class SettingsFeature {
   private readonly adapter: DataAdapter;
@@ -192,10 +228,12 @@ export class SettingsFeature {
   private ensured = new Set<FeatureName>();
   /** Shown by the parity harness: host answers no longer replace them. */
   private pinned = new Set<FeatureName>();
-  private inflight = new Map<FeatureName, Promise<void>>();
+  private readonly reads = new Reads<FeatureName>((name) => this.load(name));
   private postListeners = new Set<(note: SystemNote) => void>();
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private unsubscribe: () => void;
+  private offLocal: () => void;
+  private offAccount: () => void;
   private disposed = false;
 
   private about: AboutInput | undefined;
@@ -203,11 +241,16 @@ export class SettingsFeature {
   private update: UpdateState | undefined;
   private updateInstalling = false;
   private experiments: Experiments = {};
+  private readonly aboutChoices = new Choices<AboutInput | undefined>(undefined);
+  private readonly experimentChoices = new Choices<Experiments>({});
   private loginItem: LoginItemInput | undefined;
   private devices: DevicesInput | undefined;
   private devicesNow: number | undefined;
   private enroll: EnrollState | null = null;
   private approve: ApproveSheetState | null = null;
+  /** Bumped whenever the sheet opens or closes: an answer for the one before leaves the one shown alone. */
+  private enrollSheet = 0;
+  private approveSheet = 0;
   private devicesBusy = false;
   private devicesError: string | null = null;
   /** Re-verifications the user put off ("Not Now"). */
@@ -216,7 +259,6 @@ export class SettingsFeature {
   private storageState: StorageState;
   private feed: NotificationInput[] = [];
   private feedNow: number | undefined;
-  private local: NotificationInput[];
   private seenMs: number;
 
   constructor(adapter: DataAdapter, core: CoreClient, options: FeatureOptions) {
@@ -225,7 +267,10 @@ export class SettingsFeature {
     this.options = options;
     this.storageState = storageInitial(core) ?? EMPTY_STORAGE_STATE;
     this.seenMs = Number(options.storage?.getItem(SEEN_KEY) ?? 0) || 0;
-    this.local = readLocalNotes(options.storage);
+    this.offLocal = localNotes.subscribe(() => {
+      if (!this.disposed && this.resources.notifications.data !== undefined) this.publish("notifications");
+    });
+    this.offAccount = onAccountLeft(() => this.accountLeft());
     this.unsubscribe = adapter.subscribe((e) => this.onEvent(e));
   }
 
@@ -256,30 +301,29 @@ export class SettingsFeature {
     this.ensured.add(name);
     // The launch-at-login line and Storage's place follow the experiments.
     if (name === "loginItem" || name === "storage") this.ensure("experiments");
-    if (name === "update") this.every("update-slow", UPDATE_POLL_MS, () => this.refresh("update"));
-    if (name === "notifications") this.every("notifications", NOTIFICATIONS_POLL_MS, () => this.refresh("notifications"));
-    void this.refresh(name);
+    if (name === "update") this.every("update-slow", UPDATE_POLL_MS, () => this.reads.join("update"));
+    if (name === "notifications") this.every("notifications", NOTIFICATIONS_POLL_MS, () => this.reads.join("notifications"));
+    void this.reads.join(name);
   }
 
+  /** Reads `name` again: its answer is never from before this call (`Reads.fresh`). */
   refresh(name: FeatureName): Promise<void> {
-    const running = this.inflight.get(name);
-    if (running) return running;
-    const p = this.load(name).finally(() => this.inflight.delete(name));
-    this.inflight.set(name, p);
-    return p;
+    return this.reads.fresh(name);
   }
 
   private async load(name: FeatureName): Promise<void> {
-    if (this.pinned.has(name)) return;
+    if (this.disposed || this.pinned.has(name)) return;
+    const left = accountWatch();
     this.set(name, { isLoading: this.resources[name].data === undefined, error: null });
     try {
       // Read first, then apply unless the parity harness pinned it meanwhile.
       const pinned = () => this.pinned.has(name);
       switch (name) {
         case "about": {
+          const current = this.aboutChoices.reading();
           const about = await this.adapter.call("about.get", {});
           if (pinned()) return;
-          this.about = about;
+          if (current()) this.about = this.aboutChoices.saved = about;
           break;
         }
         case "update": {
@@ -287,14 +331,15 @@ export class SettingsFeature {
           if (pinned()) return;
           this.update = state;
           // A running download is followed closely; the host's event covers the rest.
-          if (state.status === "downloading") this.every("update", UPDATE_DOWNLOAD_POLL_MS, () => this.refresh("update"));
+          if (state.status === "downloading") this.every("update", UPDATE_DOWNLOAD_POLL_MS, () => this.reads.join("update"));
           else this.stop("update");
           break;
         }
         case "experiments": {
+          const current = this.experimentChoices.reading();
           const experiments = await this.adapter.call("experiments.get", {});
           if (pinned()) return;
-          this.experiments = experiments;
+          if (current()) this.experiments = this.experimentChoices.saved = experiments;
           break;
         }
         case "loginItem": {
@@ -305,7 +350,8 @@ export class SettingsFeature {
         }
         case "devices": {
           const devices = await this.adapter.call("devices.get", {});
-          if (pinned()) return;
+          // Asked for the account that left: `accountLeft` reads again.
+          if (pinned() || left()) return;
           this.devices = devices;
           break;
         }
@@ -326,13 +372,24 @@ export class SettingsFeature {
       }
       this.publish(name);
     } catch (e) {
-      if (this.disposed) return;
+      if (this.disposed || (name === "devices" && left())) return;
       if (name === "update" && isUnsupported(e)) {
         this.stop("update");
         this.stop("update-slow");
       }
       this.set(name, { isLoading: false, error: isUnsupported(e) ? null : toError(e), unsupported: isUnsupported(e) });
     }
+  }
+
+  /** The account that was signed in is not any more: its devices, and an approval open for one, are not the next one's. */
+  private accountLeft(): void {
+    if (this.disposed || this.pinned.has("devices")) return;
+    this.devices = undefined;
+    this.showApproval(null);
+    this.dismissed.clear();
+    this.devicesError = null;
+    this.set("devices", { data: undefined, isLoading: this.ensured.has("devices"), error: null });
+    if (this.ensured.has("devices")) void this.refresh("devices");
   }
 
   /** Launch at login from the host, or from the General value on hosts without `loginItem.get`. */
@@ -389,7 +446,7 @@ export class SettingsFeature {
         }
         break;
       case "notifications": {
-        const feed = this.pinned.has("notifications") ? this.feed : [...this.feed, ...this.local];
+        const feed = this.pinned.has("notifications") ? this.feed : [...this.feed, ...localNotes.get()];
         const view = notificationsView(this.core, feed, this.feedNow ?? this.options.now());
         done({ feed, view, unread: view?.unread ?? feed.filter((n) => !n.read).length } satisfies NotificationsData);
         break;
@@ -431,16 +488,16 @@ export class SettingsFeature {
   /* ---- About ---- */
 
   async setAbout(patch: { autoCheck?: boolean; autoInstall?: boolean; channel?: AboutInput["channel"] }): Promise<void> {
-    const before = this.about;
-    if (before) {
-      this.about = { ...before, ...patch };
+    if (this.about) {
+      this.about = { ...this.about, ...patch };
       this.publish("about");
     }
+    const chosen = this.aboutChoices.choose();
     try {
-      this.about = await this.adapter.call("about.set", patch);
+      if (chosen.saved(await this.adapter.call("about.set", patch))) this.about = this.aboutChoices.saved;
       this.publish("about");
     } catch (e) {
-      this.about = before;
+      if (chosen.refused()) this.about = this.aboutChoices.saved;
       if (isUnsupported(e)) this.aboutCanChange = false;
       this.publish("about");
       throw toError(e);
@@ -472,16 +529,16 @@ export class SettingsFeature {
   /* ---- Experiments ---- */
 
   async chooseExperiment(row: string, option: string): Promise<void> {
-    const before = this.experiments;
-    const next = chooseExperiment(this.core, before, row, option);
-    if (JSON.stringify(next) === JSON.stringify(before)) return;
+    const next = chooseExperiment(this.core, this.experiments, row, option);
+    if (JSON.stringify(next) === JSON.stringify(this.experiments)) return;
     this.experiments = next;
     this.publish("experiments");
+    const chosen = this.experimentChoices.choose();
     try {
-      this.experiments = await this.adapter.call("experiments.set", { experiments: next });
+      if (chosen.saved(await this.adapter.call("experiments.set", { experiments: next }))) this.experiments = this.experimentChoices.saved;
       this.publish("experiments");
     } catch (e) {
-      this.experiments = before;
+      if (chosen.refused()) this.experiments = this.experimentChoices.saved;
       this.publish("experiments");
       throw toError(e);
     }
@@ -525,30 +582,34 @@ export class SettingsFeature {
   }
 
   startEnroll(): void {
+    this.enrollSheet++;
     this.enroll = enrollInitial(this.core);
     this.publish("devices");
   }
 
   closeEnroll(): void {
+    this.enrollSheet++;
     this.enroll = null;
     this.publish("devices");
   }
 
   backEnroll(): void {
     if (!this.enroll) return;
+    this.enrollSheet++;
     this.enroll = enrollReduce(this.core, this.enroll, { type: "back" });
     this.publish("devices");
   }
 
   /** "Sign in again" or "Approve from another device" (`DevicesModel.chooseEnroll`). */
   async chooseEnroll(method: EnrollMethod): Promise<void> {
+    const sheet = this.enrollSheet;
     const send = (action: Parameters<typeof enrollReduce>[2]) => {
-      if (!this.enroll) return;
+      if (!this.enroll || sheet !== this.enrollSheet) return;
       this.enroll = enrollReduce(this.core, this.enroll, action);
       this.publish("devices");
     };
     // Read fresh after each await: the sheet may have moved or closed.
-    const phase = (): EnrollState["phase"] | undefined => this.enroll?.phase;
+    const phase = (): EnrollState["phase"] | undefined => (sheet === this.enrollSheet ? this.enroll?.phase : undefined);
     send({ type: "choose", method });
     if (phase() === "signing-in") {
       const ok = await this.signInAgain();
@@ -557,10 +618,11 @@ export class SettingsFeature {
       send({ type: "signed-in" });
     }
     if (phase() !== "registering") return;
+    const left = accountWatch();
     try {
       const r = await this.adapter.call("devices.enroll", {});
       send({ type: "registered", enrolled: r.enrolled, code: r.code });
-      if (this.devices && !r.enrolled) this.devices = { ...this.devices, pendingCode: r.code };
+      if (this.devices && !r.enrolled && !left()) this.devices = { ...this.devices, pendingCode: r.code };
     } catch (e) {
       return send({ type: "failed", error: message(e) });
     }
@@ -591,16 +653,22 @@ export class SettingsFeature {
     });
   }
 
+  /** Opens the approval sheet, or closes it (null); an answer for the one before no longer reaches it. */
+  private showApproval(sheet: ApproveSheetState | null): void {
+    this.approveSheet++;
+    this.approve = sheet;
+  }
+
   /** The row's Approve… (the prompt for that device). */
   openApproval(deviceId: string): void {
     const prompt = this.currentDevicesView()?.approvals.find((p) => p.deviceId === deviceId);
     if (!prompt) return;
-    this.approve = approveOpen(this.core, prompt);
+    this.showApproval(approveOpen(this.core, prompt));
     this.publish("devices");
   }
 
   closeApproval(): void {
-    this.approve = null;
+    this.showApproval(null);
     this.publish("devices");
   }
 
@@ -613,15 +681,16 @@ export class SettingsFeature {
     const prompt = this.currentDevicesView()?.approvals.find((p) => p.deviceId === deviceId);
     if (!prompt) return;
     // The by-id request is what the core makes of an approval that needs no code.
-    this.approve = approveOpen(this.core, { ...prompt, expired: true });
+    this.showApproval(approveOpen(this.core, { ...prompt, expired: true }));
+    const sheet = this.approveSheet;
     this.publish("devices");
-    await this.approveDevice();
-    const failed = this.approve ? approveView(this.core, this.approve, this.devicesList())?.error : null;
-    if (failed) {
-      this.approve = null;
+    const failed = await this.approveDevice();
+    if (failed === null) return;
+    if (sheet === this.approveSheet) {
+      this.showApproval(null);
       this.publish("devices");
-      throw new Error(failed);
     }
+    throw new Error(failed);
   }
 
   setApprovalCode(code: string): void {
@@ -630,25 +699,27 @@ export class SettingsFeature {
     this.publish("devices");
   }
 
-  /** Approve: the host asks for presence, then the relay (`DevicesModel.approve`). */
-  async approveDevice(): Promise<void> {
+  /** Approve: the host asks for presence, then the relay (`DevicesModel.approve`). Resolves to why it failed, or null. */
+  async approveDevice(): Promise<string | null> {
     const s = this.approve;
-    if (!s) return;
+    if (!s) return null;
+    const sheet = this.approveSheet;
     const list = this.devicesList();
     const next = approveReduce(this.core, s, { type: "submit" }, list);
     const request = approveView(this.core, next, list)?.request;
-    if (!next.busy || !request) return;
+    if (!next.busy || !request) return approveView(this.core, next, list)?.error || null;
     this.approve = next;
     this.publish("devices");
     try {
       await this.adapter.call("devices.approve", { code: request.code, deviceId: request.deviceId });
     } catch (e) {
-      if (this.approve) this.approve = approveReduce(this.core, this.approve, { type: "failed", error: message(e) }, list);
+      if (this.approve && sheet === this.approveSheet) this.approve = approveReduce(this.core, this.approve, { type: "failed", error: message(e) }, list);
       this.publish("devices");
-      return;
+      return message(e);
     }
-    this.approve = null;
+    if (sheet === this.approveSheet) this.showApproval(null);
     await this.refresh("devices");
+    return null;
   }
 
   /** The sheet's Deny (revokes a new device) or Not Now (re-verification). */
@@ -656,7 +727,7 @@ export class SettingsFeature {
     const s = this.approve;
     if (!s) return;
     const view = approveView(this.core, s, this.devicesList());
-    this.approve = null;
+    this.showApproval(null);
     this.publish("devices");
     if (!view?.denyRevokes) {
       this.dismissed.add(s.deviceId);
@@ -696,13 +767,15 @@ export class SettingsFeature {
   }
 
   private async deviceAction(f: () => Promise<unknown>): Promise<void> {
+    const left = accountWatch();
     this.devicesBusy = true;
     this.devicesError = null;
     this.publish("devices");
     try {
       await f();
     } catch (e) {
-      this.devicesError = message(e);
+      // Another account's page now: what failed was not its device.
+      if (!left()) this.devicesError = message(e);
     }
     this.devicesBusy = false;
     await this.refresh("devices");
@@ -759,7 +832,7 @@ export class SettingsFeature {
   private watchStorage(section: SettingsSection | null): void {
     const rows = section?.rows ?? [];
     const settling = rows.some((r) => r.id === "mount-approval" || r.id === "s3-prompt" || (r.id === "mount-path" && !r.button));
-    if (settling && !this.pinned.has("storage")) this.every("storage", STORAGE_POLL_MS, () => this.refresh("storage"));
+    if (settling && !this.pinned.has("storage")) this.every("storage", STORAGE_POLL_MS, () => this.reads.join("storage"));
     else this.stop("storage");
   }
 
@@ -777,10 +850,7 @@ export class SettingsFeature {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.local.some((n) => !n.read)) {
-      this.local = this.local.map((n) => ({ ...n, read: true }));
-      this.saveLocal();
-    }
+    if (localNotes.get().some((n) => !n.read)) localNotes.update((all) => all.map((n) => ({ ...n, read: true })));
     await this.adapter.call("notifications.markAllRead", {});
     await this.refresh("notifications");
   }
@@ -788,10 +858,8 @@ export class SettingsFeature {
   /** Marks one entry read (it was opened): this app's own entries here,
    * the daemon's through `notifications.markRead`. Shown read at once. */
   async markRead(id: string): Promise<void> {
-    if (this.local.some((n) => n.id === id && !n.read)) {
-      this.local = this.local.map((n) => (n.id === id ? { ...n, read: true } : n));
-      this.saveLocal();
-      this.publish("notifications");
+    if (localNotes.get().some((n) => n.id === id && !n.read)) {
+      localNotes.update((all) => all.map((n) => (n.id === id ? { ...n, read: true } : n)));
       return;
     }
     if (!this.feed.some((n) => n.id === id && !n.read)) return;
@@ -799,8 +867,6 @@ export class SettingsFeature {
     this.publish("notifications");
     if (this.pinned.has("notifications")) return;
     await this.adapter.call("notifications.markRead", { ids: [id] });
-    // A poll that started before the ack may answer it unread: read again after it.
-    await this.inflight.get("notifications");
     await this.refresh("notifications");
   }
 
@@ -808,31 +874,24 @@ export class SettingsFeature {
    * `notifications.delete`). Gone from the list and the unread count at once. */
   async deleteNotifications(ids: string[]): Promise<void> {
     const gone = new Set(ids);
-    const mine = this.local.some((n) => gone.has(n.id));
-    if (mine) {
-      this.local = this.local.filter((n) => !gone.has(n.id));
-      this.saveLocal();
-    }
+    const mine = localNotes.get().some((n) => gone.has(n.id));
+    if (mine) localNotes.update((all) => all.filter((n) => !gone.has(n.id)));
     const theirs = this.feed.filter((n) => gone.has(n.id)).map((n) => n.id);
     if (theirs.length) this.feed = this.feed.filter((n) => !gone.has(n.id));
     if (mine || theirs.length) this.publish("notifications");
     if (!theirs.length || this.pinned.has("notifications")) return;
     await this.adapter.call("notifications.delete", { ids: theirs });
-    // A poll that started before the delete may still list them: read again after it.
-    await this.inflight.get("notifications");
     await this.refresh("notifications");
   }
 
   /** Deletes every entry, this app's own and the daemon's. */
   async deleteAllNotifications(): Promise<void> {
-    const had = this.local.length > 0 || this.feed.length > 0;
-    this.local = [];
-    this.saveLocal();
+    const had = localNotes.get().length > 0 || this.feed.length > 0;
+    localNotes.update(() => []);
     this.feed = [];
     if (had) this.publish("notifications");
     if (this.pinned.has("notifications")) return;
     await this.adapter.call("notifications.deleteAll", {});
-    await this.inflight.get("notifications");
     await this.refresh("notifications");
   }
 
@@ -843,17 +902,7 @@ export class SettingsFeature {
     const id = `app:${atMs}:${Math.random().toString(36).slice(2, 8)}`;
     const entry: NotificationInput = { id, atMs, agent: null, kind: note.kind, title: note.title, body: note.body ?? "", read: false };
     if (note.space) entry.space = note.space;
-    this.local = [...this.local, entry].slice(-LOCAL_LIMIT);
-    this.saveLocal();
-    if (this.resources.notifications.data !== undefined) this.publish("notifications");
-  }
-
-  private saveLocal(): void {
-    try {
-      this.options.storage?.setItem(LOCAL_KEY, JSON.stringify(this.local));
-    } catch {
-      // Storage full or unavailable: the list still holds them until reload.
-    }
+    localNotes.update((all) => [...all, entry].slice(-LOCAL_LIMIT));
   }
 
   /* ---- parity harness (parity.ts) ---- */
@@ -944,6 +993,8 @@ export class SettingsFeature {
   dispose(): void {
     this.disposed = true;
     this.unsubscribe();
+    this.offLocal();
+    this.offAccount();
     for (const t of this.timers.values()) clearInterval(t);
     this.timers.clear();
     this.listeners.clear();

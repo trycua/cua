@@ -17,10 +17,12 @@ use super::E2b;
 use super::api::{api_error, authed, body_json, rfc3339};
 use crate::auth::KeyEntry;
 use crate::backend::{CreateSpec, Identity, Placement, Source};
+use crate::spool::{Budget, Spool, SpoolError};
 use crate::state::now_ms;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use bytes::Bytes;
+use cua_spaces::lines::LineSplitter;
 use futures_util::StreamExt;
 use http::{HeaderMap, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -28,7 +30,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +55,9 @@ pub struct Build {
     pub reason: Option<(String, Option<String>)>,
     #[serde(default)]
     pub logs: Vec<LogLine>,
+    /// The size of the messages in `logs`.
+    #[serde(default)]
+    pub log_bytes: usize,
     /// The Cua checkpoint a ready build left.
     #[serde(default)]
     pub checkpoint: Option<String>,
@@ -86,6 +90,11 @@ struct File {
     templates: Vec<Tpl>,
 }
 
+/// Most build output kept per build.
+const MAX_LOG: usize = 16 << 20;
+/// Largest `COPY` context.
+const MAX_CONTEXT: u64 = 4 << 30;
+
 /// The templates the gateway built.
 pub struct Templates {
     path: Option<PathBuf>,
@@ -117,11 +126,7 @@ fn uuid() -> String {
 impl Templates {
     pub fn open(path: Option<PathBuf>, uploads: PathBuf) -> std::io::Result<Arc<Self>> {
         let file: File = match &path {
-            Some(p) => match std::fs::read(p) {
-                Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
-                Err(e) => return Err(e),
-            },
+            Some(p) => crate::tls::read_json(p)?,
             None => File::default(),
         };
         let mut map: BTreeMap<String, Tpl> = file
@@ -195,10 +200,18 @@ impl Templates {
             .get_mut(tid)
             .and_then(|t| t.builds.iter_mut().find(|b| b.id == bid))
         {
+            if b.log_bytes > MAX_LOG {
+                return;
+            }
+            let mut message = message.into();
+            b.log_bytes += message.len() + std::mem::size_of::<LogLine>();
+            if b.log_bytes > MAX_LOG {
+                message = "the rest of the build's output is not kept".into();
+            }
             b.logs.push(LogLine {
                 ts_ms: now_ms(),
                 level: level.into(),
-                message: message.into(),
+                message,
                 step: step.map(str::to_string),
             });
         }
@@ -346,6 +359,7 @@ pub async fn request_build(
         finished_ms: None,
         reason: None,
         logs: vec![],
+        log_bytes: 0,
         checkpoint: None,
         workdir: None,
         user: None,
@@ -369,8 +383,10 @@ fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
-fn upload_path(e: &E2b, tid: &str, hash: &str) -> PathBuf {
-    e.templates.uploads.join(tid).join(hash)
+/// Where the `COPY` context `hash` of a template is kept; `None` when `hash`
+/// is not one (it must not name another file of this machine).
+fn upload_path(e: &E2b, tid: &str, hash: &str) -> Option<PathBuf> {
+    valid_hash(hash).then(|| e.templates.uploads.join(tid).join(hash))
 }
 
 /// `GET /templates/{id}/files/{hash}`: where to upload a `COPY` context.
@@ -383,19 +399,19 @@ pub async fn file_upload_link(
         Ok(k) => k,
         Err(r) => return r,
     };
-    if !valid_hash(&hash) {
+    let Some(archive) = upload_path(&e, &tid, &hash) else {
         return api_error(
             StatusCode::BAD_REQUEST,
             "validation error: error in openapi3filter.RequestError: parameter \"hash\" in path has an error: string doesn't match the regular expression \"^[0-9a-f]{64}$\"",
         );
-    }
+    };
     {
         let g = e.templates.inner.lock().await;
         if !g.get(&tid).is_some_and(|t| t.key_id == key.id()) {
             return not_found(&tid);
         }
     }
-    let present = upload_path(&e, &tid, &hash).is_file();
+    let present = archive.is_file();
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
@@ -415,46 +431,37 @@ pub async fn upload_context(
     Path((tid, hash)): Path<(String, String)>,
     body: Body,
 ) -> Response<Body> {
-    if !valid_hash(&hash) || !tid.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let Some(final_path) = upload_path(&e, &tid, &hash) else {
         return api_error(StatusCode::BAD_REQUEST, "invalid upload url");
-    }
+    };
     if !e.templates.inner.lock().await.contains_key(&tid) {
         return not_found(&tid);
     }
-    let final_path = upload_path(&e, &tid, &hash);
-    if let Some(d) = final_path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let tmp = final_path.with_extension(format!("part{}", std::process::id()));
-    let mut f = match tokio::fs::File::create(&tmp).await {
-        Ok(f) => f,
-        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    let internal =
+        |err: std::io::Error| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    let dir = final_path.parent().unwrap_or(&e.templates.uploads);
+    let mut spool = match Spool::create(dir, MAX_CONTEXT, Budget::new(MAX_CONTEXT, 0)) {
+        Ok(s) => s,
+        Err(err) => return internal(err),
     };
     let mut data = body.into_data_stream();
-    let mut total: u64 = 0;
     while let Some(chunk) = data.next().await {
         let chunk: Bytes = match chunk {
             Ok(c) => c,
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return api_error(StatusCode::BAD_REQUEST, err.to_string());
-            }
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, err.to_string()),
         };
-        total += chunk.len() as u64;
-        if total > (4u64 << 30) {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "build context over 4 GiB");
-        }
-        if let Err(err) = f.write_all(&chunk).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+        match spool.write(&chunk).await {
+            Ok(()) => {}
+            Err(SpoolError::Io(err)) => return internal(err),
+            Err(_) => {
+                return api_error(StatusCode::PAYLOAD_TOO_LARGE, "build context over 4 GiB");
+            }
         }
     }
-    drop(f);
-    if let Err(err) = tokio::fs::rename(&tmp, &final_path).await {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    match spool.finish().await.and_then(|s| s.persist(&final_path)) {
+        Ok(()) => empty(StatusCode::OK),
+        Err(err) => internal(err),
     }
-    empty(StatusCode::OK)
 }
 
 /// What `POST /v2/templates/{id}/builds/{build}` carries.
@@ -501,25 +508,29 @@ pub async fn start_build(
             );
         }
     };
-    let status = {
-        let g = e.templates.inner.lock().await;
-        match g.get(&tid) {
-            Some(t) if t.key_id == key.id() => t
-                .builds
-                .iter()
-                .find(|b| b.id == bid)
-                .map(|b| b.status.clone()),
-            _ => None,
-        }
-    };
-    match status.as_deref() {
-        None => return not_found(&tid),
-        Some("waiting") => {}
-        Some(_) => return api_error(StatusCode::CONFLICT, "the build was already started"),
+    if let Some(h) = req
+        .steps
+        .iter()
+        .filter_map(|s| s.files_hash.as_deref())
+        .find(|h| !h.is_empty() && !valid_hash(h))
+    {
+        return api_error(StatusCode::BAD_REQUEST, format!("invalid files hash '{h}'"));
     }
-    e.templates
-        .update_build(&tid, &bid, |b| b.status = "building".into())
-        .await;
+    {
+        // Checked and set under one lock: a retried request must not run the
+        // build twice.
+        let mut g = e.templates.inner.lock().await;
+        let build = g
+            .get_mut(&tid)
+            .filter(|t| t.key_id == key.id())
+            .and_then(|t| t.builds.iter_mut().find(|b| b.id == bid));
+        match build {
+            None => return not_found(&tid),
+            Some(b) if b.status == "waiting" => b.status = "building".into(),
+            Some(_) => return api_error(StatusCode::CONFLICT, "the build was already started"),
+        }
+        e.templates.persist(&g);
+    }
     let ee = e.clone();
     tokio::spawn(async move {
         let started = std::time::Instant::now();
@@ -666,6 +677,7 @@ async fn run_build(
         token: key.token.clone(),
     };
     let name = format!("e2b-tb-{}", &bid[..8]);
+    let _held = e.store.hold_space(&name);
     t.log(
         tid,
         bid,
@@ -709,7 +721,7 @@ async fn run_build(
 #[allow(clippy::too_many_arguments)]
 async fn build_steps(
     e: &Arc<E2b>,
-    _key: &KeyEntry,
+    key: &KeyEntry,
     who: &Identity,
     name: &str,
     tid: &str,
@@ -773,15 +785,9 @@ async fn build_steps(
                 } else {
                     format!("{}/{d}", workdir.trim_end_matches('/'))
                 };
-                let o = crate::guest::run_as(
-                    &c,
-                    &driver,
-                    "root",
-                    "mkdir -p -- \"$1\" && chown \"$2\": \"$1\"",
-                    &[&abs, &user],
-                )
-                .await
-                .map_err(|err| fail(err, Some(&step)))?;
+                let o = crate::guest::run_as(&c, &driver, "root", WORKDIR_SCRIPT, &[&abs, &user])
+                    .await
+                    .map_err(|err| fail(err, Some(&step)))?;
                 if !o.success() {
                     return Err(fail(
                         String::from_utf8_lossy(&o.stderr).trim().to_string(),
@@ -912,6 +918,7 @@ async fn build_steps(
         }
     }
     let cp = format!("tpl-{tid}-{}", &bid[..8]);
+    e.store.claim_snapshot(&cp, &key.id()).await;
     e.backend
         .checkpoint(who, name, &cp)
         .await
@@ -964,7 +971,7 @@ async fn run_logged(
         .await
         .map_err(|err| fail(format!("starting '{cmd}': {err}"), Some(step)))?
         .into_inner();
-    let mut pending: [String; 2] = [String::new(), String::new()];
+    let mut lines = [LineSplitter::default(), LineSplitter::default()];
     let mut code = -1;
     while let Some(m) = stream.next().await {
         let m = m.map_err(|err| fail(format!("running '{cmd}': {err}"), Some(step)))?;
@@ -975,9 +982,7 @@ async fn run_logged(
                     Some(pb::process_data::Output::Stderr(b)) => (1, b, "stderr"),
                     _ => continue,
                 };
-                pending[idx].push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(i) = pending[idx].find('\n') {
-                    let line: String = pending[idx].drain(..=i).collect();
+                for line in lines[idx].push(&bytes) {
                     e.templates
                         .log(
                             tid,
@@ -997,13 +1002,13 @@ async fn run_logged(
         }
     }
     for (idx, tag) in [(0, "stdout"), (1, "stderr")] {
-        if !pending[idx].is_empty() {
+        if let Some(line) = lines[idx].end() {
             e.templates
                 .log(
                     tid,
                     bid,
                     "info",
-                    format!("{label} [{tag}]: {}", pending[idx]),
+                    format!("{label} [{tag}]: {line}"),
                     Some(step),
                 )
                 .await;
@@ -1011,6 +1016,105 @@ async fn run_logged(
     }
     Ok(code)
 }
+
+/// Makes the directory of a `WORKDIR`: `$1` its path, `$2` the build user. Runs
+/// as root.
+///
+/// As in E2B and Docker, the directories this makes are the build user's, the
+/// ones on the way included. A directory that is there already keeps its owner:
+/// `WORKDIR /etc` is no reason to give `/etc` away.
+const WORKDIR_SCRIPT: &str = r#"
+set -e
+owner="$2:"
+make_dir() {
+  if [ -d "$1" ]; then return 0; fi
+  make_dir "$(dirname -- "$1")"
+  # `new/..` is there once `new` is.
+  if [ -d "$1" ]; then return 0; fi
+  mkdir -- "$1"
+  chown -h -- "$owner" "$1"
+}
+make_dir "$1"
+"#;
+
+/// Puts the files of a `COPY` in place: `$1` the uploaded tar, `$2` the source
+/// pattern, `$3` the destination, `$4` the owner, `$5` the mode (or empty),
+/// `$6` the working directory. Runs as root.
+///
+/// The owner and mode are for what is copied. They are set on the unpacked
+/// files before those are put in place, so a directory that is there already
+/// keeps its own, at any depth, and so does all else in it. Directories made
+/// on the way to the destination get the owner. A link at the path of a copied
+/// file is replaced, not written through.
+const COPY_SCRIPT: &str = r#"
+set -e
+tar="$1"; src="$2"; dest="$3"; owner="$4"; mode="$5"; wd="$6"
+tmp=$(mktemp -d /tmp/.cua-ctx.XXXXXX)
+trap 'rm -rf "$tmp" "$tar"' EXIT
+case "$dest" in /*) ;; *) dest="$wd/$dest";; esac
+mkdir -m 755 "$tmp/ctx"
+cd "$tmp/ctx"
+ctx=$(pwd -P)
+if tar -tzf "$tar" >/dev/null 2>&1; then tar -xzof "$tar"; else tar -xof "$tar"; fi
+if [ -n "$owner" ]; then
+  case "$owner" in
+    *:*) other="${owner%%:*}:";;
+    *) other="$owner"; owner="$owner:";;
+  esac
+  chown -hR -- "$owner" . 2>/dev/null || { owner="$other"; chown -hR -- "$owner" .; }
+fi
+make_dir() {
+  if [ -d "$1" ]; then return 0; fi
+  make_dir "$(dirname -- "$1")"
+  if [ -d "$1" ]; then return 0; fi
+  mkdir -- "$1"
+  if [ -n "$owner" ]; then chown -- "$owner" "$1"; fi
+}
+is_dir() { [ -d "$1" ] && [ ! -L "$1" ]; }
+put() {
+  if is_dir "$1"; then
+    if is_dir "$2"; then merge "$1" "$2"; return 0; fi
+    if [ -e "$2" ] || [ -L "$2" ]; then echo "COPY $src: $2 is not a directory" >&2; exit 1; fi
+  elif is_dir "$2"; then
+    echo "COPY $src: $2 is a directory" >&2; exit 1
+  else
+    # A mount point cannot be removed, only written to.
+    rm -f -- "$2" || [ ! -L "$2" ]
+  fi
+  cp -a -- "$1" "$2"
+}
+merge() {
+  for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ -e "$f" ] || [ -L "$f" ]; then put "$f" "${2%/}/${f##*/}"; fi
+  done
+}
+found=0
+for m in $src; do
+  [ -e "$m" ] || [ -L "$m" ] || continue
+  found=1
+  if is_dir "$m"; then from="$m"; else from=$(dirname -- "$m"); fi
+  case "$(cd -- "$from" && pwd -P)/" in
+    "$ctx"/*) ;;
+    *) echo "COPY $src: $m is outside the build context" >&2; exit 1;;
+  esac
+  if [ -n "$mode" ]; then find "./$m" ! -type l -exec chmod -- "$mode" {} +; fi
+  if is_dir "$m"; then
+    if [ -d "$dest" ]; then
+      merge "$m" "$dest"
+    else
+      make_dir "$dest"
+      cp -a -- "$m"/. "$dest"/
+    fi
+  elif [ "${dest%/}" != "$dest" ] || [ -d "$dest" ]; then
+    make_dir "$dest"
+    put "$m" "${dest%/}/${m##*/}"
+  else
+    make_dir "$(dirname -- "$dest")"
+    put "$m" "$dest"
+  fi
+done
+[ "$found" = 1 ] || { echo "COPY $src: no files matched" >&2; exit 2; }
+"#;
 
 /// `COPY src dest [user [mode]]`: unpacks the uploaded context and copies
 /// the matches the way a Dockerfile `COPY` does.
@@ -1024,7 +1128,7 @@ async fn copy_step(
     workdir: &str,
 ) -> Result<(), String> {
     let hash = s.files_hash.clone().ok_or("COPY has no files hash")?;
-    let archive = upload_path(e, tid, &hash);
+    let archive = upload_path(e, tid, &hash).ok_or("invalid files hash")?;
     if !archive.is_file() {
         return Err(format!(
             "the files for COPY {} were not uploaded",
@@ -1065,35 +1169,11 @@ async fn copy_step(
             .map_err(|f| f.1)?;
     }
     w.finish().await.map_err(|f| f.1)?;
-    let script = r#"
-set -e
-ctx=$(mktemp -d /tmp/.cua-ctx.XXXXXX)
-trap 'rm -rf "$ctx" "$1"' EXIT
-if tar -tzf "$1" >/dev/null 2>&1; then tar -xzf "$1" -C "$ctx"; else tar -xf "$1" -C "$ctx"; fi
-src="$2"; dest="$3"; owner="$4"; mode="$5"; wd="$6"
-case "$dest" in /*) ;; *) dest="$wd/$dest";; esac
-cd "$ctx"
-found=0
-for m in $src; do
-  [ -e "$m" ] || [ -L "$m" ] || continue
-  found=1
-  if [ -d "$m" ] && [ ! -L "$m" ]; then
-    mkdir -p -- "$dest"; cp -a -- "$m"/. "$dest"/
-  elif [ "${dest%/}" != "$dest" ] || [ -d "$dest" ]; then
-    mkdir -p -- "$dest"; cp -a -- "$m" "$dest"/
-  else
-    mkdir -p -- "$(dirname "$dest")"; cp -a -- "$m" "$dest"
-  fi
-done
-[ "$found" = 1 ] || { echo "COPY $src: no files matched" >&2; exit 2; }
-if [ -n "$owner" ] && [ -e "$dest" ]; then chown -R "$owner" "$dest" 2>/dev/null || chown -R "${owner%%:*}:" "$dest"; fi
-if [ -n "$mode" ] && [ -e "$dest" ]; then chmod -R "$mode" "$dest"; fi
-"#;
     let o = crate::guest::run_as(
         c,
         driver,
         "root",
-        script,
+        COPY_SCRIPT,
         &[&staged, &src, &dest, &owner, &mode, workdir],
     )
     .await?;
@@ -1303,7 +1383,7 @@ pub async fn delete_template(e: &E2b, key: &KeyEntry, tid: &str) -> Option<Respo
             if let Some(cp) = b.checkpoint
                 && !e.store.is_held(&cp).await
             {
-                let _ = e.backend.delete_checkpoint(&who, &cp).await;
+                crate::state::delete_checkpoint(&e.store, e.backend.as_ref(), &who, &cp).await;
             }
         }
         let _ = std::fs::remove_dir_all(e.templates.uploads.join(tid));
@@ -1454,4 +1534,337 @@ pub async fn remove_tags(
     }
     e.templates.persist(&g);
     empty(StatusCode::NO_CONTENT)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{COPY_SCRIPT, WORKDIR_SCRIPT};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+
+    /// An image to copy into, with an `etc` that has files in it, and a build
+    /// context. `chown` is a stand-in that writes down what it is given, as
+    /// only root may run the real one.
+    struct Image(tempfile::TempDir);
+
+    impl Image {
+        fn new() -> Self {
+            let image = Self(tempfile::tempdir().unwrap());
+            for d in ["ctx/conf/sub", "bin", "image/etc/sub"] {
+                std::fs::create_dir_all(image.path(d)).unwrap();
+            }
+            for f in ["ctx/app.conf", "ctx/conf/.hidden", "ctx/conf/sub/new"] {
+                std::fs::write(image.path(f), f).unwrap();
+                image.set_mode(f, 0o640);
+            }
+            for f in ["image/etc/shadow", "image/etc/sub/key"] {
+                std::fs::write(image.path(f), "secret").unwrap();
+                image.set_mode(f, 0o600);
+            }
+            image.set_mode("image/etc", 0o711);
+            image.set_mode("image/etc/sub", 0o710);
+            // `nogroup` is a group the image does not have.
+            let chown = "#!/bin/sh\n\
+                case \"$*\" in *:nogroup*) exit 1;; esac\n\
+                for path; do case \"$path\" in -*) ;; *) break;; esac; done\n\
+                owner=$path\n\
+                for path; do :; done\n\
+                echo \"$owner $path\" >> \"$CHOWN_LOG\"\n";
+            std::fs::write(image.path("bin/chown"), chown).unwrap();
+            image.set_mode("bin/chown", 0o755);
+            image
+        }
+
+        fn path(&self, p: &str) -> PathBuf {
+            self.0.path().join(p)
+        }
+
+        fn mode(&self, p: &str) -> u32 {
+            let m = std::fs::metadata(self.path(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+            m.permissions().mode() & 0o7777
+        }
+
+        fn set_mode(&self, p: &str, mode: u32) {
+            std::fs::set_permissions(self.path(p), PermissionsExt::from_mode(mode)).unwrap();
+        }
+
+        fn read(&self, p: &str) -> String {
+            std::fs::read_to_string(self.path(p)).unwrap_or_else(|e| panic!("{p}: {e}"))
+        }
+
+        fn run(&self, src: &str, dest: &str, owner: &str, mode: &str) -> Output {
+            let tar = self.path("ctx.tar");
+            let mut b = tar::Builder::new(std::fs::File::create(&tar).unwrap());
+            b.follow_symlinks(false);
+            for e in std::fs::read_dir(self.path("ctx")).unwrap() {
+                let e = e.unwrap();
+                if e.file_type().unwrap().is_dir() {
+                    b.append_dir_all(e.file_name(), e.path()).unwrap();
+                } else {
+                    b.append_path_with_name(e.path(), e.file_name()).unwrap();
+                }
+            }
+            b.finish().unwrap();
+            let _ = std::fs::remove_file(self.path("chown.log"));
+            let out = Command::new("/bin/sh")
+                .args(["-c", COPY_SCRIPT, "sh"])
+                .arg(&tar)
+                .args([src, &format!("{}/{dest}", self.path("image").display())])
+                .args([owner, mode, "/"])
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.path("bin").display()),
+                )
+                .env("CHOWN_LOG", self.path("chown.log"))
+                .output()
+                .unwrap();
+            assert!(!tar.exists(), "the uploaded context is removed");
+            out
+        }
+
+        /// Runs the script of `COPY src dest` and gives what it changed the
+        /// owner of, as `owner path`.
+        fn copy(&self, src: &str, dest: &str, owner: &str, mode: &str) -> Vec<String> {
+            let out = self.run(src, dest, owner, mode);
+            assert!(out.status.success(), "COPY {src} {dest}: {out:?}");
+            self.owned()
+        }
+
+        /// Runs the script of `WORKDIR dir` in `shell`, as the build user `app`.
+        fn run_workdir(&self, shell: &str, dir: &str) -> Output {
+            let _ = std::fs::remove_file(self.path("chown.log"));
+            Command::new(shell)
+                .args(["-c", WORKDIR_SCRIPT, "sh"])
+                .arg(format!("{}/{dir}", self.path("image").display()))
+                .arg("app")
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.path("bin").display()),
+                )
+                .env("CHOWN_LOG", self.path("chown.log"))
+                .output()
+                .unwrap()
+        }
+
+        /// [`Self::run_workdir`], and what it changed the owner of.
+        fn workdir(&self, shell: &str, dir: &str) -> Vec<String> {
+            let out = self.run_workdir(shell, dir);
+            assert!(out.status.success(), "{shell}: WORKDIR {dir}: {out:?}");
+            assert!(self.path("image").join(dir).is_dir(), "{shell}: {dir}");
+            self.owned()
+        }
+
+        /// What the last script changed the owner of, as `owner path`.
+        fn owned(&self) -> Vec<String> {
+            let image = format!("{}/", self.path("image").display());
+            std::fs::read_to_string(self.path("chown.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.replace(&image, ""))
+                .collect()
+        }
+
+        /// What was in the image is as it was.
+        fn assert_untouched(&self, case: &str) {
+            for (p, mode) in [
+                ("image/etc", 0o711),
+                ("image/etc/shadow", 0o600),
+                ("image/etc/sub", 0o710),
+                ("image/etc/sub/key", 0o600),
+            ] {
+                assert_eq!(self.mode(p), mode, "{case}: {p}");
+            }
+            assert_eq!(self.read("image/etc/shadow"), "secret", "{case}");
+        }
+    }
+
+    /// The shells a `WORKDIR` is tried in: `sh`, and `dash` where there is one,
+    /// which is the `sh` of Debian and Ubuntu images.
+    fn shells() -> impl Iterator<Item = &'static str> {
+        ["/bin/sh", "/bin/dash"]
+            .into_iter()
+            .filter(|s| std::path::Path::new(s).exists())
+    }
+
+    /// `USER app`, `WORKDIR /etc` does not make `/etc` the property of `app`.
+    #[test]
+    fn a_workdir_that_is_there_keeps_its_owner() {
+        for shell in shells() {
+            let image = Image::new();
+            symlink("etc", image.path("image/conf")).unwrap();
+            for dir in ["", "etc", "etc/", "etc/sub", "etc/sub/..", "conf"] {
+                let owned = image.workdir(shell, dir);
+                assert!(owned.is_empty(), "{shell}: WORKDIR /{dir}: {owned:?}");
+            }
+            image.assert_untouched(shell);
+        }
+    }
+
+    /// Every directory made for a `WORKDIR` is the build user's, and none above
+    /// them is, also where the way there is through a link.
+    #[test]
+    fn directories_made_for_a_workdir_are_the_build_users() {
+        for shell in shells() {
+            let image = Image::new();
+            symlink("etc", image.path("image/conf")).unwrap();
+            for (dir, made) in [
+                (
+                    "etc/myapp/sub",
+                    vec!["app: etc/myapp", "app: etc/myapp/sub"],
+                ),
+                ("etc/myapp/sub", vec![]),
+                ("etc/myapp/new", vec!["app: etc/myapp/new"]),
+                ("conf/linked", vec!["app: conf/linked"]),
+                ("etc/x/../y", vec!["app: etc/x", "app: etc/x/../y"]),
+                // Nothing in a path is for the shell to expand.
+                (
+                    "a 'b' \"c\"/$HOME $(id) *",
+                    vec!["app: a 'b' \"c\"", "app: a 'b' \"c\"/$HOME $(id) *"],
+                ),
+            ] {
+                assert_eq!(image.workdir(shell, dir), made, "{shell}: {dir}");
+            }
+            assert!(image.path("image/etc/linked").is_dir(), "{shell}");
+            image.assert_untouched(shell);
+        }
+    }
+
+    /// A file in the way fails the step, and stays as it is.
+    #[test]
+    fn a_workdir_cannot_be_a_file() {
+        for shell in shells() {
+            let image = Image::new();
+            for dir in ["etc/shadow", "etc/shadow/sub"] {
+                let out = image.run_workdir(shell, dir);
+                assert!(!out.status.success(), "{shell}: {dir}");
+                assert!(!out.stderr.is_empty(), "{shell}: {dir}");
+                assert!(image.owned().is_empty(), "{shell}: {dir}");
+            }
+            image.assert_untouched(shell);
+        }
+    }
+
+    /// `COPY --chmod=644 app.conf /etc/` is about `app.conf`: the directory it
+    /// lands in and the files beside it keep their owner and mode.
+    #[test]
+    fn owner_and_mode_are_set_on_what_is_copied_alone() {
+        for dest in ["etc/", "etc", "etc/app.conf"] {
+            let image = Image::new();
+            let owned = image.copy("app.conf", dest, "app:app", "644");
+            image.assert_untouched(dest);
+            assert_eq!(image.mode("image/etc/app.conf"), 0o644, "{dest}");
+            assert_eq!(owned, ["app:app ."], "{dest}");
+        }
+        // `COPY --chmod=755 entrypoint.sh /`.
+        let image = Image::new();
+        assert_eq!(image.copy("app.conf", "", "app", "755"), ["app: ."]);
+        assert_eq!(image.mode("image/app.conf"), 0o755);
+        image.assert_untouched("/");
+    }
+
+    #[test]
+    fn a_copied_directory_leaves_the_ones_it_goes_into_alone() {
+        let image = Image::new();
+        image.set_mode("ctx/conf", 0o700);
+        let owned = image.copy("conf", "etc", "app", "755");
+        image.assert_untouched("with a mode");
+        assert_eq!(owned, ["app: ."]);
+        for f in ["image/etc/.hidden", "image/etc/sub/new"] {
+            assert_eq!(image.mode(f), 0o755, "{f}");
+        }
+        image.copy("conf", "etc/", "app", "");
+        assert_eq!(image.mode("image/etc/.hidden"), 0o640);
+        image.assert_untouched("without a mode");
+    }
+
+    /// As in Docker, a directory made for the copy is the new owner's too; the
+    /// mode is for what is copied.
+    #[test]
+    fn directories_made_for_a_copy_get_its_owner() {
+        let image = Image::new();
+        let owned = image.copy("app.conf", "etc/a b/c/", "app", "600");
+        assert_eq!(owned, ["app: .", "app: etc/a b", "app: etc/a b/c/"]);
+        assert_eq!(image.mode("image/etc/a b/c/app.conf"), 0o600);
+        assert_ne!(image.mode("image/etc/a b/c"), 0o600);
+        let owned = image.copy("conf", "srv/app", "app", "750");
+        assert_eq!(owned, ["app: .", "app: srv", "app: srv/app"]);
+        for f in ["image/srv/app", "image/srv/app/sub/new"] {
+            assert_eq!(image.mode(f), 0o750, "{f}");
+        }
+        // `etc/x/..` is `etc`, which was there.
+        let owned = image.copy("app.conf", "etc/x/../y/", "app", "");
+        assert_eq!(owned, ["app: .", "app: etc/x", "app: etc/x/../y/"]);
+        image.assert_untouched("made directories");
+    }
+
+    /// The whole context goes to a new directory that others can enter.
+    #[test]
+    fn the_whole_context_is_copied() {
+        let image = Image::new();
+        image.copy(".", "srv", "app", "");
+        assert_eq!(image.mode("image/srv"), 0o755);
+        assert_eq!(image.read("image/srv/conf/.hidden"), "ctx/conf/.hidden");
+        image.copy("*", "etc", "app", "");
+        assert_eq!(image.read("image/etc/sub/new"), "ctx/conf/sub/new");
+        image.assert_untouched("a pattern");
+    }
+
+    #[test]
+    fn an_unknown_group_falls_back_to_the_users_own() {
+        let image = Image::new();
+        let owned = image.copy("app.conf", "new/", "app:nogroup", "");
+        assert_eq!(owned, ["app: .", "app: new/"]);
+    }
+
+    /// Neither a link in the context nor one in the image leads the owner, the
+    /// mode or the content to the file it names.
+    #[test]
+    fn links_are_not_followed() {
+        let image = Image::new();
+        let shadow = image.path("image/etc/shadow");
+        symlink(&shadow, image.path("ctx/link")).unwrap();
+        symlink(&shadow, image.path("ctx/conf/link")).unwrap();
+        image.copy("link", "srv/first", "app", "644");
+        image.copy("conf", "srv", "app", "755");
+        for l in ["image/srv/first", "image/srv/link"] {
+            assert_eq!(std::fs::read_link(image.path(l)).unwrap(), shadow);
+        }
+        image.assert_untouched("links in the context");
+
+        symlink(&shadow, image.path("image/srv/app.conf")).unwrap();
+        image.copy("app.conf", "srv/", "app", "644");
+        assert_eq!(image.read("image/srv/app.conf"), "ctx/app.conf");
+        image.assert_untouched("a link in the image");
+
+        symlink(image.path("image/etc"), image.path("image/opt")).unwrap();
+        std::fs::create_dir(image.path("ctx/opt")).unwrap();
+        std::fs::write(image.path("ctx/opt/shadow"), "mine").unwrap();
+        let out = image.run(".", "", "app", "");
+        assert!(!out.status.success(), "{out:?}");
+        image.assert_untouched("a linked directory in the image");
+    }
+
+    /// A source that leads out of the context would have the image's own files
+    /// change.
+    #[test]
+    fn a_source_outside_the_context_is_refused() {
+        let image = Image::new();
+        let etc = image.path("image/etc");
+        symlink(&etc, image.path("ctx/out")).unwrap();
+        for src in ["out/shadow", "*/shadow", "..", etc.to_str().unwrap()] {
+            let out = image.run(src, "srv/", "app", "644");
+            assert_eq!(out.status.code(), Some(1), "{src}: {out:?}");
+            assert!(!image.path("image/srv").exists(), "{src}");
+            image.assert_untouched(src);
+        }
+    }
+
+    #[test]
+    fn a_copy_that_matches_nothing_fails() {
+        let image = Image::new();
+        let out = image.run("nope*", "etc/", "app", "644");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        image.assert_untouched("no match");
+    }
 }

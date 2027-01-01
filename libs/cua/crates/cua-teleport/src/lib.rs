@@ -145,8 +145,8 @@ pub trait ExportProvider: Send + Sync {
     /// This is the enforced export choke point: before *any* sensitive item is
     /// read or packed it asks the host for authorization (Touch ID / device
     /// passcode on macOS; fail-closed elsewhere). If authorization fails the
-    /// export is aborted and nothing is written; a selection with no sensitive
-    /// item is never prompted. The check runs once per export, not per item.
+    /// export is aborted and nothing is written; a selection of offered items
+    /// with no sensitive one is never prompted. The check runs once per export, not per item.
     ///
     /// Provided and final in spirit — providers implement
     /// [`Self::capture_selected`] instead of overriding this so the gate cannot

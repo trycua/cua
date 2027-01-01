@@ -7,11 +7,14 @@
 //   LocalDockerForm.tsx - Step 2b: configure local Docker
 //   CustomUrlForm.tsx - Step 2c: configure custom URL
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { usePlayground } from '../../hooks/usePlayground';
 import type { ComputerInfo } from '../../adapters/types';
+import { copyText } from '../../utils/clipboard';
 import { cn } from '../../utils/cn';
+import { buildAgentUrl, parseHttpUrl, requireSecureAgentUrl } from '../../utils/endpointUrl';
+import { getErrorMessage } from '../../utils/errors';
 import { Modal } from '../ui/Modal';
 import type { SandboxPreset } from '../../constants/sandboxPresets';
 
@@ -54,7 +57,34 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [copiedCommand, setCopiedCommand] = useState(false);
 
+  // A test result only applies to the address that was tested
+  const testRef = useRef<AbortController | null>(null);
+  const resetTest = useCallback(() => {
+    testRef.current?.abort();
+    testRef.current = null;
+    setTestStatus('idle');
+  }, []);
+  useEffect(() => () => testRef.current?.abort(), []);
+
+  const handleLocalHostChange = useCallback(
+    (host: string) => {
+      setLocalHost(host);
+      resetTest();
+    },
+    [resetTest]
+  );
+  const handleCustomAgentUrlChange = useCallback(
+    (url: string) => {
+      setCustomAgentUrl(url);
+      resetTest();
+    },
+    [resetTest]
+  );
+
+  // Counts the times the modal was reset, so that a slow add cannot close or change it afterwards
+  const resetCountRef = useRef(0);
   const resetState = useCallback(() => {
+    resetCountRef.current += 1;
     setStep('source');
     setSource(null);
     setSelectedPreset(null);
@@ -64,67 +94,77 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
     setCustomAgentUrl('');
     setCustomVncUrl('');
     setError(null);
-    setTestStatus('idle');
+    resetTest();
     setIsLoading(false);
     setCopiedCommand(false);
-  }, []);
+  }, [resetTest]);
 
   const handleClose = useCallback(() => {
     resetState();
     onClose();
   }, [onClose, resetState]);
 
-  const handleSelectSource = useCallback((s: SandboxSource) => {
-    setSource(s);
-    setStep('configure');
-    setError(null);
-    setTestStatus('idle');
-  }, []);
+  const handleSelectSource = useCallback(
+    (s: SandboxSource) => {
+      setSource(s);
+      setStep('configure');
+      setError(null);
+      resetTest();
+    },
+    [resetTest]
+  );
 
   const handleBack = useCallback(() => {
     if (step === 'configure' && source === 'local' && selectedPreset) {
       setSelectedPreset(null);
       setError(null);
-      setTestStatus('idle');
+      resetTest();
       return;
     }
     setStep('source');
     setSource(null);
     setSelectedPreset(null);
     setError(null);
-    setTestStatus('idle');
-  }, [step, source, selectedPreset]);
+    resetTest();
+  }, [step, source, selectedPreset, resetTest]);
 
-  const handleSelectPreset = useCallback((preset: SandboxPreset) => {
-    setSelectedPreset(preset);
-    setLocalName(preset.name);
-    setError(null);
-    setTestStatus('idle');
-  }, []);
+  const handleSelectPreset = useCallback(
+    (preset: SandboxPreset) => {
+      setSelectedPreset(preset);
+      setLocalName(preset.name);
+      setError(null);
+      resetTest();
+    },
+    [resetTest]
+  );
 
-  const handleCopyCommand = useCallback((command: string) => {
-    navigator.clipboard.writeText(command).then(() => {
-      setCopiedCommand(true);
-      setTimeout(() => setCopiedCommand(false), 2000);
-    });
-  }, []);
-
-  const buildAgentUrl = useCallback((preset: SandboxPreset, host: string) => {
-    return `http://${host}:${preset.apiPort}`;
-  }, []);
-
-  const buildVncUrl = useCallback((preset: SandboxPreset, host: string) => {
-    const base = `http://${host}:${preset.vncPort}`;
-    return preset.vncPath ? `${base}${preset.vncPath}` : base;
+  const handleCopyCommand = useCallback(async (command: string) => {
+    if (!(await copyText(command))) return;
+    setCopiedCommand(true);
+    setTimeout(() => setCopiedCommand(false), 2000);
   }, []);
 
   const handleTestConnection = useCallback(async (agentUrl: string) => {
-    setTestStatus('testing');
     setError(null);
+    let baseUrl: string;
     try {
-      const response = await fetch(`${agentUrl}/health`, {
-        signal: AbortSignal.timeout(5000),
+      baseUrl = requireSecureAgentUrl(agentUrl);
+    } catch (err) {
+      setTestStatus('error');
+      setError(err instanceof Error ? err.message : 'Invalid agent URL');
+      return;
+    }
+
+    testRef.current?.abort();
+    const test = new AbortController();
+    testRef.current = test;
+    setTestStatus('testing');
+    try {
+      const response = await fetch(`${baseUrl}/health`, {
+        signal: AbortSignal.any([test.signal, AbortSignal.timeout(5000)]),
+        redirect: 'error',
       });
+      if (test.signal.aborted) return;
       if (response.ok) {
         setTestStatus('success');
       } else {
@@ -132,6 +172,7 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
         setError(`Health check returned ${response.status}`);
       }
     } catch {
+      if (test.signal.aborted) return;
       setTestStatus('error');
       setError('Could not connect. Make sure the container is running.');
     }
@@ -147,13 +188,19 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
       }
 
       try {
-        new URL(agentUrl);
-      } catch {
-        setError('Invalid agent URL');
+        requireSecureAgentUrl(agentUrl);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Invalid agent URL');
+        return;
+      }
+      if (vncUrl && !parseHttpUrl(vncUrl)) {
+        setError('Invalid VNC URL. Use an http:// or https:// URL.');
         return;
       }
 
       setIsLoading(true);
+      const resetCount = resetCountRef.current;
+      const isCurrent = () => resetCountRef.current === resetCount;
 
       try {
         if (adapters.computer.addCustomComputer) {
@@ -165,18 +212,24 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
             isCustom: true,
           });
 
-          const computers = await adapters.computer.listComputers();
-          dispatch({ type: 'SET_COMPUTERS', payload: computers });
+          // The computer is saved, so a failure from here on must not invite adding it again
+          try {
+            const computers = await adapters.computer.listComputers();
+            dispatch({ type: 'SET_COMPUTERS', payload: computers });
+          } catch (err) {
+            console.error('Failed to refresh computers:', err);
+            dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(err) });
+          }
 
           onAdd?.(newComputer);
-          handleClose();
+          if (isCurrent()) handleClose();
         } else {
           setError('Adding custom computers is not supported');
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to add computer');
+        if (isCurrent()) setError(err instanceof Error ? err.message : 'Failed to add computer');
       } finally {
-        setIsLoading(false);
+        if (isCurrent()) setIsLoading(false);
       }
     },
     [adapters, dispatch, onAdd, handleClose]
@@ -227,18 +280,12 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
             name={localName}
             onNameChange={setLocalName}
             host={localHost}
-            onHostChange={setLocalHost}
+            onHostChange={handleLocalHostChange}
             onCopyCommand={handleCopyCommand}
             copiedCommand={copiedCommand}
             testStatus={testStatus}
             onTestConnection={() => handleTestConnection(buildAgentUrl(selectedPreset, localHost))}
-            onAdd={() =>
-              handleAddComputer(
-                localName,
-                buildAgentUrl(selectedPreset, localHost),
-                buildVncUrl(selectedPreset, localHost)
-              )
-            }
+            onAdd={() => handleAddComputer(localName, buildAgentUrl(selectedPreset, localHost), '')}
             isLoading={isLoading}
             error={error}
           />
@@ -249,7 +296,7 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
             name={customName}
             onNameChange={setCustomName}
             agentUrl={customAgentUrl}
-            onAgentUrlChange={setCustomAgentUrl}
+            onAgentUrlChange={handleCustomAgentUrlChange}
             vncUrl={customVncUrl}
             onVncUrlChange={setCustomVncUrl}
             testStatus={testStatus}

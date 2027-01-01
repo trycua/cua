@@ -214,3 +214,29 @@ async fn concurrent_bootstrap_inits_have_exactly_one_winner() {
     let persisted = std::fs::read_to_string(&d.token_file).unwrap();
     assert_eq!(persisted.trim(), format!("token-{}", winners[0]));
 }
+
+/// The token file's directory may be one others can write to: a link or a
+/// file they left there must not receive the token.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bootstrap_token_is_not_written_through_a_planted_link() {
+    let d = start().await;
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim");
+    std::fs::write(&victim, "untouched").unwrap();
+    std::os::unix::fs::symlink(&victim, d.token_file.with_extension("tmp")).unwrap();
+    let value = "0123456789abcdef0123456789abcdef";
+    client(&d.url, None, TransportPreference::Native)
+        .await
+        .system()
+        .init(InitRequest {
+            token: value.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert!(std::fs::symlink_metadata(&d.token_file).unwrap().is_file());
+    let saved = std::fs::read_to_string(&d.token_file).unwrap();
+    assert_eq!(saved.trim(), value);
+}

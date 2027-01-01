@@ -25,8 +25,9 @@ does with them, and shows how Cua checks them.
   downloads inside the Space under the default network.
 - **A private image pulls.** Cua pulls with the registry credential the
   daemon holds (`CUA_REGISTRY_USERNAME` and `CUA_REGISTRY_PASSWORD` in its
-  environment, `GITHUB_TOKEN` for ghcr.io, or `docker login`), the same way
-  for every runtime. Cua never writes it outside its own home.
+  environment, for ghcr.io or the host in `CUA_REGISTRY_HOST`; `GITHUB_TOKEN`
+  for ghcr.io; or `docker login`), the same way for every runtime. Cua never
+  writes it outside its own home.
 - **A home makes child Spaces.** Inside a home, `cua spaces create`, `ls` and
   `delete` work through the daemon's channel, within the tree's budget, and
   every request is audited.

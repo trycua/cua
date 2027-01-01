@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use crate::error::{Result, VmmError};
 use crate::exec::GuestExec;
 use crate::types::{
-    Arch, BackendKind, CheckpointInfo, ClaimIdentity, Endpoints, ImageSource, Instance,
-    InstanceSummary, StartSpec, Status,
+    Arch, BackendKind, CheckpointInfo, ClaimIdentity, DeleteOwned, Endpoints, ImageSource,
+    Instance, InstanceSummary, StartSpec, Status,
 };
 
 /// A local sandbox backend (Lume, QEMU, OCI container, ...).
@@ -119,6 +119,14 @@ pub trait Runtime: Send + Sync {
     /// or instance `source`, copy-on-write where the backend can.
     async fn fork(&self, source: &str, new_name: &str) -> Result<()>;
 
+    /// [`Runtime::fork`] into a tree of its own, whatever tree `source` is
+    /// in: the fork is another account's, so it shares no network with the
+    /// source's. Default: [`Runtime::fork`], for a backend whose forks never
+    /// join their source's tree.
+    async fn fork_apart(&self, source: &str, new_name: &str) -> Result<()> {
+        self.fork(source, new_name).await
+    }
+
     /// Capture the current state of `name` as `checkpoint`. The checkpoint can
     /// later be passed to [`Runtime::fork`].
     async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo>;
@@ -192,6 +200,33 @@ pub trait Runtime: Send + Sync {
 
     /// Stop (if running) and permanently remove an instance and its state.
     async fn delete(&self, name: &str) -> Result<()>;
+
+    /// Remove orphaned per-instance host state for `name` (such as metadata
+    /// left behind by a failed create) after every backend has confirmed the
+    /// instance itself does not exist.
+    ///
+    /// Must never install, start, or spawn a stopped engine or daemon. Returns
+    /// `Ok(true)` if orphaned state was found and removed, or `Ok(false)` when
+    /// nothing was removed (including for backends without separate host-side
+    /// per-instance state).
+    async fn cleanup_orphan(&self, name: &str) -> Result<bool> {
+        let _ = name;
+        Ok(false)
+    }
+
+    /// Stop (if running) and permanently remove `name` only when it was created
+    /// or claimed by the attempt carrying `create_id` ([`crate::LABEL_CREATE`]).
+    ///
+    /// Returns [`DeleteOwned::NotOwned`] without modifying the instance when
+    /// `name` exists with a different or missing create id. Backends that do
+    /// not track per-create ownership return [`VmmError::Unsupported`].
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        let _ = (name, create_id);
+        Err(VmmError::Unsupported {
+            backend: self.kind().as_str(),
+            op: "delete_if_owned",
+        })
+    }
 
     /// How to reach a running instance.
     async fn endpoints(&self, name: &str) -> Result<Endpoints>;

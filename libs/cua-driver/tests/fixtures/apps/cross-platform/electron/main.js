@@ -1,7 +1,6 @@
 // CuaTestHarness.Electron — minimal Electron host loading the shared
-// index.html that CuaTestHarness.WebView also loads. cua-driver's `page`
-// tool routes through CDP when --remote-debugging-port is set, so we
-// expose one here on a configurable port.
+// index.html that CuaTestHarness.WebView also loads. Each test can
+// select a distinct DevTools port.
 
 const { app, BrowserWindow, ipcMain } = require('electron');
 const fs = require('fs');
@@ -36,7 +35,7 @@ if (!Number.isInteger(cdpPortNum) || cdpPortNum < 1 || cdpPortNum > 65535) {
 const CDP_PORT = String(cdpPortNum);
 app.commandLine.appendSwitch('remote-debugging-port', CDP_PORT);
 // Chromium builds its accessibility tree lazily. Tests that read the page
-// through UI Automation (element geometry, page get_text) opt in to it here.
+// through UI Automation (element geometry and page text) opt in to it here.
 if (process.env.CUA_E2E_FORCE_A11Y === '1') {
   app.commandLine.appendSwitch('force-renderer-accessibility');
 }

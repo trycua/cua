@@ -59,7 +59,15 @@ fn everywhere() -> Vec<&'static str> {
         process::EXEC_LEDGER_FEATURE,
         server::RELAY_ATTACH_FEATURE,
         services::teleport::WIPE_FEATURE,
+        cua_machine_seal::SEALED_CALL_FEATURE,
     ]
+}
+
+/// Also reported on Windows guests.
+fn windows() -> Vec<&'static str> {
+    let mut v = everywhere();
+    v.push(process::command_line::FEATURE);
+    v
 }
 
 /// Also reported on Linux and macOS guests.
@@ -83,7 +91,7 @@ fn every_image_claims_the_features_spacesd_reports() {
         ("libs/images/bench/osworld/image.json", unix()),
         ("libs/images/bench/web/image.json", unix()),
         ("libs/images/macos/image.json", unix()),
-        ("scripts/images/manifests/windows-2022.json", everywhere()),
+        ("scripts/images/manifests/windows-2022.json", windows()),
     ];
     let mut missing = Vec::new();
     for (rel, features) in images {

@@ -153,6 +153,57 @@ pub fn reexec_disclaimed_if_needed(socket_lock: Option<&std::fs::File>) {
         return;
     }
 
+    let mut block_set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    unsafe {
+        libc::sigemptyset(block_set.as_mut_ptr());
+    }
+    let mut block_set = unsafe { block_set.assume_init() };
+    for signal in TERMINATION_SIGNALS {
+        unsafe {
+            libc::sigaddset(&mut block_set, signal);
+        }
+    }
+    let mut old_set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let mask_result =
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &block_set, old_set.as_mut_ptr()) };
+    if mask_result != 0 {
+        tracing::debug!("responsibility disclaim skipped: pthread_sigmask failed: {mask_result}");
+        unsafe {
+            libc::posix_spawnattr_destroy(&mut attr);
+        }
+        return;
+    }
+    let old_set = unsafe { old_set.assume_init() };
+    let signal_mask_guard = SignalMaskGuard(old_set);
+
+    let mut flags: libc::c_short = 0;
+    let getflags_result = unsafe { libc::posix_spawnattr_getflags(&attr, &mut flags) };
+    let setflags_result = if getflags_result == 0 {
+        unsafe {
+            libc::posix_spawnattr_setflags(
+                &mut attr,
+                flags | (libc::POSIX_SPAWN_SETSIGMASK as libc::c_short),
+            )
+        }
+    } else {
+        getflags_result
+    };
+    let setsigmask_result = if setflags_result == 0 {
+        unsafe { libc::posix_spawnattr_setsigmask(&mut attr, &old_set) }
+    } else {
+        setflags_result
+    };
+    if setsigmask_result != 0 {
+        tracing::debug!(
+            "responsibility disclaim skipped: configure spawn sigmask failed: {setsigmask_result}"
+        );
+        unsafe {
+            libc::posix_spawnattr_destroy(&mut attr);
+        }
+        drop(signal_mask_guard);
+        return;
+    }
+
     let mut child_pid: libc::pid_t = 0;
     let spawn_result = unsafe {
         libc::posix_spawn(
@@ -169,6 +220,11 @@ pub fn reexec_disclaimed_if_needed(socket_lock: Option<&std::fs::File>) {
     }
     drop(inherited_lock);
 
+    if spawn_result == 0 {
+        relay_termination_signals(child_pid);
+    }
+    drop(signal_mask_guard);
+
     if spawn_result != 0 {
         tracing::debug!("responsibility disclaim skipped: posix_spawn failed: {spawn_result}");
         return;
@@ -181,6 +237,7 @@ pub fn reexec_disclaimed_if_needed(socket_lock: Option<&std::fs::File>) {
     // the same behavior. The child shares our process group (no
     // POSIX_SPAWN_SETPGROUP), so Ctrl-C reaches it directly.
     let mut status: libc::c_int = 0;
+    let mut waited_ok = false;
     loop {
         let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
         if waited == -1 {
@@ -192,9 +249,14 @@ pub fn reexec_disclaimed_if_needed(socket_lock: Option<&std::fs::File>) {
             // the daemon either way; exit cleanly rather than fall through and
             // double-run `serve` in this process.
             tracing::debug!("responsibility disclaim: waitpid failed: {err}");
-            std::process::exit(0);
+            break;
         }
+        waited_ok = true;
         break;
+    }
+    SERVE_CHILD.store(0, std::sync::atomic::Ordering::SeqCst);
+    if !waited_ok {
+        std::process::exit(0);
     }
 
     let code = if libc::WIFEXITED(status) {
@@ -205,6 +267,64 @@ pub fn reexec_disclaimed_if_needed(socket_lock: Option<&std::fs::File>) {
         0
     };
     std::process::exit(code);
+}
+
+#[cfg(target_os = "macos")]
+const TERMINATION_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+#[cfg(target_os = "macos")]
+static SERVE_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "macos")]
+struct SignalMaskGuard(libc::sigset_t);
+
+#[cfg(target_os = "macos")]
+impl Drop for SignalMaskGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn relay_to_serve_child(signal: libc::c_int) {
+    let saved_errno = unsafe { *libc::__error() };
+    let child = SERVE_CHILD.load(std::sync::atomic::Ordering::SeqCst);
+    if child > 1 {
+        unsafe {
+            libc::kill(child, signal);
+        }
+    }
+    unsafe {
+        *libc::__error() = saved_errno;
+    }
+}
+
+/// Relay SIGTERM, SIGINT and SIGHUP sent to this launcher to `child`, so
+/// stopping either pid stops the daemon. A signal inherited as ignored stays
+/// ignored, as it does in the child.
+#[cfg(target_os = "macos")]
+fn relay_termination_signals(child: libc::pid_t) {
+    if child <= 1 {
+        SERVE_CHILD.store(0, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    SERVE_CHILD.store(child, std::sync::atomic::Ordering::SeqCst);
+    for signal in TERMINATION_SIGNALS {
+        if crate::serve::signal_is_ignored(signal) {
+            continue;
+        }
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = relay_to_serve_child as *const () as libc::sighandler_t;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        action.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
 }
 
 /// A descriptor left open across the disclaimed spawn, closed on `exec`
@@ -290,21 +410,36 @@ mod tests {
     }
 
     #[test]
-    fn embedded_mode_skips_disclaim_reexec() {
-        assert!(should_skip_disclaim(true, false, false));
-        // A bare standalone binary must still disclaim.
-        assert!(!should_skip_disclaim(false, false, false));
-        assert!(should_skip_disclaim(false, true, false));
-        assert!(should_skip_disclaim(false, false, true));
-    }
+    fn signal_relay_ignores_non_child_pids_and_preserves_errno() {
+        struct ResetServeChild;
+        impl Drop for ResetServeChild {
+            fn drop(&mut self) {
+                SERVE_CHILD.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetServeChild;
 
-    #[test]
-    fn already_disclaimed_reflects_env_var() {
-        let name = cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV;
-        let mut env = crate::env_vars::Overrides::new();
-        env.unset(name);
-        assert!(!already_disclaimed());
-        env.set(name, "1");
-        assert!(already_disclaimed());
+        for invalid_pid in [-1, 0, 1] {
+            SERVE_CHILD.store(invalid_pid, std::sync::atomic::Ordering::SeqCst);
+            unsafe {
+                *libc::__error() = libc::EAGAIN;
+            }
+            relay_to_serve_child(libc::SIGTERM);
+            assert_eq!(unsafe { *libc::__error() }, libc::EAGAIN);
+
+            relay_termination_signals(invalid_pid);
+            assert_eq!(SERVE_CHILD.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        // Send an invalid signal number (-1) to our own pid so kill(2) fails
+        // with EINVAL without signaling any process, verifying errno restore.
+        let self_pid = unsafe { libc::getpid() };
+        assert!(self_pid > 1);
+        SERVE_CHILD.store(self_pid, std::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            *libc::__error() = libc::EAGAIN;
+        }
+        relay_to_serve_child(-1);
+        assert_eq!(unsafe { *libc::__error() }, libc::EAGAIN);
     }
 }

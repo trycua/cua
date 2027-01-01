@@ -63,6 +63,13 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
+# Each check reaches the guest through a forward: without it, nothing is checked.
+need="${PROBE//,/ }"
+[ -z "$RFB_OUT" ] || need="$need 5901"
+[ "$SSH" = 0 ] || need="$need 22"
+for p in $need; do
+    case ",${FWD// /,}," in *",$p,"*) ;; *) echo "port $p not forwarded (--fwd $FWD)" >&2; exit 2 ;; esac
+done
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/cua-e2e-boot.XXXXXX")"
 LOG="${LOG:-$WORK/serial.log}"
 : >"$LOG"
@@ -126,8 +133,10 @@ if [ "$SSH" = 1 ]; then ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY"; fi
             echo "    ssh_authorized_keys: [\"$(cat "$SSH_KEY.pub")\"]"
         fi
         if [ -n "$ENV_TOKEN" ]; then
+            # A JSON string is a YAML string, whatever the token contains.
+            token_yaml="$(ENV_TOKEN="$ENV_TOKEN" python3 -c 'import json, os; print(json.dumps(os.environ["ENV_TOKEN"]))')"
             echo "write_files:"
-            echo "  - {path: /etc/cua/env-token, permissions: '0640', owner: 'root:root', content: '$ENV_TOKEN'}"
+            echo "  - {path: /etc/cua/env-token, permissions: '0640', owner: 'root:root', content: $token_yaml}"
             echo "runcmd:"
             # Restart cua-spacesd only if it started before cloud-init's files
             # landed (the unit is ordered after cloud-init.service, so it
@@ -210,7 +219,7 @@ else
 fi
 
 for p in ${PROBE//,/ }; do
-    hp="$(hostport "$p")" || { echo "port $p not forwarded" >&2; exit 2; }
+    hp="$(hostport "$p")"
     up=0
     for _ in $(seq 1 90); do
         if python3 - "$hp" <<'PY' 2>/dev/null
@@ -237,7 +246,7 @@ if [ -n "$RFB_OUT" ]; then
     fi
 fi
 
-if [ "$SSH" = 1 ] && hostport 22 >/dev/null; then
+if [ "$SSH" = 1 ]; then
     # sshd comes up after the login prompt and :3211; under TCG (no KVM,
     # e.g. hosted arm64 runners) the banner exchange alone can take longer
     # than a short ConnectTimeout. Retry connection failures until the

@@ -29,14 +29,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Install crane
-        run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
-          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+        run: scripts/images/install-crane.sh
       # fetch-depth: 0 already fetched every branch. Fetching again needs
       # credentials on a private repository, which this checkout drops.
       - name: Fetch the ledger

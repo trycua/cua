@@ -165,6 +165,17 @@ describe("isMachineDesktop / realSpaces", () => {
       "pending:1",
     ]);
   });
+
+  it("treats direct hosts advertising host_spaces as machines, not ordinary Spaces", () => {
+    const sdk = (features: string[]): Space["sdk"] => ({ features, spacesdVersion: "0.17.2", reachable: true });
+    const rows: Space[] = [
+      space("direct:10.0.0.5:3211", "running", 1, { provider: "direct", name: "example-linux-host", sdk: sdk(["host_spaces"]) }),
+      space("direct:10.0.0.6:3211", "running", 1, { provider: "direct", name: "plain-box", sdk: sdk(["desktop_stream"]) }),
+      space("direct:10.0.0.5:41000", "running", 1, { provider: "direct", host: "direct:10.0.0.5:3211", sdk: sdk(["host_spaces"]) }),
+    ];
+    expect(rows.filter(isMachineDesktop).map((s) => s.id)).toEqual(["direct:10.0.0.5:3211"]);
+    expect(realSpaces(rows).map((s) => s.id)).toEqual(["direct:10.0.0.6:3211", "direct:10.0.0.5:41000"]);
+  });
 });
 
 describe("an unknown OS", () => {

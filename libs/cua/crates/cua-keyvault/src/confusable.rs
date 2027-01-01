@@ -40,6 +40,21 @@ const BIDI_CONTROLS: &[char] = &[
     '\u{061C}', // ALM
 ];
 
+/// Whether `c` paints nothing: zero-width spaces and joiners, soft hyphens,
+/// fillers, variation selectors, tags and the like (Unicode's
+/// `Default_Ignorable_Code_Point`). `git<U+200B>hub.com` looks exactly like
+/// the site it imitates.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}'
+        | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}')
+}
+
 /// Whether `s` must be shown with a look-alike warning: it is not plain
 /// printable ASCII, or it carries a bidi/control character.
 pub fn is_confusable(s: &str) -> bool {
@@ -70,33 +85,38 @@ pub fn display_safe(s: &str) -> String {
 /// conservative floor that already collapses `gіthub`, `göogle` and `1Passwοrd`
 /// onto their real skeletons.
 fn skeleton_char(c: char) -> char {
+    // Full-width ASCII forms (`！`..=`～`, U+FF01..=U+FF5E) fold to their
+    // ASCII code point, which covers full-width letters and digits.
+    let c = match c {
+        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    };
+    // The table lists small letters; a capital looks like its own small one.
+    let c = c.to_lowercase().next().unwrap_or(c);
     match c {
         // Latin/Cyrillic/Greek look-alikes of ASCII letters.
         'а' | 'ɑ' | 'α' => 'a',
         'е' | 'ё' | 'є' | 'ε' => 'e',
-        'о' | 'ο' | 'σ' | '০' | '੦' => 'o',
+        'о' | 'ο' | 'ö' | 'σ' | '০' | '੦' => 'o',
         'р' | 'ρ' => 'p',
         'с' | 'ϲ' => 'c',
         'х' | 'χ' => 'x',
         'у' | 'ү' => 'y',
-        'і' | 'ı' | 'í' | 'ï' | 'ⅼ' | 'ℓ' => 'i',
+        'і' | 'ı' | 'í' | 'ï' => 'i',
         'ѕ' => 's',
         'ԁ' => 'd',
-        'ן' => 'l',
+        'ן' | 'ⅼ' | 'ℓ' => 'l',
         'ɡ' => 'g',
-        // Full-width ASCII forms (`！`..=`～`, U+FF01..=U+FF5E) fold to their
-        // ASCII code point, which covers full-width letters and digits.
-        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        _ => c.to_ascii_lowercase(),
+        _ => c,
     }
 }
 
 /// The ASCII skeleton of `s`: each character folded to its look-alike ASCII
-/// form, control/bidi characters dropped, everything lower-cased. Two strings
-/// with the same skeleton look alike to a human.
+/// form, control and invisible characters dropped, everything lower-cased. Two
+/// strings with the same skeleton look alike to a human.
 pub fn skeleton(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control() && !BIDI_CONTROLS.contains(c))
+        .filter(|c| !c.is_control() && !is_invisible(*c))
         .map(skeleton_char)
         .collect()
 }
@@ -229,10 +249,14 @@ fn punycode_encode(input: &str) -> String {
 
 /// The ASCII (punycode) form of a single host label: non-ASCII labels become
 /// `xn--<punycode>`, ASCII labels are returned unchanged. This is what the DNS
-/// resolver sees, so it is the honest thing to show a user (red-team F18).
+/// resolver sees, so it is the honest thing to show a user (red-team F18). A
+/// label longer than DNS allows has no such form and is escaped instead.
 pub fn punycode_label(label: &str) -> String {
+    const MAX_LABEL: usize = 63;
     if label.is_ascii() {
         label.to_string()
+    } else if label.chars().count() > MAX_LABEL {
+        display_safe(label)
     } else {
         format!("xn--{}", punycode_encode(label))
     }
@@ -314,6 +338,40 @@ mod tests {
     }
 
     #[test]
+    fn capital_look_alikes_map_to_the_brand_too() {
+        // Full-width G, Cyrillic capital O and A, Greek capital Omicron.
+        for (spoof, brand) in [
+            ("\u{FF27}ithub.com", "github.com"),
+            ("G\u{041E}\u{041E}GLE.com", "google.com"),
+            ("\u{0410}pple.com", "apple.com"),
+            ("g\u{039F}ogle.com", "google.com"),
+        ] {
+            assert_eq!(impersonated_brand(spoof), Some(brand), "{spoof}");
+        }
+    }
+
+    #[test]
+    fn invisible_characters_do_not_hide_the_brand() {
+        for c in [
+            '\u{200B}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{FE0F}', '\u{202E}',
+        ] {
+            let spoof = format!("git{c}hub.com");
+            assert_eq!(impersonated_brand(&spoof), Some("github.com"), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn each_look_alike_maps_to_the_letter_it_looks_like() {
+        for (spoof, brand) in [
+            ("g\u{00F6}ogle.com", "google.com"),
+            ("goog\u{217C}e.com", "google.com"),
+            ("app\u{2113}e.com", "apple.com"),
+        ] {
+            assert_eq!(impersonated_brand(spoof), Some(brand), "{spoof}");
+        }
+    }
+
+    #[test]
     fn punycode_renders_the_resolver_form() {
         // RFC 3492 / IDNA: bücher -> xn--bcher-kva.
         assert_eq!(punycode_label("b\u{00FC}cher"), "xn--bcher-kva");
@@ -328,5 +386,13 @@ mod tests {
         let shown = display_site(spoof);
         assert!(shown.starts_with("xn--"), "{shown}");
         assert_ne!(shown, "github.com");
+    }
+
+    /// The encoder's arithmetic only holds for labels DNS allows.
+    #[test]
+    fn an_overlong_label_is_escaped_not_encoded() {
+        let long = "a".repeat(5000) + "\u{10FFFF}";
+        let shown = display_site(&long);
+        assert!(shown.is_ascii() && shown.ends_with("\\u{10FFFF}"));
     }
 }

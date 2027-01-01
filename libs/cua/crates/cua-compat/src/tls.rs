@@ -215,29 +215,74 @@ pub fn server_config(files: &TlsFiles) -> Result<Arc<rustls::ServerConfig>, TlsE
     Ok(Arc::new(cfg))
 }
 
-pub(crate) fn write_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
+/// `data` in a new file of `mode` next to `path`, not yet under its name.
+/// Each writer has a file of its own (0600 from its creation), removed when
+/// it is not persisted.
+fn staged(path: &Path, data: &[u8], mode: u32) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(data)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        f.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
     let _ = mode;
-    std::fs::rename(&tmp, path)
+    f.as_file().sync_all()?;
+    Ok(f)
+}
+
+/// Replaces `path` with `data`, whole or not at all.
+pub(crate) fn write_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    staged(path, data, mode)?
+        .persist(path)
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// [`write_file`] for a file that must not exist yet (`AlreadyExists`).
+pub(crate) fn write_new_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    staged(path, data, mode)?
+        .persist_noclobber(path)
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// The state saved in the JSON file `path`, or `None` when it does not exist.
+/// A file that cannot be read or parsed is an error and stays as it is:
+/// starting from nothing would overwrite it, and end every Space it still
+/// records.
+pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> std::io::Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", path.display()),
+        )),
+    }
+}
+
+/// The state saved in the JSON file `path` (missing: the default). A file
+/// that cannot be read or parsed is an error and stays as it is: starting
+/// from nothing would overwrite it, and end every Space it still records.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> std::io::Result<T> {
+    Ok(read_optional_json(path)?.unwrap_or_default())
 }
 
 pub(crate) fn restrict_dir(dir: &Path) -> std::io::Result<()> {
@@ -254,6 +299,46 @@ pub(crate) fn restrict_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writers of one file at the same time (two threads saving the state)
+    /// each finish, and the file is always one of the versions, whole.
+    #[test]
+    fn concurrent_writers_of_a_file_do_not_disturb_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::thread::scope(|s| {
+            for n in 0..8u8 {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..40 {
+                        write_file(path, &vec![b'a' + n; 20_000 + usize::from(n)], 0o600)
+                            .expect("a concurrent save");
+                    }
+                });
+            }
+        });
+        let b = std::fs::read(&path).unwrap();
+        assert!(b.iter().all(|x| *x == b[0]));
+        assert_eq!(b.len(), 20_000 + usize::from(b[0] - b'a'));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A file someone else left (or linked) at a guessable temporary name is
+    /// neither followed nor reused for a secret.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_temporary_file_never_receives_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let other = dir.path().join("elsewhere");
+        std::fs::write(&other, b"untouched").unwrap();
+        let guess = path.with_extension(format!("tmp{}", std::process::id()));
+        std::os::unix::fs::symlink(&other, &guess).unwrap();
+        write_file(&path, b"secret", 0o600).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"untouched");
+        assert!(!std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+    }
 
     #[test]
     fn domain_host_strips_port() {

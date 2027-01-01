@@ -224,3 +224,60 @@ test("no PiP at all is an error, not a silent no-op", async () => {
   const pip = new PictureInPicture({ window: { document: { ...fakeDocument(), pictureInPictureEnabled: false } } })
   await assert.rejects(pip.open(desktopSource, fakeCanvas()), /no picture-in-picture/)
 })
+
+test("a PiP closed before its video starts is not left as current", async () => {
+  const { host, windows } = documentPipWindow()
+  const pip = new PictureInPicture({ window: host })
+  const seen = []
+  pip.subscribe((s) => seen.push(s && pipKey(s)))
+  await pip.open(win1, fakeCanvas())
+  const opening = pip.open(desktopSource, fakeCanvas())
+  const { document } = windows[1]
+  const createElement = document.createElement
+  document.createElement = (tag) =>
+    Object.assign(createElement(tag), { play: async () => windows[1].close() })
+  await (await opening).closed
+  assert.equal(pip.current, null)
+  assert.deepEqual(seen, ["window:0x1a00003", null])
+  assert.notEqual(await pip.toggle(desktopSource, fakeCanvas()), null)
+})
+
+test("a canvas that cannot be captured leaves no empty PiP window", async () => {
+  const { host, windows } = documentPipWindow()
+  const pip = new PictureInPicture({ window: host })
+  const tainted = {
+    ...fakeCanvas(),
+    captureStream() {
+      throw new Error("tainted canvas")
+    },
+  }
+  await assert.rejects(pip.open(desktopSource, tainted), /tainted canvas/)
+  assert.equal(windows[0].closed, true)
+  assert.equal(pip.current, null)
+})
+
+test("a refused PiP does not bring back one closed meanwhile", async () => {
+  const { host, windows } = documentPipWindow()
+  const pip = new PictureInPicture({ window: host })
+  await pip.open(win1, fakeCanvas())
+  const seen = []
+  pip.subscribe((s) => seen.push(s && pipKey(s)))
+  const { requestWindow } = host.documentPictureInPicture
+  let refuse
+  host.documentPictureInPicture.requestWindow = () => new Promise((_, reject) => (refuse = reject))
+
+  // Refused while the open one stays: it is still the current one.
+  const kept = pip.open(desktopSource, fakeCanvas())
+  refuse(new Error("needs a user gesture"))
+  await assert.rejects(kept, /user gesture/)
+  assert.ok(pip.isOpen(win1))
+
+  const refused = pip.open(desktopSource, fakeCanvas())
+  windows[0].close()
+  refuse(new Error("needs a user gesture"))
+  await assert.rejects(refused, /user gesture/)
+  assert.equal(pip.current, null)
+  assert.deepEqual(seen, [null])
+  host.documentPictureInPicture.requestWindow = requestWindow
+  assert.notEqual(await pip.toggle(win1, fakeCanvas()), null, "it opens again")
+})

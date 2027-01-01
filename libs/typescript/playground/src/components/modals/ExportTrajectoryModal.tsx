@@ -1,8 +1,19 @@
 import { Download, ImageIcon, Loader2, MousePointerClick } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/button';
 import { usePlaygroundTelemetry } from '../../telemetry';
+import { fetchBounded } from '../../utils/boundedFetch';
+
+const MIB = 1024 * 1024;
+// The server builds the archive before it answers
+const EXPORT_IDLE_TIMEOUT_MS = 120_000;
+
+/** The `filename` of a Content-Disposition header: quoted or not, and other parameters may follow. */
+function attachmentName(header: string | null): string | undefined {
+  const match = header?.match(/;\s*filename=(?:"([^"]*)"|([^\s;"]+))/i);
+  return match?.[1] ?? match?.[2];
+}
 
 interface RunSummary {
   index: number;
@@ -20,11 +31,12 @@ interface ExportTrajectoryModalProps {
   sessionId: number;
 }
 
-export default function ExportTrajectoryModal({
-  isOpen,
-  onClose,
-  sessionId,
-}: ExportTrajectoryModalProps) {
+/** The key gives every chat and every opening its own state, so nothing carries over between them. */
+export default function ExportTrajectoryModal(props: ExportTrajectoryModalProps) {
+  return props.isOpen ? <ExportTrajectory key={props.sessionId} {...props} /> : null;
+}
+
+function ExportTrajectory({ isOpen, onClose, sessionId }: ExportTrajectoryModalProps) {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [chatTitle, setChatTitle] = useState<string>('');
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
@@ -33,17 +45,26 @@ export default function ExportTrajectoryModal({
   const [error, setError] = useState<string | null>(null);
   const { trackTrajectoryExported } = usePlaygroundTelemetry();
 
+  // Aborted when the modal closes or shows another chat
+  const abortRef = useRef<AbortController | null>(null);
+
   // Fetch run information when modal opens
   useEffect(() => {
-    if (!isOpen || !sessionId) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const { signal } = controller;
 
     const fetchRuns = async () => {
       setLoading(true);
       setError(null);
 
       try {
-        const response = await fetch(`/api/chat/${sessionId}/export`);
-        const data = await response.json();
+        const { response, body } = await fetchBounded(`/api/chat/${sessionId}/export`, {
+          maxBytes: 10 * MIB,
+          signal,
+        });
+        const data = JSON.parse(await body.text());
+        if (signal.aborted) return;
 
         if (!response.ok || !data.success) {
           throw new Error(data.error || 'Failed to fetch trajectory runs');
@@ -54,14 +75,16 @@ export default function ExportTrajectoryModal({
         // Select all by default
         setSelectedIndices(new Set(data.runs.map((r: RunSummary) => r.index)));
       } catch (err) {
+        if (signal.aborted) return;
         setError(err instanceof Error ? err.message : 'Failed to load runs');
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
 
-    fetchRuns();
-  }, [isOpen, sessionId]);
+    if (sessionId) fetchRuns();
+    return () => controller.abort();
+  }, [sessionId]);
 
   const toggleRun = useCallback((index: number) => {
     setSelectedIndices((prev) => {
@@ -84,33 +107,41 @@ export default function ExportTrajectoryModal({
   }, []);
 
   const handleExport = async () => {
-    if (selectedIndices.size === 0) return;
+    const signal = abortRef.current?.signal;
+    if (selectedIndices.size === 0 || !signal) return;
 
     setExporting(true);
     setError(null);
 
     try {
-      const response = await fetch(`/api/chat/${sessionId}/export`, {
+      const { response, body } = await fetchBounded(`/api/chat/${sessionId}/export`, {
+        maxBytes: 500 * MIB,
+        idleTimeoutMs: EXPORT_IDLE_TIMEOUT_MS,
+        signal,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          runIndices: Array.from(selectedIndices).sort(),
+          runIndices: Array.from(selectedIndices).sort((a, b) => a - b),
         }),
       });
 
       if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(data.error || 'Export failed');
+        let message = 'Export failed';
+        try {
+          message = JSON.parse(await body.text()).error || message;
+        } catch {
+          // Not JSON, e.g. an error page from a proxy
+        }
+        throw new Error(message);
       }
 
       // Download the ZIP file
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
+      if (signal.aborted) return;
+      const url = URL.createObjectURL(body);
       const a = document.createElement('a');
       a.href = url;
       a.download =
-        response.headers.get('Content-Disposition')?.split('filename="')[1]?.replace('"', '') ||
-        'trajectory_export.zip';
+        attachmentName(response.headers.get('Content-Disposition')) || 'trajectory_export.zip';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -119,9 +150,10 @@ export default function ExportTrajectoryModal({
       trackTrajectoryExported({ runCount: selectedIndices.size });
       onClose();
     } catch (err) {
+      if (signal.aborted) return;
       setError(err instanceof Error ? err.message : 'Export failed');
     } finally {
-      setExporting(false);
+      if (!signal.aborted) setExporting(false);
     }
   };
 

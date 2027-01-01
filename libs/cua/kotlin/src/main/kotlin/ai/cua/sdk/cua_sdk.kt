@@ -3841,7 +3841,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot() != 32967.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 60564.toShort()) {
+    if (lib.uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 32819.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cua_sdk_checksum_method_sandbox_id() != 11596.toShort()) {
@@ -15379,7 +15379,8 @@ public interface SandboxInterface {
      * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
      * completion (default timeout 120 s). Local macOS Lume sandboxes only:
      * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-     * with `Unsupported`.
+     * with `Unsupported`. More than 64 MiB of output ends the command with
+     * an error.
      */
     suspend fun `guestSh`(`line`: kotlin.String, `timeoutMs`: kotlin.UInt? = null): ProcessOutput
 
@@ -15840,7 +15841,8 @@ open class Sandbox: Disposable, AutoCloseable, SandboxInterface
      * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
      * completion (default timeout 120 s). Local macOS Lume sandboxes only:
      * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-     * with `Unsupported`.
+     * with `Unsupported`. More than 64 MiB of output ends the command with
+     * an error.
      */
     @Throws(CuaException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -29359,6 +29361,13 @@ data class AgentMcpServer (
     var `env`: Map<kotlin.String, kotlin.String>
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "AgentMcpServer(" +
+        "name=${`name`}, " +
+        "command=${`command`}, " +
+        "args=${`args`}, " +
+        "env=${`env`.mapValues { "***" }})"
 
 
 
@@ -29634,6 +29643,15 @@ data class AgentRunMcpServer (
     var `env`: Map<kotlin.String, kotlin.String> = mapOf()
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "AgentRunMcpServer(" +
+        "name=${`name`}, " +
+        "url=${`url`}, " +
+        "headers=${`headers`.mapValues { "***" }}, " +
+        "command=${`command`}, " +
+        "args=${`args`}, " +
+        "env=${`env`.mapValues { "***" }})"
 
 
 
@@ -29749,6 +29767,24 @@ data class AgentRunOptions (
     var `label`: kotlin.String? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "AgentRunOptions(" +
+        "cwd=${`cwd`}, " +
+        "repo=${`repo`}, " +
+        "branch=${`branch`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "envFromHost=${`envFromHost`}, " +
+        "model=${`model`}, " +
+        "baseUrl=${`baseUrl`}, " +
+        "wire=${`wire`}, " +
+        "mcpServers=${`mcpServers`}, " +
+        "sandboxMcp=${`sandboxMcp`}, " +
+        "skills=${`skills`}, " +
+        "install=${`install`}, " +
+        "files=${`files`}, " +
+        "exitWhenIdle=${`exitWhenIdle`}, " +
+        "label=${`label`})"
 
 
 
@@ -30953,6 +30989,22 @@ data class BuildImageConfig (
     var `healthcheck`: kotlin.String?
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "BuildImageConfig(" +
+        "base=${`base`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "workdir=${`workdir`}, " +
+        "user=${`user`}, " +
+        "driverUser=${`driverUser`}, " +
+        "cmd=${`cmd`}, " +
+        "entrypoint=${`entrypoint`}, " +
+        "shell=${`shell`}, " +
+        "exposed=${`exposed`}, " +
+        "labels=${`labels`}, " +
+        "volumes=${`volumes`}, " +
+        "stopSignal=${`stopSignal`}, " +
+        "healthcheck=${`healthcheck`})"
 
 
 
@@ -31184,6 +31236,22 @@ data class BuildOptions (
     var `stepTimeoutMs`: kotlin.ULong? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "BuildOptions(" +
+        "dockerfile=${`dockerfile`}, " +
+        "contextDir=${`contextDir`}, " +
+        "base=${`base`}, " +
+        "steps=${`steps`}, " +
+        "buildArgs=${`buildArgs`.mapValues { "***" }}, " +
+        "tag=${`tag`}, " +
+        "kind=${`kind`}, " +
+        "on=${`on`}, " +
+        "cpus=${`cpus`}, " +
+        "memoryMb=${`memoryMb`}, " +
+        "headless=${`headless`}, " +
+        "noCache=${`noCache`}, " +
+        "stepTimeoutMs=${`stepTimeoutMs`})"
 
 
 
@@ -32988,6 +33056,16 @@ data class CloudTarget (
     var `token`: kotlin.String? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "CloudTarget(" +
+        "provider=${`provider`}, " +
+        "profile=${`profile`}, " +
+        "region=${`region`}, " +
+        "zone=${`zone`}, " +
+        "project=${`project`}, " +
+        "environment=${`environment`}, " +
+        "token=${`token`?.let { "***" }})"
 
 
 
@@ -33459,6 +33537,14 @@ data class Container (
     var `name`: kotlin.String? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "Container(" +
+        "image=${`image`}, " +
+        "command=${`command`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "ports=${`ports`}, " +
+        "name=${`name`})"
 
 
 
@@ -33904,6 +33990,12 @@ data class DeviceEnrollment (
     var `code`: kotlin.String?
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "DeviceEnrollment(" +
+        "device=${`device`}, " +
+        "enrolled=${`enrolled`}, " +
+        "code=${`code`?.let { "***" }})"
 
 
 
@@ -35368,6 +35460,14 @@ data class DriveStorageUpdate (
     var `dryRun`: kotlin.Boolean
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "DriveStorageUpdate(" +
+        "backend=${`backend`}, " +
+        "s3=${`s3`}, " +
+        "accessKeyId=${`accessKeyId`}, " +
+        "secretAccessKey=${`secretAccessKey`?.let { "***" }}, " +
+        "dryRun=${`dryRun`})"
 
 
 
@@ -38564,6 +38664,11 @@ data class HttpHeader (
     var `value`: kotlin.String
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "HttpHeader(" +
+        "name=${`name`}, " +
+        "value=${"***"})"
 
 
 
@@ -38616,6 +38721,12 @@ data class HttpResponse (
     var `body`: kotlin.ByteArray
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "HttpResponse(" +
+        "status=${`status`}, " +
+        "headers=${`headers`.map { "***" }}, " +
+        "body=${`body`})"
 
 
 
@@ -38684,6 +38795,14 @@ data class ImageBuild (
     var `timeoutMs`: kotlin.UInt? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "ImageBuild(" +
+        "layers=${`layers`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "ports=${`ports`}, " +
+        "files=${`files`}, " +
+        "timeoutMs=${`timeoutMs`})"
 
 
 
@@ -39189,6 +39308,11 @@ data class McpConfig (
     var `headers`: List<HttpHeader>
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "McpConfig(" +
+        "url=${`url`}, " +
+        "headers=${`headers`.map { "***" }})"
 
 
 
@@ -39244,6 +39368,12 @@ data class MediaBridge (
     var `openMediaResponseJson`: kotlin.String
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "MediaBridge(" +
+        "wsUrl=${"***"}, " +
+        "ticket=${"***"}, " +
+        "openMediaResponseJson=${"***"})"
 
 
 
@@ -40016,6 +40146,20 @@ data class PairingCode (
     var `machine`: kotlin.String?
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "PairingCode(" +
+        "id=${`id`}, " +
+        "code=${`code`?.let { "***" }}, " +
+        "url=${`url`?.let { "***" }}, " +
+        "installSh=${`installSh`?.let { "***" }}, " +
+        "installPowershell=${`installPowershell`?.let { "***" }}, " +
+        "state=${`state`}, " +
+        "team=${`team`}, " +
+        "createdAt=${`createdAt`}, " +
+        "expiresAt=${`expiresAt`}, " +
+        "usedAt=${`usedAt`}, " +
+        "machine=${`machine`})"
 
 
 
@@ -40203,6 +40347,13 @@ data class PersistentAgentOptions (
     var `env`: Map<kotlin.String, kotlin.String> = mapOf()
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "PersistentAgentOptions(" +
+        "model=${`model`}, " +
+        "baseUrl=${`baseUrl`}, " +
+        "envFromHost=${`envFromHost`}, " +
+        "env=${`env`.mapValues { "***" }})"
 
 
 
@@ -40376,6 +40527,24 @@ data class PoolCreateOptions (
     var `idleMs`: kotlin.ULong? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "PoolCreateOptions(" +
+        "name=${`name`}, " +
+        "on=${`on`}, " +
+        "kind=${`kind`}, " +
+        "runtime=${`runtime`}, " +
+        "os=${`os`}, " +
+        "cpus=${`cpus`}, " +
+        "memoryMb=${`memoryMb`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "ports=${`ports`}, " +
+        "services=${`services`}, " +
+        "command=${`command`}, " +
+        "headless=${`headless`}, " +
+        "min=${`min`}, " +
+        "max=${`max`}, " +
+        "idleMs=${`idleMs`})"
 
 
 
@@ -41460,6 +41629,14 @@ data class PublicUrl (
     var `providerDetails`: Map<kotlin.String, kotlin.String>
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "PublicUrl(" +
+        "id=${`id`}, " +
+        "url=${"***"}, " +
+        "expiresAtUnix=${`expiresAtUnix`}, " +
+        "service=${`service`}, " +
+        "providerDetails=${`providerDetails`})"
 
 
 
@@ -42934,6 +43111,37 @@ data class SandboxCreateOptions (
     var `forkable`: kotlin.Boolean? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SandboxCreateOptions(" +
+        "on=${`on`}, " +
+        "kind=${`kind`}, " +
+        "runtime=${`runtime`}, " +
+        "image=${`image`}, " +
+        "name=${`name`}, " +
+        "token=${`token`?.let { "***" }}, " +
+        "pool=${`pool`}, " +
+        "os=${`os`}, " +
+        "cpus=${`cpus`}, " +
+        "memoryMb=${`memoryMb`}, " +
+        "ports=${`ports`}, " +
+        "services=${`services`}, " +
+        "waitFor=${`waitFor`}, " +
+        "readyTimeoutMs=${`readyTimeoutMs`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "ttlSeconds=${`ttlSeconds`}, " +
+        "command=${`command`}, " +
+        "sidecars=${`sidecars`}, " +
+        "registrySecret=${`registrySecret`}, " +
+        "build=${`build`}, " +
+        "network=${`network`}, " +
+        "overlays=${`overlays`}, " +
+        "keepOnFailure=${`keepOnFailure`}, " +
+        "gpu=${`gpu`}, " +
+        "headless=${`headless`}, " +
+        "spacesd=${`spacesd`}, " +
+        "profile=${`profile`}, " +
+        "forkable=${`forkable`})"
 
 
 
@@ -43611,6 +43819,11 @@ data class ServiceEndpoint (
     var `headers`: List<HttpHeader>
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "ServiceEndpoint(" +
+        "url=${`url`}, " +
+        "headers=${`headers`.map { "***" }})"
 
 
 
@@ -44573,6 +44786,18 @@ data class SpaceAgentOptions (
     var `home`: kotlin.String? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpaceAgentOptions(" +
+        "envFromHost=${`envFromHost`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "repo=${`repo`}, " +
+        "branch=${`branch`}, " +
+        "cwd=${`cwd`}, " +
+        "model=${`model`}, " +
+        "baseUrl=${`baseUrl`}, " +
+        "exitWhenIdle=${`exitWhenIdle`}, " +
+        "home=${`home`})"
 
 
 
@@ -45023,6 +45248,16 @@ data class SpaceCreateOptions (
     var `forkable`: kotlin.Boolean? = null
     ,
     /**
+     * Whether a local container Space keeps its files when it stops: `keep`
+     * (the default; they are there after `start`, except `/tmp`, which gVisor
+     * keeps in memory) or `discard` (it starts warm and can take memory
+     * checkpoints, and its root filesystem is gone after a stop). Other kinds
+     * keep their disk, and a Space on a cloud or another computer ignores it.
+     * Anything else is an `InvalidArgument`.
+     */
+    var `files`: kotlin.String? = null
+    ,
+    /**
      * Build an image first (cached when unchanged), then fork the result.
      * `image` must be unset.
      */
@@ -45101,6 +45336,42 @@ data class SpaceCreateOptions (
     var `children`: kotlin.Boolean? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpaceCreateOptions(" +
+        "image=${`image`}, " +
+        "on=${`on`}, " +
+        "kind=${`kind`}, " +
+        "runtime=${`runtime`}, " +
+        "name=${`name`}, " +
+        "cpus=${`cpus`}, " +
+        "memoryMb=${`memoryMb`}, " +
+        "diskGb=${`diskGb`}, " +
+        "timeoutMs=${`timeoutMs`}, " +
+        "wait=${`wait`}, " +
+        "reuse=${`reuse`}, " +
+        "command=${`command`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "services=${`services`}, " +
+        "spacesd=${`spacesd`}, " +
+        "gpu=${`gpu`}, " +
+        "createId=${`createId`}, " +
+        "durable=${`durable`}, " +
+        "profile=${`profile`}, " +
+        "headless=${`headless`}, " +
+        "forkable=${`forkable`}, " +
+        "files=${`files`}, " +
+        "build=${`build`}, " +
+        "volumes=${`volumes`}, " +
+        "network=${`network`}, " +
+        "labels=${`labels`}, " +
+        "egress=${`egress`}, " +
+        "networkSettings=${`networkSettings`}, " +
+        "parent=${`parent`}, " +
+        "widen=${`widen`}, " +
+        "instanceType=${`instanceType`}, " +
+        "region=${`region`}, " +
+        "children=${`children`})"
 
 
 
@@ -45136,6 +45407,7 @@ public object FfiConverterTypeSpaceCreateOptions: FfiConverterRustBuffer<SpaceCr
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalBoolean.read(buf),
             FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterOptionalTypeBuildOptions.read(buf),
             FfiConverterSequenceTypeVolumeMount.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -45172,6 +45444,7 @@ public object FfiConverterTypeSpaceCreateOptions: FfiConverterRustBuffer<SpaceCr
             FfiConverterOptionalString.allocationSize(value.`profile`) +
             FfiConverterOptionalBoolean.allocationSize(value.`headless`) +
             FfiConverterOptionalBoolean.allocationSize(value.`forkable`) +
+            FfiConverterOptionalString.allocationSize(value.`files`) +
             FfiConverterOptionalTypeBuildOptions.allocationSize(value.`build`) +
             FfiConverterSequenceTypeVolumeMount.allocationSize(value.`volumes`) +
             FfiConverterOptionalString.allocationSize(value.`network`) +
@@ -45207,6 +45480,7 @@ public object FfiConverterTypeSpaceCreateOptions: FfiConverterRustBuffer<SpaceCr
             FfiConverterOptionalString.write(value.`profile`, buf)
             FfiConverterOptionalBoolean.write(value.`headless`, buf)
             FfiConverterOptionalBoolean.write(value.`forkable`, buf)
+            FfiConverterOptionalString.write(value.`files`, buf)
             FfiConverterOptionalTypeBuildOptions.write(value.`build`, buf)
             FfiConverterSequenceTypeVolumeMount.write(value.`volumes`, buf)
             FfiConverterOptionalString.write(value.`network`, buf)
@@ -46885,6 +47159,16 @@ data class SpaceServiceDef (
     var `startOnBoot`: kotlin.Boolean? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpaceServiceDef(" +
+        "name=${`name`}, " +
+        "command=${`command`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "cwd=${`cwd`}, " +
+        "restart=${`restart`}, " +
+        "probe=${`probe`}, " +
+        "startOnBoot=${`startOnBoot`})"
 
 
 
@@ -47618,6 +47902,19 @@ data class SpaceStreamTicket (
     var `needsHeaders`: kotlin.Boolean
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpaceStreamTicket(" +
+        "space=${`space`}, " +
+        "mediaSessionId=${`mediaSessionId`}, " +
+        "wsUrl=${"***"}, " +
+        "ticket=${"***"}, " +
+        "ticketExpiresAt=${`ticketExpiresAt`}, " +
+        "codec=${`codec`}, " +
+        "wireVersion=${`wireVersion`}, " +
+        "width=${`width`}, " +
+        "height=${`height`}, " +
+        "needsHeaders=${`needsHeaders`})"
 
 
 
@@ -48995,6 +49292,22 @@ data class SpacesdCommand (
     var `killOnDisconnect`: kotlin.Boolean = false
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpacesdCommand(" +
+        "program=${`program`}, " +
+        "args=${`args`}, " +
+        "env=${`env`.mapValues { "***" }}, " +
+        "cwd=${`cwd`}, " +
+        "user=${`user`}, " +
+        "timeoutMs=${`timeoutMs`}, " +
+        "tag=${`tag`}, " +
+        "stdin=${`stdin`}, " +
+        "pty=${`pty`}, " +
+        "requestId=${`requestId`}, " +
+        "epoch=${`epoch`}, " +
+        "scrollbackBytes=${`scrollbackBytes`}, " +
+        "killOnDisconnect=${`killOnDisconnect`})"
 
 
 
@@ -49138,6 +49451,11 @@ data class SpacesdHttpHeader (
     var `value`: kotlin.String
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpacesdHttpHeader(" +
+        "name=${`name`}, " +
+        "value=${"***"})"
 
 
 
@@ -49206,6 +49524,15 @@ data class SpacesdHttpRequest (
     var `maxResponseBytes`: kotlin.ULong? = null
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpacesdHttpRequest(" +
+        "method=${`method`}, " +
+        "path=${`path`}, " +
+        "headers=${`headers`.map { "***" }}, " +
+        "body=${`body`}, " +
+        "timeoutMs=${`timeoutMs`}, " +
+        "maxResponseBytes=${`maxResponseBytes`})"
 
 
 
@@ -49270,6 +49597,12 @@ data class SpacesdHttpResponse (
     var `body`: kotlin.ByteArray
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "SpacesdHttpResponse(" +
+        "status=${`status`}, " +
+        "headers=${`headers`.map { "***" }}, " +
+        "body=${`body`})"
 
 
 
@@ -50503,6 +50836,11 @@ data class ViewerLink (
     var `expiresAtUnix`: kotlin.Long
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "ViewerLink(" +
+        "url=${"***"}, " +
+        "expiresAtUnix=${`expiresAtUnix`})"
 
 
 
@@ -50858,6 +51196,10 @@ sealed class BuildStep {
         val `vars`: Map<kotlin.String, kotlin.String>) : BuildStep()
 
     {
+        // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+        override fun toString(): kotlin.String =
+            "Env(" +
+            "vars=${`vars`.mapValues { "***" }})"
 
 
         companion object
@@ -52283,6 +52625,12 @@ sealed class RegistrySecret {
         val `registry`: kotlin.String?) : RegistrySecret()
 
     {
+        // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+        override fun toString(): kotlin.String =
+            "Basic(" +
+            "username=${`username`}, " +
+            "password=${"***"}, " +
+            "registry=${`registry`})"
 
 
         companion object

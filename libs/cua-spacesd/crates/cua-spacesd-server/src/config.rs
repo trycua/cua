@@ -79,8 +79,8 @@ pub struct ServerConfig {
     pub downloads_dir: Option<PathBuf>,
     /// Home directory app-session imports land in (default `$HOME`).
     pub teleport_home: Option<PathBuf>,
-    /// Where import ledgers live (default `/run/cua/teleport-ledger` when
-    /// `/run/cua` is writable, else `<data_dir>/teleport/ledger`).
+    /// Where import ledgers, and the files imports replaced, live (default
+    /// `<data_dir>/teleport/ledger`).
     pub teleport_ledger_dir: Option<PathBuf>,
     /// Force the polling filesystem watcher (for filesystems without inotify
     /// / FSEvents support, e.g. some gVisor and network mounts).
@@ -100,11 +100,15 @@ pub struct ServerConfig {
     /// never write into a real data dir; the `cua-spacesd` binary turns it
     /// on unless `--no-access-log`.
     pub access_log: bool,
-    /// The machine-id files `Init{new_machine}` rewrites. Empty by default
-    /// so embedders and tests never touch the machine they run on; the
-    /// `cua-spacesd` binary sets systemd's and dbus's
+    /// The machine-id files `Init{new_machine}` rewrites; the first is also
+    /// what this guest is called ([`crate::identity::os_identity`]). Empty by
+    /// default so embedders and tests never touch the machine they run on;
+    /// the `cua-spacesd` binary sets systemd's and dbus's
     /// ([`crate::identity::MACHINE_ID_PATHS`]) on Linux.
     pub machine_id_files: Vec<PathBuf>,
+    /// The platform UUID of a guest without machine-id files (macOS,
+    /// Windows). Set by the `cua-spacesd` binary.
+    pub platform_uuid: Option<String>,
     /// The cua-spacesd executable `FilesystemService` starts as
     /// `cua-spacesd fs-as --user NAME` to act as another user. `None`: this
     /// executable when it is cua-spacesd. Only for embedders and tests whose
@@ -162,20 +166,50 @@ impl Default for ServerConfig {
             cursor_probe: true,
             access_log: false,
             machine_id_files: Vec::new(),
+            platform_uuid: None,
             fs_helper_exe: None,
             fs_helper_for_self: false,
         }
     }
 }
 
-/// `~/.cua/spacesd` (or a temp dir when there is no home). A machine that
+/// `~/.cua/spacesd` (or a private temp dir when there is no home). A machine that
 /// only has an older data dir (`~/.cua/guestd`, else `~/.cua/env-driver`)
 /// keeps using it, so its machine id and state survive the upgrade.
 pub fn default_data_dir() -> PathBuf {
     match home_dir() {
         Some(home) => data_dir_in(&home.join(".cua")),
-        None => std::env::temp_dir().join("cua-spacesd"),
+        None => private_temp_dir(&std::env::temp_dir()),
     }
+}
+
+/// A folder in `base` that only this user can have written to: what is in
+/// the data dir is trusted (its services start on boot), and `base` may be
+/// everyone's. `cua-spacesd-<uid>`, or a fresh name when another user holds
+/// that one.
+#[cfg(unix)]
+fn private_temp_dir(base: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let create = |dir: &PathBuf| std::fs::DirBuilder::new().mode(0o700).create(dir);
+    let dir = base.join(format!("cua-spacesd-{uid}"));
+    let ours = create(&dir).is_ok()
+        || std::fs::symlink_metadata(&dir)
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0);
+    if ours {
+        return dir;
+    }
+    let fresh = base.join(format!("cua-spacesd-{uid}-{}", crate::util::random_id(12)));
+    // Failing that, using the dir fails too, and says why.
+    let _ = create(&fresh);
+    fresh
+}
+
+/// The temp dir is the user's own here.
+#[cfg(not(unix))]
+fn private_temp_dir(base: &std::path::Path) -> PathBuf {
+    base.join("cua-spacesd")
 }
 
 fn data_dir_in(cua: &std::path::Path) -> PathBuf {
@@ -190,7 +224,8 @@ fn data_dir_in(cua: &std::path::Path) -> PathBuf {
         .unwrap_or(dir)
 }
 
-/// The current user's home directory.
+/// The current user's home directory: the environment's, else (Unix) the
+/// account's, since a system service may start without `HOME`.
 pub fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let var = "USERPROFILE";
@@ -199,6 +234,29 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .or_else(account_home)
+}
+
+/// The home the user database gives this user, when it is one of its own (a
+/// service account's may be missing or another user's).
+#[cfg(unix)]
+fn account_home() -> Option<PathBuf> {
+    use crate::process::spawn::{current_user_name, lookup_user};
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let home = lookup_user(&current_user_name())
+        .ok()
+        .filter(|user| user.uid == uid)?
+        .home;
+    std::fs::metadata(&home)
+        .is_ok_and(|m| home.is_absolute() && m.is_dir() && m.uid() == uid)
+        .then_some(home)
+}
+
+#[cfg(not(unix))]
+fn account_home() -> Option<PathBuf> {
+    None
 }
 
 /// Where a token was found.
@@ -287,6 +345,58 @@ mod tests {
     }
 
     use super::*;
+
+    /// Without `HOME` (a system service, `env -i`) the state, whose saved
+    /// services start on boot, is not looked for at a name in the shared temp
+    /// dir that any local user could have made first.
+    #[cfg(unix)]
+    #[test]
+    fn without_home_the_data_dir_is_not_a_guessable_temp_dir() {
+        const CHILD: &str = "CUA_TEST_DATA_DIR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("data dir: {}", default_data_dir().display());
+            return;
+        }
+        // Its own process: the environment is shared by every test in this one.
+        let base = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::without_home_the_data_dir_is_not_a_guessable_temp_dir",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TMPDIR", base.path())
+            .env_remove("HOME")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        let dir = out
+            .lines()
+            .find_map(|l| l.split_once("data dir: ").map(|(_, d)| PathBuf::from(d)))
+            .unwrap_or_else(|| panic!("no data dir in {out}"));
+        assert_ne!(dir, base.path().join("cua-spacesd"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_data_dir_someone_else_could_write_is_not_used() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let mode = |d: &std::path::Path| std::fs::metadata(d).unwrap().permissions().mode();
+        let first = private_temp_dir(base.path());
+        assert_eq!(mode(&first) & 0o777, 0o700);
+        // Kept across restarts.
+        assert_eq!(private_temp_dir(base.path()), first);
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let other = private_temp_dir(base.path());
+        assert_ne!(other, first);
+        assert_eq!(mode(&other) & 0o777, 0o700);
+        // A link to a folder that would pass is not followed.
+        std::fs::remove_dir(&first).unwrap();
+        std::os::unix::fs::symlink(&other, &first).unwrap();
+        assert_ne!(private_temp_dir(base.path()), first);
+    }
 
     #[test]
     fn non_loopback_without_token_is_refused() {

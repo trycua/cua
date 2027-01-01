@@ -82,15 +82,17 @@ pub fn kind_of_schema(schema: &str) -> Option<ItemKind> {
 mod b64vec {
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
 
     pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
+        let text = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(v));
+        s.serialize_str(&text)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(d)?;
+        let s = Zeroizing::new(String::deserialize(d)?);
         base64::engine::general_purpose::STANDARD
-            .decode(s)
+            .decode(s.as_bytes())
             .map_err(serde::de::Error::custom)
     }
 }
@@ -153,9 +155,25 @@ pub struct CookieRecord {
 impl CookieRecord {
     /// The item key: the cookie's name, and for a partitioned (CHIPS) cookie
     /// its partition too, so a partitioned cookie never collides with (and
-    /// is never merged into) the same name set without a partition.
+    /// is never merged into) the same name set without a partition. Within a
+    /// partition the browser keeps a cookie set with no cross-site ancestor
+    /// apart from one set under one, so that is part of the key as well.
     pub fn key(&self) -> String {
-        match self.partition_key.as_deref().filter(|p| !p.is_empty()) {
+        match self.partition() {
+            Some(p) if self.has_cross_site_ancestor == Some(0) => {
+                format!("{} (partitioned: {p}, same-site)", self.name)
+            }
+            _ => self.key_without_ancestor(),
+        }
+    }
+
+    fn partition(&self) -> Option<&str> {
+        self.partition_key.as_deref().filter(|p| !p.is_empty())
+    }
+
+    /// The key without the cross-site ancestor: what earlier builds saved.
+    fn key_without_ancestor(&self) -> String {
+        match self.partition() {
             Some(p) => format!("{} (partitioned: {p})", self.name),
             None => self.name.clone(),
         }
@@ -209,6 +227,17 @@ pub struct LocalStorageRecord {
     /// them losslessly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_raw: Option<String>,
+}
+
+impl LocalStorageRecord {
+    /// The item key: the storage key, and its exact bytes when the text does
+    /// not hold them, so two keys that only read the same stay two items.
+    pub fn item_key(&self) -> String {
+        match &self.key_raw {
+            Some(raw) => format!("{} (raw: {raw})", self.key),
+            None => self.key.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for LocalStorageRecord {
@@ -272,8 +301,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(crate::crypto::sha256(bytes))
 }
 
-/// A record a codec exported, with the facts the vault indexes it by.
-#[derive(Clone, Debug)]
+/// A record a codec exported, with the facts the vault indexes it by. `Debug`
+/// never prints the record, and the record is wiped on drop.
+#[derive(Clone)]
 pub struct NewRecord {
     /// Type.
     pub kind: ItemKind,
@@ -293,10 +323,28 @@ pub struct NewRecord {
     pub record: String,
 }
 
+impl std::fmt::Debug for NewRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewRecord")
+            .field("kind", &self.kind)
+            .field("domain", &self.domain)
+            .field("key", &self.key)
+            .field("bytes", &self.bytes)
+            .field("record", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for NewRecord {
+    fn drop(&mut self) {
+        self.record.zeroize();
+    }
+}
+
 impl NewRecord {
     /// This record as an item to save.
     pub fn into_item(
-        self,
+        mut self,
         provider_id: &str,
         app_display: &str,
         source: &str,
@@ -309,7 +357,7 @@ impl NewRecord {
             self.domain.as_deref(),
             &self.key,
         );
-        meta.path = self.path;
+        meta.path = self.path.take();
         meta.session = self.session;
         meta.expires_ms = self.expires_ms;
         meta.bytes = self.bytes;
@@ -318,7 +366,7 @@ impl NewRecord {
             provider_id: provider_id.into(),
             scope: scope.into(),
             schema: schema_for(self.kind).into(),
-            record: self.record.clone(),
+            record: std::mem::take(&mut self.record),
         };
         (meta, payload)
     }
@@ -449,6 +497,9 @@ struct StorageRow {
 impl Drop for StorageRow {
     fn drop(&mut self) {
         self.value.zeroize();
+        if let Some(raw) = &mut self.value_raw {
+            raw.zeroize();
+        }
     }
 }
 
@@ -481,13 +532,30 @@ pub fn local_storage_record(v: &LocalStorageRecord) -> Result<NewRecord> {
     Ok(NewRecord {
         kind: ItemKind::LocalStorage,
         domain: Some(v.origin.clone()),
-        key: v.key.clone(),
+        key: v.item_key(),
         path: None,
         session: false,
         expires_ms: None,
         bytes: v.value.len() as u64,
         record: serde_json::to_string(v)?,
     })
+}
+
+/// The item key of the record in `p` and the one earlier builds saved it
+/// under, when they differ.
+pub(crate) fn rekeyed(p: &ItemPayload) -> Option<(String, String)> {
+    let (now, before) = match p.schema.as_str() {
+        COOKIE_V1 => {
+            let c: CookieRecord = serde_json::from_str(&p.record).ok()?;
+            (c.key(), c.key_without_ancestor())
+        }
+        LOCAL_STORAGE_V1 => {
+            let v: LocalStorageRecord = serde_json::from_str(&p.record).ok()?;
+            (v.item_key(), v.key.clone())
+        }
+        _ => return None,
+    };
+    (now != before).then_some((now, before))
 }
 
 /// A saved-password record, ready to save.
@@ -586,10 +654,20 @@ impl RecordCodec for GenericCodec {
                     let rows: Vec<LoginRow> = serde_json::from_slice(&bytes)
                         .map_err(|_| Error::Corrupt("logins.json is not valid".into()))?;
                     for r in &rows {
+                        // A record holds text. A changed password signs in
+                        // nowhere, so it is left out and named instead.
+                        let Ok(password) = std::str::from_utf8(&r.password) else {
+                            out.unavailable.push(Unavailable {
+                                what: format!("the saved password for {}", r.origin),
+                                reason: "it is not text this version can keep".into(),
+                                needs_opt_in: false,
+                            });
+                            continue;
+                        };
                         out.records.push(password_record(&LoginRecord {
                             origin: r.origin.clone(),
                             username: r.username.clone(),
-                            password: String::from_utf8_lossy(&r.password).into_owned(),
+                            password: password.to_owned(),
                         })?);
                     }
                 }
@@ -732,10 +810,17 @@ const CHROMIUM_GATED: [(&str, &str); 2] = [
 ];
 
 fn gated_reason(path: &str) -> Option<&'static str> {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    // SQLite keeps recent rows in files beside the database.
+    let name = ["-journal", "-wal", "-shm"]
+        .iter()
+        .find_map(|s| name.strip_suffix(s))
+        .unwrap_or(name);
+    // Chrome's second password store, for passwords saved to the account.
+    let name = name.strip_suffix(" For Account").unwrap_or(name);
     CHROMIUM_GATED
         .iter()
-        .find(|(n, _)| *n == name)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, why)| *why)
 }
 
@@ -816,42 +901,9 @@ pub fn looks_like_signin(name: &str) -> bool {
         .any(|y| n == *y || n.contains(y) && !n.contains("pref") && !n.contains("theme"))
 }
 
-/// The host of a cookie domain, an origin or a host: scheme, credentials,
-/// port and path are dropped, a leading dot too, and it is lower-cased
-/// (`https://App.GitHub.com:8443/x` and `.app.github.com` are
-/// `app.github.com`).
-pub fn host_of(domain: &str) -> String {
-    let d = domain.trim();
-    let d = d.split_once("://").map_or(d, |(_, r)| r);
-    let d = d.split(['/', '?', '#']).next().unwrap_or(d);
-    let d = d.rsplit_once('@').map_or(d, |(_, r)| r);
-    let d = match d.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => h,
-        _ => d,
-    };
-    d.trim_start_matches('.').to_ascii_lowercase()
-}
-
-/// A conservative registrable domain for a cookie host, an origin or a host:
-/// the last two labels of [`host_of`] (three under a few known two-label
-/// suffixes). Used to group items by site; the grouping never decides
-/// access.
-pub fn site_of(domain: &str) -> String {
-    const MULTI: [&str; 10] = [
-        "co.uk", "org.uk", "gov.uk", "ac.uk", "co.jp", "com.au", "com.br", "co.nz", "co.in",
-        "com.cn",
-    ];
-    let host = host_of(domain);
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 || host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return host;
-    }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if MULTI.contains(&last_two.as_str()) {
-        return format!("{}.{last_two}", labels[labels.len() - 3]);
-    }
-    last_two
-}
+/// Which host a cookie domain or origin names and which site it groups under.
+/// The grouping never decides access on its own.
+pub use cua_home::site::{host_of, site_of};
 
 #[cfg(test)]
 mod tests {
@@ -1156,6 +1208,30 @@ mod tests {
         assert_eq!(back, rows);
     }
 
+    /// A password that is not UTF-8 is named as left out, never saved as
+    /// something else; the others are kept.
+    #[test]
+    fn a_password_that_is_not_text_is_reported_not_changed() {
+        let row = |origin: &str, password: &[u8]| {
+            serde_json::json!({"origin": origin, "username": "octo",
+                "password": b64().encode(password), "signon_realm": format!("{origin}/")})
+        };
+        let rows = serde_json::json!([
+            row("https://old.test", b"caf\xe9"),
+            row("https://github.com", b"gh-pw")
+        ]);
+        let out = GenericCodec
+            .export(
+                vec![entry(LOGINS_ENTRY, rows.to_string().as_bytes())],
+                &ExportOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].domain.as_deref(), Some("https://github.com"));
+        assert_eq!(out.unavailable.len(), 1);
+        assert!(out.unavailable[0].what.contains("https://old.test"));
+    }
+
     #[test]
     fn selective_send_is_filtering_records_and_files_dedupe() {
         let mk = |h: &str| payload_of(cookie_record(&cookie(h, "sid", "/", b"v")).unwrap());
@@ -1313,5 +1389,48 @@ mod tests {
         assert_eq!(site_of("localhost"), "localhost");
         assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
         assert_eq!(site_of("http://127.0.0.1:8000"), "127.0.0.1");
+    }
+
+    #[test]
+    fn a_new_record_never_prints_its_secret() {
+        let n = password_record(&LoginRecord {
+            origin: "https://github.com".into(),
+            username: "octo".into(),
+            password: "PW-SECRET".into(),
+        })
+        .unwrap();
+        let shown = format!(
+            "{:?}",
+            Exported {
+                records: vec![n],
+                unavailable: vec![],
+            }
+        );
+        assert!(!shown.contains("PW-SECRET"), "{shown}");
+        assert!(shown.contains("github.com"), "{shown}");
+    }
+
+    #[test]
+    fn every_file_of_a_gated_database_is_withheld() {
+        for path in [
+            "Default/Web Data-journal",
+            "Default/Web Data-wal",
+            "Default/Login Data For Account",
+            "Default/Login Data For Account-journal",
+            "Default\\Login Data",
+        ] {
+            assert!(gated_reason(path).is_some(), "{path}");
+        }
+        assert!(gated_reason("Default/Bookmarks").is_none());
+    }
+
+    #[test]
+    fn sites_of_different_owners_are_not_grouped() {
+        assert_eq!(site_of("www.bank.com.mx"), "bank.com.mx");
+        assert_eq!(site_of("alice.github.io"), "alice.github.io");
+        assert_eq!(
+            host_of(r"https://evil.example\@github.com/"),
+            "evil.example"
+        );
     }
 }

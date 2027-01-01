@@ -93,6 +93,47 @@ private final class RecordingProvider: SpaceStreamSourceProviding, @unchecked Se
         XCTAssertTrue(pips.openKeys.isEmpty)
     }
 
+    /// The app's session was replaced while the desktop was popped out: the
+    /// panel moves to the new one, and still closes.
+    @Test func testAPopOutGivenAnotherSessionStillCloses() throws {
+        let provider = RecordingProvider()
+        let first = LiveStreamSession(provider: provider)
+        let second = LiveStreamSession(provider: provider)
+        let pips = StreamPiPSet(provider: provider)
+        pips.popOut(.desktop, sharing: first)
+        pips.popOut(.desktop, sharing: second)
+        XCTAssertTrue(pips.isOpen(.desktop))
+        XCTAssertFalse(first.isPoppedOut)
+        XCTAssertTrue(second.isPoppedOut)
+        let controller = StreamPiPController.presenting(second)
+        XCTAssertTrue(pips.controller(for: .desktop) === controller)
+        pips.toggle(.desktop)
+        XCTAssertFalse(pips.isOpen(.desktop))
+        XCTAssertFalse(second.isPoppedOut)
+        XCTAssertNil(StreamPiPController.presenting(second))
+        controller?.popIn()
+    }
+
+    /// One controller asked for another window shows that window, and stops
+    /// the first one's stream.
+    @Test func testAPopOutGivenAnotherSourceMovesToIt() async throws {
+        let provider = RecordingProvider()
+        let editor = StreamWindow(id: "w-9", app: "Editor", title: "notes.txt", epoch: 1)
+        let controller = StreamPiPController()
+        controller.popOut(provider: provider, source: .window(terminal))
+        let first = try #require(controller.session)
+        controller.popOut(provider: provider, source: .window(terminal))
+        XCTAssertTrue(controller.session === first, "the same window keeps its panel")
+
+        controller.popOut(provider: provider, source: .window(editor))
+        XCTAssertEqual(controller.source, .window(editor))
+        XCTAssertEqual(controller.window?.title, "notes.txt")
+        XCTAssertFalse(controller.session === first)
+        XCTAssertFalse(first.isPoppedOut)
+        controller.popIn()
+        XCTAssertFalse(controller.isOpen)
+    }
+
     /// Closing the panel with its close button is the same as popping in.
     @Test func testClosingThePanelPopsIn() throws {
         let pips = StreamPiPSet(provider: RecordingProvider())

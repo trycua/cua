@@ -58,7 +58,8 @@ Questions: [GitHub issues](https://github.com/trycua/cua/issues) or
 </Callout>
 
 <Callout type="error" title="Do not run cuabot">
-  `cuabot` has known security issues and is no longer maintained. Do not run it.
+  `cuabot` has known security issues, is no longer maintained, and its source has
+  been removed from the repository. Do not run it.
   If it is installed, [stop and remove it](#cuabot) now.
 </Callout>
 
@@ -71,6 +72,21 @@ Questions: [GitHub issues](https://github.com/trycua/cua/issues) or
 | `cua-core` | PyPI | 0.3.2 | The [`cua` SDK](/cua-sdk/quickstart) or [Cua Driver](/cua-driver). cua-bench still uses it at this release |
 | `cua-bench-ui` | PyPI | 0.7.1 | Nothing. Only [cua-bench](/cua-bench) uses it, at this release |
 | `trycua/cua-xfce`, `trycua/xfce-cua`, Kasm, `trycua/cua-qemu-*` | Docker Hub | last published tags | The images in the [image catalog](/cua-sdk/reference/os-image-catalog) (`ghcr.io/trycua/linux`, `windows`, `macos`) through the [`cua` SDK](/cua-sdk/quickstart) |
+
+### XFCE and Kasm images
+
+The sources of `trycua/cua-xfce`, `trycua/xfce-cua` and the Kasm image
+(`trycua/cua-ubuntu`) have been removed from the repository. Do not run the old
+tags where others can reach them. The XFCE images serve their desktop over VNC
+without a password unless you set `VNC_PW`, and the desktop user can use `sudo`
+without a password, so anyone who reaches the port has root in the container.
+
+Stop any container that still runs one and use `ghcr.io/trycua/linux:24.04`
+instead. It has no VNC server, and its [cua-spacesd](/cua-sdk/guides/spacesd)
+requires a token, generated at start if you don't set one. Its desktop user also
+has passwordless `sudo`, so treat the token as root access and publish the port
+on loopback only, as in
+[Attach to any spacesd](/cua-sdk/guides/spacesd#attach-to-any-spacesd).
 
 ### cuabot
 

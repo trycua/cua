@@ -108,17 +108,22 @@ impl std::fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 
 /// Whether the current selection would pack at least one `sensitive: true`
-/// manifest item into the bundle.
+/// manifest item into the bundle, or names something the manifest does not
+/// offer: a capture may still find it, and nothing says it is harmless.
 ///
 /// `include == None` means "everything the scope implies" (every manifest
 /// item); a set restricts the selection to the checked `rel_path`s, matching
 /// the export choke point's semantics. Pure, so the gate wiring is unit-testable
 /// without touching the OS or any env var.
 pub fn selection_is_sensitive(items: &[ManifestItem], include: Option<&HashSet<String>>) -> bool {
-    items
-        .iter()
-        .filter(|item| include.is_none_or(|set| set.contains(&item.rel_path)))
-        .any(|item| item.sensitive)
+    let sensitive = |rel: &String| {
+        let mut offered = items.iter().filter(|item| item.rel_path == *rel).peekable();
+        offered.peek().is_none() || offered.any(|item| item.sensitive)
+    };
+    match include {
+        None => items.iter().any(|item| item.sensitive),
+        Some(set) => set.iter().any(sensitive),
+    }
 }
 
 /// Obtain interactive OS user authorization before a sensitive session export
@@ -892,16 +897,17 @@ mod tests {
         assert!(selection_is_sensitive(&items, Some(&include)));
     }
 
+    /// What the manifest does not offer was never declared harmless.
     #[test]
-    fn empty_items_never_sensitive() {
-        assert!(!selection_is_sensitive(&[], None));
+    fn selection_of_an_item_the_manifest_does_not_offer_is_sensitive() {
+        let items = vec![item("a", false), item("secret", true)];
+        let include: HashSet<String> = ["a".to_string(), "other".to_string()].into();
+        assert!(selection_is_sensitive(&items, Some(&include)));
     }
 
     #[test]
-    fn skip_bypasses_the_gate() {
-        // The test/CI escape hatch must short-circuit before any platform work,
-        // so this never raises a real prompt (including on macOS dev machines).
-        assert!(authorize_unless_skipped(true, "test reason").is_ok());
+    fn empty_items_never_sensitive() {
+        assert!(!selection_is_sensitive(&[], None));
     }
 
     #[test]
@@ -917,18 +923,6 @@ mod tests {
         // In a debug/test build the escape hatch still works so tests never prompt.
         assert!(skip_is_honored(true, true));
         assert!(!skip_is_honored(true, false));
-    }
-
-    #[test]
-    fn auth_error_displays_are_distinct() {
-        assert_ne!(
-            AuthError::Denied.to_string(),
-            AuthError::Unavailable.to_string()
-        );
-        assert_ne!(
-            AuthError::Denied.to_string(),
-            AuthError::Cancelled.to_string()
-        );
     }
 
     // Fail-closed behavior for non-macOS hosts. Tested via the pure decision

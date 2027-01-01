@@ -11,7 +11,9 @@
 // (libs/cua/crates/cua-telemetry/src/config.rs, notice.rs). The app starts
 // Sentry before the native library loads, so the switch is read here from the
 // same places instead of through `telemetryStatus()`.
+import { readFileSync } from "node:fs";
 import * as path from "node:path";
+import { parse as parseToml } from "smol-toml";
 
 /** `config/spaces-crash-reporting.json`, as bundled at build time. */
 export interface CrashConfig {
@@ -77,33 +79,43 @@ export function parseBool(value: string): boolean | null {
   }
 }
 
+const isTable = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Date);
+
 /**
- * `[telemetry] enabled` of a config.toml: a boolean, a string such as "off"
- * or an integer. The file is the one `cua config set telemetry off` and
- * Settings write; only that key is read, so this is a line scan, not TOML.
+ * `[telemetry] enabled` of a config.toml (`telemetry = "off"` works too), or
+ * null when it is not set (config.rs `config_value`). The file may hold an
+ * opt-out, so doubt means off: text that is not TOML, or a value that is
+ * neither on nor off, is false.
  */
 export function configTelemetryEnabled(toml: string): boolean | null {
-  let table = "";
-  for (const raw of toml.split(/\r?\n/)) {
-    const line = raw.replace(/\s+#.*$/, "").trim();
-    if (!line || line.startsWith("#")) continue;
-    const header = /^\[\s*([^\]]+?)\s*\]$/.exec(line);
-    if (header) {
-      table = header[1] ?? "";
-      continue;
-    }
-    const kv = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
-    if (!kv) continue;
-    const key = table ? `${table}.${kv[1]}` : (kv[1] ?? "");
-    if (key !== "telemetry.enabled") continue;
-    const value = (kv[2] ?? "").trim();
-    if (value === "true") return true;
-    if (value === "false") return false;
-    if (/^-?\d+$/.test(value)) return Number(value) !== 0;
-    const str = /^["'](.*)["']$/.exec(value);
-    return str ? parseBool(str[1] ?? "") : null;
+  let config: Record<string, unknown>;
+  try {
+    config = parseToml(toml, { integersAsBigInt: true });
+  } catch {
+    return false;
   }
-  return null;
+  if (!Object.hasOwn(config, "telemetry")) return null;
+  let value = config.telemetry;
+  if (isTable(value)) {
+    if (!Object.hasOwn(value, "enabled")) return null;
+    value = value.enabled;
+  }
+  if (typeof value === "boolean") return value;
+  if (typeof value === "bigint") return value !== 0n;
+  return typeof value === "string" ? (parseBool(value) ?? false) : false;
+}
+
+/** The file's text, or null when there is none; throws when it cannot be read or is not UTF-8. */
+export function readIfPresent(file: string): string | null {
+  let bytes: Uint8Array;
+  try {
+    bytes = readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 const CI_VARIABLES = [
@@ -127,7 +139,7 @@ const CI_VARIABLES = [
 /** What the consent check reads from the machine. */
 export interface ConsentSource {
   env: Env;
-  /** The file's text, or null when it is missing. */
+  /** The file's text, or null when it is missing; throws when it cannot be read. */
   read(file: string): string | null;
   exists(file: string): boolean;
   /** The user's home directory. */
@@ -146,6 +158,9 @@ export function cuaHome(s: Pick<ConsentSource, "env" | "home">): string {
   return set ? set : path.join(s.env.HOME?.trim() || s.env.USERPROFILE?.trim() || s.home, ".cua");
 }
 
+/** Whether a legacy switch, which only turns usage data off, is set to anything but its harmless value. */
+const setToOtherThan = (value: string | undefined, harmless: boolean): boolean => !!value?.trim() && parseBool(value) !== harmless;
+
 /**
  * Whether crash reports may be sent now: the telemetry decision
  * (`DO_NOT_TRACK`, `CUA_TELEMETRY`, the legacy switches, config.toml, a CI
@@ -157,13 +172,13 @@ export function crashConsent(s: ConsentSource): Consent {
   const no = (reason: Consent["reason"]): Consent => ({ allowed: false, reason });
   const dnt = env.DO_NOT_TRACK?.trim();
   if (dnt && dnt !== "0" && dnt.toLowerCase() !== "false") return no("do_not_track");
-  const forced = env.CUA_TELEMETRY === undefined ? null : parseBool(env.CUA_TELEMETRY);
   let enabled: boolean;
   let reason: Consent["reason"];
-  if (forced !== null) {
-    enabled = forced;
+  if (env.CUA_TELEMETRY?.trim()) {
+    // Somebody set the switch: a word it does not know is not a yes.
+    enabled = parseBool(env.CUA_TELEMETRY) ?? false;
     reason = "env";
-  } else if (parseBool(env.CUA_TELEMETRY_ENABLED ?? "") === false || parseBool(env.CUA_TELEMETRY_DISABLED ?? "") === true) {
+  } else if (setToOtherThan(env.CUA_TELEMETRY_ENABLED, true) || setToOtherThan(env.CUA_TELEMETRY_DISABLED, false)) {
     return no("legacy_env");
   } else {
     const home = cuaHome(s);
@@ -172,7 +187,8 @@ export function crashConsent(s: ConsentSource): Consent {
       const text = s.read(path.join(home, "config.toml"));
       fromConfig = text === null ? null : configTelemetryEnabled(text);
     } catch {
-      fromConfig = null;
+      // It may hold an opt-out.
+      fromConfig = false;
     }
     const ci = CI_VARIABLES.some((v) => {
       const x = env[v]?.trim();
@@ -216,7 +232,7 @@ export function consentMayHaveChanged(): void {
 
 const EMAIL = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const HOME_UNIX = /(?:\/Users|\/home)\/[^/\\\s"'`:;,)\]}]+/g;
-const HOME_WIN = /[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'`:;,)\]}]+/gi;
+const HOME_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'`:;,)\]}]+/gi;
 
 const REDACTED = "[redacted]";
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
@@ -241,7 +257,8 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function scrubString(value: string, home?: string): string {
   let out = scrubSecrets(value).replace(HOME_WIN, "~");
   for (const h of new Set([home, home?.replace(/\\/g, "/")])) {
-    if (h && h.length > 1) out = out.replace(new RegExp(escapeRegExp(h.replace(/[\\/]+$/, "")), "gi"), "~");
+    // With the rest of that folder's name: another person's can start the same.
+    if (h && h.length > 1) out = out.replace(new RegExp(`${escapeRegExp(h.replace(/[\\/]+$/, ""))}[^/\\\\\\s"'\`:;,)\\]}]*`, "gi"), "~");
   }
   return out.replace(HOME_UNIX, "~").replace(EMAIL, "[email]");
 }
@@ -251,13 +268,14 @@ export function stripUrl(url: string): string {
   return url.replace(/[?#].*$/, "");
 }
 
-/** Strings that name no one: keys and values that are URLs lose their query and fragment. */
+/** Strings that name no one: values that are URLs lose their query and fragment, and what is nested too deep to follow goes. */
 function scrubDeep(value: unknown, home: string | undefined, depth = 0): unknown {
   if (typeof value === "string") {
     const s = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? stripUrl(value) : value;
     return scrubString(s, home);
   }
-  if (depth > 12 || value === null || typeof value !== "object") return value;
+  if (value === null || typeof value !== "object") return value;
+  if (depth > 12) return REDACTED;
   if (Array.isArray(value)) return value.map((v) => scrubDeep(v, home, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) out[k] = scrubDeep(v, home, depth + 1);
@@ -268,7 +286,7 @@ function scrubDeep(value: unknown, home: string | undefined, depth = 0): unknown
 export interface ScrubbableEvent {
   message?: string;
   logentry?: unknown;
-  exception?: { values?: { type?: string; value?: string; module?: string; stacktrace?: { frames?: Record<string, unknown>[] } }[] };
+  exception?: { values?: { type?: string; value?: string; module?: string; mechanism?: unknown; stacktrace?: { frames?: Record<string, unknown>[] } }[] };
   [key: string]: unknown;
 }
 
@@ -295,6 +313,9 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T, home?: string): 
       ...e.exception,
       values: e.exception.values.map((v) => ({
         ...v,
+        ...(typeof v.type === "string" ? { type: scrubString(v.type, home) } : {}),
+        ...(typeof v.module === "string" ? { module: scrubString(v.module, home) } : {}),
+        ...(v.mechanism ? { mechanism: scrubDeep(v.mechanism, home) } : {}),
         value: "",
         ...(v.stacktrace?.frames ? { stacktrace: { ...v.stacktrace, frames: v.stacktrace.frames.map((f) => scrubFrame(f, home)) } } : {}),
       })),

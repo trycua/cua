@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cua_vmm::qemu::args::escape_qemu_opt;
 use cua_vmm::qemu::{QemuConfig, QemuRuntime};
 use cua_vmm::{Arch, GuestOs, ImageSource, Probe, Runtime, StartSpec, Status};
 
@@ -52,7 +53,7 @@ pub fn extra_drives(plan: &InstallPlan) -> Vec<String> {
         a.push("-drive".into());
         a.push(format!(
             "file={},if=none,id={id},format=raw,readonly=on,media=cdrom",
-            iso.display()
+            escape_qemu_opt(iso)
         ));
         a.push("-device".into());
         a.push(match plan.arch {
@@ -383,6 +384,21 @@ mod tests {
         let a = extra_drives(&plan(WindowsArch::Arm64));
         assert!(a.contains(&"usb-storage,drive=cuadisc0,bus=xhci.0".to_string()));
         assert!(a.contains(&"usb-storage,drive=cuadisc1,bus=xhci.0".to_string()));
+    }
+
+    #[test]
+    fn a_comma_in_a_disc_path_stays_in_the_path() {
+        for arch in [WindowsArch::Amd64, WindowsArch::Arm64] {
+            let mut p = plan(arch);
+            p.data_iso = "/w,readonly=off/u.iso".into();
+            p.virtio_iso = "/i,x/v.iso".into();
+            let a = extra_drives(&p);
+            for (i, file) in ["/w,,readonly=off/u.iso", "/i,,x/v.iso"].iter().enumerate() {
+                let want =
+                    format!("file={file},if=none,id=cuadisc{i},format=raw,readonly=on,media=cdrom");
+                assert!(a.contains(&want), "{want}: {a:?}");
+            }
+        }
     }
 
     #[test]

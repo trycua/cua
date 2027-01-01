@@ -144,10 +144,12 @@ pub const ERROR_KINDS: &[&str] = &[
     "image_pull",
     // A failed create split by cause (cua_space_create, cua_sandbox_created,
     // cua_host_space_provided; `classify::create_failure_kind`): the image is
-    // not in the registry, the registry refused the credentials, the network
-    // failed during the download, the registry rate-limited it.
+    // not in the registry, the registry refused the credentials, its TLS
+    // certificate is not trusted (a TLS-inspecting proxy), the network failed
+    // during the download, the registry rate-limited it.
     "image_pull_not_found",
     "image_pull_auth",
+    "image_pull_tls",
     "image_pull_network",
     "image_pull_rate_limited",
     // The VM did not finish booting in time; it booted but its services

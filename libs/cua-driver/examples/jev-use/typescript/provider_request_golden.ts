@@ -142,10 +142,7 @@ async function replay(
     const snapshot = typed ? after : before;
     let candidates = build(snapshot, token, undefined, captureBoundClick, delivery);
     let visual: VisualObservation | undefined;
-    if (
-      visualMode === 'always' ||
-      (visualMode === 'auto' && !hasExecutableCandidate(candidates))
-    ) {
+    if (visualMode === 'always' || (visualMode === 'auto' && !hasExecutableCandidate(candidates))) {
       if (captureBoundClick) {
         visual = observation();
         candidates = build(snapshot, token, visual, captureBoundClick, delivery);
@@ -173,7 +170,7 @@ async function replay(
 
 function withFieldValue(snapshot: BrowserSnapshot, value: string | null): BrowserSnapshot {
   const changed = structuredClone(snapshot);
-  for (const ref of changed.refs ?? []) {
+  for (const ref of changed.controls ?? []) {
     if (ref.role === 'textbox' && ref.name === 'verification value') ref.value = value;
   }
   return changed;
@@ -181,7 +178,7 @@ function withFieldValue(snapshot: BrowserSnapshot, value: string | null): Browse
 
 function withoutButton(snapshot: BrowserSnapshot): BrowserSnapshot {
   const changed = structuredClone(snapshot);
-  changed.refs = (changed.refs ?? []).filter((ref) => ref.role !== 'button');
+  changed.controls = (changed.controls ?? []).filter((ref) => ref.role !== 'button');
   return changed;
 }
 
@@ -195,24 +192,75 @@ async function singleRequests(build: Build, choose: Choose) {
   const noSubmit = { ...visual, regions: visual.regions.filter((r) => r.text !== 'Submit') };
   const submit = visual.regions.find((r) => r.text === 'Submit')!;
   const duplicated = { ...visual, regions: [...visual.regions, { ...submit, id: 'dup' }] };
-  const empty: BrowserSnapshot = { target_id: 'target', tab_id: 'tab', refs: [] };
+  const empty: BrowserSnapshot = { target_id: 'target', tab_id: 'tab', controls: [] };
   const cases: Record<
     string,
     [BrowserSnapshot, string, VisualObservation | undefined, boolean, boolean, VisualDelivery]
   > = {
-    page_other_value: [withFieldValue(pageBefore, 'other'), pageToken, undefined, false, false, 'background'],
+    page_other_value: [
+      withFieldValue(pageBefore, 'other'),
+      pageToken,
+      undefined,
+      false,
+      false,
+      'background',
+    ],
     page_after_with_visual: [pageAfter, pageToken, visual, true, true, 'background'],
-    page_after_no_button: [withoutButton(pageAfter), pageToken, undefined, false, false, 'background'],
-    page_after_no_button_visual_path: [withoutButton(pageAfter), pageToken, undefined, true, true, 'background'],
+    page_after_no_button: [
+      withoutButton(pageAfter),
+      pageToken,
+      undefined,
+      false,
+      false,
+      'background',
+    ],
+    page_after_no_button_visual_path: [
+      withoutButton(pageAfter),
+      pageToken,
+      undefined,
+      true,
+      true,
+      'background',
+    ],
     no_form_refs: [empty, pageToken, undefined, false, false, 'background'],
-    visual_after_no_capture_bound_click: [visualAfter, visualToken, visual, false, true, 'background'],
-    visual_after_without_submit_region: [visualAfter, visualToken, noSubmit, true, true, 'background'],
-    visual_after_duplicate_submit_region: [visualAfter, visualToken, duplicated, true, true, 'background'],
+    visual_after_no_capture_bound_click: [
+      visualAfter,
+      visualToken,
+      visual,
+      false,
+      true,
+      'background',
+    ],
+    visual_after_without_submit_region: [
+      visualAfter,
+      visualToken,
+      noSubmit,
+      true,
+      true,
+      'background',
+    ],
+    visual_after_duplicate_submit_region: [
+      visualAfter,
+      visualToken,
+      duplicated,
+      true,
+      true,
+      'background',
+    ],
     visual_after_foreground: [visualAfter, visualToken, visual, true, true, 'foreground'],
-    visual_after_other_value: [withFieldValue(visualAfter, 'other'), visualToken, visual, true, true, 'background'],
+    visual_after_other_value: [
+      withFieldValue(visualAfter, 'other'),
+      visualToken,
+      visual,
+      true,
+      true,
+      'background',
+    ],
   };
   const result: Record<string, WireRecord> = {};
-  for (const [name, [snapshot, token, current, cbc, visualPath, delivery]] of Object.entries(cases)) {
+  for (const [name, [snapshot, token, current, cbc, visualPath, delivery]] of Object.entries(
+    cases
+  )) {
     const candidates = build(snapshot, token, current, cbc, delivery);
     const client = new RecordingClient(['abstain']);
     await choose(client, candidates, snapshot, current, [], token, visualPath);
@@ -232,10 +280,7 @@ function digest(value: unknown): string {
  * Store each distinct request and candidate table once, keyed by digest.
  * Scenario records keep their order and reference the exact payloads.
  */
-function deduplicate(
-  runs: Record<string, WireRecord[]>,
-  singles: Record<string, WireRecord>
-) {
+function deduplicate(runs: Record<string, WireRecord[]>, singles: Record<string, WireRecord>) {
   const requests: Record<string, unknown> = {};
   const tables: Record<string, unknown> = {};
   const reference = (record: WireRecord) => {
@@ -289,8 +334,7 @@ export const legacyChoose: Choose = (
   history,
   token,
   visualPath
-) =>
-  chooseWithTypeSafe(client as never, candidates, snapshot, visual, history, token, visualPath);
+) => chooseWithTypeSafe(client as never, candidates, snapshot, visual, history, token, visualPath);
 
 export function encode(value: unknown): string {
   return `${JSON.stringify(value, null, 1)}\n`;

@@ -3,8 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
+from typing import Any
 
+from cua_sandbox.transport._adb import screen_size
 from cua_sandbox.transport.base import Transport
+
+
+def _input_text_command(text: str) -> str:
+    """The device shell command that types ``text`` literally.
+
+    ``input text`` turns each ``%s`` into a space and has no escape for a
+    literal ``%s``, so such text is typed in two calls, split after the ``%``.
+    All other characters, newlines included, are passed through as they are;
+    ``shlex.quote`` keeps the shell from reading any of them.
+    """
+    pieces = text.replace("%s", "%\0s").split("\0")
+    return " && ".join(f"input text {shlex.quote(piece.replace(' ', '%s'))}" for piece in pieces)
+
+
+def _require_success(what: str, result: Any) -> None:
+    """Raise when the device refused. Leaves out the command: it may hold typed text."""
+    if isinstance(result, dict) and result.get("returncode"):
+        detail = str(result.get("stderr") or "").strip()
+        raise RuntimeError(
+            f"{what} failed on the device with exit code {result['returncode']}"
+            + (f": {detail}" if detail else "")
+        )
 
 
 class Mobile:
@@ -20,7 +45,7 @@ class Mobile:
         self._t = transport
 
     async def _shell(self, command: str) -> None:
-        await self._t.send("shell", command=command)
+        _require_success("The input command", await self._t.send("shell", command=command))
 
     # ── Touch ─────────────────────────────────────────────────────────────
 
@@ -36,8 +61,11 @@ class Mobile:
         await self._shell(f"input tap {x} {y}")
 
     async def type_text(self, text: str) -> None:
-        encoded = text.replace(" ", "%s")
-        await self._shell(f"input text '{encoded}'")
+        """Type ``text`` exactly as given into the focused field."""
+        if "\0" in text:
+            raise ValueError("text must not contain a null character")
+        if text:
+            await self._shell(_input_text_command(text))
 
     # ── Gestures ──────────────────────────────────────────────────────────
 
@@ -68,13 +96,8 @@ class Mobile:
     async def _get_screen_size(self) -> tuple[int, int]:
         """Return ``(width, height)`` in screen pixels via ``wm size``."""
         result = await self._t.send("shell", command="wm size")
-        output = result.get("stdout", "").strip()
-        for line in output.splitlines():
-            if "size" in line.lower():
-                dims = line.split(":")[-1].strip()
-                w, h = dims.split("x")
-                return int(w), int(h)
-        return 32768, 32768  # fallback: 1:1 mapping
+        # fallback: 1:1 mapping
+        return screen_size(result.get("stdout", "")) or (32768, 32768)
 
     async def gesture(
         self,
@@ -119,7 +142,7 @@ class Mobile:
 
         # Structured params for the server-side multitouch_gesture action
         fingers_payload = [{"start": list(start), "end": list(end)} for start, end in fingers_pairs]
-        await self._t.send(
+        result = await self._t.send(
             "multitouch_gesture",
             fingers=fingers_payload,
             screen_w=sw,
@@ -127,6 +150,7 @@ class Mobile:
             duration_ms=duration_ms,
             steps=n_steps,
         )
+        _require_success("The gesture", result)
 
     async def pinch_in(self, cx: int, cy: int, spread: int = 300, duration_ms: int = 400) -> None:
         """Pinch-in (zoom out) with two real simultaneous fingers."""

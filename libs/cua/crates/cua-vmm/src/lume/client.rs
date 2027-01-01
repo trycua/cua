@@ -5,8 +5,11 @@
 
 use std::time::Duration;
 
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use cua_home::channel::CuaChannel;
 
 use crate::error::{Result, VmmError};
 
@@ -184,38 +187,95 @@ pub struct SharedDir {
     pub read_only: bool,
 }
 
-/// `POST /lume/pull[/start]` body. Splits `registry/org/image:tag` the same
-/// way `cua_sandbox/runtime/lume.py` does.
-pub fn pull_body(reference: &str, name: &str) -> Value {
+/// Default registry `lume pull` and `POST /lume/pull` use when `registry` is
+/// omitted.
+pub const DEFAULT_PULL_REGISTRY: &str = crate::registry_auth::DEFAULT_REGISTRY_HOST;
+
+/// `POST /lume/pull[/start]` body. Splits `registry/org/image:tag` using the
+/// same registry-host detection as [`crate::registry_of`].
+///
+/// Lume requires a non-empty organization (defaulting to `trycua` when
+/// omitted), so a two-segment reference naming a registry host (such as
+/// `evil.example/img:1` or `localhost:5000/img:1`) is rejected rather than
+/// falling back to `ghcr.io` or an implicit organization.
+pub fn pull_body(reference: &str, name: &str) -> Result<Value> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Err(VmmError::invalid("lume image reference is empty"));
+    }
     let parts: Vec<&str> = reference.split('/').collect();
-    if parts.len() >= 3 && parts[0].contains('.') {
-        json!({
-            "image": parts[2..].join("/"),
+    if parts.len() >= 2 && crate::registry_auth::has_registry_prefix(parts[0]) {
+        if parts[0].is_empty() || parts[0].contains('@') || parts[0].contains(char::is_whitespace) {
+            return Err(VmmError::invalid(format!(
+                "lume image reference '{reference}' has an invalid registry host"
+            )));
+        }
+        let image = if parts.len() >= 3 {
+            parts[2..].join("/")
+        } else {
+            String::new()
+        };
+        if parts.len() < 3 || parts[1].is_empty() || image.is_empty() {
+            return Err(VmmError::invalid(format!(
+                "lume image reference '{reference}' with a registry host must be in \
+                 'registry/organization/image:tag' form"
+            )));
+        }
+        Ok(json!({
+            "image": image,
             "name": name,
             "registry": parts[0],
             "organization": parts[1],
-        })
+        }))
     } else if parts.len() == 2 {
-        json!({ "image": parts[1], "name": name, "organization": parts[0] })
+        Ok(json!({ "image": parts[1], "name": name, "organization": parts[0] }))
     } else {
-        json!({ "image": reference, "name": name })
+        Ok(json!({ "image": reference, "name": name }))
     }
 }
 
-/// The one HTTP client every [`LumeClient`] uses. Building a client reads
-/// the operating system's root store (expensive on macOS), and the resource
-/// sampler makes a `LumeClient` on every tick (F53).
-fn shared_http() -> reqwest::Client {
-    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    HTTP.get_or_init(|| {
+/// The registry host Lume will contact for `reference`: the `registry` field
+/// of [`pull_body`], or [`DEFAULT_PULL_REGISTRY`] when omitted.
+pub fn pull_registry(reference: &str) -> Result<String> {
+    let body = pull_body(reference, "")?;
+    Ok(body["registry"]
+        .as_str()
+        .unwrap_or(DEFAULT_PULL_REGISTRY)
+        .to_string())
+}
+
+/// How long `lume serve` may take to answer a request that sets no time of
+/// its own (it answers those from memory): one that hangs must not hang cua.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether `base` is a server on this computer.
+fn is_loopback(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| Some(matches!(u.host_str()?, "localhost" | "127.0.0.1" | "[::1]")))
+        .unwrap_or(false)
+}
+
+/// The HTTP client every [`LumeClient`] of a server at `base` uses. Building
+/// a client reads the operating system's root store (expensive on macOS), and
+/// the resource sampler makes a `LumeClient` on every tick (F53).
+///
+/// A server on this computer is reached directly: through `HTTP_PROXY` the
+/// proxy would get its API token, and could not reach it anyway.
+fn shared_http(base: &str) -> reqwest::Client {
+    static DIRECT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static PROXIED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let direct = is_loopback(base);
+    let http = if direct { &DIRECT } else { &PROXIED };
+    http.get_or_init(|| {
         // lume's HTTP server closes connections after each response
         // without saying so; reusing a pooled connection then fails with
         // "error sending request". One connection per request.
-        reqwest::Client::builder()
+        let http = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .expect("reqwest client")
+            .connect_timeout(Duration::from_secs(3));
+        let http = if direct { http.no_proxy() } else { http };
+        http.build().expect("reqwest client")
     })
     .clone()
 }
@@ -223,19 +283,60 @@ fn shared_http() -> reqwest::Client {
 /// Client for one `lume serve` instance.
 #[derive(Clone)]
 pub struct LumeClient {
-    http: reqwest::Client,
     /// Shared by every clone, so moving to another `lume serve`
     /// ([`Self::set_base`]) moves them all.
     base: std::sync::Arc<std::sync::RwLock<String>>,
+    /// Where the server's API token may be ([`token_dirs`]).
+    token_dirs: Vec<std::path::PathBuf>,
+}
+
+/// Overrides the token file of a `lume serve` this process cannot read.
+pub const API_TOKEN_VAR: &str = "LUME_API_TOKEN";
+/// The file `lume serve` keeps its API token in, inside the Lume home
+/// (`ServerAuth.swift`).
+const TOKEN_FILE: &str = "server.token";
+
+/// The API token to send to the `lume serve` at `base`: `given`
+/// ([`API_TOKEN_VAR`]), else the first token file in `dirs`. The files hold
+/// this Mac's token, so they are used for loopback addresses only.
+fn api_token(base: &str, given: Option<&str>, dirs: &[std::path::PathBuf]) -> Option<String> {
+    if let Some(token) = given.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(token.to_string());
+    }
+    if !is_loopback(base) {
+        return None;
+    }
+    dirs.iter().find_map(|dir| {
+        let token = std::fs::read_to_string(dir.join(TOKEN_FILE)).ok()?;
+        let token = token.trim();
+        (!token.is_empty()).then(|| token.to_string())
+    })
+}
+
+/// Where `channel`'s `lume serve` may keep its token: `$LUME_HOME`, else the
+/// channel's own Lume directory.
+fn token_dirs(channel: CuaChannel) -> Vec<std::path::PathBuf> {
+    let own = crate::storage::default_lume_dir(channel, &crate::host::home_dir(), None);
+    crate::storage::lume_home_env()
+        .map(|h| crate::storage::expand_home(&h, &crate::host::home_dir()))
+        .into_iter()
+        .chain([own])
+        .collect()
 }
 
 impl LumeClient {
+    /// A client for this process's channel.
     pub fn new(base: impl Into<String>) -> Self {
+        Self::for_channel(base, CuaChannel::current())
+    }
+
+    /// A client that sends the API token of `channel`'s Lume.
+    pub fn for_channel(base: impl Into<String>, channel: CuaChannel) -> Self {
         Self {
-            http: shared_http(),
             base: std::sync::Arc::new(std::sync::RwLock::new(
                 base.into().trim_end_matches('/').to_string(),
             )),
+            token_dirs: token_dirs(channel),
         }
     }
 
@@ -250,8 +351,19 @@ impl LumeClient {
             base.trim_end_matches('/').to_string();
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base(), path)
+    /// A request to `path` carrying the API token. The token is read each
+    /// time: a `lume serve` started since may just have created it. It ends
+    /// after [`REQUEST_TIMEOUT`] unless the caller sets another time.
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let base = self.base();
+        let request = shared_http(&base)
+            .request(method, format!("{base}{path}"))
+            .timeout(REQUEST_TIMEOUT);
+        let given = std::env::var(API_TOKEN_VAR).ok();
+        match api_token(&base, given.as_deref(), &self.token_dirs) {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
     }
 
     async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -312,8 +424,7 @@ impl LumeClient {
 
     /// Whether the server answers at all.
     pub async fn reachable(&self) -> bool {
-        self.http
-            .get(self.url("/lume/host/status"))
+        self.request(Method::GET, "/lume/host/status")
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -324,8 +435,7 @@ impl LumeClient {
     /// means something ([`super::builtin::reported_version`]).
     pub async fn reported_version(&self) -> Option<String> {
         let status: Value = self
-            .http
-            .get(self.url("/lume/host/status"))
+            .request(Method::GET, "/lume/host/status")
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -339,8 +449,7 @@ impl LumeClient {
     /// `GET /lume/host/status`.
     pub async fn host_status(&self) -> Result<Value> {
         let r = self
-            .http
-            .get(self.url("/lume/host/status"))
+            .request(Method::GET, "/lume/host/status")
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -353,8 +462,7 @@ impl LumeClient {
 
     pub async fn list(&self) -> Result<Vec<VmDetails>> {
         let r = self
-            .http
-            .get(self.url("/lume/vms"))
+            .request(Method::GET, "/lume/vms")
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -374,8 +482,7 @@ impl LumeClient {
     /// `GET /lume/vms/:name`; `Ok(None)` when it does not exist.
     pub async fn get(&self, name: &str) -> Result<Option<VmDetails>> {
         let r = self
-            .http
-            .get(self.url(&format!("/lume/vms/{name}")))
+            .request(Method::GET, &format!("/lume/vms/{name}"))
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -388,9 +495,10 @@ impl LumeClient {
 
     pub async fn create(&self, req: &CreateVm) -> Result<()> {
         let r = self
-            .http
-            .post(self.url("/lume/vms"))
+            .request(Method::POST, "/lume/vms")
             .json(req)
+            // Lume makes the disk before it answers.
+            .timeout(Duration::from_secs(600))
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -399,8 +507,7 @@ impl LumeClient {
 
     pub async fn clone_vm(&self, name: &str, new_name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url("/lume/vms/clone"))
+            .request(Method::POST, "/lume/vms/clone")
             .json(&json!({ "name": name, "newName": new_name }))
             .timeout(Duration::from_secs(600))
             .send()
@@ -415,8 +522,7 @@ impl LumeClient {
     /// first run resumes the saved guest. Needs a Lume with saved states ([`Self::suspend`]).
     pub async fn clone_vm_with_state(&self, name: &str, new_name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url("/lume/vms/clone"))
+            .request(Method::POST, "/lume/vms/clone")
             .json(&json!({ "name": name, "newName": new_name, "withSavedState": true }))
             .timeout(Duration::from_secs(600))
             .send()
@@ -430,8 +536,7 @@ impl LumeClient {
     /// [`VmmError::Unsupported`].
     pub async fn rename(&self, name: &str, new_name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url(&format!("/lume/vms/{name}/rename")))
+            .request(Method::POST, &format!("/lume/vms/{name}/rename"))
             .json(&json!({ "newName": new_name }))
             .timeout(Duration::from_secs(60))
             .send()
@@ -456,8 +561,7 @@ impl LumeClient {
     /// A Lume without saved states answers [`VmmError::Unsupported`].
     pub async fn suspend(&self, name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url(&format!("/lume/vms/{name}/suspend")))
+            .request(Method::POST, &format!("/lume/vms/{name}/suspend"))
             .json(&json!({}))
             .timeout(Duration::from_secs(600))
             .send()
@@ -482,8 +586,7 @@ impl LumeClient {
     /// minutes, hence the long timeout.
     pub async fn set(&self, name: &str, req: &SetVm) -> Result<()> {
         let r = self
-            .http
-            .patch(self.url(&format!("/lume/vms/{name}")))
+            .request(Method::PATCH, &format!("/lume/vms/{name}"))
             .json(req)
             .timeout(Duration::from_secs(1800))
             .send()
@@ -494,8 +597,7 @@ impl LumeClient {
 
     pub async fn run(&self, name: &str, req: &RunVm) -> Result<()> {
         let r = self
-            .http
-            .post(self.url(&format!("/lume/vms/{name}/run")))
+            .request(Method::POST, &format!("/lume/vms/{name}/run"))
             .json(req)
             .timeout(Duration::from_secs(120))
             .send()
@@ -545,8 +647,7 @@ impl LumeClient {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             match self
-                .http
-                .post(self.url(&format!("/lume/vms/{name}/stop")))
+                .request(Method::POST, &format!("/lume/vms/{name}/stop"))
                 .json(&json!({}))
                 .timeout(timeout)
                 .send()
@@ -570,8 +671,7 @@ impl LumeClient {
 
     pub async fn delete(&self, name: &str) -> Result<()> {
         let r = self
-            .http
-            .delete(self.url(&format!("/lume/vms/{name}")))
+            .request(Method::DELETE, &format!("/lume/vms/{name}"))
             .timeout(Duration::from_secs(120))
             .send()
             .await
@@ -584,8 +684,7 @@ impl LumeClient {
     /// `GET /lume/config/locations` → `(name, path)` with `~` expanded.
     pub async fn locations(&self) -> Result<Vec<(String, std::path::PathBuf)>> {
         let r = self
-            .http
-            .get(self.url("/lume/config/locations"))
+            .request(Method::GET, "/lume/config/locations")
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -622,15 +721,14 @@ impl LumeClient {
         {
             return self.wait_pulled(name, timeout).await;
         }
-        let body = pull_body(reference, name);
+        let body = pull_body(reference, name)?;
         let mut start = None;
         for attempt in 0..3 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             match self
-                .http
-                .post(self.url("/lume/pull/start"))
+                .request(Method::POST, "/lume/pull/start")
                 .json(&body)
                 .send()
                 .await
@@ -662,8 +760,7 @@ impl LumeClient {
             None => {}
         }
         let r = self
-            .http
-            .post(self.url("/lume/pull"))
+            .request(Method::POST, "/lume/pull")
             .json(&body)
             .timeout(timeout)
             .send()
@@ -792,8 +889,7 @@ impl LumeClient {
     /// later pull resumes. `Ok(false)` when nothing was pulling.
     pub async fn cancel_pull(&self, name: &str) -> Result<bool> {
         let r = self
-            .http
-            .post(self.url("/lume/pull/cancel"))
+            .request(Method::POST, "/lume/pull/cancel")
             .json(&json!({ "name": name }))
             .timeout(Duration::from_secs(60))
             .send()
@@ -934,15 +1030,7 @@ pub(crate) mod tests {
     /// A temp CUA_HOME for this test binary (a cancelled pull forgets its
     /// owned-VM record there, never under the real `~/.cua`).
     pub(crate) fn temp_home() {
-        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        HOME.get_or_init(|| {
-            let d = tempfile::tempdir().unwrap();
-            // SAFETY: set once, before any test here reads CUA_HOME.
-            unsafe {
-                std::env::set_var("CUA_HOME", d.path().join(".cua"));
-            }
-            d
-        });
+        crate::host::temp_home();
     }
 
     /// A scripted `lume serve`: each `GET /lume/vms/<vm>` answers the next
@@ -990,6 +1078,31 @@ pub(crate) mod tests {
             }
         });
         (LumeClient::new(url), seen)
+    }
+
+    /// A `lume serve` that hangs: it takes the request and never answers.
+    /// Time is simulated: it moves on when everything here waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_lume_serve_does_not_hang_its_callers() {
+        temp_home();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = LumeClient::new(format!("http://{}", l.local_addr().unwrap()));
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(c) = l.accept().await {
+                held.push(c);
+            }
+        });
+        let calls = async {
+            assert!(client.get("vm").await.is_err());
+            assert!(client.list().await.is_err());
+            assert!(client.host_status().await.is_err());
+            assert!(client.locations().await.is_err());
+            assert!(client.stop_for_delete("vm").await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(3600), calls)
+            .await
+            .expect("every call gives up by itself");
     }
 
     fn pulling(pct: f64, bytes: Option<(u64, u64)>) -> (u16, String) {
@@ -1179,15 +1292,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_api_token_comes_from_the_variable_then_the_lume_home() {
+        let d = tempfile::tempdir().unwrap();
+        let (moved, own) = (d.path().join("moved"), d.path().join("own"));
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let dirs = [moved.clone(), own.clone()];
+        let local = "http://127.0.0.1:7777";
+        assert_eq!(api_token(local, None, &dirs), None);
+        std::fs::write(own.join(TOKEN_FILE), "own-token\n").unwrap();
+        assert_eq!(api_token(local, None, &dirs).as_deref(), Some("own-token"));
+        std::fs::write(moved.join(TOKEN_FILE), "moved-token").unwrap();
+        for base in [local, "http://localhost:7787", "http://[::1]:7777"] {
+            assert_eq!(api_token(base, None, &dirs).as_deref(), Some("moved-token"));
+        }
+        assert_eq!(
+            api_token(local, Some(" given "), &dirs).as_deref(),
+            Some("given")
+        );
+        assert_eq!(
+            api_token(local, Some(" "), &dirs).as_deref(),
+            Some("moved-token")
+        );
+        // This Mac's token never goes to another host; a given one does.
+        for base in [
+            "http://mac.example:7777",
+            "http://127.0.0.1.example",
+            "nope",
+        ] {
+            assert_eq!(api_token(base, None, &dirs), None, "{base}");
+            assert_eq!(
+                api_token(base, Some("given"), &dirs).as_deref(),
+                Some("given")
+            );
+        }
+    }
+
+    #[test]
+    fn requests_carry_the_token_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(TOKEN_FILE), "file-token\n").unwrap();
+        let mut client = LumeClient::for_channel("http://127.0.0.1:7777/", CuaChannel::Local);
+        client.token_dirs = vec![dir.path().to_path_buf()];
+        let sent = client
+            .request(Method::POST, "/lume/vms/clone")
+            .json(&json!({}))
+            .build()
+            .unwrap();
+        assert_eq!(sent.url().as_str(), "http://127.0.0.1:7777/lume/vms/clone");
+        assert_eq!(sent.headers()["authorization"], "Bearer file-token");
+        assert_eq!(sent.headers()["content-type"], "application/json");
+        let read = client.request(Method::GET, "/lume/vms").build().unwrap();
+        assert_eq!(read.headers()["authorization"], "Bearer file-token");
+    }
+
+    #[test]
     fn pull_body_splits_registry_and_org() {
-        let b = pull_body("ghcr.io/trycua/macos-sequoia-cua:latest", "cua-base-x");
+        let b = pull_body("ghcr.io/trycua/macos-sequoia-cua:latest", "cua-base-x").unwrap();
         assert_eq!(b["registry"], "ghcr.io");
         assert_eq!(b["organization"], "trycua");
         assert_eq!(b["image"], "macos-sequoia-cua:latest");
-        let b = pull_body("trycua/macos:latest", "n");
+        for (reference, registry) in [
+            ("localhost:5000/org/img:1", "localhost:5000"),
+            ("localhost/org/img:1", "localhost"),
+            ("MyReg/org/img:1", "MyReg"),
+            (" localhost:5000/org/img:1 ", "localhost:5000"),
+        ] {
+            let b = pull_body(reference, "n").unwrap();
+            assert_eq!(b["registry"], registry, "{reference}");
+            assert_eq!(b["organization"], "org", "{reference}");
+            assert_eq!(b["image"], "img:1", "{reference}");
+            assert_eq!(pull_registry(reference).unwrap(), registry, "{reference}");
+        }
+        let b = pull_body("trycua/macos:latest", "n").unwrap();
         assert_eq!(b["organization"], "trycua");
         assert!(b.get("registry").is_none());
-        assert_eq!(pull_body("macos:1", "n")["image"], "macos:1");
+        assert_eq!(
+            pull_registry("trycua/macos:latest").unwrap(),
+            DEFAULT_PULL_REGISTRY
+        );
+        assert_eq!(pull_body("macos:1", "n").unwrap()["image"], "macos:1");
+        assert_eq!(pull_registry("macos:1").unwrap(), DEFAULT_PULL_REGISTRY);
+        for bad in [
+            "evil.example/img:1",
+            "localhost:5000/img:1",
+            "localhost/img:1",
+            "MyReg/img:1",
+            "ghcr.io@evil.example/org/img:1",
+            "ghcr.io /org/img:1",
+            "ghcr.io//img:1",
+            "ghcr.io/org/",
+            "/img:1",
+            "",
+        ] {
+            assert!(pull_body(bad, "n").is_err(), "{bad}");
+        }
     }
 
     #[test]

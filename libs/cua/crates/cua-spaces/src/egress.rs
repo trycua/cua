@@ -62,12 +62,23 @@ impl Spaces {
     /// provides it for one of your machines' Spaces. A kind or location with
     /// no host-side point refuses it ([`Error::WrongProvider`], saying why)
     /// and keeps what it had; see the module docs for which.
+    ///
+    /// The Space's rules by name are not part of an egress policy and stay,
+    /// and a Space of this machine in a tree stays within its parent's
+    /// network, as with [`Spaces::set_network`].
     pub async fn set_egress(&self, space: &str, policy: &EgressPolicy) -> Result<()> {
         check(policy)?;
         let id = self.resolve(space)?;
         let cloud = self.cloud_sandbox_of(&id.to_string())?;
         match &id {
             SpaceId::Local { name } => {
+                let _turn = self.network_turn(space).await?;
+                let key = id.to_string();
+                if let Some((settings, widened)) = self.network_with_egress(&key, policy)? {
+                    self.set_network_in_turn(&key, &settings, widened, false)
+                        .await?;
+                    return Ok(());
+                }
                 self.inner
                     .sandboxes
                     .set_egress(name, policy)
@@ -125,6 +136,37 @@ impl Spaces {
             m.network = Some(with_lists(m.network.take(), policy));
             m.network_generation = m.network_generation.saturating_add(1);
         })
+    }
+
+    /// The network settings of Space `key` with `policy` as its address lists,
+    /// and whether the user let it out of its parent's, when an egress policy
+    /// alone does not say what it must keep: it has rules by name, a parent
+    /// or children. `None`: the policy is all there is to change.
+    fn network_with_egress(
+        &self,
+        key: &str,
+        policy: &EgressPolicy,
+    ) -> Result<Option<(crate::network::NetworkSettings, bool)>> {
+        use crate::network::Mode;
+        // Without the secure default there are only the old lists.
+        if Mode::from_env() == Mode::Legacy {
+            return Ok(None);
+        }
+        let Some(meta) = self.inner.registry.try_meta(key)? else {
+            return Ok(None);
+        };
+        let settings = crate::network::settings_of(Some(&meta));
+        let names = settings.custom.split_domains().1;
+        let in_tree = meta.parent.is_some()
+            || !crate::tree::children_of(&self.inner.registry.all_meta(), key).is_empty();
+        if names.is_empty() && !in_tree {
+            return Ok(None);
+        }
+        let mut lists = policy.clone();
+        lists.allow.extend(names.allow);
+        lists.deny.extend(names.deny);
+        let widened = meta.parent.is_some() && settings.widened_by.is_some();
+        Ok(Some((with_lists(Some(settings), &lists), widened)))
     }
 
     /// The egress policy last set on a Space (empty when it has none).

@@ -1,7 +1,8 @@
 //! In-process mock cua-spacesd for tests (feature `testing`).
 //!
 //! Implements the generated `System`, `Process`, `Filesystem`, `Computer`,
-//! `Windows`, `Accessibility`, `Stream`, `Teleport` (session import only) and
+//! `Windows`, `Accessibility`, `Stream`, `Teleport` (session import, and file
+//! transfers into the in-memory files that keep both on a conflict) and
 //! `Tunnel` (`Forward` plus the ticketed `/tunnel` WebSocket, which relays to
 //! a real loopback port; advertise `tunnel.forward` to expose it) server traits with in-memory state, served over native gRPC
 //! and gRPC-Web on one loopback port (like the real driver). Processes are
@@ -29,22 +30,23 @@
 
 use crate::error::status_with_reason;
 use cua_proto::env::v1::{
-    self as pb, accessibility_service_server::*, computer_service_server::*,
-    filesystem_service_server::*, presence_service_server::*, process_service_server::*,
-    stream_service_server::*, system_service_server::*, teleport_service_server::*,
-    tunnel_service_server::*, windows_service_server::*,
+    self as pb, accessibility_service_server::*, agent_runs_service_server::*,
+    computer_service_server::*, driver_service_server::*, filesystem_service_server::*,
+    presence_service_server::*, process_service_server::*, stream_service_server::*,
+    system_service_server::*, teleport_service_server::*, tunnel_service_server::*,
+    windows_service_server::*,
 };
 use futures_util::StreamExt;
 use http::{Request, Response};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -57,6 +59,20 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, body::Body};
 
 type Stream<T> = Pin<Box<dyn futures_util::Stream<Item = Result<T, Status>> + Send>>;
+
+/// One call a mock's driver got ([`MockState::set_driver`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MockDriverCall {
+    /// `CallTool`: the tool and its arguments, as anything on the path reads
+    /// them.
+    Tool(String, String),
+    /// `CallSealedTool`: the envelope's bytes.
+    Sealed(Vec<u8>),
+}
+
+/// A mock's driver: answers each call with its structured result (JSON), a
+/// sealed one with the sealed answer's bytes.
+pub type MockDriver = Arc<dyn Fn(MockDriverCall) -> Result<Vec<u8>, Status> + Send + Sync>;
 
 /// How the mock authenticates callers.
 #[derive(Clone, Default)]
@@ -129,6 +145,8 @@ pub struct Observed {
     /// `(call, path, run_as)` of every `Stat`, `ListDir`, `MakeDir`, `Move`
     /// (the source), `Remove` and `ReadFile`, in order.
     pub fs_run_as: Mutex<Vec<(String, String, String)>>,
+    /// `SystemService.Init` requests received, in order.
+    pub inits: Mutex<Vec<pb::InitRequest>>,
 }
 
 impl Observed {
@@ -289,6 +307,16 @@ impl Proc {
     }
 }
 
+/// A page of agent runs for a request's `after_run_id`.
+pub type AgentRunsPage = fn(&str) -> pb::ListAgentRunsResponse;
+
+/// What a test answers for a `sh -c` line: exit code, stdout and stderr, or
+/// `None` to leave the line to the mock. On a multi-thread runtime it may block
+/// while the mock serves other calls; on a current-thread one nothing else runs
+/// until it returns.
+pub type ScriptHandler =
+    Arc<dyn Fn(&MockState, &str) -> Option<(i32, Vec<u8>, Vec<u8>)> + Send + Sync>;
+
 /// Shared mock state.
 #[derive(Default)]
 pub struct MockState {
@@ -303,6 +331,9 @@ pub struct MockState {
     file_attrs: Mutex<HashMap<String, FileAttrs>>,
     uploads: Mutex<HashMap<String, Upload>>,
     procs: Mutex<HashMap<u32, Proc>>,
+    /// Statuses the next `SendInput` calls fail with
+    /// ([`MockState::fail_next_inputs`]).
+    input_failures: Mutex<VecDeque<tonic::Code>>,
     /// `StartProcess` requests received, in order.
     started: Mutex<Vec<pb::StartProcessRequest>>,
     /// Signals delivered through `SignalProcess` as `(pid, signal)`.
@@ -316,6 +347,15 @@ pub struct MockState {
     auth: MockAuth,
     /// Answer `GetCapabilities` with UNIMPLEMENTED (not a spacesd).
     pub refuse_capabilities: AtomicBool,
+    /// Value reported for `GetCapabilitiesResponse::initialized` (default
+    /// `false`).
+    pub initialized: AtomicBool,
+    /// When true, `SystemService.Init` sets [`Self::initialized`] to `true`.
+    pub track_initialized: AtomicBool,
+    /// Optional one-shot gate for the next `SystemService.Init`: signals the
+    /// sender on entry and waits on the receiver before replying (for
+    /// deterministic concurrency tests).
+    pub init_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Leave `fs.run_as` and `fs.xattr` out of `GetCapabilities`, like a
     /// spacesd that predates acting as another user and file metadata. The
     /// mock still honours the fields, as such a server would not.
@@ -327,6 +367,9 @@ pub struct MockState {
     /// Refuse a process with a `user` the way an unprivileged agent does
     /// ("cannot switch"), unless it is a `sudo` wrapper.
     pub switch_refused: AtomicBool,
+    /// How many of the next `SendInput` calls apply their input and then fail
+    /// with UNAVAILABLE, like a connection cut before the reply.
+    pub lose_input_replies: AtomicU32,
     /// Processes started through `sudo`.
     pub sudo_runs: AtomicU64,
     /// Report pointer input as delivered in the foreground without moving
@@ -351,9 +394,19 @@ pub struct MockState {
     /// older guest) unless a test sets one with
     /// [`MockState::set_machine_seal_public_key`].
     machine_seal_public_key: Mutex<Vec<u8>>,
+    /// `GetCapabilitiesResponse::machine_seal_guest_id`; empty unless a test
+    /// sets one with [`MockState::set_machine_seal_guest_id`].
+    machine_seal_guest_id: Mutex<String>,
+    /// Answers `DriverService` calls ([`MockState::set_driver`]).
+    driver: Mutex<Option<MockDriver>>,
     /// In-progress teleport imports by id.
     teleport_uploads: Mutex<HashMap<String, TeleportUpload>>,
     teleport_imports: Mutex<Vec<TeleportImport>>,
+    /// The import offsets already refused once, while every chunk is
+    /// ([`MockState::interrupt_every_teleport_chunk_once`]).
+    teleport_interruptions: Mutex<Option<HashSet<u64>>>,
+    /// In-progress file transfers by id.
+    transfers: Mutex<HashMap<String, FileTransfer>>,
     /// `TeleportService.WipeImport` requests, in order.
     teleport_wipes: Mutex<Vec<pb::WipeImportRequest>>,
     /// The relay this mock was attached to (`SystemService.AttachRelay`),
@@ -374,6 +427,34 @@ pub struct MockState {
     /// Report `Diagnose` / `DiagnoseOnce` answer with (FAILED_PRECONDITION
     /// until set).
     diagnose_report: Mutex<Option<pb::DiagnoseReport>>,
+    /// What `AgentRunsService.ListAgentRuns` serves, one run a page (none:
+    /// UNIMPLEMENTED, like a spacesd that predates it).
+    pub agent_runs: Mutex<Option<Vec<pb::AgentRunRecord>>>,
+    /// Answers `AgentRunsService.ListAgentRuns` instead of `agent_runs`, from
+    /// the request's `after_run_id` (a server that misbehaves).
+    pub agent_runs_page: Mutex<Option<AgentRunsPage>>,
+    /// `(text, stdout)`: a process whose arguments contain `text` prints
+    /// `stdout` and exits 0, for scripts the mock does not simulate.
+    pub canned_output: Mutex<Vec<(String, String)>>,
+    /// The most bytes of output one event carries (0: each write whole), as
+    /// the reads of a real guest end anywhere. The events are sent a moment
+    /// apart: the client joins the ones that arrive together.
+    pub output_chunk: AtomicUsize,
+    /// Answers a `sh -c LINE` process before the simulated programs do, for
+    /// tests that need a script's real effect ([`ScriptHandler`]).
+    pub script_handler: Mutex<Option<ScriptHandler>>,
+}
+
+/// A `BeginReceiveFiles` transfer: its Downloads subdirectory, its entries
+/// and the bytes received for each.
+struct FileTransfer {
+    subdir: String,
+    entries: Vec<pb::TransferEntry>,
+    data: Vec<Vec<u8>>,
+}
+
+fn no_transfer(id: &str) -> Status {
+    Status::not_found(format!("unknown transfer {id:?}"))
 }
 
 #[derive(Clone)]
@@ -423,6 +504,12 @@ impl MockState {
     /// `ConnectProcess` for one answers `ProcessNotFound`.
     pub fn forget_processes(&self) {
         self.procs.lock().unwrap().clear();
+    }
+
+    /// Fails the next `SendInput` calls, one per code, without applying
+    /// their input.
+    pub fn fail_next_inputs(&self, codes: impl IntoIterator<Item = tonic::Code>) {
+        self.input_failures.lock().unwrap().extend(codes);
     }
 
     /// `StartProcess` requests received, in order.
@@ -518,6 +605,12 @@ impl MockState {
     /// and not wiped since.
     pub fn teleport_imports(&self) -> Vec<TeleportImport> {
         self.teleport_imports.lock().unwrap().clone()
+    }
+
+    /// From now on the first `ImportSession` call at each offset fails with
+    /// `Unavailable` and takes nothing, as over a link that keeps dropping.
+    pub fn interrupt_every_teleport_chunk_once(&self) {
+        *self.teleport_interruptions.lock().unwrap() = Some(HashSet::new());
     }
 
     /// `TeleportService.WipeImport` requests received, in order.
@@ -652,6 +745,24 @@ impl MockState {
                 return Err(Status::invalid_argument("metadata outside the limits"));
             }
         }
+        // Like the real server: append adds to the file (the digest covers
+        // the bytes of this write), create-new refuses an existing file.
+        let existing = self.files.lock().unwrap().get(&header.path).cloned();
+        let data = match (pb::WriteMode::try_from(header.mode), existing) {
+            (Ok(pb::WriteMode::Append), Some(mut before)) => {
+                before.extend_from_slice(&data);
+                before
+            }
+            (Ok(pb::WriteMode::CreateNew), Some(_)) => {
+                return Err(fs_err(
+                    pb::ErrorReason::PathExists,
+                    tonic::Code::AlreadyExists,
+                    "exists",
+                    &[],
+                ));
+            }
+            _ => data,
+        };
         self.put_file(&header.path, data);
         let mut attrs = FileAttrs {
             owner: if header.run_as.is_empty() {
@@ -788,9 +899,31 @@ impl MockState {
         *self.version.lock().unwrap() = Some(version.to_string());
     }
 
-    /// Report `key` as this mock guest's sealed-delivery public key (S1).
-    pub fn set_machine_seal_public_key(&self, key: [u8; 32]) {
-        *self.machine_seal_public_key.lock().unwrap() = key.to_vec();
+    /// Report `key` as this mock guest's sealed-delivery public key (S1);
+    /// a real one is 32 bytes.
+    pub fn set_machine_seal_public_key(&self, key: impl Into<Vec<u8>>) {
+        *self.machine_seal_public_key.lock().unwrap() = key.into();
+    }
+
+    /// Report `id` as who this mock guest is for sealed calls.
+    pub fn set_machine_seal_guest_id(&self, id: &str) {
+        *self.machine_seal_guest_id.lock().unwrap() = id.to_string();
+    }
+
+    /// Report no sealed-delivery key again (an older guest).
+    pub fn clear_machine_seal_public_key(&self) {
+        self.machine_seal_public_key.lock().unwrap().clear();
+    }
+
+    /// Answers `DriverService` tool calls with `driver` (without one they
+    /// are UNIMPLEMENTED).
+    pub fn set_driver(&self, driver: MockDriver) {
+        *self.driver.lock().unwrap() = Some(driver);
+    }
+
+    fn drive(&self, call: MockDriverCall) -> Result<Vec<u8>, Status> {
+        let driver = self.driver.lock().unwrap().clone();
+        driver.ok_or_else(|| Status::unimplemented("mock has no driver"))?(call)
     }
 }
 
@@ -921,12 +1054,14 @@ impl MockServer {
                         .max_decoding_message_size(64 << 20)
                         .max_encoding_message_size(64 << 20),
                 )
+                .add_service(AgentRunsServiceServer::new(svc.clone()))
                 .add_service(ComputerServiceServer::new(svc.clone()))
                 .add_service(WindowsServiceServer::new(svc.clone()))
                 .add_service(AccessibilityServiceServer::new(svc.clone()))
                 .add_service(StreamServiceServer::new(svc.clone()))
                 .add_service(PresenceServiceServer::new(svc.clone()))
                 .add_service(TunnelServiceServer::new(svc.clone()))
+                .add_service(DriverServiceServer::new(svc.clone()))
                 .add_service(
                     TeleportServiceServer::new(svc)
                         .max_decoding_message_size(64 << 20)
@@ -1186,6 +1321,7 @@ impl SystemService for Svc {
             )
             .collect(),
             hostname: "mock".into(),
+            initialized: self.0.initialized.load(Ordering::Acquire),
             limits: Some(pb::Limits {
                 max_chunk_bytes: 4 << 20,
                 max_message_bytes: 8 << 20,
@@ -1193,6 +1329,7 @@ impl SystemService for Svc {
                 default_scrollback_bytes: 1 << 20,
             }),
             machine_seal_public_key: self.0.machine_seal_public_key.lock().unwrap().clone(),
+            machine_seal_guest_id: self.0.machine_seal_guest_id.lock().unwrap().clone(),
             bulk: self.0.bulk_header().map(|h| pb::BulkLane {
                 id: h.id.to_vec(),
                 slots: h.slots,
@@ -1205,9 +1342,22 @@ impl SystemService for Svc {
 
     async fn init(
         &self,
-        _: tonic::Request<pb::InitRequest>,
+        req: tonic::Request<pb::InitRequest>,
     ) -> Result<tonic::Response<pb::InitResponse>, Status> {
-        Ok(tonic::Response::new(pb::InitResponse::default()))
+        let body = req.into_inner();
+        self.0.observed.inits.lock().unwrap().push(body.clone());
+        let gate = self.0.init_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        if self.0.track_initialized.load(Ordering::Acquire) {
+            self.0.initialized.store(true, Ordering::Release);
+        }
+        Ok(tonic::Response::new(pb::InitResponse {
+            new_machine: body.new_machine,
+            ..Default::default()
+        }))
     }
 
     async fn health(
@@ -1371,7 +1521,21 @@ enum Script {
     Test(String),
     /// `mkdir -p DIR...` (after an optional `umask NNN;`): the folders.
     Mkdir(Vec<String>),
+    /// What the test's [`ScriptHandler`] said.
+    Answered(i32, Vec<u8>, Vec<u8>),
     Unknown(String),
+}
+
+/// Runs a test's code that may block. A blocked worker keeps the task it was to
+/// run next from the other workers: when that is the connection's, every call
+/// on the connection waits for the one that blocks.
+fn may_block<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        // There is no other worker to take over, and `block_in_place` panics.
+        RuntimeFlavor::CurrentThread => f(),
+        _ => tokio::task::block_in_place(f),
+    }
 }
 
 /// `whoami`, `id -un` and `id -u` answer for `user`.
@@ -1467,9 +1631,14 @@ impl Svc {
     fn emit(&self, pid: u32, kind: u8, data: Vec<u8>) {
         let mut procs = self.0.procs.lock().unwrap();
         if let Some(p) = procs.get_mut(&pid) {
-            let off = p.end_offset;
-            p.end_offset += data.len() as u64;
-            p.output.push((off, kind, data));
+            let size = match self.0.output_chunk.load(Ordering::Relaxed) {
+                0 => data.len().max(1),
+                n => n,
+            };
+            for chunk in data.chunks(size) {
+                p.output.push((p.end_offset, kind, chunk.to_vec()));
+                p.end_offset += chunk.len() as u64;
+            }
             // Enforce the scrollback ring.
             while p.output.len() > 1 && p.end_offset - p.output[0].0 > p.scrollback {
                 p.output.remove(0);
@@ -1609,6 +1778,9 @@ impl Svc {
                     if tx.send(Ok(send(ev))).await.is_err() {
                         return;
                     }
+                    if svc.0.output_chunk.load(Ordering::Relaxed) > 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
                 if let Some(end) = end {
                     guard.2 = false;
@@ -1657,7 +1829,22 @@ impl ProcessService for Svc {
             )));
         }
         let (user, run) = self.0.effective_user(&cfg)?;
-        let script = parse_script(&run, &user);
+        let canned = {
+            let canned = self.0.canned_output.lock().unwrap();
+            canned
+                .iter()
+                .find(|(text, _)| run.args.iter().any(|a| a.contains(text)))
+                .map(|(_, stdout)| Script::Printf(stdout.clone()))
+        };
+        let handler = self.0.script_handler.lock().unwrap().clone();
+        let handled = handler.and_then(|answer| {
+            let line = run.args.iter().find(|a| !a.starts_with('-'))?;
+            let (code, stdout, stderr) = may_block(|| answer(&self.0, line))?;
+            Some(Script::Answered(code, stdout, stderr))
+        });
+        let script = handled
+            .or(canned)
+            .unwrap_or_else(|| parse_script(&run, &user));
         let pid = self.0.next_pid.fetch_add(1, Ordering::Relaxed);
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         {
@@ -1753,6 +1940,11 @@ impl ProcessService for Svc {
                         }
                         (Some(0), String::new())
                     }
+                    Script::Answered(code, stdout, stderr) => {
+                        svc.emit(pid, out_kind, stdout);
+                        svc.emit(pid, if pty { 2 } else { 1 }, stderr);
+                        (Some(code), String::new())
+                    }
                     Script::Unknown(p) => (None, format!("executable not found: {p}")),
                 }
             };
@@ -1839,6 +2031,10 @@ impl ProcessService for Svc {
         req: tonic::Request<pb::SendInputRequest>,
     ) -> Result<tonic::Response<pb::SendInputResponse>, Status> {
         let req = req.into_inner();
+        let failure = self.0.input_failures.lock().unwrap().pop_front();
+        if let Some(code) = failure {
+            return Err(Status::new(code, "input refused by the test"));
+        }
         let pid = self.find(&req.process)?;
         let mut procs = self.0.procs.lock().unwrap();
         let p = procs.get_mut(&pid).unwrap();
@@ -1873,6 +2069,13 @@ impl ProcessService for Svc {
                 }
                 None => return Err(Status::failed_precondition("stdin closed")),
             }
+        }
+        let lost = &self.0.lose_input_replies;
+        if lost
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Status::unavailable("reply lost by the test"));
         }
         Ok(tonic::Response::new(pb::SendInputResponse {
             applied_sequence: p.applied_seq.get(&req.writer_id).copied().unwrap_or(0),
@@ -2008,6 +2211,33 @@ impl ProcessService for Svc {
 }
 
 // --------------------------------------------------------------- filesystem
+
+#[tonic::async_trait]
+impl AgentRunsService for Svc {
+    async fn list_agent_runs(
+        &self,
+        req: tonic::Request<pb::ListAgentRunsRequest>,
+    ) -> Result<tonic::Response<pb::ListAgentRunsResponse>, Status> {
+        let after = req.into_inner().after_run_id;
+        if let Some(page) = *self.0.agent_runs_page.lock().unwrap() {
+            return Ok(tonic::Response::new(page(&after)));
+        }
+        let runs = self.0.agent_runs.lock().unwrap();
+        let Some(runs) = runs.as_ref() else {
+            return Err(Status::unimplemented(""));
+        };
+        let mut rest = runs.iter().filter(|r| r.run_id > after);
+        let runs: Vec<_> = rest.next().cloned().into_iter().collect();
+        let next_run_id = match rest.next() {
+            Some(_) => runs[0].run_id.clone(),
+            None => String::new(),
+        };
+        Ok(tonic::Response::new(pb::ListAgentRunsResponse {
+            runs,
+            next_run_id,
+        }))
+    }
+}
 
 #[tonic::async_trait]
 impl FilesystemService for Svc {
@@ -2342,24 +2572,6 @@ impl FilesystemService for Svc {
             ));
         }
         let size = data.len() as u64;
-        // Like the real server: append adds to the file (the digest covers
-        // the bytes of this write), create-new refuses an existing file.
-        let existing = self.0.files.lock().unwrap().get(&header.path).cloned();
-        let data = match (pb::WriteMode::try_from(header.mode), existing) {
-            (Ok(pb::WriteMode::Append), Some(mut before)) => {
-                before.extend_from_slice(&data);
-                before
-            }
-            (Ok(pb::WriteMode::CreateNew), Some(_)) => {
-                return Err(fs_err(
-                    pb::ErrorReason::PathExists,
-                    tonic::Code::AlreadyExists,
-                    "exists",
-                    &[],
-                ));
-            }
-            _ => data,
-        };
         self.0.write_as(&header, data)?;
         Ok(tonic::Response::new(pb::WriteFileResponse {
             entry: Some(self.0.entry_for(
@@ -3191,6 +3403,11 @@ impl TeleportService for Svc {
         req: tonic::Request<pb::ImportSessionRequest>,
     ) -> Result<tonic::Response<pb::ImportSessionResponse>, Status> {
         let req = req.into_inner();
+        if let Some(refused) = &mut *self.0.teleport_interruptions.lock().unwrap()
+            && refused.insert(req.offset)
+        {
+            return Err(Status::unavailable("interrupted by the test"));
+        }
         let mut uploads = self.0.teleport_uploads.lock().unwrap();
         if req.offset == 0 {
             uploads
@@ -3295,34 +3512,150 @@ impl TeleportService for Svc {
 
     async fn begin_receive_files(
         &self,
-        _: tonic::Request<pb::BeginReceiveFilesRequest>,
+        req: tonic::Request<pb::BeginReceiveFilesRequest>,
     ) -> Result<tonic::Response<pb::BeginReceiveFilesResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let req = req.into_inner();
+        if req.conflict_policy() != pb::ConflictPolicy::Rename {
+            return Err(Status::unimplemented("mock: transfers only keep both"));
+        }
+        self.0.transfers.lock().unwrap().insert(
+            req.transfer_id.clone(),
+            FileTransfer {
+                subdir: req.destination_subdir,
+                data: vec![vec![]; req.entries.len()],
+                entries: req.entries.clone(),
+            },
+        );
+        Ok(tonic::Response::new(pb::BeginReceiveFilesResponse {
+            transfer_id: req.transfer_id,
+            accepted: req.entries,
+            ..Default::default()
+        }))
     }
 
     async fn receive_files_chunk(
         &self,
-        _: tonic::Request<pb::ReceiveFilesChunkRequest>,
+        req: tonic::Request<pb::ReceiveFilesChunkRequest>,
     ) -> Result<tonic::Response<pb::ReceiveFilesChunkResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let req = req.into_inner();
+        let mut transfers = self.0.transfers.lock().unwrap();
+        let data = transfers
+            .get_mut(&req.transfer_id)
+            .and_then(|t| t.data.get_mut(req.index as usize))
+            .ok_or_else(|| no_transfer(&req.transfer_id))?;
+        if req.offset != data.len() as u64 {
+            return Err(Status::failed_precondition("offset"));
+        }
+        data.extend_from_slice(&req.data);
+        Ok(tonic::Response::new(pb::ReceiveFilesChunkResponse {
+            received_bytes: data.len() as u64,
+            duplicate: false,
+        }))
     }
 
     async fn commit_receive_files(
         &self,
-        _: tonic::Request<pb::CommitReceiveFilesRequest>,
+        req: tonic::Request<pb::CommitReceiveFilesRequest>,
     ) -> Result<tonic::Response<pb::CommitReceiveFilesResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let id = req.into_inner().transfer_id;
+        let t = self
+            .0
+            .transfers
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .ok_or_else(|| no_transfer(&id))?;
+        let destination = format!("{}/Downloads/{}", home_of(&self.0.agent_user()), t.subdir);
+        let destination = destination.trim_end_matches('/').to_string();
+        let mut files = vec![];
+        for (e, data) in t.entries.iter().zip(t.data) {
+            if e.directory {
+                continue;
+            }
+            let sha256 = hex::encode(Sha256::digest(&data));
+            if sha256 != e.sha256 {
+                return Err(Status::failed_precondition("checksum"));
+            }
+            // `name (n).ext` beside a file that exists, like the real one.
+            let (dir, name) = e
+                .relative_path
+                .rsplit_once('/')
+                .unwrap_or(("", &e.relative_path));
+            let dir = format!("{destination}/{dir}");
+            let dir = dir.trim_end_matches('/');
+            let (stem, ext) = match name.rfind('.') {
+                Some(i) if i > 0 => name.split_at(i),
+                _ => (name, ""),
+            };
+            let mut path = format!("{dir}/{name}");
+            let mut n = 0;
+            while self.0.file(&path).is_some() {
+                n += 1;
+                path = format!("{dir}/{stem} ({n}){ext}");
+            }
+            files.push(pb::ReceivedFile {
+                path: path.clone(),
+                size: data.len() as u64,
+                sha256,
+            });
+            self.0.put_file(&path, data);
+        }
+        Ok(tonic::Response::new(pb::CommitReceiveFilesResponse {
+            destination,
+            files,
+            skipped: vec![],
+        }))
     }
 
     async fn abort_receive_files(
         &self,
-        _: tonic::Request<pb::AbortReceiveFilesRequest>,
+        req: tonic::Request<pb::AbortReceiveFilesRequest>,
     ) -> Result<tonic::Response<pb::AbortReceiveFilesResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let id = req.into_inner().transfer_id;
+        self.0.transfers.lock().unwrap().remove(&id);
+        Ok(tonic::Response::new(pb::AbortReceiveFilesResponse {}))
     }
 }
 
 // ------------------------------------------------------------------ Tunnel
+
+#[tonic::async_trait]
+impl DriverService for Svc {
+    async fn list_tools(
+        &self,
+        _: tonic::Request<pb::ListToolsRequest>,
+    ) -> Result<tonic::Response<pb::ListToolsResponse>, Status> {
+        Err(Status::unimplemented("mock lists no tools"))
+    }
+
+    async fn call_tool(
+        &self,
+        r: tonic::Request<pb::CallToolRequest>,
+    ) -> Result<tonic::Response<pb::CallToolResponse>, Status> {
+        let r = r.into_inner();
+        let structured = self
+            .0
+            .drive(MockDriverCall::Tool(r.name, r.arguments_json))?;
+        let structured_json =
+            String::from_utf8(structured).map_err(|e| Status::internal(e.to_string()))?;
+        Ok(tonic::Response::new(pb::CallToolResponse {
+            structured_json,
+            ..Default::default()
+        }))
+    }
+
+    async fn call_sealed_tool(
+        &self,
+        r: tonic::Request<pb::CallSealedToolRequest>,
+    ) -> Result<tonic::Response<pb::CallSealedToolResponse>, Status> {
+        let sealed_result = self
+            .0
+            .drive(MockDriverCall::Sealed(r.into_inner().sealed_call))?;
+        Ok(tonic::Response::new(pb::CallSealedToolResponse {
+            sealed_result,
+        }))
+    }
+}
 
 #[tonic::async_trait]
 impl TunnelService for Svc {

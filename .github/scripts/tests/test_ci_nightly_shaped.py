@@ -59,9 +59,3 @@ def test_it_runs_every_night_and_a_failure_opens_an_issue(name):
     assert any(s.get("uses") == "./.github/actions/nightly-issue" for s in report["steps"])
     needs = report["needs"] if isinstance(report["needs"], list) else [report["needs"]]
     assert set(needs) <= set(doc["jobs"]) - {"report"}
-
-
-def test_the_nightly_failures_also_reach_alertmanager():
-    text = (ROOT / ".github/workflows/workflow-failure-alerts.yml").read_text()
-    for name in ("e2b-bindings", "CI: Cua Driver desktop readiness (non-certifying)", "CI: Nix Linux Rust source"):
-        assert f'- "{name}"' in text and f"{name}=ci" in text

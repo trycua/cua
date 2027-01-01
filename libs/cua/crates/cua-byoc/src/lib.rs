@@ -49,6 +49,7 @@ pub mod conformance;
 pub mod connect;
 #[cfg(feature = "federation")]
 pub mod federation;
+mod files;
 #[cfg(feature = "gcp")]
 pub mod gcp;
 #[cfg(feature = "hetzner")]

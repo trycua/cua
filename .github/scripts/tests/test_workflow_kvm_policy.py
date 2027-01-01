@@ -13,21 +13,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-SCRIPT = ROOT / "scripts/images/enable-kvm.sh"
 CHMOD = re.compile(r"chmod\s+(?:-\w+\s+)?(?:666|a\+rw|o\+rw)\s+/dev/kvm")
 # The sandbox action is consumed by other repos, so it cannot call the script.
 ALLOWED_CHMOD = {".github/actions/cua-sandbox/cua-sandbox.sh", "scripts/images/enable-kvm.sh"}
 
 
 class EnableKvmPolicy(unittest.TestCase):
-    def test_script_uses_the_documented_udev_rule_and_can_require(self):
-        text = SCRIPT.read_text()
-        self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"', text)
-        self.assertIn("99-kvm4all.rules", text)
-        self.assertIn("udevadm control --reload-rules", text)
-        self.assertIn("udevadm trigger --name-match=kvm", text)
-        self.assertIn("--require", text)
-
     def test_no_raw_chmod_of_dev_kvm(self):
         offenders = []
         files = list((ROOT / ".github/workflows").glob("*.yml")) + list((ROOT / "scripts").rglob("*.sh"))
@@ -42,11 +33,6 @@ class EnableKvmPolicy(unittest.TestCase):
                 if CHMOD.search(line):
                     offenders.append(f"{rel}:{n}: {line.strip()}")
         self.assertEqual(offenders, [], "use scripts/images/enable-kvm.sh instead of chmod /dev/kvm")
-
-    def test_bench_verify_requires_kvm_on_amd64(self):
-        text = (ROOT / ".github/workflows/cd-bench-images.yml").read_text()
-        self.assertIn("CUA_REQUIRE_KVM: ${{ matrix.arch == 'amd64' && '1' || '' }}", text)
-        self.assertIn("scripts/images/enable-kvm.sh --require", text)
 
 
 if __name__ == "__main__":

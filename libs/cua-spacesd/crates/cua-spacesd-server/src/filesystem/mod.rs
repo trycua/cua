@@ -6,10 +6,14 @@
 
 pub mod offworker;
 pub mod paths;
+pub mod relay_write;
+mod relocate;
 pub mod runas;
 pub mod watch;
 pub mod write;
 pub mod xattr;
+
+pub(crate) use relocate::rename_new;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +21,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use cua_proto::env::v1::filesystem_service_server::{FilesystemService, FilesystemServiceServer};
 use cua_proto::env::v1::read_file_response::Message as ReadMessage;
 use cua_proto::env::v1::watch_dir_response::Message as WatchMessageProto;
@@ -43,10 +49,13 @@ use crate::error::{io_status, session_not_found, status, StatusBuilder};
 use crate::util::{duration, hex_digest, random_id, timestamp};
 
 use paths::entry_info_with_metadata;
-use runas::{Acting, RunAs};
+use relay_write::RelayedWrite;
+use runas::{Acting, HelperClient, RunAs};
 use write::{AtomicWriter, WriteTarget};
 use xattr::Attributes;
 
+/// Mode of a new directory when none is asked for, less the umask.
+const DEFAULT_DIR_MODE: u32 = 0o755;
 /// Default lifetime of a partial upload without progress.
 pub const UPLOAD_DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
 /// Longest partial-upload lifetime.
@@ -178,7 +187,11 @@ impl FsState {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (id, upload) in uploads {
-            let mut guard = upload.lock().await;
+            // Locked: in use, so not abandoned. Its file system may be stuck,
+            // and nothing else here may wait for that.
+            let Ok(mut guard) = upload.try_lock() else {
+                continue;
+            };
             if guard.expires <= Instant::now() {
                 if let Some(writer) = guard.writer.take() {
                     writer.abort().await;
@@ -251,17 +264,19 @@ impl FilesystemServiceImpl {
         // Opened (and closed) on a blocking thread: the path can be on the
         // Cua Volume, which this runtime serves itself.
         let (offset, length) = (body.offset, body.length);
-        let open_path = path.to_path_buf();
-        let (staged, sha) = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(&open_path).map_err(|e| io_status(&e, &open_path))?;
-            disk.stage(&file, offset, length, slot - 1)
-                .map_err(|e| crate::error::internal(format!("bulk lane: {e}")))
+        // Like the streamed read: the file's metadata in the namespace asked for.
+        let namespace = xattr::namespace(&body.xattr_namespace)?;
+        let (open_path, meta) = (path.to_path_buf(), meta.clone());
+        let (staged, sha, entry) = tokio::task::spawn_blocking(move || {
+            let file = paths::open_for_read(&open_path)?;
+            let (staged, sha) = disk
+                .stage(&file, offset, length, slot - 1)
+                .map_err(|e| crate::error::internal(format!("bulk lane: {e}")))?;
+            let entry = entry_info_with_metadata(&open_path, &meta, &namespace, true);
+            Ok::<_, Status>((staged, sha, entry))
         })
         .await
         .map_err(|e| crate::error::internal(e.to_string()))??;
-        // Like the streamed read: the file's metadata in the namespace asked for.
-        let namespace = xattr::namespace(&body.xattr_namespace)?;
-        let entry = entry_info_with_metadata(path, meta, &namespace, true);
         let messages = vec![
             Ok(ReadFileResponse {
                 message: Some(ReadMessage::Entry(entry)),
@@ -294,7 +309,7 @@ impl FilesystemServiceImpl {
 
     /// Resolves `path` for a caller: a viewer ticket may only touch its
     /// grant's `files_root` (symlinks included).
-    fn resolve_as(
+    async fn resolve_as(
         &self,
         viewer: Option<&crate::auth::ViewerGrant>,
         path: &str,
@@ -302,7 +317,13 @@ impl FilesystemServiceImpl {
         let resolved = self.resolve(path)?;
         match viewer {
             None => Ok(resolved),
-            Some(grant) => confine(grant, resolved),
+            // On a blocking thread: the path can be on the Cua Volume.
+            Some(grant) => {
+                let grant = grant.clone();
+                tokio::task::spawn_blocking(move || confine(&grant, resolved))
+                    .await
+                    .map_err(|e| crate::error::internal(e.to_string()))?
+            }
         }
     }
 
@@ -324,7 +345,7 @@ impl FilesystemServiceImpl {
         }
         let acting = self.state.runas.acting(run_as).await?;
         let path = match &acting {
-            Acting::Own(None) => self.resolve_as(viewer, path)?,
+            Acting::Own(None) => self.resolve_as(viewer, path).await?,
             Acting::Own(Some(user)) | Acting::Other(user, _) => {
                 self.state.resolver.resolve_for(user, path)?
             }
@@ -333,10 +354,37 @@ impl FilesystemServiceImpl {
     }
 }
 
+/// Answers `BeginUpload` for an upload that was already begun.
+async fn resume_upload(
+    existing: &tokio::sync::Mutex<Upload>,
+    upload_id: String,
+    path: &Path,
+) -> Result<Response<BeginUploadResponse>, Status> {
+    let mut upload = existing.lock().await;
+    if upload.path != path {
+        return Err(StatusBuilder::new(
+            Code::FailedPrecondition,
+            ErrorReason::Unspecified,
+            format!("upload id {upload_id:?} is in use for another path"),
+        )
+        .build());
+    }
+    upload.expires = Instant::now() + upload.ttl;
+    let received = upload.writer.as_ref().map(|w| w.written()).unwrap_or(0);
+    Ok(Response::new(BeginUploadResponse {
+        upload_id,
+        received_bytes: received,
+        max_chunk_bytes: MAX_CHUNK_BYTES,
+        expires_at: Some(timestamp(SystemTime::now() + upload.ttl)),
+    }))
+}
+
 /// Keeps a viewer inside its grant's `files_root`: the lexical path must be
 /// under the root, and so must the canonical form of its deepest existing
-/// ancestor (a symlink inside the root cannot lead out of it).
+/// ancestor (a symlink inside the root cannot lead out of it). Blocking.
 pub fn confine(grant: &crate::auth::ViewerGrant, path: PathBuf) -> Result<PathBuf, Status> {
+    #[cfg(test)]
+    offworker::testing::blocks();
     let denied = |why: &str| {
         StatusBuilder::new(
             Code::PermissionDenied,
@@ -367,6 +415,12 @@ pub fn confine(grant: &crate::auth::ViewerGrant, path: PathBuf) -> Result<PathBu
                     )));
                 }
                 break;
+            }
+            // Something is there that does not resolve, such as a symlink to
+            // a file that does not exist yet: opening it for writing would
+            // create that file, wherever it is.
+            Err(_) if std::fs::symlink_metadata(probe).is_ok() => {
+                return Err(denied(&format!("{} does not resolve", probe.display())));
             }
             Err(_) => match probe.parent() {
                 Some(parent) => probe = parent,
@@ -407,6 +461,50 @@ fn chunk_too_large(len: usize, max: u32) -> Option<Status> {
     })
 }
 
+/// Arms a watch of `path` on a blocking thread: a recursive one walks the
+/// whole tree, which can be large or on the Cua Volume.
+async fn arm_off_worker<T: Send + 'static>(
+    path: &Path,
+    arm: impl FnOnce() -> notify::Result<T> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(arm)
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?
+        .map_err(|e| {
+            crate::error::unsupported("fs_watch", format!("cannot watch {}: {e}", path.display()))
+        })
+}
+
+/// Creates the directory `path` with the permission bits `mode` (0: the
+/// default). With `parents`, missing parents are created too, as `mkdir -p -m`
+/// does: `mode` is for `path` alone. A private or read-only directory would
+/// otherwise close its new parents to others, or to the next level. Blocking.
+fn create_dir(path: &Path, parents: bool, mode: u32) -> std::io::Result<()> {
+    let builder = |mode: u32| {
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        builder
+    };
+    if parents {
+        if let Some(parent) = path.parent() {
+            builder(DEFAULT_DIR_MODE).recursive(true).create(parent)?;
+        }
+    }
+    let mode = match mode {
+        0 => DEFAULT_DIR_MODE,
+        mode => remote_mode(mode),
+    };
+    match builder(mode).create(path) {
+        // Made by someone else meanwhile.
+        Err(_) if parents && path.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
 async fn stat(path: &Path, follow: bool, namespace: &str) -> Result<EntryInfo, Status> {
     let meta = if follow {
         tokio::fs::metadata(path).await
@@ -420,41 +518,88 @@ async fn stat(path: &Path, follow: bool, namespace: &str) -> Result<EntryInfo, S
         .map_err(|e| crate::error::internal(e.to_string()))
 }
 
-/// Depth-first listing, directories before their contents, sorted by name.
+/// Where a page of a listing ended: the names that lead from the listed
+/// directory to the last entry, so the next page goes straight there instead
+/// of walking everything before it again.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListPosition(Vec<Vec<u8>>);
+
+impl ListPosition {
+    fn of(entry: &Path, root: &Path) -> Self {
+        let relative = entry.strip_prefix(root).unwrap_or(entry);
+        Self(
+            relative
+                .iter()
+                .map(|name| name.as_encoded_bytes().to_vec())
+                .collect(),
+        )
+    }
+
+    /// The names, each after a `/`, in base64: a name need not be UTF-8.
+    fn token(&self) -> String {
+        let mut path = Vec::new();
+        for name in &self.0 {
+            path.push(b'/');
+            path.extend_from_slice(name);
+        }
+        URL_SAFE_NO_PAD.encode(path)
+    }
+
+    fn parse(token: &str) -> Option<Self> {
+        let path = URL_SAFE_NO_PAD.decode(token).ok()?;
+        let names = path.strip_prefix(b"/")?;
+        Some(Self(
+            names.split(|b| *b == b'/').map(<[u8]>::to_vec).collect(),
+        ))
+    }
+}
+
+/// Depth-first listing, directories before their contents, sorted by name:
+/// the `take` entries that follow `after`, and where they end if more follow.
 fn list_dir_blocking(
     root: &Path,
     depth: u32,
     include_hidden: bool,
-    skip: usize,
+    after: &ListPosition,
     take: usize,
     namespace: &str,
-) -> std::io::Result<(Vec<EntryInfo>, bool)> {
+) -> std::io::Result<(Vec<EntryInfo>, Option<ListPosition>)> {
     struct Walk<'a> {
         namespace: &'a str,
         max_depth: u32,
         include_hidden: bool,
-        skip: usize,
         take: usize,
-        seen: usize,
         out: Vec<EntryInfo>,
+        last: PathBuf,
         more: bool,
     }
     impl Walk<'_> {
-        fn visit(&mut self, dir: &Path, level: u32) -> std::io::Result<()> {
-            let mut children: Vec<_> = std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
-            children.sort_by_key(|e| e.file_name());
-            for child in children {
+        /// `after` leads from `dir` to the last entry already listed; it is
+        /// empty when nothing in `dir` was.
+        fn visit(&mut self, dir: &Path, level: u32, after: &[Vec<u8>]) -> std::io::Result<()> {
+            let (reached, below) = match after.split_first() {
+                Some((name, below)) => (Some(name.as_slice()), below),
+                None => (None, after),
+            };
+            let mut names: Vec<_> = std::fs::read_dir(dir)?
+                .filter_map(|child| Some(child.ok()?.file_name()))
+                .filter(|name| reached.is_none_or(|reached| name.as_encoded_bytes() >= reached))
+                .collect();
+            names.sort_unstable();
+            for name in names {
                 if self.more {
                     return Ok(());
                 }
-                if !self.include_hidden && child.file_name().to_string_lossy().starts_with('.') {
+                if !self.include_hidden && name.to_string_lossy().starts_with('.') {
                     continue;
                 }
-                let path = child.path();
+                let path = dir.join(&name);
                 let Ok(meta) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if self.seen >= self.skip {
+                // Listed already, but what is below it may not be.
+                let listed = reached == Some(name.as_encoded_bytes());
+                if !listed {
                     if self.out.len() == self.take {
                         self.more = true;
                         return Ok(());
@@ -465,11 +610,11 @@ fn list_dir_blocking(
                         self.namespace,
                         false,
                     ));
+                    self.last.clone_from(&path);
                 }
-                self.seen += 1;
                 if meta.is_dir() && level < self.max_depth {
                     // Unreadable subdirectories are listed but not descended.
-                    let _ = self.visit(&path, level + 1);
+                    let _ = self.visit(&path, level + 1, if listed { below } else { &[] });
                 }
             }
             Ok(())
@@ -479,46 +624,26 @@ fn list_dir_blocking(
         namespace,
         max_depth: depth.max(1),
         include_hidden,
-        skip,
         take,
-        seen: 0,
         out: Vec::new(),
+        last: PathBuf::new(),
         more: false,
     };
-    walk.visit(root, 1)?;
-    Ok((walk.out, walk.more))
-}
-
-/// Recursively copies (used when `rename` crosses filesystems).
-fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(from)?;
-    if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        std::fs::set_permissions(to, meta.permissions())?;
-    } else if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
-        #[cfg(not(unix))]
-        std::fs::copy(from, to).map(|_| ())?;
-    } else {
-        std::fs::copy(from, to)?;
-    }
-    Ok(())
-}
-
-fn remove_any(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(e) => Err(e),
-    }
+    walk.visit(root, 1, &after.0)?;
+    let end = walk.more.then(|| ListPosition::of(&walk.last, root));
+    Ok((walk.out, end))
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+/// A helper's stream, with the helper in use until it is dropped.
+fn relayed<T: Send + 'static>(client: HelperClient, stream: Streaming<T>) -> BoxStream<T> {
+    use futures_util::StreamExt as _;
+    Box::pin(stream.map(move |message| {
+        let _in_use = &client;
+        message
+    }))
+}
 
 #[tonic::async_trait]
 impl FilesystemService for FilesystemServiceImpl {
@@ -571,20 +696,19 @@ impl FilesystemService for FilesystemServiceImpl {
             0 => 1000,
             n => n.min(10_000),
         } as usize;
-        let skip: usize = if body.page_token.is_empty() {
-            0
+        let after = if body.page_token.is_empty() {
+            ListPosition::default()
         } else {
-            body.page_token
-                .parse()
-                .map_err(|_| crate::error::invalid("invalid page_token"))?
+            ListPosition::parse(&body.page_token)
+                .ok_or_else(|| crate::error::invalid("invalid page_token"))?
         };
         let root = path.clone();
-        let (entries, more) = tokio::task::spawn_blocking(move || {
+        let (entries, end) = tokio::task::spawn_blocking(move || {
             list_dir_blocking(
                 &root,
                 body.depth,
                 body.include_hidden,
-                skip,
+                &after,
                 page_size,
                 &namespace,
             )
@@ -592,14 +716,9 @@ impl FilesystemService for FilesystemServiceImpl {
         .await
         .map_err(|e| crate::error::internal(e.to_string()))?
         .map_err(|e| io_status(&e, &path))?;
-        let next_page_token = if more {
-            (skip + entries.len()).to_string()
-        } else {
-            String::new()
-        };
         Ok(Response::new(ListDirResponse {
             entries,
-            next_page_token,
+            next_page_token: end.map(|end| end.token()).unwrap_or_default(),
         }))
     }
 
@@ -620,12 +739,7 @@ impl FilesystemService for FilesystemServiceImpl {
         match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_dir() => {
                 return Ok(Response::new(MakeDirResponse {
-                    entry: Some(entry_info_with_metadata(
-                        &path,
-                        &meta,
-                        xattr::DEFAULT_NAMESPACE,
-                        true,
-                    )),
+                    entry: Some(stat(&path, true, xattr::DEFAULT_NAMESPACE).await?),
                     created: false,
                 }))
             }
@@ -640,20 +754,9 @@ impl FilesystemService for FilesystemServiceImpl {
             }
             Err(_) => {}
         }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(body.parents);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(if body.mode == 0 {
-                0o755
-            } else {
-                remote_mode(body.mode)
-            });
-        }
         // On a blocking thread: the path can be on the Cua Volume.
         let made = path.clone();
-        tokio::task::spawn_blocking(move || builder.create(&made))
+        tokio::task::spawn_blocking(move || create_dir(&made, body.parents, body.mode))
             .await
             .map_err(|e| crate::error::internal(e.to_string()))?
             .map_err(|e| io_status(&e, &path))?;
@@ -681,49 +784,25 @@ impl FilesystemService for FilesystemServiceImpl {
             body.run_as.clear();
             return client.r#move(body).await;
         }
-        tokio::fs::symlink_metadata(&source)
-            .await
-            .map_err(|e| io_status(&e, &source))?;
-        if tokio::fs::symlink_metadata(&destination).await.is_ok() {
-            if !body.overwrite {
-                return Err(StatusBuilder::new(
-                    Code::AlreadyExists,
-                    ErrorReason::PathExists,
-                    format!("{} already exists", destination.display()),
-                )
-                .meta("path", destination.display())
-                .build());
-            }
-            let dest = destination.clone();
-            tokio::task::spawn_blocking(move || remove_any(&dest))
-                .await
-                .map_err(|e| crate::error::internal(e.to_string()))?
-                .map_err(|e| io_status(&e, &destination))?;
-        }
-        if body.create_parents {
-            if let Some(parent) = destination.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| io_status(&e, parent))?;
-            }
-        }
-        if let Err(error) = tokio::fs::rename(&source, &destination).await {
-            #[cfg(unix)]
-            let cross_device = error.raw_os_error() == Some(libc::EXDEV);
-            #[cfg(not(unix))]
-            let cross_device = error.raw_os_error() == Some(17); // ERROR_NOT_SAME_DEVICE
-            if !cross_device {
-                return Err(io_status(&error, &source));
-            }
-            let (from, to) = (source.clone(), destination.clone());
-            tokio::task::spawn_blocking(move || {
-                copy_recursive(&from, &to)?;
-                remove_any(&from)
-            })
-            .await
-            .map_err(|e| crate::error::internal(e.to_string()))?
-            .map_err(|e| io_status(&e, &destination))?;
-        }
+        // One blocking step: a request that is dropped midway still finishes
+        // or undoes its move.
+        let (from, to) = (source, destination.clone());
+        tokio::task::spawn_blocking(move || {
+            relocate::move_entry(&from, &to, body.overwrite, body.create_parents)
+        })
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?
+        .map_err(|e| match e {
+            relocate::MoveError::Invalid(message) => crate::error::invalid(message),
+            relocate::MoveError::Exists => StatusBuilder::new(
+                Code::AlreadyExists,
+                ErrorReason::PathExists,
+                format!("{} already exists", destination.display()),
+            )
+            .meta("path", destination.display())
+            .build(),
+            relocate::MoveError::Io(e, path) => io_status(&e, &path),
+        })?;
         Ok(Response::new(MoveResponse {
             entry: Some(stat(&destination, false, xattr::DEFAULT_NAMESPACE).await?),
         }))
@@ -776,7 +855,7 @@ impl FilesystemService for FilesystemServiceImpl {
             body.path = path.display().to_string();
             body.run_as.clear();
             let stream = client.watch_dir(body).await?.into_inner();
-            return Ok(Response::new(Box::pin(stream)));
+            return Ok(Response::new(relayed(client, stream)));
         }
         let namespace = xattr::namespace(&body.xattr_namespace)?;
         let meta = tokio::fs::metadata(&path)
@@ -789,10 +868,7 @@ impl FilesystemService for FilesystemServiceImpl {
                 format!("{}: not a directory", path.display()),
             ));
         }
-        let keepalive = duration(body.keepalive_interval.as_ref())
-            .filter(|d| !d.is_zero())
-            .unwrap_or(Duration::from_secs(30))
-            .max(Duration::from_millis(100));
+        let keepalive = crate::util::keepalive(duration(body.keepalive_interval.as_ref()));
         // Watch events flow through a bounded queue; a full queue becomes an
         // overflow notice instead of blocking the notifier thread.
         let (events_tx, mut events_rx) = mpsc::channel::<watch::WatchMessage>(4096);
@@ -806,16 +882,12 @@ impl FilesystemService for FilesystemServiceImpl {
                 }
             })
         };
-        let armed = watch::arm(
-            &path,
-            body.recursive,
-            self.state.ctx.config().force_poll_watcher,
-            &namespace,
-            sink,
-        )
-        .map_err(|e| {
-            crate::error::unsupported("fs_watch", format!("cannot watch {}: {e}", path.display()))
-        })?;
+        let force_poll = self.state.ctx.config().force_poll_watcher;
+        let root = path.clone();
+        let armed = arm_off_worker(&path, move || {
+            watch::arm(&root, body.recursive, force_poll, &namespace, sink)
+        })
+        .await?;
         drop(events_tx);
         let (tx, rx) = mpsc::channel::<Result<WatchDirResponse, Status>>(64);
         tokio::spawn(async move {
@@ -885,15 +957,12 @@ impl FilesystemService for FilesystemServiceImpl {
                 format!("{}: not a directory", path.display()),
             ));
         }
-        let watcher = watch::BufferedWatcher::new(
-            &path,
-            body.recursive,
-            self.state.ctx.config().force_poll_watcher,
-            &namespace,
-        )
-        .map_err(|e| {
-            crate::error::unsupported("fs_watch", format!("cannot watch {}: {e}", path.display()))
-        })?;
+        let force_poll = self.state.ctx.config().force_poll_watcher;
+        let root = path.clone();
+        let watcher = arm_off_worker(&path, move || {
+            watch::BufferedWatcher::new(&root, body.recursive, force_poll, &namespace)
+        })
+        .await?;
         let id = format!("w-{}", random_id(12));
         self.state
             .watchers
@@ -965,7 +1034,7 @@ impl FilesystemService for FilesystemServiceImpl {
             body.path = path.display().to_string();
             body.run_as.clear();
             let stream = client.read_file(body).await?.into_inner();
-            return Ok(Response::new(Box::pin(stream)));
+            return Ok(Response::new(relayed(client, stream)));
         }
         let namespace = xattr::namespace(&body.xattr_namespace)?;
         let meta = tokio::fs::metadata(&path)
@@ -981,11 +1050,7 @@ impl FilesystemService for FilesystemServiceImpl {
         if body.bulk_slot != 0 {
             return self.read_file_bulk(&path, &meta, &body).await;
         }
-        let mut file = offworker::OffWorker::new(
-            tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| io_status(&e, &path))?,
-        );
+        let mut file = offworker::OffWorker::new(paths::open_for_read_async(&path).await?);
         if body.offset > 0 {
             file.seek(std::io::SeekFrom::Start(body.offset))
                 .await
@@ -1083,47 +1148,21 @@ impl FilesystemService for FilesystemServiceImpl {
         let (acting, path) = self
             .acting_path(viewer.as_deref(), &header.run_as, &header.path)
             .await?;
-        if let Acting::Other(_, mut client) = acting {
+        if let Acting::Other(_, client) = acting {
             let mut header = header;
             header.path = path.display().to_string();
             header.run_as.clear();
-            let (tx, rx) = mpsc::channel::<WriteFileRequest>(8);
-            let (failed_tx, mut failed_rx) = tokio::sync::oneshot::channel::<Status>();
-            tx.send(WriteFileRequest {
-                message: Some(WriteMessage::Header(header)),
-            })
-            .await
-            .map_err(|_| crate::error::internal("file helper is gone"))?;
-            // Relay the client's stream. If it breaks, the call to the
-            // helper is dropped (cancelled) rather than ended, so the helper
-            // discards the partial file instead of publishing it.
-            let pump = tokio::spawn(async move {
-                loop {
-                    match stream.message().await {
-                        Ok(Some(message)) => {
-                            if tx.send(message).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => return,
-                        Err(status) => {
-                            let _ = failed_tx.send(status);
-                            return;
-                        }
-                    }
+            let mut write = RelayedWrite::start(client, header).await?;
+            loop {
+                let message = tokio::select! {
+                    message = stream.message() => message?,
+                    status = write.ended() => return Err(status),
+                };
+                match message {
+                    Some(message) => write.send(message).await?,
+                    None => return write.finish().await,
                 }
-            });
-            let call = client.write_file(ReceiverStream::new(rx));
-            tokio::pin!(call);
-            let result = tokio::select! {
-                result = &mut call => result,
-                Ok(status) = &mut failed_rx => {
-                    pump.abort();
-                    return Err(status);
-                }
-            };
-            pump.abort();
-            return result;
+            }
         }
         let mut writer = AtomicWriter::create(target_for(path, &header)?).await?;
         loop {
@@ -1199,23 +1238,7 @@ impl FilesystemService for FilesystemServiceImpl {
                 .get(&body.upload_id)
                 .cloned();
             if let Some(existing) = existing {
-                let mut upload = existing.lock().await;
-                if upload.path != path {
-                    return Err(StatusBuilder::new(
-                        Code::FailedPrecondition,
-                        ErrorReason::Unspecified,
-                        format!("upload id {:?} is in use for another path", body.upload_id),
-                    )
-                    .build());
-                }
-                upload.expires = Instant::now() + upload.ttl;
-                let received = upload.writer.as_ref().map(|w| w.written()).unwrap_or(0);
-                return Ok(Response::new(BeginUploadResponse {
-                    upload_id: body.upload_id,
-                    received_bytes: received,
-                    max_chunk_bytes: MAX_CHUNK_BYTES,
-                    expires_at: Some(timestamp(SystemTime::now() + upload.ttl)),
-                }));
+                return resume_upload(&existing, body.upload_id, &path).await;
             }
         }
         let id = if body.upload_id.is_empty() {
@@ -1225,17 +1248,31 @@ impl FilesystemService for FilesystemServiceImpl {
         };
         let writer = AtomicWriter::create(target_for(path.clone(), &header)?).await?;
         let upload = Upload {
-            path,
+            path: path.clone(),
             header,
             writer: Some(writer),
             ttl,
             expires: Instant::now() + ttl,
         };
-        self.state
-            .uploads
-            .lock()
-            .expect("uploads lock")
-            .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(upload)));
+        let raced = {
+            use std::collections::hash_map::Entry;
+            let mut uploads = self.state.uploads.lock().expect("uploads lock");
+            match uploads.entry(id.clone()) {
+                Entry::Occupied(entry) => Some((entry.get().clone(), upload)),
+                Entry::Vacant(entry) => {
+                    entry.insert(Arc::new(tokio::sync::Mutex::new(upload)));
+                    None
+                }
+            }
+        };
+        // Another request began the same upload meanwhile, and may have sent
+        // some of it already: that one goes on.
+        if let Some((existing, unused)) = raced {
+            if let Some(writer) = unused.writer {
+                writer.abort().await;
+            }
+            return resume_upload(&existing, id, &path).await;
+        }
         Ok(Response::new(BeginUploadResponse {
             upload_id: id,
             received_bytes: 0,
@@ -1273,14 +1310,15 @@ impl FilesystemService for FilesystemServiceImpl {
             .as_mut()
             .ok_or_else(|| session_not_found("upload", &body.upload_id))?;
         let received = writer.written();
-        let end = body.offset + len as u64;
+        // None: past any offset, so neither the next chunk nor a repeated one.
+        let end = body.offset.checked_add(len as u64);
         let duplicate = if body.offset == received {
             match &slot {
                 Some((n, buf)) => writer.write(&buf.as_slice()[..*n as usize]).await?,
                 None => writer.write(&std::mem::take(&mut body.data)).await?,
             }
             false
-        } else if end <= received {
+        } else if end.is_some_and(|end| end <= received) {
             true
         } else {
             return Err(StatusBuilder::new(
@@ -1364,20 +1402,22 @@ impl FilesystemService for FilesystemServiceImpl {
         &self,
         request: Request<CreateSignedUrlRequest>,
     ) -> Result<Response<CreateSignedUrlResponse>, Status> {
-        let viewer = crate::auth::caller(&request).viewer;
-        let body = request.into_inner();
-        if !body.run_as.is_empty() && viewer.is_some() {
+        let caller = crate::auth::caller(&request);
+        // A URL signed for an account is bound to it, so it ends with the
+        // account's access. Only the root token signs one bound to no one.
+        if caller.viewer.is_some() || (caller.asserted && caller.account.is_none()) {
             return Err(StatusBuilder::new(
                 Code::PermissionDenied,
                 ErrorReason::PermissionDenied,
-                "viewer ticket: run_as is not allowed",
+                "only the Space's owner or an account that may edit it can sign file URLs",
             )
             .build());
         }
+        let body = request.into_inner();
         // The user must exist and be reachable now: a URL for a user the
         // agent cannot act as would only fail later, at the holder.
         let path = if body.run_as.is_empty() {
-            self.resolve_as(viewer.as_deref(), &body.path)?
+            self.resolve(&body.path)?
         } else {
             let user = self.state.runas.check(&body.run_as)?;
             self.state.resolver.resolve_for(&user, &body.path)?
@@ -1398,17 +1438,24 @@ impl FilesystemService for FilesystemServiceImpl {
             method,
             &path.display().to_string(),
             SystemTime::now() + ttl,
-            &body.content_type,
-            &body.download_name,
-            &body.run_as,
-            body.create_parents,
-        );
+            crate::http::files::Extras {
+                content_type: body.content_type,
+                download_name: body.download_name,
+                run_as: body.run_as,
+                create_parents: body.create_parents,
+            },
+            caller.account.as_ref(),
+        )
+        .map_err(crate::error::invalid)?;
         Ok(Response::new(CreateSignedUrlResponse {
             url_path: signed.url_path,
             expires_at: Some(timestamp(signed.expires_at)),
         }))
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod remote_mode_tests {

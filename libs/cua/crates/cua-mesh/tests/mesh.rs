@@ -197,6 +197,72 @@ async fn a_node_without_the_local_network_still_carries_streams() {
     }
 }
 
+/// The local addresses of a node that may not use the local network are not
+/// told to anyone: not when it starts that way, nor from the moment it is
+/// set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_the_local_network_does_not_advertise_its_local_addresses() {
+    // A STUN server on the local network, so the nodes have a local address
+    // on any computer.
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let lan_stun = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            if let Some(tx) = cua_mesh::stun::parse_request(&buf[..n]) {
+                let local = "192.168.77.7:4500".parse().unwrap();
+                let reply = cua_mesh::stun::response(tx, local);
+                sock.send_to(&reply, from).await.unwrap();
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let watcher = node(&coord, NodeKind::Client, dir.path(), "w", false).await;
+    let machine = async |name: &str, lan: bool| {
+        let id = ("x-cua-machine-id".to_owned(), format!("machine-{name}"));
+        let mut cfg = MeshConfig::new(
+            coord.url.clone(),
+            NodeKind::Machine,
+            Some(dir.path().join(format!("{name}.json"))),
+            static_auth(vec![id]),
+        );
+        cfg.stun = vec![coord.stun.to_string(), lan_stun.to_string()];
+        cfg.lan = lan;
+        cfg.approved_path = Some(dir.path().join(format!("{name}-approved.json")));
+        let m = Mesh::start(cfg).await.expect("start");
+        m.wait_ready(READY).await.expect("ready");
+        m
+    };
+    let local = |eps: &[std::net::SocketAddr]| eps.iter().any(cua_mesh::engine::is_lan);
+    let told = |m: &Mesh| {
+        let peers = watcher.peers();
+        let peer = peers.iter().find(|p| p.node_key == m.node_key());
+        peer.map(|p| p.endpoints.clone()).unwrap_or_default()
+    };
+    let hears = async |m: &Mesh, want_local: bool| {
+        for _ in 0..100 {
+            let eps = told(m);
+            if !eps.is_empty() && local(&eps) == want_local {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("wanted local={want_local}, told {:?}", told(m));
+    };
+
+    let shut = machine("shut", false).await;
+    hears(&shut, false).await;
+    assert!(!local(&shut.status().endpoints));
+
+    let open = machine("open", true).await;
+    hears(&open, true).await;
+    open.set_lan(false);
+    assert!(!local(&open.status().endpoints));
+    hears(&open, false).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_relay_carries_only_ciphertext_when_direct_fails() {
     let dir = tempfile::tempdir().unwrap();
@@ -523,7 +589,7 @@ async fn removed_peers_are_cut() {
     roundtrip(&mut s, 1024).await;
     // The machine revokes the client; the next map drops it and its
     // connection ends.
-    assert!(machine.revoke(&client.node_key()));
+    assert!(machine.revoke(&client.node_key()).unwrap());
     coord.restart().await; // a fresh map is pushed on reconnect
     machine.wait_ready(READY).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -974,4 +1040,168 @@ async fn a_machine_back_online_is_dialed_again_at_once() {
         .await
         .expect("a machine back online is dialed again");
     roundtrip(&mut s, 1024).await;
+}
+
+/// A stream carries the role its peer had when it was opened, so a changed
+/// role ends the streams open then; the next one has the new role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_role_ends_the_streams_opened_with_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let machine = node(&coord, NodeKind::Machine, dir.path(), "m", true).await;
+    let client = node(&coord, NodeKind::Client, dir.path(), "c", true).await;
+    wait_peer(&client, &machine.node_key()).await;
+    let roles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (m, seen) = (machine.clone(), roles.clone());
+    tokio::spawn(async move {
+        while let Some(incoming) = m.accept().await {
+            let role = incoming.peer.grant.as_ref().map(|g| g.role.clone());
+            seen.lock().unwrap().push(role.unwrap_or_default());
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(incoming.stream);
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    let key = machine.node_key();
+    let open = || client.open_stream(&key, "echo", None);
+    let mut s = open().await.unwrap();
+    roundtrip(&mut s, 1024).await;
+    // A map that changes nothing for the peer leaves its stream alone.
+    coord.set_client_role("owner");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    roundtrip(&mut s, 1024).await;
+
+    coord.set_client_role("viewer");
+    let mut buf = [0u8; 1];
+    let ended = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await;
+    assert!(
+        matches!(ended, Ok(Ok(0) | Err(_))),
+        "the stream opened as owner is still open"
+    );
+    let mut s = open().await.unwrap();
+    roundtrip(&mut s, 1024).await;
+    assert_eq!(*roles.lock().unwrap(), ["owner", "viewer"]);
+    client.shutdown();
+    machine.shutdown();
+}
+
+/// A node dropped without `shutdown` (a start its caller gave up on) leaves
+/// the coordinator: kept running, it would fight the next node for the
+/// identity they share.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_node_leaves_the_coordinator() {
+    let coordinator = FakeCoordinator::start(Mode::Account).await;
+    let mesh = Mesh::start(MeshConfig::new(
+        coordinator.url.clone(),
+        NodeKind::Client,
+        None,
+        static_auth(Vec::new()),
+    ))
+    .await
+    .unwrap();
+    mesh.wait_ready(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(coordinator.connected(), 1);
+    drop(mesh);
+    for _ in 0..100 {
+        if coordinator.connected() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the dropped node is still connected");
+}
+
+/// Two nodes, a forward from one to the other and a connection through it
+/// that carried a few bytes: the local socket and the peer's stream.
+async fn spliced(
+    dir: &std::path::Path,
+) -> (
+    FakeCoordinator,
+    [Mesh; 2],
+    cua_mesh::Forward,
+    tokio::net::TcpStream,
+    cua_mesh::MeshStream,
+) {
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let machine = node(&coord, NodeKind::Machine, dir, "m", false).await;
+    let client = node(&coord, NodeKind::Client, dir, "c", false).await;
+    wait_peer(&client, &machine.node_key()).await;
+    let fwd = client
+        .forward(machine.node_key(), "echo", None)
+        .await
+        .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(fwd.local).await.unwrap();
+    tcp.write_all(b"ping").await.unwrap();
+    let mut far = tokio::time::timeout(READY, machine.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .stream;
+    let mut got = [0u8; 4];
+    far.read_exact(&mut got).await.unwrap();
+    far.write_all(b"half").await.unwrap();
+    tcp.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"half");
+    (coord, [machine, client], fwd, tcp, far)
+}
+
+/// A read that must fail: the transfer was cut, so a clean end (`Ok(0)`)
+/// would pass off what arrived as all of it.
+async fn assert_cut(from: &mut (impl tokio::io::AsyncRead + Unpin), what: &str) {
+    let mut rest = [0u8; 16];
+    let end = tokio::time::timeout(READY, from.read(&mut rest))
+        .await
+        .unwrap_or_else(|_| panic!("{what}: still open"));
+    assert!(
+        end.is_err(),
+        "{what}: a cut transfer ended cleanly: {end:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_passes_on_that_its_stream_broke() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, _fwd, mut tcp, mut far) = spliced(dir.path()).await;
+    far.writer_mut().reset(9u32.into()).unwrap();
+    assert_cut(&mut tcp, "stream reset").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_passes_on_that_its_client_broke() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, _fwd, tcp, mut far) = spliced(dir.path()).await;
+    tcp.set_zero_linger().unwrap();
+    drop(tcp);
+    assert_cut(&mut far, "client reset").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_forward_cuts_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, fwd, mut tcp, mut far) = spliced(dir.path()).await;
+    drop(fwd);
+    assert_cut(&mut tcp, "local side").await;
+    assert_cut(&mut far, "mesh side").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_forward_connection_ends_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_coord, _nodes, _fwd, mut tcp, mut far) = spliced(dir.path()).await;
+    let body = vec![7u8; 3 << 20];
+    let sent = body.clone();
+    let far = tokio::spawn(async move {
+        far.write_all(&sent).await.unwrap();
+        far.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        far.read_to_end(&mut rest).await.unwrap();
+        rest
+    });
+    let mut got = Vec::new();
+    tcp.read_to_end(&mut got).await.unwrap();
+    assert!(got == body, "{} of {} bytes", got.len(), body.len());
+    tcp.write_all(b"bye").await.unwrap();
+    drop(tcp);
+    assert_eq!(far.await.unwrap(), b"bye");
 }

@@ -14,6 +14,7 @@ import {
   canConfirm,
   requiresCuaApp,
   classifyBrowserDrop,
+  defineTeleportElements,
   entryFromCore,
   idleWindowDrop,
   initialState,
@@ -107,6 +108,14 @@ test("drag payloads parse the same as the Rust core", () => {
   }
 })
 
+test("a dropped path of slashes is read in linear time", () => {
+  // Any page can put this on a drag; it must not freeze the app it lands on.
+  const start = performance.now()
+  const parsed = parseDrop([`/${"/".repeat(200_000)}x`, "/a//", "//", "C:\\dir\\"])
+  assert.ok(performance.now() - start < 2_000, `took ${performance.now() - start} ms`)
+  assert.deepEqual(parsed.files.slice(1), ["/a", "//", "C:\\dir"])
+})
+
 test("browser drops find the app by URI, then by file name", () => {
   const byUri = classifyBrowserDrop({ uriList: "file:///fixture/Visual%20Studio%20Code.app/" }, catalog)
   assert.equal(byUri.kind, "app")
@@ -122,6 +131,22 @@ test("browser drops find the app by URI, then by file name", () => {
   assert.deepEqual(classifyBrowserDrop({}, catalog), { kind: "empty" })
 })
 
+test("text dragged from a page is never read as a path", () => {
+  for (const text of ["/etc/passwd", "file:///home/me/.ssh/id_ed25519", "/fixture/Visual Studio Code.app", "C:\\secrets.txt"]) {
+    assert.deepEqual(classifyBrowserDrop({ text }, catalog), { kind: "empty" }, text)
+  }
+  // Nor added to what the user did drop.
+  assert.deepEqual(classifyBrowserDrop({ uriList: "file:///tmp/a.txt", text: "/etc/passwd", fileNames: ["a.txt"] }, catalog), {
+    kind: "files",
+    names: ["a.txt"],
+    paths: ["/tmp/a.txt"],
+  })
+  assert.deepEqual(classifyBrowserDrop({ uriList: "https://example.com/", text: "https://example.com/" }, catalog), {
+    kind: "url",
+    urls: ["https://example.com/"],
+  })
+})
+
 test("core JSON converts to the SDK record shape", () => {
   assert.equal(vscode.installSource, "manifest")
   assert.equal(vscode.installId, "vscode")
@@ -134,8 +159,30 @@ test("core JSON converts to the SDK record shape", () => {
   assert.equal(plan.totalBytes, 18)
   const ev = runEventFromCore({ step: 1, steps: 3, kind: "files", phase: "progress", detail: "/tmp/project", done_bytes: 9, total_bytes: 18 })
   assert.equal(ev.doneBytes, 9)
-  const r = runReportFromCore({ app_id: "vscode", installed: ["vscode"], sent: ["/x"], imported: [], skipped: [], launched: true })
+  const r = runReportFromCore({
+    app_id: "vscode",
+    installed: ["vscode"],
+    sent: [
+      { source: "/host/a.txt", dest: "/home/cua/Downloads/Teleported/a.txt" },
+      { source: "/host/a.txt", dest: "/home/cua/Downloads/Teleported/a (1).txt" },
+      "/x",
+      null,
+      42,
+      {},
+      { source: "/host/missing-dest.txt" },
+      { dest: 123 },
+    ],
+    imported: [],
+    skipped: [],
+    launched: true,
+  })
   assert.equal(r.launched, true)
+  assert.deepEqual(r.sent, [
+    "/home/cua/Downloads/Teleported/a.txt",
+    "/home/cua/Downloads/Teleported/a (1).txt",
+    "/x",
+  ])
+  assert.deepEqual(runReportFromCore({ app_id: "vscode", sent: "not-a-list" }).sent, [])
 })
 
 test("the picker walks pick, options, consent, run, done", () => {
@@ -238,6 +285,166 @@ test("the controller drives a host end to end", async () => {
   assert.equal(bad.state.error, "no apps")
 })
 
+test("files chosen for one app are not added to another", async () => {
+  let picked
+  const host = { catalog: async () => catalog, chooseFiles: () => new Promise((resolve) => (picked = resolve)) }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  c.choose("vscode")
+  const choosing = c.chooseFiles()
+  c.dispatch({ type: "back" })
+  c.choose("firefox")
+  picked(["/private/vscode-project"])
+  await choosing
+  assert.equal(c.state.entry.id, "firefox")
+  assert.deepEqual(c.state.files, [])
+})
+
+/** A promise and its two ends. */
+function deferred() {
+  const d = {}
+  d.promise = new Promise((resolve, reject) => Object.assign(d, { resolve, reject }))
+  return d
+}
+
+test("a plan for one app is not shown for another", async () => {
+  const plans = []
+  const ran = []
+  const host = {
+    catalog: async () => catalog,
+    plan: (entry) => {
+      const d = deferred()
+      plans.push({ entry, ...d })
+      return d.promise
+    },
+    run: async (plan) => {
+      ran.push(plan.app.id)
+      return runReportFromCore({ app_id: plan.app.id })
+    },
+  }
+  const forApp = (entry) => ({ ...planFromCore(corePlan), app: entry })
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode } })
+  const first = c.plan()
+  c.dispatch({ type: "preselect", entry: firefox })
+  const second = c.plan()
+  plans[0].resolve(forApp(vscode))
+  await first
+  assert.equal(c.state.step, "planning", "still waiting for Firefox's plan")
+  plans[1].resolve(forApp(firefox))
+  await second
+  assert.equal(c.state.plan.app.id, "firefox")
+  await c.confirm()
+  assert.deepEqual(ran, ["firefox"])
+
+  // A late failure does not end the other app's flow either.
+  const failing = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode } })
+  const planning = failing.plan()
+  failing.dispatch({ type: "preselect", entry: firefox })
+  plans.at(-1).reject(new Error("boom"))
+  await planning
+  assert.equal(failing.state.step, "options")
+  assert.equal(failing.state.error, null)
+})
+
+test("a run's events and report stay with its app", async () => {
+  const runs = []
+  const host = {
+    catalog: async () => catalog,
+    plan: async (entry) => ({ ...planFromCore(corePlan), app: entry }),
+    run: (plan, _consent, onEvent) => {
+      const d = deferred()
+      runs.push({ plan, onEvent, ...d })
+      return d.promise
+    },
+  }
+  const event = { step: 0, steps: 1, kind: "install", phase: "started", detail: "", doneBytes: 0, totalBytes: 0 }
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode } })
+  await c.plan()
+  const first = c.confirm()
+  c.dispatch({ type: "preselect", entry: firefox })
+  await c.plan()
+  const second = c.confirm()
+  assert.equal(c.state.step, "running")
+  runs[0].onEvent(event)
+  runs[0].resolve(runReportFromCore({ app_id: "vscode" }))
+  await first
+  assert.equal(c.state.step, "running", "Firefox is still going")
+  assert.deepEqual(c.state.events, [])
+  runs[1].resolve(runReportFromCore({ app_id: "firefox" }))
+  await second
+  assert.equal(c.state.step, "done")
+  assert.equal(c.state.report.appId, "firefox")
+})
+
+test("files stay behind when only the app is moved", async () => {
+  const asked = []
+  const host = {
+    catalog: async () => catalog,
+    plan: async (_entry, options) => {
+      asked.push(options)
+      return planFromCore(corePlan)
+    },
+  }
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode, files: ["/tmp/a"] } })
+  c.dispatch({ type: "move", move: "app_only" })
+  await c.plan()
+  assert.deepEqual(asked, [{ moves: "app_only", files: [] }])
+})
+
+test("a file chooser that fails is shown, and back returns to the options", async () => {
+  const host = { catalog: async () => catalog, chooseFiles: async () => { throw new Error("no file access") } }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  c.choose("vscode")
+  c.dispatch({ type: "files", files: ["/a"] })
+  await c.chooseFiles()
+  assert.equal(c.state.step, "error")
+  assert.equal(c.state.error, "no file access")
+  c.dispatch({ type: "back" })
+  assert.equal(c.state.step, "options")
+  assert.deepEqual(c.state.files, ["/a"])
+})
+
+test("a catalog that fails late does not hide a running teleport", async () => {
+  let failCatalog
+  let finish
+  const host = {
+    catalog: () => new Promise((_, reject) => (failCatalog = reject)),
+    plan: async () => planFromCore(corePlan),
+    run: () => new Promise((resolve) => (finish = resolve)),
+  }
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode, files: ["/tmp/a"] } })
+  const loading = c.load()
+  await c.plan()
+  c.dispatch({ type: "acknowledge", value: true })
+  c.dispatch({ type: "acknowledge-relay-plaintext", value: true })
+  const running = c.confirm()
+  assert.equal(c.state.step, "running")
+  failCatalog(new Error("catalog down"))
+  await loading
+  assert.equal(c.state.step, "running")
+  finish(runReportFromCore({ app_id: "vscode" }))
+  await running
+  assert.equal(c.state.step, "done")
+})
+
+test("back from a failed catalog loads it again", async () => {
+  let tries = 0
+  const host = {
+    catalog: async () => {
+      if (++tries === 1) throw new Error("no apps")
+      return [vscode]
+    },
+  }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  assert.equal(c.state.step, "error")
+  c.dispatch({ type: "back" })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(tries, 2)
+  assert.equal(c.state.step, "pick")
+})
+
 test("a Keyvault requires_cua_app refusal becomes the Install Cua prompt", async () => {
   // Every shape the refusal reaches a client in: the SDK error text, the
   // teleport_app tool result, and the Keyvault's own RequiresCuaApp record.
@@ -324,6 +531,134 @@ test("the rendered picker escapes names and disables unsupported apps", () => {
   assert.match(html, /data-id="x"[^>]*disabled/)
 })
 
+// -- <cua-teleport-picker> ---------------------------------------------------
+
+/** Just enough DOM to run the element: its shadow root records the markup and
+ * delivers events to the listeners the element registered. */
+class FakeElement extends EventTarget {
+  isConnected = false
+  shadowRoot = null
+  attributes = {}
+  getAttribute(name) {
+    return this.attributes[name] ?? null
+  }
+  attachShadow() {
+    const listeners = {}
+    this.shadowRoot = {
+      innerHTML: "",
+      activeElement: null,
+      querySelector: () => null,
+      addEventListener: (type, fn) => (listeners[type] = fn),
+      fire: (type, target) => listeners[type]({ target }),
+    }
+    return this.shadowRoot
+  }
+}
+
+/** The control rendered with this `data-act`, as { checked, disabled }, or null. */
+function control(el, act) {
+  const tag = el.shadowRoot.innerHTML.match(new RegExp(`<(?:input|button)[^>]*data-act="${act}"[^>]*>`))?.[0]
+  return tag ? { checked: / checked/.test(tag), disabled: / disabled/.test(tag) } : null
+}
+
+/** Uses a rendered, enabled control the way a person would. */
+function press(el, act, checked) {
+  const found = control(el, act)
+  assert.ok(found, `${act} is rendered`)
+  if (found.disabled) return
+  const target = { dataset: { act }, checked, closest: (sel) => (sel === "[data-act]" ? target : null) }
+  el.shadowRoot.fire(checked === undefined ? "click" : "change", target)
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+/** The picker element, opened on the consent screen for `plan`. */
+async function pickerAtConsent(t, plan, spaceName = "Dev") {
+  const before = globalThis.HTMLElement
+  globalThis.HTMLElement = FakeElement
+  t.after(() => {
+    if (before === undefined) delete globalThis.HTMLElement
+    else globalThis.HTMLElement = before
+  })
+  const defined = new Map()
+  defineTeleportElements({ get: (name) => defined.get(name), define: (name, cls) => defined.set(name, cls) })
+  const runs = []
+  const el = new (defined.get("cua-teleport-picker"))()
+  el.attributes["space-name"] = spaceName
+  el.preselect = { entry: vscode }
+  el.host = {
+    catalog: async () => catalog,
+    plan: async () => planFromCore({ ...corePlan, ...plan }),
+    run: async (_plan, consent) => {
+      runs.push(consent)
+      return { appId: "vscode", installed: ["vscode"], sent: [], imported: [], skipped: [], launched: true }
+    },
+  }
+  el.isConnected = true
+  el.connectedCallback()
+  await settle()
+  press(el, "plan")
+  await settle()
+  assert.equal(el.controller.state.step, "consent")
+  return { el, runs }
+}
+
+test("the picker element asks before sending through a relay that is not end-to-end encrypted", async (t) => {
+  const { el, runs } = await pickerAtConsent(t, { relay_unsealed: true }, "<b>Old</b>")
+  assert.match(el.shadowRoot.innerHTML, /&lt;b&gt;Old&lt;\/b&gt; is too old for end-to-end encryption/)
+  assert.ok(!el.shadowRoot.innerHTML.includes("<b>Old"))
+  assert.deepEqual(control(el, "ack-relay"), { checked: false, disabled: false })
+  assert.equal(control(el, "ack"), null)
+
+  // Unchecked: the button is disabled, and confirming anyway sends nothing.
+  assert.equal(control(el, "confirm").disabled, true)
+  await el.controller.confirm()
+  assert.equal(el.controller.state.step, "consent")
+  assert.deepEqual(runs, [])
+
+  // Unchecking takes the consent back.
+  press(el, "ack-relay", true)
+  assert.equal(control(el, "ack-relay").checked, true)
+  assert.equal(control(el, "confirm").disabled, false)
+  press(el, "ack-relay", false)
+  assert.equal(control(el, "ack-relay").checked, false)
+  assert.equal(control(el, "confirm").disabled, true)
+
+  press(el, "ack-relay", true)
+  press(el, "confirm")
+  await settle()
+  assert.equal(el.controller.state.step, "done")
+  assert.deepEqual(runs, [
+    { approved: true, acknowledgeSensitive: false, saveToKeyvault: false, acknowledgeRelayPlaintext: true },
+  ])
+})
+
+test("the picker element needs each acknowledgement on its own when a plan has both", async (t) => {
+  const { el, runs } = await pickerAtConsent(t, { relay_unsealed: true, sensitive: true })
+  press(el, "ack", true)
+  assert.equal(control(el, "ack-relay").checked, false)
+  assert.equal(control(el, "confirm").disabled, true)
+  press(el, "ack-relay", true)
+  press(el, "ack", false)
+  assert.equal(control(el, "confirm").disabled, true)
+  press(el, "ack", true)
+  press(el, "confirm")
+  await settle()
+  assert.equal(el.controller.state.step, "done")
+  assert.equal(runs[0].acknowledgeSensitive, true)
+  assert.equal(runs[0].acknowledgeRelayPlaintext, true)
+})
+
+test("the picker element shows no relay warning for a sealed connection", async (t) => {
+  const { el, runs } = await pickerAtConsent(t, { relay_unsealed: false })
+  assert.equal(control(el, "ack-relay"), null)
+  assert.doesNotMatch(el.shadowRoot.innerHTML, /end-to-end encryption/)
+  press(el, "confirm")
+  await settle()
+  assert.equal(el.controller.state.step, "done")
+  assert.equal(runs[0].acknowledgeRelayPlaintext, false)
+})
+
 // -- the one drop zone -------------------------------------------------------
 
 import {
@@ -338,7 +673,6 @@ import {
 } from "../dist/teleport/index.js"
 
 test("the drop zone is one caption and two actions", () => {
-  assert.equal(DROP_ZONE_CAPTION, "Drop a file or window")
   const html = renderTeleportDropZone({})
   assert.equal((html.match(/<p class="caption">/g) ?? []).length, 1)
   assert.ok(html.includes(DROP_ZONE_CAPTION))

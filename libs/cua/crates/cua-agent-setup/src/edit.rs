@@ -114,6 +114,14 @@ pub fn to_value(fields: &Fields) -> Value {
     Value::Object(fields.iter().cloned().collect())
 }
 
+/// What to write for an entry.
+enum Entry<'a> {
+    /// Fields, in this order.
+    Fields(&'a Fields),
+    /// Any other value (`false`, a string, ...).
+    Other(&'a Value),
+}
+
 /// Sets entry `name` under `path` to `fields` (creating the parents), and
 /// returns the new text. Every other entry, comment and blank line stays.
 pub fn upsert(
@@ -124,15 +132,48 @@ pub fn upsert(
     name: &str,
     fields: &Fields,
 ) -> Result<String> {
-    let value = &to_value(fields);
+    write(format, file, text, path, name, &Entry::Fields(fields))
+}
+
+/// [`upsert`] of a value [`get`] returned: a person's own entry is put back
+/// as it was, whatever they had written there.
+pub fn restore(
+    format: Format,
+    file: &Path,
+    text: &str,
+    path: &[&str],
+    name: &str,
+    value: &Value,
+) -> Result<String> {
+    match value {
+        Value::Object(o) => {
+            let fields = o.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            upsert(format, file, text, path, name, &fields)
+        }
+        other => write(format, file, text, path, name, &Entry::Other(other)),
+    }
+}
+
+fn write(
+    format: Format,
+    file: &Path,
+    text: &str,
+    path: &[&str],
+    name: &str,
+    entry: &Entry,
+) -> Result<String> {
+    let value = &match entry {
+        Entry::Fields(fields) => to_value(fields),
+        Entry::Other(v) => (*v).clone(),
+    };
     let out = match format {
         Format::Json => {
             let root = parse_json(file, text)?;
             let obj = json_container(file, &root, path, true)?.expect("created");
             match obj.get(name) {
-                Some(p) => p.set_value(fields_to_cst(fields)),
+                Some(p) => p.set_value(entry_to_cst(entry)),
                 None => {
-                    obj.append(name, fields_to_cst(fields));
+                    obj.append(name, entry_to_cst(entry));
                 }
             }
             let mut s = root.to_string();
@@ -144,19 +185,27 @@ pub fn upsert(
         Format::Toml => {
             let mut doc = parse_toml(file, text)?;
             let t = toml_container_mut(file, &mut doc, path)?;
-            t.insert(name, fields_to_toml(fields));
+            let mut new = entry_to_toml(entry);
+            if let (Some(old), Some(new)) =
+                (t.get(name).and_then(|i| i.as_table()), new.as_table_mut())
+            {
+                // Its place, and the comments around its header.
+                *new.decor_mut() = old.decor().clone();
+                new.set_position(old.position());
+            }
+            t.insert(name, new);
             doc.to_string()
         }
         Format::Yaml => {
             let mut root = parse_yaml(file, text)?;
             yaml_container_mut(file, &mut root, path)?.insert(name.to_string(), value.clone());
-            match yaml_splice_upsert(text, path, name, fields)
+            match yaml_splice_upsert(text, path, name, entry)
                 .filter(|out| parse_yaml(file, out).is_ok_and(|got| got == root))
             {
                 Some(out) => out,
                 None => {
                     refuse_yaml_comments(file, text)?;
-                    dump_yaml(file, &root, fields, path, name)?
+                    yaml_rewrite(file, text, path, name, Some(entry))?
                 }
             }
         }
@@ -165,7 +214,7 @@ pub fn upsert(
     let back = get(format, file, &out, path, name)?;
     if back.as_ref() != Some(value) {
         return Err(Error::Internal(format!(
-            "edit of {} did not round-trip (got {back:?})",
+            "edit of {} did not round-trip",
             file.display()
         )));
     }
@@ -195,12 +244,14 @@ pub fn remove(
         }
         Format::Toml => {
             let mut doc = parse_toml(file, text)?;
-            if toml_container_ref(file, &doc, path)?.is_none() {
+            if toml_container_ref(file, &doc, path)?.is_none_or(|t| !t.contains_key(name)) {
                 return Ok(None);
             }
+            let above = toml_comments_above(&doc, path, name);
             let t = toml_container_mut(file, &mut doc, path)?;
-            if t.remove(name).is_none() {
-                return Ok(None);
+            t.remove(name);
+            if let Some(above) = above {
+                toml_put_back(file, &mut doc, path, above)?;
             }
             Ok(Some(doc.to_string()))
         }
@@ -217,7 +268,7 @@ pub fn remove(
                 return Ok(Some(out));
             }
             refuse_yaml_comments(file, text)?;
-            Ok(Some(dump_yaml(file, &root, &[], path, name)?))
+            Ok(Some(yaml_rewrite(file, text, path, name, None)?))
         }
     }
 }
@@ -259,10 +310,9 @@ type JsonMap = serde_json::Map<String, Value>;
 /// YAML goes through serde, which drops comments: refuse rather than lose
 /// them (the caller prints the snippet to add by hand).
 fn refuse_yaml_comments(file: &Path, text: &str) -> Result<()> {
-    let commented = text.lines().any(|l| {
-        let t = l.trim_start();
-        t.starts_with('#') || l.contains(" #")
-    });
+    let commented = text
+        .lines()
+        .any(|l| l.trim_start().starts_with('#') || l.contains(" #") || l.contains("\t#"));
     if commented {
         return Err(Error::Malformed {
             path: file.to_path_buf(),
@@ -335,39 +385,47 @@ fn yaml_container_mut<'a>(
     Ok(m)
 }
 
-/// Serializes, writing the edited entry's fields in `fields` order.
-fn dump_yaml(
+/// The whole document written out again with `name` under `path` set to
+/// `entry`, or removed. It is edited as YAML, not as the JSON the rest of
+/// this file compares: tags, keys that are not strings and the key order
+/// have no JSON form, and are the person's to keep.
+fn yaml_rewrite(
     file: &Path,
-    root: &JsonMap,
-    fields: &[(String, Value)],
+    text: &str,
     path: &[&str],
     name: &str,
+    entry: Option<&Entry>,
 ) -> Result<String> {
-    // serde_json maps are sorted; rebuild as an ordered YAML mapping so the
-    // entry reads naturally (`type`, `name`, `cmd`, `args`, ...).
-    fn to_yaml(v: &Value) -> serde_yaml_ng::Value {
-        serde_yaml_ng::to_value(v).unwrap_or(serde_yaml_ng::Value::Null)
+    use serde_yaml_ng::{Mapping, Value as Yaml};
+    let bad = |e: serde_yaml_ng::Error| malformed(file, Format::Yaml, e);
+    let mut root: Yaml = serde_yaml_ng::from_str(text).map_err(bad)?;
+    fn mapping(v: &mut Yaml) -> Result<&mut Mapping> {
+        if v.is_null() {
+            *v = Yaml::Mapping(Mapping::new());
+        }
+        v.as_mapping_mut()
+            .ok_or_else(|| Error::Internal("yaml path vanished".into()))
     }
-    let mut y = to_yaml(&Value::Object(root.clone()));
-    if !fields.is_empty() {
-        let mut cur = &mut y;
-        for seg in path {
-            cur = cur
-                .get_mut(*seg)
-                .ok_or_else(|| Error::Internal("yaml path vanished".into()))?;
-        }
-        let mut ordered = serde_yaml_ng::Mapping::new();
-        for (k, v) in fields {
-            ordered.insert(serde_yaml_ng::Value::from(k.as_str()), to_yaml(v));
-        }
-        if let Some(m) = cur.as_mapping_mut() {
-            m.insert(
-                serde_yaml_ng::Value::from(name),
-                serde_yaml_ng::Value::Mapping(ordered),
-            );
-        }
+    let mut map = mapping(&mut root)?;
+    for seg in path {
+        map = mapping(map.entry(Yaml::from(*seg)).or_insert(Yaml::Null))?;
     }
-    serde_yaml_ng::to_string(&y).map_err(|e| malformed(file, Format::Yaml, e))
+    let value = match entry {
+        Some(Entry::Fields(fields)) => {
+            let mut ordered = Mapping::new();
+            for (k, v) in fields.iter() {
+                ordered.insert(k.as_str().into(), serde_yaml_ng::to_value(v).map_err(bad)?);
+            }
+            Some(Yaml::Mapping(ordered))
+        }
+        Some(Entry::Other(v)) => Some(serde_yaml_ng::to_value(v).map_err(bad)?),
+        None => None,
+    };
+    match value {
+        Some(value) => map.insert(name.into(), value),
+        None => map.shift_remove(name),
+    };
+    serde_yaml_ng::to_string(&root).map_err(bad)
 }
 
 // ------------------------------------------------------------- YAML splice
@@ -476,40 +534,46 @@ fn yaml_find_entry(
     Some((ind, Some((start, last + 1))))
 }
 
-/// `name:` and its fields at `ind` spaces, block style.
-fn yaml_render_entry(name: &str, fields: &Fields, ind: usize, eol: &str) -> Option<String> {
+/// `name:` and its fields (or other value) at `ind` spaces, block style.
+fn yaml_render_entry(name: &str, entry: &Entry, ind: usize, eol: &str) -> Option<String> {
+    let fields = match entry {
+        Entry::Fields(fields) => fields,
+        Entry::Other(v) => return yaml_render_field(name, v, ind, eol),
+    };
     yaml_plain_key(&format!("{name}:"))?;
-    let pad = " ".repeat(ind);
-    let mut out = format!("{pad}{name}:{eol}");
-    for (k, v) in fields {
-        yaml_plain_key(&format!("{k}:"))?;
-        let nested = match v {
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(o) => !o.is_empty(),
-            _ => false,
-        };
-        let y = serde_yaml_ng::to_string(v).ok()?;
-        if nested {
-            out.push_str(&format!("{pad}  {k}:{eol}"));
-            for l in y.lines() {
-                out.push_str(&format!("{pad}    {l}{eol}"));
-            }
-        } else {
-            let y = y.trim_end();
-            if y.contains('\n') {
-                return None;
-            }
-            out.push_str(&format!("{pad}  {k}: {y}{eol}"));
-        }
+    let mut out = format!("{}{name}:{eol}", " ".repeat(ind));
+    for (k, v) in fields.iter() {
+        out.push_str(&yaml_render_field(k, v, ind + 2, eol)?);
     }
     Some(out)
+}
+
+/// `k: v` at `ind` spaces.
+fn yaml_render_field(k: &str, v: &Value, ind: usize, eol: &str) -> Option<String> {
+    yaml_plain_key(&format!("{k}:"))?;
+    let pad = " ".repeat(ind);
+    let nested = match v {
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    };
+    let y = serde_yaml_ng::to_string(v).ok()?;
+    if nested {
+        let mut out = format!("{pad}{k}:{eol}");
+        for l in y.lines() {
+            out.push_str(&format!("{pad}  {l}{eol}"));
+        }
+        return Some(out);
+    }
+    let y = y.trim_end();
+    (!y.contains('\n')).then(|| format!("{pad}{k}: {y}{eol}"))
 }
 
 fn yaml_eol(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
-fn yaml_splice_upsert(text: &str, path: &[&str], name: &str, fields: &Fields) -> Option<String> {
+fn yaml_splice_upsert(text: &str, path: &[&str], name: &str, entry: &Entry) -> Option<String> {
     let [key] = path else { return None };
     let eol = yaml_eol(text);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
@@ -521,12 +585,12 @@ fn yaml_splice_upsert(text: &str, path: &[&str], name: &str, fields: &Fields) ->
                 out.push_str(eol);
             }
             out.push_str(&format!("{key}:{eol}"));
-            out.push_str(&yaml_render_entry(name, fields, 2, eol)?);
+            out.push_str(&yaml_render_entry(name, entry, 2, eol)?);
         }
         Some((top, false)) => {
             lines[..top].iter().for_each(|l| out.push_str(l));
             out.push_str(&format!("{key}:{eol}"));
-            out.push_str(&yaml_render_entry(name, fields, 2, eol)?);
+            out.push_str(&yaml_render_entry(name, entry, 2, eol)?);
             lines[top + 1..].iter().for_each(|l| out.push_str(l));
         }
         Some((top, true)) => {
@@ -547,7 +611,7 @@ fn yaml_splice_upsert(text: &str, path: &[&str], name: &str, fields: &Fields) ->
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push_str(eol);
             }
-            out.push_str(&yaml_render_entry(name, fields, ind, eol)?);
+            out.push_str(&yaml_render_entry(name, entry, ind, eol)?);
             lines[to..].iter().for_each(|l| out.push_str(l));
         }
     }
@@ -648,8 +712,13 @@ fn json_container(
     Ok(Some(obj))
 }
 
-fn fields_to_cst(fields: &Fields) -> CstInputValue {
-    CstInputValue::Object(fields.iter().map(|(k, v)| (k.clone(), to_cst(v))).collect())
+fn entry_to_cst(entry: &Entry) -> CstInputValue {
+    match entry {
+        Entry::Fields(fields) => {
+            CstInputValue::Object(fields.iter().map(|(k, v)| (k.clone(), to_cst(v))).collect())
+        }
+        Entry::Other(v) => to_cst(v),
+    }
 }
 
 fn to_cst(v: &Value) -> CstInputValue {
@@ -669,7 +738,25 @@ fn to_cst(v: &Value) -> CstInputValue {
 
 fn parse_toml(file: &Path, text: &str) -> Result<toml_edit::DocumentMut> {
     text.parse::<toml_edit::DocumentMut>()
-        .map_err(|e| malformed(file, Format::Toml, e.to_string().trim()))
+        .map_err(|e| malformed(file, Format::Toml, toml_error(text, &e)))
+}
+
+/// What is wrong in `text` and where, without the line itself: these files
+/// hold API keys, and the error's own text quotes the line.
+pub(crate) fn toml_error(text: &str, e: &toml_edit::TomlError) -> String {
+    let what = e.message().trim().replace('\n', ", ");
+    let Some(before) = e.span().and_then(|s| text.get(..s.start)) else {
+        return what;
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    format!("{what} at line {line}, column {column}")
 }
 
 fn toml_container_ref<'a>(
@@ -713,11 +800,111 @@ fn toml_container_mut<'a>(
     Ok(t)
 }
 
-/// The entry becomes a `[table]`; nested objects become inline tables
+/// The comments above an entry, and what comes after it in the file.
+struct Above {
+    text: String,
+    /// The next key of the same table, when the entry is a line of it.
+    next_key: Option<String>,
+    /// The table the entry is, or is a line of.
+    position: Option<isize>,
+}
+
+/// The comments above entry `name`. toml_edit keeps them with the entry, but
+/// they are the person's: often a neighbour they switched off.
+fn toml_comments_above(doc: &toml_edit::DocumentMut, path: &[&str], name: &str) -> Option<Above> {
+    let container = path.iter().try_fold(doc.as_table(), |t, seg| {
+        t.get(seg).and_then(|i| i.as_table())
+    })?;
+    let (key, item) = container.get_key_value(name)?;
+    let (decor, next_key, position) = match item.as_table() {
+        Some(t) => (t.decor(), None, t.position()),
+        None => {
+            let next = container
+                .iter()
+                .skip_while(|(k, _)| *k != name)
+                .skip(1)
+                .find(|(_, i)| i.is_value())
+                .map(|(k, _)| k.to_string());
+            (key.leaf_decor(), next, container.position())
+        }
+    };
+    let text = decor.prefix()?.as_str()?;
+    text.contains('#').then(|| Above {
+        text: text.to_string(),
+        next_key,
+        position,
+    })
+}
+
+/// Puts `above` back over what follows the removed entry, or at the end of
+/// the file.
+fn toml_put_back(
+    file: &Path,
+    doc: &mut toml_edit::DocumentMut,
+    path: &[&str],
+    above: Above,
+) -> Result<()> {
+    fn put(text: &str, decor: &mut toml_edit::Decor) {
+        let old = decor.prefix().and_then(|p| p.as_str()).unwrap_or_default();
+        // One blank line between them, not two.
+        let old = match text.ends_with("\n\n") {
+            true => old.strip_prefix('\n').unwrap_or(old),
+            false => old,
+        };
+        let joined = format!("{text}{old}");
+        decor.set_prefix(joined);
+    }
+    /// Every table written with a header of its own.
+    fn each(t: &mut toml_edit::Table, f: &mut dyn FnMut(&mut toml_edit::Table)) {
+        for (_, item) in t.iter_mut() {
+            let nested: Vec<&mut toml_edit::Table> = match item {
+                toml_edit::Item::Table(t) => vec![t],
+                toml_edit::Item::ArrayOfTables(a) => a.iter_mut().collect(),
+                _ => continue,
+            };
+            for t in nested {
+                if !t.is_implicit() && !t.is_dotted() {
+                    f(t);
+                }
+                each(t, f);
+            }
+        }
+    }
+    if let Some(next) = &above.next_key {
+        if let Some(mut key) = toml_container_mut(file, doc, path)?.key_mut(next) {
+            put(&above.text, key.leaf_decor_mut());
+        }
+        return Ok(());
+    }
+    let mut next: Option<isize> = None;
+    each(doc.as_table_mut(), &mut |t| {
+        if let Some(p) = t.position().filter(|p| Some(*p) > above.position) {
+            next = Some(next.map_or(p, |n| n.min(p)));
+        }
+    });
+    if next.is_some() {
+        each(doc.as_table_mut(), &mut |t| {
+            if t.position() == next {
+                put(&above.text, t.decor_mut());
+            }
+        });
+    } else {
+        let trailing = doc.trailing().as_str().unwrap_or_default();
+        let joined = format!("{}{trailing}", above.text);
+        doc.set_trailing(joined);
+    }
+    Ok(())
+}
+
+/// Fields become a `[table]`; nested objects become inline tables
 /// (`env = { K = "v" }`, the style Codex documents).
-fn fields_to_toml(fields: &Fields) -> toml_edit::Item {
+fn entry_to_toml(entry: &Entry) -> toml_edit::Item {
+    let fields = match entry {
+        Entry::Fields(fields) => fields,
+        Entry::Other(v) => return toml_edit::Item::Value(json_to_toml_value(v)),
+    };
     let mut t = toml_edit::Table::new();
-    for (k, v) in fields {
+    for (k, v) in fields.iter() {
         t.insert(k, toml_edit::Item::Value(json_to_toml_value(v)));
     }
     toml_edit::Item::Table(t)
@@ -893,6 +1080,28 @@ mod tests {
         assert_eq!(order, ["a", "cua", "z"]);
     }
 
+    /// The files hold API keys: an error says where, never what is there.
+    #[test]
+    fn a_parse_error_never_quotes_the_file() {
+        for (format, text) in [
+            (Format::Toml, "model = \"x\"\n[env]\nKEY = \"sk-secret-1\n"),
+            (Format::Toml, "[env]\nKEY = sk-secret-1\n"),
+            (Format::Toml, "KEY = \"sk-secret-1\" \"\n"),
+            (Format::Json, "{\"KEY\": \"sk-secret-1\" \"}"),
+            (Format::Json, "{\"KEY\": sk-secret-1}"),
+            (Format::Yaml, "a:\n  KEY: \"sk-secret-1\n b: ]\n"),
+            (Format::Yaml, "KEY: sk-secret-1: x\n"),
+        ] {
+            let e = get(format, p(), text, &["env"], "KEY").unwrap_err();
+            let shown = format!("{e} {e:?}");
+            assert!(matches!(e, Error::Malformed { .. }), "{shown}");
+            assert!(!shown.contains("secret-1"), "{shown}");
+            if matches!(format, Format::Toml) {
+                assert!(shown.contains("line"), "{shown}");
+            }
+        }
+    }
+
     #[test]
     fn malformed_json_and_wrong_shapes_are_clear_errors() {
         let v: Fields = vec![];
@@ -986,6 +1195,62 @@ model = "x"
         assert_eq!(removed, text);
     }
 
+    /// A comment above our entry is the person's: often a neighbour they
+    /// switched off.
+    #[test]
+    fn toml_edits_keep_the_comments_above_the_entry() {
+        let note = "# [mcp_servers.off]\n# command = \"off\"\n\n";
+        let cua = "[mcp_servers.cua] # ours\ncommand = \"cua\"\n";
+        let next = "\n# fast\n[profiles.fast]\nmodel = \"x\"\n";
+        let last = "\n[mcp_servers.other]\ncommand = \"o\"\n";
+        let path = &["mcp_servers"];
+        let v = f(&[("command", json!("new"))]);
+
+        let text = format!("model = \"m\"\n\n{note}{cua}{next}{last}");
+        assert_eq!(
+            upsert(Format::Toml, p(), &text, path, "cua", &v).unwrap(),
+            text.replace("\"cua\"", "\"new\""),
+            "only the entry's own lines change"
+        );
+        let removed = |text: &str| {
+            remove(Format::Toml, p(), text, path, "cua")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            removed(&text),
+            format!("model = \"m\"\n\n{note}{}{last}", &next[1..])
+        );
+        // The last table: they end the file.
+        assert_eq!(
+            removed(&format!("model = \"m\"\n\n{note}{cua}")),
+            format!("model = \"m\"\n\n{note}")
+        );
+        // The same entry as a line of `[mcp_servers]`.
+        let line = "[mcp_servers]\n# off = {}\ncua = { command = \"cua\" }\n";
+        assert_eq!(
+            removed(&format!("{line}b = {{}}\n")),
+            "[mcp_servers]\n# off = {}\nb = {}\n"
+        );
+        assert_eq!(
+            removed(&format!("{line}{next}")),
+            format!("[mcp_servers]\n# off = {{}}\n{next}")
+        );
+    }
+
+    #[test]
+    fn jsonc_and_yaml_edits_keep_the_comments_above_the_entry() {
+        let v = f(&[("command", json!("new"))]);
+        let jsonc = "{\n  \"s\": {\n    // \"off\": {},\n    \"cua\": {\"command\": \"cua\"},\n    \"b\": {}\n  }\n}\n";
+        let yaml = "s:\n  # off: {}\n  cua:\n    command: cua\n  b:\n    command: b\n";
+        for (format, text) in [(Format::Json, jsonc), (Format::Yaml, yaml)] {
+            let out = upsert(format, p(), text, &["s"], "cua", &v).unwrap();
+            assert!(out.contains("off"), "{out}");
+            let out = remove(format, p(), text, &["s"], "cua").unwrap().unwrap();
+            assert!(out.contains("off"), "{out}");
+        }
+    }
+
     #[test]
     fn yaml_edits_keep_comments_and_other_entries() {
         let text = "GOOSE_PROVIDER: anthropic\nextensions:\n  developer:\n    enabled: true\n    type: builtin\n";
@@ -1063,6 +1328,62 @@ model = "x"
         )
         .unwrap_err();
         assert!(e.to_string().contains("not a mapping"), "{e}");
+    }
+
+    #[test]
+    fn yaml_rewrites_keep_what_json_cannot_say() {
+        let v = f(&[("command", json!("cua")), ("args", json!(["mcp"]))]);
+        let key: &[&str] = &["mcp_servers"];
+        let text = "zeta: !secret token\nports:\n  8080: web\n  true: on\nlimit: .inf\nmcp_servers: {other: {command: o}}\nalpha: 1\n";
+        let out = upsert(Format::Yaml, p(), text, key, "cua", &v).unwrap();
+        let removed = remove(Format::Yaml, p(), &out, key, "cua")
+            .unwrap()
+            .unwrap();
+        let flow = "mcp_servers: {other: {command: o}, cua: {command: x}}\n";
+        let flow = text.replace("mcp_servers: {other: {command: o}}\n", flow);
+        let from_flow = remove(Format::Yaml, p(), &flow, key, "cua")
+            .unwrap()
+            .unwrap();
+        let yaml = |t: &str| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(t).unwrap();
+        for got in [&removed, &from_flow] {
+            assert_eq!(yaml(got), yaml(text), "{got}");
+            assert!(got.starts_with("zeta: !secret token\n"), "{got}");
+        }
+    }
+
+    #[test]
+    fn yaml_comments_after_a_tab_are_not_dropped() {
+        let v = f(&[("command", json!("cua"))]);
+        let text = "mcp_servers: {other: {command: o}}\t# mine\n";
+        let e = upsert(Format::Yaml, p(), text, &["mcp_servers"], "cua", &v).unwrap_err();
+        assert!(e.to_string().contains("comments"), "{e}");
+    }
+
+    #[test]
+    fn any_value_a_person_had_is_restored() {
+        for (format, text, values) in [
+            (
+                Format::Json,
+                "{\"s\": {\"cua\": {\"command\": \"x\"}}}",
+                vec![json!(false), json!("off"), json!(null), json!([1, "a"])],
+            ),
+            (
+                Format::Toml,
+                "[s.cua]\ncommand = \"x\"\n",
+                vec![json!(false), json!("off"), json!([1, "a"])],
+            ),
+            (
+                Format::Yaml,
+                "# mine\ns:\n  cua:\n    command: x\n",
+                vec![json!(false), json!("off"), json!(null), json!([1, "a"])],
+            ),
+        ] {
+            for v in values {
+                let out = restore(format, p(), text, &["s"], "cua", &v).unwrap();
+                let got = get(format, p(), &out, &["s"], "cua").unwrap();
+                assert_eq!(got, Some(v), "{out}");
+            }
+        }
     }
 
     #[test]

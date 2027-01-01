@@ -27,7 +27,6 @@ def test_workflow_never_checks_out_pull_request_code_and_pins_actions():
     assert checkout['uses'].split('@')[1].split()[0].isalnum() and len(checkout['uses'].split('@')[1].split()[0]) == 40
     assert 'ref' not in checkout['with']
     assert PIN['jobs']['spacesd-published']['name'] == 'cua-spacesd pin is published'
-    assert 'ci-release-spacesd-pin.yml' == recheck.PIN_WORKFLOW
 
 
 def run(id, sha, conclusion='failure', created='2026-11-18T14:27:00Z', status='completed', branch='release-please--branches--main'):

@@ -16,11 +16,12 @@
 //! someone else's terminal unprivileged is exactly what the kernel is designed
 //! to prevent.
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// `pidfd_open(2)` — a handle to `pid` usable with `pidfd_getfd`.
-fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+pub(crate) fn pidfd_open(pid: u32) -> Option<OwnedFd> {
     // SAFETY: thin syscall wrapper; returns a fresh fd or -1 on error.
     let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     (ret >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ret as i32) })
@@ -42,39 +43,79 @@ fn pts_number(fd: i32) -> Option<u32> {
     (ret == 0).then_some(n as u32)
 }
 
-/// Inject `text` into the terminal whose slave is `/dev/pts/<target_ptn>` by
-/// borrowing the master fd held by `emulator_pid`. Returns `Ok(true)` once the
-/// bytes are written, or `Ok(false)` if the master could not be borrowed
-/// (unsupported kernel, denied by ptrace policy, or no matching master found)
-/// so the caller can fall back to another path.
-pub fn inject_via_master(emulator_pid: u32, target_ptn: u32, text: &str) -> anyhow::Result<bool> {
+/// Our own duplicates of the pty masters `emulator_pid` holds, by pts index.
+/// Empty when they cannot be borrowed (unsupported kernel, denied by ptrace
+/// policy), so the caller can fall back to another path.
+fn borrow_masters(emulator_pid: u32) -> HashMap<u32, OwnedFd> {
     let Some(pidfd) = pidfd_open(emulator_pid) else {
+        return HashMap::new();
+    };
+    std::fs::read_dir(format!("/proc/{emulator_pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let remote_fd = entry.file_name().to_str()?.parse().ok()?;
+            let local = pidfd_getfd(&pidfd, remote_fd)?;
+            Some((pts_number(local.as_raw_fd())?, local))
+        })
+        .collect()
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv = String::from_utf8_lossy(&cmdline);
+    let program = argv.split('\0').next().unwrap_or("").trim();
+    if program.is_empty() {
+        return crate::proc_fs::live_process_name(pid);
+    }
+    let name = std::path::Path::new(program).file_name();
+    Some(name.map_or_else(
+        || program.into(),
+        |name| name.to_string_lossy().into_owned(),
+    ))
+}
+
+pub(crate) fn is_terminal_process(pid: u32) -> bool {
+    process_name(pid).is_some_and(|name| crate::terminal::is_terminal_process_name(&name))
+}
+
+/// The pty of every process below a terminal, oldest process first.
+fn descendant_ptys(pid: u32) -> Vec<u32> {
+    let mut children: Vec<(u64, u32)> = crate::toolkit::process_tree(pid)
+        .into_iter()
+        .filter(|&child| child != pid)
+        .filter_map(|child| Some((crate::proc_fs::process_instance_id(child)?, child)))
+        .collect();
+    children.sort_unstable();
+    let pty = |(_, child)| {
+        let stdin = std::fs::read_link(format!("/proc/{child}/fd/0")).ok()?;
+        let number = stdin.strip_prefix("/dev/pts").ok()?;
+        number.to_str()?.parse().ok()
+    };
+    children.into_iter().filter_map(pty).collect()
+}
+
+/// Type into a terminal window without touching X focus: write to the master
+/// of the window's pty, which feeds the shell's input queue. `Ok(false)` when
+/// the target isn't a terminal reachable this way, or its pty is not certain,
+/// so that the caller falls back to keys for the window itself.
+pub(crate) fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::Result<bool> {
+    if !is_terminal_process(pid) {
+        return Ok(false);
+    }
+    let mut masters = borrow_masters(pid);
+    let mut ptys = descendant_ptys(pid);
+    // `sudo` or `script` opens a pty of its own, which no window shows.
+    ptys.retain(|pty| masters.contains_key(pty));
+    let windows = crate::x11::list_windows(Some(pid));
+    let windows: Vec<u64> = windows.iter().map(|window| window.xid).collect();
+    let Some(master) =
+        crate::terminal::window_pty(&windows, xid, &ptys).and_then(|pty| masters.remove(&pty))
+    else {
         return Ok(false);
     };
-
-    let entries = match std::fs::read_dir(format!("/proc/{emulator_pid}/fd")) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(false),
-    };
-
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Ok(remote_fd) = name.parse::<i32>() else {
-            continue;
-        };
-        let Some(local) = pidfd_getfd(&pidfd, remote_fd) else {
-            continue;
-        };
-        if pts_number(local.as_raw_fd()) == Some(target_ptn) {
-            // `local` is our own dup of the emulator's master; writing to it
-            // feeds the slave's input queue. Handing it to File transfers
-            // ownership so only our dup is closed on drop.
-            let mut master = unsafe { std::fs::File::from_raw_fd(local.into_raw_fd()) };
-            master.write_all(text.as_bytes())?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let input = crate::terminal::pty_input(text);
+    std::fs::File::from(master).write_all(input.as_bytes())?;
+    Ok(true)
 }

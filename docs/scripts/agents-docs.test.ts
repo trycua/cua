@@ -3,6 +3,7 @@
 //
 //   pnpm exec tsx --test scripts/agents-docs.test.ts
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -29,13 +30,29 @@ test('the agents page names every harness the code supports', () => {
   assert.deepEqual(missing, [], 'harnesses missing from agents-in-a-space.mdx');
 });
 
+// No shipped code reads this variable; spelled in two halves so the guards
+// below do not match their own source.
+const CREDENTIALS_HOME_VAR = 'CUA_SPACES_AGENT_' + 'CREDENTIALS_HOME';
+
 test('no page says the daemon copies host credential files into a Space', () => {
   const src = readFileSync(path.join(repo, 'libs/cua/crates/cua-spaces/src/agents/mod.rs'), 'utf8');
   assert.match(src, /Host credential files are never copied/, 'the code still says so');
   const bad = walk(content).filter((f) =>
-    /copies your agent's credential|CUA_SPACES_AGENT_CREDENTIALS_HOME/.test(readFileSync(f, 'utf8'))
+    /copies your agent's credential/.test(readFileSync(f, 'utf8')) ||
+    readFileSync(f, 'utf8').includes(CREDENTIALS_HOME_VAR)
   );
   assert.deepEqual(bad.map((f) => path.relative(content, f)), []);
+});
+
+test('nothing sets the credential-copy variable no shipped code reads', () => {
+  let hits = '';
+  try {
+    hits = execFileSync('git', ['grep', '-l', '--fixed-strings', CREDENTIALS_HOME_VAR], { cwd: repo, encoding: 'utf8' });
+  } catch (e) {
+    // git grep exits 1 when nothing matches.
+    if ((e as { status?: number }).status !== 1) throw e;
+  }
+  assert.deepEqual(hits.split('\n').filter(Boolean), []);
 });
 
 test('the sample is CuaBots, never Grok Bot', () => {

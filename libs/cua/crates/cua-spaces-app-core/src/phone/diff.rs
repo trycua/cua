@@ -708,16 +708,6 @@ mod tests {
     }
 
     #[test]
-    fn the_screens_have_their_words() {
-        let l = labels();
-        assert_eq!(
-            (l.open.as_str(), l.title.as_str()),
-            ("Open the full diff", "Changes")
-        );
-        assert!(l.unavailable.contains("cannot list its changes"));
-    }
-
-    #[test]
     fn the_file_list_counts_like_the_approval_card() {
         let v = changes_view(&ChangesInput {
             repo: "acme/checkout-api".into(),

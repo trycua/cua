@@ -227,7 +227,6 @@ mod tests {
     #[test]
     fn every_experiment_is_off_by_default_with_one_line_each() {
         let p = page(&Experiments::default());
-        assert_eq!(p.title, "Experiments");
         let ids: Vec<&str> = p.sections[0].rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
             ids,

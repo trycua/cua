@@ -10,6 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ensureUnlocked } from "../../auth/lock";
 import { approvalsView, cacheLine, diffLabels, type PendingApproval } from "../../core/phone";
+import { firstMention, handleOf, memberNamed, runningAgentFor, runningAgents } from "../../data/thread/mentions";
 import type { AgentMember, SpaceSummary } from "../../data/types";
 import { useBackend, useSpaceList, useThread, useToolRows } from "../../state/backend";
 import { usePrefs } from "../../state/prefs";
@@ -21,6 +22,7 @@ import { now as clockNow } from "../../ui/clock";
 import { Text } from "../../ui/Text";
 import { StatusBadge, toneColor } from "../home/parts";
 import { StreamView } from "../stream/StreamView";
+import { useDesktopControl } from "../stream/useDesktopControl";
 import { AuthorLine, Bubble, ChildSpaceRow, DayLine, LiveRow, PendingRow, SubagentRow, SystemNote, UnreadLine } from "./bubbles";
 import { ExportCard, PlainApproval, ToolGroup, exportCardView } from "./cards";
 import { Composer, type Mentionable, type SendHow } from "./Composer";
@@ -70,7 +72,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const { list } = useSpaceList();
   const space: SpaceSummary | undefined = list?.spaces.find((s) => s.id === spaceId);
   const [streamOpen, setStreamOpen] = useState(!!initialStreamOpen);
-  const [controlled, setControlled] = useState(false);
+  const { controlled, toggle: toggleControl } = useDesktopControl(spaceId);
   const [members, setMembersOpen] = useState(false);
   const [replyTo, setReplyTo] = useState<{ seq: number; author: string; text: string } | null>(null);
   const tools = useToolRows(spaceId);
@@ -80,7 +82,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const listRef = useRef<FlashListRef<Row>>(null);
   const seen = useRef(0);
 
-  const nameOf = useCallback((handle: string) => thread.members.find((m) => m.name === handle)?.identity?.displayName ?? handle, [thread.members]);
+  const nameOf = useCallback((handle: string) => memberNamed(thread.members, handle)?.identity?.displayName ?? handle, [thread.members]);
   const rows = useMemo(
     () => buildRows({ items: thread.items, me: thread.me, live: thread.live, pending: thread.pending, tools, now: Date.now(), agentName: nameOf }),
     [thread.items, thread.me, thread.live, thread.pending, tools, nameOf],
@@ -144,7 +146,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const running = thread.live.length > 0 || thread.members.some((m) => m.status === "working");
   const mentionables: Mentionable[] = [
     ...thread.members.map<Mentionable>((m) => ({
-      handle: m.name,
+      handle: handleOf(m),
       name: m.identity?.displayName ?? m.name,
       kind: "agent",
       note: m.status === "asleep" ? "asleep" : m.status === "working" ? "working" : null,
@@ -156,31 +158,22 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const guest = thread.role === "guest" || space?.role === "viewer";
   const defaultTo = thread.members.length === 1 ? thread.members[0]! : null;
 
-  /** The agent that is working now (the one Steer interrupts). */
-  const runningAgent = thread.live[0]?.agent.replace(/^@/, "") ?? thread.members.find((m) => m.status === "working")?.name ?? null;
   const send = useCallback(
     async (text: string, how: SendHow = "send", withScreen = false) => {
       let t = text;
       // One agent in the room and no mention: the message is for it (an asleep agent wakes on it).
-      if (defaultTo && !/@[a-z0-9._-]+/i.test(t)) t = `@${defaultTo.name} ${t}`;
+      if (defaultTo && firstMention(t) === null) t = `@${handleOf(defaultTo)} ${t}`;
+      const repliesTo = replyTo ? (thread.entries.find((e) => e.seq === replyTo.seq)?.author.id ?? null) : null;
       await thread.post(t, {
         replyTo: replyTo?.seq ?? null,
         view: withScreen ? { kind: "desktop", app: null, title: null, windowId: null } : null,
         mode: how,
-        agent: how !== "send" ? runningAgent : null,
+        agent: how !== "send" ? runningAgentFor(t, thread.members, thread.live, repliesTo) : null,
       });
       setReplyTo(null);
       setTimeout(() => listRef.current?.scrollToEnd({ animated: !reduceMotion }), 60);
     },
-    [defaultTo, thread, replyTo, reduceMotion, runningAgent],
-  );
-
-  const toggleControl = useCallback(
-    async (on: boolean) => {
-      setControlled(on);
-      await backend.takeControl(spaceId, on).catch(() => setControlled(!on));
-    },
-    [backend, spaceId],
+    [defaultTo, thread, replyTo, reduceMotion],
   );
 
   const onScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -211,8 +204,12 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
         const view = exportCardView(item.entry.approval?.card ?? null);
         // An answer to an agent needs Face ID or the passcode if it is not recent: a taken phone cannot allow things.
         const answer = async (a: boolean, scope?: "once" | "space") => {
-          if (!(await ensureUnlocked("Answer your agent", usePrefs.getState().requireUnlock && !backend.capabilities.sample))) return;
-          return thread.answer(item.entry.seq, a, scope);
+          try {
+            if (!(await ensureUnlocked("Answer your agent", usePrefs.getState().requireUnlock && !backend.capabilities.sample))) return;
+            await thread.answer(item.entry.seq, a, scope);
+          } catch (e) {
+            Alert.alert("Could not send your answer", e instanceof Error ? e.message : String(e));
+          }
         };
         const approvals = item.answered
           ? null
@@ -485,7 +482,11 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
           onCancelReply={() => setReplyTo(null)}
           onSend={(t, how) => send(t, how)}
           onSendWithScreen={(t) => send(t, "send", true)}
-          onStop={() => backend.stopAgent(spaceId, thread.live[0]?.agent.replace(/^@/, "") ?? thread.members.find((m) => m.status === "working")?.name ?? "")}
+          onStop={() =>
+            void backend
+              .stopAgent(spaceId, runningAgents(thread.members, thread.live)[0] ?? "")
+              .catch((e: unknown) => Alert.alert("Could not stop the agent", e instanceof Error ? e.message : String(e)))
+          }
         />
       </View>
       <MembersSheet open={members} onClose={() => setMembersOpen(false)} space={space} members={thread.members} />

@@ -14,6 +14,15 @@
 //! [`REFRESH_AFTER`] is replaced in the background, so a CA the user adds
 //! or removes applies within minutes, and a change of `SSL_CERT_FILE` or
 //! `SSL_CERT_DIR` applies to the next call.
+//!
+//! These clients carry credentials (tokens, sign-in grants, the device
+//! session), so none of them follows a redirect: the 3xx is the answer.
+//! Following one would send the request's custom headers, and for a 307 or
+//! 308 its body, to wherever it points.
+//!
+//! Proxies come from the environment (`HTTPS_PROXY` and so on), except for a
+//! server on this computer ([`shared_for`]): plain HTTP is allowed there
+//! because it never leaves the computer.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -35,6 +44,13 @@ pub struct Shape {
     pub user_agent: Option<&'static str>,
 }
 
+/// One shared client: its shape, and whether it goes past any proxy.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    shape: Shape,
+    direct: bool,
+}
+
 type NativeInput = (Option<OsString>, Option<OsString>);
 
 fn native_input() -> NativeInput {
@@ -52,8 +68,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Clients {
-    entries: HashMap<Shape, Entry>,
-    refreshing: HashSet<Shape>,
+    entries: HashMap<Key, Entry>,
+    refreshing: HashSet<Key>,
 }
 
 static CLIENTS: Mutex<Option<Clients>> = Mutex::new(None);
@@ -64,14 +80,18 @@ pub fn builds() -> usize {
     BUILDS.load(Ordering::Relaxed)
 }
 
-fn build(shape: Shape) -> reqwest::Result<reqwest::Client> {
+fn build(Key { shape, direct }: Key) -> reqwest::Result<reqwest::Client> {
     crate::ensure_crypto_provider();
     BUILDS.fetch_add(1, Ordering::Relaxed);
     let mut b = reqwest::Client::builder()
         .connect_timeout(shape.connect_timeout)
-        .timeout(shape.timeout);
+        .timeout(shape.timeout)
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(ua) = shape.user_agent {
         b = b.user_agent(ua);
+    }
+    if direct {
+        b = b.no_proxy();
     }
     b.build()
 }
@@ -80,11 +100,11 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Clients>> {
     CLIENTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn refresh_in_background(shape: Shape) {
+fn refresh_in_background(key: Key) {
     {
         let mut guard = lock();
         let clients = guard.get_or_insert_with(Clients::default);
-        if !clients.refreshing.insert(shape) {
+        if !clients.refreshing.insert(key) {
             return;
         }
     }
@@ -92,14 +112,14 @@ fn refresh_in_background(shape: Shape) {
         .name("cua-http-roots".into())
         .spawn(move || {
             let input = native_input();
-            let next = build(shape);
+            let next = build(key);
             let mut guard = lock();
             let clients = guard.get_or_insert_with(Clients::default);
-            clients.refreshing.remove(&shape);
+            clients.refreshing.remove(&key);
             match next {
                 Ok(client) => {
                     clients.entries.insert(
-                        shape,
+                        key,
                         Entry {
                             at: Instant::now(),
                             input,
@@ -109,7 +129,7 @@ fn refresh_in_background(shape: Shape) {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "HTTPS client not rebuilt; keeping the current one");
-                    if let Some(entry) = clients.entries.get_mut(&shape) {
+                    if let Some(entry) = clients.entries.get_mut(&key) {
                         entry.at = Instant::now();
                     }
                 }
@@ -119,32 +139,39 @@ fn refresh_in_background(shape: Shape) {
         lock()
             .get_or_insert_with(Clients::default)
             .refreshing
-            .remove(&shape);
+            .remove(&key);
     }
 }
 
 /// The shared client of `shape` (a clone: same pool, same roots).
 pub fn shared(shape: Shape) -> reqwest::Result<reqwest::Client> {
+    client(Key {
+        shape,
+        direct: false,
+    })
+}
+
+fn client(key: Key) -> reqwest::Result<reqwest::Client> {
     let input = native_input();
     {
         let guard = lock();
-        if let Some(entry) = guard.as_ref().and_then(|c| c.entries.get(&shape))
+        if let Some(entry) = guard.as_ref().and_then(|c| c.entries.get(&key))
             && entry.input == input
         {
             let client = entry.client.clone();
             let stale = entry.at.elapsed() >= REFRESH_AFTER;
             drop(guard);
             if stale {
-                refresh_in_background(shape);
+                refresh_in_background(key);
             }
             return Ok(client);
         }
     }
     // First use, or the native input changed: build now (outside the lock;
     // a concurrent first use may build twice, and the last one stays).
-    let client = build(shape)?;
+    let client = build(key)?;
     lock().get_or_insert_with(Clients::default).entries.insert(
-        shape,
+        key,
         Entry {
             at: Instant::now(),
             input,
@@ -152,6 +179,30 @@ pub fn shared(shape: Shape) -> reqwest::Result<reqwest::Client> {
         },
     );
     Ok(client)
+}
+
+/// [`shared`] for async code: a first use reads the roots on a blocking
+/// thread, so it does not hold up a runtime worker.
+pub async fn shared_async(shape: Shape) -> crate::Result<reqwest::Client> {
+    client_async(Key {
+        shape,
+        direct: false,
+    })
+    .await
+}
+
+/// [`shared_async`] for requests to `url`: past any proxy when that is on
+/// this computer.
+pub(crate) async fn shared_for(shape: Shape, url: &str) -> crate::Result<reqwest::Client> {
+    let direct = url::Url::parse(url).is_ok_and(|u| crate::is_local(&u));
+    client_async(Key { shape, direct }).await
+}
+
+async fn client_async(key: Key) -> crate::Result<reqwest::Client> {
+    tokio::task::spawn_blocking(move || client(key))
+        .await
+        .map_err(crate::http_err)?
+        .map_err(crate::http_err)
 }
 
 #[cfg(test)]
@@ -183,10 +234,14 @@ mod tests {
             user_agent: Some("cua-auth-test-stale"),
             ..SHAPE
         };
+        let key = Key {
+            shape,
+            direct: false,
+        };
         shared(shape).unwrap();
         {
             let mut guard = lock();
-            let entry = guard.as_mut().unwrap().entries.get_mut(&shape).unwrap();
+            let entry = guard.as_mut().unwrap().entries.get_mut(&key).unwrap();
             entry.at = Instant::now() - REFRESH_AFTER - Duration::from_secs(1);
         }
         shared(shape).unwrap();
@@ -196,7 +251,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .entries
-                .get(&shape)
+                .get(&key)
                 .is_some_and(|e| e.at.elapsed() < REFRESH_AFTER);
             if fresh {
                 break;

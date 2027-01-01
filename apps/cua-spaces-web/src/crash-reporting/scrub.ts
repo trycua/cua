@@ -11,7 +11,7 @@
 
 const EMAIL = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const HOME_UNIX = /(?:\/Users|\/home)\/[^/\\\s"'`:;,)\]}]+/g;
-const HOME_WIN = /[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'`:;,)\]}]+/gi;
+const HOME_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'`:;,)\]}]+/gi;
 
 const REDACTED = "[redacted]";
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
@@ -81,6 +81,8 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T): T {
       values: e.exception.values.map((v) => ({
         ...v,
         value: "",
+        ...(typeof v.type === "string" ? { type: scrubString(v.type) } : {}),
+        ...(typeof v.module === "string" ? { module: scrubString(v.module) } : {}),
         ...(v.stacktrace?.frames ? { stacktrace: { ...v.stacktrace, frames: v.stacktrace.frames.map(scrubFrame) } } : {}),
       })),
     };

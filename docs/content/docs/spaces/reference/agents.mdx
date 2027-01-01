@@ -314,7 +314,7 @@ Only for a person, never for an agent: no MCP server lists or runs it. Signs Cla
 | Providers | all (cloud, local, direct, relay) |
 | Platforms | all (macos, windows, linux) |
 | Metering | free |
-| Approval | none: for a person only, never served over MCP; read-only, idempotent |
+| Approval | none: for a person only, never served over MCP; destructive |
 | Swift SDK | `spaces.callTool("agent_sign_in")` |
 | Rust | `Agents::sign_in` |
 
@@ -1092,7 +1092,6 @@ Signs in to a website in the Space's browser with a password the user saved in t
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `agent` | `string` | none | The persistent agent asking (shown to the user in the approval). |
-| `relay_plaintext_ack` | `boolean` | `false` | Sends the password over a relay connection that predates end-to-end sealing even though the relay could read it in transit. Default `false`: such a Space refuses the fill instead (S1). |
 | `request_id` | `string` | none | The request id a previous call returned. Present on the retry after the user approved; absent on the first call. |
 | `session` | `string` | none | cua-driver lifecycle session label of the browser tab to sign in. |
 | `space` | `string` | required | Space id or name. |
@@ -1113,6 +1112,7 @@ JSON. First call: `status: "pending"`, a `request_id`, `site` and `space`. Retry
 #### Notes
 
 - The password never reaches the caller: the Keyvault fills the form through the Space's cua-driver and returns only a masked username.
+- The password is always sealed to the Space's own key. A Space that cannot open a sealed sign-in is refused, and no argument overrides that.
 - Approval is required by default for every sign-in (one use per approval); only an unattended rule the user wrote skips it.
 
 ## Cua Volume

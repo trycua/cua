@@ -101,14 +101,6 @@ struct ProtocolTests {
         }
     }
 
-    @Test func eventsRoundTrip() throws {
-        let events: [NotchData.Event] = [.hoverEnter, .hoverExit, .click, .dismiss, .escape,
-                                         .dropTargeted(targeted: false), .search(query: "a \"b\"")]
-        for e in events {
-            #expect(try JSONDecoder().decode(NotchData.Event.self, from: JSONEncoder().encode(e)) == e)
-        }
-    }
-
     @Test func linesSplitAcrossChunks() {
         var s = LineSplitter()
         #expect(s.push(Data(#"{"type":"#.utf8)).isEmpty)

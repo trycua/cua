@@ -6,7 +6,7 @@
 //! A query is a case-insensitive substring of a rendered tree row; `a|b`
 //! matches rows containing either alternative. [`filter_tree`] keeps matching
 //! rows plus their ancestor chain. Platform walkers keep their complete native
-//! cache so original handles stay resolvable; [`project_elements_for_query`]
+//! cache so original handles stay resolvable; [`crate::accessibility::Projection`]
 //! only projects the protocol response to the indexed rows the filtered tree
 //! renders.
 
@@ -33,16 +33,14 @@ pub fn publish_observations(
         .into_iter()
         .filter(|row| {
             query.as_ref().is_none_or(|query| {
-                [
+                query.matches_any([
                     Some(row.role.as_str()),
                     row.label.as_deref(),
                     row.value.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|text| query.matches(text))
+                ])
             })
         })
+        .take(MAX_OBSERVATIONS + 1)
         .collect();
     if kept.len() > MAX_OBSERVATIONS {
         kept.truncate(MAX_OBSERVATIONS);
@@ -54,10 +52,15 @@ pub fn publish_observations(
 /// A parsed `query`: lowercase alternatives, any one of which must occur in a
 /// row. Blank alternatives (`"a||b"`, a trailing `|`) are dropped; a query with
 /// no non-blank alternative is matched literally.
-struct Query(Vec<String>);
+///
+/// Walkers use it to count matching rows while they walk (see
+/// [`crate::walk_budget::WalkBudget::count_matches`]), so the same predicate
+/// bounds the walk and filters its tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query(Vec<String>);
 
 impl Query {
-    fn parse(query: &str) -> Self {
+    pub fn parse(query: &str) -> Self {
         let lower = query.to_lowercase();
         let alternatives: Vec<String> = lower
             .split('|')
@@ -72,7 +75,20 @@ impl Query {
         }
     }
 
-    fn matches(&self, line: &str) -> bool {
+    /// Whether a rendered row matches: one of its physical lines (a
+    /// multi-line label or value spans several) contains an alternative, as
+    /// [`filter_tree`] tests each line. [`filter_rows`] keeps a row by this.
+    pub fn matches_row(&self, row: &str) -> bool {
+        row.lines().any(|line| self.matches(line))
+    }
+
+    /// Whether one of a display-only row's role, label and value matches.
+    pub(crate) fn matches_any(&self, texts: [Option<&str>; 3]) -> bool {
+        texts.into_iter().flatten().any(|text| self.matches(text))
+    }
+
+    /// Whether `line` contains any alternative, ignoring case.
+    pub fn matches(&self, line: &str) -> bool {
         let line = line.to_lowercase();
         self.0.iter().any(|alt| line.contains(alt.as_str()))
     }
@@ -116,6 +132,91 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
     result
 }
 
+fn row_index(first_line: &str) -> Option<usize> {
+    let rendered = first_line.strip_prefix("- [")?;
+    let (index, _) = rendered.split_once(']')?;
+    index.parse().ok()
+}
+
+pub(crate) struct FilteredRows {
+    pub text: String,
+    pub visible: HashSet<usize>,
+    pub cut: bool,
+}
+
+/// A walk's rows, each `(depth, row)` as the walker emitted it, filtered to
+/// those matching `query` ([`Query::matches_row`]) plus their ancestors, and
+/// rendered with two spaces of indent per depth. Working on the walker's own
+/// rows rather than rendered text tells a row from a continuation line, so a
+/// row counts once against `max_rows` exactly as the walk charged it. Only
+/// the first `max_rows` matching rows are kept; the flag says whether a
+/// later one was cut.
+///
+/// Every kept row shows its first line, which carries its index, so
+/// [`crate::accessibility::Projection`] keeps its element; a matching row adds the
+/// continuation lines that match, as [`filter_tree`] shows them, and never a
+/// blank one. An ancestor is the nearest shallower row, as the indent shows
+/// it.
+pub fn filter_rows<R: AsRef<str>>(
+    rows: &[(usize, R)],
+    query: &Query,
+    max_rows: usize,
+) -> (String, bool) {
+    let result = filter_rows_with_indices(rows, query, max_rows);
+    (result.text, result.cut)
+}
+
+pub(crate) fn filter_rows_with_indices<R: AsRef<str>>(
+    rows: &[(usize, R)],
+    query: &Query,
+    max_rows: usize,
+) -> FilteredRows {
+    let mut chain: Vec<Option<usize>> = Vec::new();
+    let mut emitted = vec![false; rows.len()];
+    let mut output = String::new();
+    let mut visible = HashSet::new();
+    let mut matched = 0usize;
+    let mut cut = false;
+    for (position, (depth, row)) in rows.iter().enumerate() {
+        chain.truncate(*depth);
+        chain.resize(*depth, None);
+        chain.push(Some(position));
+        if !query.matches_row(row.as_ref()) {
+            continue;
+        }
+        if matched >= max_rows {
+            cut = true;
+            break;
+        }
+        matched += 1;
+        for &at in chain.iter().flatten() {
+            if emitted[at] {
+                continue;
+            }
+            emitted[at] = true;
+            let (depth, row) = &rows[at];
+            for (number, line) in row.as_ref().lines().enumerate() {
+                let shown = number == 0 || (at == position && query.matches(line));
+                if shown {
+                    if number == 0 {
+                        output.push_str(&"  ".repeat(*depth));
+                        if let Some(idx) = row_index(line) {
+                            visible.insert(idx);
+                        }
+                    }
+                    output.push_str(line);
+                    output.push('\n');
+                }
+            }
+        }
+    }
+    FilteredRows {
+        text: output,
+        visible,
+        cut,
+    }
+}
+
 /// Rows of a rendered tree that match `query` themselves, not counting the
 /// ancestor rows [`filter_tree`] adds for context. A row runs from its `- `
 /// line through its continuation lines; a blank line ends the tree, so a note
@@ -139,36 +240,36 @@ pub fn matching_rows(markdown: &str, query: &str) -> usize {
     count
 }
 
-pub fn project_elements_for_query(
-    mut elements: Vec<Value>,
-    query: Option<&str>,
-    filtered_markdown: &str,
-) -> Vec<Value> {
-    if query.is_none() {
-        return elements;
-    }
-
-    let visible_indices: HashSet<u64> = filtered_markdown
+#[cfg(test)]
+fn visible_indices(filtered_markdown: &str) -> HashSet<usize> {
+    filtered_markdown
         .lines()
         .filter_map(|line| {
             let rendered = line.trim_start().strip_prefix("- [")?;
             let (index, _) = rendered.split_once(']')?;
             index.parse().ok()
         })
-        .collect();
-    elements.retain(|entry| {
-        entry
-            .get("element_index")
-            .and_then(Value::as_u64)
-            .is_some_and(|index| visible_indices.contains(&index))
-    });
-    elements
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accessibility::{Node, Projection};
     use serde_json::json;
+
+    fn project(
+        indices: impl Iterator<Item = usize>,
+        query: Option<&str>,
+        visible: Option<&HashSet<usize>>,
+    ) -> Vec<Value> {
+        let nodes = indices.map(|index| Node {
+            index: Some(index),
+            role: "button",
+            ..Default::default()
+        });
+        Projection::new(nodes, Some(7), query, visible, false).elements
+    }
 
     const TREE: &str = "- [0] AXWindow \"Xcode\"\n  - [1] AXGroup \"Toolbar\"\n    - [2] AXButton \"Build\"\n    - [3] AXButton \"Run\"\n  - [4] AXGroup \"Editor\"\n    - [5] AXButton \"Reload plugin\"\n";
 
@@ -191,6 +292,84 @@ mod tests {
         assert_eq!(matching_rows(&filtered, "Build | plugin|"), 2);
     }
 
+    fn rows(rows: &[(usize, &str)]) -> Vec<(usize, String)> {
+        rows.iter().map(|(d, r)| (*d, (*r).to_owned())).collect()
+    }
+
+    /// Filtering a walk's own rows keeps a multi-line row whole and counts
+    /// it once, even when a continuation line looks like a row (#6270).
+    #[test]
+    fn filtering_rows_counts_each_matching_row_once() {
+        let save = Query::parse("save");
+        let walked = rows(&[
+            (0, "- [0] Window \"Doc\""),
+            (1, "- [1] Edit value=\"Save\nSave as\n- Save copy\""),
+            (1, "- [2] Button \"Save\""),
+            (1, "- [3] Button \"Cancel\""),
+        ]);
+        let (tree, cut) = filter_rows(&walked, &save, 2);
+        assert!(!cut);
+        assert_eq!(
+            tree,
+            "- [0] Window \"Doc\"\n  - [1] Edit value=\"Save\nSave as\n- Save copy\"\n  - [2] Button \"Save\"\n"
+        );
+        assert_eq!(
+            matching_rows(&tree, "save"),
+            3,
+            "filter_tree's reading of it"
+        );
+        let (tree, cut) = filter_rows(&walked, &save, 1);
+        assert!(cut);
+        assert!(!tree.contains("[2]"), "{tree}");
+
+        // A row shows the lines that match, as filter_tree does, so a blank
+        // line inside its value never ends the tree early.
+        let notes = rows(&[
+            (0, "- [0] Edit value=\"Notes\n\nApply\""),
+            (0, "- [1] Button \"OK\""),
+        ]);
+        let (tree, _) = filter_rows(&notes, &Query::parse("apply"), usize::MAX);
+        assert_eq!(tree, "- [0] Edit value=\"Notes\nApply\"\n");
+        assert_eq!(matching_rows(&tree, "apply"), 1);
+
+        // A row matched only by a continuation line keeps its indexed first
+        // line, so its element survives the projection.
+        let edit = rows(&[
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Edit value=\"Notes\n    Apply\""),
+        ]);
+        let result = filter_rows_with_indices(&edit, &Query::parse("apply"), usize::MAX);
+        assert_eq!(
+            result.text,
+            "- [0] Window \"W\"\n  - [1] Edit value=\"Notes\n    Apply\"\n"
+        );
+        let kept = project(0..2, Some("apply"), Some(&result.visible));
+        assert_eq!(kept.len(), 2, "{kept:?}");
+
+        // A match never spans lines.
+        let split = Query::parse("Alpha\nBeta|Save");
+        assert!(!split.matches_row("- AXStaticText = \"Alpha\nBeta\""));
+        assert!(split.matches_row("- [1] AXButton \"Save\""));
+    }
+
+    /// An ancestor is the nearest shallower row, even across a depth gap
+    /// left by a wrapper with no row.
+    #[test]
+    fn filtering_rows_keeps_the_true_ancestors() {
+        let walked = rows(&[
+            (0, "- [0] Window \"W\""),
+            (1, "- [1] Group \"Left\""),
+            (2, "- [2] Button \"Old\""),
+            (2, "- Text = \"x\""),
+            (3, "- [3] Button \"Apply\""),
+        ]);
+        let (tree, _) = filter_rows(&walked, &Query::parse("apply"), usize::MAX);
+        assert_eq!(
+            tree,
+            "- [0] Window \"W\"\n  - [1] Group \"Left\"\n    - Text = \"x\"\n      - [3] Button \"Apply\"\n"
+        );
+    }
+
     #[test]
     fn a_query_that_matches_nothing_yields_an_empty_tree() {
         assert_eq!(filter_tree(TREE, "Settings|Preferences"), "");
@@ -206,11 +385,10 @@ mod tests {
 
     #[test]
     fn projection_preserves_original_indices_for_matches_and_ancestors() {
-        let elements = (0..5)
-            .map(|element_index| json!({ "element_index": element_index }))
-            .collect();
         let markdown = "- [0] Window\n  - [1] Window\n    - [3] Left\n";
-        let projected = project_elements_for_query(elements, Some("Left"), markdown);
+        let vis = visible_indices(markdown);
+        let projected = project(0..5, Some("Left"), Some(&vis));
+        assert_eq!(projected[2]["element_token"], "s00000007:3");
         let indices: Vec<_> = projected
             .iter()
             .map(|entry| entry["element_index"].as_u64().unwrap())
@@ -222,6 +400,7 @@ mod tests {
         WindowObservation {
             role: role.into(),
             depth: 1,
+            automation_id: None,
             label: Some(value.into()),
             value: Some(value.into()),
             frame: None,
@@ -304,10 +483,106 @@ mod tests {
 
     #[test]
     fn absent_query_returns_every_element() {
-        let elements = vec![json!({ "element_index": 7 })];
-        assert_eq!(
-            project_elements_for_query(elements.clone(), None, ""),
-            elements
+        let elements = project(7..8, None, None);
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0]["element_index"], 7);
+    }
+
+    #[test]
+    fn structural_visible_indices_ignore_forged_rows_in_continuation_lines() {
+        let walked = rows(&[
+            (0, "- [0] Window \"W\""),
+            (
+                1,
+                "- [1] Edit value=\"Notes\n\
+                 - [999] fake\n\
+                 \x20- [998] fake\n\
+                 \x20\x20- [997] fake\n\
+                 \t- [996] fake\"",
+            ),
+        ]);
+        let result = filter_rows_with_indices(&walked, &Query::parse("fake"), usize::MAX);
+        assert!(
+            !result.visible.contains(&999)
+                && !result.visible.contains(&998)
+                && !result.visible.contains(&997)
+                && !result.visible.contains(&996),
+            "continuation lines must not appear as visible indices; got {:?}",
+            result.visible
+        );
+        assert!(result.visible.contains(&0), "ancestor must be visible");
+        assert!(result.visible.contains(&1), "matched row must be visible");
+        assert!(
+            !result.text.contains("  - [999]"),
+            "continuation text must not be indented with injected spaces"
+        );
+        for &fake in &["- [999]", "- [998]", "- [997]", "- [996]"] {
+            assert!(
+                result.text.contains(fake),
+                "the original value text must be preserved verbatim: missing {fake}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_pipeline_rejects_forged_indices_in_multiline_values() {
+        use crate::accessibility::RowText;
+        use crate::walk_budget::WalkBudget;
+
+        let lines: Vec<(usize, RowText)> = [
+            (0, "- [0] Window \"W\""),
+            (
+                1,
+                "- [1] Edit value=\"user text\n\
+                 - [999] fake\n\
+                 \x20- [998] fake\n\
+                 \x20\x20- [997] fake\n\
+                 \t- [996] fake\"",
+            ),
+        ]
+        .into_iter()
+        .map(|(d, r)| (d, RowText::from(r.to_owned())))
+        .collect();
+
+        let mut budget = WalkBudget::new(60_000, 100);
+        budget.count_matches("fake");
+        let tree_text = budget.filter_query_rows(&lines, "fake");
+
+        let visible = tree_text.visible();
+        assert!(
+            visible.is_some(),
+            "filtered TreeText must carry visible set"
+        );
+        let visible = visible.unwrap();
+
+        let nodes = (0..2).map(|index| Node {
+            index: Some(index),
+            role: "button",
+            ..Default::default()
+        });
+        let projection = Projection::new(nodes, Some(7), Some("fake"), Some(visible), false);
+        let kept_indices: Vec<u64> = projection
+            .elements
+            .iter()
+            .map(|e| e["element_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(kept_indices, vec![0, 1], "only real elements must survive");
+
+        for forged in [996, 997, 998, 999] {
+            assert!(
+                !visible.contains(&forged),
+                "forged index {forged} leaked into the visible set"
+            );
+        }
+
+        let text: &str = &tree_text;
+        assert!(
+            text.contains("- [999] fake"),
+            "rendered value text must not be mutated"
+        );
+        assert!(
+            text.contains(" - [998] fake"),
+            "1-space continuation must be preserved"
         );
     }
 }

@@ -96,6 +96,16 @@ fn all_categories() -> Vec<String> {
 }
 
 impl Registration {
+    /// Whether this registration is of the phone `token` names. An APNs
+    /// token is hex: its case says nothing.
+    fn holds(&self, token: &str) -> bool {
+        let hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit());
+        self.token == token
+            || (self.platform == Platform::Ios
+                && hex(token)
+                && self.token.eq_ignore_ascii_case(token))
+    }
+
     /// Whether this phone takes alerts of `kind`.
     pub fn takes(&self, kind: EventKind) -> bool {
         let c = match kind {
@@ -206,10 +216,68 @@ struct AccountPush {
     prefs: Option<Preferences>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct State {
     #[serde(default)]
     accounts: BTreeMap<String, AccountPush>,
+}
+
+impl State {
+    /// Puts `reg` in `account`, replacing the phone's earlier registration
+    /// and any other of the same token.
+    fn place(
+        &mut self,
+        account: &str,
+        mut reg: Registration,
+    ) -> Result<Registration, RegistryError> {
+        // Without an enrolled device behind the call, nothing a device
+        // registered is replaced, and only a few registrations are held
+        // (one answer for both refusals: nothing says which it was).
+        if !reg.bound {
+            let mine = self.accounts.get(account);
+            let replaces_bound = mine.is_some_and(|a| {
+                a.phones
+                    .iter()
+                    .any(|p| p.bound && (p.id == reg.id || p.holds(&reg.token)))
+            });
+            let unbound = mine.map_or(0, |a| {
+                a.phones
+                    .iter()
+                    .filter(|p| !p.bound && p.id != reg.id && !p.holds(&reg.token))
+                    .count()
+            });
+            if replaces_bound || unbound >= MAX_UNBOUND {
+                return Err(RegistryError::Limit(UNBOUND_REFUSED.into()));
+            }
+        }
+        for (acct, a) in self.accounts.iter_mut() {
+            a.phones.retain(|p| {
+                let same_phone = acct == account && p.id == reg.id;
+                if same_phone {
+                    reg.created_at = p.created_at;
+                }
+                !(same_phone || p.holds(&reg.token))
+            });
+        }
+        let mine = self.accounts.entry(account.to_string()).or_default();
+        if mine.phones.len() >= MAX_PER_ACCOUNT {
+            return Err(RegistryError::Limit(format!(
+                "at most {MAX_PER_ACCOUNT} phones per account: remove one first"
+            )));
+        }
+        mine.phones.push(reg.clone());
+        Ok(reg)
+    }
+
+    /// Removes the phones of `account` that `which` names; whether any was.
+    fn remove_phones(&mut self, account: &str, which: impl Fn(&Registration) -> bool) -> bool {
+        let Some(a) = self.accounts.get_mut(account) else {
+            return false;
+        };
+        let before = a.phones.len();
+        a.phones.retain(|p| !which(p));
+        a.phones.len() != before
+    }
 }
 
 /// Why a change was refused.
@@ -223,6 +291,15 @@ pub enum RegistryError {
     NotFound,
     #[error("could not save: {0}")]
     Storage(String),
+}
+
+/// Whether there was something to remove.
+fn found(removed: Result<(), RegistryError>) -> Result<bool, RegistryError> {
+    match removed {
+        Ok(()) => Ok(true),
+        Err(RegistryError::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The registry. In memory without a path.
@@ -251,10 +328,20 @@ fn valid_device(d: &str) -> bool {
 
 /// A device token as the operating system gives it: hex for APNs, a long
 /// token string for others. Printable, no spaces, a sane length.
-fn valid_token(t: &str) -> bool {
+fn valid_token(platform: Platform, t: &str) -> bool {
     (TOKEN_MIN..=TOKEN_MAX).contains(&t.len())
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_:.=/+".contains(&b))
+        && match platform {
+            Platform::Ios => is_apns_token(t),
+            Platform::Android => t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_:.=/+".contains(&b)),
+        }
+}
+
+/// Whether `t` can go in the path of a request to Apple: letters and digits
+/// only, so it names a device there and never another path.
+pub(crate) fn is_apns_token(t: &str) -> bool {
+    !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 impl Registry {
@@ -281,6 +368,21 @@ impl Registry {
         })
     }
 
+    /// Runs `change` on a copy of the state, which takes the state's place
+    /// once it is saved. A change that is refused or cannot be written
+    /// leaves the memory and the file as they were, and in step.
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut State) -> Result<T, RegistryError>,
+    ) -> Result<T, RegistryError> {
+        let mut st = self.state.lock().expect("push registry");
+        let mut next = st.clone();
+        let out = change(&mut next)?;
+        self.save(&next)?;
+        *st = next;
+        Ok(out)
+    }
+
     fn save(&self, state: &State) -> Result<(), RegistryError> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -292,19 +394,27 @@ impl Registry {
         let tmp = path.with_extension("tmp");
         let text =
             serde_json::to_vec_pretty(state).map_err(|e| RegistryError::Storage(e.to_string()))?;
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp).map_err(io)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                f.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(io)?;
-            }
-            f.write_all(&text).map_err(io)?;
-            f.sync_all().map_err(io)?;
+        // What a save that was cut short left goes first. The file is then a
+        // new one: never something a link at this name points to, and never
+        // readable by others, not even while it is written.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+            _ => {}
         }
-        std::fs::rename(&tmp, path).map_err(io)
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut f = open.open(&tmp).map_err(io)?;
+        let written = std::io::Write::write_all(&mut f, &text).and_then(|()| f.sync_all());
+        drop(f);
+        written
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| {
+                // It holds tokens: not left behind.
+                let _ = std::fs::remove_file(&tmp);
+                io(e)
+            })
     }
 
     /// Registers the phone `device` for `account`, replacing its earlier
@@ -325,7 +435,7 @@ impl Registry {
         bound: bool,
     ) -> Result<Registration, RegistryError> {
         let token = token.trim();
-        if !valid_token(token) {
+        if !valid_token(platform, token) {
             return Err(RegistryError::Invalid(
                 "token: the device token the system gave the app".into(),
             ));
@@ -358,44 +468,7 @@ impl Registry {
             }
         };
         let name: String = name.chars().filter(|c| !c.is_control()).collect();
-        let mut st = self.state.lock().expect("push registry");
         let now = now_ms();
-        let mut created_at = now;
-        // Without an enrolled device behind the call, nothing a device
-        // registered is replaced, and only a few registrations are held
-        // (one answer for both refusals: nothing says which it was).
-        if !bound {
-            let mine = st.accounts.get(account);
-            let replaces_bound = mine.is_some_and(|a| {
-                a.phones
-                    .iter()
-                    .any(|p| p.bound && (p.id == device || p.token == token))
-            });
-            let unbound = mine.map_or(0, |a| {
-                a.phones
-                    .iter()
-                    .filter(|p| !p.bound && p.id != device && p.token != token)
-                    .count()
-            });
-            if replaces_bound || unbound >= MAX_UNBOUND {
-                return Err(RegistryError::Limit(UNBOUND_REFUSED.into()));
-            }
-        }
-        for (acct, a) in st.accounts.iter_mut() {
-            a.phones.retain(|p| {
-                let same_phone = acct == account && p.id == device;
-                if same_phone {
-                    created_at = p.created_at;
-                }
-                !(same_phone || p.token == token)
-            });
-        }
-        let mine = st.accounts.entry(account.to_string()).or_default();
-        if mine.phones.len() >= MAX_PER_ACCOUNT {
-            return Err(RegistryError::Limit(format!(
-                "at most {MAX_PER_ACCOUNT} phones per account: remove one first"
-            )));
-        }
         let reg = Registration {
             id: device.to_string(),
             platform,
@@ -406,55 +479,54 @@ impl Registry {
             categories,
             locale: locale.trim().to_string(),
             bound,
-            created_at,
+            created_at: now,
             updated_at: now,
         };
-        mine.phones.push(reg.clone());
-        self.save(&st)?;
-        Ok(reg)
+        self.change(|st| st.place(account, reg))
     }
 
     /// Who holds `token`, if anyone: `(account, device id)`. A push token
     /// is a secret of one physical phone; this is how a registration of the
-    /// same token under another account is noticed.
+    /// same token under another account is noticed. The token is read as
+    /// [`Registry::register`] reads it.
     pub fn holder(&self, token: &str) -> Option<(String, String)> {
+        let token = token.trim();
         let st = self.state.lock().expect("push registry");
         st.accounts.iter().find_map(|(acct, a)| {
             a.phones
                 .iter()
-                .find(|p| p.token == token)
+                .find(|p| p.holds(token))
                 .map(|p| (acct.clone(), p.id.clone()))
         })
     }
 
     /// Removes registration `id` of `account`.
     pub fn unregister(&self, account: &str, id: &str) -> Result<(), RegistryError> {
-        let mut st = self.state.lock().expect("push registry");
-        let a = st
-            .accounts
-            .get_mut(account)
-            .ok_or(RegistryError::NotFound)?;
-        let before = a.phones.len();
-        a.phones.retain(|p| p.id != id);
-        if a.phones.len() == before {
-            return Err(RegistryError::NotFound);
-        }
-        self.save(&st)
+        self.change(|st| {
+            if st.remove_phones(account, |p| p.id == id) {
+                Ok(())
+            } else {
+                Err(RegistryError::NotFound)
+            }
+        })
     }
 
-    /// Removes the registration with `token` of `account`, if any.
-    pub fn unregister_token(&self, account: &str, token: &str) -> Result<bool, RegistryError> {
-        let mut st = self.state.lock().expect("push registry");
-        let Some(a) = st.accounts.get_mut(account) else {
-            return Ok(false);
-        };
-        let before = a.phones.len();
-        a.phones.retain(|p| p.token != token);
-        let removed = a.phones.len() != before;
-        if removed {
-            self.save(&st)?;
-        }
-        Ok(removed)
+    /// Removes `reg` of `account`, if it is still registered as it is here:
+    /// a phone that registered again since `reg` was read keeps its new
+    /// registration.
+    pub fn unregister_unchanged(
+        &self,
+        account: &str,
+        reg: &Registration,
+    ) -> Result<bool, RegistryError> {
+        let removed = self.change(|st| {
+            if st.remove_phones(account, |p| p == reg) {
+                Ok(())
+            } else {
+                Err(RegistryError::NotFound)
+            }
+        });
+        found(removed)
     }
 
     /// Every registration of `account`, tokens included (for providers).
@@ -487,22 +559,23 @@ impl Registry {
         account: &str,
         patch: &PreferencesPatch,
     ) -> Result<Preferences, RegistryError> {
-        let mut st = self.state.lock().expect("push registry");
-        let a = st.accounts.entry(account.to_string()).or_default();
-        let mut p = a.prefs.clone().unwrap_or_default();
-        p.apply(patch);
-        a.prefs = Some(p.clone());
-        self.save(&st)?;
-        Ok(p)
+        self.change(|st| {
+            let a = st.accounts.entry(account.to_string()).or_default();
+            let p = a.prefs.get_or_insert_default();
+            p.apply(patch);
+            Ok(p.clone())
+        })
     }
 
-    /// Forgets everything about `account` (account erasure).
-    pub fn erase(&self, account: &str) -> Result<(), RegistryError> {
-        let mut st = self.state.lock().expect("push registry");
-        if st.accounts.remove(account).is_some() {
-            self.save(&st)?;
-        }
-        Ok(())
+    /// Forgets everything about `account` (account erasure). Returns whether
+    /// it held anything. A failed write leaves the account in place, so the
+    /// same call again finishes the job.
+    pub fn erase(&self, account: &str) -> Result<bool, RegistryError> {
+        let removed = self.change(|st| match st.accounts.remove(account) {
+            Some(_) => Ok(()),
+            None => Err(RegistryError::NotFound),
+        });
+        found(removed)
     }
 }
 
@@ -576,6 +649,42 @@ mod tests {
         reg(&r, "b", 3, 1).unwrap();
         assert_eq!(r.phones("b").len(), 1);
         assert_eq!(r.phones("b")[0].id, dev(3));
+    }
+
+    /// Apple's token becomes part of a URL path; other systems' are sent in a
+    /// body and have punctuation of their own.
+    #[test]
+    fn an_apple_token_that_is_a_path_is_refused() {
+        let r = Registry::in_memory();
+        let register = |platform, token: &str| {
+            r.register(
+                "acct",
+                &dev(1),
+                platform,
+                token,
+                "",
+                false,
+                "",
+                None,
+                "en",
+                true,
+            )
+        };
+        for token in [
+            "../../4/broadcasts/apps/ai.cua.spaces.mobile".to_string(),
+            format!("{}/..", tok(1)),
+            format!("{}:x", tok(1)),
+        ] {
+            assert!(
+                matches!(
+                    register(Platform::Ios, &token),
+                    Err(RegistryError::Invalid(_))
+                ),
+                "{token}"
+            );
+        }
+        assert!(register(Platform::Ios, &tok(1)).is_ok());
+        assert!(register(Platform::Android, &format!("{}:APA91b-_x", tok(1))).is_ok());
     }
 
     #[test]
@@ -763,8 +872,132 @@ mod tests {
     fn erasing_an_account_forgets_its_phones() {
         let r = Registry::in_memory();
         reg(&r, "a", 1, 1).unwrap();
-        r.erase("a").unwrap();
+        assert!(r.erase("a").unwrap());
         assert!(r.phones("a").is_empty());
+        assert!(!r.erase("a").unwrap());
+    }
+
+    #[test]
+    fn an_erase_that_could_not_be_saved_is_finished_by_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("push.json");
+        let r = Registry::open(&path).unwrap();
+        reg(&r, "a", 1, 1).unwrap();
+        // The temporary file cannot be created over a directory.
+        let tmp = path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(matches!(r.erase("a"), Err(RegistryError::Storage(_))));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert!(r.erase("a").unwrap());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&dev(1)));
+    }
+
+    /// A change that was reported as failed did not happen, now or after a
+    /// restart.
+    #[test]
+    fn a_change_that_could_not_be_saved_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("push.json");
+        let r = Registry::open(&path).unwrap();
+        reg(&r, "a", 1, 1).unwrap();
+        reg(&r, "b", 2, 2).unwrap();
+        // The temporary file cannot be created over a directory.
+        let tmp = path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let off = PreferencesPatch {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        // A new phone, and `a`'s token moving to `b`.
+        assert!(reg(&r, "a", 3, 3).is_err());
+        assert!(reg(&r, "b", 4, 1).is_err());
+        assert!(r.unregister("a", &dev(1)).is_err());
+        assert!(r.unregister_unchanged("a", &r.phones("a")[0]).is_err());
+        assert!(r.set_preferences("a", &off).is_err());
+        let ids = |r: &Registry, acct: &str| -> Vec<String> {
+            r.phones(acct).into_iter().map(|p| p.id).collect()
+        };
+        for r in [&r, &Registry::open(&path).unwrap()] {
+            assert_eq!(ids(r, "a"), [dev(1)]);
+            assert_eq!(ids(r, "b"), [dev(2)]);
+            assert!(r.preferences("a").enabled);
+        }
+        std::fs::remove_dir(&tmp).unwrap();
+        r.unregister("a", &dev(1)).unwrap();
+        assert!(ids(&Registry::open(&path).unwrap(), "a").is_empty());
+    }
+
+    #[test]
+    fn a_registration_refused_at_the_limit_takes_no_phone_from_another_account() {
+        let r = Registry::in_memory();
+        reg(&r, "other", 1, 200).unwrap();
+        for n in 0..MAX_PER_ACCOUNT as u8 {
+            reg(&r, "full", n + 10, n).unwrap();
+        }
+        assert!(matches!(
+            reg(&r, "full", 99, 200),
+            Err(RegistryError::Limit(_))
+        ));
+        assert_eq!(r.phones("other").len(), 1);
+    }
+
+    /// The relay asks for the holder with the token as the phone sent it.
+    #[test]
+    fn the_holder_of_a_token_is_found_with_space_around_it() {
+        let r = Registry::in_memory();
+        reg(&r, "a", 1, 1).unwrap();
+        let padded = format!(" {}\n", tok(1));
+        assert_eq!(r.holder(&padded), Some(("a".to_string(), dev(1))));
+    }
+
+    /// The relay refuses to move a token another account's enrolled phone
+    /// holds: writing its hex in the other case does not hide the holder.
+    #[test]
+    fn an_apns_token_is_one_phone_in_either_case() {
+        let r = Registry::in_memory();
+        let upper = tok(0xab).to_uppercase();
+        let register = |acct: &str, n: u8, platform, token: &str, bound| {
+            r.register(
+                acct,
+                &dev(n),
+                platform,
+                token,
+                "",
+                false,
+                "",
+                None,
+                "",
+                bound,
+            )
+        };
+        reg(&r, "a", 1, 0xab).unwrap();
+        assert_eq!(r.holder(&upper), Some(("a".to_string(), dev(1))));
+        // Nobody unenrolled replaces the enrolled phone's registration.
+        assert!(register("a", 2, Platform::Ios, &upper, false).is_err());
+        // The phone signed in as someone else: it has one registration.
+        register("b", 3, Platform::Ios, &upper, true).unwrap();
+        assert!(r.phones("a").is_empty());
+        assert_eq!(r.phones("b").len(), 1);
+        r.unregister("b", &dev(3)).unwrap();
+
+        // The case of an Android token is part of it.
+        register("a", 4, Platform::Android, &upper, true).unwrap();
+        assert_eq!(r.holder(&tok(0xab)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_does_not_write_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("push.json");
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, path.with_extension("tmp")).unwrap();
+        let r = Registry::open(&path).unwrap();
+        reg(&r, "a", 1, 1).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(Registry::open(&path).unwrap().phones("a").len(), 1);
     }
 
     #[test]

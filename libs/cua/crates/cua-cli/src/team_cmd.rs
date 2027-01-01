@@ -653,7 +653,7 @@ async fn decide(
             SETUP_RETRY_WINDOW,
             |_| {
                 if !said && !json {
-                    eprintln!("{FINISHING_SETUP} (the team's plan is on its way)");
+                    crate::errln!("{FINISHING_SETUP} (the team's plan is on its way)");
                     said = true;
                 }
             },
@@ -867,24 +867,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(e, CuaError::InvalidArgument(_)), "{e:?}");
-    }
-
-    #[tokio::test]
-    async fn audit_points_to_the_account_app() {
-        let api = FakeSpacesApi::start().await;
-        let t = text(
-            TeamCmd::Audit {
-                team: "AIGIS".into(),
-                limit: 50,
-            },
-            &ctx(&api, "t-nobody", None),
-        )
-        .await
-        .unwrap();
-        assert!(
-            t.starts_with("Audit export is coming soon (CUA-1374); see app."),
-            "{t}"
-        );
     }
 
     #[tokio::test]

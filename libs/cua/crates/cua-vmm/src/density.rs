@@ -10,12 +10,14 @@
 //!
 //! * each VM's **private** memory: its process's own pages (macOS
 //!   `phys_footprint`, which leaves out clean file-backed pages; Linux
-//!   `Anonymous` + `Swap` of `smaps_rollup`): its guest's writes and
-//!   QEMU's own memory;
+//!   `RssAnon` + `VmSwap`): its guest's writes and QEMU's own memory. On
+//!   Windows it is the process's commit charge, which also holds memory it
+//!   has allocated and not touched yet (see [`VmUse::private_mb`]);
 //! * each **shared RAM file** a running VM maps, counted once: the part of
 //!   it that is resident (`mincore`);
-//! * the host's own **available** memory and **pressure**, so other
-//!   programs on the machine count too.
+//! * the host's own **available** physical memory (on every OS; never page
+//!   file or commit headroom) and **pressure**, so other programs on the
+//!   machine count too.
 //!
 //! A new VM is admitted when, with what it is expected to need (the median
 //! private memory of the running VMs it most resembles), VMs stay under
@@ -35,6 +37,9 @@
 //! What a new VM is expected to need comes from VMs that have finished
 //! launching (a VM halfway through its boot would make the estimate too
 //! small), else its guest RAM.
+//!
+//! Sums never wrap: one that does not fit its type counts as more than any
+//! limit, so an absurd request is refused, not admitted.
 //!
 //! [`decide`] is pure (unit tested); [`measure`], [`host_memory`] and
 //! [`file_resident_mb`] read the OS.
@@ -148,62 +153,7 @@ impl DensityConfig {
     }
 }
 
-/// How hard the OS is working to find memory.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Pressure {
-    #[default]
-    Normal,
-    /// Compressing or swapping (macOS `warn`; Linux PSI some > 10%).
-    Warn,
-    /// About to kill processes (macOS `critical`; Linux PSI full > 10%).
-    Critical,
-}
-
-impl Pressure {
-    /// `normal`, `warn` or `critical`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Pressure::Normal => "normal",
-            Pressure::Warn => "warn",
-            Pressure::Critical => "critical",
-        }
-    }
-    /// 0, 1 or 2 (the wire form).
-    pub fn level(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Linux memory pressure from PSI (`/proc/pressure/memory` avg10, percent)
-/// and `MemAvailable`. PSI "full" also counts stalls on page-cache refaults:
-/// after a big build or copy it passes 10% with most memory still available.
-/// That is busy, not about to kill processes, so it is only critical while
-/// less than a tenth of memory is available too.
-pub fn linux_pressure(full: f64, some: f64, available_mb: u64, total_mb: u64) -> Pressure {
-    let scarce = available_mb.saturating_mul(10) < total_mb;
-    if full > 10.0 && scarce {
-        Pressure::Critical
-    } else if full > 10.0 || some > 10.0 {
-        Pressure::Warn
-    } else {
-        Pressure::Normal
-    }
-}
-
-/// The host's memory now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HostMemory {
-    /// Physical memory (MiB).
-    pub total_mb: u64,
-    /// What new work can use (MiB): Linux `MemAvailable`; macOS
-    /// `kern.memorystatus_level` of physical memory (file cache and idle
-    /// memory the kernel can compress count as available; what
-    /// `memory_pressure` prints).
-    pub available_mb: u64,
-    /// Compressed memory, in physical MiB (macOS; Linux 0).
-    pub compressed_mb: u64,
-    pub pressure: Pressure,
-}
+pub use cua_home::memory::{HostMemory, Pressure, host_memory, linux_pressure};
 
 /// One running VM as measured.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -212,8 +162,18 @@ pub struct VmUse {
     pub vcpus: u32,
     /// Its configured guest RAM (MiB).
     pub memory_mb: u64,
-    /// Its own resident memory (MiB), shared snapshot pages excluded.
+    /// The memory charged to it alone (MiB), shared snapshot pages excluded,
+    /// counted against the VM memory limit: what it has written, in RAM,
+    /// compressed or swapped out (macOS, Linux). Windows has no such counter:
+    /// there it is the commit charge, an upper bound that also holds memory
+    /// allocated and never touched. (The working set is no substitute: it
+    /// drops pages Windows trimmed to the page file.)
     pub private_mb: u64,
+    /// The part of `private_mb` that the host's available memory already
+    /// reflects (MiB). All of it on macOS and Linux; on Windows only what is
+    /// in RAM, as `ullAvailPhys` falls when a page is touched, not when it is
+    /// committed.
+    pub in_ram_mb: u64,
     /// The snapshot RAM file it maps copy-on-write, if any.
     pub shared_file: Option<PathBuf>,
 }
@@ -245,16 +205,26 @@ pub struct HypervisorSlots {
 impl Usage {
     /// Shared snapshot memory, each file once (MiB).
     pub fn shared_mb(&self) -> u64 {
-        self.shared.iter().map(|(_, mb)| mb).sum()
+        sum_mb(self.shared.iter().map(|(_, mb)| *mb))
     }
     /// What the running VMs use together (MiB).
     pub fn vm_rss_mb(&self) -> u64 {
-        self.vms.iter().map(|v| v.private_mb).sum::<u64>() + self.shared_mb()
+        sum_mb(self.vms.iter().map(|v| v.private_mb)).saturating_add(self.shared_mb())
     }
     /// vCPUs of the running VMs.
-    pub fn vcpus(&self) -> u32 {
-        self.vms.iter().map(|v| v.vcpus).sum()
+    pub fn vcpus(&self) -> u64 {
+        self.vms.iter().map(|v| u64::from(v.vcpus)).sum()
     }
+}
+
+/// Adds up MiB, stopping at `u64::MAX`.
+fn sum_mb(mb: impl Iterator<Item = u64>) -> u64 {
+    mb.fold(0, u64::saturating_add)
+}
+
+/// Whether `a + b` is more than `limit`. A sum too big for `u64` is.
+fn exceeds(a: u64, b: u64, limit: u64) -> bool {
+    a.checked_add(b).is_none_or(|sum| sum > limit)
 }
 
 /// A VM about to start.
@@ -345,7 +315,7 @@ pub fn estimate_mb(usage: &Usage, pending: &[Pending], req: &Request) -> u64 {
 /// The most one VM of `memory_mb` guest RAM can hold: its RAM plus QEMU's
 /// own (~10% and 64 MiB).
 fn vm_ceiling_mb(memory_mb: u64) -> u64 {
-    memory_mb + memory_mb / 10 + 64
+    memory_mb.saturating_add(memory_mb / 10).saturating_add(64)
 }
 
 /// What pending VMs hold that `usage` does not show yet.
@@ -357,10 +327,14 @@ pub struct PendingTotals {
     /// part of each shared RAM file only pending VMs map that is not
     /// resident yet, once per file.
     pub mb: u64,
+    /// What they will still take from the host's available memory (MiB): as
+    /// `mb`, but for a measured VM less only what it has in RAM
+    /// ([`VmUse::in_ram_mb`]). The same as `mb` on macOS and Linux.
+    pub from_available_mb: u64,
     /// vCPUs of the pending VMs that are not measured yet.
-    pub vcpus: u32,
+    pub vcpus: u64,
     /// Pending VMs whose process does not exist yet.
-    pub launching: u32,
+    pub launching: u64,
 }
 
 /// Sums what `pending` VMs add on top of `usage`. A pending VM and its
@@ -369,12 +343,19 @@ pub struct PendingTotals {
 pub fn pending_totals(usage: &Usage, pending: &[Pending]) -> PendingTotals {
     let mut t = PendingTotals::default();
     let mut files: Vec<(&Path, u64)> = vec![];
+    let mut add = |mb: u64, from_available_mb: u64| {
+        t.mb = t.mb.saturating_add(mb);
+        t.from_available_mb = t.from_available_mb.saturating_add(from_available_mb);
+    };
     for p in pending {
         match usage.vms.iter().find(|v| v.name == p.name) {
-            Some(v) => t.mb += p.expected_mb.saturating_sub(v.private_mb),
+            Some(v) => add(
+                p.expected_mb.saturating_sub(v.private_mb),
+                p.expected_mb.saturating_sub(v.in_ram_mb),
+            ),
             None => {
-                t.mb += p.expected_mb;
-                t.vcpus += p.vcpus;
+                add(p.expected_mb, p.expected_mb);
+                t.vcpus += u64::from(p.vcpus);
                 t.launching += 1;
             }
         }
@@ -390,7 +371,8 @@ pub fn pending_totals(usage: &Usage, pending: &[Pending]) -> PendingTotals {
             .iter()
             .find(|(g, _)| g == f)
             .map_or(0, |(_, mb)| *mb);
-        t.mb += size.saturating_sub(resident);
+        let rest = size.saturating_sub(resident);
+        add(rest, rest);
     }
     t
 }
@@ -494,27 +476,24 @@ fn decide_inner(
     }
     // Pending VMs: whatever their measurement does not show yet.
     let totals = pending_totals(usage, pending);
-    let (pending_mb, pending_vcpus) = (totals.mb, totals.vcpus);
-    let need = expected + new_shared;
+    let need = expected.saturating_add(new_shared);
 
     if let Some(hv) = usage.hypervisor {
         // VMs admitted but not yet launched hold no address space yet.
-        let launching = totals.launching;
-        if hv.used + launching + 1 > hv.max {
+        let used = u64::from(hv.used) + totals.launching;
+        if used >= u64::from(hv.max) {
             return Err(Refusal(format!(
                 "this host's hypervisor runs at most {} VMs at once and {} run or are starting \
                  (every QEMU and Apple Virtualization VM on the machine counts; macOS \
                  kern.hv.max_address_spaces), so '{}' does not fit; delete a VM or create it \
                  on another machine (on=\"auto\")",
-                hv.max,
-                hv.used + launching,
-                req.name
+                hv.max, used, req.name
             )));
         }
     }
     let limit = cfg.vcpu_limit(usage.host_cpus.max(1));
-    let vcpus = usage.vcpus() + pending_vcpus;
-    if vcpus + req.vcpus > limit {
+    let vcpus = usage.vcpus() + totals.vcpus;
+    if exceeds(vcpus, u64::from(req.vcpus), u64::from(limit)) {
         return Err(Refusal(format!(
             "this host is at its VM CPU limit: its VMs have {vcpus} vCPUs on {} CPUs \
              (vcpu_overcommit {}x allows {limit}), so '{}' with {} more does not fit; \
@@ -555,8 +534,8 @@ fn decide_inner(
             gib(host.total_mb)
         )));
     }
-    let used = usage.vm_rss_mb() + pending_mb;
-    if used + need > cap {
+    let used = usage.vm_rss_mb().saturating_add(totals.mb);
+    if exceeds(used, need, cap) {
         return Err(Refusal(format!(
             "this host is at its VM memory limit: its VMs use {} (shared snapshot pages \
              counted once) of the {} they may use (max_rss_fraction {} of {}), and '{}' \
@@ -571,8 +550,8 @@ fn decide_inner(
         )));
     }
     let floor = cfg.floor_mb(host.total_mb);
-    let avail = host.available_mb.saturating_sub(pending_mb);
-    if avail < need + floor {
+    let avail = host.available_mb.saturating_sub(totals.from_available_mb);
+    if exceeds(need, floor, avail) {
         return Err(Refusal(format!(
             "this host has {} of memory available and keeps {} free for everything else, \
              so '{}', expected to need {}, does not fit; delete a Space, close programs, \
@@ -601,8 +580,9 @@ fn fork_private_mb(estimate: u64, new_shared_mb: u64, req: &Request) -> u64 {
     if new_shared_mb == 0 {
         return estimate;
     }
-    let ceiling = req.memory_mb + req.memory_mb / 10 + 64;
-    estimate.min(ceiling.saturating_sub(new_shared_mb)).max(64)
+    estimate
+        .min(vm_ceiling_mb(req.memory_mb).saturating_sub(new_shared_mb))
+        .max(64)
 }
 
 /// How much more VM memory (MiB) this host takes now: the least of what
@@ -610,16 +590,17 @@ fn fork_private_mb(estimate: u64, new_shared_mb: u64, req: &Request) -> u64 {
 pub fn headroom_mb(cfg: &DensityConfig, usage: &Usage, pending: &[Pending]) -> Option<u64> {
     let host = usage.host?;
     let totals = pending_totals(usage, pending);
-    let pending_mb = totals.mb;
     let by_cap = cfg
         .rss_cap_mb(host.total_mb)
-        .saturating_sub(usage.vm_rss_mb() + pending_mb);
+        .saturating_sub(usage.vm_rss_mb())
+        .saturating_sub(totals.mb);
     let by_floor = host
         .available_mb
-        .saturating_sub(pending_mb + cfg.floor_mb(host.total_mb));
+        .saturating_sub(totals.from_available_mb)
+        .saturating_sub(cfg.floor_mb(host.total_mb));
     let hv_full = usage
         .hypervisor
-        .is_some_and(|h| h.used + totals.launching >= h.max);
+        .is_some_and(|h| u64::from(h.used) + totals.launching >= u64::from(h.max));
     Some(if host.pressure == Pressure::Critical || hv_full {
         0
     } else {
@@ -643,25 +624,52 @@ pub fn typical_vm_mb(usage: &Usage, pending: &[Pending]) -> Option<u64> {
 /// Logical CPUs of this host.
 pub fn host_cpus() -> u32 {
     std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
+        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
         .unwrap_or(1)
 }
 
-/// The private resident memory of process `pid` (MiB), or `None` when it is
-/// gone or the OS does not say.
+/// The memory charged to process `pid` alone (MiB; [`VmUse::private_mb`]), or
+/// `None` when it is gone or the OS does not say.
 pub fn process_private_mb(pid: u32) -> Option<u64> {
-    imp::process_private_bytes(pid).map(|b| b >> 20)
+    imp::process_memory(pid).map(|m| m.private >> 20)
+}
+
+/// A process's memory, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessMemory {
+    /// [`VmUse::private_mb`].
+    private: u64,
+    /// [`VmUse::in_ram_mb`].
+    in_ram: u64,
+}
+
+impl ProcessMemory {
+    /// macOS and Linux: `private` counts pages once they are written, which
+    /// is when they leave the host's available memory.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    fn touched(private: u64) -> Self {
+        Self {
+            private,
+            in_ram: private,
+        }
+    }
+
+    /// Windows, from `PrivateUsage` (the commit charge) and `WorkingSetSize`
+    /// (its pages in RAM). The working set also holds shared pages (DLLs), so
+    /// it can be the bigger one of a small process.
+    #[cfg(any(windows, test))]
+    fn windows(private_usage: u64, working_set: u64) -> Self {
+        Self {
+            private: private_usage,
+            in_ram: working_set.min(private_usage),
+        }
+    }
 }
 
 /// How much of `path` is in memory (MiB), by `mincore` over a read-only
 /// mapping of it.
 pub fn file_resident_mb(path: &Path) -> Option<u64> {
     imp::file_resident_bytes(path).map(|b| b >> 20)
-}
-
-/// This host's memory now.
-pub fn host_memory() -> Option<HostMemory> {
-    imp::host_memory()
 }
 
 /// Measures running VMs and the shared files they map: `vms` are
@@ -675,7 +683,7 @@ pub fn measure(vms: &[(String, u32, u32, u64, Option<PathBuf>)]) -> Usage {
         ..Default::default()
     };
     for (name, pid, vcpus, memory_mb, shared) in vms {
-        let Some(private_mb) = process_private_mb(*pid) else {
+        let Some(memory) = imp::process_memory(*pid) else {
             continue;
         };
         if let Some(f) = shared
@@ -688,7 +696,8 @@ pub fn measure(vms: &[(String, u32, u32, u64, Option<PathBuf>)]) -> Usage {
             name: name.clone(),
             vcpus: *vcpus,
             memory_mb: *memory_mb,
-            private_mb,
+            private_mb: memory.private >> 20,
+            in_ram_mb: memory.in_ram >> 20,
             shared_file: shared.clone(),
         });
     }
@@ -742,12 +751,11 @@ mod imp_unix {
 #[cfg(target_os = "macos")]
 mod imp {
     pub use super::imp_unix::file_resident_bytes;
-    use super::{HostMemory, Pressure};
 
     /// `phys_footprint`: dirty private and compressed pages, IOKit and
     /// Hypervisor.framework memory; clean file-backed pages (a snapshot
     /// RAM file's unwritten pages) are not in it.
-    pub fn process_private_bytes(pid: u32) -> Option<u64> {
+    pub fn process_memory(pid: u32) -> Option<super::ProcessMemory> {
         // SAFETY: a zeroed out struct of the V4 flavor, which proc_pid_rusage
         // fills.
         let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
@@ -759,37 +767,7 @@ mod imp {
                 (&mut ri as *mut libc::rusage_info_v4).cast(),
             )
         };
-        (r == 0).then_some(ri.ri_phys_footprint)
-    }
-
-    /// The classic `vm_statistics64` (what every macOS fills).
-    #[repr(C)]
-    #[derive(Default)]
-    struct VmStats {
-        free_count: u32,
-        active_count: u32,
-        inactive_count: u32,
-        wire_count: u32,
-        zero_fill_count: u64,
-        reactivations: u64,
-        pageins: u64,
-        pageouts: u64,
-        faults: u64,
-        cow_faults: u64,
-        lookups: u64,
-        hits: u64,
-        purges: u64,
-        purgeable_count: u32,
-        speculative_count: u32,
-        decompressions: u64,
-        compressions: u64,
-        swapins: u64,
-        swapouts: u64,
-        compressor_page_count: u32,
-        throttled_count: u32,
-        external_page_count: u32,
-        internal_page_count: u32,
-        total_uncompressed_pages_in_compressor: u64,
+        (r == 0).then(|| super::ProcessMemory::touched(ri.ri_phys_footprint))
     }
 
     fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
@@ -843,53 +821,10 @@ mod imp {
         }
         Some(super::HypervisorSlots { max, used })
     }
-
-    pub fn host_memory() -> Option<HostMemory> {
-        let total = sysctl_u64(c"hw.memsize")?;
-        let mut s = VmStats::default();
-        let mut count = (std::mem::size_of::<VmStats>() / std::mem::size_of::<i32>()) as u32;
-        // SAFETY: mach_host_self has no preconditions; `s` is a buffer of
-        // `count` integers, which host_statistics64 fills at most.
-        #[allow(deprecated)]
-        let r = unsafe {
-            libc::host_statistics64(
-                libc::mach_host_self(),
-                libc::HOST_VM_INFO64,
-                (&mut s as *mut VmStats).cast(),
-                &mut count,
-            )
-        };
-        if r != 0 {
-            return None;
-        }
-        // SAFETY: sysconf has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-        let app = u64::from(s.internal_page_count).saturating_sub(u64::from(s.purgeable_count));
-        let used = (app + u64::from(s.wire_count) + u64::from(s.compressor_page_count)) * page;
-        // The kernel's own figure, the one its pressure levels follow (and
-        // `memory_pressure` prints): idle memory it can compress counts as
-        // available. Else physical memory less app, wired and compressed.
-        let available = match sysctl_u64(c"kern.memorystatus_level").filter(|l| *l <= 100) {
-            Some(level) => (total >> 20) * level / 100,
-            None => total.saturating_sub(used) >> 20,
-        };
-        let pressure = match sysctl_u64(c"kern.memorystatus_vm_pressure_level") {
-            Some(4) => Pressure::Critical,
-            Some(2) => Pressure::Warn,
-            _ => Pressure::Normal,
-        };
-        Some(HostMemory {
-            total_mb: total >> 20,
-            available_mb: available,
-            compressed_mb: (u64::from(s.compressor_page_count) * page) >> 20,
-            pressure,
-        })
-    }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::HostMemory;
     pub use super::imp_unix::file_resident_bytes;
 
     fn kb(text: &str, key: &str) -> Option<u64> {
@@ -912,60 +847,38 @@ mod imp {
     /// of VMs that walk made creates serial and quadratic (256 forks: create
     /// p50 31 s, max 133 s). Kernels before 4.5 have no `RssAnon`; they use
     /// `smaps_rollup`.
-    pub fn process_private_bytes(pid: u32) -> Option<u64> {
+    pub fn process_memory(pid: u32) -> Option<super::ProcessMemory> {
+        private_kb(pid).map(|kb| super::ProcessMemory::touched(kb.saturating_mul(1024)))
+    }
+
+    fn private_kb(pid: u32) -> Option<u64> {
         if let Ok(t) = std::fs::read_to_string(format!("/proc/{pid}/status"))
             && let Some(anon) = kb(&t, "RssAnon:")
         {
-            return Some((anon + kb(&t, "VmSwap:").unwrap_or(0)) * 1024);
+            return Some(anon.saturating_add(kb(&t, "VmSwap:").unwrap_or(0)));
         }
         let t = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
-        Some((kb(&t, "Anonymous:")? + kb(&t, "Swap:").unwrap_or(0)) * 1024)
-    }
-
-    fn psi(text: &str, kind: &str) -> f64 {
-        text.lines()
-            .find(|l| l.starts_with(kind))
-            .and_then(|l| l.split_whitespace().find_map(|w| w.strip_prefix("avg10=")))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0)
+        Some(kb(&t, "Anonymous:")?.saturating_add(kb(&t, "Swap:").unwrap_or(0)))
     }
 
     /// KVM has no small fixed VM limit.
     pub fn hypervisor_slots() -> Option<super::HypervisorSlots> {
         None
     }
-
-    pub fn host_memory() -> Option<HostMemory> {
-        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let total_mb = kb(&t, "MemTotal:")? / 1024;
-        let available_mb = kb(&t, "MemAvailable:")? / 1024;
-        let (full, some) = match std::fs::read_to_string("/proc/pressure/memory") {
-            Ok(p) => (psi(&p, "full"), psi(&p, "some")),
-            Err(_) => (0.0, 0.0),
-        };
-        Some(HostMemory {
-            total_mb,
-            available_mb,
-            compressed_mb: 0,
-            pressure: super::linux_pressure(full, some, available_mb, total_mb),
-        })
-    }
 }
 
-/// Windows: the host's memory (`GlobalMemoryStatusEx`) and a VM process's private
-/// bytes (`GetProcessMemoryInfo`), so admission and warm pools can see them.
+/// Windows: a VM process's commit charge and working set
+/// (`GetProcessMemoryInfo`), so admission and warm pools can see them.
 #[cfg(windows)]
 mod imp {
-    use super::{HostMemory, Pressure};
     use std::path::Path;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    pub fn process_private_bytes(pid: u32) -> Option<u64> {
+    pub fn process_memory(pid: u32) -> Option<super::ProcessMemory> {
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
@@ -976,73 +889,28 @@ mod imp {
             let ok =
                 GetProcessMemoryInfo(h, (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), c.cb);
             CloseHandle(h);
-            (ok != 0).then_some(c.PrivateUsage as u64)
+            (ok != 0).then(|| {
+                super::ProcessMemory::windows(c.PrivateUsage as u64, c.WorkingSetSize as u64)
+            })
         }
     }
 
     pub fn file_resident_bytes(_: &Path) -> Option<u64> {
         None
-    }
-
-    pub fn host_memory() -> Option<HostMemory> {
-        let m = host_memory_of(unsafe {
-            let mut s: MEMORYSTATUSEX = std::mem::zeroed();
-            s.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            if GlobalMemoryStatusEx(&mut s) == 0 {
-                return None;
-            }
-            (s.ullTotalPhys >> 20, s.ullAvailPhys >> 20)
-        });
-        Some(m)
-    }
-
-    /// [`HostMemory`] from `(total, available)` MiB: less than 15% available
-    /// is a warning, less than 7% critical.
-    pub fn host_memory_of((total_mb, available_mb): (u64, u64)) -> HostMemory {
-        let pct = available_mb.saturating_mul(100) / total_mb.max(1);
-        HostMemory {
-            total_mb,
-            available_mb,
-            compressed_mb: 0,
-            pressure: if pct < 7 {
-                Pressure::Critical
-            } else if pct < 15 {
-                Pressure::Warn
-            } else {
-                Pressure::Normal
-            },
-        }
     }
 
     pub fn hypervisor_slots() -> Option<super::HypervisorSlots> {
         None
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn windows_memory_pressure_follows_what_is_left() {
-            assert_eq!(host_memory_of((16_000, 8_000)).pressure, Pressure::Normal);
-            assert_eq!(host_memory_of((16_000, 1_900)).pressure, Pressure::Warn);
-            assert_eq!(host_memory_of((16_000, 800)).pressure, Pressure::Critical);
-            assert!(host_memory().is_some_and(|m| m.total_mb > 0));
-        }
-    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod imp {
-    use super::HostMemory;
     use std::path::Path;
-    pub fn process_private_bytes(_: u32) -> Option<u64> {
+    pub fn process_memory(_: u32) -> Option<super::ProcessMemory> {
         None
     }
     pub fn file_resident_bytes(_: &Path) -> Option<u64> {
-        None
-    }
-    pub fn host_memory() -> Option<HostMemory> {
         None
     }
     pub fn hypervisor_slots() -> Option<super::HypervisorSlots> {
@@ -1069,6 +937,7 @@ mod tests {
             vcpus: 1,
             memory_mb: 1024,
             private_mb,
+            in_ram_mb: private_mb,
             shared_file: shared.map(PathBuf::from),
         }
     }
@@ -1251,6 +1120,7 @@ mod tests {
             vcpus: 2,
             memory_mb: 4096,
             private_mb: 300,
+            in_ram_mb: 300,
             shared_file: Some(PathBuf::from("/ck/mem.ram")),
         });
         u.shared.push((PathBuf::from("/ck/mem.ram"), 1_500));
@@ -1752,6 +1622,165 @@ mod tests {
         assert_eq!(DensityConfig::default().vcpu_limit(12), 96);
     }
 
+    /// A host with room for everything a sane request asks.
+    fn roomy() -> Usage {
+        Usage {
+            host: host(1 << 20, 1 << 20),
+            host_cpus: 8,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_huge_vcpu_count_is_refused_not_wrapped() {
+        let c = cfg();
+        let mut u = roomy();
+        u.vms = vec![vm("a", 100, None)];
+        // 1 running + u32::MAX wraps to 0 in u32; + (u32::MAX - 1) is exactly
+        // u32::MAX.
+        for vcpus in [u32::MAX, u32::MAX - 1, 32] {
+            let r = Request {
+                vcpus,
+                ..req("n", None)
+            };
+            let e = decide(&c, &u, &[], &r).unwrap_err().0;
+            assert!(e.contains("VM CPU limit"), "{vcpus}: {e}");
+        }
+        let fits = Request {
+            vcpus: 31,
+            ..req("n", None)
+        };
+        assert!(decide(&c, &u, &[], &fits).is_ok());
+
+        // The same through a pending VM and through the running ones.
+        let p = Pending {
+            vcpus: u32::MAX,
+            ..pend("p", 64, None)
+        };
+        assert!(decide(&c, &u, &[p.clone(), p], &req("n", None)).is_err());
+        u.vms = vec![
+            VmUse {
+                vcpus: u32::MAX,
+                ..vm("a", 100, None)
+            },
+            vm("b", 100, None),
+        ];
+        assert_eq!(u.vcpus(), u64::from(u32::MAX) + 1);
+        assert!(decide(&c, &u, &[], &req("n", None)).is_err());
+
+        // A limit that saturates at u32::MAX is still a limit.
+        let c = DensityConfig {
+            vcpu_overcommit: 1e12,
+            ..cfg()
+        };
+        assert_eq!(c.vcpu_limit(8), u32::MAX);
+        assert!(decide(&c, &u, &[], &req("n", None)).is_err());
+    }
+
+    #[test]
+    fn a_huge_memory_request_is_refused_not_wrapped() {
+        let c = cfg();
+        // From the first size whose 10% + 64 MiB no longer fits u64 upwards.
+        let edge = u64::MAX / 11 * 10;
+        for memory_mb in [edge - 100, edge, u64::MAX - 64, u64::MAX] {
+            for shared in [None, Some("/g/1")] {
+                let r = Request {
+                    memory_mb,
+                    shared_file_mb: memory_mb,
+                    ..req("n", shared)
+                };
+                let e = decide(&c, &roomy(), &[], &r).unwrap_err().0;
+                assert!(e.contains(NEVER_FITS), "{memory_mb}: {e}");
+            }
+        }
+        assert_eq!(vm_ceiling_mb(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn huge_totals_and_floors_refuse_and_leave_no_headroom() {
+        let c = cfg();
+        let mut u = roomy();
+        // Running VMs, shared files and pending VMs, each summing past u64.
+        u.vms = vec![vm("a", u64::MAX, None), vm("b", 1024, None)];
+        assert_eq!(u.vm_rss_mb(), u64::MAX);
+        assert!(decide(&c, &u, &[], &req("n", None)).is_err());
+        assert_eq!(headroom_mb(&c, &u, &[]), Some(0));
+
+        let mut u = roomy();
+        u.shared = vec![("/g/1".into(), u64::MAX), ("/g/2".into(), 1024)];
+        assert!(decide(&c, &u, &[], &req("n", None)).is_err());
+        assert_eq!(headroom_mb(&c, &u, &[]), Some(0));
+
+        let pending = [
+            pend("p", u64::MAX, Some(("/g/1", u64::MAX))),
+            pend("q", 1024, None),
+        ];
+        assert_eq!(pending_totals(&roomy(), &pending).mb, u64::MAX);
+        assert!(decide(&c, &roomy(), &pending, &req("n", None)).is_err());
+        assert_eq!(headroom_mb(&c, &roomy(), &pending), Some(0));
+
+        // A floor set past u64 (the setting is read as a float).
+        let c = DensityConfig {
+            min_available_mb: u64::MAX,
+            ..cfg()
+        };
+        let e = decide(&c, &roomy(), &[], &req("n", None)).unwrap_err().0;
+        assert!(e.contains("available"), "{e}");
+        assert_eq!(headroom_mb(&c, &roomy(), &[]), Some(0));
+    }
+
+    #[test]
+    fn a_full_hypervisor_count_does_not_wrap() {
+        let mut u = roomy();
+        u.hypervisor = Some(HypervisorSlots {
+            max: u32::MAX,
+            used: u32::MAX,
+        });
+        let pending = [pend("p", 64, None)];
+        let e = decide(&cfg(), &u, &pending, &req("n", None)).unwrap_err().0;
+        assert!(e.contains("hypervisor"), "{e}");
+        assert_eq!(headroom_mb(&cfg(), &u, &pending), Some(0));
+    }
+
+    #[test]
+    fn windows_memory_is_the_commit_charge_and_what_of_it_is_in_ram() {
+        let m = ProcessMemory::windows(4 << 30, 300 << 20);
+        assert_eq!((m.private, m.in_ram), (4 << 30, 300 << 20));
+        // Shared pages in the working set are not the process's own.
+        let m = ProcessMemory::windows(10 << 20, 50 << 20);
+        assert_eq!((m.private, m.in_ram), (10 << 20, 10 << 20));
+        let m = ProcessMemory::touched(300 << 20);
+        assert_eq!((m.private, m.in_ram), (300 << 20, 300 << 20));
+    }
+
+    /// Windows commits a VM's whole guest RAM as it starts, while available
+    /// physical memory falls only as the guest touches it: until the launch
+    /// finishes, the rest is still to come out of what is available.
+    #[test]
+    fn committed_memory_not_yet_in_ram_is_still_owed_by_the_host() {
+        let c = cfg();
+        let mut u = Usage {
+            vms: vec![VmUse {
+                in_ram_mb: 100,
+                ..vm("a", 4096, None)
+            }],
+            host: host(16384, 6000),
+            host_cpus: 8,
+            ..Default::default()
+        };
+        let pending = [pend("a", 4096, None)];
+        let t = pending_totals(&u, &pending);
+        // The limit already counts all of it; available memory does not.
+        assert_eq!((t.mb, t.from_available_mb), (0, 3996));
+        assert_eq!(headroom_mb(&c, &u, &pending), Some(6000 - 3996 - 1024));
+        let e = decide(&c, &u, &pending, &req("n", None)).unwrap_err().0;
+        assert!(e.contains("available"), "{e}");
+        // All in RAM: nothing more to come.
+        u.vms[0].in_ram_mb = 4096;
+        assert_eq!(pending_totals(&u, &pending).from_available_mb, 0);
+        assert!(decide(&c, &u, &pending, &req("n", None)).is_ok());
+    }
+
     /// The cheap `/proc/<pid>/status` counters report what `smaps_rollup`
     /// does (which walks the page tables), and see touched memory.
     #[test]
@@ -1773,6 +1802,16 @@ mod tests {
             "status {fast} MiB vs smaps_rollup {slow} MiB"
         );
         std::hint::black_box(&ballast);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn measures_this_windows_process() {
+        let u = measure(&[("me".into(), std::process::id(), 2, 1024, None)]);
+        assert_eq!(u.vms.len(), 1);
+        assert!(u.vms[0].in_ram_mb <= u.vms[0].private_mb, "{u:?}");
+        let h = u.host.unwrap();
+        assert!(h.available_mb <= h.total_mb, "{h:?}");
     }
 
     #[test]

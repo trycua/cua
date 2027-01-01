@@ -1,6 +1,6 @@
 ---
 title: "Processes and files"
-description: "cua.env.v1 ProcessService and FilesystemService: guest processes, and stat, list, watch, read, chunked upload and signed URLs."
+description: "cua.env.v1 ProcessService, AgentRunsService and FilesystemService: guest processes, agent run records, and stat, list, watch, read, chunked upload and signed URLs."
 ---
 
 {/*
@@ -11,9 +11,9 @@ description: "cua.env.v1 ProcessService and FilesystemService: guest processes, 
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-Detached, reattachable guest processes with PTY support and bounded scrollback; file and directory operations, watchers, chunked transfers and signed HTTP URLs.
+Detached, reattachable guest processes with PTY support and bounded scrollback; the records of agent runs, read without starting a process; file and directory operations, watchers, chunked transfers and signed HTTP URLs.
 
-Source: `libs/cua/proto/cua/env/v1/process.proto`, `libs/cua/proto/cua/env/v1/filesystem.proto`.
+Source: `libs/cua/proto/cua/env/v1/process.proto`, `libs/cua/proto/cua/env/v1/agent_runs.proto`, `libs/cua/proto/cua/env/v1/filesystem.proto`.
 
 ## ProcessService
 
@@ -162,6 +162,31 @@ until started (also across a restart of cua-spacesd).
 `/cua.env.v1.ProcessService/GetServiceLogs`, unary: [`GetServiceLogsRequest`](#getservicelogsrequest) to [`GetServiceLogsResponse`](#getservicelogsresponse).
 
 The end of a service's log.
+
+## AgentRunsService
+
+`cua.env.v1.AgentRunsService`
+
+Reads the records of the coding-agent runs on this machine.
+
+A run is a detached process (tag `cua-agent/<run>`) whose facts are files
+under `~/.cua/agents/<run>/`. Clients poll the list to draw it, so this
+service only reads those files and the table of managed processes: it
+starts nothing, writes nothing, and a host records its calls as
+background, never as someone connected. Starting, messaging and stopping a
+run stay with `ProcessService` and `FilesystemService`.
+
+| RPC | Request | Response | Kind |
+| --- | --- | --- | --- |
+| [`ListAgentRuns`](#agentrunsservicelistagentruns) | [`ListAgentRunsRequest`](#listagentrunsrequest) | [`ListAgentRunsResponse`](#listagentrunsresponse) | unary |
+
+### AgentRunsService.ListAgentRuns
+
+`/cua.env.v1.AgentRunsService/ListAgentRuns`, unary: [`ListAgentRunsRequest`](#listagentrunsrequest) to [`ListAgentRunsResponse`](#listagentrunsresponse).
+
+The runs on this machine, by run id, one page at a time. A server that
+cannot read the acting user's files itself answers `UNIMPLEMENTED`, like
+one that predates the service: list through `ProcessService` there.
 
 ## FilesystemService
 
@@ -846,6 +871,36 @@ What `ControlService` does.
 | `SERVICE_ACTION_START` | 1 | Start it (no-op when it runs). |
 | `SERVICE_ACTION_STOP` | 2 | Stop it and keep it stopped. |
 | `SERVICE_ACTION_RESTART` | 3 | Stop it, then start it. |
+
+## Types in `cua/env/v1/agent_runs.proto`
+
+### ListAgentRunsRequest
+
+Request for `AgentRunsService.ListAgentRuns`.
+
+| Field | # | Type | Description |
+| --- | --- | --- | --- |
+| `after_run_id` | 1 | `string` | Runs after this one (`ListAgentRunsResponse.next_run_id` of the page before; empty: from the start). |
+
+### AgentRunRecord
+
+One run's record.
+
+| Field | # | Type | Description |
+| --- | --- | --- | --- |
+| `run_id` | 1 | `string` | The run (`run-<hex>`): the name of its directory. |
+| `meta_json` | 2 | `bytes` | Its `meta.json`, as written when it started. |
+| `state_json` | 3 | `bytes` | Its `state.json`, as the runner last wrote it (empty: none yet, or not readable). |
+| `alive` | 4 | `bool` | Its process is running. |
+
+### ListAgentRunsResponse
+
+Response for `AgentRunsService.ListAgentRuns`.
+
+| Field | # | Type | Description |
+| --- | --- | --- | --- |
+| `runs` | 1 | repeated [`AgentRunRecord`](#agentrunrecord) | This page's runs, ordered by run id. |
+| `next_run_id` | 2 | `string` | Pass as `after_run_id` for the next page (empty: this is the last). |
 
 ## Types in `cua/env/v1/filesystem.proto`
 

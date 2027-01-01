@@ -151,6 +151,9 @@ public final class AppModel {
     var comeForward: @MainActor () -> Void = { if NSApp != nil { PermissionGuide.bringAppForward() } }
     /// Tells one sign-in from the next (a timeout of an old one is ignored).
     private var signInAttempt = 0
+    /// Bumped by every sign-in and sign-out: what was asked for one account
+    /// is dropped when its answer comes in for another, or for none.
+    private var accountGeneration = 0
     /// The attempt in progress asked for a code instead of the browser's way back.
     private var signInByCode = false
     public private(set) var telemetryInput: AppTelemetryInput?
@@ -187,6 +190,7 @@ public final class AppModel {
     public let pageDropTargets = SidebarDropTargets()
     public var settings: AppSettings
     let settingsPath: String
+    @ObservationIgnored private var settingsFile: SettingsFile
     /// Settings → About and the updater (none until `AppEnvironment`
     /// starts one).
     public var updates = UpdatesModel(updater: nil)
@@ -220,7 +224,9 @@ public final class AppModel {
         self.keyvault = keyvault
         self.onboarding = onboarding
         self.settingsPath = settingsPath
-        let settings = appSettingsLoad(path: settingsPath)
+        var settingsFile = SettingsFile(path: settingsPath)
+        let settings = settingsFile.load()
+        self.settingsFile = settingsFile
         self.settings = settings
         self.wizard = WizardModel(env: AppWizardEnv(
             defaultLocation: settings.defaultLocation,
@@ -455,6 +461,7 @@ public final class AppModel {
         let wanted = Set(targets.map(\.id))
         machineHealth = machineHealth.filter { wanted.contains($0.key) }
         let backend = self.backend
+        let deadline = self.healthDeadline
         var pending = targets[...]
         while !pending.isEmpty {
             let batch = pending.prefix(Self.healthConcurrency)
@@ -463,7 +470,7 @@ public final class AppModel {
                 for t in batch {
                     group.addTask {
                         let machine = t.target.isEmpty ? nil : t.target
-                        let r = await withTimeout(seconds: Self.healthTimeout) {
+                        let r = await withTimeout(seconds: Self.healthTimeout, deadline: deadline) {
                             try await backend.machineHealth(machine: machine)
                         }
                         switch r {
@@ -489,7 +496,7 @@ public final class AppModel {
         if let this = targets.first(where: { $0.target.isEmpty }),
            let h = machineHealth[this.id], Self.localNetworkFails(h),
            await restartDaemonIfLocalNetworkStale() {
-            let r = await withTimeout(seconds: Self.healthTimeout) { [backend = self.backend] in
+            let r = await withTimeout(seconds: Self.healthTimeout, deadline: healthDeadline) { [backend = self.backend] in
                 try await backend.machineHealth(machine: nil)
             }
             if case .success(var fresh) = r {
@@ -571,9 +578,25 @@ public final class AppModel {
         return out
     }
 
+    /// Whether `space` is a direct host registered by address that advertises
+    /// `host_spaces` (with no host above it), matching `machines::is_direct_host`.
+    static func isDirectHost(_ space: AppSpace) -> Bool {
+        guard space.provider == .direct,
+              space.host?.isEmpty ?? true,
+              space.id.hasPrefix("direct:"),
+              space.id.count > "direct:".count else { return false }
+        return space.sdk?.features.contains("host_spaces") ?? false
+    }
+
+    private static func directHostId(_ space: AppSpace) -> String? {
+        guard isDirectHost(space) else { return nil }
+        let trimmed = space.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? String(space.id.dropFirst("direct:".count)) : trimmed
+    }
+
     /// Your Spaces: neither This machine nor one of your machines.
     var realSpaces: [AppSpace] {
-        spaces.filter { !$0.id.hasPrefix("relay:") && !detail($0).isHost && !$0.hidden }
+        spaces.filter { !$0.id.hasPrefix("relay:") && !Self.isDirectHost($0) && !detail($0).isHost && !$0.hidden }
     }
 
     /// Where "Add a computer" opens: the New UI's sheet (one row per way to
@@ -763,6 +786,13 @@ public final class AppModel {
     public private(set) var lastListAnswer: Date?
     /// The list health's clock (tests step it instead of waiting).
     @ObservationIgnored var listClock: @MainActor () -> Date = { Date() }
+    /// Timer for `listTimeout` and `hostTimeout` (tests replace it so a pause
+    /// on the main actor from another suite does not expire an in-memory read).
+    @ObservationIgnored var listDeadline: DeadlineScheduler = dispatchDeadline
+    /// Timer for `createAcceptTimeout` and best-effort create cancellation.
+    @ObservationIgnored var createDeadline: DeadlineScheduler = dispatchDeadline
+    /// Timer for `healthTimeout` and daemon local-network checks.
+    @ObservationIgnored var healthDeadline: DeadlineScheduler = dispatchDeadline
     /// Since when the list has been watched (the live services came in, or
     /// the last reconnect).
     private var listWatchedSince = Date()
@@ -818,11 +848,18 @@ public final class AppModel {
     /// The daemon's push of list changes (`watchList`), while it is kept.
     private var listWatch: AnyObject?
     /// The read a push started, and whether another push came meanwhile.
-    private var listPushRead: Task<Void, Never>?
+    @ObservationIgnored private(set) var listPushRead: Task<Void, Never>?
     private var listPushedAgain = false
     /// How long a push waits for the next one before the list is read (a
     /// computer coming up moves several of its Spaces at once).
     static let listPushSettleMs = 100
+    /// Waits out the push settle window before reading (tests hold and release it).
+    @ObservationIgnored var listPushSettle: @MainActor (Duration) async -> Void = {
+        try? await Task.sleep(for: $0)
+    }
+    /// Called after each push reaches the main actor (tests wait on delivery
+    /// instead of polling with sleeps).
+    @ObservationIgnored var onListPush: (@MainActor () -> Void)?
 
     /// Push: the daemon says when the list changed (a Space started or
     /// stopped on another computer, one came up or went away), and the list
@@ -837,12 +874,15 @@ public final class AppModel {
 
     /// One read per burst of pushes; a push during a read reads once more.
     func listPushed() {
+        defer { onListPush?() }
         guard listPushRead == nil else {
             listPushedAgain = true
             return
         }
         listPushRead = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(Self.listPushSettleMs))
+            if let settle = self?.listPushSettle {
+                await settle(.milliseconds(Self.listPushSettleMs))
+            }
             while let self {
                 self.listPushedAgain = false
                 await self.refresh(fresh: true)
@@ -905,7 +945,7 @@ public final class AppModel {
             await self.host.reconcileAccount(ifOlderThan: Self.accountCheckInterval)
         }
         hostInFlight = task
-        let finished = await withDeadline(seconds: hostTimeout) { await task.value }
+        let finished = await withDeadline(seconds: hostTimeout, deadline: listDeadline) { await task.value }
         if finished, hostInFlight == task { hostInFlight = nil }
     }
 
@@ -913,21 +953,21 @@ public final class AppModel {
     /// with the number of the read that answered. `fresh`: a new read, not
     /// one already in flight, which started before the change just made
     /// and may answer without it.
-    private func readRows(fresh: Bool = false) async throws -> (list: AppListRead, read: Int) {
+    private func readRows(fresh: Bool = false) async -> (answer: Result<AppListRead, Error>, read: Int) {
         if fresh || rowsInFlight == nil {
             rowsReads += 1
             rowsInFlightRead = rowsReads
             rowsInFlight = Task { [backend] in try await backend.listRead() }
         }
-        guard let task = rowsInFlight else { throw CancellationError() }
         let read = rowsInFlightRead
-        let result = await withTimeout(seconds: listTimeout) { try await task.value }
+        guard let task = rowsInFlight else { return (.failure(CancellationError()), read) }
+        let result = await withTimeout(seconds: listTimeout, deadline: listDeadline) { try await task.value }
         if case .failure(TimeoutError.timedOut) = result {
             // Still running: the next refresh waits on the same read.
         } else if rowsInFlight == task {
             rowsInFlight = nil
         }
-        return (try result.get(), read)
+        return (result, read)
     }
 
     /// Re-reads the registry (and the host). Bounded: a daemon that stopped
@@ -940,8 +980,9 @@ public final class AppModel {
         // machine" joins them once the host answered (it recomposes then).
         async let hostRead: Void = refreshHostThenRecompose()
         defer { followIncompleteList() }
+        let (answer, read) = await readRows(fresh: fresh)
         do {
-            let (list, read) = try await readRows(fresh: fresh)
+            let list = try answer.get()
             lastListOk = listClock()
             lastListAnswer = lastListOk
             // A read from before a newer one already shown is out of date.
@@ -967,7 +1008,7 @@ public final class AppModel {
             await hostRead
             // Your machines' load for their sidebar lines, every so often
             // (each machine is asked; never holds up the list).
-            if registrySpaces.contains(where: { $0.id.hasPrefix("relay:") }),
+            if registrySpaces.contains(where: { $0.id.hasPrefix("relay:") || Self.isDirectHost($0) }),
                hostsReadAt.map({ Date().timeIntervalSince($0) >= Self.hostsRefreshInterval }) ?? true {
                 hostsReadAt = Date()
                 Task { await refreshHosts() }
@@ -982,6 +1023,11 @@ public final class AppModel {
                 Task { await persistent.loadAgents() }
             }
             if selection == nil, let first = sidebar.selectedId { selection = .space(first) }
+            // The previews of Spaces that are gone (deleted from another
+            // computer, no longer shared) go too, once the list is whole: a
+            // computer that did not answer has not lost its Spaces. As the
+            // list is now: a newer read may have shown while this waited.
+            if !listIncomplete, !listStale, rosterError == nil { thumbnails.retain(Set(spaces.map(\.id))) }
             // A preview for every running Space from the daemon's cache
             // (it survives restarts), before one is opened.
             let running = streamableSpaceIds
@@ -992,6 +1038,11 @@ public final class AppModel {
             await hostRead
         } catch {
             if Self.daemonAnswered(error) { lastListAnswer = listClock() }
+            // A read from before a newer one already shown says nothing new.
+            guard read >= rowsShownRead else {
+                await hostRead
+                return
+            }
             // Errors may contain server bodies or credential-bearing URLs.
             rosterError = loaded
                 ? "Could not refresh Spaces. Previously loaded rows may be out of date."
@@ -1084,17 +1135,19 @@ public final class AppModel {
     /// seconds even when one of them hangs (New UI's `spaces.createOptions`
     /// must answer before the page stops waiting).
     public func newSpaceEnv() async -> AppWizardEnv {
+        hostsGeneration &+= 1
+        let generation = hostsGeneration
         async let runtimesProbe = backend.localRuntimes()
         async let storageProbe = backend.localStorage()
         async let gpusProbe = backend.gpuChoices()
-        async let hostsProbe = backend.hosts()
+        async let hostsProbe = readHosts()
         async let lumeProbe = backend.lumeSource()
         async let linuxProbe = backend.linuxSource()
         async let macosVmsProbe = backend.runningMacosVms()
         await self.cloud.refresh()
         let (runtimes, storage, gpus) = await (runtimesProbe, storageProbe, gpusProbe)
         (lumeSource, linuxSource) = await (lumeProbe, linuxProbe)
-        hosts = await hostsProbe
+        applyHosts(await hostsProbe, generation: generation)
         // Lume did not answer this time: keep what it said last (a VM that
         // stopped since shows on the next read that answers).
         runningMacosVms = await macosVmsProbe ?? runningMacosVms
@@ -1127,24 +1180,66 @@ public final class AppModel {
     /// Your machines that provide Spaces, as New Space or the sidebar last
     /// read them.
     var hosts: [AppSpaceHost] = []
+    /// Why the last read of your machines that provide Spaces failed, when it
+    /// did (nil when the last read worked).
+    public private(set) var hostsError: String?
     /// When the sidebar last asked for `hosts`.
     @ObservationIgnored private var hostsReadAt: Date?
+    /// Monotonic counter guarding `hosts` and `hostsError` writes so a stale
+    /// in-flight background refresh cannot overwrite a newer foreground read.
+    @ObservationIgnored private var hostsGeneration: UInt64 = 0
     /// How often the sidebar asks your machines how busy they are.
     static let hostsRefreshInterval: TimeInterval = 30
+
+    private nonisolated func readHosts() async -> Result<[AppSpaceHost], Error> {
+        do {
+            return .success(try await backend.hosts())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func applyHosts(_ result: Result<[AppSpaceHost], Error>, generation: UInt64) {
+        guard generation == hostsGeneration else { return }
+        switch result {
+        case .success(let found):
+            hosts = found
+            hostsError = nil
+        case .failure(let error):
+            hostsError = Self.hostsErrorMessage(error)
+        }
+    }
+
+    static func hostsErrorMessage(_ error: Error) -> String {
+        if error is TimeoutError {
+            return "Could not check your other computers within \(Int(LiveSpacesBackend.probeSeconds)) s. Try again."
+        }
+        let detail = LiveSpacesBackend.words(error).trimmingCharacters(in: .whitespacesAndNewlines)
+        if detail.isEmpty {
+            return "Could not load your other computers. Try again."
+        }
+        return "Could not load your other computers: \(detail)"
+    }
 
     /// Reads your machines that provide Spaces again (how busy each is).
     func refreshHosts() async {
         hostsReadAt = Date()
-        hosts = await backend.hosts()
+        hostsGeneration &+= 1
+        let generation = hostsGeneration
+        applyHosts(await readHosts(), generation: generation)
     }
 
     /// The one short line under one of your machines in the sidebar ("3
     /// running · 40% CPU", "Paused"); `nil` for any other row, or while the
     /// machine is offline or reports no load.
     func hostLoadLine(_ rowId: String) -> String? {
-        guard rowId.hasPrefix("relay:") else { return nil }
-        let id = String(rowId.dropFirst("relay:".count))
-        return hosts.first { $0.id == id }.flatMap { appHostLoadText(host: $0) }
+        if rowId.hasPrefix("relay:") {
+            let id = String(rowId.dropFirst("relay:".count))
+            return hosts.first { $0.via == "relay" && $0.id == id }.flatMap { appHostLoadText(host: $0) }
+        }
+        guard let space = spaces.first(where: { $0.id == rowId }),
+              let id = Self.directHostId(space) else { return nil }
+        return hosts.first { $0.via == "direct" && ($0.id == id || $0.id == space.id) }.flatMap { appHostLoadText(host: $0) }
     }
 
     /// Which Lume macOS Spaces run on (`runtime.lume`), once read.
@@ -1286,8 +1381,15 @@ public final class AppModel {
         // that machine's own record of the Space it is creating is not a
         // second row next to this one, and a failure names the machine.
         let machine = args.on.hasPrefix("host:") ? String(args.on.dropFirst("host:".count)) : nil
+        let isDirect = machine.map { id in
+            if let host = hosts.first(where: { $0.id == id }) {
+                return host.via == "direct"
+            }
+            guard hosts.isEmpty || id.hasPrefix("direct:") else { return false }
+            return spaces.contains { Self.isDirectHost($0) && ($0.id == id || Self.directHostId($0) == id) }
+        } ?? false
         sendCreate(.start(id: pendingId, name: args.name ?? "", os: os,
-                          provider: args.on == "local" ? .local : .relay,
+                          provider: args.on == "local" ? .local : (isDirect ? .direct : .relay),
                           now: Self.nowMs(),
                           image: args.image, kind: args.kind, hostArch: Self.hostArch, gpu: args.gpu != nil,
                           host: machine, hostName: machine.flatMap(machineName(of:)), parent: nil))
@@ -1297,10 +1399,12 @@ public final class AppModel {
     }
 
     /// The name of one of your machines, from the Spaces it provides (or its
-    /// own entry on the relay).
+    /// own entry on the relay or direct host list).
     private func machineName(of id: String) -> String? {
         spaces.first { $0.id == "relay:\(id)" }?.name
             ?? spaces.first { $0.host == id && $0.hostName != nil }?.hostName
+            ?? hosts.first { $0.id == id }?.name
+            ?? spaces.first { Self.isDirectHost($0) && ($0.id == id || Self.directHostId($0) == id) }?.name
     }
 
     /// Asks for macOS Local Network access before a macOS Space is created
@@ -1348,9 +1452,9 @@ public final class AppModel {
             daemonLocalNetworkBusy = false
             daemonLocalNetworkAt = Date()
         }
-        var answer = await withTimeout(seconds: 20) { [backend] in try await backend.machineHealth(machine: nil) }
+        var answer = await withTimeout(seconds: 20, deadline: healthDeadline) { [backend] in try await backend.machineHealth(machine: nil) }
         if case .success(let health) = answer, Self.localNetworkFails(health), await restartDaemonIfLocalNetworkStale() {
-            answer = await withTimeout(seconds: 20) { [backend] in try await backend.machineHealth(machine: nil) }
+            answer = await withTimeout(seconds: 20, deadline: healthDeadline) { [backend] in try await backend.machineHealth(machine: nil) }
         }
         guard case .success(let health) = answer,
               let check = health.checks.first(where: { $0.id == "machine.local_network" }) else { return }
@@ -1504,7 +1608,8 @@ public final class AppModel {
     private func awaitAccepted(_ create: Task<String, Error>, accepted: CreateAcceptance,
                                pendingId: String) async throws -> String {
         let limit = createAcceptTimeout
-        let first = await withTimeout(seconds: limit) { try await create.value }
+        let deadline = createDeadline
+        let first = await withTimeout(seconds: limit, deadline: deadline) { try await create.value }
         switch first {
         case .success(let id): return id
         case .failure(TimeoutError.timedOut) where !accepted.done:
@@ -1514,7 +1619,7 @@ public final class AppModel {
             // retry goes over the new one under the same create id.
             if let connection = accepted.connection {
                 Task.detached {
-                    _ = await withTimeout(seconds: 30) { try await connection.cancelCreate(createId: pendingId) }
+                    _ = await withTimeout(seconds: 30, deadline: deadline) { try await connection.cancelCreate(createId: pendingId) }
                 }
             }
             Task { @MainActor [weak self] in await self?.reconnectNow(reason: "a create was not taken") }
@@ -1715,7 +1820,12 @@ public final class AppModel {
     }
 
     public func saveSettings() {
-        try? appSettingsSave(path: settingsPath, settings: settings)
+        let saved = settingsFile.save(settings)
+        guard saved != settings else { return }
+        // The file could not be read at launch and now can: its settings are back.
+        settings = saved
+        keyvault.dismissed = saved.dismissedAccess
+        notch.setPinned(saved.notchPinned)
     }
 
     // MARK: - Tips
@@ -1808,7 +1918,8 @@ public final class AppModel {
     /// Runs attempt `current`: every way it ends is shown (`signIn`), never
     /// a silent stop.
     func runSignIn(_ current: Int) async {
-        guard let account else { return }
+        guard let account, signInAttempt == current else { return }
+        let generation = accountGeneration
         do {
             let attempt = signInByCode ? try await account.beginSignIn(code: true) : try await account.beginSignIn()
             // Cancelled, retried or signed in while it started.
@@ -1826,6 +1937,13 @@ public final class AppModel {
             // take it, even when a retry or Cancel superseded this one (an
             // earlier tab confirmed after all). Only a sign-out since then
             // leaves it.
+            guard accountGeneration == generation else {
+                // Signed out (or in, another way) since. The browser stored
+                // this session all the same: signed out must stay signed out
+                // at the next launch too.
+                if identity == nil, signIn == .idle { try? await account.signOut() }
+                return
+            }
             // Only a sign-in still waiting on screen brings the app forward;
             // one a retry, Cancel or the timeout ended must not pull the
             // person out of what they went on to do.
@@ -1833,10 +1951,20 @@ public final class AppModel {
             let shown = signInAttempt == current && waiting
             guard signInAttempt == current || identity == nil else { return }
             signInAttempt += 1
+            accountGeneration += 1
+            let mine = accountGeneration
             let previous = identity
-            identity = who ?? account.identity()
+            let next = who ?? account.identity()
+            if previous != nil, next != previous { forgetAccountSpaces() }
+            identity = next
             host.identity = identity
             devices.signedIn = identity != nil
+            if identity != previous {
+                // Nothing of the last account shows as this one's.
+                devices.forgetAccount()
+                teamsState = .loading
+                shareRemovalNote = nil
+            }
             // Activation funnel: the first run's page records `signed_in` on
             // its own (the core's flow); a sign-in once it is done (from
             // Settings, the machines page) records it here, for a new account.
@@ -1845,10 +1973,13 @@ public final class AppModel {
             }
             signIn = .idle
             signInURL = nil
+            rereadList()
             if shown { comeForward() }
             // Relay sharing paused while signed out comes back for its
             // owner (another account is asked to set it up again).
             await host.reconcileAccount()
+            // Signed out again meanwhile: this computer is not added.
+            guard accountGeneration == mine else { return }
             // Signing in adds this computer (a computer set up before keeps its settings).
             await host.addAfterSignIn()
             await reloadTeams()
@@ -1897,16 +2028,62 @@ public final class AppModel {
                                                     hasUrl: signInURL != nil))
     }
 
+    /// The account left: its relay Spaces and machines go now, not when the
+    /// next read answers (it may fail). What runs on this Mac or was added
+    /// by address stays: it works signed out.
+    private func forgetAccountSpaces() {
+        // Reads already asked may still answer for it.
+        rowsReads += 1
+        rowsShownRead = rowsReads
+        rowsInFlight = nil
+        hostsGeneration &+= 1
+        hosts = []
+        hostsError = nil
+        listCreating = []
+        registrySpaces.removeAll { $0.provider == .relay }
+        if loaded { recompose() }
+    }
+
+    /// Reads the list for the account now signed in; a sign-in or sign-out
+    /// never waits on it.
+    private func rereadList() {
+        Task { await refresh(fresh: true) }
+    }
+
     public func signOut() async {
-        try? await account?.signOut()
+        // A sign-in still in the browser is over, and reads of this account
+        // still out are dropped, from now on.
+        accountGeneration += 1
+        signInAttempt += 1
+        let generation = accountGeneration
+        signIn = .idle
+        signInURL = nil
+        do {
+            try await account?.signOut()
+        } catch {
+            // Still signed in as far as this Mac knows: say so, rather than
+            // show signed out over a session that works.
+            if let who = account?.identity() {
+                guard accountGeneration == generation else { return }
+                identity = who
+                show(error: "Could not sign out: \(LiveSpacesBackend.words(error))")
+                // A read of Teams this dropped starts over.
+                if teamsState == .loading { await reloadTeams() }
+                return
+            }
+        }
+        // Signed in again while it signed out.
+        guard accountGeneration == generation else { return }
+        if identity != nil { forgetAccountSpaces() }
         identity = nil
         host.identity = nil
         devices.signedIn = false
         teamsState = .signedOut
+        shareRemovalNote = nil
+        rereadList()
         // Signed out: relay sharing stops (the setup stays to resume).
         await host.reconcileAccount()
         await devices.refresh()
-        signIn = .idle
     }
 
     // MARK: - Settings page
@@ -2012,7 +2189,9 @@ public final class AppModel {
             shareRemovalNote = nil
             return
         }
+        let generation = accountGeneration
         let removals = (try? await teamsReader.shareRemovals()) ?? []
+        guard accountGeneration == generation else { return }
         shareRemovalNote = appShareRemovalNote(removals: removals)
     }
 
@@ -2031,11 +2210,13 @@ public final class AppModel {
             return
         }
         if case .ready = teamsState {} else { teamsState = .loading }
+        let generation = accountGeneration
         do {
             let input = try await teamsReader.teams()
-            guard identity != nil else { return }
+            guard accountGeneration == generation else { return }
             teamsState = input.state
         } catch {
+            guard accountGeneration == generation else { return }
             teamsState = .failed(message: LiveSpacesBackend.words(error))
         }
     }
@@ -2052,6 +2233,7 @@ public final class AppModel {
     /// the cua home keeps them: what `cua experiments enable` set shows here
     /// the next time Settings is read.
     public func refreshDaemonExperiments() {
+        guard !SettingsFile.unreadable(settingsPath) else { return }
         let kept = appSettingsLoad(path: settingsPath).experiments
         guard kept.ciRunners != settings.experiments.ciRunners
             || kept.tcpShares != settings.experiments.tcpShares
@@ -2233,8 +2415,7 @@ public final class AppModel {
         case "launch-at-login":
             setLaunchAtLogin(option == "on")
         case "keyvault-auto-wipe":
-            await keyvault.setAutoWipe(option == "on")
-            if let error = keyvault.error { show(error: error) }
+            if let error = await keyvault.setAutoWipe(option == "on").error { show(error: error) }
         case "keyvault-site-icons":
             settings.keyvaultSiteIcons = option == "on"
             saveSettings()
@@ -2243,8 +2424,7 @@ public final class AppModel {
         case "keyvault-unlock-prompt":
             // On shows the prompt (Never ask again off); off is the stored
             // "Never ask again".
-            await keyvault.setSkipUnlockPrompt(option != "on")
-            if let error = keyvault.error { show(error: error) }
+            if let error = await keyvault.setSkipUnlockPrompt(option != "on").error { show(error: error) }
         case "tips", "reset-tips", "close-window", "close-notice":
             // General's Show tips, Reset tips and "When I close the window": the core's rule (`settings::choose`).
             settings = appSettingsChoose(settings: settings, row: row, option: option)

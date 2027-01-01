@@ -28,9 +28,11 @@
 //! * **A pipe, not a TCP port.** Windows reaches the engine at the named pipe
 //!   `\\.\pipe\cua-engine-<tag>` ([`pipe_name`]), served by the cua daemon:
 //!   each connection runs `socat` in the distribution against Docker's
-//!   socket. Only this user (the pipe's default security) and no remote
-//!   client can connect; Docker is never published on a TCP port.
-//!   [`crate::container::ContainerRuntime`] connects to it unchanged.
+//!   socket. Only this user can connect (the pipe's access list) and no remote
+//!   client; Docker is never published on a TCP port. The name proves nothing:
+//!   [`crate::container::ContainerRuntime`] checks that this user serves the
+//!   pipe before it sends anything, and a pipe somebody else holds is an error
+//!   (`crate::winpipe`).
 //! * **When it cannot.** WSL2 missing, off or without virtualization is
 //!   reported with what to turn on ([`classify_failure`]), never "install
 //!   Docker".
@@ -47,18 +49,26 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use super::Pin;
+use super::hyperv::Backend;
+#[cfg(feature = "lume")]
+use super::setup::Next;
+use super::setup::{Record, State};
 use crate::error::{Result, VmmError};
 use crate::host;
 
-/// The Ubuntu release of the pinned rootfs. Ubuntu, not Alpine: cua's engine
-/// helper (checkpoints, egress rules) runs in a privileged container that
-/// bind-mounts the engine's `/usr` and starts `/usr/bin/sleep`, and calls
-/// `chroot`, so the engine's Linux must have Ubuntu's merged-`/usr`
-/// layout and GNU userland, as the Mac's runtime (Colima's Ubuntu) does.
+/// The Ubuntu release of the pinned rootfs. Kept on Ubuntu rather than Alpine
+/// so the managed Windows runtime matches the Mac runtime's (Colima's) GNU
+/// userland and ships `docker.io`, `nftables`, `iproute2`, `socat` and the
+/// tools [`HELPER_CHECK`] verifies.
 pub const BASE_VERSION: &str = "24.04.5";
 
 /// What the one-time setup installs, from Ubuntu's archive.
 pub const PACKAGES: &str = "docker.io iptables nftables iproute2 socat ca-certificates";
+
+/// The same from Alpine's: setup version 1 imported an Alpine rootfs, and its
+/// distributions are upgraded where they are.
+pub const ALPINE_PACKAGES: &str =
+    "docker iptables nftables iproute2 socat ca-certificates util-linux coreutils";
 
 /// Docker's default bridge, away from WSL's own `172.x` subnets.
 pub const BRIDGE_CIDR: &str = "10.230.0.1/24";
@@ -68,7 +78,9 @@ pub const ADDRESS_POOL: &str = "10.231.0.0/16";
 /// Docker's socket inside the distribution.
 pub const GUEST_SOCKET: &str = "/run/cua/docker.sock";
 
-/// Bumped when the one-time setup changes: an older distribution is set up again.
+/// Bumped when the one-time setup changes. An older distribution then runs
+/// [`configure_script`] and [`install_script`] again with its disk in place, so
+/// both must work on every distribution an earlier version made.
 pub const SETUP_VERSION: u32 = 3;
 
 /// The pinned Ubuntu base rootfs for this PC's architecture.
@@ -165,21 +177,15 @@ pub fn install_dir() -> PathBuf {
     super::root().join("wsl")
 }
 
-/// Written once the distribution is set up (its [`SETUP_VERSION`]).
-pub fn marker() -> PathBuf {
-    marker_in(&install_dir())
+/// How far this home's setup got.
+pub fn state() -> State {
+    record_in(&install_dir(), &distro()).state()
 }
 
-fn marker_in(dir: &std::path::Path) -> PathBuf {
-    dir.join("provisioned")
-}
-
-/// Whether setup finished for this home (the distribution may be stopped).
-pub fn provisioned() -> bool {
-    std::fs::read_to_string(marker())
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .is_some_and(|v| v == SETUP_VERSION)
+/// WSL keeps an imported distribution's disk as `ext4.vhdx` in the folder it was
+/// imported to.
+fn record_in(dir: &std::path::Path, name: &str) -> Record {
+    Record::new(dir, name, dir.join("disk").join("ext4.vhdx"), SETUP_VERSION)
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +218,10 @@ impl WslOutput {
 pub trait Wsl: Send + Sync {
     /// `wsl.exe <args>`, killed after `secs`.
     async fn run(&self, args: &[String], secs: u64) -> std::io::Result<WslOutput>;
+
+    /// The distributions in this user's registry (`Lxss`), where WSL keeps
+    /// them, whatever their state.
+    fn registry(&self) -> std::io::Result<Vec<String>>;
 }
 
 /// The real `wsl.exe`.
@@ -265,6 +275,98 @@ impl Wsl for WslExe {
             stderr: decode(&out.stderr),
         })
     }
+
+    fn registry(&self) -> std::io::Result<Vec<String>> {
+        #[cfg(windows)]
+        {
+            lxss_names()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+}
+
+/// The `DistributionName` of every key under `Lxss`. No such key: WSL never
+/// registered one for this user.
+#[cfg(windows)]
+fn lxss_names() -> std::io::Result<Vec<String>> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+        RegOpenKeyExW,
+    };
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: opened below and closed once.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let failed = |code: u32| std::io::Error::from_raw_os_error(code as i32);
+    let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Lxss");
+    let value = wide("DistributionName");
+    let mut raw: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` ends with a NUL and `raw` outlives the call.
+    match unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut raw) } {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok(vec![]),
+        e => return Err(failed(e)),
+    }
+    let key = Key(raw);
+    let mut names = Vec::new();
+    for i in 0.. {
+        // A key's name has at most 255 characters.
+        let mut sub = [0u16; 256];
+        let mut len = sub.len() as u32;
+        // SAFETY: `len` is the room in `sub`; the other outputs are not asked for.
+        let r = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                i,
+                sub.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        match r {
+            ERROR_SUCCESS => {}
+            ERROR_NO_MORE_ITEMS => break,
+            e => return Err(failed(e)),
+        }
+        let mut name = [0u16; 512];
+        let mut bytes = std::mem::size_of_val(&name) as u32;
+        // SAFETY: both strings end with a NUL (RegEnumKeyExW wrote one in `sub`),
+        // and `bytes` is the room in `name`.
+        let r = unsafe {
+            RegGetValueW(
+                key.0,
+                sub.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                name.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        match r {
+            ERROR_SUCCESS => {
+                let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+                names.push(String::from_utf16_lossy(&name[..end]));
+            }
+            // Not a distribution's key.
+            ERROR_FILE_NOT_FOUND => {}
+            e => return Err(failed(e)),
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(windows)]
@@ -327,16 +429,45 @@ pub async fn probe(wsl: &dyn Wsl) -> Probe {
         Ok(o) if !o.ok() => return Probe::Unavailable(NOT_INSTALLED.into()),
         Ok(_) => {}
     }
-    match list(wsl, false).await {
-        Ok(names) => Probe::Available {
-            distro: names.iter().any(|n| n == &distro()),
+    match registration(wsl, &distro()).await {
+        Ok(r) => Probe::Available {
+            distro: r != Registration::Absent,
         },
         Err(e) => Probe::Unavailable(e),
     }
 }
 
+/// Whether WSL has a distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registration {
+    /// It is listed.
+    Listed,
+    /// It is in the registry and not listed: WSL is still importing or removing
+    /// it, or was interrupted.
+    Hidden,
+    /// Neither knows it.
+    Absent,
+}
+
+/// Asks WSL and the registry about `name`. An error is never "not there".
+pub async fn registration(wsl: &dyn Wsl, name: &str) -> std::result::Result<Registration, String> {
+    let has = |names: &[String]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+    if has(&list(wsl, false).await?) {
+        return Ok(Registration::Listed);
+    }
+    let known = wsl
+        .registry()
+        .map_err(|e| format!("could not read WSL's distributions from the registry: {e}"))?;
+    Ok(if has(&known) {
+        Registration::Hidden
+    } else {
+        Registration::Absent
+    })
+}
+
 /// Registered (or, with `running`, running) distribution names. A PC with
-/// none registered says so with a failing exit code: that is an empty list.
+/// none registered says so with a failing exit code: that alone is an empty
+/// list ([`none_registered`]), every other failure is an error.
 pub async fn list(wsl: &dyn Wsl, running: bool) -> std::result::Result<Vec<String>, String> {
     let mut a = args(&["-l", "-q"]);
     if running {
@@ -346,11 +477,39 @@ pub async fn list(wsl: &dyn Wsl, running: bool) -> std::result::Result<Vec<Strin
         .run(&a, 30)
         .await
         .map_err(|e| format!("wsl.exe did not answer: {e}"))?;
+    if !o.ok() {
+        let text = o.text();
+        if !running && none_registered(&text) && wsl.registry().is_ok_and(|names| names.is_empty())
+        {
+            return Ok(vec![]);
+        }
+        return Err(classify_failure(&text).unwrap_or_else(|| {
+            format!(
+                "wsl.exe could not list its distributions (exit {}): {}",
+                o.code,
+                last_lines(&text, 6)
+            )
+        }));
+    }
     Ok(o.stdout
         .lines()
         .map(|l| l.trim().trim_end_matches("(Default)").trim().to_string())
         .filter(|l| !l.is_empty())
         .collect())
+}
+
+/// Whether a failed `wsl.exe -l` can mean that no distribution is registered.
+/// The sentence is in Windows' language, so any that names no error may be it:
+/// the registry, which [`list`] asks too, decides.
+fn none_registered(text: &str) -> bool {
+    let t = text.to_lowercase();
+    if t.contains("no installed distributions") || t.contains("wsl_e_default_distro_not_found") {
+        return true;
+    }
+    let names_an_error = ["0x8", "error", "wsl/service", "/e_", "_e_"]
+        .iter()
+        .any(|w| t.contains(w));
+    !t.is_empty() && !names_an_error && classify_failure(text).is_none()
 }
 
 /// What the failure of a `wsl.exe` call means for the person, when it is one
@@ -442,21 +601,29 @@ pub fn daemon_json() -> String {
 /// Run in the new distribution, as root: its configuration.
 pub fn configure_script() -> String {
     format!(
-        "set -e\nprintf '%s' '{}' > /etc/wsl.conf\nmkdir -p /etc/docker\nprintf '%s' '{}' > /etc/docker/daemon.json\n",
+        "set -e\nprintf '%s' '{}' > /etc/wsl.conf\nmkdir -p /etc/docker\nprintf '%s' '{}' > /etc/docker/daemon.json\nsync\n",
         WSL_CONF,
         daemon_json()
     )
 }
 
 /// Run in the distribution, as root, after it restarted with its configuration.
+/// It also runs in a distribution that has Docker and Spaces, or in which an
+/// earlier run was cut off halfway through a package.
 pub fn install_script() -> String {
     format!(
         "set -e\n\
          printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d\n\
          chmod +x /usr/sbin/policy-rc.d\n\
+         if command -v apt-get >/dev/null; then\n\
          export DEBIAN_FRONTEND=noninteractive\n\
+         dpkg --configure -a\n\
          apt-get update\n\
+         apt-get install -y --fix-broken\n\
          apt-get install -y --no-install-recommends {PACKAGES}\n\
+         else\n\
+         apk add --no-cache {ALPINE_PACKAGES}\n\
+         fi\n\
          {HELPER_CHECK}\n\
          docker --version >/dev/null\n\
          printf 'cua-runtime setup {SETUP_VERSION}\\n' > /etc/cua-runtime\n"
@@ -464,13 +631,49 @@ pub fn install_script() -> String {
 }
 
 /// What the engine helper needs of the engine's Linux (`container::snapshot`
-/// bind-mounts `/usr`, starts `/usr/bin/sleep` and runs `chroot`;
-/// `container::egress` runs `ip`, `nsenter` and `nft` in it):
+/// bind-mounts `/` at `/host`, starts `sh` with `sleep` from `PATH` and runs
+/// `chroot`; `container::egress` runs `ip`, `nsenter` and `nft` in it):
 /// setup fails with a clear message instead of every later create doing so.
-pub const HELPER_CHECK: &str = "test -x /usr/bin/sleep && command -v chroot >/dev/null && command -v nft >/dev/null && command -v nsenter >/dev/null && command -v ip >/dev/null || { echo 'the runtime image lacks /usr/bin/sleep, chroot, nft, nsenter or ip (merged /usr layout)' >&2; exit 1; }";
+pub const HELPER_CHECK: &str = "command -v sh >/dev/null && command -v sleep >/dev/null && command -v chroot >/dev/null && command -v nft >/dev/null && command -v nsenter >/dev/null && command -v ip >/dev/null || { echo 'the runtime image lacks sh, sleep, chroot, nft, nsenter or ip' >&2; exit 1; }";
+
+/// Docker's own log in the distribution. It is on the runtime's disk, which
+/// grows on the user's drive, so it is kept to [`LOG_CAP`].
+const DOCKERD_LOG: &str = "/var/log/dockerd.log";
+/// Past this size the log's end is kept as `dockerd.log.1` (at most this much)
+/// and the log starts over. Between two looks it can pass the cap by what Docker
+/// prints in [`LOG_CHECK_SECS`].
+const LOG_CAP: u64 = 10 << 20;
+/// How often the running engine's log is looked at.
+const LOG_CHECK_SECS: u32 = 30;
 
 /// The program that is the engine: Docker's daemon on [`GUEST_SOCKET`].
-pub const DOCKERD_SCRIPT: &str = "mkdir -p /run/cua && exec dockerd --host=unix:///run/cua/docker.sock --pidfile=/run/cua/dockerd.pid >>/var/log/dockerd.log 2>&1";
+fn dockerd_script() -> String {
+    format!(
+        "mkdir -p /run/cua\n{}",
+        logged_script(
+            "dockerd --host=unix:///run/cua/docker.sock --pidfile=/run/cua/dockerd.pid",
+            DOCKERD_LOG,
+            LOG_CAP,
+            LOG_CHECK_SECS,
+        )
+    )
+}
+
+/// Becomes `program`, appending what it prints to `log`, which is rotated past
+/// `cap` bytes: before `program` starts (an earlier version left it to grow) and
+/// every `secs` while it runs. The log is copied and truncated, as `logrotate`'s
+/// `copytruncate` does: `program` keeps its open file, and appending (`>>`)
+/// makes it go on at the start. The watcher ends with `program`, which has this
+/// shell's process id (`$$`).
+fn logged_script(program: &str, log: &str, cap: u64, secs: u32) -> String {
+    format!(
+        "rotate() {{ [ -f {log} ] && [ $(wc -c < {log}) -gt {cap} ] || return 0; \
+         tail -c {cap} {log} > {log}.1; : > {log}; }}\n\
+         rotate\n\
+         while sleep {secs} && kill -0 $$; do rotate; done </dev/null >/dev/null 2>&1 &\n\
+         exec {program} >>{log} 2>&1"
+    )
+}
 
 /// Docker answers in the distribution.
 pub async fn engine_answers(wsl: &dyn Wsl, distro: &str) -> bool {
@@ -488,8 +691,102 @@ pub async fn engine_answers(wsl: &dyn Wsl, distro: &str) -> bool {
     matches!(wsl.run(&a, 20).await, Ok(o) if o.ok() && !o.stdout.trim().is_empty())
 }
 
-/// Imports the distribution from the rootfs, configures and sets it up. Any
-/// failure removes what this call created.
+/// Brings the distribution `name` in `dir` to [`SETUP_VERSION`]: nothing when it
+/// is, the setup steps again when it is older or its marker is missing (its disk
+/// stays), an import of the file `rootfs` gets when there is none.
+#[cfg(feature = "lume")]
+pub async fn set_up<F, Fut>(
+    wsl: &dyn Wsl,
+    name: &str,
+    dir: &std::path::Path,
+    rootfs: F,
+    report: &(dyn Fn(&str, f64) + Sync),
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<PathBuf>>,
+{
+    let record = record_in(dir, name);
+    let there = registration(wsl, name).await.map_err(unknown)?;
+    match record.next(there != Registration::Absent) {
+        Next::Start => return Ok(()),
+        Next::Upgrade => {
+            upgrade(wsl, name, &record, there, report).await?;
+            tracing::info!("built-in Linux runtime (WSL) is upgraded");
+            return Ok(());
+        }
+        Next::Orphaned => return Err(orphaned(name, &record)),
+        Next::Discard => discard_unfinished(wsl, name, &record).await?,
+        Next::Create => {}
+    }
+    provision(wsl, name, dir, &rootfs().await?, report).await?;
+    tracing::info!("built-in Linux runtime (WSL) is set up");
+    Ok(())
+}
+
+/// WSL did not say what is there, so nothing is touched.
+#[cfg(feature = "lume")]
+fn unknown(why: String) -> VmmError {
+    VmmError::other(format!(
+        "the built-in Linux runtime cannot be set up: {why}"
+    ))
+}
+
+#[cfg(feature = "lume")]
+fn orphaned(name: &str, record: &Record) -> VmmError {
+    record.orphaned(&format!(
+        "Run `wsl --import-in-place {name} \"{}\"` to use it again",
+        record.disk().display()
+    ))
+}
+
+/// Runs the setup steps again in the distribution that is there. A failure
+/// leaves its disk and its marker as they were, so the next start tries again.
+#[cfg(feature = "lume")]
+async fn upgrade(
+    wsl: &dyn Wsl,
+    name: &str,
+    record: &Record,
+    there: Registration,
+    report: &(dyn Fn(&str, f64) + Sync),
+) -> Result<()> {
+    if there == Registration::Hidden {
+        return Err(unknown(format!(
+            "WSL has {name} registered but does not list it (it may still be working on it); \
+             run `wsl --shutdown` and try again"
+        )));
+    }
+    stop_serving();
+    let done = async {
+        install(wsl, name, report).await?;
+        record.complete()
+    };
+    done.await.map_err(|e| {
+        VmmError::other(format!(
+            "{e} (the runtime's disk and the Spaces on it are kept)"
+        ))
+    })
+}
+
+/// Deletes what a first setup that did not finish left: its distribution, its
+/// disk and its record.
+#[cfg(feature = "lume")]
+async fn discard_unfinished(wsl: &dyn Wsl, name: &str, record: &Record) -> Result<()> {
+    if registration(wsl, name).await.map_err(unknown)? != Registration::Absent {
+        record.check_unfinished()?;
+        unregister(wsl, name).await?;
+    }
+    record.discard_files(&[])?;
+    if let Some(folder) = record.disk().parent() {
+        // Stays when something else is in it.
+        let _ = std::fs::remove_dir(folder);
+    }
+    Ok(())
+}
+
+/// Imports the distribution from the rootfs, configures and sets it up. Refused
+/// when it is registered or has a disk. A failure removes what this call created;
+/// what cannot be removed now stays recorded as unfinished for the next try.
 #[cfg(feature = "lume")]
 pub async fn provision(
     wsl: &dyn Wsl,
@@ -498,68 +795,71 @@ pub async fn provision(
     rootfs: &std::path::Path,
     report: &(dyn Fn(&str, f64) + Sync),
 ) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let disk = dir.join("disk");
-    // A distribution of this name is registered already: its disk is the one
-    // in use (a failed import must never delete it).
-    if list(wsl, false)
-        .await
-        .is_ok_and(|names| names.iter().any(|n| n == name))
-    {
+    let record = record_in(dir, name);
+    if registration(wsl, name).await.map_err(unknown)? != Registration::Absent {
         return Err(VmmError::other(format!(
-            "the Linux runtime {name} is already registered with WSL (its disk is kept);              remove it with `wsl --unregister {name}` to set it up again"
+            "the Linux runtime {name} is already registered with WSL (its disk is kept)"
         )));
     }
-    let _ = std::fs::remove_dir_all(&disk);
-    std::fs::create_dir_all(&disk)?;
-    report("Importing the Linux runtime", 0.05);
-    let import = wsl
-        .run(
-            &args(&[
-                "--import",
-                name,
-                &disk.to_string_lossy(),
-                &rootfs.to_string_lossy(),
-                "--version",
-                "2",
-            ]),
-            300,
-        )
-        .await
-        .map_err(|e| VmmError::other(format!("wsl.exe --import: {e}")))?;
-    if !import.ok() {
-        let _ = std::fs::remove_dir_all(&disk);
-        return Err(failed("wsl --import", &import));
+    if record.has_disk() {
+        return Err(orphaned(name, &record));
     }
+    record.begin()?;
     let built = async {
-        report("Configuring the Linux runtime", 0.25);
-        let cfg = wsl
-            .run(&exec_args(name, &["sh", "-c", &configure_script()]), 120)
+        let disk = dir.join("disk");
+        std::fs::create_dir_all(&disk)?;
+        report("Importing the Linux runtime", 0.05);
+        let import = wsl
+            .run(
+                &args(&[
+                    "--import",
+                    name,
+                    &disk.to_string_lossy(),
+                    &rootfs.to_string_lossy(),
+                    "--version",
+                    "2",
+                ]),
+                300,
+            )
             .await
-            .map_err(|e| VmmError::other(format!("configuring the runtime: {e}")))?;
-        if !cfg.ok() {
-            return Err(failed("configuring the distribution", &cfg));
+            .map_err(|e| VmmError::other(format!("wsl.exe --import: {e}")))?;
+        if !import.ok() {
+            return Err(failed("wsl --import", &import));
         }
-        // wsl.conf is read when the distribution starts.
-        terminate(wsl, name).await;
-        report("Installing Docker in the Linux runtime", 0.4);
-        let inst = wsl
-            .run(&exec_args(name, &["sh", "-c", &install_script()]), 900)
-            .await
-            .map_err(|e| VmmError::other(format!("installing Docker: {e}")))?;
-        if !inst.ok() {
-            return Err(failed("installing Docker (is the network up?)", &inst));
-        }
-        std::fs::write(marker_in(dir), SETUP_VERSION.to_string())?;
-        Ok(())
+        install(wsl, name, report).await?;
+        record.complete()
     }
     .await;
-    if built.is_err() {
-        // Only the distribution this call imported.
-        unregister(wsl, name).await;
-        let _ = std::fs::remove_dir_all(&disk);
+    if built.is_err()
+        && let Err(e) = discard_unfinished(wsl, name, &record).await
+    {
+        tracing::warn!("cleaning up the built-in Linux runtime's setup: {e}");
     }
     built
+}
+
+/// Configures the distribution and installs Docker in it. Safe to run again.
+#[cfg(feature = "lume")]
+async fn install(wsl: &dyn Wsl, name: &str, report: &(dyn Fn(&str, f64) + Sync)) -> Result<()> {
+    report("Configuring the Linux runtime", 0.25);
+    let cfg = wsl
+        .run(&exec_args(name, &["sh", "-c", &configure_script()]), 120)
+        .await
+        .map_err(|e| VmmError::other(format!("configuring the runtime: {e}")))?;
+    if !cfg.ok() {
+        return Err(failed("configuring the distribution", &cfg));
+    }
+    // wsl.conf is read when the distribution starts.
+    terminate(wsl, name).await;
+    report("Installing Docker in the Linux runtime", 0.4);
+    let inst = wsl
+        .run(&exec_args(name, &["sh", "-c", &install_script()]), 900)
+        .await
+        .map_err(|e| VmmError::other(format!("installing Docker: {e}")))?;
+    if !inst.ok() {
+        return Err(failed("installing Docker (is the network up?)", &inst));
+    }
+    Ok(())
 }
 
 /// Stops this home's distribution (nothing else).
@@ -570,10 +870,18 @@ pub async fn terminate(wsl: &dyn Wsl, name: &str) {
 }
 
 /// Removes this home's distribution and its disk (nothing else).
-pub async fn unregister(wsl: &dyn Wsl, name: &str) {
-    if name.starts_with(DISTRO_PREFIX) {
-        let _ = wsl.run(&args(&["--unregister", name]), 120).await;
+pub async fn unregister(wsl: &dyn Wsl, name: &str) -> Result<()> {
+    if !name.starts_with(DISTRO_PREFIX) {
+        return Err(VmmError::other(format!("{name} is not cua's to remove")));
     }
+    let o = wsl
+        .run(&args(&["--unregister", name]), 120)
+        .await
+        .map_err(|e| VmmError::other(format!("wsl.exe --unregister: {e}")))?;
+    if !o.ok() {
+        return Err(failed("wsl --unregister", &o));
+    }
+    Ok(())
 }
 
 /// Starts Docker in the distribution when it does not answer, and waits for it.
@@ -589,10 +897,7 @@ pub async fn start_engine(wsl: &dyn Wsl, name: &str) -> Result<()> {
         }
         if tokio::time::Instant::now() > deadline {
             let log = wsl
-                .run(
-                    &exec_args(name, &["tail", "-n", "5", "/var/log/dockerd.log"]),
-                    20,
-                )
+                .run(&exec_args(name, &["tail", "-n", "5", DOCKERD_LOG]), 20)
                 .await
                 .map(|o| last_lines(&o.text(), 5))
                 .unwrap_or_default();
@@ -607,7 +912,7 @@ pub async fn start_engine(wsl: &dyn Wsl, name: &str) -> Result<()> {
 /// A hidden `wsl.exe` that is Docker. It outlives this process.
 fn spawn_engine(name: &str) -> Result<()> {
     let mut c = std::process::Command::new("wsl.exe");
-    c.args(exec_args(name, &["sh", "-c", DOCKERD_SCRIPT]))
+    c.args(exec_args(name, &["sh", "-c", &dockerd_script()]))
         .env("WSL_UTF8", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -634,15 +939,12 @@ fn spawn_engine(name: &str) -> Result<()> {
 // The pipe
 // ---------------------------------------------------------------------------
 
-/// Whether the engine's pipe is there (served by this or another process).
+/// Whether the engine's pipe is there, served by this process, another one or,
+/// on a shared PC, another user's: connecting and serving tell those apart.
 pub fn pipe_exists() -> bool {
     #[cfg(windows)]
     {
-        match std::fs::metadata(pipe_name()) {
-            Ok(_) => true,
-            // Busy: its one listening instance is taken this instant.
-            Err(e) => e.raw_os_error() == Some(231),
-        }
+        crate::winpipe::exists(&pipe_name())
     }
     #[cfg(not(windows))]
     {
@@ -673,7 +975,7 @@ pub fn reattach() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         static BUSY: AtomicBool = AtomicBool::new(false);
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        if !provisioned() {
+        if !state().exists() {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -694,8 +996,9 @@ pub fn reattach() {
                 tokio::time::timeout(std::time::Duration::from_secs(10), list(&WslExe, true)).await;
             if let Ok(Ok(names)) = look
                 && names.iter().any(|n| *n == distro())
+                && let Err(e) = serve_pipe()
             {
-                let _ = serve_pipe();
+                tracing::warn!("{e}");
             }
             BUSY.store(false, SeqCst);
         });
@@ -709,7 +1012,7 @@ pub type Dial = Arc<dyn Fn() -> tokio::process::Command + Send + Sync>;
 
 /// [`serve_pipe_with`] for this home's WSL distribution.
 pub fn serve_pipe() -> Result<()> {
-    serve_pipe_with(wsl_dial(distro()))
+    serve_pipe_with(Backend::Wsl, wsl_dial(distro()))
 }
 
 /// Every client of the pipe is a `socat` in `distro` against Docker's socket.
@@ -727,44 +1030,42 @@ pub fn wsl_dial(distro: String) -> Dial {
     })
 }
 
-/// Serves the engine's pipe from this process until it ends: every
-/// connection runs `dial`'s command against Docker's socket. Another process
-/// already serving it is fine.
+/// Serves the pipe of `engine` from this process until it ends or the runtime moves
+/// to the other engine (whichever process moves it): every connection runs `dial`'s
+/// command against Docker's socket. Nothing is served for an engine the runtime is
+/// not on. Another process of this user already serving it is fine; anyone else
+/// holding it is an error.
 #[cfg_attr(not(windows), allow(unused_variables))]
-pub fn serve_pipe_with(dial: Dial) -> Result<()> {
+pub fn serve_pipe_with(engine: Backend, dial: Dial) -> Result<()> {
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
+        use crate::winpipe::{claim_server, create_server};
+        if super::is_superseded(engine, &super::root()) {
+            return Ok(());
+        }
         let mut slot = SERVING.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());
         }
         let name = pipe_name();
-        let first = match ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&name)
-        {
-            Ok(s) => s,
-            // Access denied or busy: another process serves it.
-            Err(e) if matches!(e.raw_os_error(), Some(5) | Some(231)) => return Ok(()),
+        let first = match claim_server(&name) {
+            Ok(Some(s)) => s,
+            // Another process of this user serves it.
+            Ok(None) => return Ok(()),
             Err(e) => {
                 return Err(VmmError::other(format!(
                     "the built-in Linux runtime cannot open its pipe {name}: {e}"
                 )));
             }
         };
-        *slot = Some(tokio::spawn(async move {
+        let serve = async move {
             let mut server = first;
             loop {
                 if server.connect().await.is_err() {
                     break;
                 }
                 let client = server;
-                server = match ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&name)
-                {
+                server = match create_server(&name, false) {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::warn!("the built-in Linux runtime's pipe stopped: {e}");
@@ -772,6 +1073,12 @@ pub fn serve_pipe_with(dial: Dial) -> Result<()> {
                     }
                 };
                 tokio::spawn(bridge(client, dial()));
+            }
+        };
+        *slot = Some(tokio::spawn(async move {
+            tokio::select! {
+                () = serve => {}
+                () = super::superseded(engine) => {}
             }
         }));
         Ok(())
@@ -866,17 +1173,27 @@ mod tests {
     use std::sync::Mutex;
 
     /// A `wsl.exe` that answers from a script and records what it was asked.
+    #[derive(Default)]
     struct Fake {
         calls: Mutex<Vec<String>>,
         answers: Vec<(&'static str, WslOutput)>,
+        /// The distributions in the registry; `None`: it cannot be read.
+        registry: Option<Vec<String>>,
+        /// `wsl.exe -l` does not answer in time.
+        hangs: bool,
     }
 
     impl Fake {
         fn new(answers: Vec<(&'static str, WslOutput)>) -> Self {
             Self {
-                calls: Mutex::new(vec![]),
                 answers,
+                registry: Some(vec![]),
+                ..Self::default()
             }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
         }
     }
 
@@ -893,12 +1210,21 @@ mod tests {
         async fn run(&self, args: &[String], _secs: u64) -> std::io::Result<WslOutput> {
             let line = args.join(" ");
             self.calls.lock().unwrap().push(line.clone());
+            if self.hangs && line.contains("-l -q") {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
             Ok(self
                 .answers
                 .iter()
                 .find(|(k, _)| line.contains(k))
                 .map(|(_, o)| o.clone())
                 .unwrap_or_else(|| out(0, "", "")))
+        }
+
+        fn registry(&self) -> std::io::Result<Vec<String>> {
+            self.registry
+                .clone()
+                .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
         }
     }
 
@@ -966,10 +1292,10 @@ mod tests {
     async fn only_our_distribution_is_ever_stopped_or_removed() {
         let w = Fake::new(vec![]);
         terminate(&w, "Ubuntu").await;
-        unregister(&w, "docker-desktop").await;
+        assert!(unregister(&w, "docker-desktop").await.is_err());
         assert!(w.calls.lock().unwrap().is_empty());
         terminate(&w, &distro()).await;
-        unregister(&w, &distro()).await;
+        unregister(&w, &distro()).await.unwrap();
         let calls = w.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|c| c.contains(DISTRO_PREFIX)));
@@ -996,27 +1322,283 @@ mod tests {
         assert!(!tmp.path().join("disk").exists());
     }
 
+    /// A `wsl.exe` that keeps its distributions, as the real one does: an import
+    /// makes `ext4.vhdx`, `--unregister` deletes it.
+    #[cfg(feature = "lume")]
+    #[derive(Default)]
+    struct Machine {
+        fake: Fake,
+        disk: PathBuf,
+        listed: Mutex<Vec<String>>,
+        hidden: Mutex<Vec<String>>,
+        /// The setup record as it was when the import ran.
+        at_import: Mutex<Option<State>>,
+    }
+
+    #[cfg(feature = "lume")]
+    #[async_trait]
+    impl Wsl for Machine {
+        async fn run(&self, args: &[String], secs: u64) -> std::io::Result<WslOutput> {
+            let o = self.fake.run(args, secs).await?;
+            match args[0].as_str() {
+                "-l" if o.ok() => {
+                    return Ok(out(0, &self.listed.lock().unwrap().join("\n"), ""));
+                }
+                "--import" => {
+                    let dir = self.disk.parent().unwrap().parent().unwrap();
+                    *self.at_import.lock().unwrap() = Some(record_in(dir, &args[1]).state());
+                    if o.ok() {
+                        assert!(!self.disk.exists(), "an import over a disk");
+                        std::fs::write(&self.disk, "new")?;
+                        self.listed.lock().unwrap().push(args[1].clone());
+                    }
+                }
+                "--unregister" if o.ok() => {
+                    self.listed.lock().unwrap().retain(|n| *n != args[1]);
+                    self.hidden.lock().unwrap().retain(|n| *n != args[1]);
+                    let _ = std::fs::remove_file(&self.disk);
+                }
+                _ => {}
+            }
+            Ok(o)
+        }
+
+        fn registry(&self) -> std::io::Result<Vec<String>> {
+            self.fake.registry()?;
+            let mut v = self.listed.lock().unwrap().clone();
+            v.extend(self.hidden.lock().unwrap().clone());
+            Ok(v)
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    impl Machine {
+        fn new(dir: &std::path::Path, answers: Vec<(&'static str, WslOutput)>) -> Self {
+            Self {
+                fake: Fake::new(answers),
+                disk: record_in(dir, &distro()).disk().to_path_buf(),
+                ..Self::default()
+            }
+        }
+
+        /// With this home's distribution registered and Spaces on its disk.
+        fn with_spaces(dir: &std::path::Path, answers: Vec<(&'static str, WslOutput)>) -> Self {
+            let m = Self::new(dir, answers);
+            std::fs::create_dir_all(m.disk.parent().unwrap()).unwrap();
+            std::fs::write(&m.disk, "spaces").unwrap();
+            m.listed.lock().unwrap().push(distro());
+            m
+        }
+
+        async fn set_up(&self, dir: &std::path::Path) -> Result<()> {
+            let rootfs = dir.join("r.tar.gz");
+            set_up(self, &distro(), dir, || async { Ok(rootfs) }, &|_, _| {}).await
+        }
+
+        /// Nothing was imported or removed, and the disk is as it was.
+        fn assert_disk_kept(&self) {
+            assert_eq!(std::fs::read_to_string(&self.disk).unwrap(), "spaces");
+            let calls = self.fake.calls();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("--unregister") || c.contains("--import")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    fn mark(dir: &std::path::Path, file: &str, text: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn an_older_or_unmarked_distribution_is_upgraded_with_its_disk() {
+        use super::super::setup::{IN_PROGRESS, MARKER};
+        for marker in [None, Some(""), Some("junk"), Some("1"), Some("2\n")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = Machine::with_spaces(tmp.path(), vec![]);
+            if let Some(v) = marker {
+                mark(tmp.path(), MARKER, v);
+                // Left over from the first setup: the marker counts.
+                mark(tmp.path(), IN_PROGRESS, &distro());
+            }
+            m.set_up(tmp.path()).await.unwrap();
+            m.assert_disk_kept();
+            assert!(m.fake.calls().iter().any(|c| c.contains("apt-get install")));
+            let state = record_in(tmp.path(), &distro()).state();
+            assert_eq!(state, State::Complete(Some(SETUP_VERSION)), "{marker:?}");
+            // Done: the next call only looks.
+            let before = m.fake.calls().len();
+            m.set_up(tmp.path()).await.unwrap();
+            assert_eq!(m.fake.calls().len(), before + 1);
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn a_failed_upgrade_keeps_the_disk_and_the_old_marker() {
+        for step in ["wsl.conf", "apt-get install"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = Machine::with_spaces(tmp.path(), vec![(step, out(1, "", "unreachable"))]);
+            mark(tmp.path(), super::super::setup::MARKER, "2");
+            let e = m.set_up(tmp.path()).await.unwrap_err().to_string();
+            assert!(e.contains("unreachable") && e.contains("are kept"), "{e}");
+            m.assert_disk_kept();
+            let state = record_in(tmp.path(), &distro()).state();
+            assert_eq!(state, State::Complete(Some(2)));
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn an_unfinished_first_setup_starts_over() {
+        for hidden in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = Machine::with_spaces(tmp.path(), vec![]);
+            if hidden {
+                // WSL was interrupted in the import: only the registry has it.
+                let names = std::mem::take(&mut *m.listed.lock().unwrap());
+                *m.hidden.lock().unwrap() = names;
+            }
+            mark(tmp.path(), super::super::setup::IN_PROGRESS, &distro());
+            m.set_up(tmp.path()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&m.disk).unwrap(), "new");
+            assert_eq!(*m.at_import.lock().unwrap(), Some(State::Unfinished));
+            let state = record_in(tmp.path(), &distro()).state();
+            assert_eq!(state, State::Complete(Some(SETUP_VERSION)));
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn a_setup_that_cannot_be_cleaned_up_stays_recorded_as_unfinished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = Machine::new(
+            tmp.path(),
+            vec![
+                ("apt-get install", out(1, "", "unreachable")),
+                ("--unregister", out(1, "", "busy")),
+            ],
+        );
+        let e = m.set_up(tmp.path()).await.unwrap_err().to_string();
+        assert!(e.contains("unreachable"), "{e}");
+        let record = record_in(tmp.path(), &distro());
+        assert_eq!(record.state(), State::Unfinished);
+        assert!(record.has_disk());
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn nothing_is_touched_while_wsl_does_not_say_what_is_there() {
+        use super::super::setup::{IN_PROGRESS, MARKER};
+        let broken = |m: &mut Machine, how: &str| match how {
+            "exit" => m.fake.answers = vec![("-l -q", out(1, "", "Error code: Wsl/E_FAIL"))],
+            "silent" => m.fake.answers = vec![("-l -q", out(-1, "", ""))],
+            // WSL says none; the registry has it.
+            "contradicts" => {
+                m.fake.answers = vec![("-l -q", out(-1, "has no installed distributions.", ""))];
+            }
+            "timeout" => m.fake.hangs = true,
+            "registry" => {
+                m.listed.lock().unwrap().clear();
+                m.fake.registry = None;
+            }
+            _ => unreachable!(),
+        };
+        for how in ["exit", "silent", "contradicts", "timeout", "registry"] {
+            for file in [None, Some(MARKER), Some(IN_PROGRESS)] {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut m = Machine::with_spaces(tmp.path(), vec![]);
+                broken(&mut m, how);
+                if let Some(f) = file {
+                    mark(tmp.path(), f, &distro());
+                }
+                assert!(m.set_up(tmp.path()).await.is_err(), "{how} {file:?}");
+                let rootfs = tmp.path().join("r.tar.gz");
+                let direct = provision(&m, &distro(), tmp.path(), &rootfs, &|_, _| {}).await;
+                assert!(direct.is_err(), "{how} {file:?}");
+                m.assert_disk_kept();
+            }
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn a_disk_without_a_distribution_is_never_overwritten() {
+        for marker in [None, Some("2"), Some("3")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = Machine::with_spaces(tmp.path(), vec![]);
+            m.listed.lock().unwrap().clear();
+            if let Some(v) = marker {
+                mark(tmp.path(), super::super::setup::MARKER, v);
+            }
+            let rootfs = tmp.path().join("r.tar.gz");
+            let direct = provision(&m, &distro(), tmp.path(), &rootfs, &|_, _| {}).await;
+            for r in [m.set_up(tmp.path()).await, direct] {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("--import-in-place"), "{e}");
+            }
+            m.assert_disk_kept();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_confirmed_empty_list_is_empty() {
+        let none = "Windows Subsystem for Linux has no installed distributions.";
+        let german = "F\u{fc}r das Windows-Subsystem f\u{fc}r Linux sind keine Distributionen \
+                      installiert.";
+        for text in [none, german] {
+            let mut w = Fake::new(vec![("-l -q", out(-1, text, ""))]);
+            assert_eq!(list(&w, false).await, Ok(vec![]));
+            // Nothing running is not the same answer.
+            w.answers = vec![("--running", out(-1, text, ""))];
+            assert!(list(&w, true).await.is_err());
+            w.answers = vec![("-l -q", out(-1, text, ""))];
+            w.registry = Some(vec!["Ubuntu".into()]);
+            assert!(list(&w, false).await.is_err());
+            w.registry = None;
+            assert!(list(&w, false).await.is_err());
+        }
+        for text in [
+            "",
+            "Catastrophic failure\nError code: Wsl/Service/E_UNEXPECTED",
+            "Zugriff verweigert f\u{fc}r 0x80070005",
+            "Virtualization is not enabled on this machine.",
+        ] {
+            let w = Fake::new(vec![("-l -q", out(1, "", text))]);
+            assert!(list(&w, false).await.is_err(), "{text}");
+        }
+        let slow = Fake {
+            hangs: true,
+            ..Fake::new(vec![])
+        };
+        assert!(list(&slow, false).await.is_err());
+    }
+
     #[cfg(feature = "lume")]
     #[tokio::test]
     async fn a_failed_install_unregisters_only_what_it_imported() {
         let tmp = tempfile::tempdir().unwrap();
-        let w = Fake::new(vec![(
-            "apt-get install",
-            out(1, "", "fetch failed: network unreachable"),
-        )]);
-        let rootfs = tmp.path().join("r.tar.gz");
-        let e = provision(&w, &distro(), tmp.path(), &rootfs, &|_, _| {})
-            .await
-            .unwrap_err()
-            .to_string();
+        let m = Machine::new(
+            tmp.path(),
+            vec![(
+                "apt-get install",
+                out(1, "", "fetch failed: network unreachable"),
+            )],
+        );
+        let e = m.set_up(tmp.path()).await.unwrap_err().to_string();
         assert!(e.contains("network"), "{e}");
-        let calls = w.calls.lock().unwrap().clone();
         assert!(
-            calls
+            m.fake
+                .calls()
                 .iter()
                 .any(|c| c.starts_with(&format!("--unregister {}", distro())))
         );
-        assert!(!marker_in(tmp.path()).exists());
+        assert!(!m.disk.exists());
+        assert_eq!(record_in(tmp.path(), &distro()).state(), State::Empty);
     }
 
     #[cfg(feature = "lume")]
@@ -1038,18 +1620,20 @@ mod tests {
         assert!(at("--import") < at("wsl.conf"));
         assert!(at("wsl.conf") < at("--terminate"));
         assert!(at("--terminate") < at("apt-get install"));
-        assert!(marker_in(tmp.path()).exists());
+        let state = record_in(tmp.path(), &distro()).state();
+        assert_eq!(state, State::Complete(Some(SETUP_VERSION)));
     }
 
-    /// The engine helper (`container::snapshot`) bind-mounts the engine's `/usr` and
-    /// starts `/usr/bin/sleep`: an Alpine engine had no such file and every
-    /// Space that needed the helper failed with "stat /usr/bin/sleep".
+    /// The engine helper (`container::snapshot`) resolves `sh`, `sleep` and
+    /// `chroot` on `PATH` through `/host`, and `container::egress` runs `nft`,
+    /// `nsenter` and `ip` inside it.
     #[test]
     fn the_engine_linux_has_what_the_helper_runs() {
         let s = install_script();
         assert!(s.contains(HELPER_CHECK), "{s}");
         assert!(
-            HELPER_CHECK.contains("/usr/bin/sleep")
+            HELPER_CHECK.contains("command -v sh ")
+                && HELPER_CHECK.contains("command -v sleep ")
                 && HELPER_CHECK.contains("command -v chroot ")
                 && HELPER_CHECK.contains("nft")
                 && HELPER_CHECK.contains("nsenter")
@@ -1058,14 +1642,19 @@ mod tests {
         // Debian's package scripts must not try to start services in a distribution without init.
         assert!(s.contains("policy-rc.d") && s.contains("exit 101"));
         assert!(s.contains("apt-get install -y --no-install-recommends docker.io"));
+        // Setup version 1's Alpine distributions are upgraded in place too.
+        assert!(s.contains("apk add --no-cache docker "));
         assert!(
             rootfs_pin().url.contains("ubuntu-base"),
             "an Ubuntu rootfs, like the Mac's runtime"
         );
-        let helper = include_str!("container/snapshot.rs");
+        let helper = include_str!("container/snapshot.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
         assert!(
-            helper.contains("/usr/bin/sleep"),
-            "the helper's entrypoint this check is for"
+            helper.contains("sleep 3600") && !helper.contains("\"/usr/bin/sleep\""),
+            "the helper must resolve sleep on PATH instead of hardcoding /usr/bin/sleep"
         );
     }
 
@@ -1117,6 +1706,78 @@ mod tests {
         assert!(s.contains("appendWindowsPath=false"));
         let j: serde_json::Value = serde_json::from_str(&daemon_json()).unwrap();
         assert_eq!(j["bip"], BRIDGE_CIDR);
-        assert!(!DOCKERD_SCRIPT.contains("tcp://"), "no TCP listener");
+        assert!(!dockerd_script().contains("tcp://"), "no TCP listener");
+    }
+
+    #[test]
+    fn docker_s_log_is_capped() {
+        let s = dockerd_script();
+        assert!(s.contains("[ $(wc -c < /var/log/dockerd.log) -gt 10485760 ]"));
+        assert!(s.contains("\nexec dockerd --host=unix:///run/cua/docker.sock "));
+        assert!(s.ends_with(" >>/var/log/dockerd.log 2>&1"), "{s}");
+        // wsl.exe gets it as one argument: nothing in it needs escaping there.
+        assert!(!s.contains(['"', '\\']), "{s}");
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> std::process::Child {
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// An earlier version's log: only its end is kept, and the engine's first
+    /// lines go to a new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_outgrew_its_cap_is_cut_before_the_engine_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("dockerd.log");
+        let old = dir.path().join("dockerd.log.1");
+        std::fs::write(&log, format!("{}the end", "x".repeat(5000))).unwrap();
+        let script = logged_script("echo started", log.to_str().unwrap(), 100, 1);
+        assert!(sh(&script).wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\n");
+        let kept = std::fs::read_to_string(&old).unwrap();
+        assert!(kept.len() == 100 && kept.ends_with("the end"), "{kept}");
+
+        // Below the cap it is appended to.
+        assert!(sh(&script).wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\nstarted\n");
+    }
+
+    /// An engine that prints for weeks: its log is rotated under it, and it
+    /// goes on at the start of the emptied file.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_engine_s_log_is_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("dockerd.log");
+        let old = dir.path().join("dockerd.log.1");
+        let go = dir.path().join("go");
+        // Prints 400 bytes, waits for the rotation, prints one line and ends.
+        let engine = dir.path().join("engine");
+        std::fs::write(
+            &engine,
+            format!(
+                "printf '%0400d' 0; while [ ! -e {} ]; do sleep 0.1; done; echo after\n",
+                go.display()
+            ),
+        )
+        .unwrap();
+        let program = format!("sh {}", engine.display());
+        let mut child = sh(&logged_script(&program, log.to_str().unwrap(), 100, 1));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let len = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        while !(len(&old) == 100 && len(&log) == 0) {
+            assert!(std::time::Instant::now() < end, "the log was not rotated");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::write(&go, "").unwrap();
+        assert!(child.wait().unwrap().success());
+        // At the start of the file, not after a hole where the old text was.
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "after\n");
     }
 }

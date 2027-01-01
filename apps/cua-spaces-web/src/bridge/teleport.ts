@@ -47,17 +47,14 @@ import type { BridgeStore } from "./store";
 /* ---- The core's picker (`teleport::flow`) --------------------------------- */
 
 export const pickerInitial = (core: CoreClient, spaceName: string) => core.call<PickerState>("flow.initial", { spaceName });
-export const pickerReduce = (core: CoreClient, state: PickerState, event: PickerEvent) =>
-  core.call<PickerState>("flow.reduce", { state, event });
+export const pickerReduce = (core: CoreClient, state: PickerState, event: PickerEvent) => core.call<PickerState>("flow.reduce", { state, event });
 export const pickerSections = (core: CoreClient, state: PickerState) => core.call<EntrySection[]>("flow.sections", { state });
 export const pickerReview = (core: CoreClient, state: PickerState) => core.call<ReviewView | null>("flow.review", { state });
 export const pickerCanPlan = (core: CoreClient, state: PickerState) => core.call<boolean>("flow.canPlan", { state });
 export const pickerProgress = (core: CoreClient, state: PickerState) => core.call<number>("flow.progress", { state });
 export const pickerStatus = (core: CoreClient, state: PickerState) => core.call<string | null>("flow.status", { state });
-export const pickerSensitiveOptions = (core: CoreClient, state: PickerState) =>
-  core.call<SensitiveOption[]>("flow.sensitiveOptions", { state });
-export const pickerPlanSensitive = (core: CoreClient, state: PickerState) =>
-  core.call<SensitiveGroup[]>("flow.planSensitive", { state });
+export const pickerSensitiveOptions = (core: CoreClient, state: PickerState) => core.call<SensitiveOption[]>("flow.sensitiveOptions", { state });
+export const pickerPlanSensitive = (core: CoreClient, state: PickerState) => core.call<SensitiveGroup[]>("flow.planSensitive", { state });
 export const pickerConsent = (core: CoreClient, state: PickerState) => core.call<TeleportConsent>("flow.consent", { state });
 
 /** Everything a picker frame draws. */
@@ -76,8 +73,7 @@ export function pickerFrame(core: CoreClient, state: PickerState): PickerFrame {
 /* ---- The core's grid (`teleport::grid`) ----------------------------------- */
 
 export const gridTabs = (core: CoreClient, spaceName: string) => core.call<PickerGridTabItem[]>("grid.tabs", { spaceName });
-export const appGrid = (core: CoreClient, state: PickerState, windows: OpenWindow[]) =>
-  core.call<PickerGrid>("grid.apps", { state, windows });
+export const appGrid = (core: CoreClient, state: PickerState, windows: OpenWindow[]) => core.call<PickerGrid>("grid.apps", { state, windows });
 export const windowGrid = (core: CoreClient, windows: OpenWindow[], query: string, selected: string | null) =>
   core.call<PickerGrid>("grid.windows", { windows, query, selected });
 export const remoteGrid = (core: CoreClient, windows: RemoteWindow[], query: string, selected: string | null) =>
@@ -170,6 +166,8 @@ interface Session {
   setup: TeleportSetup | null;
   /** The browser profile chosen in the setup sheet; null reads the default. */
   profile: string | null;
+  /** The app `profile` belongs to. */
+  profileOf: string | null;
 }
 
 /** An image the grid shows (an icon or a live preview), by what it asks for. */
@@ -207,6 +205,8 @@ export class TeleportStore {
   private session: Session | null = null;
   /** Bumped by every open and close: answers for an older picker are dropped. */
   private generation = 0;
+  /** Bumped when the review is left or its profile changes: a check or a list of sites asked for before is dropped. */
+  private reviewing = 0;
   private view: TeleportSession | null = null;
   private images = new Map<string, string | null>();
   private imagesView: ReadonlyMap<string, string | null> = new Map();
@@ -285,7 +285,41 @@ export class TeleportStore {
   send(event: PickerEvent): void {
     const s = this.session;
     if (!s) return;
-    this.patch({ state: pickerReduce(this.core, s.state, event), ...(event.type === "back" && s.setup ? { setup: null } : {}) });
+    const state = pickerReduce(this.core, s.state, event);
+    const leaves = event.type === "back" && s.state.step === "consent";
+    if (leaves) this.reviewing++;
+    this.patch({
+      state,
+      ...(leaves ? { setup: null, readingSites: false, vault: null } : {}),
+      // A profile is one browser's: another app starts from its own.
+      ...(state.entry && state.entry.id !== s.profileOf ? { profile: null, profileOf: state.entry.id } : {}),
+    });
+  }
+
+  /** From here on: whether the picker, its review and the profile are still the ones there now. */
+  private reviewWatch(): () => boolean {
+    const opened = this.generation;
+    const review = ++this.reviewing;
+    return () => this.generation === opened && this.reviewing === review;
+  }
+
+  /** Adds native picker paths to these options; returns a recoverable error, if any. */
+  async chooseFiles(): Promise<string | null> {
+    const s = this.session;
+    if (s?.state.step !== "options" || s.state.move !== "app_with_files") return null;
+    const opened = this.generation;
+    const live = () =>
+      this.generation === opened &&
+      this.session?.state.step === "options" &&
+      this.session.state.move === "app_with_files" &&
+      this.session.state.entry?.id === s.state.entry?.id;
+    try {
+      const files = await this.adapter.call("spaces.chooseFiles", {});
+      if (live() && files.length) this.send({ type: "files", files });
+    } catch (e) {
+      if (live()) return words(e);
+    }
+    return null;
   }
 
   /** Opens the picker for a Space and reads the catalog and both window
@@ -311,6 +345,7 @@ export class TeleportStore {
       runId: null,
       setup: null,
       profile: null,
+      profileOf: null,
     };
     this.publish();
     const opened = ++this.generation;
@@ -379,6 +414,8 @@ export class TeleportStore {
     const s = this.session;
     const t = tile ?? this.view?.grid.sections.flatMap((x) => x.tiles).find((x) => x.selected);
     if (!s || !t || t.disabled) return;
+    const opened = this.generation;
+    const live = () => this.generation === opened;
     this.select(t.id);
     if (s.tab === "apps") {
       this.send({ type: "choose", id: t.id });
@@ -387,10 +424,11 @@ export class TeleportStore {
       if (!path) return;
       try {
         const entry = await this.adapter.call("teleport.entryForPath", { path });
+        if (!live()) return;
         this.patch({ tab: "apps" });
         this.send({ type: "preselect", entry });
       } catch (e) {
-        this.send({ type: "failed", message: words(e) });
+        if (live()) this.send({ type: "failed", message: words(e) });
       }
     } else {
       const w = s.remoteWindows?.find((x) => x.id === t.id);
@@ -401,7 +439,7 @@ export class TeleportStore {
         appName: w?.appName ?? "",
         title: w?.title ?? t.title,
       });
-      this.close();
+      if (live()) this.close();
     }
   }
 
@@ -432,8 +470,7 @@ export class TeleportStore {
     const s = this.session;
     const provider = s?.state.entry?.providerId;
     if (!s || !provider) return;
-    const opened = this.generation;
-    const live = () => this.generation === opened;
+    const live = this.reviewWatch();
     // A browser that sends its sign-ins: what it needs is checked, in words,
     // before the sites are listed (which asks for Touch ID) or anything is read.
     if (this.view?.frame.review?.needsDomains && BROWSERS.has(provider)) {
@@ -498,9 +535,9 @@ export class TeleportStore {
     const s = this.session;
     const provider = s?.state.entry?.providerId;
     if (!s?.setup || !provider) return;
-    const opened = this.generation;
+    const live = this.reviewWatch();
     this.patch({ setup: { ...s.setup, checking: true } });
-    await this.checkSetup(provider, s.profile, () => this.generation === opened);
+    await this.checkSetup(provider, s.profile, live);
   }
 
   /** Chooses the browser profile, then checks that one. */
@@ -516,9 +553,9 @@ export class TeleportStore {
     const s = this.session;
     const provider = s?.state.entry?.providerId;
     if (!s?.setup || !provider || s.setup.blocked) return;
-    const opened = this.generation;
+    const live = this.reviewWatch();
     this.patch({ setup: null });
-    await this.loadSites(provider, () => this.generation === opened);
+    await this.loadSites(provider, live);
   }
 
   /** Without Full Disk Access, send open tabs only: back to the options with
@@ -661,9 +698,7 @@ export class TeleportStore {
   thumbnail(tile: PickerTile): void {
     const s = this.session;
     if (s) {
-      this.loadImage(thumbnailKey(tile.thumbnail), () =>
-        this.adapter.call("teleport.thumbnail", { spaceId: s.spaceId, thumbnail: tile.thumbnail }),
-      );
+      this.loadImage(thumbnailKey(tile.thumbnail), () => this.adapter.call("teleport.thumbnail", { spaceId: s.spaceId, thumbnail: tile.thumbnail }));
     }
   }
 
@@ -700,6 +735,7 @@ export class TeleportStore {
       runId: null,
       setup: null,
       profile: null,
+      profileOf: null,
     };
     this.publish();
   }
@@ -741,8 +777,16 @@ export function useTeleport(): TeleportHook {
   const ctx = useContext(BridgeContext);
   if (!ctx) throw new Error("useTeleport needs a <BridgeProvider> above it");
   const t = ctx.store ? teleportStore(ctx.store) : null;
-  const session = useSyncExternalStore(t ? t.subscribe : noop, () => t?.getSession() ?? null, () => null);
-  const images = useSyncExternalStore(t ? t.subscribe : noop, () => t?.getImages() ?? EMPTY, () => EMPTY);
+  const session = useSyncExternalStore(
+    t ? t.subscribe : noop,
+    () => t?.getSession() ?? null,
+    () => null,
+  );
+  const images = useSyncExternalStore(
+    t ? t.subscribe : noop,
+    () => t?.getImages() ?? EMPTY,
+    () => EMPTY,
+  );
   return {
     session,
     images,

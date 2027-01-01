@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::paths::CiPaths;
 use crate::service_api::*;
@@ -155,15 +155,15 @@ impl ServiceClient {
                         .get("etag")
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
-                    let text = resp.text().await.unwrap_or_default();
-                    if (200..300).contains(&status) {
-                        return Ok(Reply {
-                            status,
-                            etag,
-                            body: text,
-                        });
+                    let ok = (200..300).contains(&status);
+                    match resp.text().await {
+                        Ok(body) if ok => return Ok(Reply { status, etag, body }),
+                        // Not an empty answer: a claim's may have had jobs.
+                        Err(e) if ok => {
+                            ApiError::transport(format!("{}: answer cut off: {e}", self.base))
+                        }
+                        text => ApiError::parse(status, &text.unwrap_or_default(), retry),
                     }
-                    ApiError::parse(status, &text, retry)
                 }
                 Err(e) => ApiError::transport(format!("{}: {e}", self.base)),
             };
@@ -914,6 +914,25 @@ pub struct HostedAgent {
     leases: Arc<Mutex<HashMap<String, Lease>>>,
     /// Jobs the agent runs at once: the sum of the classes' slots.
     permits: Arc<Semaphore>,
+    /// Told whenever a lease ends.
+    ended: Arc<Notify>,
+}
+
+/// A job's entry in the leases. Gone with the job's task, also when the
+/// runner panicked, so its slot is free again.
+struct Held {
+    leases: Arc<Mutex<HashMap<String, Lease>>>,
+    job_id: String,
+    ended: Arc<Notify>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Ok(mut l) = self.leases.lock() {
+            l.remove(&self.job_id);
+        }
+        self.ended.notify_waiters();
+    }
 }
 
 impl HostedAgent {
@@ -935,6 +954,7 @@ impl HostedAgent {
             timing,
             leases: Arc::new(Mutex::new(HashMap::new())),
             permits: Arc::new(Semaphore::new(total as usize)),
+            ended: Arc::new(Notify::new()),
         }
     }
 
@@ -1055,16 +1075,18 @@ impl HostedAgent {
         Ok(())
     }
 
-    /// Waits for every job in flight.
+    /// Waits for every job assigned, also one whose task has not begun.
     async fn drain(&self) {
-        let total = self
-            .registration
-            .classes
-            .iter()
-            .map(|c| c.max_slots)
-            .sum::<u32>();
-        // Holding every permit means no job is running.
-        let _ = self.permits.acquire_many(total).await;
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            // Before the look, so a lease that ends in between is noticed.
+            ended.as_mut().enable();
+            if self.active() == 0 {
+                return;
+            }
+            ended.await;
+        }
     }
 
     fn apply(&self, r: ClaimResponse) {
@@ -1107,12 +1129,16 @@ impl HostedAgent {
         );
         let api = self.api.clone();
         let runner = self.runner.clone();
-        let leases = self.leases.clone();
+        let held = Held {
+            leases: self.leases.clone(),
+            job_id: job.job_id.clone(),
+            ended: self.ended.clone(),
+        };
         let machine = self.machine_id.clone();
         let permits = self.permits.clone();
         tokio::spawn(async move {
-            // A permit per job: `drain` waits for all of them.
-            let permit = permits.acquire_owned().await.ok();
+            let _held = held;
+            let _permit = permits.acquire_owned().await.ok();
             let handle = JobHandle::new(api.clone(), &machine, &job, rx, state);
             let outcome = match job.check() {
                 Err(why) => JobOutcome::Released {
@@ -1124,8 +1150,6 @@ impl HostedAgent {
             if let Err(e) = api.report(&job.job_id, &report).await {
                 tracing::warn!(job = %job.job_id, "final report: {e}");
             }
-            leases.lock().expect("leases").remove(&job.job_id);
-            drop(permit);
         });
     }
 }
@@ -1138,9 +1162,11 @@ pub async fn run_all(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let (tx, rx) = watch::channel(false);
+    let tx = Arc::new(tx);
+    let stop = tx.clone();
     tokio::spawn(async move {
         shutdown.await;
-        let _ = tx.send(true);
+        stop.send_replace(true);
     });
     let mut set = tokio::task::JoinSet::new();
     for a in agents {
@@ -1157,11 +1183,19 @@ pub async fn run_all(
         match done {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                tracing::warn!("an agent stopped, ending the others: {e}");
+                tx.send_replace(true);
                 if first.is_ok() {
                     first = Err(e);
                 }
             }
-            Err(e) => tracing::warn!("an agent task ended: {e}"),
+            Err(e) => {
+                tracing::warn!("an agent task ended, ending the others: {e}");
+                tx.send_replace(true);
+                if first.is_ok() {
+                    first = Err(Error::Io(std::io::Error::other(e)));
+                }
+            }
         }
     }
     first
@@ -1554,6 +1588,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_job_assigned_as_the_agent_shuts_down_still_runs() {
+        let svc = FakeService::new(vec![claimed("a", Class::Macos)]);
+        let runner = Arc::new(GatedRunner {
+            gate: Arc::new(tokio::sync::Notify::new()),
+            started: AtomicU32::new(0),
+            max_parallel: AtomicU32::new(0),
+            running: AtomicU32::new(0),
+        });
+        runner.gate.notify_one();
+        let agent = HostedAgent::new(svc.clone(), runner, "m1", registration(2, 0), fast());
+        // Shutdown comes with the answer that has the job, before its task
+        // had a turn.
+        let shutdown = std::future::poll_fn(|_| {
+            if svc.jobs.lock().unwrap().is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        agent.run(shutdown).await.unwrap();
+        assert_eq!(agent.active(), 0, "returned with a job in hand");
+        let reports = svc.reports.lock().unwrap();
+        let last = reports.last().expect("the job was never reported");
+        assert_eq!(last.1.state, ReportState::Finished);
+    }
+
+    #[tokio::test]
+    async fn a_runner_that_panics_gives_its_slot_back() {
+        struct Panics(AtomicU32);
+        #[async_trait]
+        impl JobRunner for Panics {
+            async fn run(&self, _: &ClaimedJob, _: &JobHandle) -> JobOutcome {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("a bug in the runner");
+            }
+        }
+        let svc = FakeService::new(vec![claimed("a", Class::Macos), claimed("b", Class::Macos)]);
+        let runner = Arc::new(Panics(AtomicU32::new(0)));
+        let agent = Arc::new(HostedAgent::new(
+            svc,
+            runner.clone(),
+            "m1",
+            registration(1, 0),
+            fast(),
+        ));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let a = agent.clone();
+        let task = tokio::spawn(async move {
+            a.run(async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+        until(|| runner.0.load(Ordering::SeqCst) == 2 && agent.active() == 0).await;
+        let _ = stop_tx.send(());
+        task.await.unwrap().unwrap();
+    }
+
+    /// The connection drops in the middle of an answer that assigns a job.
+    #[tokio::test]
+    async fn a_claim_answer_that_is_cut_off_is_asked_for_again() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        struct Signed;
+        #[async_trait]
+        impl TokenSource for Signed {
+            async fn token(&self) -> Result<String> {
+                Ok("t".into())
+            }
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let seen = keys.clone();
+        tokio::spawn(async move {
+            let job = claimed("a", Class::Macos);
+            let body = serde_json::json!({"jobs": [job], "leases": [], "paused": false});
+            let body = body.to_string();
+            for sent in [body.len() / 2, body.len()] {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut req = String::new();
+                while !(req.contains("\r\n\r\n") && req.ends_with('}')) {
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).await.unwrap();
+                    assert!(n > 0, "{req}");
+                    req.push_str(std::str::from_utf8(&b[..n]).unwrap());
+                }
+                let key = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("idempotency-key:"));
+                seen.lock().unwrap().push(key.unwrap().to_string());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&body.as_bytes()[..sent]).await.unwrap();
+                s.shutdown().await.unwrap();
+            }
+        });
+        let api = ServiceClient::new(&url, "me", Arc::new(Signed)).unwrap();
+        let req = ClaimRequest {
+            machine_id: "m1".into(),
+            classes: vec![ClassSlots {
+                class: Class::Macos,
+                arch: "arm64".into(),
+                free_slots: 1,
+                busy_slots: 0,
+                warm_slots: 0,
+            }],
+            leases: vec![],
+            wait_s: 1,
+        };
+        let r = api.claim(&req).await.unwrap();
+        assert_eq!(r.jobs.len(), 1, "the job in the cut answer is lost");
+        let keys = keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1], "the same call, not a new one");
+    }
+
+    #[tokio::test]
     async fn an_abort_from_the_service_reaches_the_runner() {
         let svc = FakeService::new(vec![claimed("a", Class::Linux)]);
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -1711,6 +1866,40 @@ mod tests {
         until(|| svc.registrations.load(Ordering::SeqCst) == 2).await;
         let _ = tx.send(());
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_all_ends_with_the_first_agent_that_fails() {
+        let good = FakeService::new(vec![]);
+        let bad = FakeService::new(vec![]);
+        *bad.register_error.lock().unwrap() = Some(ApiError {
+            status: 426,
+            code: "client_too_old".into(),
+            detail: "update cua".into(),
+            ..Default::default()
+        });
+        let mk = |svc: Arc<FakeService>, m: &str| {
+            Arc::new(HostedAgent::new(
+                svc,
+                Arc::new(GatedRunner {
+                    gate: Arc::new(tokio::sync::Notify::new()),
+                    started: AtomicU32::new(0),
+                    max_parallel: AtomicU32::new(0),
+                    running: AtomicU32::new(0),
+                }),
+                m,
+                registration(0, 1),
+                fast(),
+            ))
+        };
+        let e = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_all(vec![mk(good, "a"), mk(bad, "b")], std::future::pending()),
+        )
+        .await
+        .expect("the other agent is told to stop")
+        .unwrap_err();
+        assert!(e.to_string().contains("update cua"), "{e}");
     }
 
     #[test]

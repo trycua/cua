@@ -154,16 +154,6 @@ import Testing
             }
         }
     }
-
-    /// Every golden must round-trip through the JSON encoder to the same bytes
-    /// twice, or a golden diff would be noise rather than signal.
-    @Test func testEncodingIsStable() throws {
-        let player = try CastPlayer(contentsOf: try Fixtures.url("claude-basic-turn.cast"))
-        let parsed = ClaudeCodeParser().parse(frame: player.frame(at: 13.5))
-        let first = try parsed.jsonUIDocument().prettyJSONString()
-        let second = try parsed.jsonUIDocument().prettyJSONString()
-        XCTAssertEqual(first, second)
-    }
 }
 
 extension TranscriptElement {

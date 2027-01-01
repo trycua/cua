@@ -11,7 +11,12 @@ else. The container has no other path to the host.
 Frames: type (1 byte), connection (4 bytes), length (4 bytes), payload.
   to the host    OPEN, DATA, CLOSE of a connection; LOG (fd byte + bytes) of
                  the entrypoint's output; EXIT (4 bytes, signed) when it ends
-  from the host  DATA, CLOSE of a connection
+  from the host  DATA, CLOSE of a connection; ACK: a DATA of a connection (or
+                 a LOG, connection 0) was dealt with
+
+At most WINDOW frames of a connection, and of LOG, are on their way without an
+ACK. The host never holds more, and what waits here never outgrows the output
+the Space keeps for a reader that is behind: bytes lost there break the frames.
 
 Standard library only.
 """
@@ -23,7 +28,8 @@ import struct
 import sys
 
 HDR = struct.Struct("!BII")
-OPEN, DATA, CLOSE, LOG, EXIT = 1, 2, 3, 4, 5
+OPEN, DATA, CLOSE, LOG, EXIT, ACK = 1, 2, 3, 4, 5, 6
+WINDOW = 8
 
 
 def parse(argv):
@@ -39,11 +45,35 @@ def parse(argv):
     raise SystemExit("usage: _cua_bridge.py --port N -- CMD ...")
 
 
+class Window:
+    """How many more frames may be sent before an ACK."""
+
+    def __init__(self):
+        self.left = WINDOW
+        self.more = asyncio.Event()
+
+    async def take(self):
+        while self.left <= 0:
+            self.more.clear()
+            await self.more.wait()
+        self.left -= 1
+
+    def give(self, n):
+        self.left += n
+        self.more.set()
+
+    def end(self):
+        """Nobody will send an ACK any more: nothing waits for one."""
+        self.give(float("inf"))
+
+
 async def main(port, cmd):
     loop = asyncio.get_running_loop()
     out = sys.stdout.buffer
     lock = asyncio.Lock()
     conns = {}
+    logs = Window()
+    windows = {0: logs}
     next_id = [0]
 
     async def send(kind, conn, payload=b""):
@@ -55,16 +85,19 @@ async def main(port, cmd):
         next_id[0] += 1
         cid = next_id[0]
         conns[cid] = writer
+        window = windows[cid] = Window()
         await send(OPEN, cid)
         try:
             while True:
+                await window.take()
                 data = await reader.read(65536)
-                if not data:
+                if not data or cid not in conns:
                     break
                 await send(DATA, cid, data)
         except (ConnectionError, OSError):
             pass
         finally:
+            del windows[cid]
             if conns.pop(cid, None) is not None:
                 await send(CLOSE, cid)
             writer.close()
@@ -80,8 +113,10 @@ async def main(port, cmd):
 
     async def pump(stream, fd):
         while True:
+            await logs.take()
             data = await stream.read(65536)
             if not data:
+                logs.give(1)
                 return
             await send(LOG, 0, bytes([fd]) + data)
 
@@ -103,9 +138,14 @@ async def main(port, cmd):
                     w = conns.pop(cid, None)
                     if w is not None:
                         w.close()
+                        windows[cid].end()
+                elif kind == ACK and cid in windows:
+                    windows[cid].give(1)
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         # The host went away: stop the entrypoint.
+        for window in windows.values():
+            window.end()
         if child.returncode is None:
             child.terminate()
 

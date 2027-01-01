@@ -25,6 +25,7 @@ import type {
   VolumeScope,
 } from "./contracts/network";
 import type { NetworkEventWire, SpaceNetworkWire } from "./protocol";
+import { Reads } from "./reads";
 
 /** How long a read stays fresh. */
 const FRESH_MS = 10_000;
@@ -40,6 +41,8 @@ export function reasonWords(reason: string): string {
       return "A Space in another tree";
     case "tree:tcp-only":
       return "Its tree, over UDP (VM Spaces talk over TCP only)";
+    case "platform:flow-limit":
+      return "Too many connections open at once";
     case "platform:loopback":
     case "default:host-loopback":
       return "This computer's localhost";
@@ -164,7 +167,6 @@ interface Entry {
   blocked: BlockedConnection[];
   readAt: number;
   logAt: number;
-  loading: boolean;
 }
 
 /** The store over `adapter`'s operations. */
@@ -184,7 +186,7 @@ export function createNetworkStore(adapter: DataAdapter, now: () => number = Dat
   const entry = (id: string): Entry => {
     let e = entries.get(id);
     if (!e) {
-      e = { security: null, blocked: [], readAt: 0, logAt: 0, loading: false };
+      e = { security: null, blocked: [], readAt: 0, logAt: 0 };
       entries.set(id, e);
     }
     return e;
@@ -196,41 +198,39 @@ export function createNetworkStore(adapter: DataAdapter, now: () => number = Dat
   /** This computer's own tile and a Space still being made have no network to read. */
   const readable = (id: string) => id !== "this-mac" && !id.startsWith("pending:");
 
-  const refresh = (id: string) => {
+  const reads = new Reads<string>(async (id) => {
+    if (unsupported || !readable(id)) return;
     const e = entry(id);
-    if (unsupported || e.loading || !readable(id)) return;
-    e.loading = true;
-    void (async () => {
-      try {
-        const w = await adapter.call("network.get", { spaceId: id });
-        e.security = {
-          network: networkFromWire(w),
-          volume: (w.volume === "off" ? "off" : "own-folder") as VolumeScope,
-          clipboard: (["viewing", "ask", "off"].includes(w.clipboard) ? w.clipboard : "viewing") as ClipboardMode,
-          parent: w.parent ? { id: w.parent, name: nameOf(w.parent) } : undefined,
-          children: [],
-          noticePending: w.noticePending,
-          summary: w.summary,
-          point: w.point,
-          note: w.note ?? undefined,
-          topology: topologyFromJson(w.topologyJson),
-        };
-        const events = await adapter.call("network.log", { spaceId: id }).catch(() => [] as NetworkEventWire[]);
-        e.blocked = events.map(blockedFromWire);
-        e.logAt = now();
-      } catch (err) {
-        failed(err);
-      } finally {
-        e.readAt = now();
-        e.loading = false;
-        changed();
-      }
-    })();
-  };
+    try {
+      const w = await adapter.call("network.get", { spaceId: id });
+      // Asked for before a change here: the read after it says what holds now.
+      if (reads.overtaken(id)) return;
+      e.security = {
+        network: networkFromWire(w),
+        volume: (w.volume === "off" ? "off" : "own-folder") as VolumeScope,
+        clipboard: (["viewing", "ask", "off"].includes(w.clipboard) ? w.clipboard : "viewing") as ClipboardMode,
+        parent: w.parent ? { id: w.parent, name: nameOf(w.parent) } : undefined,
+        children: [],
+        noticePending: w.noticePending,
+        summary: w.summary,
+        point: w.point,
+        note: w.note ?? undefined,
+        topology: topologyFromJson(w.topologyJson),
+      };
+      const events = await adapter.call("network.log", { spaceId: id }).catch(() => [] as NetworkEventWire[]);
+      e.blocked = events.map(blockedFromWire);
+      e.logAt = now();
+    } catch (err) {
+      failed(err);
+    } finally {
+      e.readAt = now();
+      changed();
+    }
+  });
 
   const fresh = (id: string) => {
     const e = entry(id);
-    if (now() - e.readAt > FRESH_MS) refresh(id);
+    if (!unsupported && readable(id) && now() - e.readAt > FRESH_MS) void reads.join(id);
     return e;
   };
 
@@ -253,8 +253,7 @@ export function createNetworkStore(adapter: DataAdapter, now: () => number = Dat
           failed(err);
           errors.set(spaceId, err instanceof Error ? err.message : String(err));
         } finally {
-          entry(spaceId).readAt = 0;
-          refresh(spaceId);
+          void reads.fresh(spaceId);
         }
       })();
     },
@@ -274,24 +273,32 @@ export function createNetworkStore(adapter: DataAdapter, now: () => number = Dat
     answerVolume: () => {},
     clipboardOffer: () => null,
     answerClipboard: () => {},
-    setAccess(spaceId, access) {
-      void adapter
-        .call("spaces.setAccess", {
+    async setAccess(spaceId, access) {
+      try {
+        await adapter.call("spaces.setAccess", {
           spaceId,
           ...(access.clipboard ? { clipboard: access.clipboard } : {}),
           ...(access.volume ? { volume: access.volume === "off" ? "off" : "own" } : {}),
-        })
-        .catch(failed)
-        .finally(() => {
-          entry(spaceId).readAt = 0;
-          refresh(spaceId);
         });
+        // Saved: it holds even if the read below fails.
+        const e = entry(spaceId);
+        if (e.security) e.security = { ...e.security, ...access };
+        changed();
+      } catch (err) {
+        failed(err);
+        throw err;
+      } finally {
+        await reads.fresh(spaceId);
+      }
     },
     ackNotice(spaceId) {
       const e = entry(spaceId);
       if (e.security) e.security = { ...e.security, noticePending: false };
       changed();
-      void adapter.call("network.ackNotice", { spaceId }).catch(failed);
+      void adapter
+        .call("network.ackNotice", { spaceId })
+        .catch(failed)
+        .finally(() => void reads.fresh(spaceId));
     },
     get wizardPreset() {
       return wizardPreset;

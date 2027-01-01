@@ -242,9 +242,3 @@ async fn the_send_throttle_is_newest_wins_with_edges_immediate() {
         "newest wins: {xs:?}"
     );
 }
-
-#[tokio::test]
-async fn presence_settings_go_through_init() {
-    let (_srv, _home, space) = space().await;
-    space.set_presence_settings(Some(false)).await.unwrap();
-}

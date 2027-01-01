@@ -188,10 +188,7 @@ impl Slot {
         params: ShmParams,
         qh: &QueueHandle<State>,
     ) -> Result<Self, String> {
-        let size = params.stride as usize * params.height as usize;
-        if size == 0 || size > MAX_BUFFER_BYTES || params.stride < params.width * 4 {
-            return Err(format!("unusable screencopy buffer {params:?}"));
-        }
+        let size = buffer_size(params)?;
         let format = wl_shm::Format::try_from(params.format)
             .map_err(|_| format!("unknown wl_shm format {:#x}", params.format))?;
         let file = memfd(size)?;
@@ -224,6 +221,25 @@ impl Drop for Slot {
         self.buffer.destroy();
         self.pool.destroy();
     }
+}
+
+/// The bytes one frame of `params` takes, or why it cannot be captured: a
+/// layout [`to_bgra`] cannot convert (a 10-bit output) must fail the session,
+/// so the stream falls back to `grim`, not deliver frames that all get lost.
+fn buffer_size(params: ShmParams) -> Result<usize, String> {
+    if swaps_red_and_blue(params.format).is_none() {
+        return Err(format!("unsupported wl_shm format {:#x}", params.format));
+    }
+    let size = params.stride as usize * params.height as usize;
+    let row_bytes = params.width as usize * 4;
+    if row_bytes == 0
+        || size == 0
+        || size > MAX_BUFFER_BYTES
+        || (params.stride as usize) < row_bytes
+    {
+        return Err(format!("unusable screencopy buffer {params:?}"));
+    }
+    Ok(size)
 }
 
 fn memfd(size: usize) -> Result<File, String> {
@@ -505,21 +521,30 @@ pub(crate) fn output_region(
     })
 }
 
+/// Whether a `wl_shm` format stores red before blue; `None` for a format that
+/// is not 8 bits per channel in 4 bytes.
+fn swaps_red_and_blue(format: u32) -> Option<bool> {
+    use wl_shm::Format;
+    if [Format::Argb8888, Format::Xrgb8888]
+        .map(|f| f as u32)
+        .contains(&format)
+    {
+        Some(false)
+    } else if [Format::Abgr8888, Format::Xbgr8888]
+        .map(|f| f as u32)
+        .contains(&format)
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Convert a mapped `wl_shm` buffer to packed, top-down, opaque BGRA.
 /// `?RGB8888` is B,G,R,x in memory (little endian) and copies straight;
 /// `?BGR8888` swaps red and blue. Other formats are refused.
 pub(crate) fn to_bgra(data: &[u8], params: ShmParams, y_invert: bool) -> Option<Vec<u8>> {
-    let argb = wl_shm::Format::Argb8888 as u32;
-    let xrgb = wl_shm::Format::Xrgb8888 as u32;
-    let abgr = wl_shm::Format::Abgr8888 as u32;
-    let xbgr = wl_shm::Format::Xbgr8888 as u32;
-    let swap = if params.format == argb || params.format == xrgb {
-        false
-    } else if params.format == abgr || params.format == xbgr {
-        true
-    } else {
-        return None;
-    };
+    let swap = swaps_red_and_blue(params.format)?;
     let (width, height, stride) = (
         params.width as usize,
         params.height as usize,
@@ -584,6 +609,26 @@ mod tests {
         assert!(to_bgra(&data, params(wl_shm::Format::Rgb565, 2, 2, 8), false).is_none());
         assert!(to_bgra(&data, params(wl_shm::Format::Xrgb8888, 2, 3, 8), false).is_none());
         assert!(to_bgra(&data, params(wl_shm::Format::Xrgb8888, 3, 1, 8), false).is_none());
+    }
+
+    /// A format the frames cannot be converted from is refused when its buffer
+    /// is made, so the stream falls back instead of running without a picture.
+    #[test]
+    fn a_buffer_no_frame_can_be_read_from_is_refused_up_front() {
+        use wl_shm::Format;
+        assert_eq!(buffer_size(params(Format::Xrgb8888, 2, 3, 12)), Ok(36));
+        assert_eq!(buffer_size(params(Format::Abgr8888, 2, 3, 8)), Ok(24));
+        for refused in [
+            params(Format::Xrgb2101010, 2, 2, 8),
+            params(Format::Rgb565, 2, 2, 8),
+            params(Format::Xrgb8888, 3, 1, 8),
+            params(Format::Xrgb8888, 0, 1, 8),
+            params(Format::Xrgb8888, 2, 0, 8),
+            // width * 4 does not fit in 32 bits.
+            params(Format::Xrgb8888, 0x4000_0001, 1, 8),
+        ] {
+            assert!(buffer_size(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// Opt-in, against a real compositor (the Omarchy image's Hyprland, or a

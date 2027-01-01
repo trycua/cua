@@ -16,7 +16,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -154,11 +154,9 @@ pub struct RfbClient<S> {
 impl RfbClient<TcpStream> {
     pub fn connect(server: &str, credentials: &Credentials, timeout: Duration) -> Result<Self> {
         let (host, port) = parse_server(server)?;
-        let address = (host.as_str(), port)
-            .to_socket_addrs()?
-            .next()
+        let addresses: Vec<_> = (host.as_str(), port).to_socket_addrs()?.collect();
+        let stream = connect_first(&addresses, timeout)?
             .ok_or_else(|| RfbError::Io(format!("cannot resolve VNC server '{host}'")))?;
-        let stream = TcpStream::connect_timeout(&address, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         stream.set_nodelay(true)?;
@@ -402,6 +400,27 @@ impl<S: Read + Write> RfbClient<S> {
         self.stream.write_all(&message[..])?;
         Ok(())
     }
+}
+
+/// Connect to the first address that accepts. A name can resolve to addresses
+/// the server does not listen on: `localhost` is often `::1` and then
+/// `127.0.0.1`. Each attempt gets an equal share of the time left, so a silent
+/// address cannot use up `timeout`. `None` when there is no address.
+fn connect_first(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+) -> std::io::Result<Option<TcpStream>> {
+    let deadline = Instant::now() + timeout;
+    let mut failure = None;
+    for (left, address) in (1..=addresses.len() as u32).rev().zip(addresses) {
+        let share = deadline.saturating_duration_since(Instant::now()) / left;
+        // A zero timeout is an error, not an attempt.
+        match TcpStream::connect_timeout(address, share.max(Duration::from_millis(1))) {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(None), Err)
 }
 
 /// A framebuffer being filled, and how many of its pixels are still missing.
@@ -1003,6 +1022,37 @@ mod tests {
         );
         client.type_line("a").unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn connects_to_whichever_address_of_a_name_the_server_listens_on() {
+        let mut reached = 0;
+        for address in ("localhost", 0).to_socket_addrs().unwrap() {
+            // A host without IPv6 can still resolve `localhost` to `::1`.
+            let Ok(listener) = TcpListener::bind(address) else {
+                continue;
+            };
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(b"RFB 003.008\n").unwrap();
+                read_n(&mut stream, 12);
+                stream.write_all(&[1, 1]).unwrap();
+                assert_eq!(read_n(&mut stream, 1), [1]);
+                stream.write_all(&0u32.to_be_bytes()).unwrap();
+                server_init(&mut stream, 2, 1);
+            });
+            let client = RfbClient::connect(
+                &format!("localhost:{port}"),
+                &credentials(None, None),
+                Duration::from_secs(20),
+            )
+            .unwrap_or_else(|error| panic!("server on {address}: {error}"));
+            assert_eq!(client.size(), (2, 1));
+            server.join().unwrap();
+            reached += 1;
+        }
+        assert!(reached > 0, "no usable loopback address");
     }
 
     fn hex(bytes: &[u8]) -> String {

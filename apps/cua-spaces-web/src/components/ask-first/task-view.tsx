@@ -58,6 +58,7 @@ import {
   type TaskWhere,
 } from "@/lib/ask-first";
 import { t as tr, useT } from "@/i18n";
+import { isImeKey } from "@/lib/ime";
 import { createLine, createProgress, spaceState } from "@/lib/spaces";
 import { cn } from "@/lib/utils";
 
@@ -65,6 +66,7 @@ import { agentName, AppMark, TASK_AGENTS, WherePicker } from "./ask-box";
 import { ImportedTaskView } from "./imported-task";
 import { StateDot, taskRun } from "./home";
 import { useWherePick } from "./this-mac-confirm";
+import { useReply } from "./use-reply";
 import { useStartTask } from "./use-start-task";
 import { useWhereOptions } from "./where-options";
 import { hostOs, thisComputerLabel, thisComputerText } from "@/lib/host-labels";
@@ -96,8 +98,8 @@ export function AskFirstTask({ taskId }: { taskId: string }) {
     );
   }
   // A chat picked from "Pick up where you left off" (CUA-3319): its earlier messages and the box to continue it.
-  if (task.imported) return <ImportedTaskView task={{ ...task, imported: task.imported }} />;
-  return <TaskView task={task} />;
+  if (task.imported) return <ImportedTaskView key={task.id} task={{ ...task, imported: task.imported }} />;
+  return <TaskView key={task.id} task={task} />;
 }
 
 function TaskView({ task }: { task: AskTask }) {
@@ -140,7 +142,9 @@ function TaskView({ task }: { task: AskTask }) {
   const [mode, setMode] = useState<"watch" | "control">("watch");
   const [big, setBig] = useState(false);
   const [throwing, setThrowing] = useState(false);
-  const [reply, setReply] = useState("");
+  const [throwingAway, setThrowingAway] = useState(false);
+  // The list says so too, when the page was left and opened again meanwhile.
+  const deleting = throwingAway || space?.status === "deleting";
   const replyRef = useRef<HTMLTextAreaElement>(null);
   const name = agentName(task.agent);
 
@@ -149,13 +153,23 @@ function TaskView({ task }: { task: AskTask }) {
     if (!space && mode === "control") setMode("watch");
   }, [space, mode]);
 
-  const send = async (text: string) => {
-    if (!ref || !text.trim()) return;
-    setReply("");
-    setSentMs(Date.now());
+  const send = async (text: string): Promise<boolean> => {
+    if (!ref) return false;
+    const at = Date.now();
+    setSentMs(at);
+    try {
+      await sendMessage(ref, text);
+    } catch (e) {
+      setSentMs((ms) => (ms === at ? null : ms));
+      toastError(t("home.task.send_failed", { name }))(e);
+      return false;
+    }
+    // Only what the agent got: a failed reply sent again must not be in the thread twice.
     void postToSpaceThread(data, task.spaceId, text);
-    await sendMessage(ref, text.trim()).catch(toastError(t("home.task.send_failed", { name })));
+    return true;
   };
+  const { reply, setReply, sending, submit } = useReply(send);
+  const canSend = Boolean(ref && reply.trim()) && !sending && !deleting;
   const takeOver = () => {
     setMode("control");
     setBig(true);
@@ -167,9 +181,18 @@ function TaskView({ task }: { task: AskTask }) {
   };
   const keep = () => updateAskTask(task.id, { ending: "kept", endedMs: Date.now() });
   const throwAway = async () => {
-    if (!task.spaceId) return;
-    updateAskTask(task.id, { transcript: keepTranscript(timeline.items), lastStatus: timeline.status, ending: "thrown", endedMs: Date.now() });
-    await deleteSpace(task.spaceId).catch(toastError(t("home.task.throw_failed")));
+    if (!task.spaceId || deleting) return;
+    setThrowingAway(true);
+    // The conversation is copied while the computer still has it; the task is thrown away only once the computer is gone.
+    updateAskTask(task.id, { transcript: keepTranscript(timeline.items), lastStatus: timeline.status });
+    try {
+      await deleteSpace(task.spaceId);
+      updateAskTask(task.id, { ending: "thrown", endedMs: Date.now() });
+    } catch (e) {
+      updateAskTask(task.id, { transcript: null, lastStatus: null });
+      toastError(t("home.task.throw_failed"))(e);
+    }
+    setThrowingAway(false);
   };
 
   const footer = (
@@ -179,6 +202,7 @@ function TaskView({ task }: { task: AskTask }) {
       timeline={timeline}
       name={name}
       needsYou={run?.needsYou ?? null}
+      deleting={deleting}
       onTakeOver={space ? takeOver : undefined}
       onAnswer={() => replyRef.current?.focus()}
       onKeep={keep}
@@ -241,13 +265,13 @@ function TaskView({ task }: { task: AskTask }) {
                 <textarea
                   ref={replyRef}
                   value={reply}
-                  disabled={!ref}
+                  disabled={!ref || deleting}
                   rows={1}
                   onChange={(e) => setReply(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    if (e.key === "Enter" && !e.shiftKey && !isImeKey(e.nativeEvent)) {
                       e.preventDefault();
-                      void send(reply);
+                      void submit();
                     }
                   }}
                   aria-label={t("home.task.reply_to", { name })}
@@ -263,14 +287,14 @@ function TaskView({ task }: { task: AskTask }) {
                 <button
                   type="button"
                   aria-label={t("home.task.send")}
-                  disabled={!ref || !reply.trim()}
-                  onClick={() => void send(reply)}
+                  disabled={!canSend}
+                  onClick={() => void submit()}
                   className={cn(
                     "flex size-11 shrink-0 items-center justify-center rounded-full",
-                    ref && reply.trim() ? "bg-primary text-primary-foreground" : "bg-foreground/10 text-muted-foreground",
+                    canSend ? "bg-primary text-primary-foreground" : "bg-foreground/10 text-muted-foreground",
                   )}
                 >
-                  <ArrowUpIcon className="size-5" />
+                  {sending ? <Loader2Icon className="size-5 animate-spin" /> : <ArrowUpIcon className="size-5" />}
                 </button>
               </div>
             </div>
@@ -281,12 +305,13 @@ function TaskView({ task }: { task: AskTask }) {
             task={task}
             space={space}
             state={state}
+            deleting={deleting}
             mode={mode}
             big={big}
             onMode={(m) => (m === "control" ? takeOver() : mode === "control" ? handBack() : setMode("watch"))}
             onBig={() => setBig((b) => !b)}
           />
-          <ComputerCard task={task} space={space} />
+          <ComputerCard task={task} space={space} deleting={deleting} />
         </aside>
       </div>
       <ConfirmDialog
@@ -474,6 +499,7 @@ function ThreadFooter({
   timeline,
   name,
   needsYou,
+  deleting,
   onTakeOver,
   onAnswer,
   onKeep,
@@ -485,6 +511,8 @@ function ThreadFooter({
   timeline: AgentTimeline;
   name: string;
   needsYou: { title: string; detail: string } | null;
+  /** Its computer is being thrown away. */
+  deleting: boolean;
   onTakeOver?: () => void;
   onAnswer: () => void;
   onKeep: () => void;
@@ -547,11 +575,11 @@ function ThreadFooter({
           {task.onHost ? null : (
             <div className="flex flex-wrap items-center gap-3 border-t px-5 py-3">
               <span className="flex-1 text-[13px] text-muted-foreground">{t("home.task.still_on")}</span>
-              <Button variant="outline" className="h-11 px-4" onClick={onKeep}>
+              <Button variant="outline" className="h-11 px-4" disabled={deleting} onClick={onKeep}>
                 {t("home.task.keep_it")}
               </Button>
-              <Button variant="outline" className="h-11 px-4" onClick={onThrow}>
-                <Trash2Icon /> {t("home.task.throw_it_away")}
+              <Button variant="outline" className="h-11 px-4" disabled={deleting} onClick={onThrow}>
+                {deleting ? <Loader2Icon className="animate-spin" /> : <Trash2Icon />} {t("home.task.throw_it_away")}
               </Button>
             </div>
           )}
@@ -567,6 +595,7 @@ function Screen({
   task,
   space,
   state,
+  deleting,
   mode,
   big,
   onMode,
@@ -575,6 +604,7 @@ function Screen({
   task: AskTask;
   space: Space | undefined;
   state: TaskState;
+  deleting: boolean;
   mode: "watch" | "control";
   big: boolean;
   onMode: (m: "watch" | "control") => void;
@@ -588,21 +618,23 @@ function Screen({
   const caption =
     state === "didnt-start"
       ? t("home.task.nothing_ran")
-      : !space
-        ? task.ending === "thrown"
-          ? t("home.task.thrown")
-          : task.onHost
-            ? state === "working" || state === "stuck"
-              ? t("home.task.working_on", { computer: thisComputerText() })
-              : TASK_STATE_TEXT[state]
-            : t("home.task.not_ready")
-        : state === "needs-you"
-          ? t("home.task.waiting_for_you")
-          : state === "working" || state === "stuck"
-            ? t("home.task.live")
-            : state === "failed"
-              ? TASK_STATE_TEXT.failed
-              : t("home.task.finished_short");
+      : deleting
+        ? t("spaces.status.deleting")
+        : !space
+          ? task.ending === "thrown"
+            ? t("home.task.thrown")
+            : task.onHost
+              ? state === "working" || state === "stuck"
+                ? t("home.task.working_on", { computer: thisComputerText() })
+                : TASK_STATE_TEXT[state]
+              : t("home.task.not_ready")
+          : state === "needs-you"
+            ? t("home.task.waiting_for_you")
+            : state === "working" || state === "stuck"
+              ? t("home.task.live")
+              : state === "failed"
+                ? TASK_STATE_TEXT.failed
+                : t("home.task.finished_short");
   return (
     <div
       className={cn(
@@ -662,22 +694,24 @@ function Screen({
   );
 }
 
-function ComputerCard({ task, space }: { task: AskTask; space: Space | undefined }) {
+function ComputerCard({ task, space, deleting }: { task: AskTask; space: Space | undefined; deleting: boolean }) {
   const t = useT();
   const { data: machines } = useMachines();
   const os = task.os === "macos" ? "Mac" : task.os === "windows" ? "Windows" : "Linux";
   // This computer's card says what it is (its model, or its OS), not its title a second time.
   const line = task.onHost
     ? thisComputerSubtitle(machines, thisComputerLabel())
-    : !space
-      ? task.ending === "thrown"
-        ? t("home.task.thrown")
-        : task.error
-          ? t("home.task.not_made")
-          : t("home.task.getting_ready_short")
-      : spaceState(space) === "running"
-        ? t("home.task.on")
-        : t("home.task.off");
+    : deleting
+      ? t("spaces.status.deleting")
+      : !space
+        ? task.ending === "thrown"
+          ? t("home.task.thrown")
+          : task.error
+            ? t("home.task.not_made")
+            : t("home.task.getting_ready_short")
+        : spaceState(space) === "running"
+          ? t("home.task.on")
+          : t("home.task.off");
   return (
     <div className="rounded-xl border bg-card text-[13px] shadow-xs">
       <div className="flex min-h-12 items-center gap-3 px-4 py-2">

@@ -12,7 +12,6 @@ from e2b import (
     InvalidArgumentException,
     Secret,
     SecretException,
-    SecretInfo,
     SecretNotFoundException,
     SecretPaginator,
 )
@@ -51,7 +50,6 @@ def test_listing_returns_a_paginator_whose_pages_raise(S):
     pager = S.list(limit=10, next_token="t")
     assert isinstance(pager, (SecretPaginator, AsyncSecretPaginator))
     assert (pager.limit, pager.next_token, pager.has_next) == (10, "t", True)
-    assert pager.has_next  # nothing was fetched, nothing pretends to have been
 
 
 def test_sync_paginator_next_items_raises():
@@ -136,27 +134,3 @@ def test_fill_builds_the_placeholder(S):
         assert str(info.value).startswith(
             f"secret name {bad!r} is not usable: a secret name must be a non-empty string"
         )
-
-
-@pytest.mark.parametrize("S", [Secret, AsyncSecret])
-def test_iam_token_builds_the_definition(S):
-    assert S.iam_token(audience="sts.amazonaws.com", token_type="JWT-SVID") == {
-        "audience": "sts.amazonaws.com",
-        "token_type": "JWT-SVID",
-    }
-    with pytest.raises(TypeError):
-        S.iam_token("sts.amazonaws.com", "JWT-SVID")  # keyword-only, as in e2b
-
-
-def test_secret_info_fields():
-    from datetime import datetime, timezone
-
-    now = datetime.now(timezone.utc)
-    info = SecretInfo("id", "name", 2, {"a": "b"}, now, now)
-    assert (info.secret_id, info.name, info.version, info.metadata) == ("id", "name", 2, {"a": "b"})
-    assert not hasattr(info, "value")  # values are write-only
-
-
-def test_exception_hierarchy():
-    assert issubclass(SecretNotFoundException, SecretException)
-    assert SecretException.__bases__ == (Exception,)

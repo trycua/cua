@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { fireEvent, screen, waitFor } from "@testing-library/react-native";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { Alert } from "react-native";
 
+import { createDemoBackend } from "../src/data/demo/backend";
 import { ThreadScreen } from "../src/features/thread/ThreadScreen";
+import { BackendProvider, clearThreadMemory } from "../src/state/backend";
+import { ThemeProvider } from "../src/theme/theme";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
-import { renderWithApp } from "./helpers/render";
+import { NOW, renderWithApp } from "./helpers/render";
 
 jest.mock("expo-router", () => ({ useRouter: () => ({ push: jest.fn() }) }));
 
@@ -60,11 +64,43 @@ describe("a Space as a chat", () => {
     await waitFor(async () => expect((await backend.members("relay:sample-design-review"))[0]!.status).toBe("working"));
   });
 
+  it("addresses the Space's one agent when the message only holds an email address", async () => {
+    // Without an outbox the message goes straight to the backend, as written.
+    clearThreadMemory();
+    const demo = createDemoBackend({ now: () => NOW, wordMs: 0 });
+    const post = jest.fn(demo.post);
+    await render(
+      <ThemeProvider force="light">
+        <BackendProvider backend={{ ...demo, post }}>
+          <ThreadScreen spaceId="relay:sample-design-review" onBack={() => {}} onFullStream={() => {}} />
+        </BackendProvider>
+      </ThemeProvider>,
+    );
+    await screen.findByText(/Reviewed 3 PRs/);
+    await fireEvent.changeText(screen.getByTestId("composer-input"), "send the notes to me@example.com");
+    await fireEvent.press(screen.getByTestId("composer-send"));
+    await waitFor(() => expect(post).toHaveBeenCalled());
+    expect(post.mock.calls[0]![1]).toBe("@reviewer send the notes to me@example.com");
+  });
+
   it("shows the live agent's words as they stream, then the reply", async () => {
     await thread("relay:sample-ledger");
     await screen.findByText(/Matched 41 of 44/);
     await fireEvent.changeText(screen.getByTestId("composer-input"), "@bookkeeper status?");
     await fireEvent.press(screen.getByTestId("composer-send"));
     expect(await screen.findByText(/Got it: "status\?"/, undefined, { timeout: 3000 })).toBeTruthy();
+  });
+
+  it("says so when Stop did not reach the agent", async () => {
+    const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+    const stopAgent = jest.fn(async () => {
+      throw new Error("The machine is not reachable");
+    });
+    await renderWithApp(<ThreadScreen spaceId="relay:sample-ledger" onBack={() => {}} onFullStream={() => {}} />, {
+      wrap: (b) => ({ ...b, stopAgent, members: async (id) => (await b.members(id)).map((m) => ({ ...m, status: "working" as const })) }),
+    });
+    await fireEvent.press(await screen.findByTestId("composer-send"));
+    await waitFor(() => expect(alert).toHaveBeenCalledWith("Could not stop the agent", "The machine is not reachable"));
+    alert.mockRestore();
   });
 });

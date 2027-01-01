@@ -11,7 +11,8 @@
 
 use crate::backend::{Backend, BackendError, Identity, VolumeEntry};
 use crate::modal::volumes::MARKER;
-use cua_spacesd_client::SpacesdClient;
+use cua_spacesd_client::{DownloadOptions, SpacesdClient};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +21,27 @@ use tokio::sync::Mutex;
 /// How often changes in a mount are pushed.
 const PUSH_EVERY: Duration = Duration::from_secs(3);
 
+/// How long a guest may take to list a mount.
+const LIST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The largest file Cua Volume takes from its tools (`volume_write` moves a
+/// file in one message).
+const MAX_FILE: u64 = 8 << 20;
+
+/// How often the final push is tried: what it does not save is gone.
+const FINAL_TRIES: u32 = 3;
+
 /// What a file was when last in sync: size and modification time (ms).
 type Known = BTreeMap<String, (u64, i64)>;
+
+/// What a file on the host was when last in sync.
+enum Host {
+    /// As listed: size and modification time (ms).
+    Listed(u64, u64),
+    /// As pushed from here, by its SHA-256: a write does not say what time the
+    /// host gave the file.
+    Pushed([u8; 32]),
+}
 
 struct Mount {
     /// Where it is mounted in the guest.
@@ -31,8 +51,10 @@ struct Mount {
     read_only: bool,
     /// Guest state at the last sync.
     known: Known,
-    /// Host state at the last pull: path -> (size, modified ms).
-    pulled: BTreeMap<String, (u64, u64)>,
+    /// Host state at the last sync, by path.
+    pulled: BTreeMap<String, Host>,
+    /// Guest files over [`MAX_FILE`], as they were when that was logged.
+    too_large: Known,
 }
 
 pub struct VolSync {
@@ -42,6 +64,35 @@ pub struct VolSync {
     driver: String,
     mounts: Mutex<Vec<Mount>>,
     task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+/// Parses `find -printf '%s\t%T@\t%P\0'`: the name comes last and ends with
+/// the one byte no name has, so a name with a tab or a line end is not taken
+/// for another file's.
+fn listing(out: &str) -> Known {
+    let mut k = Known::new();
+    for l in out.split('\0') {
+        let mut p = l.splitn(3, '\t');
+        if let (Some(size), Some(t), Some(path)) = (p.next(), p.next(), p.next())
+            && let (Ok(size), Ok(t)) = (size.parse::<u64>(), t.parse::<f64>())
+        {
+            k.insert(path.to_string(), (size, (t * 1000.0) as i64));
+        }
+    }
+    k
+}
+
+/// What was known and is not in the listing any more, when the listing is
+/// `whole`; nothing can be said from part of one.
+fn deleted(known: &Known, now: &Known, whole: bool) -> Vec<String> {
+    if !whole {
+        return Vec::new();
+    }
+    known
+        .keys()
+        .filter(|k| !now.contains_key(*k))
+        .cloned()
+        .collect()
 }
 
 /// Files under `prefix` on the host: relative path, size, modified (ms).
@@ -97,32 +148,36 @@ impl VolSync {
         }
     }
 
-    /// The guest's files under `dir`: relative path -> (size, mtime ms).
-    async fn guest_files(&self, dir: &str) -> Result<Known, String> {
-        let out = self
-            .sh(
-                "find \"$1\" -type f -printf '%P\\t%s\\t%T@\\n' 2>/dev/null || true",
+    /// The guest's files under `dir`, relative path -> (size, mtime ms), and
+    /// whether that is all of them: a file missing from a listing that failed
+    /// halfway was not deleted.
+    async fn guest_files(&self, dir: &str) -> Result<(Known, bool), String> {
+        let out = tokio::time::timeout(
+            LIST_TIMEOUT,
+            crate::guest::run_as(
+                &self.client,
+                &self.driver,
+                "root",
+                "find \"$1\" -type f -printf '%s\\t%T@\\t%P\\0' 2>/dev/null",
                 &[dir],
-            )
-            .await?;
-        let mut k = Known::new();
-        for l in out.lines() {
-            let mut p = l.split('\t');
-            if let (Some(path), Some(size), Some(t)) = (p.next(), p.next(), p.next())
-                && let (Ok(size), Ok(t)) = (size.parse::<u64>(), t.parse::<f64>())
-            {
-                k.insert(path.to_string(), (size, (t * 1000.0) as i64));
-            }
-        }
-        Ok(k)
+            ),
+        )
+        .await
+        .map_err(|_| "listing the files took too long".to_string())??;
+        Ok((listing(&out.stdout_str()), out.success()))
     }
 
     /// Copies host files (`paths`, relative to the mount's folder) into the
-    /// guest mount in one tar.
+    /// guest mount in one tar, a file at a time: a volume is as large as its
+    /// owner likes, and every sandbox shares this process.
     async fn copy_in(&self, m: &Mount, paths: &[String]) -> Result<(), String> {
         if paths.is_empty() {
             return Ok(());
         }
+        let tmp = format!("/tmp/.cua-vol-{:016x}.tar", rand::random::<u64>());
+        let mut w = crate::guestfs::Writer::begin(&self.client, &tmp, "root", &self.driver)
+            .await
+            .map_err(|e| e.1)?;
         let mut tar = tar::Builder::new(Vec::new());
         for rel in paths {
             let data = self
@@ -136,13 +191,11 @@ impl VolSync {
             h.set_mtime(0);
             tar.append_data(&mut h, rel, data.as_slice())
                 .map_err(|e| e.to_string())?;
+            let part = std::mem::take(tar.get_mut());
+            w.write(part.into()).await.map_err(|e| e.1)?;
         }
-        let bytes = tar.into_inner().map_err(|e| e.to_string())?;
-        let tmp = format!("/tmp/.cua-vol-{:016x}.tar", rand::random::<u64>());
-        let mut w = crate::guestfs::Writer::begin(&self.client, &tmp, "root", &self.driver)
-            .await
-            .map_err(|e| e.1)?;
-        w.write(bytes.into()).await.map_err(|e| e.1)?;
+        let end = tar.into_inner().map_err(|e| e.to_string())?;
+        w.write(end.into()).await.map_err(|e| e.1)?;
         w.finish().await.map_err(|e| e.1)?;
         self.sh(
             "set -e; mkdir -p -- \"$2\"; tar -xf \"$1\" -C \"$2\"; rm -f -- \"$1\"",
@@ -164,13 +217,14 @@ impl VolSync {
             known: Known::new(),
             pulled: files
                 .iter()
-                .map(|(p, s, t)| (p.clone(), (*s, *t)))
+                .map(|(p, s, t)| (p.clone(), Host::Listed(*s, *t)))
                 .collect(),
+            too_large: Known::new(),
         };
         self.sh("mkdir -p -- \"$1\"", &[guest]).await?;
         let paths: Vec<String> = files.into_iter().map(|f| f.0).collect();
         self.copy_in(&m, &paths).await?;
-        m.known = self.guest_files(guest).await?;
+        m.known = self.guest_files(guest).await?.0;
         if read_only {
             // A bind mount where the Space can make one; otherwise the files
             // are made read-only (code running as root can still change them,
@@ -186,46 +240,98 @@ impl VolSync {
         Ok(())
     }
 
-    /// Pushes what changed in the writable mounts to the host.
-    pub async fn push(&self) {
+    /// A guest file of at most [`MAX_FILE`] bytes, read as root when the driver
+    /// may not.
+    async fn read_guest(&self, path: &str) -> Result<Vec<u8>, String> {
+        let one_more = DownloadOptions {
+            length: MAX_FILE + 1,
+            ..Default::default()
+        };
+        let mut data = Vec::new();
+        let read = self.client.download_with(path, one_more, &mut data).await;
+        if let Err(e) = read {
+            let script = format!("head -c {} -- \"$1\"", MAX_FILE + 1);
+            let out =
+                crate::guest::run_as(&self.client, &self.driver, "root", &script, &[path]).await?;
+            if !out.success() {
+                return Err(e.to_string());
+            }
+            data = out.stdout;
+        }
+        if data.len() as u64 > MAX_FILE {
+            return Err("it grew too large while it was read".into());
+        }
+        Ok(data)
+    }
+
+    /// Pushes what changed in the writable mounts to the host. How many
+    /// changes were not saved and may be when it is tried again.
+    pub async fn push(&self) -> usize {
+        let mut unsaved = 0;
         let mut mounts = self.mounts.lock().await;
         for m in mounts.iter_mut().filter(|m| !m.read_only) {
-            let Ok(now) = self.guest_files(&m.guest).await else {
-                continue;
+            let (now, whole) = match self.guest_files(&m.guest).await {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!("compat: listing the changes of a volume: {e}");
+                    unsaved += 1;
+                    continue;
+                }
             };
             for (rel, state) in &now {
                 if m.known.get(rel) == Some(state) {
                     continue;
                 }
-                let Ok(data) = self.client.download(&format!("{}/{rel}", m.guest)).await else {
+                if state.0 > MAX_FILE {
+                    if m.too_large.insert(rel.clone(), *state) != Some(*state) {
+                        tracing::warn!(
+                            "compat: {rel} is not saved to the volume: it has {} bytes and a file there at most {MAX_FILE}",
+                            state.0
+                        );
+                    }
                     continue;
+                }
+                let data = match self.read_guest(&format!("{}/{rel}", m.guest)).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::warn!("compat: reading {rel} for the volume: {e}");
+                        unsaved += 1;
+                        continue;
+                    }
                 };
                 let key = format!("{}/{rel}", m.folder);
-                if self
-                    .backend
-                    .volume_write(&self.who, &key, data.to_vec())
-                    .await
-                    .is_ok()
-                {
-                    m.pulled.insert(rel.clone(), (state.0, u64::MAX));
-                    m.known.insert(rel.clone(), *state);
+                let sum = Sha256::digest(&data).into();
+                match self.backend.volume_write(&self.who, &key, data).await {
+                    Ok(()) => {
+                        m.pulled.insert(rel.clone(), Host::Pushed(sum));
+                        m.known.insert(rel.clone(), *state);
+                    }
+                    Err(e) => {
+                        tracing::warn!("compat: saving {rel} to the volume: {e}");
+                        unsaved += 1;
+                    }
                 }
             }
-            let gone: Vec<String> = m
-                .known
-                .keys()
-                .filter(|k| !now.contains_key(*k))
-                .cloned()
-                .collect();
-            for rel in gone {
-                let _ = self
+            m.too_large.retain(|rel, _| now.contains_key(rel));
+            for rel in deleted(&m.known, &now, whole) {
+                match self
                     .backend
                     .volume_delete(&self.who, &format!("{}/{rel}", m.folder))
-                    .await;
-                m.known.remove(&rel);
-                m.pulled.remove(&rel);
+                    .await
+                {
+                    Ok(()) | Err(BackendError::NotFound(_)) => {
+                        m.known.remove(&rel);
+                        m.pulled.remove(&rel);
+                    }
+                    // Still known: the next push tries again.
+                    Err(e) => {
+                        tracing::warn!("compat: deleting {rel} from the volume: {e}");
+                        unsaved += 1;
+                    }
+                }
             }
         }
+        unsaved
     }
 
     /// Pulls what others committed since the last pull (and pushes first,
@@ -239,9 +345,18 @@ impl VolSync {
                 .map_err(|e| e.to_string())?;
             let mut fresh = Vec::new();
             for (rel, size, modified) in &files {
-                match m.pulled.get(rel) {
-                    Some((s, t)) if s == size && (*t == u64::MAX || t == modified) => {}
-                    _ => fresh.push(rel.clone()),
+                let same = match m.pulled.get(rel) {
+                    Some(Host::Listed(s, t)) => s == size && t == modified,
+                    // Someone may have committed the file again since.
+                    Some(Host::Pushed(sum)) => self
+                        .backend
+                        .volume_read(&self.who, &format!("{}/{rel}", m.folder))
+                        .await
+                        .is_ok_and(|d| Sha256::digest(&d)[..] == sum[..]),
+                    None => false,
+                };
+                if !same {
+                    fresh.push(rel.clone());
                 }
             }
             // The mount may be read-only: write through a remount.
@@ -269,8 +384,22 @@ impl VolSync {
             for rel in &removed {
                 let _ = self.sh("rm -f -- \"$1/$2\"", &[&m.guest, rel]).await;
             }
-            m.pulled = files.into_iter().map(|(p, s, t)| (p, (s, t))).collect();
-            m.known = self.guest_files(&m.guest).await.unwrap_or_default();
+            m.pulled = files
+                .into_iter()
+                .map(|(p, s, t)| (p, Host::Listed(s, t)))
+                .collect();
+            // Only what was fetched or removed here is in sync now: any other
+            // change since the push above is still to be pushed.
+            for rel in &removed {
+                m.known.remove(rel);
+            }
+            if let Ok((now, _)) = self.guest_files(&m.guest).await {
+                for rel in fresh {
+                    if let Some(state) = now.get(&rel) {
+                        m.known.insert(rel, *state);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -288,11 +417,45 @@ impl VolSync {
         *self.task.lock().expect("volsync task") = Some(t.abort_handle());
     }
 
-    /// The final push, then no more.
+    /// The final push, then no more: the guest goes next, so one that fails is
+    /// tried again.
     pub async fn stop(&self) {
         if let Some(t) = self.task.lock().expect("volsync task").take() {
             t.abort();
         }
-        self.push().await;
+        for n in 1.. {
+            let unsaved = self.push().await;
+            if unsaved == 0 {
+                return;
+            }
+            if n == FINAL_TRIES {
+                tracing::warn!("compat: {unsaved} last changes of a volume were not saved");
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(n.into())).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_listing_deletes_nothing() {
+        let known = listing("1\t1.5\ta\x002\t2.0\tsub/b\0");
+        assert_eq!(known["a"], (1, 1500));
+        // `find` stopped before it reached sub/.
+        let now = listing("1\t1.5\ta\0");
+        assert_eq!(deleted(&known, &now, true), ["sub/b"]);
+        assert!(deleted(&known, &now, false).is_empty());
+    }
+
+    #[test]
+    fn a_name_with_a_line_end_is_one_file() {
+        let k = listing("1\t1.0\tx\nother\t9\t9.0\x002\t2.0\tother\0");
+        assert_eq!(k.len(), 2);
+        assert_eq!(k["x\nother\t9\t9.0"], (1, 1000));
+        assert_eq!(k["other"], (2, 2000));
     }
 }

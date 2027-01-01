@@ -898,7 +898,8 @@ pub fn lacks_spacesd(&self) -> bool
 Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
 completion (default timeout 120 s). Local macOS Lume sandboxes only:
 over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-with `Unsupported`.
+with `Unsupported`. More than 64 MiB of output ends the command with
+an error.
 
 <Tabs items={['Python', 'TypeScript', 'Swift', 'Kotlin', 'Rust']} groupId="sdk-lang" persist>
 <Tab value="Python">

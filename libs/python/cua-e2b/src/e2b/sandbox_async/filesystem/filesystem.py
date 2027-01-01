@@ -8,6 +8,7 @@ import os
 import posixpath
 import stat as _stat
 import tempfile
+import threading
 from datetime import datetime, timezone
 from typing import IO, Dict, List, Literal, Optional, Union, overload
 
@@ -17,6 +18,7 @@ from e2b.exceptions import (
     FileNotFoundException,
     InvalidArgumentException,
     SandboxException,
+    TimeoutException,
 )
 from e2b.sandbox.filesystem.filesystem import (
     AsyncFileStreamReader,
@@ -87,6 +89,32 @@ def _spool(data, path: str):
     return name
 
 
+async def _spooled(data, path: str) -> str:
+    """`_spool` in a thread. Nothing can interrupt the thread, so when the
+    caller is cancelled the file is deleted once it is written."""
+    lock = threading.Lock()
+    made: List[str] = []
+    abandoned = False
+
+    def work() -> str:
+        name = _spool(data, path)
+        with lock:
+            if not abandoned:
+                made.append(name)
+                return name
+        os.unlink(name)
+        return name
+
+    try:
+        return await asyncio.to_thread(work)
+    except asyncio.CancelledError:
+        with lock:
+            abandoned = True
+        for name in made:  # it finished, but the cancellation came first
+            os.unlink(name)
+        raise
+
+
 def _entry_path_data(f):
     if isinstance(f, dict):
         return f["path"], f["data"]
@@ -128,33 +156,40 @@ class Filesystem:
 
     `home_of(user)` gives a user's home (relative paths resolve against it).
     Every call acts as `user` (default: the sandbox's user), as e2b's do: a
-    file written for `root` belongs to root.
+    file written for `root` belongs to root. `request_timeout` bounds each
+    request a call makes to the sandbox, lookups included.
     """
 
     def __init__(self, machine, home_of):
         self._m = machine
         self._home_of = home_of
 
-    async def _is_dir(self, path: str, user: Optional[Username]) -> bool:
+    async def _is_dir(
+        self, path: str, user: Optional[Username], request_timeout: Optional[float]
+    ) -> bool:
         try:
-            return (await self._m.stat(path, guest_user(user), follow=True)).type == "dir"
+            st = await _bounded(self._m.stat(path, guest_user(user), follow=True), request_timeout)
+            return st.type == "dir"
         except Exception:  # noqa: BLE001
             return False
 
-    async def _check_user(self, user: Optional[Username]) -> None:
+    async def _check_user(self, user: Optional[Username], request_timeout: Optional[float]) -> None:
         """e2b looks the user up for every call."""
         name = guest_user(user)
-        if name and not await self._m.has_user(name):
+        if name and not await _bounded(self._m.has_user(name), request_timeout):
             raise AuthenticationException(
                 f"error looking up user '{name}': user: unknown user {name}"
             )
 
-    async def _abs(self, path: str, user: Optional[Username]) -> str:
+    async def _abs(
+        self, path: str, user: Optional[Username], request_timeout: Optional[float]
+    ) -> str:
         if posixpath.isabs(path):
             return path
+        home = await _bounded(self._home_of(user), request_timeout)
         if path == "~" or path.startswith("~/"):
-            return posixpath.normpath(posixpath.join(await self._home_of(user), path[2:]))
-        return posixpath.join(await self._home_of(user), path)
+            return posixpath.normpath(posixpath.join(home, path[2:]))
+        return posixpath.join(home, path)
 
     @overload
     async def read(
@@ -198,8 +233,8 @@ class Filesystem:
     ):
         """Reads a file as `str`, `bytearray`, or an async stream of chunks."""
         try:
-            await self._check_user(user)
-            path = await self._abs(path, user)
+            await self._check_user(user, request_timeout)
+            path = await self._abs(path, user, request_timeout)
             if format == "stream":
                 # Fail now (as e2b does) for a missing file or a directory,
                 # not on the first chunk.
@@ -214,19 +249,21 @@ class Filesystem:
                 return AsyncFileStreamReader(download, idle_timeout=stream_idle_timeout or None)
             data = await _bounded(self._m.download(path, guest_user(user)), request_timeout)
         except Exception as e:  # noqa: BLE001
-            raise await self._read_error(e, path, user)
+            raise await self._read_error(e, path, user, request_timeout)
         if format == "bytes":
             return bytearray(data)
         if format == "text":
             return data.decode("utf-8", errors="replace")
         return None  # as e2b: any other format is read and then dropped
 
-    async def _read_error(self, e: BaseException, path: str, user) -> BaseException:
+    async def _read_error(
+        self, e: BaseException, path: str, user, request_timeout: Optional[float]
+    ) -> BaseException:
         if isinstance(e, (SandboxException, AuthenticationException)):
             return e
         if _missing(e):
             return FileNotFoundException(f"path '{path}' does not exist")
-        if await self._is_dir(path, user):
+        if await self._is_dir(path, user, request_timeout):
             return InvalidArgumentException(f"path '{path}' is a directory")
         return map_error(e, file=True)
 
@@ -288,8 +325,8 @@ class Filesystem:
         if stored:
             _validate_stored_metadata(stored)
         try:
-            await self._check_user(user)
-            paths = [await self._abs(p, user) for p, _ in entries]
+            await self._check_user(user, request_timeout)
+            paths = [await self._abs(p, user, request_timeout) for p, _ in entries]
         except Exception as e:  # noqa: BLE001
             raise map_error(e, file=True)
         # A multipart upload (not octet-stream) is refused by envd at the
@@ -306,7 +343,8 @@ class Filesystem:
             entries, paths = entries[: duplicate[0]], paths[: duplicate[0]]
         gate = asyncio.Semaphore(_MAX_PARALLEL_UPLOADS)
         # an agent with `fs.xattr` stores the metadata as part of the write
-        meta = stored if stored and await self._m.xattr_native() else None
+        native = bool(stored) and await _bounded(self._m.xattr_native(), request_timeout)
+        meta = stored if native else None
 
         async def one(p: str, d) -> WriteInfo:
             async with gate:
@@ -318,7 +356,7 @@ class Filesystem:
                             request_timeout,
                         )
                     else:
-                        tmp = await asyncio.to_thread(_spool, d, p)
+                        tmp = await _spooled(d, p)
                         try:
                             await _bounded(
                                 self._m.upload(
@@ -329,9 +367,9 @@ class Filesystem:
                         finally:
                             os.unlink(tmp)
                     if stored and meta is None:
-                        await self._set_metadata(p, stored)
+                        await self._set_metadata(p, stored, request_timeout)
                 except Exception as e:  # noqa: BLE001
-                    raise await self._write_error(e, p, user)
+                    raise await self._write_error(e, p, user, request_timeout)
                 return WriteInfo(
                     name=posixpath.basename(p), type=FileType.FILE, path=p, metadata=stored
                 )
@@ -349,18 +387,25 @@ class Filesystem:
             )
         return list(results)
 
-    async def _write_error(self, e: BaseException, path: str, user) -> BaseException:
+    async def _write_error(
+        self, e: BaseException, path: str, user, request_timeout: Optional[float]
+    ) -> BaseException:
         """The e2b exception for a write to `path` that failed with `e`."""
         if isinstance(e, (SandboxException, AuthenticationException)):
             return e
-        if await self._is_dir(path, user):
+        if await self._is_dir(path, user, request_timeout):
             return InvalidArgumentException(f"path is a directory: {path}")
         if _not_a_dir(e):
             parent = posixpath.dirname(path)
             while parent not in ("", "/"):
                 try:
-                    if (await self._m.stat(parent, guest_user(user), follow=True)).type != "dir":
+                    st = await _bounded(
+                        self._m.stat(parent, guest_user(user), follow=True), request_timeout
+                    )
+                    if st.type != "dir":
                         break
+                except TimeoutException:
+                    return map_error(e, file=True)
                 except Exception:  # noqa: BLE001
                     pass
                 parent = posixpath.dirname(parent)
@@ -371,9 +416,12 @@ class Filesystem:
             )
         return map_error(e, file=True)
 
-    async def _py(self, script: str, *args: str) -> str:
+    async def _py(self, script: str, *args: str, request_timeout: Optional[float]) -> str:
         """Runs a short python3 script in the guest (as root) and returns
         its stdout."""
+        return await _bounded(self._py_output(script, *args), request_timeout)
+
+    async def _py_output(self, script: str, *args: str) -> str:
         proc = await self._m.spawn(
             ["python3", "-c", script, *args],
             env={},
@@ -392,7 +440,9 @@ class Filesystem:
             )
         return out.decode()
 
-    async def _set_metadata(self, path: str, metadata: Dict[str, str]) -> None:
+    async def _set_metadata(
+        self, path: str, metadata: Dict[str, str], request_timeout: Optional[float]
+    ) -> None:
         """e2b keeps metadata as `user.e2b.*` extended attributes."""
         import json
 
@@ -402,13 +452,22 @@ class Filesystem:
             " os.setxattr(sys.argv[1],'user.e2b.'+k.lower(),v.encode())",
             path,
             json.dumps(metadata),
+            request_timeout=request_timeout,
         )
 
-    async def _metadata(self, path: str) -> Optional[Dict[str, str]]:
+    async def _metadata(
+        self, path: str, request_timeout: Optional[float]
+    ) -> Optional[Dict[str, str]]:
         import json
 
-        if await self._m.xattr_native():
-            return (await self._m.stat(path, None, follow=True)).metadata or None
+        if await _bounded(self._m.xattr_native(), request_timeout):
+            try:
+                st = await _bounded(self._m.stat(path, None, follow=True), request_timeout)
+                return st.metadata or None
+            except Exception as e:  # noqa: BLE001
+                if _missing(e):  # a link to nothing
+                    return None
+                raise
 
         out = await self._py(
             "import json,os,sys\n"
@@ -418,10 +477,13 @@ class Filesystem:
             "print(json.dumps({n[9:]:os.getxattr(p,n).decode('utf-8','replace') "
             "for n in names if n.startswith('user.e2b.')}))",
             path,
+            request_timeout=request_timeout,
         )
         return json.loads(out) or None
 
-    async def _metadata_of(self, paths: List[str]) -> Dict[str, Dict[str, str]]:
+    async def _metadata_of(
+        self, paths: List[str], request_timeout: Optional[float]
+    ) -> Dict[str, Dict[str, str]]:
         """The `user.e2b.*` attributes of each of `paths` that has any."""
         import json
 
@@ -440,6 +502,7 @@ class Filesystem:
                         " if m: r[p]=m\n"
                         "print(json.dumps(r))",
                         *paths[i : i + 200],
+                        request_timeout=request_timeout,
                     )
                 )
             )
@@ -455,8 +518,8 @@ class Filesystem:
         if depth is not None and depth < 1:
             raise InvalidArgumentException("depth should be at least 1")
         try:
-            await self._check_user(user)
-            path = await self._abs(path, user)
+            await self._check_user(user, request_timeout)
+            path = await self._abs(path, user, request_timeout)
             entries = await _bounded(
                 self._m.list_dir(path, depth or 1, guest_user(user)), request_timeout
             )
@@ -468,7 +531,9 @@ class Filesystem:
                     f"path not found: lstat {path}: no such file or directory"
                 ) from e
             try:
-                st = await self._m.stat(path, guest_user(user), follow=True)
+                st = await _bounded(
+                    self._m.stat(path, guest_user(user), follow=True), request_timeout
+                )
                 if st.type != "dir":
                     raise InvalidArgumentException(f"path is not a directory: {path}") from e
             except InvalidArgumentException:
@@ -477,10 +542,10 @@ class Filesystem:
                 pass
             raise map_error(e, file=True)
         try:
-            if entries and await self._m.xattr_native():
+            if entries and await _bounded(self._m.xattr_native(), request_timeout):
                 found = {s.path: s.metadata for s in entries if s.metadata}
             else:
-                found = await self._metadata_of([s.path for s in entries])
+                found = await self._metadata_of([s.path for s in entries], request_timeout)
         except Exception as e:  # noqa: BLE001
             raise map_error(e, file=True)
         out = [_entry(s) for s in entries]
@@ -492,8 +557,8 @@ class Filesystem:
         self, path: str, user: Optional[Username] = None, request_timeout: Optional[float] = None
     ) -> bool:
         try:
-            await self._check_user(user)
-            path = await self._abs(path, user)
+            await self._check_user(user, request_timeout)
+            path = await self._abs(path, user, request_timeout)
             await _bounded(self._m.stat(path, guest_user(user)), request_timeout)
             return True
         except Exception as e:  # noqa: BLE001
@@ -513,10 +578,10 @@ class Filesystem:
         self, path: str, user: Optional[Username] = None, request_timeout: Optional[float] = None
     ) -> EntryInfo:
         try:
-            await self._check_user(user)
-            path = await self._abs(path, user)
+            await self._check_user(user, request_timeout)
+            path = await self._abs(path, user, request_timeout)
             entry = _entry(await _bounded(self._m.stat(path, guest_user(user)), request_timeout))
-            entry.metadata = await self._metadata(path)
+            entry.metadata = await self._metadata(path, request_timeout)
             return entry
         except Exception as e:  # noqa: BLE001
             if _missing(e):
@@ -531,8 +596,8 @@ class Filesystem:
         """Removes a file or a directory (recursively). A missing path is not
         an error (as with e2b)."""
         try:
-            await self._check_user(user)
-            path = await self._abs(path, user)
+            await self._check_user(user, request_timeout)
+            path = await self._abs(path, user, request_timeout)
             await _bounded(self._m.remove(path, guest_user(user)), request_timeout)
         except Exception as e:  # noqa: BLE001
             if _missing(e):
@@ -554,9 +619,9 @@ class Filesystem:
         destination are created, an existing file is replaced by a file, and
         an existing directory is never replaced."""
         try:
-            await self._check_user(user)
-            old_path = await self._abs(old_path, user)
-            new_path = await self._abs(new_path, user)
+            await self._check_user(user, request_timeout)
+            old_path = await self._abs(old_path, user, request_timeout)
+            new_path = await self._abs(new_path, user, request_timeout)
             gu = guest_user(user)
             try:
                 dst = await _bounded(self._m.stat(new_path, gu), request_timeout)
@@ -577,10 +642,10 @@ class Filesystem:
                     )
                 if old_path == new_path:
                     entry = _entry(dst)
-                    entry.metadata = await self._metadata(new_path)
+                    entry.metadata = await self._metadata(new_path, request_timeout)
                     return entry
             entry = _entry(await _bounded(self._m.rename(old_path, new_path, gu), request_timeout))
-            entry.metadata = await self._metadata(new_path)
+            entry.metadata = await self._metadata(new_path, request_timeout)
             return entry
         except Exception as e:  # noqa: BLE001
             if _missing(e):
@@ -596,10 +661,12 @@ class Filesystem:
         """Creates a directory and its parents. `False` if it already existed."""
         abs_path = path
         try:
-            await self._check_user(user)
-            abs_path = await self._abs(path, user)
-            st = await self._m.stat(abs_path, guest_user(user), follow=True)
-        except AuthenticationException:
+            await self._check_user(user, request_timeout)
+            abs_path = await self._abs(path, user, request_timeout)
+            st = await _bounded(
+                self._m.stat(abs_path, guest_user(user), follow=True), request_timeout
+            )
+        except (AuthenticationException, TimeoutException):
             raise
         except Exception as e:  # noqa: BLE001 - nothing there yet (or not readable: create decides)
             st = None
@@ -612,7 +679,7 @@ class Filesystem:
                 f"path already exists but it is not a directory: {abs_path}"
             )
         try:
-            path = await self._abs(path, user)
+            path = await self._abs(path, user, request_timeout)
             await _bounded(self._m.make_dir(path, guest_user(user)), request_timeout)
         except Exception as e:  # noqa: BLE001
             if _not_a_dir(e) and not isinstance(e, SandboxException):
@@ -641,7 +708,7 @@ class Filesystem:
         """Watches a directory; `on_event` gets each change (`name` relative
         to `path`). `timeout` seconds (0: none) ends the watch."""
         try:
-            path = await self._abs(path, user)
+            path = await self._abs(path, user, request_timeout)
             watcher = await _bounded(
                 self._m.watch(path, recursive, guest_user(user)), request_timeout
             )

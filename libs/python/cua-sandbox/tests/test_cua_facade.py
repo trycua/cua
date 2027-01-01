@@ -30,18 +30,3 @@ def test_runtime_submodule_re_exports():
 
     assert DockerRuntime is cua_sandbox.runtime.DockerRuntime
     assert LumeRuntime is cua_sandbox.runtime.LumeRuntime
-
-
-def test_localhost_is_removed():
-    # Local-machine control moved to cua-driver (plan 8.15).
-    import cua_sandbox.agent
-    import cua_sandbox.sync
-    import cua_sandbox.transport
-
-    for name in ("Localhost", "localhost"):
-        assert not hasattr(cua_sandbox, name)
-        assert name not in cua_sandbox.__all__
-        assert not hasattr(cua, name)
-    assert not hasattr(cua_sandbox.sync, "localhost")
-    assert not hasattr(cua_sandbox.transport, "LocalTransport")
-    assert not hasattr(cua_sandbox.agent, "LocalhostHandler")

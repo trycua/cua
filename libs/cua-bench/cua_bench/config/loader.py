@@ -5,7 +5,15 @@ from typing import Any
 
 import yaml
 
-from .schema import AgentsConfig, CuaConfig, CustomAgentEntry
+from .schema import AgentsConfig, ConfigError, CuaConfig, CustomAgentEntry
+
+
+def _load(path: Path, schema: type[CuaConfig] | type[AgentsConfig]) -> Any:
+    """``path`` as a ``schema``; whatever is wrong with it names the file."""
+    try:
+        return schema.from_dict(yaml.safe_load(path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ConfigError) as error:
+        raise ConfigError(f"{path}: {error}") from error
 
 
 class ConfigLoader:
@@ -81,10 +89,7 @@ class ConfigLoader:
         if not config_file.is_file():
             return None
 
-        with open(config_file, "r") as f:
-            data = yaml.safe_load(f) or {}
-
-        self._config = CuaConfig.from_dict(data)
+        self._config = _load(config_file, CuaConfig)
         return self._config
 
     def load_agents(self) -> list[CustomAgentEntry]:
@@ -104,10 +109,7 @@ class ConfigLoader:
         if not agents_file.is_file():
             return []
 
-        with open(agents_file, "r") as f:
-            data = yaml.safe_load(f) or {}
-
-        self._agents = AgentsConfig.from_dict(data)
+        self._agents = _load(agents_file, AgentsConfig)
         return self._agents.custom_agents
 
     def get_agent_by_name(self, name: str) -> CustomAgentEntry | None:
@@ -153,8 +155,10 @@ class ConfigLoader:
         if config and config.defaults:
             if config.defaults.model:
                 effective["model"] = config.defaults.model
-            effective["max_steps"] = config.defaults.max_steps
-            effective["output_dir"] = config.defaults.output_dir
+            if config.defaults.max_steps is not None:
+                effective["max_steps"] = config.defaults.max_steps
+            if config.defaults.output_dir:
+                effective["output_dir"] = config.defaults.output_dir
 
         # 2. Apply agent config from config.yaml
         env_overrides: dict[str, Any] = {}
@@ -165,14 +169,21 @@ class ConfigLoader:
                 effective["agent_import_path"] = config.agent.import_path
             if config.agent.model:
                 effective["model"] = config.agent.model
-            if config.agent.max_steps:
+            if config.agent.max_steps is not None:
                 effective["max_steps"] = config.agent.max_steps
 
             if env_type and config.agent.environments:
                 env_overrides = config.agent.environments.get(env_type, {})
 
         # 3. Resolve the selected agent before applying its defaults.
-        agent_name = cli_args.get("agent") or env_overrides.get("agent") or effective.get("agent")
+        agent_name = cli_args.get("agent")
+        if not agent_name and cli_args.get("agent_import_path"):
+            # The import path is the agent: the project's own one does not run, so
+            # neither its name nor its defaults apply.
+            effective.pop("agent", None)
+            env_overrides = {k: v for k, v in env_overrides.items() if k != "agent"}
+        elif not agent_name:
+            agent_name = env_overrides.get("agent") or effective.get("agent")
         if agent_name != effective.get("agent"):
             effective.pop("agent_import_path", None)
         if agent_name:

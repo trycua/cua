@@ -36,7 +36,6 @@ import asyncio
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,6 +43,7 @@ from typing import Any
 import cua_bench as cb
 from cua_bench import images
 from cua_bench.adapters import BenchAdapter, ServerSpec
+from cua_bench.adapters.infeasible import reported_infeasible
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
@@ -184,8 +184,9 @@ class OSWorldAdapter(BenchAdapter):
         server = await ep.host_port("server")
         chromium = await ep.host_port(CHROMIUM_PORT)
         vlc = await ep.host_port(VLC_PORT)
-        cache = os.path.join(tempfile.gettempdir(), "cua-bench-osworld-cache")
-        env = OSWorldEnv(de, server, chromium, vlc, cache, self.width, self.height)
+        # Upstream caches by task id, so runs of one task must not share a cache:
+        # they would grade each other's files.
+        env = OSWorldEnv(de, server, chromium, vlc, ep.scratch_dir(), self.width, self.height)
         env.set_task(task.metadata["osworld"])
         return env
 
@@ -197,9 +198,9 @@ class OSWorldAdapter(BenchAdapter):
 
     async def evaluate(self, task: cb.Task, session: Any, ep: Any) -> float:
         env = await self._env(task, ep)
-        # An agent that declared the task infeasible (session.infeasible is
-        # True) ends with OSWorld's FAIL action, as upstream agents do.
-        if getattr(session, "infeasible", False) is True:
+        # An agent that declared the task infeasible ends with OSWorld's FAIL
+        # action, as upstream agents do.
+        if reported_infeasible(session):
             env.action_history.append("FAIL")
         return float(await asyncio.to_thread(env.evaluate))
 

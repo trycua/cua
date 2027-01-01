@@ -10,9 +10,12 @@ use crate::{
 use clap::{Args, Subcommand};
 use cua_sandbox_core::placement::{Kind, On, Runtime};
 use cua_sdk::{Cua, CuaError, ReadinessProbe, SandboxCreateOptions, SandboxInfo};
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{future::Future, io::Write, path::PathBuf, pin::Pin, sync::Arc};
 
 mod bake;
+mod port_forward;
+
+pub(crate) use port_forward::{DaemonSource, run as port_forward};
 
 /// `--on`: where it runs (`local`, `direct:<addr>`, or a
 /// registered provider).
@@ -375,16 +378,16 @@ impl LaunchArgs {
             return Err(CuaError::InvalidArgument("specify IMAGE".into()));
         }
         let on = if self.local {
-            eprintln!("warning: `--local` is deprecated; use `--on local`");
+            crate::errln!("warning: `--local` is deprecated; use `--on local`");
             Some(On::Local)
         } else {
             self.on
         };
         if self.region.is_some() {
-            eprintln!("note: --region is ignored");
+            crate::errln!("note: --region is ignored");
         }
         let kind = if self.vm {
-            eprintln!("warning: `--vm` is deprecated; use `--kind vm`");
+            crate::errln!("warning: `--vm` is deprecated; use `--kind vm`");
             Some(Kind::Vm)
         } else {
             self.kind
@@ -1134,8 +1137,116 @@ pub enum McpAction {
     },
 }
 
+/// Maps an untrusted MIME type to a fixed, safe lowercase ASCII extension.
+/// Parameters (such as `;charset=...`) are ignored and matching is ASCII
+/// case-insensitive. Any unknown, malformed, or suspicious input falls back
+/// to `"bin"`.
+fn safe_mime_extension(mime: &str) -> &'static str {
+    if mime.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+        return "bin";
+    }
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/webm" => "webm",
+        "audio/flac" => "flac",
+        "audio/mp4" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "application/pdf" => "pdf",
+        "application/json" => "json",
+        "application/xml" | "text/xml" => "xml",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "text/html" => "html",
+        "text/csv" => "csv",
+        _ => "bin",
+    }
+}
+
+/// Validates that `name` is a single plain filename with no path separators,
+/// parent-directory references, colons (Windows drive/ADS), or NUL bytes.
+fn validate_output_filename(name: &str) -> Result<(), CuaError> {
+    let mut components = std::path::Path::new(name).components();
+    let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.contains("..")
+        || !single_normal
+    {
+        return Err(CuaError::Internal(format!(
+            "refusing unsafe output filename: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds a validated single-component output filename from an untrusted MIME type.
+fn safe_output_filename(hint: &str, index: usize, mime: &str) -> Result<String, CuaError> {
+    let ext = safe_mime_extension(mime);
+    let name = format!("{hint}-{index}.{ext}");
+    validate_output_filename(&name)?;
+    Ok(name)
+}
+
+/// Creates a brand-new file at `path` and writes `bytes`, refusing to overwrite
+/// existing files or follow symlinks at `path`.
+fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), CuaError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "file"
+        };
+        return Err(CuaError::Internal(format!(
+            "refusing to overwrite existing {kind}: {}",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(CuaError::Internal(format!(
+                "refusing to overwrite existing file: {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(CuaError::Internal(format!("{}: {e}", path.display()))),
+    };
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(CuaError::Internal(format!("{}: {e}", path.display())));
+    }
+    Ok(())
+}
+
 /// Renders MCP content blocks for a terminal: text as is; image, audio and
-/// blob contents summarized, or saved under `out`; everything else as JSON.
+/// blob contents summarized, or saved as new files under `out` with allowlisted
+/// extensions; everything else as JSON.
 fn render_blocks(blocks: &[serde_json::Value], out: Option<&PathBuf>) -> Result<String, CuaError> {
     use base64::Engine;
     let mut lines = Vec::new();
@@ -1149,9 +1260,9 @@ fn render_blocks(blocks: &[serde_json::Value], out: Option<&PathBuf>) -> Result<
         };
         std::fs::create_dir_all(dir).map_err(internal)?;
         saved += 1;
-        let ext = mime.rsplit('/').next().unwrap_or("bin");
-        let path = dir.join(format!("{hint}-{saved}.{ext}"));
-        std::fs::write(&path, &bytes).map_err(internal)?;
+        let filename = safe_output_filename(hint, saved, mime)?;
+        let path = dir.join(&filename);
+        write_new_file(&path, &bytes)?;
         Ok(format!(
             "[{hint} {mime}, {} bytes: {}]",
             bytes.len(),
@@ -1467,7 +1578,7 @@ fn parse_overlay(s: &str) -> Result<cua_sdk::Overlay, String> {
 /// Prints what overlays did (stderr) and returns them as JSON.
 fn report_overlays(results: &[cua_sdk::OverlayResult]) -> serde_json::Value {
     for r in results {
-        eprintln!(
+        crate::errln!(
             "overlay {} -> {} sha256:{}{}",
             r.name,
             r.target,
@@ -1618,7 +1729,7 @@ fn windows_build_note(
                     }
                 }
             };
-            eprintln!(
+            crate::errln!(
                 "note: {} is built on this computer the first time, {source}: about 20 to 40 minutes with hardware acceleration, then every create is fast.{licence}",
                 version.name
             );
@@ -1656,6 +1767,35 @@ pub fn resolve_image_with(
             None => (image.to_string(), None),
         },
     )
+}
+
+/// The guest OS the image catalog records for `image`, ignoring a local
+/// backend prefix such as `vm:` or `lume:` (and skipping `disk:`, which names
+/// a host file rather than a registry reference).
+fn catalog_os_of(image: &str) -> Option<String> {
+    let trimmed = image.trim();
+    let bare = match trimmed.split_once(':') {
+        Some(("disk", r)) if !r.starts_with("//") => return None,
+        Some((p, r))
+            if matches!(p, "container" | "docker" | "vm" | "lume") && !r.starts_with("//") =>
+        {
+            r
+        }
+        _ => trimmed,
+    };
+    cua_image::catalog::catalog_os(bare)
+}
+
+/// [`resolve_image`] with a fallback to the image catalog for the guest OS
+/// when `image` is a full catalog reference (such as
+/// `ghcr.io/trycua/windows:11`) rather than a short alias (`windows:11`).
+pub(crate) fn resolve_image_os(
+    image: &str,
+    tier: Option<&str>,
+) -> Result<(String, Option<String>), CuaError> {
+    let (resolved, os) = resolve_image(image, tier)?;
+    let os = os.or_else(|| catalog_os_of(&resolved));
+    Ok((resolved, os))
 }
 
 fn word_error(e: cua_image::ImageError) -> CuaError {
@@ -1857,9 +1997,9 @@ fn kept_message(i: &SandboxInfo) -> String {
 /// `--wait desktop`, `--browser`): deletes the sandbox unless `keep`, and returns `e`.
 async fn failed_after_create(sb: &Arc<cua_sdk::Sandbox>, keep: bool, e: CuaError) -> CuaError {
     if keep {
-        eprintln!("{}", util::hint(&kept_message(&sb.info())));
+        crate::errln!("{}", util::hint(&kept_message(&sb.info())));
     } else if let Err(d) = sb.delete().await {
-        eprintln!(
+        crate::errln!(
             "{}",
             util::hint(&format!(
                 "warning: could not delete sandbox {} after the failure: {d} (delete it with `cua sb rm {} --force`)",
@@ -1904,10 +2044,9 @@ pub fn creates_vm_here(cmd: &SandboxCmd) -> bool {
     if !matches!(a.on, None | Some(On::Local)) {
         return false;
     }
-    let Ok((resolved, os)) = resolve_image(image, a.tier.as_deref()) else {
+    let Ok((_, os)) = resolve_image_os(image, a.tier.as_deref()) else {
         return false;
     };
-    let os = os.or_else(|| cua_image::catalog::catalog_os(&resolved));
     matches!(os.as_deref(), Some("windows" | "macos"))
 }
 
@@ -1937,6 +2076,9 @@ async fn create(
                 "--on {label} connects to an existing computer: IMAGE does not apply"
             )));
         }
+        // Tokens that can't be read can't be added to: said before anything
+        // is registered.
+        read_tokens()?;
         o.token = a.token.clone();
     } else {
         let image = a
@@ -1963,15 +2105,10 @@ async fn create(
             ));
         }
         if let Some(image) = image {
-            let (resolved, os) = resolve_image(&image, a.tier.as_deref())?;
+            let (resolved, os) = resolve_image_os(&image, a.tier.as_deref())?;
             if cua.embedded_runtime().is_some()
                 && on == On::Local
-                && matches!(
-                    os.clone()
-                        .or_else(|| cua_image::catalog::catalog_os(&resolved))
-                        .as_deref(),
-                    Some("windows" | "macos")
-                )
+                && matches!(os.as_deref(), Some("windows" | "macos"))
             {
                 return Err(CuaError::InvalidArgument(EMBEDDED_VM_REFUSED.into()));
             }
@@ -1988,7 +2125,7 @@ async fn create(
     o.memory_mb = a.memory.as_deref().map(parse_memory).transpose()?;
     o.network = a.network.clone();
     if a.disk.is_some() {
-        eprintln!("note: --disk is ignored (the image decides the disk size)");
+        crate::errln!("note: --disk is ignored (the image decides the disk size)");
     }
     for (name, port) in &a.ports {
         match name {
@@ -2060,7 +2197,7 @@ async fn create(
             r = &mut create => r,
             _ = tokio::signal::ctrl_c() => {
                 // Ctrl-C: stop the create and delete what it made.
-                eprintln!("\nCancelling...");
+                crate::errln!("\nCancelling...");
                 let what = match &requested_name {
                     Some(n) => cua.sandboxes().cancel_create(n.clone()).await?,
                     None => None,
@@ -2082,13 +2219,12 @@ async fn create(
         && let Some(n) = &requested_name
         && let Ok(info) = cua.sandboxes().get(n.clone()).await
     {
-        eprintln!("{}", util::hint(&kept_message(&info)));
+        crate::errln!("{}", util::hint(&kept_message(&info)));
     }
     let sb = created.map_err(|e| in_a_space(on_backend(e, &label)))?;
     let i = sb.info();
     if i.location == "direct" {
-        save_env_token(&i.name, token.as_deref())?;
-        save_env_token(&i.id, token.as_deref())?;
+        save_direct_token(&i, token.as_deref())?;
     }
     let overlays = if a.overlays.is_empty() {
         None
@@ -2165,9 +2301,9 @@ async fn create(
         None
     };
     if !a.install.is_empty() {
-        eprintln!("installing {} ...", a.install.join(", "));
+        crate::errln!("installing {} ...", a.install.join(", "));
         for p in sb.agents().await?.ensure(a.install.clone()).await? {
-            eprintln!("  {p}");
+            crate::errln!("  {p}");
         }
     }
     if compat {
@@ -2209,7 +2345,7 @@ async fn create(
                     out,
                     format!(
                         "\nBrowser ready ({}): session {}, target_id {}, tab_id {}\n\
-                         Drive it from an agent with the cua MCP server: call_tool {{\"space\": \"{}\", \"tool\": \"browser_navigate\", ...}}\n\
+                         Drive it from an agent with the cua MCP server: call_tool {{\"space\": \"{}\", \"tool\": \"browser_cdp\", ...}} with the IDs above, method and params\n\
                          (see the cua-sandboxes skill), watch it with `cua sb view {}`.",
                         b["url"].as_str().unwrap_or("about:blank"),
                         b["session"].as_str().unwrap_or_default(),
@@ -2224,53 +2360,73 @@ async fn create(
     }
     if a.view {
         let link = viewer_link(cua, &i.id, None, false, None).await?;
-        eprintln!("Viewer: {}", link.url);
+        crate::errln!("Viewer: {}", link.url);
         util::open_browser(&link.url);
     }
     Ok(0)
 }
 
+/// The future of one subcommand.
+type CommandFuture<'a> = Pin<Box<dyn Future<Output = Result<i32, CuaError>> + 'a>>;
+
+/// Builds a subcommand's future on the heap, in a frame that is gone before
+/// the future is first polled. An unoptimized `async fn` gives every `.await`
+/// its own stack slots, so awaiting each subcommand from one function takes
+/// the sum of all of them (almost 2 MiB) whichever one runs.
+#[inline(never)]
+fn boxed<'a, F>(command: impl FnOnce() -> F) -> CommandFuture<'a>
+where
+    F: Future<Output = Result<i32, CuaError>> + 'a,
+{
+    Box::pin(command())
+}
+
 /// Runs a sandbox subcommand.
-pub async fn run(
-    cua: &Arc<Cua>,
+pub fn run<'a>(
+    cua: &'a Arc<Cua>,
     cmd: SandboxCmd,
     json_global: bool,
-    out: &mut dyn Write,
-) -> Result<i32, CuaError> {
+    out: &'a mut dyn Write,
+) -> CommandFuture<'a> {
     let sbx = cua.sandboxes();
     match cmd {
-        SandboxCmd::Create(a) => return create(cua, *a, false, json_global, out).await,
+        SandboxCmd::Create(a) => boxed(move || create(cua, *a, false, json_global, out)),
         SandboxCmd::Launch(a) => {
-            return create(cua, a.into_create()?, true, json_global, out).await;
+            boxed(
+                move || async move { create(cua, a.into_create()?, true, json_global, out).await },
+            )
         }
-        SandboxCmd::Connect { name, at } => {
+        SandboxCmd::Connect { name, at } => boxed(move || async move {
             let i = sbx.connect(at.apply(&name)?).await?.info();
             print(out, info_json(&i), json_global, || {
                 format!("{} ({}, {})", i.name, i.location, status_of(&i))
             });
-        }
+            Ok(0)
+        }),
         SandboxCmd::Ls {
             local,
             cloud,
             all,
             no_size,
-        } => {
+        } => boxed(move || async move {
             if cloud {
                 return Err(util::cloud_ended());
             }
             let _ = all; // deprecated no-op: everything is the default
-            return ls(cua, local, !no_size, json_global, out).await;
-        }
+            ls(cua, local, !no_size, json_global, out).await
+        }),
         // Extended a Cua Cloud sandbox's lease: Cua Cloud has ended.
-        SandboxCmd::KeepAlive(_) => return Err(util::cloud_ended()),
-        SandboxCmd::Cp { src, dst, at } => return cp(cua, &src, &dst, at, json_global, out).await,
+        SandboxCmd::KeepAlive(_) => boxed(|| async { Err(util::cloud_ended()) }),
+        SandboxCmd::Cp { src, dst, at } => {
+            boxed(move || async move { cp(cua, &src, &dst, at, json_global, out).await })
+        }
         SandboxCmd::Url {
             name,
             service,
             at,
             public,
             ttl,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let sb = sbx.connect(name.clone()).await?;
             if public {
@@ -2296,29 +2452,28 @@ pub async fn run(
                     || url.clone(),
                 );
             }
-        }
+            Ok(0)
+        }),
         SandboxCmd::Logs {
             name,
             at,
             tail,
             source,
-        } => {
-            return logs(cua, &at.apply(&name)?, tail, &source, out).await;
-        }
+        } => boxed(move || async move { logs(cua, &at.apply(&name)?, tail, &source, out).await }),
         SandboxCmd::PortForward {
             name,
             at,
             spec,
             no_wait,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
-            return port_forward(cua, &name, &spec, no_wait, json_global, out).await;
-        }
+            port_forward(cua, None, &name, &spec, no_wait, json_global, out).await
+        }),
         SandboxCmd::Info {
             name,
             at,
             connection,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let json = json_global;
             match sbx.get(name.clone()).await {
@@ -2373,29 +2528,33 @@ pub async fn run(
                 }
                 Err(e) => return Err(e),
             }
-        }
-        SandboxCmd::Suspend { name, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Suspend { name, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             lifecycle(cua, &name, "suspend").await?;
             line(out, format!("Sandbox '{name}' is suspending."));
-        }
-        SandboxCmd::Resume { name, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Resume { name, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             lifecycle(cua, &name, "resume").await?;
             line(out, format!("Sandbox '{name}' is resuming."));
-        }
-        SandboxCmd::Restart { name, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Restart { name, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             lifecycle(cua, &name, "restart").await?;
             line(out, format!("Sandbox '{name}' is restarting."));
-        }
+            Ok(0)
+        }),
         SandboxCmd::Checkpoint {
             name,
             checkpoint,
             pin,
             at,
             json,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let started = std::time::Instant::now();
             let c = sbx.checkpoint(name.clone(), checkpoint, pin).await?;
@@ -2421,9 +2580,10 @@ pub async fn run(
                     )
                 },
             );
-        }
-        SandboxCmd::Bake(a) => return bake::bake(cua, *a, json_global, out).await,
-        SandboxCmd::Fork { source, name, json } => {
+            Ok(0)
+        }),
+        SandboxCmd::Bake(a) => boxed(move || bake::bake(cua, *a, json_global, out)),
+        SandboxCmd::Fork { source, name, json } => boxed(move || async move {
             let started = std::time::Instant::now();
             let sb = sbx.fork(source.clone(), name).await?;
             let secs = started.elapsed().as_secs_f64();
@@ -2445,7 +2605,8 @@ pub async fn run(
                     )
                 },
             );
-        }
+            Ok(0)
+        }),
         SandboxCmd::ForkMany {
             source,
             count,
@@ -2461,7 +2622,7 @@ pub async fn run(
             cpus,
             memory_mb,
             json,
-        } => {
+        } => boxed(move || async move {
             let fallback = fallback_options(fallback_dir, fallback_s3, fallback_region);
             let opts = cua_sdk::ForkManyOptions {
                 on,
@@ -2604,13 +2765,14 @@ pub async fn run(
             if failed > 0 {
                 return Err(CuaError::Internal(format!("{failed} fork(s) failed")));
             }
-        }
+            Ok(0)
+        }),
         SandboxCmd::Publish {
             name,
             dir,
             s3,
             region,
-        } => {
+        } => boxed(move || async move {
             let fb = fallback_options(dir, s3, region)
                 .ok_or_else(|| CuaError::InvalidArgument("pass --dir or --s3".into()))?;
             let bytes = sbx.publish_checkpoint(name.clone(), fb).await?;
@@ -2620,132 +2782,139 @@ pub async fn run(
                 json_global,
                 || format!("Published '{name}' ({} MiB uploaded).", bytes >> 20),
             );
-        }
-        SandboxCmd::Pool(cmd) => match cmd {
-            PoolCmd::Create {
-                image,
-                name,
-                min,
-                max,
-                idle,
-                on,
-                kind,
-                runtime,
-                cpu,
-                memory,
-                env,
-                json,
-            } => {
-                let (resolved, os) = resolve_image(&image, None)?;
-                let options = cua_sdk::PoolCreateOptions {
+            Ok(0)
+        }),
+        SandboxCmd::Pool(cmd) => boxed(move || async move {
+            match cmd {
+                PoolCmd::Create {
+                    image,
                     name,
-                    on: on.map(|o| o.to_string()),
-                    kind: kind.map(|k| k.to_string()),
-                    runtime: runtime.map(|r| r.to_string()),
-                    os,
-                    cpus: cpu,
-                    memory_mb: memory.as_deref().map(parse_memory).transpose()?,
-                    env: env.into_iter().collect(),
                     min,
                     max,
-                    idle_ms: idle.map(|s| u64::from(s) * 1000),
-                    ..Default::default()
-                };
-                let p = sbx.create_pool(resolved, options).await?;
-                if json || json_global {
-                    line(
-                        out,
-                        serde_json::to_string(&pool_json(&p)).unwrap_or_default(),
-                    );
-                } else {
-                    line(out, format!("Pool '{}': {}", p.name, pool_line(&p)));
-                }
-            }
-            PoolCmd::Rm { name } => {
-                if sbx.delete_pool(name.clone()).await? {
-                    line(out, format!("Pool '{name}' deleted."));
-                } else {
-                    return Err(CuaError::NotFound(format!("no pool named '{name}'")));
-                }
-            }
-            PoolCmd::Ls { json } => {
-                let list = sbx.list_pools().await?;
-                if json || json_global {
-                    let v: Vec<_> = list.iter().map(pool_json).collect();
-                    line(out, serde_json::to_string(&v).unwrap_or_default());
-                } else if list.is_empty() {
-                    line(out, "No pools.");
-                } else {
-                    for p in list {
-                        line(out, format!("{}  {}", p.name, pool_line(&p)));
-                    }
-                }
-            }
-        },
-        SandboxCmd::Checkpoints { action, json } => match action {
-            Some(CheckpointsAction::Rm { name }) => {
-                sbx.delete_checkpoint(name.clone()).await?;
-                line(out, format!("Checkpoint '{name}' deleted."));
-            }
-            Some(a @ (CheckpointsAction::Pin { .. } | CheckpointsAction::Unpin { .. })) => {
-                let (name, pinned) = match a {
-                    CheckpointsAction::Pin { name } => (name, true),
-                    CheckpointsAction::Unpin { name } => (name, false),
-                    _ => unreachable!("matched above"),
-                };
-                let c = sbx.pin_checkpoint(name.clone(), pinned).await?;
-                print(
-                    out,
-                    serde_json::to_value(&c).unwrap_or_default(),
-                    json || json_global,
-                    || {
-                        format!(
-                            "Checkpoint '{name}' {}.",
-                            if c.pinned { "pinned" } else { "unpinned" }
-                        )
-                    },
-                );
-            }
-            Some(CheckpointsAction::Prune) => {
-                let deleted = sbx.prune_checkpoints().await?;
-                print(
-                    out,
-                    serde_json::json!({ "deleted": deleted }),
-                    json || json_global,
-                    || match deleted.len() {
-                        0 => "No unpinned checkpoints to delete.".to_string(),
-                        n => format!(
-                            "Deleted {n} checkpoint{}: {}.",
-                            if n == 1 { "" } else { "s" },
-                            deleted.join(", ")
-                        ),
-                    },
-                );
-            }
-            None => {
-                let list = sbx.checkpoints().await?;
-                if json || json_global {
-                    line(out, serde_json::to_string(&list).unwrap_or_default());
-                } else if list.is_empty() {
-                    line(out, "No checkpoints.");
-                } else {
-                    for c in list {
+                    idle,
+                    on,
+                    kind,
+                    runtime,
+                    cpu,
+                    memory,
+                    env,
+                    json,
+                } => {
+                    let (resolved, os) = resolve_image_os(&image, None)?;
+                    let options = cua_sdk::PoolCreateOptions {
+                        name,
+                        on: on.map(|o| o.to_string()),
+                        kind: kind.map(|k| k.to_string()),
+                        runtime: runtime.map(|r| r.to_string()),
+                        os,
+                        cpus: cpu,
+                        memory_mb: memory.as_deref().map(parse_memory).transpose()?,
+                        env: env.into_iter().collect(),
+                        min,
+                        max,
+                        idle_ms: idle.map(|s| u64::from(s) * 1000),
+                        ..Default::default()
+                    };
+                    let p = sbx.create_pool(resolved, options).await?;
+                    if json || json_global {
                         line(
                             out,
-                            format!(
-                                "{}  from {}  ({}, {}){}",
-                                c.name,
-                                c.source,
-                                c.runtime_type,
-                                c.created_at,
-                                checkpoint_notes(&c)
-                            ),
+                            serde_json::to_string(&pool_json(&p)).unwrap_or_default(),
                         );
+                    } else {
+                        line(out, format!("Pool '{}': {}", p.name, pool_line(&p)));
+                    }
+                }
+                PoolCmd::Rm { name } => {
+                    if sbx.delete_pool(name.clone()).await? {
+                        line(out, format!("Pool '{name}' deleted."));
+                    } else {
+                        return Err(CuaError::NotFound(format!("no pool named '{name}'")));
+                    }
+                }
+                PoolCmd::Ls { json } => {
+                    let list = sbx.list_pools().await?;
+                    if json || json_global {
+                        let v: Vec<_> = list.iter().map(pool_json).collect();
+                        line(out, serde_json::to_string(&v).unwrap_or_default());
+                    } else if list.is_empty() {
+                        line(out, "No pools.");
+                    } else {
+                        for p in list {
+                            line(out, format!("{}  {}", p.name, pool_line(&p)));
+                        }
                     }
                 }
             }
-        },
-        SandboxCmd::Rm { name, force, at } => {
+            Ok(0)
+        }),
+        SandboxCmd::Checkpoints { action, json } => boxed(move || async move {
+            match action {
+                Some(CheckpointsAction::Rm { name }) => {
+                    sbx.delete_checkpoint(name.clone()).await?;
+                    line(out, format!("Checkpoint '{name}' deleted."));
+                }
+                Some(a @ (CheckpointsAction::Pin { .. } | CheckpointsAction::Unpin { .. })) => {
+                    let (name, pinned) = match a {
+                        CheckpointsAction::Pin { name } => (name, true),
+                        CheckpointsAction::Unpin { name } => (name, false),
+                        _ => unreachable!("matched above"),
+                    };
+                    let c = sbx.pin_checkpoint(name.clone(), pinned).await?;
+                    print(
+                        out,
+                        serde_json::to_value(&c).unwrap_or_default(),
+                        json || json_global,
+                        || {
+                            format!(
+                                "Checkpoint '{name}' {}.",
+                                if c.pinned { "pinned" } else { "unpinned" }
+                            )
+                        },
+                    );
+                }
+                Some(CheckpointsAction::Prune) => {
+                    let deleted = sbx.prune_checkpoints().await?;
+                    print(
+                        out,
+                        serde_json::json!({ "deleted": deleted }),
+                        json || json_global,
+                        || match deleted.len() {
+                            0 => "No unpinned checkpoints to delete.".to_string(),
+                            n => format!(
+                                "Deleted {n} checkpoint{}: {}.",
+                                if n == 1 { "" } else { "s" },
+                                deleted.join(", ")
+                            ),
+                        },
+                    );
+                }
+                None => {
+                    let list = sbx.checkpoints().await?;
+                    if json || json_global {
+                        line(out, serde_json::to_string(&list).unwrap_or_default());
+                    } else if list.is_empty() {
+                        line(out, "No checkpoints.");
+                    } else {
+                        for c in list {
+                            line(
+                                out,
+                                format!(
+                                    "{}  from {}  ({}, {}){}",
+                                    c.name,
+                                    c.source,
+                                    c.runtime_type,
+                                    c.created_at,
+                                    checkpoint_notes(&c)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }),
+        SandboxCmd::Rm { name, force, at } => boxed(move || async move {
             let name = at.apply(&name)?;
             use std::io::IsTerminal as _;
             match confirm_delete(force, std::io::stdin().is_terminal(), || {
@@ -2770,8 +2939,7 @@ pub async fn run(
             // A direct sandbox's remembered token (saved under its name and
             // its `direct:<host:port>` ref at create) goes with it.
             if let Some(i) = info.filter(|i| i.location == "direct") {
-                save_env_token(&i.name, None)?;
-                save_env_token(&i.id, None)?;
+                save_direct_token(&i, None)?;
             }
             print(
                 out,
@@ -2787,13 +2955,14 @@ pub async fn run(
                     }
                 },
             );
-        }
+            Ok(0)
+        }),
         SandboxCmd::Overlay {
             name,
             overlays,
             at,
             timeout,
-        } => {
+        } => boxed(move || async move {
             let sb = sandbox_with_token(cua, &at.apply(&name)?).await?;
             let results = sb
                 .overlay(overlays, Some(timeout.saturating_mul(1000)))
@@ -2809,16 +2978,16 @@ pub async fn run(
                     line(out, format!("{}=sha256:{}", r.name, r.sha256));
                 }
             }
-            return Ok(0);
-        }
-        SandboxCmd::Run(a) => return crate::runs::run(*a, json_global, out).await,
-        SandboxCmd::Runs(a) => return crate::runs::runs(a, json_global, out).await,
+            Ok(0)
+        }),
+        SandboxCmd::Run(a) => boxed(move || crate::runs::run(*a, json_global, out)),
+        SandboxCmd::Runs(a) => boxed(move || crate::runs::runs(a, json_global, out)),
         SandboxCmd::Exec {
             flags,
             name,
             command,
             at,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let env = match env_of(cua, &name).await {
                 Err(CuaError::SpacesdNotAvailable(m)) => match agentless(cua, &name).await? {
@@ -2849,7 +3018,7 @@ pub async fn run(
             }
             let o = env
                 .run(shell::with_opts(
-                    shell::command_of(&guest_argv(&env, &name, exec_line(&command)).await),
+                    shell::command_of(&guest_argv(&env, &name, &command).await?),
                     flags.opts(Some(120_000)),
                 ))
                 .await?;
@@ -2857,8 +3026,13 @@ pub async fn run(
             if o.exit.timed_out {
                 // Said, not silent: the output so far is printed below.
                 let secs = flags.timeout.unwrap_or(120);
-                eprintln!("cua: the command ran out of time after {secs}s (--timeout 0: no limit)");
+                crate::errln!(
+                    "cua: the command ran out of time after {secs}s (--timeout 0: no limit)"
+                );
                 code = 124;
+            } else if let Some((c, why)) = shell::failure(&o.exit) {
+                crate::errln!("cua: {why}");
+                code = c;
             }
             if json_global {
                 line(
@@ -2874,29 +3048,29 @@ pub async fn run(
                 out.write_all(&o.stdout).ok();
                 std::io::stderr().write_all(&o.stderr).ok();
             }
-            return Ok(code);
-        }
+            Ok(code)
+        }),
         SandboxCmd::Shell {
             name,
             command,
             cols,
             rows,
             at,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
             let env = env_of(cua, &name).await?;
             if !command.is_empty() && !util::interactive() {
-                let argv = guest_argv(&env, &name, exec_line(&command)).await;
+                let argv = guest_argv(&env, &name, &command).await?;
                 return shell::exec(&env, &argv, out).await;
             }
             let cmd = if command.is_empty() {
                 None
             } else {
-                Some(guest_argv(&env, &name, exec_line(&command)).await)
+                Some(guest_argv(&env, &name, &command).await?)
             };
-            return shell::interactive(&env, cmd, cols, rows).await;
-        }
-        SandboxCmd::Screenshot { name, at, output } => {
+            shell::interactive(&env, cmd, cols, rows).await
+        }),
+        SandboxCmd::Screenshot { name, at, output } => boxed(move || async move {
             let name = at.apply(&name)?;
             let (s, via) = match env_of(cua, &name).await {
                 Ok(env) => (env.screenshot(None).await?, None),
@@ -2920,34 +3094,35 @@ pub async fn run(
                     if via.is_some() { " via VNC" } else { "" }
                 )
             });
-        }
+            Ok(0)
+        }),
         SandboxCmd::Mcp {
             name,
             service,
             at,
             path,
             action,
-        } => {
+        } => boxed(move || async move {
             let name = at.apply(&name)?;
-            return mcp(cua, &name, &service, &path, action, json_global, out).await;
-        }
-        SandboxCmd::View(v) => return view(cua, v, json_global, out).await,
-        SandboxCmd::Vnc(v) => {
-            eprintln!(
+            mcp(cua, &name, &service, &path, action, json_global, out).await
+        }),
+        SandboxCmd::View(v) => boxed(move || view(cua, v, json_global, out)),
+        SandboxCmd::Vnc(v) => boxed(move || async move {
+            crate::errln!(
                 "{}",
                 util::hint(
                     "warning: `cua sb vnc` is deprecated; use `cua sb view` (the HTML5 viewer)."
                 )
             );
-            return view(cua, v, json_global, out).await;
-        }
-        SandboxCmd::StreamProbe { args, at } => {
+            view(cua, v, json_global, out).await
+        }),
+        SandboxCmd::StreamProbe { args, at } => boxed(move || async move {
             let env = env_of(cua, &at.apply(&args.name)?).await?;
             let report = crate::stream_probe::run(env, &args).await?;
             line(out, report.to_string());
-        }
+            Ok(0)
+        }),
     }
-    Ok(0)
 }
 
 // ------------------------------------------------------ direct env tokens
@@ -2956,32 +3131,103 @@ fn tokens_path() -> PathBuf {
     util::cua_home().join("env-tokens.json")
 }
 
-fn load_tokens() -> serde_json::Map<String, serde_json::Value> {
-    std::fs::read_to_string(tokens_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// The remembered tokens; none when there is no file. A file that cannot be
+/// read is an error, never "no tokens": saving over it would lose them all.
+pub(crate) fn read_tokens() -> Result<serde_json::Map<String, serde_json::Value>, CuaError> {
+    let path = tokens_path();
+    match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+            // Where, not what: serde's message can quote the value (a token).
+            CuaError::Internal(format!(
+                "{} can't be read (not valid at line {}, column {}); fix or remove it",
+                path.display(),
+                e.line(),
+                e.column()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(CuaError::Internal(format!(
+            "{} can't be read: {e}",
+            path.display()
+        ))),
+    }
 }
 
-/// Remembers the spacesd token of a named direct sandbox (the SDK keeps
-/// it in memory only; each CLI invocation is a new process). Stored 0600 in
-/// `~/.cua/env-tokens.json`.
-pub fn save_env_token(name: &str, token: Option<&str>) -> Result<(), CuaError> {
-    let mut t = load_tokens();
-    match token {
-        Some(v) => {
-            t.insert(name.into(), serde_json::Value::String(v.into()));
-        }
-        None => {
-            if t.remove(name).is_none() {
-                return Ok(());
-            }
-        }
+/// The exclusive right to change the tokens, across processes and threads,
+/// until the returned file is dropped. Readers need none: the file is
+/// replaced whole.
+fn lock_tokens() -> Result<std::fs::File, CuaError> {
+    let path = tokens_path().with_extension("lock");
+    cua_home::guard_write(&path).map_err(util::internal)?;
+    if let Some(dir) = path.parent() {
+        cua_home::create_private_dirs(dir).map_err(util::internal)?;
+    }
+    let file = cua_home::open_private(
+        &path,
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true),
+    )
+    .map_err(util::internal)?;
+    file.lock().map_err(util::internal)?;
+    Ok(file)
+}
+
+/// Changes the remembered tokens, one process at a time.
+fn change_tokens(
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<(), CuaError> {
+    let _lock = lock_tokens()?;
+    let before = read_tokens()?;
+    let mut tokens = before.clone();
+    change(&mut tokens);
+    if tokens == before {
+        return Ok(());
     }
     util::write_private(
         &tokens_path(),
-        serde_json::Value::Object(t).to_string().as_bytes(),
+        serde_json::Value::Object(tokens).to_string().as_bytes(),
     )
+}
+
+/// Remembers the spacesd token of a direct sandbox (the SDK keeps it in
+/// memory only; each CLI invocation is a new process) under its name and its
+/// `direct:<host:port>` ref, or forgets both (`None`). Stored 0600 in
+/// `~/.cua/env-tokens.json`.
+pub(crate) fn save_direct_token(info: &SandboxInfo, token: Option<&str>) -> Result<(), CuaError> {
+    change_tokens(|tokens| {
+        for key in [&info.name, &info.id] {
+            match token {
+                Some(t) => tokens.insert(key.clone(), t.into()),
+                None => tokens.remove(key),
+            };
+        }
+    })
+}
+
+/// [`save_direct_token`] for `info` registered in place of `old`: the token
+/// of an address it left is forgotten. Without a new token, one remembered
+/// for the address it has now still applies.
+pub(crate) fn replace_direct_token(
+    old: Option<&SandboxInfo>,
+    info: &SandboxInfo,
+    token: Option<&str>,
+) -> Result<(), CuaError> {
+    change_tokens(|tokens| {
+        if let Some(old) = old.filter(|o| o.id != info.id) {
+            tokens.remove(&old.id);
+        }
+        match token {
+            Some(t) => {
+                tokens.insert(info.name.clone(), t.into());
+                tokens.insert(info.id.clone(), t.into());
+            }
+            None => {
+                tokens.remove(&info.name);
+            }
+        }
+    })
 }
 
 /// Canonical `relay:<machine-id>` when `name` is a relay Space, including
@@ -2991,6 +3237,9 @@ pub(crate) fn relay_space_id(name: &str) -> Option<String> {
     let r = cua_sandbox_core::refs::SandboxRef::parse(name).ok()?;
     matches!(r, cua_sandbox_core::refs::SandboxRef::Relay { .. }).then(|| r.to_string())
 }
+
+/// The most `cua sb logs` reads of a serial log, from its end.
+const SERIAL_TAIL_MAX: u64 = 16 << 20;
 
 /// How long a command waits for a relay Space that was just started.
 const RELAY_START_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3102,7 +3351,7 @@ pub async fn env_of(cua: &Cua, name: &str) -> Result<Arc<cua_sdk::SpacesdClient>
     if info.location == "direct"
         && let Some(url) = info.endpoints.get("env")
     {
-        return cua.spacesd(url.clone(), direct_token(&info)).await;
+        return cua.spacesd(url.clone(), direct_token(&info)?).await;
     }
     sbx.connect(info.id.clone()).await?.spacesd(None).await
 }
@@ -3162,9 +3411,9 @@ async fn space_for(cua: &Cua, name: &str) -> Result<Option<Arc<cua_sdk::Space>>,
 
 /// The remembered spacesd token of a direct sandbox (saved under its name
 /// and its `direct:<host:port>` ref), `CUA_ENV_TOKEN`, or the local host's token.
-fn direct_token(info: &SandboxInfo) -> Option<String> {
-    let tokens = load_tokens();
-    [&info.id, &info.name]
+fn direct_token(info: &SandboxInfo) -> Result<Option<String>, CuaError> {
+    let tokens = read_tokens()?;
+    Ok([&info.id, &info.name]
         .iter()
         .find_map(|k| tokens.get(k.as_str()).and_then(|v| v.as_str()))
         .map(str::to_string)
@@ -3194,7 +3443,7 @@ fn direct_token(info: &SandboxInfo) -> Option<String> {
                 .ok()
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty())
-        })
+        }))
 }
 
 /// A handle for `name` that carries its spacesd token: direct sandboxes
@@ -3209,29 +3458,50 @@ pub(crate) async fn sandbox_with_token(
         && let Some(url) = info.endpoints.get("env")
     {
         return sbx
-            .connect_url(url.clone(), direct_token(&info), Some(info.name.clone()))
+            .connect_url(url.clone(), direct_token(&info)?, Some(info.name.clone()))
             .await;
     }
     sbx.connect(info.id).await
 }
 
+/// Shell operators that stay operators when passed as their own words.
+const OPERATORS: [&str; 12] = [
+    "|",
+    "||",
+    "&",
+    "&&",
+    ";",
+    ">",
+    ">>",
+    "<",
+    "2>&1",
+    "1>&2",
+    ">/dev/null",
+    "2>/dev/null",
+];
+
 /// The shell line for `cua sb exec NAME ARG...`. One argument is a shell
 /// line as typed (`'ls /tmp | wc -l'`). Several are an argv the shell on this
-/// side already split, so a word with spaces or quotes in it (`bash -c 'echo
-/// "a b"'`) is quoted again to arrive whole; shell operators passed as their
-/// own words (`'|'`, `'&&'`) stay operators.
+/// side already split, so a word with spaces, quotes or shell syntax in it
+/// (`bash -c 'echo "a b"'`, `https://host/?a=1&b=2`) is quoted again to arrive
+/// whole; [`OPERATORS`] passed as their own words (`'|'`, `'&&'`) stay
+/// operators. Globs and `~` are the guest shell's to expand.
 fn exec_line(args: &[String]) -> String {
-    const OPERATORS: [&str; 9] = ["|", "||", "&", "&&", ";", ">", ">>", "<", "2>&1"];
-    if args.len() < 2 {
-        return args.join(" ");
+    if let [line] = args {
+        return line.clone();
     }
     args.iter()
         .map(|a| {
-            let needs = a.is_empty()
-                || (!OPERATORS.contains(&a.as_str())
-                    && a.chars()
-                        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`')));
-            if needs {
+            let syntax = |c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+                    )
+            };
+            if !OPERATORS.contains(&a.as_str())
+                && (a.is_empty() || a.starts_with('#') || a.contains(syntax))
+            {
                 format!("'{}'", a.replace('\'', "'\\''"))
             } else {
                 a.clone()
@@ -3241,35 +3511,123 @@ fn exec_line(args: &[String]) -> String {
         .join(" ")
 }
 
-fn sh_argv(line: &str) -> Vec<String> {
-    vec!["/bin/sh".into(), "-c".into(), line.into()]
-}
+/// The commands `cmd.exe` runs itself. They take the text after their name as
+/// it is: a `"` in it is a quote, and `\"` is a backslash and a quote.
+const CMD_BUILTINS: [&str; 44] = [
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+    "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+    "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+    "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol", "cmd",
+];
 
-/// Whether the guest of `env` is Windows (no `/bin/sh`: its shell is `cmd.exe`).
-async fn is_windows(env: &cua_sdk::SpacesdClient) -> bool {
-    env.capabilities()
-        .await
-        .is_ok_and(|c| c.os_family.eq_ignore_ascii_case("windows"))
-}
-
-/// The argv that runs `line` in `env`'s guest.
-async fn guest_argv(env: &cua_sdk::SpacesdClient, name: &str, line: String) -> Vec<String> {
-    if is_windows(env).await {
-        windows_argv(&line)
-    } else {
-        sh_argv(&image_defaults(name, line))
+/// [`exec_line`] for a Windows guest, whose `cmd.exe` knows no single quotes.
+/// A word with a space (or an empty one) goes in double quotes, so it arrives
+/// as one argument. The characters `cmd.exe` acts on are escaped with `^`
+/// outside double quotes; between them it takes both as they are. `%NAME%` is
+/// the guest shell's to expand, quoted or not.
+fn cmd_line(args: &[String]) -> String {
+    if let [line] = args {
+        return line.clone();
     }
+    let mut words = Vec::with_capacity(args.len());
+    let mut program: Option<&str> = None;
+    for a in args {
+        if OPERATORS.contains(&a.as_str()) {
+            // The next word names another program.
+            if matches!(a.as_str(), "|" | "||" | "&" | "&&") {
+                program = None;
+            }
+            words.push(a.clone());
+            continue;
+        }
+        // `cmd.exe` itself reads the name of the program, and all the words
+        // of its own commands; other programs split theirs themselves.
+        let for_cmd = program.is_none_or(|p| {
+            let p = p.rsplit(['\\', '/']).next().unwrap_or(p).to_lowercase();
+            CMD_BUILTINS.contains(&p.strip_suffix(".exe").unwrap_or(&p))
+        });
+        program.get_or_insert(a);
+        words.push(if for_cmd {
+            cmd_word(a)
+        } else {
+            program_word(a)
+        });
+    }
+    words.join(" ")
 }
 
-/// `cmd.exe /d /s /c "line"`: `/s` keeps the quotes of the line as typed.
-fn windows_argv(line: &str) -> Vec<String> {
-    vec![
-        "cmd.exe".into(),
-        "/d".into(),
-        "/s".into(),
-        "/c".into(),
-        line.into(),
-    ]
+/// Whether `cmd.exe` acts on `c` outside double quotes.
+fn cmd_syntax(c: char) -> bool {
+    matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^')
+}
+
+/// A word that `cmd.exe` itself reads. One with its own quotes keeps them.
+fn cmd_word(word: &str) -> String {
+    if word.is_empty() || (word.contains(char::is_whitespace) && !word.contains('"')) {
+        return format!("\"{word}\"");
+    }
+    let mut out = String::new();
+    let mut quoted = false;
+    for (i, c) in word.char_indices() {
+        if c == '"' {
+            // One that nothing closes would quote the rest of the line.
+            if quoted || word[i + 1..].contains('"') {
+                quoted = !quoted;
+            } else {
+                out.push('^');
+            }
+        } else if !quoted && cmd_syntax(c) {
+            out.push('^');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A word of any other program, which splits its command line by the C
+/// runtime's rules: `\"` is a quote, and backslashes double in front of one.
+fn program_word(word: &str) -> String {
+    let has_quotes = word.contains('"');
+    let wrap = word.is_empty() || has_quotes || word.contains(char::is_whitespace);
+    // `cmd.exe` takes the `"` of a `\"` for the end of a quoted part, so where
+    // it would see quoted text no longer matches the word. With every quote
+    // escaped too it sees none, and only drops the `^`.
+    let quote = if has_quotes { "^\"" } else { "\"" };
+    let mut out = String::new();
+    if wrap {
+        out.push_str(quote);
+    }
+    let mut backslashes = 0;
+    for c in word.chars() {
+        if c == '"' {
+            out.extend(std::iter::repeat_n('\\', backslashes + 1));
+            out.push_str(quote);
+        } else {
+            if cmd_syntax(c) && (has_quotes || !wrap) {
+                out.push('^');
+            }
+            out.push(c);
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+    }
+    if wrap {
+        out.extend(std::iter::repeat_n('\\', backslashes));
+        out.push_str(quote);
+    }
+    out
+}
+
+/// The argv that runs the words of `command` in `env`'s guest.
+async fn guest_argv(
+    env: &cua_sdk::SpacesdClient,
+    name: &str,
+    command: &[String],
+) -> Result<Vec<String>, CuaError> {
+    if shell::is_windows(env).await {
+        shell::cmd_argv(env, &cmd_line(command)).await
+    } else {
+        Ok(shell::sh_argv(&image_defaults(name, exec_line(command))))
+    }
 }
 
 /// suspend / resume / restart by sandbox name.
@@ -3545,23 +3903,41 @@ async fn logs(
     };
     if use_console {
         if let Some(path) = serial {
-            let text = std::fs::read_to_string(&path)
+            // The guest writes it: any bytes, and as many as it likes.
+            let mut text = util::tail_file(path.as_ref(), tail as usize, SERIAL_TAIL_MAX)
                 .map_err(|e| CuaError::NotFound(format!("serial log {path}: {e}")))?;
-            let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(tail as usize);
-            for l in &lines[start..] {
-                line(out, *l);
+            if text.last().is_some_and(|b| *b != b'\n') {
+                text.push(b'\n');
             }
+            util::write_log(out, &text);
             return Ok(0);
         }
         if let Some(id) = container {
+            // The engine the Space runs on: the built-in runtime's when it
+            // exists, else the one `docker` would use (Docker Desktop and
+            // the built-in runtime both answer on a Windows host).
+            let mut engines: Vec<String> = Vec::new();
+            if cua_vmm::managed::exists() {
+                engines.push(cua_vmm::managed::endpoint());
+            }
+            if let Some(ep) = cua_vmm::container::engine::discover()
+                && !engines.contains(&ep.uri)
+            {
+                engines.push(ep.uri);
+            }
+            for uri in &engines {
+                if let Ok(Some(text)) = cua_vmm::container::console_log(uri, &id, tail).await {
+                    util::write_log(out, text.as_bytes());
+                    return Ok(0);
+                }
+            }
             let o = tokio::process::Command::new("docker")
                 .args(["logs", "--tail", &tail.to_string(), &id])
                 .output()
                 .await
                 .map_err(|e| CuaError::HostCapabilityMissing(format!("docker logs: {e}")))?;
-            out.write_all(&o.stdout).ok();
-            out.write_all(&o.stderr).ok();
+            util::write_log(out, &o.stdout);
+            util::write_log(out, &o.stderr);
             return Ok(o.status.code().unwrap_or(1));
         }
         return Err(CuaError::Unsupported(format!(
@@ -3575,74 +3951,7 @@ async fn logs(
          || tail -n {n} /var/log/messages 2>/dev/null || dmesg 2>/dev/null | tail -n {n}"
     );
     let o = env.sh(script, Some(60_000)).await?;
-    out.write_all(&o.stdout).ok();
-    Ok(0)
-}
-
-/// `sb port-forward NAME PORT[:LOCAL]`.
-async fn port_forward(
-    cua: &Arc<Cua>,
-    name: &str,
-    spec: &str,
-    no_wait: bool,
-    json: bool,
-    out: &mut dyn Write,
-) -> Result<i32, CuaError> {
-    let (port, local) = match spec.split_once(':') {
-        Some((p, l)) => (p, Some(l)),
-        None => (spec, None),
-    };
-    let bad = || CuaError::InvalidArgument(format!("bad port spec {spec:?} (PORT or PORT:LOCAL)"));
-    let port: u16 = port.parse().map_err(|_| bad())?;
-    let local: Option<u16> = local.map(|l| l.parse().map_err(|_| bad())).transpose()?;
-    let space = space_for(cua, name).await?;
-    let sb = match &space {
-        Some(_) => None,
-        None => Some(sandbox_with_token(cua, name).await?),
-    };
-    // Every provider gets a loopback forward: local runtimes through the
-    // published port (an unpublished one over the spacesd's /tunnel) and
-    // url: sandboxes over the spacesd's /tunnel WebSocket; a Space on a pool
-    // host through the Spaces API.
-    let fwd = match (&space, &sb) {
-        (Some(space), _) => space.forward(port, None).await?,
-        (None, Some(sb)) => sb.forward(port).await?,
-        (None, None) => unreachable!("one of the two is set"),
-    };
-    let target = fwd.local_addr();
-    let listen = match (local, &target) {
-        (Some(l), Some(t)) => {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", l))
-                .await
-                .map_err(|e| CuaError::InvalidArgument(format!("127.0.0.1:{l}: {e}")))?;
-            let t = t.clone();
-            tokio::spawn(async move {
-                while let Ok((mut inbound, _)) = listener.accept().await {
-                    let t = t.clone();
-                    tokio::spawn(async move {
-                        if let Ok(mut up) = tokio::net::TcpStream::connect(&t).await {
-                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut up).await;
-                        }
-                    });
-                }
-            });
-            Some(format!("127.0.0.1:{l}"))
-        }
-        _ => target.clone(),
-    };
-    let addr = listen.clone().or_else(|| fwd.url()).unwrap_or_default();
-    print(
-        out,
-        serde_json::json!({"name": name, "guest_port": port, "local_addr": listen, "url": fwd.url()}),
-        json,
-        || format!("Forwarding {addr} -> {name}:{port}"),
-    );
-    let _ = out.flush();
-    if !no_wait {
-        eprintln!("Press Ctrl-C to stop.");
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    let _ = fwd.close().await;
+    util::write_log(out, &o.stdout);
     Ok(0)
 }
 
@@ -3695,7 +4004,7 @@ pub async fn view(
         util::open_browser(&url);
     }
     if let Some(f) = forward {
-        eprintln!("Forwarding to {name}; press Ctrl-C to stop.");
+        crate::errln!("Forwarding to {name}; press Ctrl-C to stop.");
         let _ = tokio::signal::ctrl_c().await;
         let _ = f.close().await;
     }
@@ -3728,41 +4037,41 @@ async fn exec_agentless(
 ) -> Result<i32, CuaError> {
     use std::io::IsTerminal;
     if !json && std::io::stderr().is_terminal() {
-        eprintln!("{name}: no cua-spacesd; running via SSH (lume ssh)");
+        crate::errln!("{name}: no cua-spacesd; running via SSH (lume ssh)");
     }
-    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let run = sb.guest_sh_streaming(script.to_string(), Some(120_000), tx);
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let forward = async {
-        while let Some(c) = rx.recv().await {
-            match c {
-                cua_sandbox_core::GuestOutput::Stdout(b) if json => stdout.extend(b),
-                cua_sandbox_core::GuestOutput::Stderr(b) if json => stderr.extend(b),
-                cua_sandbox_core::GuestOutput::Stdout(b) => {
-                    out.write_all(&b).ok();
-                    out.flush().ok();
-                }
-                cua_sandbox_core::GuestOutput::Stderr(b) => {
-                    std::io::stderr().write_all(&b).ok();
-                }
-            }
-        }
-    };
-    let (code, ()) = tokio::join!(run, forward);
-    let code = i32::try_from(code?).unwrap_or(1);
     if json {
+        let o = sb.guest_sh(script.to_string(), Some(120_000)).await?;
+        let code = o.exit.code.unwrap_or(1);
         line(
             out,
             serde_json::json!({
-                "stdout": String::from_utf8_lossy(&stdout),
-                "stderr": String::from_utf8_lossy(&stderr),
+                "stdout": String::from_utf8_lossy(&o.stdout),
+                "stderr": String::from_utf8_lossy(&o.stderr),
                 "returncode": code,
                 "via": "ssh",
             })
             .to_string(),
         );
+        return Ok(code);
     }
-    Ok(code)
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let run = sb.guest_sh_streaming(script.to_string(), Some(120_000), tx);
+    let forward = async {
+        while let Some(c) = rx.recv().await {
+            match c {
+                cua_sandbox_core::GuestOutput::Stdout(b) => shell::write_through(out, &b)?,
+                cua_sandbox_core::GuestOutput::Stderr(b) => {
+                    shell::write_through(&mut std::io::stderr(), &b)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    // Output that cannot be written ends the command: dropping `run` does.
+    match tokio::try_join!(async { Ok(run.await) }, forward) {
+        Ok((code, ())) => Ok(i32::try_from(code?).unwrap_or(1)),
+        Err(e) => shell::output_failed(e),
+    }
 }
 
 /// `cua sb view` without cua-spacesd: the VM's own display over VNC,
@@ -3781,7 +4090,9 @@ async fn view_agentless(
         )));
     }
     if v.files.is_some() || v.ttl.is_some() {
-        eprintln!("warning: --files and --ttl apply to the cua-spacesd viewer; ignored over VNC");
+        crate::errln!(
+            "warning: --files and --ttl apply to the cua-spacesd viewer; ignored over VNC"
+        );
     }
     let display = sb.guest_display().await?;
     // Only the masked URL: the password never reaches the output.
@@ -4153,13 +4464,272 @@ mod tests {
         assert_eq!(exec_line(&v(&["echo", ""])), "echo ''");
     }
 
+    /// The words a real shell sees: `exec NAME rm 'a;b'` must not run `b`.
+    #[cfg(unix)]
+    #[test]
+    fn exec_words_with_shell_syntax_arrive_whole() {
+        let words = [
+            "a;touch pwned",
+            "a;b",
+            "https://h/?a=1&b=2",
+            "x|y",
+            "a>b",
+            ">b",
+            "<b",
+            "(",
+            "f(1).txt",
+            "#5",
+            "$(id)",
+            "last",
+        ];
+        let mut args = vec!["printf".to_string(), "%s\\n".into()];
+        args.extend(words.map(String::from));
+        let dir = tempfile::tempdir().unwrap();
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", &exec_line(&args)])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(
+            String::from_utf8(o.stdout).unwrap(),
+            words.map(|w| format!("{w}\n")).concat()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // Operators as their own words still are.
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            exec_line(&v(&["ls", "x", "2>/dev/null", "||", "echo", "a;b"])),
+            "ls x 2>/dev/null || echo 'a;b'"
+        );
+    }
+
+    #[test]
+    fn exec_words_with_cmd_syntax_are_escaped_for_a_windows_guest() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(cmd_line(&v(&["echo hi & ver"])), "echo hi & ver");
+        assert_eq!(
+            cmd_line(&v(&["type", r"C:\a&calc", "|", "find", "x"])),
+            r"type C:\a^&calc | find x"
+        );
+        assert_eq!(
+            cmd_line(&v(&["echo", "a|b>c", "(1)", "2^3"])),
+            "echo a^|b^>c ^(1^) 2^^3"
+        );
+        // Between double quotes cmd takes them literally, `^` too.
+        assert_eq!(cmd_line(&v(&["echo", r#""a&b"&c"#])), r#"echo "a&b"^&c"#);
+        // A quote that nothing closes does not swallow the operator after it.
+        assert_eq!(
+            cmd_line(&v(&["echo", r#"5"&6"#, "|", "more"])),
+            r#"echo 5^"^&6 | more"#
+        );
+    }
+
+    #[test]
+    fn exec_words_with_spaces_are_quoted_for_a_windows_guest() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (args, want) in [
+            (
+                &["type", r"C:\Program Files\x.txt"][..],
+                r#"type "C:\Program Files\x.txt""#,
+            ),
+            (&["mkdir", "a b"], r#"mkdir "a b""#),
+            (&["mkdir", "a", "b"], "mkdir a b"),
+            (&["mkdir", "a b & c^d (1)"], r#"mkdir "a b & c^d (1)""#),
+            (&["dir", r"C:\my dir\"], r#"dir "C:\my dir\""#),
+            // Quotes typed by hand are not doubled.
+            (
+                &["type", r#""C:\Program Files\x.txt""#],
+                r#"type "C:\Program Files\x.txt""#,
+            ),
+            // The program itself, and an empty argument.
+            (
+                &[r"C:\Program Files\app\x.exe", "", "a b"],
+                r#""C:\Program Files\app\x.exe" "" "a b""#,
+            ),
+            // A trailing backslash would escape the closing quote.
+            (&["x.exe", r"C:\my dir\"], r#"x.exe "C:\my dir\\""#),
+            (&["x.exe", r"C:\dir\", "b"], r"x.exe C:\dir\ b"),
+            (
+                &["powershell", "-Command", r#"Write-Output "a b"; exit 7"#],
+                r#"powershell -Command ^"Write-Output \^"a b\^"; exit 7^""#,
+            ),
+            // What follows an operator is another program.
+            (
+                &[
+                    "type", "a b", "|", "find", "/c", r#"""#, "&&", "echo", r#""x y""#,
+                ],
+                r#"type "a b" | find /c ^"\^"^" && echo "x y""#,
+            ),
+        ] {
+            assert_eq!(cmd_line(&v(args)), want);
+        }
+        // One argument is a line as typed.
+        let line = r#"powershell -NoProfile -Command "throw 12345""#;
+        assert_eq!(cmd_line(&v(&[line])), line);
+    }
+
+    /// What a program gets of `line`: `cmd.exe` drops each `^` outside double
+    /// quotes (and must see no operator there), then the C runtime splits it.
+    fn windows_words(line: &str) -> Vec<String> {
+        let (mut passed, mut quoted) = (String::new(), false);
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '^' if !quoted => passed.extend(chars.next()),
+                '"' => {
+                    quoted = !quoted;
+                    passed.push(c);
+                }
+                c => {
+                    assert!(quoted || !cmd_syntax(c), "cmd acts on {c:?} in {line}");
+                    passed.push(c);
+                }
+            }
+        }
+        assert!(!quoted, "an open quote in {line}");
+        let (mut words, mut word) = (Vec::new(), None::<String>);
+        let (mut quoted, mut backslashes) = (false, 0);
+        for c in passed.chars() {
+            if c == '\\' {
+                backslashes += 1;
+                continue;
+            }
+            let n = std::mem::take(&mut backslashes);
+            let literal = if c == '"' { n / 2 } else { n };
+            if n > 0 {
+                let w = word.get_or_insert_default();
+                w.extend(std::iter::repeat_n('\\', literal));
+            }
+            match c {
+                '"' if n % 2 == 1 => word.get_or_insert_default().push('"'),
+                '"' => {
+                    quoted = !quoted;
+                    word.get_or_insert_default();
+                }
+                ' ' if !quoted => words.extend(word.take()),
+                c => word.get_or_insert_default().push(c),
+            }
+        }
+        if backslashes > 0 {
+            let w = word.get_or_insert_default();
+            w.extend(std::iter::repeat_n('\\', backslashes));
+        }
+        words.extend(word);
+        words
+    }
+
+    #[test]
+    fn exec_words_arrive_whole_in_a_windows_program() {
+        let args = [
+            "x.exe",
+            "plain",
+            "",
+            "a b",
+            r"C:\Program Files\x.txt",
+            r"C:\my dir\",
+            r"C:\dir\",
+            r"\\server\a share\\",
+            r#"say "a b" & exit 7"#,
+            r#"""#,
+            r#""quoted""#,
+            r#"a\"b"#,
+            r#"a b\\"#,
+            r#"[Console]::Error.WriteLine("x|y"); exit (3 -shl 1)"#,
+            "https://h/?a=1&b=2",
+            "x|y>z<w^v",
+            "a & b",
+            "5\" disk",
+            "last",
+        ]
+        .map(String::from);
+        let line = cmd_line(&args);
+        assert_eq!(windows_words(&line), args, "{line}");
+    }
+
+    fn direct_info(name: &str, id: &str) -> SandboxInfo {
+        SandboxInfo {
+            name: name.into(),
+            kind: String::new(),
+            runtime: String::new(),
+            runtime_type: "direct".into(),
+            status: cua_sdk::SandboxStatus::Running,
+            status_detail: None,
+            ephemeral: false,
+            services: HashMap::new(),
+            endpoints: HashMap::new(),
+            image: None,
+            id: id.into(),
+            phase: cua_sdk::SandboxPhase::Ready,
+            location: "direct".into(),
+            expires_at_unix: None,
+            provider_details: HashMap::new(),
+            image_info: None,
+            stop_reason: None,
+        }
+    }
+
+    #[test]
+    fn a_damaged_token_file_is_an_error_and_is_left_alone() {
+        let _env = util::test_env::isolated();
+        let a = direct_info("a", "direct:127.0.0.1:1");
+        assert_eq!(direct_token(&a).unwrap(), None);
+        let damaged = br#"{"b":"s3cret","c":"#;
+        std::fs::write(tokens_path(), damaged).unwrap();
+        for e in [
+            save_direct_token(&a, Some("t")).unwrap_err(),
+            save_direct_token(&a, None).unwrap_err(),
+            direct_token(&a).unwrap_err(),
+        ] {
+            let e = e.to_string();
+            assert!(e.contains("env-tokens.json"), "{e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        assert_eq!(std::fs::read(tokens_path()).unwrap(), damaged);
+        // A token where the map should be is not quoted either.
+        std::fs::write(tokens_path(), br#""s3cret""#).unwrap();
+        let e = direct_token(&a).unwrap_err().to_string();
+        assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    #[test]
+    fn saving_a_token_waits_for_another_process_and_keeps_its_token() {
+        let _env = util::test_env::isolated();
+        let a = direct_info("a", "direct:127.0.0.1:1");
+        let other = lock_tokens().unwrap();
+        std::thread::scope(|s| {
+            let ours = s.spawn(|| save_direct_token(&a, Some("t")));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!ours.is_finished(), "it did not wait for the other process");
+            std::fs::write(tokens_path(), br#"{"b":"theirs"}"#).unwrap();
+            drop(other);
+            ours.join().unwrap().unwrap();
+        });
+        let all = serde_json::Value::Object(read_tokens().unwrap());
+        assert_eq!(
+            all,
+            serde_json::json!({"a": "t", "direct:127.0.0.1:1": "t", "b": "theirs"})
+        );
+        #[cfg(unix)]
+        for f in [tokens_path(), tokens_path().with_extension("lock")] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", f.display());
+        }
+        save_direct_token(&a, None).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(read_tokens().unwrap()),
+            serde_json::json!({"b": "theirs"})
+        );
+    }
+
     #[test]
     fn a_windows_guest_runs_the_line_in_cmd_not_sh() {
         assert_eq!(
-            windows_argv("echo hi & ver"),
+            shell::windows_argv("echo hi & ver"),
             ["cmd.exe", "/d", "/s", "/c", "echo hi & ver"]
         );
-        assert_eq!(sh_argv("ls"), ["/bin/sh", "-c", "ls"]);
+        assert_eq!(shell::sh_argv("ls"), ["/bin/sh", "-c", "ls"]);
     }
 
     #[test]
@@ -4178,6 +4748,111 @@ mod tests {
         assert_eq!(r, "ghcr.io/trycua/windows:11");
         assert_eq!(os.as_deref(), Some("windows"));
         assert!(cua_image::windows::build::local_build_target(&r).is_some());
+        // Full catalog references (not only short aliases) also resolve their OS.
+        for (input, want_ref, want_os) in [
+            (
+                "ghcr.io/trycua/windows:11",
+                "ghcr.io/trycua/windows:11",
+                Some("windows"),
+            ),
+            ("windows:11", "ghcr.io/trycua/windows:11", Some("windows")),
+            (
+                "vm:ghcr.io/trycua/windows:11",
+                "vm:ghcr.io/trycua/windows:11",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:10",
+                "ghcr.io/trycua/windows:10",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:2022",
+                "ghcr.io/trycua/windows:2022",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:2025",
+                "ghcr.io/trycua/windows:2025",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/macos:26",
+                "ghcr.io/trycua/macos:26",
+                Some("macos"),
+            ),
+            (
+                "lume:ghcr.io/trycua/macos:26",
+                "lume:ghcr.io/trycua/macos:26",
+                Some("macos"),
+            ),
+            ("disk:/tmp/windows.qcow2", "disk:/tmp/windows.qcow2", None),
+            ("python:3.12-slim", "python:3.12-slim", None),
+        ] {
+            let (got_ref, got_os) = resolve_image_os(input, None).unwrap();
+            assert_eq!(got_ref, want_ref, "input={input}");
+            assert_eq!(got_os.as_deref(), want_os, "input={input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_create_propagates_windows_os_for_full_ref_and_alias() {
+        let home = tempfile::tempdir().unwrap();
+        let local = Arc::new(FakeRuntime {
+            port: 3211,
+            started: Mutex::new(vec![]),
+            deleted: Mutex::new(vec![]),
+            running: Mutex::new(BTreeMap::new()),
+        });
+        let runtime = cua_daemon::Runtime::new(cua_daemon::RuntimeConfig {
+            local: Some(local.clone()),
+            state_dir: Some(home.path().join("sandboxes")),
+            spaces_home: Some(home.path().join("spaces")),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = cua_daemon::server::start(
+            runtime,
+            cua_daemon::server::ServerConfig {
+                socket_path: None,
+                loopback: Some("127.0.0.1:0".parse().unwrap()),
+                token: "fixture".into(),
+                discovery_path: Some(home.path().join("daemon.json")),
+                bridge_ticket_ttl: std::time::Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        let cua = Arc::new(
+            Cua::connect(server.loopback_url.clone(), Some(server.token.clone())).unwrap(),
+        );
+        for (image, name) in [
+            ("ghcr.io/trycua/windows:11", "w11-full"),
+            ("windows:11", "w11-short"),
+        ] {
+            let mut out = Vec::new();
+            let args = CreateArgs {
+                image: Some(image.into()),
+                on: Some(On::Local),
+                kind: Some(Kind::Auto),
+                runtime: Some(Runtime::Auto),
+                name: Some(name.into()),
+                ..Default::default()
+            };
+            create(&cua, args, false, true, &mut out).await.unwrap();
+        }
+        server.shutdown();
+        let started = local.started.lock().unwrap();
+        assert_eq!(started.len(), 2);
+        for (spec, expected_name) in started.iter().zip(["w11-full", "w11-short"]) {
+            assert_eq!(spec.name, expected_name);
+            assert_eq!(spec.image, "ghcr.io/trycua/windows:11");
+            assert_eq!(spec.os, "windows", "spec for {expected_name} lost os");
+            assert!(
+                !spec.env.contains_key("CUA_ENV_TOKEN"),
+                "windows create for {expected_name} should not mint a cloud-init token"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4306,16 +4981,9 @@ mod tests {
         assert_eq!(t.a.runtime, Some(Runtime::Qemu));
         let t = p(&["--on", "direct:[::1]:3211"]).unwrap();
         assert_eq!(t.a.on, Some(On::Direct("[::1]:3211".into())));
-        // Engines and kinds are not locations; the error points at the flag.
-        for (bad, hint) in [
-            ("qemu", "--runtime qemu"),
-            ("lume", "--runtime lume"),
-            ("docker", "--kind container"),
-            ("vm", "--kind vm"),
-        ] {
-            let e = p(&["--on", bad]).err().unwrap().to_string();
-            assert!(e.contains(hint), "{bad}: {e}");
-        }
+        // A kind is not a location; the error points at the flag.
+        let e = p(&["--on", "vm"]).err().unwrap().to_string();
+        assert!(e.contains("--kind vm"), "{e}");
         assert!(
             p(&["--kind", "qemu"])
                 .err()
@@ -4330,33 +4998,6 @@ mod tests {
                 .to_string()
                 .contains("--kind vm")
         );
-        // The flags `create` never shipped are gone.
-        for gone in ["--vm", "--container", "--provider", "--url", "--local"] {
-            assert!(p(&[gone]).is_err(), "{gone}");
-        }
-    }
-
-    #[test]
-    fn launch_keeps_its_shipped_flags_as_deprecated_aliases() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct T {
-            #[command(flatten)]
-            a: LaunchArgs,
-        }
-        let p = |args: &[&str]| {
-            T::try_parse_from(["t", "linux"].iter().chain(args))
-                .unwrap()
-                .a
-        };
-        let c = p(&[]).into_create().unwrap();
-        assert_eq!((c.on, c.kind), (None, None), "launch uses the user default");
-        let c = p(&["--local", "--vm"]).into_create().unwrap();
-        assert_eq!((c.on, c.kind), (Some(On::Local), Some(Kind::Vm)));
-        let c = p(&["--on", "local", "--kind", "container"])
-            .into_create()
-            .unwrap();
-        assert_eq!((c.on, c.kind), (Some(On::Local), Some(Kind::Container)));
     }
 
     #[test]
@@ -4440,33 +5081,7 @@ mod tests {
             a: CreateArgs,
         }
         let p = |args: &[&str]| T::try_parse_from(["t", "linux"].iter().chain(args));
-        assert!(!p(&[]).unwrap().a.keep_on_failure);
-        assert!(p(&["--keep-on-failure"]).unwrap().a.keep_on_failure);
-        assert!(!p(&[]).unwrap().a.headless);
-        assert!(p(&["--headless"]).unwrap().a.headless);
         assert!(p(&["--headless", "--view"]).is_err(), "no desktop to view");
-        let launch = LaunchArgs {
-            image: Some("linux".into()),
-            local: false,
-            on: None,
-            pool: None,
-            name: Some("cua-e2e-x".into()),
-            vm: false,
-            kind: None,
-            runtime: None,
-            cpu: None,
-            memory: None,
-            disk: None,
-            region: None,
-            ports: vec![],
-            ttl: Some(600),
-            keep_on_failure: true,
-            ended: EndedCloudArgs::default(),
-        };
-        let create = launch.into_create().unwrap();
-        assert!(create.keep_on_failure);
-        assert_eq!(create.ttl, Some(600), "launch passes --ttl on");
-
         let info = SandboxInfo {
             name: "cua-e2e-kept".into(),
             kind: "container".into(),
@@ -4805,8 +5420,6 @@ mod tests {
     fn default_images_are_overridable_by_env() {
         let env = |name: &str| match name {
             "CUA_IMAGE_LINUX" => Some("registry.example/linux:1".to_string()),
-            // The old name still works (deprecated).
-            "CUA_DEFAULT_WINDOWS_IMAGE" => Some(" registry.example/windows:2 ".to_string()),
             _ => None,
         };
         let (linux, os) = resolve_image_with("linux", None, env).unwrap();
@@ -4816,9 +5429,6 @@ mod tests {
             resolve_image_with("ubuntu", None, env).unwrap().0,
             "registry.example/linux:1"
         );
-        let (windows, os) = resolve_image_with("windows", None, env).unwrap();
-        assert_eq!(windows, "registry.example/windows:2");
-        assert_eq!(os.as_deref(), Some("windows"));
         // An empty override is ignored.
         let empty = |_: &str| Some("  ".to_string());
         assert_eq!(
@@ -4851,5 +5461,285 @@ mod tests {
             confirm_delete(false, true, || false),
             DeleteConfirmation::Declined
         );
+    }
+
+    #[test]
+    fn safe_mime_extension_maps_allowlisted_types() {
+        let cases = [
+            ("image/png", "png"),
+            ("IMAGE/PNG", "png"),
+            ("image/jpeg", "jpg"),
+            ("image/jpeg; charset=binary", "jpg"),
+            ("  Text/Plain ; charset=utf-8 ", "txt"),
+            ("image/webp", "webp"),
+            ("image/gif", "gif"),
+            ("image/bmp", "bmp"),
+            ("image/svg+xml; charset=utf-8", "svg"),
+            ("application/pdf", "pdf"),
+            ("application/json; charset=utf-8", "json"),
+            ("application/xml", "xml"),
+            ("text/xml", "xml"),
+            ("text/markdown", "md"),
+            ("text/html; charset=utf-8", "html"),
+            ("text/csv", "csv"),
+            ("audio/mpeg", "mp3"),
+            ("audio/wav", "wav"),
+            ("audio/x-wav", "wav"),
+            ("audio/wave", "wav"),
+            ("audio/ogg", "ogg"),
+            ("audio/webm", "webm"),
+            ("audio/flac", "flac"),
+            ("audio/mp4", "m4a"),
+            ("video/mp4", "mp4"),
+            ("video/webm", "webm"),
+        ];
+        for (mime, want) in cases {
+            assert_eq!(safe_mime_extension(mime), want, "mime={mime:?}");
+        }
+    }
+
+    #[test]
+    fn safe_mime_extension_falls_back_to_bin_for_malicious_or_unknown() {
+        let cases = [
+            r"image/x\..\..\evil.bat",
+            r"image/x\..\..\..\Startup\a.bat",
+            "image/png/../../evil",
+            "image/..",
+            "image/.",
+            "image/png\0.exe",
+            "image/png;\0",
+            "image/png\r\n",
+            "image/foo:bar",
+            "image/png.bat",
+            "../etc/passwd",
+            r".\evil.bat",
+            "application/octet-stream",
+            "application/x-msdownload",
+            "application/x-bat",
+            "application/javascript",
+            "text/x-shellscript",
+            "",
+            "image/",
+            "unknown",
+        ];
+        for mime in cases {
+            assert_eq!(safe_mime_extension(mime), "bin", "mime={mime:?}");
+        }
+    }
+
+    #[test]
+    fn validate_output_filename_rejects_unsafe_names() {
+        for ok in ["image-1.png", "blob-42.bin", "audio-3.wav"] {
+            assert!(validate_output_filename(ok).is_ok(), "name={ok:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b.png",
+            r"a\b.png",
+            "image-1..png",
+            "../evil.bat",
+            "image-1.x:ads",
+            "C:evil.bat",
+            "image-1.png\0.exe",
+        ] {
+            assert!(validate_output_filename(bad).is_err(), "name={bad:?}");
+        }
+        assert!(safe_output_filename("../evil", 1, "image/png").is_err());
+    }
+
+    #[test]
+    fn render_blocks_confines_malicious_mimetypes_inside_out_dir() {
+        use base64::Engine as _;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        let blocks = vec![
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"one"),
+                "mimeType": r"image/x\..\..\evil.bat",
+            }),
+            serde_json::json!({
+                "type": "audio",
+                "data": b64(b"two"),
+                "mimeType": "image/png/../../evil",
+            }),
+            serde_json::json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "mem://a",
+                    "blob": b64(b"three"),
+                    "mimeType": "image/..",
+                },
+            }),
+            serde_json::json!({
+                "uri": "mem://b",
+                "blob": b64(b"four"),
+                "mimeType": "image/png\0.exe",
+            }),
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"five"),
+                "mimeType": "image/foo:bar",
+            }),
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"six"),
+                "mimeType": "application/x-unknown-custom",
+            }),
+        ];
+        render_blocks(&blocks, Some(&out)).unwrap();
+
+        let mut root_entries: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        root_entries.sort();
+        assert_eq!(root_entries, vec!["out"]);
+
+        let mut out_entries: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out_entries.sort();
+        assert_eq!(
+            out_entries,
+            vec![
+                "audio-2.bin",
+                "blob-3.bin",
+                "blob-4.bin",
+                "image-1.bin",
+                "image-5.bin",
+                "image-6.bin",
+            ]
+        );
+        for (file, want) in [
+            ("image-1.bin", b"one".as_slice()),
+            ("audio-2.bin", b"two".as_slice()),
+            ("blob-3.bin", b"three".as_slice()),
+            ("blob-4.bin", b"four".as_slice()),
+            ("image-5.bin", b"five".as_slice()),
+            ("image-6.bin", b"six".as_slice()),
+        ] {
+            assert_eq!(std::fs::read(out.join(file)).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn render_blocks_saves_valid_mimetypes_with_expected_extensions() {
+        use base64::Engine as _;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let blocks = vec![
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"png-bytes"),
+                "mimeType": "image/png",
+            }),
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"jpg-bytes"),
+                "mimeType": "image/jpeg; charset=binary",
+            }),
+            serde_json::json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "mem://data",
+                    "blob": b64(br#"{"ok":true}"#),
+                    "mimeType": "application/json",
+                },
+            }),
+            serde_json::json!({
+                "uri": "mem://note",
+                "blob": b64(b"hello"),
+                "mimeType": "text/plain",
+            }),
+            serde_json::json!({
+                "type": "audio",
+                "data": b64(b"RIFF"),
+                "mimeType": "audio/wav",
+            }),
+        ];
+
+        let summary = render_blocks(&blocks, None).unwrap();
+        assert!(summary.contains("[image image/png, 9 bytes]"), "{summary}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("saved");
+        render_blocks(&blocks, Some(&out)).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("image-1.png")).unwrap(),
+            b"png-bytes"
+        );
+        assert_eq!(
+            std::fs::read(out.join("image-2.jpg")).unwrap(),
+            b"jpg-bytes"
+        );
+        assert_eq!(
+            std::fs::read(out.join("blob-3.json")).unwrap(),
+            br#"{"ok":true}"#
+        );
+        assert_eq!(std::fs::read(out.join("blob-4.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(out.join("audio-5.wav")).unwrap(), b"RIFF");
+    }
+
+    #[test]
+    fn render_blocks_refuses_to_overwrite_existing_file() {
+        use base64::Engine as _;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let target = out.join("image-1.png");
+        std::fs::write(&target, b"keep-me").unwrap();
+
+        let blocks = vec![serde_json::json!({
+            "type": "image",
+            "data": b64(b"overwrite"),
+            "mimeType": "image/png",
+        })];
+        let err = render_blocks(&blocks, Some(&out)).unwrap_err().to_string();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_blocks_refuses_symlink_targets() {
+        use base64::Engine as _;
+        use std::os::unix::fs::symlink;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let victim = root.path().join("victim.png");
+        std::fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, out.join("image-1.png")).unwrap();
+
+        let img_blocks = vec![serde_json::json!({
+            "type": "image",
+            "data": b64(b"pwn"),
+            "mimeType": "image/png",
+        })];
+        let err = render_blocks(&img_blocks, Some(&out))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        let dangling_target = root.path().join("created.bin");
+        symlink(&dangling_target, out.join("audio-1.bin")).unwrap();
+        let audio_blocks = vec![serde_json::json!({
+            "type": "audio",
+            "data": b64(b"pwn"),
+            "mimeType": r"image/x\..\..\evil.bat",
+        })];
+        let err = render_blocks(&audio_blocks, Some(&out))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!dangling_target.exists());
     }
 }

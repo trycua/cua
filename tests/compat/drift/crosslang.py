@@ -2,15 +2,16 @@
 """The Python and TypeScript runners of a provider's shared cases must see the
 same thing. Given two runs (or two committed fixtures) of the same case file,
 for every case and step both ran: the op is the same, ok/raised agree, and
-primitive results (strings, numbers, booleans, null) are equal. Exception
-class names and object shapes legitimately differ between SDKs and are not
+primitive results (strings, numbers, booleans, null) are equal and of the same
+kind. Exception class names and object shapes legitimately differ between SDKs and are not
 compared (each language's run is compared with its own fixture by the
 provider's compare.py).
 
     crosslang.py py-run.json ts-run.json [--allow crosslang-allow.json]
 
 crosslang-allow.json: {"<case>.<step>": "reason"} for differences that are
-real SDK differences, each with a reason. Exit 1 on any other difference."""
+real SDK differences, each with a reason. Exit 1 on any other difference, and
+when the two runs have no step in common."""
 
 from __future__ import annotations
 
@@ -21,6 +22,12 @@ from pathlib import Path
 
 def prim(x):
     return x is None or isinstance(x, (str, int, float, bool))
+
+
+def differ(a, b) -> bool:
+    if not prim(a) and not prim(b):
+        return False
+    return a != b or isinstance(a, bool) != isinstance(b, bool)
 
 
 def main() -> int:
@@ -43,14 +50,16 @@ def main() -> int:
                 msg = f"op {a.get('op')} (py) vs {b.get('op')} (ts)"
             elif ("raised" in a) != ("raised" in b):
                 msg = f"{'raised' if 'raised' in a else 'ok'} (py) vs {'raised' if 'raised' in b else 'ok'} (ts)"
-            elif "ok" in a and prim(a["ok"]) and prim(b.get("ok")) and a["ok"] != b["ok"]:
-                msg = f"result {a['ok']!r} (py) vs {b['ok']!r} (ts)"
+            elif "ok" in a and differ(a["ok"], b.get("ok")):
+                msg = f"result {a['ok']!r} (py) vs {b.get('ok')!r} (ts)"
             if msg and key not in allow:
                 diffs.append(f"{key}: {msg}")
     only_py, only_ts = sorted(set(py) - set(ts)), sorted(set(ts) - set(py))
     print(
         f"{len(shared)} shared cases, {seen} steps compared; only in py: {only_py}; only in ts: {only_ts}"
     )
+    if not seen:
+        print("  NOTHING COMPARED: the two runs have no step in common")
     for d in diffs:
         print("  DIFF", d)
     stale = [
@@ -58,7 +67,7 @@ def main() -> int:
     ]
     for k in stale:
         print("  STALE allow entry", k)
-    return 1 if diffs or stale else 0
+    return 1 if diffs or stale or not seen else 0
 
 
 if __name__ == "__main__":

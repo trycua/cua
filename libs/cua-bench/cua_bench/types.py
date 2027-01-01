@@ -102,8 +102,11 @@ class MoveToAction:
 
 @dataclass
 class ScrollAction:
-    direction: Literal["up", "down"] = "up"
+    direction: Literal["up", "down", "left", "right"] = "up"
     amount: int = 100
+    #: Where to scroll; None is the center of the screen.
+    x: Optional[int] = None
+    y: Optional[int] = None
 
 
 # Keyboard Actions

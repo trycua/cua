@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -64,6 +65,13 @@ class Routing(unittest.TestCase):
         self.assertNotIn("spaces-prettier", ids(["apps/cua-spaces-macos/README.md"]))
         self.assertNotIn("spaces-prettier", ids(["apps/cua-spaces-web/gone.ts"]))
 
+    def test_jev_use_source_change_runs_its_format_check(self):
+        self.assertIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/python/core.py"]))
+        self.assertIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/typescript/run.ts"]))
+        self.assertIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/pyproject.toml"]))
+        self.assertNotIn("jev-use-format", ids(["libs/cua-driver/examples/jev-use/README.md"]))
+        self.assertNotIn("jev-use-format", ids(["libs/cua-driver/examples/action-read-overlap/x.py"]))
+
     def test_nested_cargo_manifest_runs_the_cargo_lockfile_check(self):
         # PR 6358: a libs/cua crate's manifest changed and nested workspaces'
         # Cargo.lock files (examples/, tests/e2e/) drifted.
@@ -78,6 +86,16 @@ class Routing(unittest.TestCase):
         self.assertIn("sdk-bindings", got)
         self.assertIn("spaces-app-bindings", got)
 
+    def test_sdk_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua/scripts/build-node-runtime.mjs",
+            "libs/cua/scripts/node-runtime-Cargo.lock",
+            "libs/cua/typescript/package.json",
+            "libs/cua/typescript/package-lock.json",
+        ):
+            self.assertIn("sdk-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("sdk-node-runtime-lock", ids(["libs/cua/scripts/README.md"]))
+
     def test_spaces_crate_runs_the_contract_check(self):
         self.assertIn("spaces-contract", ids(["libs/cua/crates/cua-spaces/src/spaces.rs"], crate_hits={"cua-spaces"}))
         self.assertNotIn("spaces-contract", ids(["libs/cua/crates/cua-image/src/manifest.rs"]))
@@ -87,6 +105,16 @@ class Routing(unittest.TestCase):
                   crate_hits={"cua-driver-contract", "cua-driver-sdk"})
         self.assertIn("driver-contract", got)
         self.assertIn("driver-bindings", got)
+
+    def test_driver_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua-driver/scripts/build-node-runtime.mjs",
+            "libs/cua-driver/scripts/node-runtime-Cargo.lock",
+            "libs/cua-driver/typescript/package.json",
+            "libs/cua-driver/typescript/package-lock.json",
+        ):
+            self.assertIn("driver-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("driver-node-runtime-lock", ids(["libs/cua-driver/scripts/README.md"]))
 
     def test_docs_page_runs_code_block_and_image_ref_checks(self):
         got = ids(["docs/content/docs/spaces/guides/connect-your-agent.mdx"])
@@ -103,7 +131,7 @@ class Routing(unittest.TestCase):
 
     def test_python_checks_mirror_ci_scope(self):
         # PR 6318: a uv.lock change made black fail a file the PR never touched.
-        for files, want in ((["tests/e2e/cua-sdk/python/conftest.py"], 1), (["uv.lock"], 1), (["libs/cua-s1/x.py"], 0)):
+        for files, want in ((["tests/e2e/cua-sdk/python/conftest.py"], 1), (["uv.lock"], 1), (["libs/cua-bench/x.py"], 0)):
             checks = ci.python_checks(ci.Changes("HEAD", "HEAD", files))
             self.assertEqual(len(checks), want, files)
         self.assertIn("black --check libs/python tests", ci.python_checks(ci.Changes("HEAD", "HEAD", ["uv.lock"]))[0].cmd)
@@ -211,6 +239,59 @@ class Hook(unittest.TestCase):
         self.assertEqual(out.returncode, 3)
         self.assertIn("guard-ran", out.stdout)
 
+    def test_quick_hook_default_and_explicit_override(self):
+        ci.install_hook(force=False, quick=True)
+        stub = self.repo / "bin/ci"
+        stub.parent.mkdir()
+        stub.write_text('#!/bin/sh\necho "$@"\n')
+        stub.chmod(0o755)
+        for override, expected in [("", "--quick"), ("--full", "--full")]:
+            out = subprocess.run(sh_script(self.hooks / "pre-push"), cwd=self.repo,
+                                 env={**os.environ, "CUA_LOCAL_CI_ARGS": override, "CUA_SKIP_LOCAL_CI": "0"},
+                                 input="refs/heads/x 1 refs/heads/x 0\n", text=True, capture_output=True, check=True)
+            self.assertEqual(out.stdout.strip(), "--hook " + expected)
+
+    def test_linked_worktree_push_isolates_git_in_checks_but_preserves_the_chain(self):
+        # A push from a linked worktree exports GIT_DIR. Leaking it to a
+        # fixture's git init/add can reconfigure the real repo and replace its index.
+        with tempfile.TemporaryDirectory() as scratch:
+            linked = Path(scratch) / "linked"
+            remote = Path(scratch) / "remote.git"
+            fixture = Path(scratch) / "fixture"
+            env = {**os.environ, "CUA_SKIP_LOCAL_CI": "0", "FIXTURE": fixture.as_posix()}
+
+            def git(*args, cwd=self.repo):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + self.hooks.as_posix(), *args],
+                    env=env, cwd=cwd, capture_output=True, text=True, check=True,
+                ).stdout.strip()
+
+            git("init", "--bare", str(remote))
+            git("commit", "--allow-empty", "-m", "base")
+            git("worktree", "add", "--detach", str(linked), "HEAD")
+            original = self.hooks / "pre-push"
+            original.write_text('#!/bin/sh\nset -eu\ntest -n "$GIT_DIR"\ncat > chain-refs\n')
+            original.chmod(0o755)
+            self.assertEqual(ci.install_hook(force=False, quick=True), 0)
+            stub = linked / "bin/ci"
+            stub.parent.mkdir()
+            stub.write_text("""#!/bin/sh
+set -eu
+cmp chain-refs -
+for key in $(git rev-parse --local-env-vars); do
+    if printenv "$key" >/dev/null; then exit 1; fi
+done
+git init -q "$FIXTURE"
+echo test > "$FIXTURE/only-in-fixture"
+git -C "$FIXTURE" add only-in-fixture
+""")
+            stub.chmod(0o755)
+            git("push", str(remote), "HEAD:refs/heads/check", cwd=linked)
+            self.assertEqual(git("ls-files", cwd=fixture), "only-in-fixture")
+            self.assertEqual(git("ls-files", cwd=linked), "")
+            self.assertEqual(git("config", "--local", "core.bare"), "false")
+
     def test_skip_variable(self):
         ci.install_hook(force=False)
         out = subprocess.run(sh_script(self.hooks / "pre-push") + ["origin", "url"], input="", capture_output=True, text=True,
@@ -222,6 +303,80 @@ class Hook(unittest.TestCase):
         zero = "0" * 40
         self.assertTrue(ci.hook_refs_are_deletions(f"(delete) {zero} refs/heads/x abc\n"))
         self.assertFalse(ci.hook_refs_are_deletions(f"refs/heads/x abc refs/heads/x {zero}\n"))
+
+
+class ChangeSet(unittest.TestCase):
+    """What a run reads from git, in a scratch repository with one commit after its base."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        for name, value in (("ROOT", self.repo), ("build_plan", ci.build_plan)):
+            self.addCleanup(setattr, ci, name, getattr(ci, name))
+            setattr(ci, name, value)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.git("init", "-q")
+        (self.repo / "moved.rs").write_text("fn main() {}\n" * 20)
+        self.commit("base")
+        self.base = self.git("rev-parse", "HEAD")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgSign=false",
+                               "-c", "core.hooksPath=/dev/null", *args], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def test_names_come_back_whole_and_a_move_reports_both_places(self):
+        (self.repo / "crate").mkdir()
+        (self.repo / "moved.rs").rename(self.repo / "crate/moved.rs")
+        (self.repo / "caf\u00e9.py").write_text("x = 1\n")
+        self.commit("change")
+        (self.repo / "new \u00fc.sh").write_text("true\n")
+        self.assertEqual(ci.changed_files(self.base), sorted(["caf\u00e9.py", "crate/moved.rs", "moved.rs", "new \u00fc.sh"]))
+
+    def test_a_failing_git_stops_the_run(self):
+        # Unrelated histories have no merge base: the diff fails, which is not "nothing changed".
+        self.git("checkout", "-q", "--orphan", "other")
+        self.commit("unrelated")
+        with self.assertRaises(SystemExit) as stop:
+            ci.changed_files(self.base)
+        self.assertNotIn(stop.exception.code, (0, None))
+
+    def run_with_check(self, cmd):
+        (self.repo / "x.txt").write_text("x\n")
+        self.commit("change")
+        tested = self.git("rev-parse", "HEAD")
+        ci.build_plan = lambda changes, ctx: [ci.Check("t", "t", cmd)]
+        self.assertEqual(ci.main(["--quick", "--base", self.base]), 0)
+        return tested, json.loads((self.repo / ".git/bin-ci/last-run.json").read_text())
+
+    def test_a_commit_made_during_the_run_cannot_be_signed_off(self):
+        tested, state = self.run_with_check("git -c user.name=t -c user.email=t@example.org -c commit.gpgSign=false "
+                                            "-c core.hooksPath=/dev/null commit -q --allow-empty -m later")
+        self.assertEqual((state["head"], state["clean"]), (tested, False))
+
+    def test_an_undisturbed_run_can_be_signed_off(self):
+        tested, state = self.run_with_check("true")
+        self.assertEqual((state["head"], state["clean"]), (tested, True))
+
+    def test_save_state_defaults_to_current_tree_and_rejects_drift_from_start(self):
+        results = [ci.Result(ci.Check("t", "t", "true"), "pass")]
+        default_clean = ci.save_state(results, "quick", 1.0, base=self.base)
+        self.assertEqual((default_clean["head"], default_clean["clean"]), (self.base, True))
+
+        start_clean = ci.tree_state()
+        (self.repo / "dirty.txt").write_text("x\n")
+        self.assertFalse(ci.save_state(results, "quick", 1.0)["clean"])
+        self.assertFalse(ci.save_state(results, "quick", 1.0, start=start_clean)["clean"])
+
+        start_dirty = ci.tree_state()
+        self.commit("later")
+        for start in (start_clean, start_dirty):
+            state = ci.save_state(results, "quick", 1.0, start=start, base=self.base)
+            self.assertEqual((state["head"], state["clean"]), (self.base, False))
 
 
 class Sync(unittest.TestCase):

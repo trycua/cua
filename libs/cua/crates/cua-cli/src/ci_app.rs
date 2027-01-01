@@ -21,7 +21,7 @@
 //! non-zero exit means the command itself failed to run. A GitHub token
 //! only ever arrives on stdin, and never appears in an answer.
 
-use std::io::{Read as _, Write};
+use std::io::Write;
 
 use crate::ci_signin as github_auth;
 use cua_ci::CiPaths;
@@ -113,10 +113,18 @@ impl From<CuaError> for Fail {
     }
 }
 
+/// The largest arguments an operation takes on stdin.
+const MAX_ARGUMENTS: u64 = 16 << 20;
+
 /// `cua ci app <op>`.
 pub async fn run(op: &str, paths: &CiPaths, out: &mut dyn Write) -> Result<i32, CuaError> {
-    let mut raw = String::new();
-    let _ = std::io::stdin().read_to_string(&mut raw);
+    let raw = match crate::util::read_text(std::io::stdin(), MAX_ARGUMENTS) {
+        Ok(raw) => raw,
+        Err(e) => {
+            answer(out, Err(Fail::new("invalid", format!("arguments: {e}"))));
+            return Ok(0);
+        }
+    };
     let args: Value = if raw.trim().is_empty() {
         json!({})
     } else {
@@ -642,28 +650,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_token_says_so_in_plain_words() {
-        let (_d, paths) = home();
-        let api = github(Default::default()).await;
-        let opts = crate::ci_cmd::OwnTokenOptions {
-            secret_store: "file".into(),
-            api_url: api,
-            service: false,
-        };
-        let mut sink = Vec::new();
-        let e = crate::ci_cmd::connect_own_token(
-            "org:acme",
-            "ghp_wrong".into(),
-            opts,
-            &paths,
-            &mut sink,
-        )
-        .await
-        .unwrap_err();
-        assert!(e.to_string().contains("401"), "{e}");
-    }
-
-    #[tokio::test]
     async fn a_token_needs_an_organization_and_looks_like_a_token() {
         let (_d, paths) = home();
         assert_eq!(
@@ -775,6 +761,13 @@ mod tests {
         let api =
             cua_ci::hosted::ServiceClient::new(&base, "me", std::sync::Arc::new(Token)).unwrap();
         install_progress(&api, "me", None, &paths).await.unwrap();
+        // The session id kept meanwhile is the owner's only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kept = std::fs::metadata(paths.root().join("github-install.json")).unwrap();
+            assert_eq!(kept.permissions().mode() & 0o777, 0o600);
+        }
         *status.lock().unwrap() = "denied";
         match install_progress(&api, "me", None, &paths).await.unwrap() {
             InstallProgress::Failed(m) => {

@@ -7,7 +7,8 @@
  * uses. That crate is not part of the app core's wasm, so the web UI
  * carries this copy; keep the two in step.
  *
- * - the agent's `message` chunks join into one item per stretch of prose;
+ * - the agent's `message` chunks join into one item per stretch of prose
+ *   (a subagent's words are its own, and left out);
  * - the prompt (`turn_started`, or a `user_message` echo when the turn has
  *   no prompt yet) is one `user` item;
  * - consecutive `activity` events of a turn fold into one `activity` item
@@ -156,6 +157,7 @@ export class Transcript {
     const tail = this.list[last];
     switch (e.category) {
       case "message": {
+        if (e.parent_tool_id) return false;
         const text = e.text ?? "";
         if (!text) return false;
         if (tail && tail.kind === "message" && tail.turn === e.turn) this.replace(last, { text: tail.text + text });
@@ -174,6 +176,8 @@ export class Transcript {
       }
       case "activity": {
         const known = e.tool_id ? this.tools.get(e.tool_id) : undefined;
+        // A call can be renamed as it goes, also by an update that has no line of its own.
+        if (e.kind === "tool_update" && known && e.tool_title?.trim()) known.title = e.tool_title;
         const ev = known?.title && !e.tool_title?.trim() ? { ...e, tool_title: known.title, summary: undefined } : e;
         const line = ev.summary ?? eventSummary(ev);
         if (!line) return false;

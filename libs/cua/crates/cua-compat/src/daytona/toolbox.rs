@@ -19,13 +19,15 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use cua_spacesd_client::pb;
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use http::{HeaderMap, Response, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, watch};
 
 const STDOUT_PREFIX: &[u8] = b"\x01\x01\x01";
 const STDERR_PREFIX: &[u8] = b"\x02\x02\x02";
@@ -316,6 +318,9 @@ pub(super) async fn run_collect(
         .map(|(code, a, o, e, _)| (code, a, o, e))
 }
 
+/// Most output of one command returned in an answer.
+const MAX_OUTPUT: usize = 64 << 20;
+
 /// [`run_collect`] that also says whether the timeout ended the command.
 pub(super) async fn run_collect_t(
     c: &cua_spacesd_client::SpacesdClient,
@@ -357,18 +362,27 @@ pub(super) async fn run_collect_t(
     let mut timed_out = false;
     while let Some(m) = s.next().await {
         match m?.event.and_then(|e| e.event) {
-            Some(Event::Data(dd)) => match dd.output {
-                Some(Output::Stdout(b)) => {
-                    all.extend_from_slice(&b);
-                    out.extend_from_slice(&b);
+            Some(Event::Data(dd)) => {
+                match dd.output {
+                    Some(Output::Stdout(b)) => {
+                        all.extend_from_slice(&b);
+                        out.extend_from_slice(&b);
+                    }
+                    Some(Output::Stderr(b)) => {
+                        all.extend_from_slice(&b);
+                        err.extend_from_slice(&b);
+                    }
+                    Some(Output::Pty(b)) => all.extend_from_slice(&b),
+                    None => {}
                 }
-                Some(Output::Stderr(b)) => {
-                    all.extend_from_slice(&b);
-                    err.extend_from_slice(&b);
+                // Leaving ends the process (`kill_on_disconnect`).
+                if all.len() > MAX_OUTPUT {
+                    return Err(tonic::Status::resource_exhausted(format!(
+                        "the command wrote more than {} MiB; send its output to a file",
+                        MAX_OUTPUT >> 20
+                    )));
                 }
-                Some(Output::Pty(b)) => all.extend_from_slice(&b),
-                None => {}
-            },
+            }
             Some(Event::End(e)) => {
                 timed_out = e.timed_out;
                 code = if e.timed_out { -1 } else { end_code(&e) };
@@ -457,6 +471,67 @@ async fn execute(
     }
 }
 
+const TSX_MANIFEST: &str = include_str!("tsx/package.json");
+const TSX_LOCK: &str = include_str!("tsx/package-lock.json");
+
+/// Runs `tsx "$@"`: the project's or the user's own when there is one, as
+/// `npx` picks it, else the one pinned in `tsx/`. That one is installed on
+/// first use into a directory of its own, so no package of the user's
+/// changes, and with every package checked against its hash. `$0` is the
+/// link that makes it available ([`tsx_link`]): it appears last, so a failed
+/// install leaves none.
+const RUN_TSX: &str = concat!(
+    r#"at="$PWD"
+while :; do
+  [ -x "${at%/}/node_modules/.bin/tsx" ] && exec "${at%/}/node_modules/.bin/tsx" "$@"
+  case "$at" in */*[!/]*) at="${at%/*}" ;; *) break ;; esac
+done
+command -v tsx >/dev/null 2>&1 && exec tsx "$@"
+global="$(npm prefix -g 2>/dev/null)/bin/tsx"
+[ -x "$global" ] && exec "$global" "$@"
+base="$HOME/.local/share/cua-tsx"
+if ! [ -x "$base/$0" ]; then
+# Not `( ... ) || exit`: `set -e` has no effect there.
+(
+set -e
+mkdir -p "$base"
+dir="$(mktemp -d "$base/install.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+cat >"$dir/package.json" <<'CUA_TSX_LOCK'
+"#,
+    include_str!("tsx/package.json"),
+    r#"CUA_TSX_LOCK
+cat >"$dir/package-lock.json" <<'CUA_TSX_LOCK'
+"#,
+    include_str!("tsx/package-lock.json"),
+    r#"CUA_TSX_LOCK
+cd "$dir"
+npm ci --ignore-scripts --no-audit --no-fund --include=optional >npm.log 2>&1 || { cat npm.log >&2; exit 1; }
+node_modules/.bin/tsx -e 0 >npm.log 2>&1 || { cat npm.log >&2; exit 1; }
+# Only one of several first runs makes the link; the others drop their copy.
+target="${dir##*/}/node_modules/.bin/tsx"
+if ! ln -s "$target" "$base/$0" 2>/dev/null; then
+  [ -x "$base/$0" ] && exit 0
+  ln -s "$target" link
+  mv -f link "$base/$0"
+fi
+trap - EXIT
+)
+[ $? -eq 0 ] || exit 1
+fi
+exec "$base/$0" "$@"
+"#
+);
+
+/// The name [`RUN_TSX`] gives its `tsx`: another lock file is another name,
+/// so a sandbox that has an older one installs the new one.
+fn tsx_link() -> String {
+    use sha2::Digest;
+    let lock = sha2::Sha256::digest([TSX_MANIFEST, TSX_LOCK].concat());
+    format!("tsx-{}", &hex::encode(lock)[..16])
+}
+
 /// `POST /process/code-run` `{code, language?, argv?, envs?, timeout?}`.
 async fn code_run(
     State(d): State<Arc<Daytona>>,
@@ -489,9 +564,10 @@ async fn code_run(
         "python" => vec!["python3".into(), "-c".into(), super::charts::wrap(code)],
         "javascript" => vec!["node".into(), "-e".into(), code.into()],
         "typescript" => vec![
-            "npx".into(),
-            "--yes".into(),
-            "tsx".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            RUN_TSX.into(),
+            tsx_link(),
             "-e".into(),
             code.into(),
         ],
@@ -537,14 +613,60 @@ async fn code_run(
 
 // ── sessions ────────────────────────────────────────────────────────────
 
+/// The end of an output that may go on forever.
+#[derive(Default)]
+pub struct Tail {
+    kept: Vec<u8>,
+    /// Bytes that were before `kept`.
+    dropped: u64,
+}
+
+impl Tail {
+    /// Bytes always kept.
+    const MAX: usize = 8 << 20;
+
+    fn push(&mut self, b: &[u8]) {
+        self.kept.extend_from_slice(b);
+        // Not on every push: moving the rest costs its length.
+        if self.kept.len() > 2 * Self::MAX {
+            let cut = self.kept.len() - Self::MAX;
+            self.kept.drain(..cut);
+            self.dropped += cut as u64;
+        }
+    }
+
+    /// What came after the first `at` bytes (as far as it is kept), and
+    /// where the output ends now.
+    fn since(&self, at: u64) -> (&[u8], u64) {
+        let from = at.saturating_sub(self.dropped) as usize;
+        let end = self.dropped + self.kept.len() as u64;
+        (self.kept.get(from..).unwrap_or_default(), end)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.kept).into_owned()
+    }
+}
+
+/// A command's output: both streams as they came, and each alone.
+#[derive(Default)]
+pub struct Logs {
+    all: Tail,
+    out: Tail,
+    err: Tail,
+}
+
 /// One session command's state and output.
 pub struct Cmd {
     pub id: String,
     pub command: String,
     pub exit: watch::Receiver<Option<i32>>,
-    pub logs: Mutex<(Vec<u8>, Vec<u8>, Vec<u8>)>,
-    pub live: broadcast::Sender<(bool, Bytes)>,
+    pub logs: Mutex<Logs>,
+    /// Marked when `logs` grew.
+    pub grown: watch::Sender<()>,
     pub pid: Mutex<Option<u32>>,
+    /// Its session was deleted: it is not to start, or run on.
+    pub cancelled: AtomicBool,
 }
 
 #[derive(Default)]
@@ -558,8 +680,36 @@ pub struct Sessions(Mutex<HashMap<(String, String), Session>>);
 
 impl Sessions {
     pub async fn drop_sandbox(&self, id: &str) {
-        self.0.lock().await.retain(|(sid, _), _| sid != id);
+        self.0.lock().await.retain(|(sid, _), s| {
+            if sid == id {
+                s.cancel();
+            }
+            sid != id
+        });
     }
+}
+
+impl Session {
+    /// None of its commands starts any more; those that run are the caller's
+    /// to kill.
+    fn cancel(&self) {
+        for c in &self.commands {
+            c.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+async fn kill_group(c: &cua_spacesd_client::SpacesdClient, pid: u32) {
+    let _ = c
+        .process()
+        .signal_process(pb::SignalProcessRequest {
+            process: Some(pb::ProcessSelector {
+                selector: Some(pb::process_selector::Selector::Pid(pid)),
+            }),
+            signal: pb::Signal::Kill as i32,
+            process_group: true,
+        })
+        .await;
 }
 
 fn command_json(c: &Cmd) -> Value {
@@ -598,7 +748,8 @@ async fn create_session(
     else {
         return error(StatusCode::BAD_REQUEST, "sessionId is required");
     };
-    if sid.contains('/') || sid == "entrypoint" {
+    // It names a directory in the guest.
+    if sid.contains(['/', '\0']) || matches!(sid, "entrypoint" | "." | "..") {
         return error(StatusCode::BAD_REQUEST, "invalid sessionId");
     }
     let mut all = d.sessions.0.lock().await;
@@ -667,20 +818,14 @@ async fn delete_session(
     else {
         return error(StatusCode::NOT_FOUND, format!("session {sid} not found"));
     };
+    // Before the pids are read: a command that starts meanwhile finds itself
+    // cancelled once it has its pid.
+    sess.cancel();
     for cmd in sess.commands {
         if cmd.exit.borrow().is_none()
             && let Some(pid) = *cmd.pid.lock().await
         {
-            let _ = c
-                .process()
-                .signal_process(pb::SignalProcessRequest {
-                    process: Some(pb::ProcessSelector {
-                        selector: Some(pb::process_selector::Selector::Pid(pid)),
-                    }),
-                    signal: pb::Signal::Kill as i32,
-                    process_group: true,
-                })
-                .await;
+            kill_group(&c, pid).await;
         }
     }
     let _ = c
@@ -696,12 +841,13 @@ async fn delete_session(
 /// The session wrapper: restore cwd and exports, run, save them.
 fn session_script(sid: &str) -> String {
     format!(
-        "d=/tmp/.cua-sessions/{sid}; mkdir -p \"$d\"; \
+        "d=/tmp/.cua-sessions/{}; mkdir -p \"$d\"; \
          [ -f \"$d/env\" ] && . \"$d/env\"; \
          [ -f \"$d/cwd\" ] && cd \"$(cat \"$d/cwd\")\"; \
          __c=\"$CUA_SESSION_CMD\"; unset CUA_SESSION_CMD; \
          eval \"$__c\"; __e=$?; \
-         pwd > \"$d/cwd\"; export -p > \"$d/env\"; exit $__e"
+         pwd > \"$d/cwd\"; export -p > \"$d/env\"; exit $__e",
+        super::dockerfile::shell_quote(sid)
     )
 }
 
@@ -719,6 +865,30 @@ async fn wait_exit(mut p: watch::Receiver<Option<i32>>) {
 mod session_order_tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn a_session_id_is_one_word_of_the_script() {
+        let s = session_script("a; touch /tmp/x; '$(id)");
+        assert!(
+            s.starts_with("d=/tmp/.cua-sessions/'a; touch /tmp/x; '\\''$(id)'; mkdir"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_tail_keeps_the_end_and_its_place() {
+        let mut t = Tail::default();
+        let chunk = vec![b'x'; 1 << 20];
+        for _ in 0..40 {
+            t.push(&chunk);
+        }
+        t.push(b"end");
+        assert!(t.kept.len() <= 2 * Tail::MAX);
+        let total = (40u64 << 20) + 3;
+        assert_eq!(t.since(total - 3), (&b"end"[..], total));
+        assert_eq!(t.since(total).0, b"");
+        assert_eq!(t.since(0).0.len(), t.kept.len());
+    }
 
     /// Commands submitted together run one after another, whatever their
     /// own durations, and each reports its exit code only after it ran.
@@ -821,9 +991,10 @@ async fn session_exec(
         id: super::api_uuid(),
         command,
         exit: exit_rx,
-        logs: Mutex::new((Vec::new(), Vec::new(), Vec::new())),
-        live: broadcast::channel(256).0,
+        logs: Mutex::default(),
+        grown: watch::channel(()).0,
         pid: Mutex::new(None),
+        cancelled: AtomicBool::new(false),
     });
     // Registered in submission order, with the command it must wait for: a
     // session is one shell, so its commands run strictly one after another
@@ -849,6 +1020,10 @@ async fn session_exec(
             if let Some(p) = prev {
                 wait_exit(p).await;
             }
+            if cmd.cancelled.load(Ordering::SeqCst) {
+                let _ = exit_tx.send(Some(-1));
+                return Ok(());
+            }
             let mut stream = match c.process().start_process(req).await {
                 Ok(s) => s.into_inner(),
                 Err(s) => {
@@ -860,25 +1035,27 @@ async fn session_exec(
             while let Some(m) = stream.next().await {
                 let Ok(m) = m else { break };
                 match m.event.and_then(|e| e.event) {
-                    Some(Event::Start(s)) => *cmd.pid.lock().await = Some(s.pid),
+                    Some(Event::Start(s)) => {
+                        *cmd.pid.lock().await = Some(s.pid);
+                        if cmd.cancelled.load(Ordering::SeqCst) {
+                            kill_group(&c, s.pid).await;
+                        }
+                    }
                     Some(Event::Data(dd)) => {
                         let (is_err, b) = match dd.output {
                             Some(Output::Stdout(b)) | Some(Output::Pty(b)) => (false, b),
                             Some(Output::Stderr(b)) => (true, b),
                             None => continue,
                         };
-                        // Appended and broadcast under one lock: a
-                        // follower that snapshots and subscribes under it
-                        // misses nothing and sees nothing twice.
                         let mut l = cmd.logs.lock().await;
-                        l.0.extend_from_slice(&b);
+                        l.all.push(&b);
                         if is_err {
-                            l.2.extend_from_slice(&b);
+                            l.err.push(&b);
                         } else {
-                            l.1.extend_from_slice(&b);
+                            l.out.push(&b);
                         }
-                        let _ = cmd.live.send((is_err, Bytes::from(b)));
                         drop(l);
+                        cmd.grown.send_replace(());
                     }
                     Some(Event::End(e)) => {
                         code = end_code(&e);
@@ -891,21 +1068,24 @@ async fn session_exec(
             Ok(())
         }
     };
+    // Read to its end even when the client leaves: the next command of the
+    // session waits for it.
+    let work = tokio::spawn(work);
     if run_async {
-        tokio::spawn(work);
         return ok_json(json!({"cmdId": cmd.id}));
     }
-    if let Err(s) = work.await {
-        return status_err(s);
+    match work.await {
+        Ok(Ok(())) => {}
+        Ok(Err(s)) => return status_err(s),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
     let l = cmd.logs.lock().await;
-    let s = |b: &Vec<u8>| String::from_utf8_lossy(b).into_owned();
     ok_json(json!({
         "cmdId": cmd.id,
         "exitCode": *cmd.exit.borrow(),
-        "output": s(&l.0),
-        "stdout": s(&l.1),
-        "stderr": s(&l.2),
+        "output": l.all.text(),
+        "stdout": l.out.text(),
+        "stderr": l.err.text(),
     }))
 }
 
@@ -962,8 +1142,7 @@ async fn command_logs(
         return ws.on_upgrade(move |socket| follow(socket, cmd));
     }
     let l = cmd.logs.lock().await;
-    let s = |b: &Vec<u8>| String::from_utf8_lossy(b).into_owned();
-    ok_json(json!({"output": s(&l.0), "stdout": s(&l.1), "stderr": s(&l.2)}))
+    ok_json(json!({"output": l.all.text(), "stdout": l.out.text(), "stderr": l.err.text()}))
 }
 
 async fn follow(mut socket: WebSocket, cmd: Arc<Cmd>) {
@@ -976,37 +1155,38 @@ async fn follow(mut socket: WebSocket, cmd: Arc<Cmd>) {
         v.extend_from_slice(b);
         Message::Binary(v.into())
     };
-    let (mut live, out, err) = {
-        let l = cmd.logs.lock().await;
-        (cmd.live.subscribe(), l.1.clone(), l.2.clone())
-    };
-    if !out.is_empty() && socket.send(frame(false, &out)).await.is_err() {
-        return;
-    }
-    if !err.is_empty() && socket.send(frame(true, &err)).await.is_err() {
-        return;
-    }
+    let mut grown = cmd.grown.subscribe();
     let mut exit = cmd.exit.clone();
+    // How much of stdout and stderr was sent: a slow reader falls behind the
+    // log, not off a queue.
+    let (mut out_at, mut err_at) = (0, 0);
     loop {
-        if exit.borrow().is_some() {
-            while let Ok((is_err, b)) = live.try_recv() {
-                if socket.send(frame(is_err, &b)).await.is_err() {
+        // Before the log is read: nothing is added to it after the exit. (An
+        // error: the command's task is gone.)
+        let ended = exit.borrow().is_some() || exit.has_changed().is_err();
+        let (out, err) = {
+            let l = cmd.logs.lock().await;
+            let (out, out_end) = l.out.since(out_at);
+            let (err, err_end) = l.err.since(err_at);
+            (out_at, err_at) = (out_end, err_end);
+            (out.to_vec(), err.to_vec())
+        };
+        for (is_err, data) in [(false, &out), (true, &err)] {
+            for piece in data.chunks(1 << 20) {
+                if socket.send(frame(is_err, piece)).await.is_err() {
                     return;
                 }
             }
+        }
+        if ended {
             break;
         }
         tokio::select! {
-            m = live.recv() => match m {
-                Ok((is_err, b)) => {
-                    if socket.send(frame(is_err, &b)).await.is_err() {
-                        return;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+            _ = grown.changed() => {}
             _ = exit.changed() => {}
+            m = socket.recv() => if matches!(m, None | Some(Err(_)) | Some(Ok(Message::Close(_)))) {
+                return;
+            },
         }
     }
     let _ = socket
@@ -2148,44 +2328,118 @@ async fn search_files(
     }
 }
 
-/// A whole file: read directly, or as `user` when the driver may not.
-async fn read_as(
+/// The largest file `/files/replace` changes: it holds the whole text, and
+/// every sandbox shares this process.
+const MAX_REPLACE: usize = 64 << 20;
+
+fn too_large(path: &str) -> FsError {
+    FsError(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("{path} is larger than {} MiB", MAX_REPLACE >> 20),
+    )
+}
+
+/// A whole file of at most [`MAX_REPLACE`] bytes.
+async fn read_small(
     c: &cua_spacesd_client::SpacesdClient,
     driver: &str,
     user: &str,
     path: &str,
 ) -> Result<Vec<u8>, FsError> {
-    match read_all(c, path).await {
-        Ok(b) => Ok(b),
-        Err(s) if s.code() == tonic::Code::PermissionDenied && switched(driver, user) => {
-            guest_bytes(c, driver, user, &["cat", "--", path])
-                .await
-                .map_err(|_| FsError(StatusCode::FORBIDDEN, format!("permission denied: {path}")))
-        }
-        Err(s) => Err(FsError::from(&s)),
-    }
-}
-
-async fn read_all(
-    c: &cua_spacesd_client::SpacesdClient,
-    path: &str,
-) -> Result<Vec<u8>, tonic::Status> {
-    use pb::read_file_response::Message as M;
-    let mut s = c
-        .filesystem()
-        .read_file(pb::ReadFileRequest {
-            path: path.to_string(),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
+    let mut body = open_file(c, driver, user, path).await?.body;
     let mut out = Vec::new();
-    while let Some(m) = s.next().await {
-        if let Some(M::Chunk(ch)) = m?.message {
-            out.extend_from_slice(&ch.data);
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| FsError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if out.len() + chunk.len() > MAX_REPLACE {
+            return Err(too_large(path));
         }
+        out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+/// A guest file being read, never held whole: the guest makes it as large as
+/// it likes.
+struct OpenFile {
+    /// What the guest says it holds (0: nothing, or it cannot say).
+    size: u64,
+    body: BoxStream<'static, std::io::Result<Bytes>>,
+}
+
+/// Opens a file: directly, or as `user` when the driver may not read it.
+async fn open_file(
+    c: &cua_spacesd_client::SpacesdClient,
+    driver: &str,
+    user: &str,
+    path: &str,
+) -> Result<OpenFile, FsError> {
+    use pb::read_file_response::Message as M;
+    let opened = async {
+        let mut s = c
+            .filesystem()
+            .read_file(pb::ReadFileRequest {
+                path: path.to_string(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        // The entry comes first; a file that cannot be read fails here.
+        let first = s.next().await.transpose()?;
+        Ok::<_, tonic::Status>((first, s))
+    };
+    let (first, rest) = match opened.await {
+        Ok(x) => x,
+        Err(s) if s.code() == tonic::Code::PermissionDenied && switched(driver, user) => {
+            let data = guest_bytes(c, driver, user, &["cat", "--", path])
+                .await
+                .map_err(|_| {
+                    FsError(StatusCode::FORBIDDEN, format!("permission denied: {path}"))
+                })?;
+            return Ok(OpenFile {
+                size: data.len() as u64,
+                body: futures_util::stream::iter([Ok(data.into())]).boxed(),
+            });
+        }
+        Err(s) => return Err(FsError::from(&s)),
+    };
+    let size = match first.as_ref().and_then(|m| m.message.as_ref()) {
+        Some(M::Entry(e)) => e.size,
+        _ => 0,
+    };
+    let body = futures_util::stream::iter(first.map(Ok))
+        .chain(rest)
+        .filter_map(|m| async move {
+            match m {
+                Ok(pb::ReadFileResponse {
+                    message: Some(M::Chunk(ch)),
+                }) => Some(Ok(ch.data.into())),
+                Ok(_) => None,
+                Err(e) => Some(Err(std::io::Error::other(e.message().to_string()))),
+            }
+        })
+        .boxed();
+    Ok(OpenFile { size, body })
+}
+
+/// The first `size` bytes of `body`, as announced to the client: a file that
+/// grows meanwhile is cut there, one that shrank ends the transfer.
+fn exactly(
+    body: BoxStream<'static, std::io::Result<Bytes>>,
+    size: u64,
+) -> BoxStream<'static, std::io::Result<Bytes>> {
+    futures_util::stream::try_unfold((body, size), |(mut body, left)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let Some(chunk) = body.next().await else {
+            return Err(std::io::Error::other("the file shrank while it was read"));
+        };
+        let mut chunk = chunk?;
+        chunk.truncate(usize::try_from(left).unwrap_or(usize::MAX));
+        let left = left - chunk.len() as u64;
+        Ok(Some((chunk, (body, left))))
+    })
+    .boxed()
 }
 
 /// `POST /files/replace` `{files, pattern, newValue}`: literal replacement
@@ -2229,8 +2483,17 @@ async fn replace_in_files(
         let Some(f) = f.as_str() else { continue };
         let path = resolve_path(f, &home);
         let res = async {
-            let data = read_as(&c, &driver, &user, &path).await.map_err(|e| e.1)?;
+            let data = read_small(&c, &driver, &user, &path)
+                .await
+                .map_err(|e| e.1)?;
             let text = String::from_utf8(data).map_err(|_| "not a text file".to_string())?;
+            // Each match can become a much longer value.
+            let n = text.matches(&pattern).count();
+            let grown =
+                (text.len() - n * pattern.len()).saturating_add(n.saturating_mul(new.len()));
+            if grown > MAX_REPLACE {
+                return Err(too_large(&path).1);
+            }
             let replaced = text.replace(&pattern, &new);
             let mut w = Writer::begin(&c, &path, "root", &driver)
                 .await
@@ -2264,44 +2527,15 @@ async fn download(
         Ok(p) => p,
         Err(e) => return e,
     };
-    use pb::read_file_response::Message as M;
-    let s = match c
-        .filesystem()
-        .read_file(pb::ReadFileRequest {
-            path: path.clone(),
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(s) => s.into_inner(),
-        Err(s) if s.code() == tonic::Code::PermissionDenied => {
-            // A file the driver may not read: the sandbox user reads it.
-            let driver = d.drivers.of(&r.id, &c).await;
-            return match read_as(&c, &driver, &user, &path).await {
-                Ok(data) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(Body::from(data))
-                    .expect("response"),
-                Err(FsError(status, message)) => error(status, message),
-            };
-        }
-        Err(s) => return status_err(s),
-    };
-    let body = s.filter_map(|m| async move {
-        match m {
-            Ok(pb::ReadFileResponse {
-                message: Some(M::Chunk(ch)),
-            }) => Some(Ok::<Bytes, std::io::Error>(ch.data.into())),
-            Ok(_) => None,
-            Err(e) => Some(Err(std::io::Error::other(e.message().to_string()))),
-        }
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .body(Body::from_stream(body))
-        .expect("response")
+    let driver = d.drivers.of(&r.id, &c).await;
+    match open_file(&c, &driver, &user, &path).await {
+        Ok(f) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from_stream(f.body))
+            .expect("response"),
+        Err(e) => fs_err(e),
+    }
 }
 
 /// A `Content-Disposition` for a bulk-download part: the requested path
@@ -2367,17 +2601,21 @@ async fn bulk_download(
         let (driver, user) = (driver.clone(), user.clone());
         async move {
             let disposition = |name: &str| content_disposition(name, &p);
-            let part = match read_as(&c, &driver, &user, &full).await {
-                Ok(data) => {
-                    let mut v = format!(
-                        "--{boundary}\r\nContent-Disposition: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            let part = match open_file(&c, &driver, &user, &full).await {
+                Ok(OpenFile { size, body }) => {
+                    let (length, body) = match size {
+                        0 => (String::new(), body),
+                        n => (format!("Content-Length: {n}\r\n"), exactly(body, n)),
+                    };
+                    let head = format!(
+                        "--{boundary}\r\nContent-Disposition: {}\r\nContent-Type: application/octet-stream\r\n{length}\r\n",
                         disposition("file"),
-                        data.len()
-                    )
-                    .into_bytes();
-                    v.extend_from_slice(&data);
-                    v.extend_from_slice(b"\r\n");
-                    v
+                    );
+                    let once = |b: Bytes| futures_util::stream::iter([Ok(b)]);
+                    return once(head.into())
+                        .chain(body)
+                        .chain(once(Bytes::from_static(b"\r\n")))
+                        .boxed();
                 }
                 Err(FsError(status, message)) => {
                     // `parse_file_download_error_payload` (SDK): message,
@@ -2395,16 +2633,21 @@ async fn bulk_download(
                     .into_bytes()
                 }
             };
-            Ok::<Bytes, std::io::Error>(Bytes::from(part))
+            futures_util::stream::iter([Ok(Bytes::from(part))]).boxed()
         }
     });
-    let stream = stream.chain(futures_util::stream::once(async move { Ok(closing) }));
+    let stream = stream
+        .flatten()
+        .chain(futures_util::stream::once(async move { Ok(closing) }));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ctype)
         .body(Body::from_stream(stream))
         .expect("response")
 }
+
+/// Longest path in an upload form (Linux's own limit is 4 KiB).
+const MAX_PATH: usize = 64 << 10;
 
 /// `POST /files/bulk-upload` multipart: `files[i].path` then `files[i].file`.
 async fn bulk_upload(
@@ -2444,6 +2687,12 @@ async fn bulk_upload(
             let mut v = Vec::new();
             loop {
                 match parts.read_chunk().await {
+                    Ok(Some(ch)) if v.len() + ch.len() > MAX_PATH => {
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            format!("files[{i}].path is too long"),
+                        );
+                    }
                     Ok(Some(ch)) => v.extend_from_slice(&ch),
                     Ok(None) => break,
                     Err(e) => return error(StatusCode::BAD_REQUEST, e),
@@ -2749,5 +2998,106 @@ mod find_tests {
         assert_eq!(v[1]["permissions"], "0640");
         assert_eq!(v[1]["mode"], "-rw-r-----");
         assert!(parse_find("garbage\0").is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tsx_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn tool(at: &Path, script: &str) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Runs `code` the way `code_run` does, with `home` as home and cwd.
+    fn run(home: &Path, code: &str) -> (bool, String) {
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", RUN_TSX, &tsx_link(), "-e", code, "an arg"])
+            .env("HOME", home)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", home.join("bin").display()),
+            )
+            .current_dir(home)
+            .output()
+            .unwrap();
+        let text = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    /// An `npm` whose `ci` writes a `tsx` that prints `pinned` and its arguments.
+    const NPM: &str = r#"case "$*" in
+"prefix -g") echo "$HOME/global" ;;
+"ci --ignore-scripts --no-audit --no-fund "*)
+  echo installed >>"$HOME/installs"
+  mkdir -p node_modules/.bin
+  printf '#!/bin/sh\necho pinned "$@"\n' >node_modules/.bin/tsx
+  chmod +x node_modules/.bin/tsx ;;
+*) exit 2 ;;
+esac"#;
+
+    #[test]
+    fn tsx_is_locked() {
+        let manifest: Value = serde_json::from_str(TSX_MANIFEST).unwrap();
+        let lock: Value = serde_json::from_str(TSX_LOCK).unwrap();
+        let packages = lock["packages"].as_object().unwrap();
+        assert_eq!(packages[""]["dependencies"], manifest["dependencies"]);
+        assert_eq!(
+            packages["node_modules/tsx"]["version"],
+            manifest["dependencies"]["tsx"]
+        );
+        for (at, p) in packages.iter().filter(|(at, _)| !at.is_empty()) {
+            assert!(
+                p["integrity"].as_str().unwrap().starts_with("sha512-"),
+                "{at}"
+            );
+            let from = p["resolved"].as_str().unwrap();
+            assert!(from.starts_with("https://registry.npmjs.org/"), "{at}");
+        }
+    }
+
+    #[test]
+    fn tsx_is_installed_once_and_after_the_users_own() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        tool(&home.join("bin/npm"), NPM);
+        for _ in 0..2 {
+            let r = run(home, "let a = '$b'");
+            assert_eq!(r, (true, "pinned -e let a = '$b' an arg\n".into()));
+        }
+        let installs = std::fs::read_to_string(home.join("installs")).unwrap();
+        assert_eq!(installs, "installed\n");
+        // Each of these comes before the ones above it.
+        for own in ["global/bin/tsx", "bin/tsx", "node_modules/.bin/tsx"] {
+            tool(&home.join(own), &format!("echo {own} \"$@\""));
+            assert_eq!(run(home, "1"), (true, format!("{own} -e 1 an arg\n")));
+        }
+    }
+
+    /// Without a directory of its own, `npm ci` would run in the user's.
+    #[test]
+    fn no_install_directory_means_no_install() {
+        let d = tempfile::tempdir().unwrap();
+        tool(&d.path().join("bin/npm"), NPM);
+        std::fs::write(d.path().join(".local"), "").unwrap();
+        assert!(!run(d.path(), "1").0);
+        assert!(!d.path().join("installs").exists());
+        assert!(!d.path().join("node_modules").exists());
+    }
+
+    #[test]
+    fn a_refused_tsx_install_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        tool(
+            &d.path().join("bin/npm"),
+            "[ \"$1\" = ci ] && mkdir node_modules && echo EINTEGRITY >&2; exit 1",
+        );
+        assert_eq!(run(d.path(), "1"), (false, "EINTEGRITY\n".into()));
+        let base = d.path().join(".local/share/cua-tsx");
+        assert_eq!(std::fs::read_dir(base).unwrap().count(), 0);
     }
 }

@@ -2,7 +2,7 @@
  * Geometry of the motion effects at a moment of a move: comet trail, speed
  * glow, magnet glow, click ripple and click squish. The renderer paints it.
  */
-import { POINTER_ANCHOR_OFFSET, type Rect } from './geom';
+import { POINTER_ANCHOR_OFFSET, requireFinite, type Rect } from './geom';
 import type { Trajectory } from './plan';
 import type { ResolvedEffects } from './style';
 
@@ -20,6 +20,18 @@ export interface TrailSpec {
   alpha: number;
   /** How far behind the tip, along the arrow's axis, the trail starts, pt. */
   anchorOffset: number;
+}
+
+/** Most segments a trail can have; each frame plans and paints them all. */
+const MAX_TRAIL_STEPS = 1000;
+
+/** Throw if a trail cannot be drawn, or would end the move before it arrives. */
+export function checkTrail(trail: TrailSpec): void {
+  requireFinite('trail', ...Object.values(trail));
+  if (trail.secs < 0) throw new RangeError(`trail.secs must be 0 or more, got ${trail.secs}`);
+  if (trail.steps > MAX_TRAIL_STEPS) {
+    throw new RangeError(`trail.steps must be at most ${MAX_TRAIL_STEPS}, got ${trail.steps}`);
+  }
 }
 
 export const DEFAULT_TRAIL: Readonly<TrailSpec> = Object.freeze({
@@ -97,7 +109,7 @@ export function glow(traj: Trajectory, t: number, pos: [number, number]): Glow |
 /** Comet trail at `t`, tail first, following the arrow's body. */
 export function trail(traj: Trajectory, t: number): TrailSeg[] {
   const spec = traj.trail;
-  const steps = Math.max(spec.steps, 1);
+  const steps = Math.max(Math.round(spec.steps), 1);
   const pts: [number, number][] = [];
   for (let i = 0; i <= steps; i++) {
     const s = traj.sampleAt(t - spec.secs + spec.secs * (i / steps));

@@ -50,7 +50,7 @@ jobs:
               "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
               --jq '.[].filename')
             if ! grep -Eq \
-              '^(\.github/release-state/cua-driver-rs-(published-version|withdrawn-versions)|\.github/scripts/verify_cua_driver_release_archives\.py|\.github/scripts/tests/test_verify_cua_driver_release_archives\.py|\.github/workflows/(cd-rust-cua-driver|ci-cua-driver-installer-compat)\.yml|libs/cua-driver/scripts/(_install-common|_install-rust|install)\.sh|libs/cua-driver/scripts/(_install-common\.psm1|install\.ps1)|libs/cua-driver/scripts/tests/install-junction-fallback\.ps1|release-please-config\.json)$' \
+              '^(\.github/release-state/cua-driver-rs-(published-version|withdrawn-versions)|\.github/scripts/verify_cua_driver_release_archives\.py|\.github/scripts/tests/test_verify_cua_driver_release_archives\.py|\.github/workflows/(cd-rust-cua-driver|ci-cua-driver-installer-compat)\.yml|libs/cua-driver/scripts/(_install-common|_install-rust|install)\.sh|libs/cua-driver/scripts/(_install-common\.psm1|install\.ps1)|libs/cua-driver/scripts/tests/install-junction-(fallback|existing-dir)\.ps1|release-please-config\.json)$' \
               <<< "$CHANGED_FILES"; then
               SHOULD_RUN=false
             fi
@@ -59,7 +59,7 @@ jobs:
 
       - name: Read withdrawn versions
         if: steps.scope.outputs.should_run == 'true'
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/release-state
           sparse-checkout-cone-mode: false
@@ -127,17 +127,14 @@ jobs:
       CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"
       CUA_TELEMETRY_ENABLED: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Linux runtime libraries
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # libpipewire-0.3-0 is left out on purpose: cua-driver loads it only
-          # when a portal ScreenCast recording starts, so the install and
-          # --version must work without it.
-          sudo apt-get install -y --no-install-recommends \
-            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+        uses: ./.github/actions/apt-install
+        with:
+          # The installer and --version must still work without libpipewire-0.3-0.
+          packages: libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
 
       - name: Run the current macOS/Linux installer against the release
         if: runner.os != 'Windows'
@@ -167,6 +164,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: .\libs\cua-driver\scripts\tests\install-junction-fallback.ps1
+
+      - name: Validate an existing directory at a junction path
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\libs\cua-driver\scripts\tests\install-junction-existing-dir.ps1
 
       - name: Run the current Windows installer against the release
         if: runner.os == 'Windows'

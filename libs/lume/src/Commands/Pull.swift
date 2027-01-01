@@ -25,8 +25,15 @@ struct Pull: AsyncParsableCommand {
     @Option(name: .long, help: "Registry username for authentication")
     var username: String?
 
-    @Option(name: .long, help: "Registry password for authentication")
+    @Option(
+        name: .long,
+        help: "Registry password for authentication. Deprecated: other local users can read it; use --password-stdin")
     var password: String?
+
+    @Flag(
+        name: .customLong("password-stdin"),
+        help: "Read the registry password as one line from standard input; prompts without echo on a terminal. Requires --username")
+    var passwordStdin: Bool = false
 
     @Flag(name: .long, help: "Force re-download even if image exists")
     var force: Bool = false
@@ -36,9 +43,18 @@ struct Pull: AsyncParsableCommand {
 
     init() {}
 
+    func validate() throws {
+        try PasswordInput.validate(password: password, passwordStdin: passwordStdin)
+        // Without a username the registry client would ignore the password.
+        if passwordStdin && (username ?? "").isEmpty {
+            throw ValidationError("--password-stdin requires --username.")
+        }
+    }
+
     @MainActor
     func run() async throws {
         if verbose { Logger.setVerbose() }
+        let password = try PasswordInput.resolve(password: password, passwordStdin: passwordStdin)
 
         // Telemetry: the catalog id or `custom`, never the reference.
         TelemetryClient.shared.record(event: TelemetryEvent.pull, properties: [

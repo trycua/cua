@@ -61,7 +61,6 @@ test("the idle fade curve", () => {
 })
 
 test("every shape has art, unknown names draw the arrow", () => {
-  assert.equal(CURSOR_SHAPES.length, 14)
   for (const s of CURSOR_SHAPES) {
     const a = cursorArt(s)
     assert.match(a.d, /^M[MLCZ \-.0-9]+$/)

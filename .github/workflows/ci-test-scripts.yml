@@ -8,7 +8,17 @@ on:
       - ".github/actions/**"
       - "docs/contributing/TESTING.md"
       - "libs/cua-driver/rust/README.md"
-      - "libs/cua-driver/rust/**/Cargo.toml"
+      - "CLAUDE.md"
+      - "libs/cua/**/Cargo.toml"
+      - "libs/cua-spacesd/**/Cargo.toml"
+      - "libs/cua-spacesd/crates/cua-spacesd-desktop/tests/no_native_input.rs"
+      - "libs/cua-driver/**/Cargo.toml"
+      - "libs/cua-driver/rust/**/*.rs"
+      - "libs/cua-driver/rust/crates/*/models/**"
+      - ".cursor/skills/formally-verify-cua-driver/**"
+      - ".cursor/skills/verify-cua-spaces/**"
+      - "skills/gui-automation/**"
+      - "libs/cua/skills/gui-automation/**"
       - "libs/cua-driver/rust/crates/*/tests/**"
       - ".github/release-attribution-config.json"
       - ".github/release-manifest.schema.json"
@@ -26,8 +36,6 @@ on:
       - ".github/workflows/nightly-cua-driver.yml"
       - ".github/workflows/nightly-lume.yml"
       - ".github/workflows/release-please.yml"
-      - ".github/workflows/release-bump-version.yml"
-      - ".github/workflows/release-on-merge.yml"
       - ".release-please-manifest.json"
       - "release-please-config.json"
       - "libs/python/cua-sandbox/VERSION"
@@ -42,9 +50,6 @@ on:
       - ".github/workflows/e2e-rust-macos.yml"
       - ".github/workflows/e2e-rust-linux.yml"
       - ".github/workflows/e2e-rust-windows.yml"
-      - ".github/workflows/cd-cua-perception-review-supplied-inputs.yml"
-      - ".github/workflows/authorized-live-jev-use-demo.yml"
-      - ".github/workflows/review-cua-perception-candidates.yml"
       - "docs/release-backfill-runbook.md"
       - "libs/cua-driver/scripts/**"
       - "libs/cua-driver/tests/fixtures/apps/cross-platform/electron/build.sh"
@@ -64,22 +69,22 @@ on:
       - "**/*.sh"
       - "scripts/ci/macos/**"
       - "libs/cua-driver/tests/perception-demo/**"
-      - "libs/cua-s1/ci/**"
-      - "libs/cua-s1/README.md"
       # Release-wiring, channel, and installer tests read these inputs.
       - ".github/release-notes/**"
       - ".github/release-state/**"
       - "AGENTS.md"
       - ".github/CONTRIBUTING.md"
-      - "docs/content/docs/reference/cua-driver/**"
+      - "docs/content/docs/cua-driver/reference/**"
       - "libs/cua-driver/examples/action-read-overlap/**"
+      - "examples/python/3_osworld_local.py"
+      - "examples/python/osworld-image/**"
       - "libs/cua-driver/examples/agent-sdks/**"
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/VERSION"
       - "libs/cua-driver/rust/Skills/cua-driver/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
+      - "libs/cua-driver/rust/crates/cua-driver/src/cli/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/main.rs"
-      - "libs/cua-driver/rust/crates/cua-driver/src/skills.rs"
       - "libs/cua-driver/rust/crates/cua-driver/src/telemetry.rs"
       - "libs/cua-driver/rust/crates/cua-perception/VERSION"
       - "libs/cua-driver/rust/scripts/CuaDriverBundle/**"
@@ -89,6 +94,14 @@ on:
       - "libs/lume/scripts/**"
       - "libs/lume/src/Main.swift"
       - "scripts/docs-generators/config.json"
+      # The offline-suites job.
+      - "libs/lumier/**"
+      - "libs/qemu-docker/**"
+      - "scripts/images/tests/test_qemu_docker_qmp.py"
+      - "tests/integration/sandbox_cli/**"
+      - "tests/pytest.ini"
+      - "examples/agents-in-sandboxes/**"
+      - "libs/cua/python/src/cua/_native.py"
 
   merge_group:
 concurrency:
@@ -109,17 +122,25 @@ jobs:
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     uses: ./.github/workflows/ci-quick.yml
 
-  macos-uninstall:
+  driver-release:
     needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && github.event_name == 'pull_request' && needs.quick.outputs.skip != 'true' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-driver-release-pr.yml
+
+  macos-uninstall:
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
     name: macOS uninstall regressions
     runs-on: macos-26
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: Install test dependency
@@ -133,18 +154,16 @@ jobs:
             libs/cua-driver/scripts/tests/test_uninstall_*.py \
             libs/cua-driver/scripts/tests/test_installer_bash32_syntax.py \
             .github/scripts/tests/test_driver_script_encoding.py
-      - name: Test Computer History purge during uninstall
-        run: /bin/bash libs/cua-driver/scripts/tests/uninstall-history-purge-test.sh
 
   windows-uninstall:
-    needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Test Windows release uninstall reporting
@@ -154,18 +173,52 @@ jobs:
         shell: powershell
         run: '& ./libs/cua-driver/scripts/tests/install-common-windows-regression.ps1'
 
+  # Suites that need no build, VM, container or secret: stand-ins on PATH
+  # replace curl, QEMU and the guest tools.
+  offline-suites:
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
+    name: Container scripts, CLI helper and example tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install test dependency
+        run: python -m pip install "pytest>=9.0.3,<10"
+      - name: Test the Lumier container scripts
+        run: python -m unittest discover -s libs/lumier/tests -v
+      # Two of these tests skip without PowerShell, so a runner without it fails here.
+      - name: Test the QEMU container and guest setup scripts
+        run: |
+          pwsh --version
+          python -m unittest discover -s libs/qemu-docker/tests -v
+      - name: Test that the QEMU control socket stays private
+        run: python -m unittest discover -s scripts/images/tests -p test_qemu_docker_qmp.py -v
+      # Only this file: the other sandbox_cli tests start real sandboxes.
+      - name: Test the sandbox listing helper of the CLI tests
+        run: python -m pytest -v tests/integration/sandbox_cli/test_ls_names.py
+      - name: Test the agents in sandboxes example
+        run: python -m pytest -v examples/agents-in-sandboxes/tests
+
   test:
-    needs: quick
+    needs: [quick, driver-release]
     if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -174,10 +227,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install cryptography jsonschema pyyaml pytest toml
 
+      # The release metadata and attribution workflow still checks the
+      # actual versions, tag body and changelog. Keep the release wiring and
+      # pinned Release Please previews here even on a metadata-only change.
+      - name: Check driver release wiring
+        if: needs.driver-release.outputs.metadata_only == 'true'
+        run: |
+          cd .github/scripts
+          pytest -q tests/test_cua_driver_release*_wiring.py tests/test_validate_release_versions.py
+
       - name: Run tests
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: |
           cd .github/scripts
           pytest tests/ -v
+
+      - name: Test the static cua-spacesd signature checks
+        run: .github/scripts/tests/fetch_static_spacesd_test.sh
 
       # bin/ci mirrors workflow commands; this fails when a workflow stops
       # running one of them, so local and hosted checks cannot drift apart.
@@ -187,18 +253,22 @@ jobs:
           python3 bin/ci --verify-sync
 
       - name: Test Cua Driver install and uninstall scripts
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: python -m pytest libs/cua-driver/scripts/tests/ -v
 
-      - name: Test Computer History purge during uninstall
-        run: bash libs/cua-driver/scripts/tests/uninstall-history-purge-test.sh
-
       - name: Test private evidence cache, envelope, and sanitizer contracts
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: python -m pytest libs/cua-driver/tests/perception-demo/ -v
 
       - name: Test the action and read overlap example
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: python3 -m unittest discover -s libs/cua-driver/examples/action-read-overlap -p 'test_*.py' -v
 
-      - uses: actions/setup-node@v4
+      - name: Test the OSWorld example's MCP authentication
+        if: needs.driver-release.outputs.metadata_only != 'true'
+        run: python3 -m unittest discover -s examples/python/osworld-image -p 'test_*.py' -v
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -215,6 +285,8 @@ jobs:
             node .github/scripts/tests/release_please_sandbox_preview.cjs
           NODE_PATH="$RUNNER_TEMP/sandbox-release-preview/node_modules" \
             node .github/scripts/tests/release_please_perception_preview.cjs
+          NODE_PATH="$RUNNER_TEMP/sandbox-release-preview/node_modules" \
+            node .github/scripts/tests/release_please_driver_preview.cjs
           NODE_PATH="$RUNNER_TEMP/sandbox-release-preview/node_modules" \
             node .github/scripts/tests/release_please_spaces_preview.cjs
           NODE_PATH="$RUNNER_TEMP/sandbox-release-preview/node_modules" \

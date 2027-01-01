@@ -3,11 +3,12 @@
 //! gRPC-Web), ownership for non-root users, and a streaming
 //! `multipart/form-data` reader.
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use cua_spacesd_client::pb;
 use cua_spacesd_client::transport::Transport;
 use futures_util::{Stream, StreamExt};
 use http::StatusCode;
+use memchr::memmem;
 use sha2::Digest;
 
 /// A guest file error: the HTTP status it maps to and the message.
@@ -125,8 +126,9 @@ pub struct Writer<'a> {
 enum Sink {
     /// `WriteFile` client stream (native gRPC).
     Stream {
-        tx: tokio::sync::mpsc::Sender<pb::WriteFileRequest>,
-        call: tokio::task::JoinHandle<Result<pb::WriteFileResponse, tonic::Status>>,
+        /// `None` ends the upload.
+        tx: tokio::sync::mpsc::Sender<Option<pb::WriteFileRequest>>,
+        call: Call,
     },
     /// Resumable `BeginUpload` / `UploadChunk` / `CommitUpload` (gRPC-Web).
     Chunks {
@@ -138,6 +140,30 @@ enum Sink {
 }
 
 const CHUNK: usize = 1 << 20;
+
+/// The running `WriteFile` call, cancelled on drop. cua-spacesd puts a file
+/// in place when its stream ends and discards it when the call is cancelled,
+/// so an upload its client abandoned must never look like one that ended.
+struct Call(tokio::task::JoinHandle<Result<pb::WriteFileResponse, tonic::Status>>);
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The messages from `rx` up to the `None` that ends the upload; without
+/// one (the writer was dropped) the stream does not end.
+fn until_finished(
+    rx: tokio::sync::mpsc::Receiver<Option<pb::WriteFileRequest>>,
+) -> impl Stream<Item = pb::WriteFileRequest> + Send + 'static {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        match rx.recv().await {
+            Some(message) => message.map(|m| (m, rx)),
+            None => std::future::pending().await,
+        }
+    })
+}
 
 impl<'a> Writer<'a> {
     /// A file at `path` written for `user`, through a cua-spacesd running as
@@ -175,19 +201,19 @@ impl<'a> Writer<'a> {
             ..Default::default()
         };
         let sink = if c.transport() == Transport::Native {
-            let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteFileRequest>(4);
-            tx.send(pb::WriteFileRequest {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(Some(pb::WriteFileRequest {
                 message: Some(pb::write_file_request::Message::Header(header)),
-            })
+            }))
             .await
             .map_err(|_| FsError(StatusCode::INTERNAL_SERVER_ERROR, "upload closed".into()))?;
             let fs = c.filesystem();
-            let call = tokio::spawn(async move {
+            let call = Call(tokio::spawn(async move {
                 let mut fs = fs;
-                fs.write_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+                fs.write_file(until_finished(rx))
                     .await
                     .map(|r| r.into_inner())
-            });
+            }));
             Sink::Stream { tx, call }
         } else {
             let started = c
@@ -227,9 +253,9 @@ impl<'a> Writer<'a> {
             Sink::Stream { tx, .. } => {
                 for piece in data.chunks(CHUNK) {
                     if tx
-                        .send(pb::WriteFileRequest {
+                        .send(Some(pb::WriteFileRequest {
                             message: Some(pb::write_file_request::Message::Data(piece.to_vec())),
-                        })
+                        }))
                         .await
                         .is_err()
                     {
@@ -267,9 +293,10 @@ impl<'a> Writer<'a> {
 
     pub async fn finish(self) -> Result<Written, FsError> {
         let entry = match self.sink {
-            Sink::Stream { tx, call } => {
-                drop(tx);
-                let resp = call
+            Sink::Stream { tx, mut call } => {
+                // Fails when the call ended early, which says why below.
+                let _ = tx.send(None).await;
+                let resp = (&mut call.0)
                     .await
                     .map_err(|e| FsError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
                     .map_err(|s| FsError::from(&s))?;
@@ -476,8 +503,8 @@ pub struct Part {
 pub struct Multipart<S> {
     body: S,
     buf: BytesMut,
-    /// `\r\n--boundary`
-    delim: Vec<u8>,
+    /// `\r\n--boundary`, searched for in every byte of the body.
+    delim: memmem::Finder<'static>,
     state: MpState,
     eof: bool,
 }
@@ -502,7 +529,7 @@ where
         Self {
             body,
             buf: BytesMut::new(),
-            delim: format!("\r\n--{boundary}").into_bytes(),
+            delim: memmem::Finder::new(&format!("\r\n--{boundary}")).into_owned(),
             state: MpState::Preamble,
             eof: false,
         }
@@ -525,10 +552,6 @@ where
         }
     }
 
-    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-        hay.windows(needle.len()).position(|w| w == needle)
-    }
-
     /// Advances to the next part; `None` after the last one.
     pub async fn next_part(&mut self) -> Result<Option<Part>, String> {
         loop {
@@ -540,12 +563,17 @@ where
                 }
                 MpState::Preamble => {
                     // The first delimiter may lack the leading CRLF.
-                    let first = &self.delim[2..];
-                    if let Some(i) = Self::find(&self.buf, first) {
+                    let first = &self.delim.needle()[2..];
+                    if let Some(i) = memmem::find(&self.buf, first) {
                         let _ = self.buf.split_to(i + first.len());
                         self.state = MpState::Headers;
-                    } else if !self.fill().await? {
-                        return Err("multipart body has no boundary".into());
+                    } else {
+                        // Only its end can be the start of the delimiter.
+                        let seen = self.buf.len().saturating_sub(first.len() - 1);
+                        self.buf.advance(seen);
+                        if !self.fill().await? {
+                            return Err("multipart body has no boundary".into());
+                        }
                     }
                 }
                 MpState::Headers => {
@@ -561,7 +589,7 @@ where
                         return Ok(None);
                     }
                     let end = loop {
-                        if let Some(i) = Self::find(&self.buf, b"\r\n\r\n") {
+                        if let Some(i) = memmem::find(&self.buf, b"\r\n\r\n") {
                             break i;
                         }
                         if self.buf.len() > MAX_PART_HEADERS {
@@ -604,16 +632,16 @@ where
             return Ok(None);
         }
         loop {
-            if let Some(i) = Self::find(&self.buf, &self.delim) {
+            if let Some(i) = self.delim.find(&self.buf) {
                 if i > 0 {
                     return Ok(Some(self.buf.split_to(i).freeze()));
                 }
-                let _ = self.buf.split_to(self.delim.len());
+                let _ = self.buf.split_to(self.delim.needle().len());
                 self.state = MpState::Headers;
                 return Ok(None);
             }
             // Keep a tail that could be the start of the delimiter.
-            let keep = self.delim.len() - 1;
+            let keep = self.delim.needle().len() - 1;
             if self.buf.len() > keep {
                 let n = self.buf.len() - keep;
                 return Ok(Some(self.buf.split_to(n).freeze()));
@@ -644,6 +672,16 @@ mod tests {
             out.push((p.filename, data));
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_boundary_is_not_kept() {
+        let chunk = Bytes::from(vec![b'x'; 64 << 10]);
+        let body =
+            futures_util::stream::iter((0..64).map(|_| Ok::<_, std::io::Error>(chunk.clone())));
+        let mut mp = Multipart::new(body, "XyZ".into());
+        assert!(mp.next_part().await.is_err());
+        assert!(mp.buf.len() < 16, "{} bytes kept", mp.buf.len());
     }
 
     #[tokio::test]

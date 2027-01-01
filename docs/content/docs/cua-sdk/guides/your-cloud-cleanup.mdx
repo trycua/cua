@@ -8,12 +8,14 @@ Details for [Use your own cloud](/cua-sdk/guides/your-cloud) and
 
 ## The automatic sweep
 
-While the Cua daemon runs, it does a sweep
-with `--delete` (not `--all`) every 15 minutes, starting a minute after it
-starts, in every connected cloud. It deletes only expired sandboxes and
-resources whose sandbox is gone, never a sandbox that is still within its
-time limit. One cloud that cannot be reached does not stop the others. It
-logs one line when it deletes something and nothing otherwise. Set
+While the Cua daemon runs, it sweeps every connected cloud every 15 minutes,
+starting a minute after it starts. It deletes only expired sandboxes and what
+a failed create left, never a sandbox that is still within its time limit.
+If it finds a machine Cua made that has not expired and that no sandbox refers
+to, it leaves it running and names it in the log. `cua cloud sweep` lists such
+machines and `cua cloud sweep --delete` deletes them. One cloud that cannot be
+reached does not stop the others. It logs one line when it deletes or finds
+something and nothing otherwise. Set
 `CUA_CLOUD_SWEEP_SECS` to change the interval in seconds, or to `0` to turn
 it off (then run `cua cloud sweep --delete` yourself).
 

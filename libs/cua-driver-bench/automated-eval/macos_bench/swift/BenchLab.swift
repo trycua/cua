@@ -1514,6 +1514,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate {
         case "irbanner": controller = IRBannerController(rec: rec, seed: opts.seed)
         case "irunsaved": controller = IRUnsavedController(rec: rec, seed: opts.seed)
         case "irconsent": controller = IRConsentController(rec: rec, seed: opts.seed)
+        case "menubutton": controller = MenuButtonController(rec: rec)
         default: controller = ClipboardController(rec: rec)
         }
 
@@ -1550,7 +1551,7 @@ enum BenchLabMain {
         let valid = [
             "forms", "table", "canvas", "canvasclick", "hover", "clipboard",
             "canvasmenu", "tablesel", "richtext", "settings", "listdrag", "tooltip",
-            "irmodal", "irbanner", "irunsaved", "irconsent",
+            "irmodal", "irbanner", "irunsaved", "irconsent", "menubutton",
         ]
         guard let opts = Options.parse(CommandLine.arguments) else {
             FileHandle.standardError.write(Data("BenchLab: bad --seed\n".utf8))
@@ -1565,7 +1566,7 @@ enum BenchLabMain {
         guard valid.contains(opts.mode), opts.statePath != nil, opts.eventsPath != nil else {
             FileHandle.standardError.write(
                 Data(
-                    "usage: BenchLab --mode forms|table|canvas|canvasclick|hover|clipboard|canvasmenu|tablesel|richtext|settings|listdrag|tooltip|irmodal|irbanner|irunsaved|irconsent --seed N --state PATH --events PATH\n"
+                    "usage: BenchLab --mode forms|table|canvas|canvasclick|hover|clipboard|canvasmenu|tablesel|richtext|settings|listdrag|tooltip|irmodal|irbanner|irunsaved|irconsent|menubutton --seed N --state PATH --events PATH\n"
                         .utf8))
             exit(2)
         }

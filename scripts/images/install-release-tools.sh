@@ -25,8 +25,11 @@ if [ "$PUSH_ONLY" = 0 ]; then
     fw=ovmf; [ "$arch" = arm64 ] && fw=qemu-efi-aarch64
     pkgs+=(qemu-utils qemu-system-x86 qemu-system-arm "$fw" genisoimage virtiofsd skopeo)
 fi
-sudo apt-get update -qq
-sudo apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+# Keep apt-get noninteractive and stop needrestart from restarting host
+# services (such as systemd-manager or docker.service) on Ubuntu 24.04 runners.
+apt_env=(DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1)
+sudo env "${apt_env[@]}" apt-get update -qq
+sudo env "${apt_env[@]}" apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
 # oras needs Go 1.25 or later and the runner's default `go` is older, so `go install` would
 # download a newer toolchain through proxy.golang.org. That 404s for hours after each Go patch
 # release (go1.26.11 on 10 Nov 2026 failed every image release job). The hosted image already
@@ -38,7 +41,7 @@ if [ -n "$cached_go" ] && [ -x "$cached_go/go" ]; then
 fi
 go version
 gobin="$(go env GOPATH)/bin"
-command -v crane >/dev/null || go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+"$HERE/install-crane.sh" "$gobin"
 command -v oras >/dev/null || go install oras.land/oras/cmd/oras@v1.3.0
 [ -n "${GITHUB_PATH:-}" ] && echo "$gobin" >>"$GITHUB_PATH"
 export PATH="$gobin:$PATH"

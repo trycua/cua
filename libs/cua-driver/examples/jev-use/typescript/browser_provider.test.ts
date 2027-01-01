@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { BACKENDS, browserDecisionRequest, isBrowserProvider } from './browser_provider.js';
+import { browserDecisionRequest, isBrowserProvider } from './browser_provider.js';
 import type { BrowserSnapshot } from './core.js';
 import { FixtureFormTask, fixtureSources } from './tasks.js';
 
@@ -12,9 +12,9 @@ function fixture(captureId?: string) {
     target_id: 'target',
     tab_id: 'tab',
     ...(captureId ? { capture_id: captureId } : {}),
-    refs: [
-      { role: 'textbox', name: 'verification value', ref: 'p1:0', value: '' },
-      { role: 'button', name: 'Submit', ref: 'p1:1' },
+    controls: [
+      { role: 'textbox', name: 'verification value', objectId: 'p1:0', value: '' },
+      { role: 'button', name: 'Submit', objectId: 'p1:1' },
     ],
   };
   const task = new FixtureFormTask(TOKEN);
@@ -37,7 +37,7 @@ test('browser request is bounded and carries no action arguments or secret', () 
     { selected_id: 'reobserve', outcome: task.historyEntry(1, 'reobserve').outcome },
   ]);
   const wire = JSON.stringify(request);
-  for (const forbidden of [TOKEN, 'arguments', 'browser_type', 'p1:0']) {
+  for (const forbidden of [TOKEN, 'arguments', 'browser_cdp', 'p1:0']) {
     assert.equal(wire.includes(forbidden), false, forbidden);
   }
 });
@@ -50,8 +50,7 @@ test('browser request falls back to the browser tab for its capture ID', () => {
   );
 });
 
-test('each browser provider names its backend', () => {
-  assert.deepEqual(BACKENDS, { mock: 'mock', live: 'typesafe', s1: 's1' });
+test('only known browser providers are accepted', () => {
   assert.equal(isBrowserProvider('s1'), true);
   assert.equal(isBrowserProvider('typesafe'), false);
   assert.equal(isBrowserProvider('toString'), false);

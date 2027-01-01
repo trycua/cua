@@ -59,6 +59,8 @@ pub enum Reason {
     NotYetValid,
     /// A required claim (`exp`, `iss`, `aud`, `sub`) is missing.
     MissingClaim,
+    /// A token from before its account was erased, or used while it is.
+    AccountErased,
     /// A machine token the directory does not know (revoked, rotated,
     /// unregistered).
     UnknownMachineToken,
@@ -84,7 +86,7 @@ pub enum Reason {
 
 impl Reason {
     /// Every reason, in [`Self::index`] order.
-    pub const ALL: [Reason; 20] = [
+    pub const ALL: [Reason; 22] = [
         Self::MissingToken,
         Self::Malformed,
         Self::UnsupportedAlgorithm,
@@ -93,9 +95,11 @@ impl Reason {
         Self::BadSignature,
         Self::WrongIssuer,
         Self::WrongAudience,
+        Self::UnauthorizedParty,
         Self::Expired,
         Self::NotYetValid,
         Self::MissingClaim,
+        Self::AccountErased,
         Self::UnknownMachineToken,
         Self::InvalidRelayToken,
         Self::InvalidAdminToken,
@@ -126,6 +130,7 @@ impl Reason {
             Self::Expired => "expired",
             Self::NotYetValid => "not_yet_valid",
             Self::MissingClaim => "missing_claim",
+            Self::AccountErased => "account_erased",
             Self::UnknownMachineToken => "unknown_machine_token",
             Self::InvalidRelayToken => "invalid_relay_token",
             Self::InvalidAdminToken => "invalid_admin_token",
@@ -409,6 +414,8 @@ mod tests {
         for (i, r) in Route::ALL.iter().enumerate() {
             assert_eq!(r.index(), i);
         }
+        // Not listed, it would count as the first reason.
+        assert_ne!(Reason::UnauthorizedParty.index(), 0);
     }
 
     #[test]

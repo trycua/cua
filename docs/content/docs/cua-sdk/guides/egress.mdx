@@ -80,9 +80,15 @@ and Windows. There:
   `custom:none` or `none` only allowed names are answered at all, so a Space
   can't carry data out in its DNS questions;
 - an allowed name's answers stay reachable for as long as they live (60 s to
-  5 min), even under `custom:none`; the always-blocked list and your own
-  denies still win, and an answer in a blocked range (a name pointing at
-  `127.0.0.1` or `10.0.0.1`) is removed before the Space sees it.
+  5 min), even under `custom:none`; the always-blocked list, private and
+  reserved ranges and your own denies still win, and an answer in a blocked
+  range (a name pointing at `127.0.0.1` or `10.0.0.1`) is removed before the
+  Space sees it.
+
+The gateway keeps at most 2048 TCP connections and UDP flows open for one VM.
+At that limit a UDP flow that has been idle for 10 seconds makes room for a new
+one; when none is idle, the new connection is refused and `cua network log`
+shows it as `platform:flow-limit`.
 
 On containers, Firecracker and QEMU on Linux, the host's firewall judges
 addresses only: a Space with a name rule is refused there, never started

@@ -222,7 +222,7 @@ describe("a new computer the account wants proof for", () => {
   it("a code that joined answers it, so it no longer shows", async () => {
     const { adapter } = host(refused);
     const store = new ThisMachineStore(adapter, unavailableCore("test"), async () => {});
-    await store.run("stop-sharing");
+    await expect(store.run("stop-sharing")).rejects.toThrow(/enter a code from a computer you already added/);
     expect(store.get().error?.kind).toBe("needsProof");
     expect(store.get().error?.refusalCode).toBe("new_computer_needs_proof");
     store.joinedWithCode();

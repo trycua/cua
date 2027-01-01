@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "libs/typescript/cursor-motion/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/fixtures/**"
       - ".github/workflows/ci-ts-cursor-motion.yml"
       - ".github/workflows/ts-reusable-build.yml"
 
@@ -31,14 +30,15 @@ jobs:
   test:
     # Golden trajectories shared with the Rust crate, plus the API tests.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Use Node.js 24.x
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.x"
       - name: Setup pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           package_json_file: libs/typescript/cursor-motion/package.json
       - name: Install dependencies

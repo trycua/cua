@@ -397,13 +397,16 @@ async fn host_router_terminates_tls_and_enforces_traffic_tokens() {
     // The stand-in for the guest's port 8080.
     let guest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let guest_addr = guest.local_addr().unwrap().to_string();
+    let (seen, mut heads) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let (mut s, _) = guest.accept().await.unwrap();
+            let seen = seen.clone();
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let _ = seen.send(String::from_utf8_lossy(&buf[..n]).into_owned());
                 let _ = s
                     .write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nguest",
@@ -432,12 +435,18 @@ async fn host_router_terminates_tls_and_enforces_traffic_tokens() {
             .unwrap();
         let mut req = client.get(format!("https://{host}:{port}/"));
         if let Some(t) = token {
-            req = req.header("e2b-traffic-access-token", t);
+            req = req
+                .header("e2b-traffic-access-token", t)
+                .header("x-api-key", &g.gw.api_key);
         }
         let r = req.send().await.unwrap();
         assert_eq!(r.status(), want);
         if want == 200 {
             assert_eq!(r.text().await.unwrap(), "guest");
+            let head = heads.recv().await.unwrap();
+            assert!(head.starts_with("GET / HTTP/1.1"), "{head}");
+            assert!(!head.contains(&g.gw.api_key), "{head}");
+            assert!(!head.contains("traffic-access-token"), "{head}");
         }
     }
 }
@@ -1185,4 +1194,64 @@ async fn native_file_calls_give_what_they_make_to_the_user() {
     // created was looked up as root.
     assert_eq!(st.observed.run_as_of("MakeDir", "/tmp/moved"), ["root"]);
     assert_eq!(st.observed.run_as_of("Stat", "/tmp/new"), ["root"]);
+}
+
+/// What a template's `RUN` prints is read in chunks that end anywhere, also
+/// inside a character; the build log the SDK shows has the text as printed.
+#[tokio::test]
+async fn a_template_build_log_keeps_characters_split_between_chunks() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::Duration;
+    let g = start(&[]).await;
+    let send = |r: reqwest::RequestBuilder| async {
+        let r = r.header("x-api-key", &g.gw.api_key).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        r.json::<Value>().await.unwrap_or_default()
+    };
+    let made = send(
+        g.http
+            .post(format!("{}/v3/templates", g.base))
+            .json(&json!({"name": "unicode"})),
+    )
+    .await;
+    let (tid, bid) = (
+        made["templateID"].as_str().unwrap(),
+        made["buildID"].as_str().unwrap(),
+    );
+    // The first step gives this test time to set how the Space prints.
+    let body = json!({"steps": [
+        {"type": "RUN", "args": ["sleep 1000"]},
+        {"type": "RUN", "args": ["echo caf\u{e9} \u{65e5}\u{672c} \u{1f600}"]},
+    ]});
+    let build = format!("{}/v2/templates/{tid}/builds/{bid}", g.base);
+    send(g.http.post(&build).json(&body)).await;
+    let name = format!("e2b-tb-{}", &bid[..8]);
+    let status = format!("{}/templates/{tid}/builds/{bid}/status", g.base);
+    let done = async {
+        let state = loop {
+            if let Some(s) = g.mock.state(&name).await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        state.output_chunk.store(1, SeqCst);
+        loop {
+            let s = send(g.http.get(&status)).await;
+            if s["status"] == "ready" || s["status"] == "error" {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let s = tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .expect("the build ended");
+    assert_eq!(s["status"], "ready", "{s}");
+    let logs = s["logEntries"].as_array().unwrap();
+    let printed: Vec<&str> = logs
+        .iter()
+        .filter_map(|l| l["message"].as_str()?.split_once("[stdout]: "))
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(printed, ["caf\u{e9} \u{65e5}\u{672c} \u{1f600}"]);
 }

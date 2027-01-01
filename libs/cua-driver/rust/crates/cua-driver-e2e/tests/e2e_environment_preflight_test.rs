@@ -405,7 +405,7 @@ fn run_preflight() {
                 serde_json::json!({
                     "pid": pid,
                     "window_id": window_id,
-                    "capture_mode": "ax"
+
                 }),
             );
             if preflight_state_ready(&state, fixture.ax_marker) {

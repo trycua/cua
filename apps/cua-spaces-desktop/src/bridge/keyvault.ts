@@ -9,6 +9,7 @@
 import type { Native } from "../native/load";
 import type { KeyvaultOverview, KvCommand } from "../native/generated/index";
 import type { AppModel } from "../model/app-model";
+import type { CredentialResult, KvResult } from "../model/keyvault";
 import { object, string, strings } from "./args";
 import type { BridgeContext } from "./context";
 import { Failure, type BridgeArgs, type Caller, type Handlers } from "./host";
@@ -57,11 +58,9 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
     if (platform !== "darwin") ui.activate();
   };
 
-  const failure = (fallback: string) => Failure.failed(kv.error ?? fallback);
-
-  /** The Keyvault after an action, or the action's error. */
-  const result = () => {
-    if (kv.error) throw Failure.failed(kv.error);
+  /** The Keyvault after an action, or that action's own error (never one of another action that ran beside it). */
+  const result = (done: { error: string | null }) => {
+    if (done.error) throw Failure.failed(done.error);
     return keyvaultState(model);
   };
 
@@ -77,22 +76,21 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
    * native alert, then the same unlock command the SwiftUI list sends; the
    * daemon asks for presence once for the batch.
    */
-  const unlockItems = async (ids: string[], name: string | undefined, caller: Caller) => {
+  const unlockItems = async (ids: string[], name: string | undefined, caller: Caller): Promise<KvResult> => {
     if (ids.length === 0) throw Failure.badArgs("ids: non-empty");
     const prompt = kv.unlockPrompt(ids.length, name);
     if (!prompt) {
       foreground();
-      await kv.run(kv.unlockCommand(ids));
-      return;
+      return kv.run(kv.unlockCommand(ids));
     }
     const answer = (await ui.askUnlock?.(caller.window, prompt)) ?? "deny";
     if (answer === "deny") throw new Failure("cancelled", "Unlock cancelled");
     foreground();
-    await kv.answerUnlock(ids, answer);
+    return kv.answerUnlock(ids, answer);
   };
 
   /** Delete: the core's confirmation (it says when copies in Spaces are wiped too) as a native alert, then the same delete the SwiftUI list sends. Declined: `cancelled`, nothing changes. */
-  const deleteItems = async (ids: string[], caller: Caller) => {
+  const deleteItems = async (ids: string[], caller: Caller): Promise<KvResult> => {
     if (ids.length === 0) throw Failure.badArgs("ids: non-empty");
     kv.requestDelete(ids);
     const pending = kv.deleteConfirm;
@@ -102,7 +100,7 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
     const confirmed = (await ui.askDelete?.(caller.window, pending.confirm)) ?? false;
     if (!confirmed) throw new Failure("cancelled", "Delete cancelled");
     kv.deleteConfirm = pending;
-    await kv.confirmDelete();
+    return kv.confirmDelete();
   };
 
   /** The commands an Access row sends: revoke a grant, remove a rule, wipe a Space's copies. */
@@ -120,15 +118,16 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
   };
 
   /** Sets up or unlocks the way the form offers; a passphrase is asked for in this app's own form, and `cancelled` says the user closed it. */
-  const credential = async (caller: Caller, cancelled: string): Promise<void> => {
+  const credential = async (caller: Caller, cancelled: string): Promise<CredentialResult> => {
     let asked = true;
     foreground();
-    await kv.submitCredential(async (form) => {
+    const done = await kv.submitCredential(async (form) => {
       const answer = (await ui.askPassphrase?.(caller.window, form)) ?? null;
       asked = answer !== null;
       return answer;
     });
     if (!asked) throw new Failure("cancelled", cancelled);
+    return done;
   };
 
   /**
@@ -136,13 +135,13 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
    * daemon's presence prompt; a passphrase vault asks in this app's form (a
    * passphrase never crosses the bridge).
    */
-  const unlockVault = async (caller: Caller) => {
+  const unlockVault = async (caller: Caller): Promise<CredentialResult> => {
     const form = kv.page.form;
-    if (!form) return;
+    if (!form) return { recoveryKey: null, error: null };
     if (form.method !== native.KvMethod.TouchId && !ui.askPassphrase) {
       throw new Failure("native_only", "Enter the passphrase in the Cua Spaces window");
     }
-    await credential(caller, "Unlock cancelled");
+    return credential(caller, "Unlock cancelled");
   };
 
   /** "Set up Keyvault" on the web page: the core's setup form. Answers the recovery key to show once. */
@@ -152,10 +151,9 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
     if (form.method !== native.KvMethod.TouchId && !ui.askPassphrase) {
       throw new Failure("native_only", "Choose a passphrase in the Cua Spaces window");
     }
-    kv.recoveryKey = null;
-    await credential(caller, "Set up cancelled");
-    if (kv.error) throw Failure.failed(kv.error);
-    return kv.recoveryKey;
+    const done = await credential(caller, "Set up cancelled");
+    if (done.error) throw Failure.failed(done.error);
+    return done.recoveryKey;
   };
 
   return {
@@ -166,23 +164,19 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
       return keyvaultState(model);
     },
     "keyvault.lock": async (args) => {
-      await kv.lock(strings(args, "ids"));
-      return result();
+      return result(await kv.lock(strings(args, "ids")));
     },
     "keyvault.unlock": async (args, caller) => {
-      await unlockItems(strings(args, "ids"), typeof args.name === "string" ? args.name : undefined, caller);
-      return result();
+      return result(await unlockItems(strings(args, "ids"), typeof args.name === "string" ? args.name : undefined, caller));
     },
     "keyvault.unlockVault": async (_args, caller) => {
-      await unlockVault(caller);
-      return result();
+      return result(await unlockVault(caller));
     },
     "keyvault.setup": async (_args, caller) => ({ recoveryKey: await setUpVault(caller) }),
     "keyvault.setDisabled": async (args) => {
       if (typeof args.disabled !== "boolean") throw Failure.badArgs("disabled: boolean");
       foreground();
-      await kv.setDisabled(args.disabled);
-      return result();
+      return result(await kv.setDisabled(args.disabled));
     },
     // The daemon asks for presence; the page sends the item ids the user
     // ticked (null: all, as asked).
@@ -190,34 +184,31 @@ export function keyvaultMethods({ model, ui, platform }: BridgeContext): Handler
       const requestId = pendingRequest(args);
       const items = args.items === undefined || args.items === null ? null : strings(args, "items");
       foreground();
-      const outcome = await kv.run(new native.KvCommand.Approve({ requestId, items: items ?? undefined }));
-      if (outcome?.tag !== native.KvOutcome_Tags.Granted) throw failure("Approve did not complete");
+      const { outcome, error } = await kv.run(new native.KvCommand.Approve({ requestId, items: items ?? undefined }));
+      if (outcome?.tag !== native.KvOutcome_Tags.Granted) throw Failure.failed(error ?? "Approve did not complete");
       return encode(outcome.inner.grant);
     },
     "keyvault.deny": async (args) => {
-      await kv.deny(pendingRequest(args));
-      if (kv.error) throw Failure.failed(kv.error);
+      const { error } = await kv.deny(pendingRequest(args));
+      if (error) throw Failure.failed(error);
       return null;
     },
     "keyvault.revokeGrant": async (args) => {
-      const outcome = await kv.run(new native.KvCommand.RevokeGrant({ id: string(args, "id") }));
-      if (outcome?.tag !== native.KvOutcome_Tags.Revoked) throw failure("Revoke did not complete");
+      const { outcome, error } = await kv.run(new native.KvCommand.RevokeGrant({ id: string(args, "id") }));
+      if (outcome?.tag !== native.KvOutcome_Tags.Revoked) throw Failure.failed(error ?? "Revoke did not complete");
       return outcome.inner.count;
     },
     // The names, behind the daemon's presence check (the list's "Show Items").
     "keyvault.showItems": async () => {
       foreground();
-      await kv.showItems();
-      return result();
+      return result(await kv.showItems());
     },
     "keyvault.delete": async (args, caller) => {
-      await deleteItems(strings(args, "ids"), caller);
-      return result();
+      return result(await deleteItems(strings(args, "ids"), caller));
     },
     // An Access row's own command; nothing else runs from the page.
     "keyvault.run": async (args) => {
-      await kv.run(accessCommand(object(args, "command")));
-      return result();
+      return result(await kv.run(accessCommand(object(args, "command"))));
     },
     "keyvault.dismiss": (args) => {
       kv.dismiss(strings(args, "imports"));

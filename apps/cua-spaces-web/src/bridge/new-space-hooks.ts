@@ -75,6 +75,8 @@ export interface NewSpaceWizardHook {
   env: WizardEnv;
   /** macOS VMs running on this machine, when the host says (Apple's limit). */
   macosVmsRunning: number | null;
+  /** Why reading your other computers failed or timed out, when it did. */
+  hostsError: string | null;
   /** The core's view, while open. */
   view: WizardView | null;
   /** The address form's text, while open. */
@@ -101,6 +103,10 @@ export interface NewSpaceWizardHook {
 /** The Settings, Runtimes row a New Space runtime switch changes. */
 export const RUNTIME_SWITCH_ROW: Record<string, string> = { "runtime.lume": "runtime:vm", "runtime.linux": "runtime:container" };
 
+/** Bumped whenever New Space opens or closes, and "Connect a cloud" too: an answer for the one before leaves the one shown alone. */
+let wizardShown = 0;
+let cloudShown = 0;
+
 /** New Space: the core's wizard over the bridge's data. */
 export function useNewSpaceWizard(): NewSpaceWizardHook {
   const ctx = useContext(BridgeContext)!;
@@ -116,10 +122,12 @@ export function useNewSpaceWizard(): NewSpaceWizardHook {
     pinned: s.pinnedEnv !== null,
     env,
     macosVmsRunning: s.options?.macosVmsRunning ?? null,
+    hostsError: s.options?.hostsError ?? null,
     view,
     address: (s.state?.address as { url: string; token: string; name: string } | undefined) ?? { url: "", token: "", name: "" },
     show(on, os) {
       if (!offered) return;
+      wizardShown++;
       const local = os ? { ...env, defaultLocation: "local" as const } : env;
       let state = wizardInitial(core, local);
       if (os) state = wizardReduce(core, state, { type: "choose-os", os }, local);
@@ -128,11 +136,15 @@ export function useNewSpaceWizard(): NewSpaceWizardHook {
     },
     showAddress() {
       if (!offered) return;
+      wizardShown++;
       const state = wizardReduce(core, wizardInitial(core, env), { type: "show-address" }, env);
       update((x) => ({ ...x, open: true, pinnedEnv: null, state, placeOn: null }));
       void ctx.ready.then(loadHostData);
     },
-    close: () => update((x) => ({ ...x, open: false, state: null, pinnedEnv: null, placeOn: null })),
+    close() {
+      wizardShown++;
+      update((x) => ({ ...x, open: false, state: null, pinnedEnv: null, placeOn: null }));
+    },
     send,
     create() {
       if (!view) return null;
@@ -151,13 +163,14 @@ export function useNewSpaceWizard(): NewSpaceWizardHook {
     async submitAddress() {
       const call = view?.address.submit;
       if (!call || !ctx.adapter) return;
+      const mine = wizardShown;
       send({ type: "submit-address" });
       try {
         await ctx.adapter.call("spaces.add", { url: call.url, token: call.token, name: call.name });
-        update((x) => ({ ...x, open: false, state: null, pinnedEnv: null }));
+        if (mine === wizardShown) update((x) => ({ ...x, open: false, state: null, pinnedEnv: null }));
         await refresh();
       } catch (e) {
-        send({ type: "address-failed", error: e instanceof Error ? e.message : String(e) });
+        if (mine === wizardShown) send({ type: "address-failed", error: e instanceof Error ? e.message : String(e) });
       }
     },
     async applyRuntimeSwitch(change) {
@@ -314,6 +327,7 @@ export function useConnectCloud(): ConnectCloudHook {
     setTokenState("");
   };
   const close = () => {
+    cloudShown++;
     dropToken();
     update((x) => ({ ...x, connect: { ...CLOSED_NEW_SPACE.connect } }));
   };
@@ -329,6 +343,7 @@ export function useConnectCloud(): ConnectCloudHook {
     openPage,
     show(cloud, options) {
       if (!ready) return;
+      const mine = ++cloudShown;
       dropToken();
       const limits = options?.limits === true;
       const first = cloudSheetInitial(core, input, cloud ?? null, limits);
@@ -337,7 +352,8 @@ export function useConnectCloud(): ConnectCloudHook {
       // before the clouds were read here, it fills in once they are, unless the person changed something.
       void ctx.ready.then(loadHostData).then(() => {
         const now = read();
-        if (!cloud || !now.connect.open || now.connect.pinnedInput || JSON.stringify(now.connect.state) !== JSON.stringify(first)) return;
+        if (mine !== cloudShown || !cloud || !now.connect.open || now.connect.pinnedInput || JSON.stringify(now.connect.state) !== JSON.stringify(first))
+          return;
         const state = cloudSheetInitial(core, cloudSheetInput(core, now.clouds), cloud, limits);
         update((x) => ({ ...x, connect: { ...x.connect, state } }));
       });
@@ -350,26 +366,31 @@ export function useConnectCloud(): ConnectCloudHook {
       if (!state) return;
       const request = cloudSheetView(core, input, state).request;
       if (!request || !ctx.adapter) return;
+      const mine = cloudShown;
+      const shown = () => mine === cloudShown;
       try {
         const r = await ctx.adapter.call("clouds.connect", { target: withToken(request, tokenRef.current), makeDefault: false });
         const status = r.status ?? (r.connected ? "connected" : "failed");
-        if (status === "connected" || status === "waiting-for-approval") dropToken();
-        reduce({
-          type: "answered",
-          status,
-          open: r.next?.open ?? "",
-          paste: r.next?.paste ?? "",
-          why: r.next?.why ?? "",
-          failedCheck: failedCheck(r),
-        });
-        // AWS opens its console where the trust is made: once, when the sheet gets there.
-        if (status === "needs-trust" && r.next?.open && !request.check) openPage(r.next.open);
+        if (shown()) {
+          if (status === "connected" || status === "waiting-for-approval") dropToken();
+          reduce({
+            type: "answered",
+            status,
+            open: r.next?.open ?? "",
+            paste: r.next?.paste ?? "",
+            why: r.next?.why ?? "",
+            failedCheck: failedCheck(r),
+          });
+          // AWS opens its console where the trust is made: once, when the sheet gets there.
+          if (status === "needs-trust" && r.next?.open && !request.check) openPage(r.next.open);
+        }
         if (status === "connected" || status === "waiting-for-approval") {
           const store = await ctx.ready;
           await Promise.all([loadHostData(store), refreshSettings(), store.refresh("machines")]);
-          close();
+          if (shown()) close();
         }
       } catch (e) {
+        if (!shown()) return;
         dropToken();
         reduce({ type: "failed", error: isUnsupported(e) ? "This app can't connect a cloud yet." : e instanceof Error ? e.message : String(e) });
       }

@@ -151,7 +151,7 @@ pub struct ProviderImage {
 }
 
 /// What the core asks a provider to create.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProviderCreate {
     /// Sandbox name (unique per provider account for named sandboxes;
     /// `cua-eph-<hex>` for ephemeral ones).
@@ -194,8 +194,52 @@ pub struct ProviderCreate {
     pub protect: bool,
 }
 
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for ProviderCreate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            image,
+            cpus,
+            memory_mb,
+            env,
+            command,
+            ports,
+            ttl,
+            labels,
+            registry_credentials,
+            timeout,
+            runtime,
+            gpu,
+            egress,
+            no_network,
+            protect,
+        } = self;
+        f.debug_struct("ProviderCreate")
+            .field("name", name)
+            .field("image", image)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("env", &env.keys().collect::<Vec<_>>())
+            .field("command", command)
+            .field("ports", ports)
+            .field("ttl", ttl)
+            .field("labels", labels)
+            .field("registry_credentials", registry_credentials)
+            .field("timeout", timeout)
+            .field("runtime", runtime)
+            .field("gpu", gpu)
+            .field("egress", egress)
+            .field("no_network", no_network)
+            .field("protect", protect)
+            .finish()
+    }
+}
+
 /// A sandbox on a provider.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderInstance {
     /// The provider's id.
     pub id: String,
@@ -209,6 +253,32 @@ pub struct ProviderInstance {
     /// Provider internals for `provider_details`. Keys starting with `_`
     /// are private state (access tokens) the core never shows.
     pub details: BTreeMap<String, String>,
+}
+
+/// Hand-written so that the provider's private state (access tokens) never
+/// reaches a log or an error text.
+impl std::fmt::Debug for ProviderInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            id,
+            name,
+            status,
+            endpoints,
+            details,
+        } = self;
+        let shown: BTreeMap<_, _> = details
+            .iter()
+            .map(|(k, v)| (k, if k.starts_with('_') { "<redacted>" } else { v }))
+            .collect();
+        f.debug_struct("ProviderInstance")
+            .field("id", id)
+            .field("name", name)
+            .field("status", status)
+            .field("endpoints", endpoints)
+            .field("details", &shown)
+            .finish()
+    }
 }
 
 impl ProviderInstance {
@@ -366,5 +436,50 @@ pub fn not_built(word: &str) -> Error {
              the cua CLI or SDK with `--features contrib`; `cua auth provider ls` lists the \
              providers this cua implements)"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_and_instances_are_shown_without_their_secrets() {
+        let spec = ProviderCreate {
+            name: "a".into(),
+            image: ProviderImage {
+                reference: "img".into(),
+                pinned_ref: "img".into(),
+                digest: String::new(),
+                kind: RunKind::Container,
+                arch: "amd64".into(),
+                spacesd: None,
+            },
+            cpus: 1,
+            memory_mb: 1,
+            env: [("CUA_ENV_TOKEN".to_string(), "s3cret".to_string())].into(),
+            command: None,
+            ports: vec![],
+            ttl: None,
+            labels: BTreeMap::new(),
+            registry_credentials: None,
+            timeout: Duration::from_secs(1),
+            runtime: crate::placement::Runtime::Auto,
+            gpu: None,
+            egress: Default::default(),
+            no_network: false,
+            protect: false,
+        };
+        let shown = format!("{spec:?}");
+        assert!(shown.contains("CUA_ENV_TOKEN"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+
+        let mut i = ProviderInstance::new("i-1", "a", Status::Running);
+        i.details.insert("region".into(), "eu".into());
+        i.details.insert("_access_token".into(), "s3cret".into());
+        let shown = format!("{i:?}");
+        assert!(shown.contains("eu"), "{shown}");
+        assert!(shown.contains("_access_token"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
     }
 }

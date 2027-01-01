@@ -18,6 +18,7 @@ import { useBridge, useMachines, type ThreadItem } from "@/bridge";
 import { toastError } from "@/components/ui/toast";
 import type { Roster } from "@/components/space-thread/roster";
 
+import { useStorageAccount } from "../account-storage";
 import { allowListAll, allowMachine, grantsFor, homeGrantsArg } from "./grants";
 import { isHomeSpaceId } from "./home-space";
 import { abilityOfAction } from "./prompt";
@@ -57,6 +58,8 @@ export function useAbilityAnswer(
   const { data } = useBridge();
   const { data: machineRows } = useMachines();
   const machines = useMemo(() => new Map((machineRows ?? []).map((m) => [m.id, m.name] as const)), [machineRows]);
+  // Whose approvals these are: they are read again when the account is known or changes.
+  const account = useStorageAccount();
   const home = isHomeSpaceId(spaceId);
   const asked = useRef(new Set<number>());
 
@@ -92,7 +95,7 @@ export function useAbilityAnswer(
       asked.current.add(found.req.seq);
       void answer(found.req.seq, true).catch(() => asked.current.delete(found.req.seq));
     }
-  }, [items, roster, machines, answer]);
+  }, [items, roster, machines, answer, account]);
 
   return decide;
 }

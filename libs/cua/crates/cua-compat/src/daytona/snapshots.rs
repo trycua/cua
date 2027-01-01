@@ -19,7 +19,7 @@ use super::api::{self, FollowQuery, authed, logs_url, owned, rfc3339, stream_log
 use super::{Daytona, SnapshotBuild, SnapshotEntry, backend_error, error, ok_json};
 use crate::backend::CreateExtras;
 use crate::e2b::TemplateTarget;
-use crate::state::now_ms;
+use crate::state::{Claim, now_ms};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -85,6 +85,24 @@ pub(super) async fn find(d: &Daytona, key_id: &str, id: &str) -> Option<Snapshot
         .iter()
         .find(|s| (s.id == id || s.name == id) && s.visible_to(key_id))
         .cloned()
+}
+
+/// The snapshot a client wants to change: its own. One the operator
+/// registered (`templates.json`) is every key's to use and nobody's to change.
+async fn own(d: &Daytona, key_id: &str, id: &str) -> Result<SnapshotEntry, Response<Body>> {
+    let Some(s) = find(d, key_id, id).await else {
+        return Err(error(
+            StatusCode::NOT_FOUND,
+            format!("Snapshot with ID or name {id} not found"),
+        ));
+    };
+    if s.key_id.is_none() {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            format!("Snapshot {} belongs to the gateway's operator", s.name),
+        ));
+    }
+    Ok(s)
 }
 
 async fn update<T>(d: &Daytona, id: &str, f: impl FnOnce(&mut SnapshotEntry) -> T) -> Option<T> {
@@ -165,7 +183,7 @@ async fn list(
     }
     let items: Vec<Value> = all
         .iter()
-        .skip((page - 1) * limit)
+        .skip((page - 1).saturating_mul(limit))
         .take(limit)
         .map(dto)
         .collect();
@@ -328,7 +346,7 @@ async fn prepare(d: Arc<Daytona>, key: crate::auth::KeyEntry, e: SnapshotEntry) 
         if let Some(b) = &e.build {
             update(&d, &e.id, |s| s.state = "building".into()).await;
             log.line(&format!("Building snapshot {}", e.name)).await;
-            let built = super::build::resolve(&d, &b.dockerfile, &b.context_hashes)
+            let built = super::build::resolve(&d, &key.id(), &b.dockerfile, &b.context_hashes)
                 .await
                 .map_err(|m| (m, "build_failed"))?;
             log.line(&format!("Base image {}", built.from)).await;
@@ -352,6 +370,7 @@ async fn prepare(d: Arc<Daytona>, key: crate::auth::KeyEntry, e: SnapshotEntry) 
                 };
                 let extras = CreateExtras {
                     build: built.build.clone(),
+                    build_files: built.stage.clone(),
                     command: built.command.clone(),
                     ..Default::default()
                 };
@@ -405,11 +424,9 @@ async fn remove(
         Ok(k) => k,
         Err(r) => return r,
     };
-    let Some(s) = find(&d, &key.id(), &id).await else {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!("Snapshot with ID or name {id} not found"),
-        );
+    let s = match own(&d, &key.id(), &id).await {
+        Ok(s) => s,
+        Err(r) => return r,
     };
     if let TemplateTarget::Checkpoint(cp) = &s.target
         && let Err(e) = d
@@ -418,6 +435,9 @@ async fn remove(
             .await
     {
         return backend_error(e);
+    }
+    if let TemplateTarget::Checkpoint(cp) = &s.target {
+        d.store.forget_snapshot(cp).await;
     }
     d.snapshots.lock().await.retain(|x| x.id != s.id);
     d.save_snapshots().await;
@@ -432,11 +452,9 @@ async fn set_state(d: &Daytona, headers: &HeaderMap, id: &str, state: &str) -> R
         Ok(k) => k,
         Err(r) => return r,
     };
-    let Some(s) = find(d, &key.id(), id).await else {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!("Snapshot with ID or name {id} not found"),
-        );
+    let s = match own(d, &key.id(), id).await {
+        Ok(s) => s,
+        Err(r) => return r,
     };
     match (s.state.as_str(), state) {
         ("active", "active") => {
@@ -579,6 +597,14 @@ pub(super) async fn sandbox_snapshot(
             ),
         );
     }
+    // The checkpoint has the snapshot's name, one for every key of this
+    // machine: saving to it again would replace the other's.
+    let Some(claim) = d.store.claim_snapshot(name, &kid).await else {
+        return error(
+            StatusCode::CONFLICT,
+            format!("Snapshot name {name} is taken"),
+        );
+    };
     let old = api::state_of(&r);
     d.store
         .update(&r.id, |r| {
@@ -597,6 +623,9 @@ pub(super) async fn sandbox_snapshot(
     let cur = d.store.get(&r.id).await.unwrap_or(r.clone());
     d.announce(&cur, "snapshotting").await;
     if let Err(e) = res {
+        if claim == Claim::New {
+            d.store.forget_snapshot(name).await;
+        }
         return backend_error(e);
     }
     let now = now_ms();

@@ -710,11 +710,11 @@ def run_app(mcp, app, document, directory):
         if app == 'calc':
             steps = [('insert', 'type_text', {'text': 'abc'}),
                      ('commit', 'press_key', {'key': 'Return'}),
-                     ('save', 'hotkey', {'keys': ['ctrl', 's']})]
+                     ('save', 'press_key', {'key': 's', 'modifiers': ['ctrl']})]
         else:
-            steps = [('select', 'hotkey', {'keys': ['ctrl', 'a']}),
+            steps = [('select', 'press_key', {'key': 'a', 'modifiers': ['ctrl']}),
                      ('move', 'press_key', {'key': 'Right'}),
-                     ('save', 'hotkey', {'keys': ['ctrl', 's']})]
+                     ('save', 'press_key', {'key': 's', 'modifiers': ['ctrl']})]
         for stage, tool, arguments in steps:
             input_step(mcp, target, document.name, app, stage, tool, arguments)
         oracle = verify_calc if app == 'calc' else verify_inkscape

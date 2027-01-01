@@ -25,6 +25,9 @@
 #   - uninstall-local.sh removes the Local pieces and only those, and first
 #     takes this Mac off the relay when Local is signed in, as Local and with
 #     nothing of the caller's Stable environment;
+#   - uninstall-local.sh keeps Cua Volume Local's files, history and pending
+#     uploads (~/.cua-local/volume) unless --delete-volume-data is given, and
+#     stops the daemon and unmounts the volume before it removes anything;
 #   - the names in scripts/_local-common.sh are the ones CuaChannel::Local has.
 #
 #   scripts/tests/install-local-test.sh
@@ -268,6 +271,13 @@ write_shim launchctl 'echo "launchctl $*" >> "$SHIM_LOG"'
 # installed: the second log says whether the Local app was still there.
 write_shim tccutil 'echo "tccutil $*" >> "$SHIM_LOG"
 echo "$* app=$([ -d "$HOME/Applications/Cua Spaces Local.app" ] && echo present || echo gone)" >> "$SHIM_LOG.tcc"'
+# mount, umount: the volume is mounted while $SHIM_STATE/mounted exists. A
+# plain umount fails with SHIM_UMOUNT_BUSY=1, a forced one too with =stuck.
+write_shim mount 'if [ "${SHIM_MOUNT_FAIL:-0}" = 1 ]; then exit 1; fi
+[ ! -e "$SHIM_STATE/mounted" ] || echo "127.0.0.1:/ on $(cd "$HOME" && pwd -P)/Cua Volume Local (nfs, nodev, nosuid, mounted by me)"'
+write_shim umount 'echo "umount $* state=$([ -e "$HOME/.cua-local/credentials.json" ] && echo present || echo gone)" >> "$SHIM_LOG"
+case "${SHIM_UMOUNT_BUSY:-0}:$1" in stuck:*) exit 1 ;; 1:-f) ;; 1:*) exit 1 ;; esac
+rm -f "$SHIM_STATE/mounted"'
 write_shim open 'echo "open $*" >> "$SHIM_LOG"'
 write_shim lsregister 'echo "lsregister $*" >> "$SHIM_LOG"'
 # security: a Keychain with one item per service until it is deleted; or the
@@ -574,6 +584,9 @@ if [ -f "$CHANNEL_RS" ]; then
 else
     note "SKIP: no $CHANNEL_RS"
 fi
+VOLUME_RS="$REPO_ROOT/libs/cua/crates/cua-volume/src/lib.rs"
+check "the volume folders the uninstaller keeps are cua-volume's STATE_DIR and LEGACY_STATE_DIR" \
+    '[ "$(. "$SCRIPTS_DIR/_local-common.sh"; printf "%s " "${LOCAL_VOLUME_STATE_NAMES[@]}")" = "$(sed -n "s/^pub const \(LEGACY_\)\{0,1\}STATE_DIR: &str = \"\(.*\)\";/\2/p" "$VOLUME_RS" | tr "\n" " ")" ]'
 
 # --- 1. First install ------------------------------------------------------------------
 
@@ -875,8 +888,8 @@ echo "== the web UI =="
 reset_fixture
 install
 WEB_DIST="$FAKE_REPO/apps/cua-spaces-web/dist"
-check "the web UI is built as the release build does: pnpm install --ignore-workspace --frozen-lockfile, then pnpm build, in apps/cua-spaces-web" \
-    '[ "$(cat "$WEB_LOG")" = "pnpm install --ignore-workspace --frozen-lockfile [in cua-spaces-web] CI=true
+check "the web UI is built as the release build does: pnpm install --frozen-lockfile, then pnpm build, in apps/cua-spaces-web" \
+    '[ "$(cat "$WEB_LOG")" = "pnpm install --frozen-lockfile [in cua-spaces-web] CI=true
 pnpm build [in cua-spaces-web] CI=" ]'
 check "it is built alongside the Rust build" '[ -s "$WEB_LOG" ] && [ -s "$CARGO_LOG" ]'
 check "the build is told where the web UI is, and the installed app has it" \
@@ -887,7 +900,7 @@ reset_fixture
 ALL_BEFORE="$(snap_all)"
 install --skip-web-build
 check "--skip-web-build with no web UI build stops with a clear message, before anything is built" \
-    '[ "$RC" != 0 ] && printf "%s" "$OUT" | grep >/dev/null "The new UI is not in this build" && printf "%s" "$OUT" | grep >/dev/null "pnpm install --ignore-workspace" && [ ! -s "$BUILD_LOG" ] && [ ! -s "$CARGO_LOG" ] && [ ! -s "$WEB_LOG" ]'
+    '[ "$RC" != 0 ] && printf "%s" "$OUT" | grep >/dev/null "The new UI is not in this build" && printf "%s" "$OUT" | grep >/dev/null "pnpm install" && [ ! -s "$BUILD_LOG" ] && [ ! -s "$CARGO_LOG" ] && [ ! -s "$WEB_LOG" ]'
 check "and nothing is installed" '[ ! -e "$LOCAL_APP" ] && [ "$(snap_all)" = "$ALL_BEFORE" ]'
 mkdir -p "$WEB_DIST" && echo "<!doctype html>" > "$WEB_DIST/index.html"
 install --skip-web-build
@@ -1383,6 +1396,13 @@ case "$*" in
             wait
         fi
         exit "${STUB_AGENTS_REMOVE:-0}" ;;
+    # A daemon that stops unmounts the volume (STUB_DAEMON_STOP: ok, none, fail).
+    "daemon stop")
+        case "${STUB_DAEMON_STOP:-ok}" in
+            none) echo "no cua daemon is running"; exit 1 ;;
+            fail) echo "the cua daemon (pid 1) did not exit" >&2; exit 1 ;;
+            *) rm -f "$SHIM_STATE/mounted"; echo stopped ;;
+        esac ;;
 esac
 exit 0
 STUBEOF
@@ -1428,7 +1448,7 @@ STDIN_FILE=/dev/null
 check "every Local permission was reset in one call, for the Local bundle id only, while the app was still installed" \
     '[ "$(cat "$SHIM_LOG.tcc")" = "reset All com.trycua.spaces.macos.local app=present" ] && [ "$(grep -c "^tccutil" "$SHIM_LOG")" = 1 ]'
 check "the plan said the permissions are reset, and the closing line no longer says they are kept" \
-    'printf "%s" "$OUT" | grep >/dev/null "permissions:        reset" && ! printf "%s" "$OUT" | grep >/dev/null "and the permissions macOS granted"'
+    'printf "%s" "$OUT" | grep >/dev/null "permissions:        reset" && ! printf "%s" "$OUT" | grep >/dev/null "Kept: the permissions macOS granted"'
 check "the Local home and its app support folder are gone" '[ ! -e "$FAKE_HOME/.cua-local" ] && [ ! -e "$FAKE_HOME/Library/Application Support/com.trycua.spaces.macos.local" ]'
 check "the Local bundle id's preferences, caches, web view data, cookies and window state are gone" \
     '[ ! -e "$FAKE_HOME/Library/Preferences/com.trycua.spaces.macos.local.plist" ] && [ ! -e "$FAKE_HOME/Library/Caches/com.trycua.spaces.macos.local" ] && [ ! -e "$FAKE_HOME/Library/HTTPStorages/com.trycua.spaces.macos.local" ] && [ ! -e "$FAKE_HOME/Library/WebKit/com.trycua.spaces.macos.local" ] && [ ! -e "$FAKE_HOME/Library/Cookies/com.trycua.spaces.macos.local.binarycookies" ] && [ ! -e "$FAKE_HOME/Library/Saved Application State/com.trycua.spaces.macos.local.savedState" ]'
@@ -1458,7 +1478,7 @@ uninstall --yes --keep-permissions
 check "--keep-permissions removes Local and resets nothing (status $RC)" \
     '[ "$RC" = 0 ] && [ ! -e "$LOCAL_APP" ] && [ ! -s "$SHIM_LOG.tcc" ] && ! grep >/dev/null "^tccutil" "$SHIM_LOG"'
 check "and it says the permissions are kept" \
-    'printf "%s" "$OUT" | grep >/dev/null "permissions:        kept" && printf "%s" "$OUT" | grep >/dev/null "and the permissions macOS granted"'
+    'printf "%s" "$OUT" | grep >/dev/null "permissions:        kept" && printf "%s" "$OUT" | grep >/dev/null "Kept: the permissions macOS granted"'
 reset_fixture
 install
 : > "$SHIM_LOG.tcc"; : > "$STUB_LOG"
@@ -1680,6 +1700,160 @@ STABLE_BEFORE="$(snap_stable)"
 uninstall --yes
 check "a Local home but no app: nothing is asked of any CLI (not Stable's either), and the home is removed (status $RC)" \
     '[ "$RC" = 0 ] && [ ! -e "$FAKE_HOME/.cua-local" ] && ! grep >/dev/null "host remove\|agents remove" "$STUB_LOG" && [ "$(snap_stable)" = "$STABLE_BEFORE" ]'
+
+echo "== uninstall and the volume's files =="
+# The layout cua-volume writes in a cua home (state_dir): the fs store with
+# every version, the journal of writes not uploaded yet, the S3 settings.
+make_volume() {
+    local v="$FAKE_HOME/$1"
+    mkdir -p "$v/data/versions/public" "$v/data/heads/public" "$v/mount/spool" "$v/mount/local" "$v/cache" "$v/replica"
+    echo "$1 v1" > "$v/data/versions/public/note.txt@1"
+    echo "$1 v2" > "$v/data/versions/public/note.txt@2"
+    echo '{"version":2}' > "$v/data/heads/public/note.txt"
+    : > "$v/data/.lock"
+    echo 'not uploaded yet' > "$v/mount/spool/7"
+    echo '{"backend":"s3"}' > "$v/config.json"
+    echo '{"device":"d1"}' > "$v/device.json"
+    echo '{}' > "$v/audit.jsonl"
+    ln -s ../data/heads/public/note.txt "$v/replica/link"
+}
+# A Local that was used: runtime files next to the volume, in both environments.
+volume_local() {
+    used_local
+    local h
+    mkdir -p "$FAKE_HOME/.cua-local/envs/prod" "$FAKE_HOME/Cua Volume Local"
+    for h in "$FAKE_HOME/.cua-local" "$FAKE_HOME/.cua-local/envs/prod"; do
+        mkdir -p "$h/logs" "$h/sandboxes/s1" "$h/run"
+        echo '{}' > "$h/credentials.json"
+        echo '{}' > "$h/daemon.json"
+        : > "$h/daemon.lock"
+        echo log > "$h/logs/daemon.log"
+        echo '{}' > "$h/sandboxes/s1/meta.json"
+        echo hidden > "$h/.hidden"
+    done
+    make_volume .cua-local/volume
+    make_volume .cua-local/envs/prod/volume
+}
+VOLUMES=(.cua-local/volume .cua-local/envs/prod/volume)
+volume_local
+: > "$SHIM_STATE/mounted"
+VOLUME_BEFORE="$(snap "${VOLUMES[@]}")"
+STABLE_BEFORE="$(snap_stable)"
+uninstall --yes
+check "by default every volume file, version and pending upload is byte-identical, in both environments (status $RC)" \
+    '[ "$RC" = 0 ] && [ -f "$FAKE_HOME/.cua-local/volume/mount/spool/7" ] && [ "$(snap "${VOLUMES[@]}")" = "$VOLUME_BEFORE" ]'
+check "and nothing else is left in ~/.cua-local" \
+    '[ "$(cd "$FAKE_HOME/.cua-local" && find . -mindepth 1 -maxdepth 3 -not -path "./volume/*" -not -path "./envs/prod/volume/*" | LC_ALL=C sort | tr "\n" " ")" = "./envs ./envs/prod ./envs/prod/volume ./volume " ]'
+check "the plan and the closing lines name the folders that were kept, and not the volume's folder, which is gone" \
+    'printf "%s" "$OUT" | grep -F >/dev/null "state:              $FAKE_HOME/.cua-local (except the volume'\''s files) and" && printf "%s" "$OUT" | grep >/dev/null "volume:             kept" && printf "%s" "$OUT" | grep -F >/dev/null "Kept: $FAKE_HOME/.cua-local/volume (" && printf "%s" "$OUT" | grep -F >/dev/null "Kept: $FAKE_HOME/.cua-local/envs/prod/volume (" && [ ! -e "$FAKE_HOME/Cua Volume Local" ] && ! printf "%s" "$OUT" | grep -F >/dev/null "Kept: $FAKE_HOME/Cua Volume Local"'
+check "each environment's daemon was stopped, as Local, before its state was removed" \
+    'grep >/dev/null "^cua daemon stop \[CUA_CHANNEL=local\] \[CUA_HOME=\] .*\[CUA_ENV=staging\] creds=present" "$LOCAL_CUA_LOG" && grep >/dev/null "^cua daemon stop .*\[CUA_ENV=prod\] creds=present" "$LOCAL_CUA_LOG"'
+check "the daemon unmounted the volume, so nothing was unmounted under it, and Stable files are byte-identical" \
+    '! grep >/dev/null "^umount" "$SHIM_LOG" && [ "$(snap_stable)" = "$STABLE_BEFORE" ]'
+uninstall --yes
+check "a second uninstall, with no app left, still keeps them (status $RC)" '[ "$RC" = 0 ] && [ "$(snap "${VOLUMES[@]}")" = "$VOLUME_BEFORE" ]'
+install
+check "installing Local again leaves them for the new app (status $RC)" '[ "$RC" = 0 ] && [ "$(snap "${VOLUMES[@]}")" = "$VOLUME_BEFORE" ]'
+uninstall --yes --delete-volume-data
+check "--delete-volume-data deletes them, and ~/.cua-local with them (status $RC)" \
+    '[ "$RC" = 0 ] && [ ! -e "$FAKE_HOME/.cua-local" ] && printf "%s" "$OUT" | grep >/dev/null "DELETED FOR GOOD" && ! printf "%s" "$OUT" | grep -F >/dev/null "(except the volume'\''s files)" && ! printf "%s" "$OUT" | grep >/dev/null "^Kept:"'
+check "--delete-volume-data leaves Stable files byte-identical" '[ "$(snap_stable)" = "$STABLE_BEFORE" ]'
+
+volume_local
+BEFORE_UNINSTALL="$(snap_all)"
+STDIN_FILE="$WORK/answer-n"; echo n > "$STDIN_FILE"
+uninstall --delete-volume-data
+check "--delete-volume-data still asks: n deletes nothing" '[ "$RC" = 0 ] && [ "$(snap_all)" = "$BEFORE_UNINSTALL" ]'
+STDIN_FILE=/dev/null
+
+# The state folder from before cua-volume renamed it, which the daemon moves on
+# its next start; a volume kept on another disk through a link.
+used_local
+make_volume .cua-local/drive
+VOLUME_BEFORE="$(snap .cua-local/drive)"
+uninstall --yes
+check "the volume's old state folder (drive) is kept too" '[ "$RC" = 0 ] && [ "$(snap .cua-local/drive)" = "$VOLUME_BEFORE" ]'
+used_local
+mkdir -p "$WORK/other-disk"; echo mine > "$WORK/other-disk/file"
+ln -s "$WORK/other-disk" "$FAKE_HOME/.cua-local/volume"
+uninstall --yes
+check "a volume folder that is a link is kept as the link it is" '[ "$RC" = 0 ] && [ -L "$FAKE_HOME/.cua-local/volume" ] && [ -f "$WORK/other-disk/file" ]'
+uninstall --yes --delete-volume-data
+check "and --delete-volume-data removes the link without following it" '[ ! -L "$FAKE_HOME/.cua-local/volume" ] && [ -f "$WORK/other-disk/file" ]'
+
+# A daemon that is gone, or cannot be stopped, leaves the mount behind.
+volume_local
+: > "$SHIM_STATE/mounted"
+STUB_DAEMON_STOP=none uninstall --yes
+check "a mount without a daemon is unmounted before the state is removed, and its empty folder goes (status $RC)" \
+    '[ "$RC" = 0 ] && grep -F >/dev/null "umount $FAKE_HOME/Cua Volume Local state=present" "$SHIM_LOG" && [ ! -e "$FAKE_HOME/Cua Volume Local" ] && ! printf "%s" "$OUT" | grep >/dev/null "could not confirm"'
+volume_local
+: > "$SHIM_STATE/mounted"
+STUB_DAEMON_STOP=fail SHIM_UMOUNT_BUSY=1 uninstall --yes
+check "a daemon that does not stop is reported, and a busy mount is then forced (status $RC)" \
+    '[ "$RC" = 0 ] && printf "%s" "$OUT" | grep >/dev/null "could not confirm that Local.s staging daemon stopped" && grep -F >/dev/null "umount -f $FAKE_HOME/Cua Volume Local" "$SHIM_LOG" && [ -f "$FAKE_HOME/.cua-local/volume/data/versions/public/note.txt@1" ]'
+volume_local
+: > "$SHIM_STATE/mounted"
+STUB_DAEMON_STOP=fail SHIM_UMOUNT_BUSY=stuck uninstall --yes --delete-volume-data
+check "while the volume is still mounted its files are kept, even with --delete-volume-data, and it says so (status $RC)" \
+    '[ "$RC" = 0 ] && [ -f "$FAKE_HOME/.cua-local/volume/data/versions/public/note.txt@1" ] && [ ! -e "$FAKE_HOME/.cua-local/credentials.json" ] && printf "%s" "$OUT" | grep >/dev/null "still mounted. Rerun"'
+
+# A stuck mountpoint must never be stat'd by `[` or `test` (including in the
+# closing summary), because stat(2) can hang on a dead NFS server.
+cat > "$WORK/no-stat-mount.sh" <<'EOF'
+unset BASH_ENV
+: > "$NO_STAT_MOUNT_LOADED"
+enable -n [ test
+[() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            "$NO_STAT_MOUNT_PATH"|"$NO_STAT_MOUNT_PATH"/*) printf '[ %s\n' "$*" >> "$NO_STAT_MOUNT_LOG" ;;
+        esac
+    done
+    /bin/[ "$@"
+}
+test() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            "$NO_STAT_MOUNT_PATH"|"$NO_STAT_MOUNT_PATH"/*) printf 'test %s\n' "$*" >> "$NO_STAT_MOUNT_LOG" ;;
+        esac
+    done
+    /bin/test "$@"
+}
+EOF
+volume_local
+: > "$SHIM_STATE/mounted"
+: > "$WORK/mount-stat.log"
+rm -f "$WORK/mount-stat.loaded"
+run env NO_STAT_MOUNT_PATH="$FAKE_HOME/Cua Volume Local" NO_STAT_MOUNT_LOG="$WORK/mount-stat.log" \
+    NO_STAT_MOUNT_LOADED="$WORK/mount-stat.loaded" BASH_ENV="$WORK/no-stat-mount.sh" \
+    STUB_DAEMON_STOP=fail SHIM_UMOUNT_BUSY=stuck "$FAKE_SCRIPTS/uninstall-local.sh" --yes
+check "a stuck mountpoint is not stat'd by the closing summary, and is still reported as kept (status $RC)" \
+    '[ "$RC" = 0 ] && [ -e "$WORK/mount-stat.loaded" ] && [ ! -s "$WORK/mount-stat.log" ] && printf "%s" "$OUT" | grep -F >/dev/null "Kept: $FAKE_HOME/Cua Volume Local"'
+
+# When `mount` itself fails, treat the volume as mounted (fail closed) so
+# --delete-volume-data cannot delete files under an unknown mount state.
+volume_local
+SHIM_MOUNT_FAIL=1 STUB_DAEMON_STOP=none uninstall --yes --delete-volume-data
+check "when mount fails, --delete-volume-data fails closed and keeps the volume's files (status $RC)" \
+    '[ "$RC" = 0 ] && [ -f "$FAKE_HOME/.cua-local/volume/data/versions/public/note.txt@1" ] && [ ! -e "$FAKE_HOME/.cua-local/credentials.json" ] && printf "%s" "$OUT" | grep >/dev/null "still mounted. Rerun"'
+
+# Custom/explicit env directory (~/.cua-local/envs/staging/volume) alongside prod.
+volume_local
+mkdir -p "$FAKE_HOME/.cua-local/envs/staging/logs"
+echo '{}' > "$FAKE_HOME/.cua-local/envs/staging/credentials.json"
+echo log > "$FAKE_HOME/.cua-local/envs/staging/logs/daemon.log"
+make_volume .cua-local/envs/staging/volume
+ALL_ENV_VOLUMES=(.cua-local/volume .cua-local/envs/prod/volume .cua-local/envs/staging/volume)
+ALL_ENV_BEFORE="$(snap "${ALL_ENV_VOLUMES[@]}")"
+uninstall --yes
+check "envs/staging/volume is kept byte-identical alongside prod, while its runtime files are removed (status $RC)" \
+    '[ "$RC" = 0 ] && [ "$(snap "${ALL_ENV_VOLUMES[@]}")" = "$ALL_ENV_BEFORE" ] && [ ! -e "$FAKE_HOME/.cua-local/envs/staging/credentials.json" ] && [ ! -e "$FAKE_HOME/.cua-local/envs/staging/logs" ] && printf "%s" "$OUT" | grep -F >/dev/null "Kept: $FAKE_HOME/.cua-local/envs/staging/volume ("'
+uninstall --yes --delete-volume-data
+check "--delete-volume-data removes envs/staging/volume alongside prod and removes ~/.cua-local (status $RC)" \
+    '[ "$RC" = 0 ] && [ ! -e "$FAKE_HOME/.cua-local" ]'
 
 echo "== install, then uninstall, leaves the HOME as it was =="
 reset_fixture

@@ -9,7 +9,7 @@
 // The owner check is the system's prompt through the app core
 // (`model/presence.ts`: Touch ID, Windows Hello, polkit), with a dialog of
 // the app's own that says so where Windows or Linux has none.
-import { app, BrowserWindow, dialog, nativeImage, Notification, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, nativeImage, Notification, shell } from "electron";
 import * as os from "node:os";
 import type { SystemNote, SystemServices } from "./bridge/system";
 import type { GlobalShortcut } from "./global-shortcut";
@@ -79,5 +79,12 @@ export function makeSystem(o: {
     home: process.env.HOME || os.homedir(),
     globalShortcut: () => o.globalShortcut?.ensure() ?? null,
     setGlobalShortcut: o.globalShortcut ? (accelerator) => o.globalShortcut!.change(accelerator) : undefined,
+    readClipboard: async () => {
+      try {
+        return await clipboard.readText();
+      } catch {
+        return null;
+      }
+    },
   };
 }

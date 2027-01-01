@@ -229,16 +229,16 @@ impl Context {
 pub const DAEMON_ONLY: [&str; 2] = ["thread", "sessions"];
 
 /// Whether `key` is inside a Space's `thread/` or `sessions/` (or is one of
-/// those folders).
+/// those folders), in any spelling a filesystem may resolve to it
+/// ([`path::fold_component`]): on a case-insensitive disk `Sessions/` is
+/// `sessions/`.
 pub fn is_daemon_only(key: &str) -> bool {
-    let Some(rest) = key.strip_prefix(path::SPACES) else {
+    let mut parts = key.split('/');
+    let (Some(area), Some(_), Some(first)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    let Some((_, inner)) = rest.split_once('/') else {
-        return false;
-    };
-    let first = inner.split('/').next().unwrap_or("");
-    DAEMON_ONLY.contains(&first)
+    path::fold_component(area) == path::SPACES.trim_end_matches('/')
+        && DAEMON_ONLY.contains(&path::fold_component(first).as_str())
 }
 
 /// The access the defaults give `ctx` on a normalized key.
@@ -403,7 +403,8 @@ pub fn validate_grant(principal: &str, prefix: &str, mode: Mode) -> Result<(Prin
     let ctx = match &who {
         Principal::Agent(a) => Context::agent(a, None),
         Principal::Space(s) => Context::space(s),
-        Principal::Tree(r) => Context::space(r).with_tree(r),
+        // What every Space of the tree has: the root's own folder is not it.
+        Principal::Tree(r) => Context::space(r).with_tree(r).without_own_folder(),
         Principal::User => unreachable!(),
     }
     .isolated();
@@ -516,6 +517,65 @@ mod tests {
     }
 
     #[test]
+    fn no_spelling_of_thread_or_sessions_is_writable() {
+        let ada = Context::agent("ada", Some("local:work"));
+        let shell = Context::space("local:work");
+        let grants = vec![
+            g("agent:ada", "spaces/local-work/", Mode::ReadWrite),
+            g("space:local-work", "Spaces/", Mode::ReadWrite),
+        ];
+        for name in [
+            "Sessions",
+            "SESSIONS",
+            "sEsSiOnS",
+            "Thread",
+            "THREAD",
+            "thread.",
+            "Thread ",
+            "\u{17f}essions",
+            "se\u{df}ions",
+            "thr\u{200d}ead",
+            "thread::$INDEX_ALLOCATION",
+        ] {
+            for key in [
+                format!("spaces/local-work/{name}"),
+                format!("spaces/local-work/{name}/"),
+                format!("spaces/local-work/{name}/x"),
+                format!("Spaces/local-work/{name}/x"),
+            ] {
+                assert!(is_daemon_only(&key), "{key:?}");
+                for ctx in [&ada, &shell] {
+                    let mode = effective_mode(ctx, &key, &grants, 0);
+                    assert!(
+                        !mode.is_some_and(|m| m.allows(Mode::ReadWrite)),
+                        "{key:?}: {mode:?}"
+                    );
+                }
+                assert_eq!(
+                    default_mode(&Context::user(), &key),
+                    Some(Mode::ReadWrite),
+                    "{key:?}"
+                );
+                assert!(
+                    validate_grant("agent:ada", &key, Mode::ReadWrite).is_err(),
+                    "{key:?}"
+                );
+            }
+        }
+        for key in [
+            "spaces/local-work/Threads.md",
+            "spaces/local-work/session/x",
+            "spaces/local-work/out/Sessions/x",
+            "spaces/local-work/Out.txt",
+        ] {
+            assert!(!is_daemon_only(key), "{key}");
+            assert_eq!(default_mode(&shell, key), Some(Mode::ReadWrite), "{key}");
+        }
+        assert!(!is_daemon_only("agents/ada/Sessions/x"));
+        assert!(!is_daemon_only("spaces/sessions"));
+    }
+
+    #[test]
     fn grants_widen_and_expire() {
         let rs = Context::agent("researcher", Some("local:a"));
         let key = "agents/writer/outputs/report.md";
@@ -574,6 +634,10 @@ mod tests {
         assert!(validate_grant("agent:ada", "public/", Mode::ReadWrite).is_ok());
         assert!(validate_grant("tree:local:work--0a1b2c3d", "public/", Mode::Read).is_ok());
         assert!(validate_grant("tree:", "public/", Mode::Read).is_err());
+        // The root's folder is its own, not yet its children's.
+        let (tree, folder) = ("tree:local:work", "spaces/local-work/out/");
+        assert!(validate_grant(tree, folder, Mode::ReadWrite).is_ok());
+        assert!(validate_grant("space:local:work", folder, Mode::ReadWrite).is_err());
         assert!(validate_grant("agent:ada", "agents/bob/", Mode::Read).is_ok());
         assert!(validate_grant("user", "agents/bob/", Mode::Read).is_err());
         assert!(validate_grant("agent:ada", "agents/../x", Mode::Read).is_err());

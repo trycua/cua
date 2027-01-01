@@ -63,7 +63,56 @@ pub enum Acting {
     /// directory.
     Own(Option<UserInfo>),
     /// Another user, through that user's helper.
-    Other(UserInfo, FilesystemServiceClient<Channel>),
+    Other(UserInfo, HelperClient),
+}
+
+/// A client of a user's helper. The helper is in use, and so not stopped for
+/// being idle, while one exists: a call that answers with a stream keeps its
+/// client until the stream is dropped.
+pub struct HelperClient {
+    client: FilesystemServiceClient<Channel>,
+    helper: Option<Arc<Helper>>,
+}
+
+impl HelperClient {
+    fn new(helper: &Arc<Helper>) -> Self {
+        helper.touch();
+        Self {
+            client: helper.client.clone(),
+            helper: Some(helper.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(client: FilesystemServiceClient<Channel>) -> Self {
+        Self {
+            client,
+            helper: None,
+        }
+    }
+}
+
+impl std::ops::Deref for HelperClient {
+    type Target = FilesystemServiceClient<Channel>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl std::ops::DerefMut for HelperClient {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
+    }
+}
+
+impl Drop for HelperClient {
+    fn drop(&mut self) {
+        // Idle from now on, not since the call began.
+        if let Some(helper) = &self.helper {
+            helper.touch();
+        }
+    }
 }
 
 struct Helper {
@@ -84,13 +133,29 @@ impl Helper {
     fn idle(&self) -> Duration {
         self.last_used.lock().expect("helper clock").elapsed()
     }
+
+    #[cfg(all(test, unix))]
+    fn for_test(client: FilesystemServiceClient<Channel>) -> Self {
+        let mut child = tokio::process::Command::new("sleep");
+        let child = child.arg("60").kill_on_drop(true).spawn().unwrap();
+        Self {
+            client,
+            child: tokio::sync::Mutex::new(child),
+            last_used: Mutex::new(Instant::now()),
+        }
+    }
 }
+
+/// One user's helper, if it runs. Locked while it starts, so only requests
+/// for the same user wait for it.
+type Slot = Arc<tokio::sync::Mutex<Option<Arc<Helper>>>>;
 
 /// The helpers of one agent and the upload/watcher routes into them.
 pub struct RunAs {
     #[cfg_attr(not(unix), allow(dead_code))]
     ctx: ServerContext,
-    helpers: tokio::sync::Mutex<HashMap<String, Arc<Helper>>>,
+    /// One slot per guest user that was ever asked for.
+    helpers: Mutex<HashMap<String, Slot>>,
     /// Upload or watcher id to (user, last used).
     routes: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -139,7 +204,7 @@ impl RunAs {
     pub fn new(ctx: ServerContext) -> Self {
         Self {
             ctx,
-            helpers: tokio::sync::Mutex::new(HashMap::new()),
+            helpers: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
         }
     }
@@ -193,26 +258,33 @@ impl RunAs {
         Ok(user)
     }
 
+    fn slot(&self, user: &str) -> Slot {
+        let mut helpers = self.helpers.lock().expect("helpers lock");
+        helpers.entry(user.to_owned()).or_default().clone()
+    }
+
+    /// Forgets the uploads and watchers of a helper that is gone.
+    fn forget_routes(&self, user: &str) {
+        self.routes
+            .lock()
+            .expect("routes lock")
+            .retain(|_, (owner, _)| owner != user);
+    }
+
     /// The helper client of `user` (started on first use).
-    pub async fn client_for(
-        &self,
-        user: &UserInfo,
-    ) -> Result<FilesystemServiceClient<Channel>, Status> {
-        let mut helpers = self.helpers.lock().await;
-        if let Some(helper) = helpers.get(&user.name).cloned() {
+    pub async fn client_for(&self, user: &UserInfo) -> Result<HelperClient, Status> {
+        let slot = self.slot(&user.name);
+        let mut slot = slot.lock().await;
+        if let Some(helper) = slot.as_ref() {
             if helper.alive().await {
-                helper.touch();
-                return Ok(helper.client.clone());
+                return Ok(HelperClient::new(helper));
             }
-            helpers.remove(&user.name);
-            self.routes
-                .lock()
-                .expect("routes lock")
-                .retain(|_, (owner, _)| owner != &user.name);
+            *slot = None;
+            self.forget_routes(&user.name);
         }
         let helper = Arc::new(self.start(user).await?);
-        let client = helper.client.clone();
-        helpers.insert(user.name.clone(), helper);
+        let client = HelperClient::new(&helper);
+        *slot = Some(helper);
         Ok(client)
     }
 
@@ -358,6 +430,30 @@ impl RunAs {
         ))
     }
 
+    /// Uses `client` as the running helper of `user`.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn install_for_test(
+        &self,
+        user: &UserInfo,
+        client: FilesystemServiceClient<Channel>,
+    ) {
+        *self.slot(&user.name).lock().await = Some(Arc::new(Helper::for_test(client)));
+    }
+
+    /// Makes `user`'s helper look idle past [`HELPER_IDLE_TTL`], then sweeps.
+    /// Returns whether the helper still runs.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn survives_sweep_for_test(&self, user: &UserInfo) -> bool {
+        let slot = self.slot(&user.name);
+        if let Some(helper) = slot.lock().await.as_ref() {
+            let long_ago = Instant::now().checked_sub(HELPER_IDLE_TTL * 2);
+            *helper.last_used.lock().unwrap() = long_ago.expect("the clock is old enough");
+        }
+        self.sweep().await;
+        let kept = slot.lock().await.is_some();
+        kept
+    }
+
     /// Remembers that upload or watcher `id` lives in `user`'s helper.
     pub fn add_route(&self, id: &str, user: &UserInfo) {
         self.routes
@@ -372,10 +468,7 @@ impl RunAs {
     }
 
     /// The helper an upload or watcher id was created in, if it is routed.
-    pub async fn routed(
-        &self,
-        id: &str,
-    ) -> Result<Option<(UserInfo, FilesystemServiceClient<Channel>)>, Status> {
+    pub async fn routed(&self, id: &str) -> Result<Option<(UserInfo, HelperClient)>, Status> {
         let name = {
             let mut routes = self.routes.lock().expect("routes lock");
             let Some((name, used)) = routes.get_mut(id) else {
@@ -385,14 +478,11 @@ impl RunAs {
             name.clone()
         };
         let user = Self::lookup(&name)?;
-        let helpers = self.helpers.lock().await;
-        match helpers.get(&name) {
-            Some(helper) if helper.alive().await => {
-                helper.touch();
-                Ok(Some((user, helper.client.clone())))
-            }
+        let slot = self.slot(&name);
+        let helper = slot.lock().await.clone();
+        match helper {
+            Some(helper) if helper.alive().await => Ok(Some((user, HelperClient::new(&helper)))),
             _ => {
-                drop(helpers);
                 self.remove_route(id);
                 Err(status(
                     Code::NotFound,
@@ -404,7 +494,7 @@ impl RunAs {
     }
 
     /// Stops helpers idle past [`HELPER_IDLE_TTL`] that own no upload or
-    /// watcher.
+    /// watcher and carry no call.
     pub async fn sweep(&self) {
         // A route nobody has touched for longer than an upload may live (a
         // watcher abandoned in its helper, an upload that expired there) is
@@ -414,19 +504,27 @@ impl RunAs {
             routes.retain(|_, (_, used)| used.elapsed() < ROUTE_TTL);
             routes.values().map(|(owner, _)| owner.clone()).collect()
         };
-        let mut helpers = self.helpers.lock().await;
-        let mut stale = Vec::new();
-        for (name, helper) in helpers.iter() {
-            if !helper.alive().await || (helper.idle() > HELPER_IDLE_TTL && !busy.contains(name)) {
-                stale.push(name.clone());
+        let slots: Vec<(String, Slot)> = {
+            let helpers = self.helpers.lock().expect("helpers lock");
+            let each = helpers.iter();
+            each.map(|(name, slot)| (name.clone(), slot.clone()))
+                .collect()
+        };
+        for (name, slot) in slots {
+            // Locked: its helper is starting.
+            let Ok(mut slot) = slot.try_lock() else {
+                continue;
+            };
+            let Some(helper) = slot.as_ref() else {
+                continue;
+            };
+            // Clients are handed out under the slot's lock, so a count of one
+            // means only the slot still holds it.
+            let idle = Arc::strong_count(helper) == 1 && helper.idle() > HELPER_IDLE_TTL;
+            if !helper.alive().await || (idle && !busy.contains(&name)) {
+                *slot = None;
+                self.forget_routes(&name);
             }
-        }
-        for name in stale {
-            helpers.remove(&name);
-            self.routes
-                .lock()
-                .expect("routes lock")
-                .retain(|_, (owner, _)| owner != &name);
         }
     }
 }

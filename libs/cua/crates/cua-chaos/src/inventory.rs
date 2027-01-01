@@ -242,8 +242,9 @@ impl Inventory {
 /// The two-way cross-check of a Store against a provider API: ids only in
 /// `store_kind` (the Store says it exists, the cloud does not) and ids only
 /// in `cloud_kind` (the cloud has it, the Store does not). Both lists empty
-/// means the two agree. `ignore_cloud` are cloud ids that legitimately have
-/// no Store record (pre-existing resources of other owners).
+/// means the two agree, as far as they could be read: the inventory's
+/// warnings are carried over. `ignore_cloud` are cloud ids that legitimately
+/// have no Store record (pre-existing resources of other owners).
 pub fn cross_check(
     inv: &Inventory,
     store_kind: &str,
@@ -254,6 +255,7 @@ pub fn cross_check(
     let cloud = inv.ids(cloud_kind);
     let mut r = Report {
         scope: format!("{} vs {store_kind}/{cloud_kind}", inv.scope),
+        warnings: inv.warnings.clone(),
         ..Default::default()
     };
     for id in store.difference(&cloud) {
@@ -348,8 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn json_roundtrip() {
-        let i = inv(&[Item::new("space", "a").detail("x")]);
-        assert_eq!(Inventory::from_json(&i.to_json()).unwrap(), i);
+    fn cross_check_says_what_could_not_be_collected() {
+        let mut i = inv(&[]);
+        i.warnings.push("aws: no credentials".into());
+        let r = cross_check(&i, "store:host", "aws:instance", &BTreeSet::new());
+        assert_eq!(r.warnings, ["aws: no credentials"]);
+        assert!(r.to_string().contains("no credentials"), "{r}");
     }
 }

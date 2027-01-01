@@ -17,7 +17,6 @@ repository = "https://github.com/trycua/cua"
 [dependency-groups]
 dev = [
     "cua-core",
-    "cua-agent",
     "black>=23.0.0",
     "ipykernel>=6.29.5",
     "jedi>=0.19.2",
@@ -56,21 +55,20 @@ test = [
 [tool.uv]
 package = false
 constraint-dependencies = [
-    "fastmcp>=3.2.0,<3.3.0",
+    "docutils>=0.23.1",
+    "fastmcp>=3.4.10,<4",
     "pytest>=9.0.3",
-    "transformers>=5.10.1",
+    "transformers>=5.25.0",
 ]
 
 [tool.uv.workspace]
 members = [
-    "libs/python/agent",
     "libs/python/core",
     "libs/python/som",
     "libs/python/bench-ui",
 ]
 
 [tool.uv.sources]
-cua-agent = { workspace = true }
 cua-core = { workspace = true }
 cua-som = { workspace = true }
 cua-bench-ui = { workspace = true }

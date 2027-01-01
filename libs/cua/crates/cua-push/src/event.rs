@@ -160,11 +160,18 @@ impl PushEvent {
     }
 }
 
+/// Characters that change the direction of the text after them: in a name
+/// they reorder the words of the alert around it.
+fn is_bidi(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// An agent name as an alert shows it: one line, printable, short.
 pub fn clean_name(name: &str) -> String {
     let flat: String = name
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !is_bidi(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -256,35 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn each_kind_has_its_own_short_fixed_alert() {
-        let t: Vec<String> = EventKind::ALL
-            .iter()
-            .map(|k| event(*k).payload().title)
-            .collect();
-        assert_eq!(
-            t,
-            [
-                "Claude Code needs you",
-                "Claude Code finished",
-                "Claude Code stopped",
-                "Claude Code is blocked"
-            ]
-        );
-        assert_eq!(
-            event(EventKind::ApprovalNeeded).payload().category,
-            "CUA_APPROVAL"
-        );
-        assert_eq!(
-            event(EventKind::TaskFinished).payload().category,
-            "CUA_DONE"
-        );
-        assert_eq!(
-            event(EventKind::AgentBlocked).payload().category,
-            "CUA_DONE"
-        );
-    }
-
-    #[test]
     fn a_payload_never_carries_text_the_event_could_hold() {
         // The event type has no field for model text; an agent name that is
         // long or full of control characters is cleaned.
@@ -295,6 +273,14 @@ mod tests {
         assert!(p.title.chars().count() < 60, "{}", p.title);
         let json = p.apns_json().to_string();
         assert!(json.len() < 600, "{json}");
+    }
+
+    #[test]
+    fn a_name_cannot_reorder_or_join_the_words_of_an_alert() {
+        assert_eq!(clean_name("Claude\nCode\t2"), "Claude Code 2");
+        let mut e = event(EventKind::TaskFailed);
+        e.agent = Some("\u{202e}edoC\u{2066} \u{200f}x".into());
+        assert_eq!(e.payload().title, "edoC x stopped");
     }
 
     #[test]

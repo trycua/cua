@@ -61,10 +61,8 @@ activation, and permission decisions.
 ## Current state
 
 The shared [dispatcher](../../libs/cua-driver/rust/crates/cua-driver-core/src/server.rs)
-and [stdio adapter](../../libs/cua-driver/rust/crates/cua-driver/src/proxy.rs) own MCP
-translation. The SDK and daemon own execution. The
-[HTTP adapter](../../libs/cua-driver/rust/crates/cua-driver/src/mcp_http.rs) binds
-session ownership to each TCP connection. The eight-file
+and [stdio adapter](../../libs/cua-driver/rust/crates/cua-driver-live/src/relay.rs) own MCP
+translation. The SDK and daemon own execution. The HTTP adapter, since removed, bound session ownership to each TCP connection. The eight-file
 [canonical skill](../../libs/cua-driver/rust/Skills/cua-driver/SKILL.md) is already
 versioned with Driver releases.
 

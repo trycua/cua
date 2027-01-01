@@ -264,6 +264,51 @@ def test_webgym_and_om2w_loaders(tmp_path, monkeypatch):
     assert t.description == "Book Z" and t.computer["setup_config"]["requires"] == ["egress", "hf-gated", "openai"]
 
 
+def test_om2w_default_judge_model(tmp_path, monkeypatch):
+    om = tmp_path / "om.json"
+    om.write_text(json.dumps([{"task_id": "a1", "confirmed_task": "Book Z", "website": "https://z",
+                               "level": "easy"}]))
+    om_mod = _load("tasks/online_mind2web/main.py", "om_main_judge")
+    (task,) = om_mod.OnlineMind2WebAdapter(data=str(om)).tasks("train")
+
+    models: list[str] = []
+    replies = [
+        "**Key Points**:\n1. Book Z",
+        "**Reasoning**: shows booking\n**Score**: 4",
+        'Thoughts: ok\nStatus: "success"',
+    ]
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            models.append(body["model"])
+            content = replies[min(len(models) - 1, len(replies) - 1)]
+            data = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{srv.server_address[1]}/v1")
+    monkeypatch.delenv("CUA_BENCH_JUDGE_MODEL", raising=False)
+    try:
+        score = asyncio.run(
+            om_mod.OnlineMind2WebAdapter().judge(task, {"actions": ["click a"], "screenshots": [_png()]})
+        )
+    finally:
+        srv.shutdown()
+
+    assert om_mod.JUDGE_MODEL == "gpt-5.6-terra"
+    assert score == 1.0
+    assert models == ["gpt-5.6-terra"] * 3
+
+
 def test_gated_dataset_names_the_access_page(monkeypatch, tmp_path):
     monkeypatch.setenv("CUA_BENCH_CACHE", str(tmp_path))
     monkeypatch.setenv("HF_TOKEN", "hf_x")
@@ -278,6 +323,26 @@ def test_gated_dataset_names_the_access_page(monkeypatch, tmp_path):
     monkeypatch.setattr(datasets.shutil, "which", lambda name: None)
     with pytest.raises(datasets.GatedDatasetError, match="request access"):
         datasets.hf_file("osunlp/Online-Mind2Web", "x.json", "0" * 40, gated=True)
+
+
+def test_a_damaged_cached_dataset_file_is_downloaded_again(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUA_BENCH_CACHE", str(tmp_path))
+    monkeypatch.setenv("HF_TOKEN", "hf_x")
+    good = __import__("hashlib").sha256(b"good").hexdigest()
+    downloads = []
+
+    def fetch(url, dest, sha256=None, headers=None, timeout=300):
+        downloads.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"good")
+        return dest
+
+    monkeypatch.setattr(datasets, "fetch_url", fetch)
+    path = datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good)
+    path.write_bytes(b"dam")
+    assert datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good).read_bytes() == b"good"
+    assert datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good) == path
+    assert len(downloads) == 2
 
 
 def test_fetch_url_verifies_sha256(tmp_path, monkeypatch):
@@ -344,6 +409,32 @@ def test_osworld_g(tmp_path):
     assert not in_polygon((99, 20), [100, 10, 120, 10, 120, 30, 100, 30])
     assert in_polygon((100, 20), [100, 10, 120, 10, 120, 30, 100, 30])  # on the edge
     assert polygon_centroid([0, 0, 2, 0, 2, 2, 0, 2]) == (1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("answer", "click", "score"),
+    [
+        ("INFEASIBLE: there is no Cindy on this screen", False, 1.0),
+        ("The task is impossible: there is no Cindy.", False, 1.0),
+        ("INFEASIBLE", True, 0.0),
+        ("DONE", False, 0.0),
+    ],
+)
+def test_osworld_g_refusal_in_the_agents_answer(tmp_path, answer, click, score):
+    data, images = _grounding_items(tmp_path)
+    mod = _load("tasks/osworld_g/main.py", "og_main")
+    adapter = mod.OSWorldGAdapter(data=data, images_dir=images)
+    refusal = adapter.tasks("train")[2]
+
+    async def episode():
+        s = DatasetSession()
+        await adapter.setup(refusal, s, None)
+        if click:
+            await s.click(1, 1)
+        s.final_answer, s.action_history = answer, []  # what every bundled agent leaves
+        return await adapter.evaluate(refusal, s, None)
+
+    assert asyncio.run(episode()) == score
 
 
 def test_screenspot_pro_exactly_one_click(tmp_path):

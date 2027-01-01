@@ -468,7 +468,7 @@ def mcp_config_for(
                 "cua": {
                     "type": "stdio",
                     "command": str(build.bin),  # absolute: no PATH lookup can find another copy
-                    "args": ["--socket", build.socket, "mcp"],
+                    "args": ["mcp", "--socket", build.socket],
                     "env": build_env(arm, build.home),
                 }
             }
@@ -727,6 +727,7 @@ def observed_pins(include_codex: bool = True, include_cua: bool = True) -> dict[
         out["macos_build"] = _run(["sw_vers", "-buildVersion"]).stdout.strip()
     else:
         out["platform"] = "linux"
+        out["browser"] = desktop.linux_browser_facts()
     if include_cua:
         out["cua_driver_version_string"] = cua_version_string()
         out["cua_driver_version"] = out["cua_driver_version_string"].replace("cua-driver ", "")

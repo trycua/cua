@@ -27,6 +27,9 @@ export interface ThreadQuote {
   text: string;
 }
 
+/** The seqs of the copies that task its other agents (`fanoutOf`): what those agents did is filed under them. */
+type Copies = readonly number[];
+
 export type ThreadItem =
   | {
       type: "message";
@@ -36,6 +39,7 @@ export type ThreadItem =
       quote: ThreadQuote | null;
       /** What the task it answers asked, for Retry (a failed reply sends it again). */
       taskText: string | null;
+      copies: Copies;
     }
   | {
       type: "task";
@@ -43,6 +47,7 @@ export type ThreadItem =
       entry: ThreadEntry;
       state: TaskState;
       session: number | null;
+      copies: Copies;
     }
   | { type: "approval"; key: string; entry: ThreadEntry; answer: ThreadAnswer | null }
   /** Someone's agent asks to join (CUA-2264): answered like an approval. */
@@ -64,6 +69,8 @@ export function foldThread(entries: readonly ThreadEntry[], opts: { readSeq?: nu
   const subs = new Map<string, Extract<ThreadItem, { type: "subagent" }>>();
   const kids = new Map<string, Extract<ThreadItem, { type: "child_space" }>>();
   const answered = new Set<string>();
+  const copies = new Map<number, number[]>();
+  for (const e of sorted) if (e.fanoutOf != null) copies.set(e.fanoutOf, [...(copies.get(e.fanoutOf) ?? []), e.seq]);
   for (const e of sorted) {
     // The copy of a message that tasks one more agent: the original is the row.
     if (e.fanoutOf != null) continue;
@@ -131,12 +138,21 @@ export function foldThread(entries: readonly ThreadEntry[], opts: { readSeq?: nu
       continue;
     }
     if (e.task && e.replyTo === null) {
-      const item = { type: "task" as const, key: `t${e.seq}`, entry: e, state: "queued" as TaskState, session: e.task.session };
+      const item = {
+        type: "task" as const,
+        key: `t${e.seq}`,
+        entry: e,
+        state: "queued" as TaskState,
+        session: e.task.session,
+        copies: copies.get(e.seq) ?? [],
+      };
       tasks.set(e.seq, item);
       items.push(item);
       continue;
     }
-    const parent = e.replyTo !== null ? bySeq.get(e.replyTo) : undefined;
+    const asked = e.replyTo !== null ? bySeq.get(e.replyTo) : undefined;
+    // A reply to a copy answers the message that is drawn.
+    const parent = asked?.fanoutOf != null ? (bySeq.get(asked.fanoutOf) ?? asked) : asked;
     // An agent that says several things under one message names it once: the later ones follow the first.
     const said = parent ? `${parent.seq}:${e.author.id}` : null;
     const again = said !== null && answered.has(said);
@@ -147,6 +163,7 @@ export function foldThread(entries: readonly ThreadEntry[], opts: { readSeq?: nu
       entry: e,
       quote: parent && !again ? { seq: parent.seq, author: parent.author, text: parent.text } : null,
       taskText: parent?.task ? parent.text : null,
+      copies: copies.get(e.seq) ?? [],
     });
   }
   const readSeq = opts.readSeq;
@@ -219,5 +236,6 @@ function creatorHeader(items: readonly ThreadItem[], note: ThreadEntry, agent: s
     entry: { ...note, seq: note.seq - 0.5, id: `${note.id}:header`, author, kind: "message", text: "", child: null, noteFor: null, event: null },
     quote: null,
     taskText: null,
+    copies: [],
   };
 }

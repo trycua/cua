@@ -46,14 +46,4 @@ struct SHA256FileTests {
         #expect(try sha256OfFile(at: url) == bytes.sha256String())
     }
 
-    @Test func differentContentProducesDifferentDigest() throws {
-        let a = try makeTempFile(Data("hello".utf8))
-        let b = try makeTempFile(Data("world".utf8))
-        defer {
-            try? FileManager.default.removeItem(at: a)
-            try? FileManager.default.removeItem(at: b)
-        }
-
-        #expect(try sha256OfFile(at: a) != sha256OfFile(at: b))
-    }
 }

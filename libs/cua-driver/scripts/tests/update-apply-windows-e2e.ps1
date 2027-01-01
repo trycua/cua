@@ -76,7 +76,8 @@ try {
     Write-Host "could not read the installer's baked version, using the newest release: $_"
 }
 Write-Host "Updater target (installer's stable version): $latest"
-$versions = @($versions | Where-Object { $_ -lt $latest })
+# 0.88.0 shipped without the updater.
+$versions = @($versions | Where-Object { $_ -lt $latest -and $_ -ne [version]'0.88.0' })
 Assert-True ($versions.Count -ge 1) 'need a published release below the updater target to test an update'
 $from = $versions[0].ToString()
 Write-Host "Updating from cua-driver $from"
@@ -159,7 +160,7 @@ public static class PowerShellStandIn {
     #    GitHub API call, so retry only that failure, before anything installs.
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $update = Invoke-Native $bin @('update', '--apply')
-        if ($update.ExitCode -eq 0 -or $update.Output -notmatch 'Could not reach GitHub') { break }
+        if ($update.ExitCode -eq 0 -or $update.Output -notmatch 'Could not check for updates') { break }
         Start-Sleep -Seconds 30
     }
     $update.Output | Set-Content -LiteralPath (Join-Path $EvidenceDir 'cua-driver-update-apply.txt')
@@ -171,7 +172,7 @@ public static class PowerShellStandIn {
     Assert-True ($update.Output -match 'New version available: (\S+)') 'the updater did not select a newer release'
     $to = $Matches[1]
     foreach ($expected in @(
-            "cua-driver-rs $to installed.",
+            "Cua Driver $to installed.",
             'Stopping any previous cua-driver processes',
             'Registering auto-start (cua-driver autostart enable)',
             "Auto-start: 'cua-driver-serve' is registered at RunLevel=Highest.",

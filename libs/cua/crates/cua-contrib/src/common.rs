@@ -7,8 +7,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    io::Write as _,
     path::PathBuf,
-    time::{Duration, Instant},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// A secret string: `Debug` and `Display` never show it.
@@ -50,6 +52,10 @@ impl Default for CredentialStore {
     }
 }
 
+/// How long a change waits for another one, which only reads and writes a
+/// small file.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
 type StoreMap = BTreeMap<String, BTreeMap<String, String>>;
 
 impl CredentialStore {
@@ -64,21 +70,81 @@ impl CredentialStore {
     }
 
     fn read(&self) -> StoreMap {
-        std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.load().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the stored provider credentials");
+            StoreMap::new()
+        })
+    }
+
+    /// Held from reading the store to replacing it, so a change another
+    /// process (or thread) makes meanwhile is not lost. The lock is a file
+    /// beside the store, as the store itself is replaced; it is released when
+    /// the returned handle is dropped, or the process ends.
+    fn lock(&self) -> Result<std::fs::File> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut name = self.path.clone().into_os_string();
+        name.push(".lock");
+        let f = opts.open(PathBuf::from(name))?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(Error::Timeout(format!(
+                        "{} is in use by another cua process; try again",
+                        self.path.display()
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// What is stored (nothing when there is no file). A file that is there
+    /// but cannot be read is an error, so a change never replaces the other
+    /// providers' keys with nothing.
+    fn load(&self) -> Result<StoreMap> {
+        let b = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreMap::new()),
+            Err(e) => return Err(e.into()),
+        };
+        // Only where it broke: the message of a parse error can quote a key.
+        serde_json::from_slice(&b).map_err(|e| {
+            Error::InvalidArgument(format!(
+                "{} is damaged (line {}, column {}); fix it or move it away, then try again",
+                self.path.display(),
+                e.line(),
+                e.column()
+            ))
+        })
     }
 
     fn write(&self, m: &StoreMap) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(m)?)?;
-        restrict(&tmp)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        let body = serde_json::to_vec_pretty(m)?;
+        let (tmp, mut f) = create_private_beside(&self.path)?;
+        let written = f.write_all(&body).and_then(|()| f.sync_all());
+        drop(f);
+        let done = written.and_then(|()| std::fs::rename(&tmp, &self.path));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(done?)
     }
 
     /// The stored value of `var` for `provider`.
@@ -92,7 +158,8 @@ impl CredentialStore {
 
     /// Stores `var` for `provider`.
     pub fn set(&self, provider: &str, var: &str, value: &Secret) -> Result<()> {
-        let mut m = self.read();
+        let _held = self.lock()?;
+        let mut m = self.load()?;
         m.entry(provider.to_string())
             .or_default()
             .insert(var.to_string(), value.expose().to_string());
@@ -101,7 +168,8 @@ impl CredentialStore {
 
     /// Removes everything stored for `provider`; whether anything was.
     pub fn remove(&self, provider: &str) -> Result<bool> {
-        let mut m = self.read();
+        let _held = self.lock()?;
+        let mut m = self.load()?;
         let had = m.remove(provider).is_some();
         if had {
             self.write(&m)?;
@@ -118,15 +186,28 @@ impl CredentialStore {
     }
 }
 
-#[cfg(unix)]
-fn restrict(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
+/// A new file beside `path` that only the owner can read from the moment it
+/// exists. It is never one that was already there, nor a link's target.
+fn create_private_beside(path: &std::path::Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!(
+        "{}-{nanos:x}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let f = opts.open(&tmp)?;
+    Ok((tmp, f))
 }
 
 /// Where a credential came from (for `cua auth provider ls`).
@@ -421,6 +502,13 @@ where
     Err(Error::Timeout(format!("{what} within {timeout:?}")))
 }
 
+/// How many polls fit in `budget` at `interval`, plus one for the final
+/// check. Saturates at `u32::MAX` instead of overflowing.
+pub fn poll_count(budget: Duration, interval: Duration) -> u32 {
+    let n = (budget.as_secs() / interval.as_secs().max(1)).max(1);
+    n.saturating_add(1).min(u64::from(u32::MAX)) as u32
+}
+
 /// Shell-quotes one argument for `sh -c`.
 pub fn sh_quote(s: &str) -> String {
     if !s.is_empty()
@@ -492,6 +580,63 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_store_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::at(dir.path().join("c.json"));
+        // The error names the file, and a temp directory's random name can
+        // hold any short string: the key must be one it cannot.
+        let key = "e2b_stored_key_value";
+        let damaged = format!(r#"{{"e2b": {{"E2B_API_KEY": "{key}"}},"#);
+        std::fs::write(store.path(), &damaged).unwrap();
+        let e = store
+            .set("daytona", "DAYTONA_API_KEY", &Secret::new("k2"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("damaged") && !e.contains(key), "{e}");
+        assert!(store.remove("e2b").is_err());
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), damaged);
+    }
+
+    #[test]
+    fn changes_made_at_once_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (path, start) = (&path, &start);
+                s.spawn(move || {
+                    // As another process has it: its own store.
+                    let store = CredentialStore::at(path);
+                    start.wait();
+                    for i in 0..5 {
+                        store
+                            .set(&format!("p{t}"), &format!("V{i}"), &Secret::new("v"))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let names = CredentialStore::at(&path).names();
+        assert_eq!(names.len(), 8, "{names:?}");
+        assert!(names.values().all(|v| v.len() == 5), "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_is_never_written_through_a_file_that_was_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        std::os::unix::fs::symlink(&other, dir.path().join("c.json.tmp")).unwrap();
+        let store = CredentialStore::at(dir.path().join("c.json"));
+        store.set("e2b", "E2B_API_KEY", &Secret::new("k1")).unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "");
+        assert!(!store.path().is_symlink());
+        assert_eq!(store.get("e2b", "E2B_API_KEY").unwrap().expose(), "k1");
+    }
+
+    #[test]
     fn quoting() {
         assert_eq!(
             sh_join(&["echo".into(), "a b".into(), "it's".into()]),
@@ -504,5 +649,35 @@ mod tests {
         assert_eq!(server_message(br#"{"message":"nope"}"#), "nope");
         assert_eq!(server_message(br#"{"error":{"message":"deep"}}"#), "deep");
         assert_eq!(server_message(b"plain"), "plain");
+    }
+
+    #[test]
+    fn poll_count_does_not_overflow_on_large_budgets() {
+        assert_eq!(
+            poll_count(Duration::from_secs(10), Duration::from_secs(2)),
+            6
+        );
+        assert_eq!(
+            poll_count(Duration::from_secs(0), Duration::from_secs(5)),
+            2
+        );
+        assert_eq!(poll_count(Duration::from_secs(0), Duration::ZERO), 2);
+        assert_eq!(
+            poll_count(Duration::from_millis(500), Duration::from_millis(250)),
+            2
+        );
+        assert_eq!(
+            poll_count(Duration::MAX, Duration::from_secs(1)),
+            u32::MAX,
+            "saturates instead of overflowing"
+        );
+        assert_eq!(
+            poll_count(Duration::from_secs(u64::MAX), Duration::from_secs(1)),
+            u32::MAX,
+        );
+        assert_eq!(
+            poll_count(Duration::from_secs(u32::MAX as u64), Duration::from_secs(1)),
+            u32::MAX,
+        );
     }
 }

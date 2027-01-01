@@ -201,7 +201,13 @@ impl E2b {
         if let Some(r) = &ready {
             start_body["readyCmd"] = json!(r);
         }
-        if let Some(c) = &spec.registry_credentials {
+        // E2B signs in to the image's registry with these.
+        let registry = cua_image::registry_of(&spec.image.pinned_ref);
+        if let Some(c) = spec
+            .registry_credentials
+            .as_ref()
+            .filter(|c| !c.is_anonymous() && c.applies_to(&registry))
+        {
             start_body["fromImageRegistry"] = json!({
                 "type": "registry",
                 "username": c.username,
@@ -274,7 +280,7 @@ impl E2b {
         budget: Duration,
     ) -> Result<()> {
         let path = format!("/templates/{template}/builds/{build}/status");
-        let polls = (budget.as_secs() / self.config.build_poll.as_secs().max(1)).max(1) as u32 + 1;
+        let polls = common::poll_count(budget, self.config.build_poll);
         common::poll(
             &format!("E2B template {template} build"),
             budget,

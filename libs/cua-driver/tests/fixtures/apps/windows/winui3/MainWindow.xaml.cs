@@ -14,6 +14,7 @@ public sealed partial class MainWindow : Window
 {
     private int _counter;
     private int _clickCount;
+    private int _menuItemCount;
     private DateTime _lastClickTime = DateTime.MinValue;
     private readonly string? _fixtureStatePath = Environment.GetEnvironmentVariable("CUA_E2E_FIXTURE_STATE_PATH");
     private DispatcherQueueTimer? _fixtureStateTimer;
@@ -56,6 +57,12 @@ public sealed partial class MainWindow : Window
         // (open, raise UIA Window-opened event) drives the test.
     }
 
+    private void OnMenuItemClick(object sender, RoutedEventArgs e)
+    {
+        _menuItemCount++;
+        ScheduleFixtureStatePublish();
+    }
+
     private void OnOpenPopupClick(object sender, RoutedEventArgs e)
     {
         PopXaml.IsOpen = true;
@@ -86,6 +93,11 @@ public sealed partial class MainWindow : Window
         ScheduleFixtureStatePublish();
     }
 
+    private void OnSelectableSelectionChanged(object sender, RoutedEventArgs e)
+    {
+        ScheduleFixtureStatePublish();
+    }
+
     private void ScheduleFixtureStatePublish()
     {
         if (_fixtureStateTimer is not { } timer) return;
@@ -101,6 +113,8 @@ public sealed partial class MainWindow : Window
         {
             ["txt-input"] = new { text = TxtInput?.Text ?? "" },
             ["txt-multiline-input"] = new { text = TxtMultilineInput?.Text ?? "" },
+            ["txt-selectable-selection"] = new { text = TxtSelectable?.SelectedText ?? "" },
+            ["menu-item-run"] = new { text = _menuItemCount.ToString() },
         };
         try
         {

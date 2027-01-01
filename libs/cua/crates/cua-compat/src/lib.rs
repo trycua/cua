@@ -28,6 +28,7 @@ pub mod host;
 pub mod journal;
 pub mod lifetime;
 pub mod modal;
+mod spool;
 pub mod state;
 pub mod tls;
 
@@ -223,7 +224,7 @@ impl Gateway {
                 let s = store.clone();
                 Some(Arc::new(move || {
                     let s = s.clone();
-                    Box::pin(async move { s.all().await.into_iter().map(|r| r.cua_name).collect() })
+                    Box::pin(async move { s.claimed_spaces().await })
                 }))
             }
             // Modal keeps its sandboxes in its own object database; until the
@@ -293,7 +294,7 @@ impl Gateway {
                     store.clone(),
                     keys.clone(),
                     Some(dir.clone()),
-                );
+                )?;
                 let resolver: Arc<dyn host::PortResolver> = Arc::new(e2b::Ports(e.clone()));
                 (e2b::router(e), resolver)
             }
@@ -313,7 +314,8 @@ impl Gateway {
                     store.clone(),
                     keys.clone(),
                     templates,
-                );
+                )?;
+                d.settle_interrupted().await;
                 let resolver: Arc<dyn host::PortResolver> = Arc::new(daytona::Ports(d.clone()));
                 (daytona::router(d), resolver)
             }
@@ -409,6 +411,10 @@ impl Gateway {
     pub async fn warm(&self) -> Result<(), String> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(900))
+            // This gateway's own loopback address and API key: no proxy from
+            // the environment gets either.
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         let api = format!("http://{}", self.api_addr);
@@ -508,6 +514,21 @@ pub fn client_env(
             ("MODAL_TOKEN_SECRET".into(), api_key.to_string()),
             ("SSL_CERT_FILE".into(), bundle),
         ],
+    }
+}
+
+/// Runs `f` to its end even when the caller goes away: a client that hangs
+/// up in the middle of a multi-step change must not leave it half made.
+pub(crate) async fn detached<T: Send + 'static>(
+    f: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    match tokio::spawn(f).await {
+        Ok(v) => v,
+        Err(e) => match e.try_into_panic() {
+            Ok(p) => std::panic::resume_unwind(p),
+            // The runtime is shutting down.
+            Err(_) => std::future::pending().await,
+        },
     }
 }
 

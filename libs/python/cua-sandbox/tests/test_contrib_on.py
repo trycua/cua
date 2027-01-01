@@ -7,6 +7,7 @@ import importlib
 
 import pytest
 from cua_sandbox import _placement
+from cua_sandbox import sync as cua_sync
 from cua_sandbox._sdk import InvalidArgument, InvalidPlacement
 from cua_sandbox.image import Image
 from cua_sandbox.runtime import contrib
@@ -86,7 +87,21 @@ async def test_contrib_image_refs_keep_the_variant():
     assert await rt._image_ref(vm, "x") == "vm:ghcr.io/trycua/linux:24.04"
 
 
-def test_the_known_words_include_every_own_cloud():
-    # The offline fallback list mirrors cua_sandbox_core::CLOUD_LOCATIONS.
-    for word in ("aws", "gcp", "hetzner"):
-        assert word in contrib._KNOWN
+def test_the_blocking_sandbox_runs_on_a_provider_too(monkeypatch):
+    seen = {}
+
+    class Made:
+        _ephemeral = False
+
+        async def disconnect(self):
+            pass
+
+    async def create(**kwargs):
+        seen.update(kwargs)
+        return Made()
+
+    monkeypatch.setattr(sbmod.Sandbox, "_create", create)
+    with cua_sync.sandbox(on="e2b", image=Image.from_registry("python:3.12-slim")):
+        pass
+    assert isinstance(seen["runtime"], contrib.ContribRuntime)
+    assert seen["runtime"].on == "e2b"

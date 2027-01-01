@@ -38,7 +38,7 @@ import type {
   LocalStorage,
   SpaceCreateProgress,
 } from "../native/generated/index";
-import type { BulkResult, CreatingElsewhereRow, ListRead, LocalRuntimes, SpacesBackend } from "./backend";
+import { PROBE_SECONDS, type BulkResult, type CreatingElsewhereRow, type ListRead, type LocalRuntimes, type SpacesBackend } from "./backend";
 
 /** How many Spaces a bulk delete or leave works on at the same time. */
 const BULK_CONCURRENCY = 3;
@@ -178,6 +178,9 @@ export class AppModel {
   runtimeDoctor: LocalRuntimes | null = null;
   /** Your machines that provide Spaces, as New Space last read them. */
   hosts: AppSpaceHost[] = [];
+  /** Why the last read of your machines that provide Spaces failed, when it did (null when the last read worked). */
+  hostsError: string | null = null;
+  private hostsGeneration = 0;
   /** Windows or Linux without a usable local runtime: why, and the fix New Space offers (null when one is ready). */
   runtimeAdvice: WindowsRuntimeAdvice | null = null;
   /** Windows: the app's own engine is installed but waits for a restart, so local Spaces can't be made yet. */
@@ -205,6 +208,10 @@ export class AppModel {
 
   private listWatchedSince = Date.now();
   private rowsInFlight: Promise<ListRead> | null = null;
+  /** Reads of the registry are numbered: one asked before the newest shown never replaces it. */
+  private rowsReads = 0;
+  private rowsInFlightRead = 0;
+  private rowsShownRead = 0;
   private hostInFlight: Promise<void> | null = null;
   private createTicker: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<(change: ModelChange) => void>();
@@ -273,6 +280,7 @@ export class AppModel {
       },
       signedIn: (who) => this.signedIn(who),
       failed: (end) => this.signInFailed(end),
+      signedOut: () => (this.identity === null || this.signingOut) && this.signInPhase() !== "Starting" && this.signInPhase() !== "Waiting",
     });
     this.identity = d.account?.identity() ?? null;
     this.host.identity = this.identity;
@@ -284,6 +292,7 @@ export class AppModel {
       this.recompose();
       this.changed("machines");
     };
+    this.host.onSession = (signedIn) => this.followSession(signedIn);
     // "Set up for access" signs in inline when relay setup has no account.
     this.host.signIn = async () => {
       await this.beginSignIn();
@@ -412,9 +421,8 @@ export class AppModel {
 
   /** The live services are in: read the account again and show what the backend has. */
   attachLive(): void {
-    this.identity = this.account?.identity() ?? null;
-    this.host.identity = this.identity;
-    this.devices.signedIn = this.identity !== null;
+    const who = this.account?.identity() ?? null;
+    if (who !== this.identity) this.setIdentity(who);
     this.listWatchedSince = Date.now();
     this.changed("session");
     void (async () => {
@@ -502,8 +510,13 @@ export class AppModel {
     let stopped = false;
     void (async () => {
       while (!stopped) {
-        await this.refresh();
-        await this.checkListHealth();
+        try {
+          await this.refresh();
+          await this.checkListHealth();
+        } catch (error) {
+          // One failed round never ends the poll: nothing else would read the list again.
+          console.warn(`[cua-spaces] the list poll: ${words(error)}`);
+        }
         await sleep(intervalMs);
       }
     })();
@@ -527,9 +540,15 @@ export class AppModel {
     console.log(`[cua-spaces] reconnecting to the cua daemon (${reason})`);
     this.rowsInFlight = null;
     this.hostInFlight = null;
-    const ok = await this.reconnect();
-    this.listWatchedSince = Date.now();
-    this.reconnecting = false;
+    let ok = false;
+    try {
+      ok = await this.reconnect();
+    } catch (error) {
+      console.warn(`[cua-spaces] reconnect: ${words(error)}`);
+    } finally {
+      this.listWatchedSince = Date.now();
+      this.reconnecting = false;
+    }
     if (!ok) console.log("[cua-spaces] the reconnect did not make a new connection; trying again later");
     await this.refresh();
   }
@@ -547,10 +566,13 @@ export class AppModel {
     if (done.ok && this.hostInFlight === task) this.hostInFlight = null;
   }
 
-  private async readRows(): Promise<ListRead> {
+  /** The registry, shared and bounded. `fresh`: a new read, not the one in flight, which may answer without the change just made. */
+  private async readRows(fresh: boolean): Promise<ListRead> {
     const b = this.backend;
+    const joined = fresh ? null : this.rowsInFlight;
+    if (!joined) this.rowsInFlightRead = ++this.rowsReads;
     const task: Promise<ListRead> =
-      this.rowsInFlight ?? (b.listRead ? b.listRead() : b.rows().then((rows) => ({ rows, incomplete: false, reaching: 0, stale: false, notice: "" })));
+      joined ?? (b.listRead ? b.listRead() : b.rows().then((rows) => ({ rows, incomplete: false, reaching: 0, stale: false, notice: "" })));
     this.rowsInFlight = task;
     const result = await withTimeout(this.listTimeout, () => task);
     // Still running after the timeout: the next refresh waits on the same read.
@@ -559,8 +581,9 @@ export class AppModel {
     return result.value;
   }
 
-  /** Re-reads the registry (and the host). Bounded: a daemon that stopped answering leaves the list as it was. */
-  async refresh(): Promise<void> {
+  /** Re-reads the registry (and the host). Bounded: a daemon that stopped answering leaves the list as it was.
+   * `fresh` after a change this app made: the list is read from now, so it shows the change. */
+  async refresh(fresh = false): Promise<void> {
     // The host's reads run beside the list, never ahead of it: this machine's
     // Spaces show as soon as the daemon lists them ("This machine" joins
     // them once the host answered).
@@ -580,7 +603,7 @@ export class AppModel {
         }
       });
     try {
-      await this.readList();
+      await this.readList(fresh);
     } finally {
       await Promise.all([hostRead, cloudRead]);
       this.followIncompleteList();
@@ -607,11 +630,15 @@ export class AppModel {
     }, 500);
   }
 
-  private async readList(): Promise<void> {
+  private async readList(fresh: boolean): Promise<void> {
+    const reading = this.readRows(fresh);
+    const read = this.rowsInFlightRead;
     try {
-      const list = await this.readRows();
+      const list = await reading;
       this.lastListOk = Date.now();
       this.lastListAnswer = this.lastListOk;
+      if (read < this.rowsShownRead) return;
+      this.rowsShownRead = read;
       this.registrySpaces = this.native.appRowsToSpaces(list.rows, AppModel.nowMs());
       this.creates = this.native.appCreatesSettle(this.creates, this.registrySpaces);
       this.recompose();
@@ -637,6 +664,10 @@ export class AppModel {
         this.checklistReadAgents = true;
         void this.agents.persistent.load();
       }
+      // The previews of Spaces that are gone (deleted from another computer,
+      // no longer shared) go too, once the list is whole: a computer that
+      // did not answer has not lost its Spaces.
+      if (!list.incomplete && !list.stale && !list.notice) this.thumbnails.retain(new Set(this.spaces.map((s) => s.id)));
       // A preview for every running Space from the daemon's cache (it
       // survives restarts), before one is opened.
       void this.thumbnails.warm(this.streamableSpaceIds);
@@ -644,6 +675,7 @@ export class AppModel {
       // The daemon is slow or gone: the list stays, and the poll reconnects when it stays stale.
       if (error instanceof TimeoutError) return;
       if (daemonAnswered(error)) this.lastListAnswer = Date.now();
+      if (read < this.rowsShownRead) return;
       this.rosterError = this.loaded ? "Could not refresh Spaces. Previously loaded rows may be out of date." : "Could not load Spaces. Try refreshing again.";
       this.changed("spaces");
     }
@@ -675,14 +707,43 @@ export class AppModel {
     if (kinds) this.runtimeKinds = kinds;
   }
 
+  static hostsErrorMessage(error: unknown): string {
+    if (error instanceof TimeoutError) {
+      return `Could not check your other computers within ${PROBE_SECONDS} s. Try again.`;
+    }
+    const detail = words(error).trim();
+    if (!detail) return "Could not load your other computers. Try again.";
+    return `Could not load your other computers: ${detail}`;
+  }
+
+  private static isDirectHost(space: AppSpace): boolean {
+    return (
+      space.provider === "direct" &&
+      !space.host &&
+      space.id.startsWith("direct:") &&
+      space.id.length > "direct:".length &&
+      space.sdk?.features.includes("host_spaces") === true
+    );
+  }
+
+  private static directHostId(space: AppSpace): string | undefined {
+    if (!AppModel.isDirectHost(space)) return undefined;
+    return space.name.trim() || space.id.slice("direct:".length);
+  }
+
   /** What New Space knows, freshly probed; every probe runs at once and each is bounded. */
   async newSpaceEnv(): Promise<AppWizardEnv> {
     const b = this.backend;
-    const [runtimes, storage, gpus, hosts, lume, linux, vms] = await Promise.all([
+    const generation = ++this.hostsGeneration;
+    const readHosts = b.hosts().then(
+      (hosts) => ({ ok: true as const, hosts }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    const [runtimes, storage, gpus, hostsResult, lume, linux, vms] = await Promise.all([
       b.localRuntimes(),
       b.localStorage(),
       b.gpuChoices(),
-      b.hosts(),
+      readHosts,
       b.lumeSource(),
       b.linuxSource(),
       b.runningMacosVms(),
@@ -690,7 +751,14 @@ export class AppModel {
     ]);
     this.lumeSource = lume;
     this.linuxSource = linux;
-    this.hosts = hosts;
+    if (generation === this.hostsGeneration) {
+      if (hostsResult.ok) {
+        this.hosts = hostsResult.hosts;
+        this.hostsError = null;
+      } else {
+        this.hostsError = AppModel.hostsErrorMessage(hostsResult.error);
+      }
+    }
     // Lume did not answer this time: keep what it said last.
     this.runningMacosVms = vms ?? this.runningMacosVms;
     await this.readRuntimeAdvice(runtimes);
@@ -815,7 +883,15 @@ export class AppModel {
     // on vmnet): ask now, while the person who pressed Create is here.
     if (args.on === "local") this.host.requestLocalNetwork();
     const machine = args.on.startsWith("host:") ? args.on.slice("host:".length) : undefined;
-    const provider = args.on === "local" ? this.native.AppSpaceProvider.Local : this.native.AppSpaceProvider.Relay;
+    const hostEntry = machine !== undefined ? this.hosts.find((h) => h.id === machine) : undefined;
+    const isDirect =
+      machine !== undefined &&
+      (hostEntry !== undefined
+        ? hostEntry.via === "direct"
+        : (this.hosts.length === 0 || machine.startsWith("direct:")) &&
+          this.spaces.some((s) => AppModel.isDirectHost(s) && (s.id === machine || AppModel.directHostId(s) === machine)));
+    const provider =
+      args.on === "local" ? this.native.AppSpaceProvider.Local : isDirect ? this.native.AppSpaceProvider.Direct : this.native.AppSpaceProvider.Relay;
     this.sendCreate(
       new this.native.AppCreateAction.Start({
         id: pendingId,
@@ -833,9 +909,14 @@ export class AppModel {
     );
   }
 
-  /** The name of one of your machines, from the Spaces it provides (or its own entry on the relay). */
+  /** The name of one of your machines, from the Spaces it provides (or its own entry on the relay or direct host list). */
   private machineName(id: string): string | undefined {
-    return this.spaces.find((s) => s.id === `relay:${id}`)?.name ?? this.spaces.find((s) => s.host === id && s.hostName)?.hostName;
+    return (
+      this.spaces.find((s) => s.id === `relay:${id}`)?.name ??
+      this.spaces.find((s) => s.host === id && s.hostName)?.hostName ??
+      this.hosts.find((h) => h.id === id)?.name ??
+      this.spaces.find((s) => AppModel.isDirectHost(s) && (s.id === id || AppModel.directHostId(s) === id))?.name
+    );
   }
 
   private async followCreate(args: AppCreateSpaceArgs, pendingId: string, progress?: (p: SpaceCreateProgress) => void): Promise<string> {
@@ -858,10 +939,10 @@ export class AppModel {
       });
       const id = await this.awaitAccepted(create, () => accepted, pendingId);
       this.sendCreate(new this.native.AppCreateAction.Finish({ id: pendingId, spaceId: id }));
-      await this.refresh();
+      await this.refresh(true);
       if (this.selectedSpaceId === pendingId) this.select(id);
-      // The registry lists it now: drop the pending row from the state too.
-      this.sendCreate(new this.native.AppCreateAction.Dismiss({ id: pendingId }));
+      // Listed: drop the pending row from the state too. Not listed yet (a slow or failed read): it stays until a read lists the Space.
+      if (this.registrySpaces.some((s) => s.id === id)) this.sendCreate(new this.native.AppCreateAction.Dismiss({ id: pendingId }));
       return id;
     } catch (error) {
       if (isCancelled(error)) this.sendCreate(new this.native.AppCreateAction.CancelDone({ id: pendingId }));
@@ -890,7 +971,7 @@ export class AppModel {
   /** "Connect by address": the SDK's handshake, then the list read again. */
   async addByAddress(url: string, token: string | null, name: string | null): Promise<void> {
     await this.backend.add(url, token, name);
-    await this.refresh();
+    await this.refresh(true);
   }
 
   /** Cancel on a Space still being created: the row shows Cancelling until the SDK stopped it, then goes. */
@@ -910,30 +991,31 @@ export class AppModel {
   /**
    * Delete (after the page's confirmation): the row shows Deleting at once,
    * and goes when the SDK's delete returns; a failure restores it with the
-   * banner. `removeOnly` forgets the Space and keeps it running.
+   * banner. `removeOnly` forgets the Space and keeps it running. Resolves
+   * once it is gone and rejects with why it is not.
    */
-  delete(space: AppSpace, removeOnly = false): void {
+  async delete(space: AppSpace, removeOnly = false): Promise<void> {
     // A failed create is only removed from the list.
     if (this.native.appCreatesIsPending(space.id)) {
       this.sendCreate(new this.native.AppCreateAction.Dismiss({ id: space.id }));
       return;
     }
-    if (this.isDeleting(space.id)) return;
+    if (this.isDeleting(space.id)) throw new Error(`${space.name} is already going.`);
     this.recordFeature("space_delete");
     const detail = this.native.appSpaceDetail(space);
     this.sendCreate(new this.native.AppCreateAction.DeleteStart({ id: space.id, now: AppModel.nowMs() }));
     this.usage.delete(space.id);
     this.thumbnails.remove(space.id);
-    void (async () => {
-      try {
-        await this.backend.remove(space.id, removeOnly || detail.removeOnly);
-        this.sendCreate(new this.native.AppCreateAction.DeleteDone({ id: space.id }));
-        await this.refresh();
-      } catch (error) {
-        this.sendCreate(new this.native.AppCreateAction.DeleteFail({ id: space.id }));
-        this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
-      }
-    })();
+    try {
+      await this.backend.remove(space.id, removeOnly || detail.removeOnly);
+    } catch (error) {
+      this.sendCreate(new this.native.AppCreateAction.DeleteFail({ id: space.id }));
+      this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
+      throw error;
+    }
+    this.sendCreate(new this.native.AppCreateAction.DeleteDone({ id: space.id }));
+    // It is gone, whether or not the list can be read now: the poll reads it again.
+    await this.refresh(true).catch((error) => console.warn(`[cua-spaces] the list after a delete: ${words(error)}`));
   }
 
   /**
@@ -974,7 +1056,7 @@ export class AppModel {
         for (let next = queue.shift(); next; next = queue.shift()) await one(next);
       }),
     );
-    if (todo.length > 0) await this.refresh();
+    if (todo.length > 0) await this.refresh(true);
     return ids.map((id) => results.get(id) ?? { id, ok: false, error: "No answer." });
   }
 
@@ -990,7 +1072,7 @@ export class AppModel {
       // The SDK's sentence without its kind ("permission denied: ...").
       throw new Error(brokerWords(error));
     }
-    await this.refresh();
+    await this.refresh(true);
   }
 
   /** The power button: turns the Space off (suspended or stopped, as its provider can) or back on. */
@@ -1005,7 +1087,7 @@ export class AppModel {
       try {
         await this.backend.setPower(space.id, on);
         this.sendCreate(new this.native.AppCreateAction.PowerDone({ id: space.id }));
-        await this.refresh();
+        await this.refresh(true);
       } catch (error) {
         this.sendCreate(new this.native.AppCreateAction.PowerFail({ id: space.id, error: words(error) }));
       }
@@ -1014,7 +1096,50 @@ export class AppModel {
 
   // MARK: Settings and banners
 
+  /**
+   * The experiments the daemon enforces (CI runners, Public TCP shares, Phone
+   * app) as the cua home keeps them: `cua experiments enable|disable` changes
+   * them there while the app runs.
+   */
+  refreshDaemonExperiments(): void {
+    const kept = this.native.appSettingsLoad(this.settingsPath).experiments;
+    const now = this.settings.experiments;
+    if (kept.ciRunners === now.ciRunners && kept.tcpShares === now.tcpShares && kept.mobile === now.mobile) return;
+    this.settings = { ...this.settings, experiments: { ...now, ciRunners: kept.ciRunners, tcpShares: kept.tcpShares, mobile: kept.mobile } };
+  }
+
+  /**
+   * A change the person just made in the app. It counts only once it is saved:
+   * a save that fails leaves every setting as it was and throws, so the page
+   * never shows a choice that the daemon ignores or the next launch forgets.
+   */
+  changeSettings(change: (now: AppSettings) => AppSettings): void {
+    this.refreshDaemonExperiments();
+    const before = this.settings;
+    const next = change(before);
+    try {
+      this.native.appSettingsSave(this.settingsPath, next);
+      this.settings = next;
+    } catch (error) {
+      try {
+        // The settings file is written before the experiments' switches: it may hold the change already.
+        this.native.appSettingsSave(this.settingsPath, before);
+      } catch {
+        // The first failure is the one to tell.
+      }
+      console.warn(`[cua-spaces] could not save ${this.settingsPath}: ${words(error)}`);
+      throw new Error(`Could not save your settings: ${words(error)}`);
+    } finally {
+      this.changed("settings");
+    }
+  }
+
+  /** Saves what the app itself keeps in the settings (a marker, a remembered
+   * choice); a failure is only logged. The save writes the daemon's experiments
+   * to the cua home too, so they are read again first: this app's copy may be
+   * from before `cua experiments` changed them. */
   saveSettings(): void {
+    this.refreshDaemonExperiments();
     try {
       this.native.appSettingsSave(this.settingsPath, this.settings);
     } catch (error) {
@@ -1068,13 +1193,39 @@ export class AppModel {
     await this.signIns.begin(opts);
   }
 
+  /** Who is signed in changed: what was read for the account before is forgotten, answers still on their way too. */
+  private setIdentity(who: string | null): void {
+    if (this.identity !== null && this.identity !== who) this.forgetAccountSpaces();
+    this.identity = who;
+    this.host.identity = who;
+    this.devices.reset(who !== null);
+    this.teams.reset();
+  }
+
+  /** The account left: its relay Spaces and machines go now, not when the next read answers (it may fail).
+   * What runs on this computer or was added by address stays: it works signed out. */
+  private forgetAccountSpaces(): void {
+    // Reads already asked may still answer for it.
+    this.rowsShownRead = ++this.rowsReads;
+    this.rowsInFlight = null;
+    this.hostsGeneration += 1;
+    this.hosts = [];
+    this.hostsError = null;
+    this.creatingElsewhere = [];
+    this.registrySpaces = this.registrySpaces.filter((s) => s.provider !== "relay");
+    if (this.loaded) this.recompose();
+  }
+
+  /** Reads the list for the account now signed in; a sign-in or sign-out never waits on it. */
+  private rereadList(): void {
+    void this.refresh(true).catch((error) => console.warn(`[cua-spaces] the list after an account change: ${words(error)}`));
+  }
+
   /** A session is stored (by a sign-in here or `cua auth login`). */
   private async signedIn(who: string | null): Promise<void> {
     if (!this.account) return;
-    this.identity = who ?? this.account.identity();
-    this.host.identity = this.identity;
-    this.devices.signedIn = this.identity !== null;
-    this.teams.reset();
+    this.setIdentity(who ?? this.account.identity());
+    this.rereadList();
     this.signInUrl = null;
     this.setSignIn(new this.native.AppSignInPhase.Idle());
     // Relay sharing paused while signed out comes back for its owner.
@@ -1082,6 +1233,28 @@ export class AppModel {
     await this.devices.refresh();
     this.changed("machines");
   }
+
+  /**
+   * The session is shared with the daemon and the CLI, and can end or change
+   * without this app: it expired, or `cua auth logout` or `cua auth login`
+   * ran. The app then shows who is signed in now, never the last account over
+   * another one's Spaces. A sign-in or sign-out in progress here tells its own
+   * end.
+   */
+  private followSession(signedIn: boolean): void {
+    if (this.signingOut || this.signInPhase() === "Starting" || this.signInPhase() === "Waiting") return;
+    const who = this.account?.identity() ?? null;
+    // The two reads disagree: the store could not be read, or the session changed between them. The next check tells.
+    if (signedIn !== (who !== null) || who === this.identity) return;
+    this.setIdentity(who);
+    this.rereadList();
+    this.signInUrl = null;
+    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    // Tells the page (`machines`) when it is read.
+    void this.devices.refresh().catch((error) => console.warn(`[cua-spaces] the devices after an account change: ${words(error)}`));
+  }
+
+  private signingOut = false;
 
   /** The sign-in's phase (`Idle`, `Starting`, `Waiting`, `Failed`). */
   signInPhase(): string {
@@ -1117,20 +1290,26 @@ export class AppModel {
     this.setSignIn(new this.native.AppSignInPhase.Idle());
   }
 
+  /** Signs out. Throws when the session could not be removed: it is still stored, so the app still shows it. */
   async signOut(): Promise<void> {
+    // A sign-in still open in the browser is over, whatever comes of the rest.
+    const signedInSince = this.signIns.signOut();
+    this.signInUrl = null;
+    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    this.signingOut = true;
     try {
       await this.account?.signOut();
-    } catch (error) {
-      console.warn(`[cua-spaces] sign out: ${words(error)}`);
+    } finally {
+      this.signingOut = false;
     }
-    this.identity = null;
-    this.host.identity = null;
-    this.devices.signedIn = false;
-    this.teams.reset();
+    // Signed in again while it signed out.
+    if (signedInSince()) return;
+    this.setIdentity(null);
+    this.rereadList();
     // Signed out: relay sharing stops (the setup stays to resume).
     await this.host.reconcileAccount();
     await this.devices.refresh();
-    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    this.changed("session");
     this.changed("machines");
   }
 }

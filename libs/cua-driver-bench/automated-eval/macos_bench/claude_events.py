@@ -65,7 +65,8 @@ def read_events(path: Path) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     if not path.exists():
         return events
-    for raw in path.read_text("utf-8", "replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for raw in path.read_text("utf-8", "replace").split("\n"):
         raw = raw.strip()
         if not raw:
             continue
@@ -106,7 +107,7 @@ CU_HELPER_CLASSES = {
     "app_key": "key",
     "app_scroll": "scroll",
     "app_drag": "drag",
-    "app_hover": "other",  # like Cua Driver's move_cursor
+    "app_hover": "other",  # like a buttonless driver click
 }
 
 

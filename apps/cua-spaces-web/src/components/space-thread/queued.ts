@@ -19,6 +19,8 @@ interface Queued {
   id: string;
   text: string;
   tsMs: number;
+  /** The job the Space is made for (the rest is what the person typed meanwhile). */
+  job?: boolean;
 }
 
 const useQueue = create<{ byPending: Record<string, Queued[]>; resolved: Record<string, string> }>(() => ({ byPending: {}, resolved: {} }));
@@ -40,11 +42,20 @@ export function setPrepareSink(sink: PrepareSink | null): void {
   prepareSink = sink;
 }
 
-/** Queues `text` for the Space being made under `pendingId`. */
-export function enqueue(pendingId: string, text: string): void {
-  const q: Queued = { id: `q${++n}`, text: text.trim(), tsMs: Date.now() };
+const change = (pendingId: string, f: (now: Queued[]) => Queued[]) =>
+  useQueue.setState((s) => ({ byPending: { ...s.byPending, [pendingId]: f(s.byPending[pendingId] ?? []) } }));
+
+/** Queues `text` for the Space being made under `pendingId`; `job` marks the job it is made for. */
+export function enqueue(pendingId: string, text: string, { job = false }: { job?: boolean } = {}): void {
+  const q: Queued = { id: `q${++n}`, text: text.trim(), tsMs: Date.now(), ...(job ? { job } : {}) };
   if (!q.text) return;
-  useQueue.setState((s) => ({ byPending: { ...s.byPending, [pendingId]: [...(s.byPending[pendingId] ?? []), q] } }));
+  change(pendingId, (now) => [...now, q]);
+}
+
+/** Puts messages an earlier try could not send ahead of what was typed since. */
+export function requeue(pendingId: string, texts: readonly string[]): void {
+  const again = texts.map((text): Queued => ({ id: `q${++n}`, text, tsMs: Date.now() }));
+  change(pendingId, (now) => [...again, ...now]);
 }
 
 /** The create finished: `pendingId` is `spaceId` now (its queue shows there until sent). */
@@ -53,9 +64,21 @@ export function resolveQueue(pendingId: string, spaceId: string): void {
 }
 
 /**
- * Drops what `pendingId` shows without sending it: the message was posted by another path (a home's briefed
- * first message), so it is in the thread for real now.
+ * Drops the job `pendingId` shows without sending it: it was posted by another path (a home's briefed first
+ * message), so it is in the thread for real now. What the person typed meanwhile stays, to be sent after it.
  */
+export function dropJob(pendingId: string): void {
+  change(pendingId, (now) => now.filter((q) => !q.job));
+}
+
+/** Empties the queue of a Space that could not be used; answers what the person typed, which nothing else has. */
+export function takeTyped(pendingId: string): string[] {
+  const typed = (useQueue.getState().byPending[pendingId] ?? []).filter((q) => !q.job).map((q) => q.text);
+  dropQueue(pendingId);
+  return typed;
+}
+
+/** Drops everything `pendingId` shows, unsent (the person signed out). */
 export function dropQueue(pendingId: string): void {
   useQueue.setState((s) => {
     const { [pendingId]: _gone, ...rest } = s.byPending;
@@ -63,14 +86,22 @@ export function dropQueue(pendingId: string): void {
   });
 }
 
-/** Sends the queue of `pendingId` in order; each message leaves it once posted. Safe to call twice. */
-export async function flushQueue(pendingId: string, send: (text: string) => Promise<void>): Promise<void> {
+/**
+ * Sends the queue of `pendingId` in order (`jobOnly`: just its job). Safe to call twice. One that can't be sent goes
+ * back to the front, and the rest waits behind it.
+ */
+export async function flushQueue(pendingId: string, send: (text: string) => Promise<void>, { jobOnly = false }: { jobOnly?: boolean } = {}): Promise<void> {
   for (;;) {
-    const next = useQueue.getState().byPending[pendingId]?.[0];
+    const next = useQueue.getState().byPending[pendingId]?.find((q) => !jobOnly || q.job);
     if (!next) return;
     // Taken before sending, so a second flusher never sends it again.
-    useQueue.setState((s) => ({ byPending: { ...s.byPending, [pendingId]: (s.byPending[pendingId] ?? []).filter((q) => q.id !== next.id) } }));
-    await send(next.text);
+    change(pendingId, (now) => now.filter((q) => q.id !== next.id));
+    try {
+      await send(next.text);
+    } catch (e) {
+      change(pendingId, (now) => [next, ...now]);
+      throw e;
+    }
   }
 }
 

@@ -363,6 +363,7 @@ mod fs {
                 PromoteLimits {
                     max_bytes: 100,
                     max_files: 10,
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -376,6 +377,7 @@ mod fs {
                 PromoteLimits {
                     max_bytes: 1 << 20,
                     max_files: 0,
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -423,6 +425,92 @@ mod fs {
             .unwrap_err();
         assert!(matches!(e, PromoteError::Unsafe(_)), "{e}");
         assert!(before.exists());
+    }
+
+    #[test]
+    fn a_link_that_climbs_out_through_another_link_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let root = CacheRoot::new(d.path().join("cache"));
+        let key = scope_key("a", "o/r");
+        // The second one counts as inside when `up` is taken for a folder.
+        let t = tar_of(d.path(), |s| {
+            std::fs::create_dir_all(s.join("a/b")).unwrap();
+            std::os::unix::fs::symlink("../..", s.join("a/b/up")).unwrap();
+            std::os::unix::fs::symlink("up/../../x", s.join("a/b/out")).unwrap();
+        });
+        let e = root
+            .promote(
+                &key,
+                "cargo",
+                "any",
+                &[("registry", &t)],
+                PromoteLimits::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(e, PromoteError::Unsafe(_)), "{e}");
+        assert!(root.current(&key, "cargo", "any").is_none());
+    }
+
+    #[test]
+    fn the_limits_are_the_deltas_not_the_stores() {
+        let d = tempfile::tempdir().unwrap();
+        let root = CacheRoot::new(d.path().join("cache"));
+        let key = scope_key("a", "o/r");
+        for name in ["a", "b", "c"] {
+            std::thread::sleep(Duration::from_millis(3));
+            let t = tar_of(d.path(), |s| {
+                std::fs::write(s.join(name), vec![1u8; 3000]).unwrap()
+            });
+            let limits = PromoteLimits {
+                max_bytes: 4096,
+                max_files: 1,
+                ..Default::default()
+            };
+            let p = root
+                .promote(&key, "cargo", "any", &[("registry", &t)], limits)
+                .unwrap();
+            assert_eq!((p.files, p.bytes), (1, 3000), "{name}");
+        }
+        let cur = root.current(&key, "cargo", "any").unwrap().join("registry");
+        for name in ["a", "b", "c"] {
+            assert!(cur.join(name).is_file(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_delta_replaces_what_is_there_and_a_store_past_its_cap_starts_again() {
+        let d = tempfile::tempdir().unwrap();
+        let root = CacheRoot::new(d.path().join("cache"));
+        let key = scope_key("a", "o/r");
+        let add = |build: &dyn Fn(&Path)| {
+            std::thread::sleep(Duration::from_millis(3));
+            let t = tar_of(d.path(), build);
+            let limits = PromoteLimits {
+                max_store_bytes: 1000,
+                ..Default::default()
+            };
+            root.promote(&key, "cargo", "any", &[("registry", &t)], limits)
+                .unwrap();
+            root.current(&key, "cargo", "any").unwrap().join("registry")
+        };
+        let v1 = add(&|s| {
+            std::fs::create_dir(s.join("dir")).unwrap();
+            std::fs::write(s.join("dir/f"), b"1").unwrap();
+            std::fs::write(s.join("t"), b"t").unwrap();
+            std::os::unix::fs::symlink("t", s.join("l")).unwrap();
+        });
+        // A file over a link replaces the link, not what it points to.
+        let v2 = add(&|s| {
+            std::fs::write(s.join("l"), b"new").unwrap();
+            std::fs::create_dir(s.join("dir")).unwrap();
+            std::fs::write(s.join("dir/g"), b"2").unwrap();
+        });
+        assert!(!v2.join("l").is_symlink());
+        assert_eq!(std::fs::read(v2.join("t")).unwrap(), b"t");
+        assert!(v2.join("dir/f").is_file() && v2.join("dir/g").is_file());
+        assert!(v1.join("l").is_symlink(), "the old version is untouched");
+        let v3 = add(&|s| std::fs::write(s.join("big"), [0; 999]).unwrap());
+        assert!(v3.join("big").is_file() && !v3.join("t").exists());
     }
 
     #[test]

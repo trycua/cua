@@ -360,20 +360,22 @@ pub const SOFT_VALUE: f64 = 0.9;
 /// What room for one Space of `per` is worth now when more like it are
 /// expected: [`SOFT_VALUE`] x the cheapest share of a machine that would hold it for
 /// `duration_secs` (whole groups of `count` count as one item). Buying now
-/// wins when it is no dearer than buying again later.
+/// wins when it is no dearer than buying again later. Nothing when no offer
+/// holds it, and always less than a real Space's place ([`UNPLACED_USD`]).
 pub fn soft_value(per: Shape, whole_count: u32, duration_secs: u64, offers: &[Offer]) -> f64 {
     let unit = per.times(u64::from(whole_count.max(1)));
-    offers
+    let share = offers
         .iter()
         .filter(|o| !o.one_space_each)
         .filter_map(|o| {
             let n = o.capacity.how_many(unit);
             (n > 0 && n < u64::MAX).then(|| o.cost_for(duration_secs) / n as f64)
         })
-        .fold(f64::INFINITY, f64::min)
-        .min(1e6)
-        * SOFT_VALUE
-        / f64::from(whole_count.max(1))
+        .fold(f64::INFINITY, f64::min);
+    if !share.is_finite() {
+        return 0.0;
+    }
+    share.min(UNPLACED_USD) * SOFT_VALUE / f64::from(whole_count.max(1))
 }
 
 fn h_step(h: &Host) -> u64 {
@@ -574,8 +576,11 @@ pub fn plan_valid(
     if new_hosts > c.max_new_hosts {
         return Err(format!("more than {} new machines", c.max_new_hosts));
     }
-    let relay = c.relay_used + relay_added_with(p, c.space_takes_relay);
-    if relay > c.relay_limit {
+    // The limits are on what a plan adds: one that adds nothing stands even
+    // when they are already passed (a cap lowered under what runs).
+    let relay_added = relay_added_with(p, c.space_takes_relay);
+    let relay = c.relay_used + relay_added;
+    if relay_added > 0 && relay > c.relay_limit {
         return Err(format!(
             "{relay} relay machines (the account allows {})",
             c.relay_limit
@@ -583,6 +588,7 @@ pub fn plan_valid(
     }
     let rate: f64 = p.new_hosts.iter().map(|n| n.usd_per_hour).sum();
     if let Some(m) = c.max_usd_per_hour
+        && rate > 0.0
         && c.running_usd_per_hour + rate > m + 1e-9
     {
         return Err(format!(
@@ -596,6 +602,7 @@ pub fn plan_valid(
         .map(|n| n.usd_per_hour * n.billed_secs as f64 / 3600.0)
         .sum();
     if let Some(b) = c.budget_left_usd
+        && spend > 0.0
         && spend > b + 1e-9
     {
         return Err(format!(
@@ -1204,30 +1211,42 @@ pub fn greedy_with(
             .iter()
             .filter(|b| !offers[b.offer.unwrap()].one_space_each)
             .count() as u32;
-        let cheapest = uo.iter().filter(|(_, o)| !o.one_space_each).min_by(|a, b| {
-            a.1.cost_for(0)
-                .partial_cmp(&b.1.cost_for(0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if let Some((oi, o)) = cheapest {
-            for _ in opened..n.min(c.max_new_hosts) {
-                if o.usd_per_hour > rate_left + 1e-12
-                    || o.cost_for(0) > budget_left + 1e-12
-                    || relay_left == 0
-                {
-                    break;
-                }
-                rate_left -= o.usd_per_hour;
-                budget_left -= o.cost_for(0);
-                relay_left -= 1;
-                bins.push(Bin {
-                    offer: Some(*oi),
-                    room: o.capacity,
-                    max_dur: 0,
-                    images: BTreeSet::new(),
-                });
-                on_new.push((usize::MAX, bins.len() - 1, 0));
+        for _ in opened..n.min(c.max_new_hosts) {
+            if relay_left == 0 {
+                break;
             }
+            // Within what the limits still leave, as for any new machine.
+            let cheapest = uo
+                .iter()
+                .filter(|(_, o)| {
+                    !o.one_space_each
+                        && prov_left.get(&o.provider).is_none_or(|left| *left > 0)
+                        && quota_left.get(&o.quota).is_none_or(|q| *q >= o.vcpus)
+                        && o.usd_per_hour <= rate_left + 1e-12
+                        && o.cost_for(0) <= budget_left + 1e-12
+                })
+                .min_by(|a, b| {
+                    a.1.cost_for(0)
+                        .partial_cmp(&b.1.cost_for(0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            let Some((oi, o)) = cheapest else { break };
+            if let Some(left) = prov_left.get_mut(&o.provider) {
+                *left -= 1;
+            }
+            if let Some(q) = quota_left.get_mut(&o.quota) {
+                *q -= o.vcpus;
+            }
+            rate_left -= o.usd_per_hour;
+            budget_left -= o.cost_for(0);
+            relay_left -= 1;
+            bins.push(Bin {
+                offer: Some(*oi),
+                room: o.capacity,
+                max_dur: 0,
+                images: BTreeSet::new(),
+            });
+            on_new.push((usize::MAX, bins.len() - 1, 0));
         }
     }
     // Machines that got work, in the order they were opened.

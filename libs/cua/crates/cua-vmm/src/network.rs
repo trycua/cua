@@ -230,7 +230,8 @@ impl EgressVia {
             return Ok(Some(EgressVia::Socks5(w.to_string())));
         }
         Err(PolicyError(format!(
-            "exit {w:?}: internet, this-computer, space:<name> or socks5://host:port"
+            "exit {:?}: internet, this-computer, space:<name> or socks5://host:port",
+            without_login(w)
         )))
     }
 
@@ -272,9 +273,25 @@ pub struct Socks5Target {
     pub remote_dns: bool,
 }
 
+/// `url` as an error may show it: without the user and password in it.
+fn without_login(url: &str) -> String {
+    let Some((before, host)) = url.rsplit_once('@') else {
+        return url.to_string();
+    };
+    match before.split_once("://") {
+        Some((scheme, _)) => format!("{scheme}://***@{host}"),
+        None => format!("***@{host}"),
+    }
+}
+
 /// Parses `socks5://[user:pass@]host:port`.
 pub fn socks5_target(url: &str) -> Result<Socks5Target, PolicyError> {
-    let bad = || PolicyError(format!("{url:?}: socks5://[user:pass@]host:port"));
+    let bad = || {
+        PolicyError(format!(
+            "{:?}: socks5://[user:pass@]host:port",
+            without_login(url)
+        ))
+    };
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
     let remote_dns = match scheme.to_ascii_lowercase().as_str() {
         "socks5" => false,
@@ -427,6 +444,17 @@ impl NetworkSettings {
             socks5_target(url)?;
         }
         Ok(())
+    }
+
+    /// These settings without who widened them and when, which is no rule: what
+    /// a memory snapshot is keyed by. One recorded under other rules may hold
+    /// what this Space could not have reached.
+    #[cfg(any(feature = "container", feature = "microvm", feature = "qemu"))]
+    pub(crate) fn rules_only(&self) -> NetworkSettings {
+        NetworkSettings {
+            widened_by: None,
+            ..self.clone()
+        }
     }
 
     /// The rules the exit applies to each connection it makes for the
@@ -612,15 +640,11 @@ impl NetworkSettings {
         let mine = compiled(self);
         let theirs = compiled(parent);
         // A name stays allowed only where the other side lets it through
-        // too: it names it, or it reaches the internet and doesn't block it.
+        // too: it names it (or a wildcard over it), or it reaches the
+        // internet and doesn't block it.
         let name_ok = |other: &NetworkSettings, name: &str| {
-            let (_, d) = other.custom.split_domains();
-            let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-            if d.deny.contains(&name) {
-                false
-            } else {
-                d.allow.contains(&name) || !other.default_drops()
-            }
+            let (_, names) = other.custom.split_domains();
+            names.allows(name, !other.default_drops())
         };
         let keep =
             |list: &[String], other: &Rules, other_settings: &NetworkSettings| -> Vec<String> {
@@ -718,15 +742,30 @@ fn all_nets() -> [Net; 2] {
     ]
 }
 
-/// Cloud metadata endpoints: AWS (IPv4 and IPv6), ECS, Azure's wireserver
-/// and Alibaba's. Always blocked.
-pub const METADATA: [&str; 5] = [
+/// Cloud metadata and credentials endpoints over IPv4: AWS, Google Cloud and
+/// most others, ECS tasks, the EKS Pod Identity Agent, Azure's wireserver and
+/// Alibaba's. Always blocked. The one list: cloud computers
+/// (`cua-byoc`) block these too, and the Go gateway (`libs/cua/netgw`,
+/// `metadataNets`) has the same.
+pub const METADATA_V4: [&str; 5] = [
     "169.254.169.254/32",
     "169.254.170.2/32",
-    "fd00:ec2::254/128",
+    "169.254.170.23/32",
     "168.63.129.16/32",
     "100.100.100.200/32",
 ];
+
+/// The IPv6 ones: the EKS Pod Identity Agent, AWS, and Google Cloud's
+/// metadata server on IPv6-only instances.
+pub const METADATA_V6: [&str; 3] = ["fd00:ec2::23/128", "fd00:ec2::254/128", "fd20:ce::254/128"];
+
+/// [`METADATA_V4`] and [`METADATA_V6`].
+pub fn metadata_nets() -> impl Iterator<Item = Net> {
+    METADATA_V4
+        .iter()
+        .chain(&METADATA_V6)
+        .map(|s| Net::parse(s).expect("a valid built-in network"))
+}
 
 /// Private and link-local networks: blocked unless `lan`.
 pub const DEFAULT_DENY_LAN: [&str; 6] = [
@@ -1109,11 +1148,8 @@ pub fn compile_mode(
         }
     }
     // 1. Platform denies.
-    for n in nets(&METADATA) {
+    for n in metadata_nets() {
         r.push(Rule::net(n, false, Reason::PlatformMetadata));
-    }
-    for n in &ctx.other_trees {
-        r.push(Rule::net(*n, false, Reason::PlatformOtherTree));
     }
     let host: Vec<IpAddr> = dedup(ctx.host_aliases.iter().chain(&ctx.host_addrs).copied());
     if !ctx.daemon_ports.is_empty() {
@@ -1163,6 +1199,14 @@ pub fn compile_mode(
         }
         // Every address of the enforcing host, whatever it is.
         r.push(Rule::host_local(false, Reason::DefaultHost));
+    }
+    // 3b. Other trees' Spaces. After the host: an engine's default bridge is
+    //     a tree's subnet whose gateway is the host's own alias (the managed
+    //     Windows runtime's 10.230.0.1), so the host's rules above decide
+    //     that address, and everything else in the subnet is blocked here,
+    //     still ahead of the user's lists.
+    for n in &ctx.other_trees {
+        r.push(Rule::net(*n, false, Reason::PlatformOtherTree));
     }
     // 4. The user's lists: an explicit deny beats the tree's own allow.
     r.extend(user.rules);

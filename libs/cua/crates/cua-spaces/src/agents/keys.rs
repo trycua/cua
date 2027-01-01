@@ -110,34 +110,14 @@ pub fn shell_value(shell: &std::path::Path, name: &str) -> Option<String> {
 /// Runs `script` in a login, interactive `shell` with stdin closed, stopped
 /// after [`SHELL_WAIT`]; what it printed.
 fn run_shell(shell: &std::path::Path, script: &str) -> Option<String> {
-    let mut child = std::process::Command::new(shell)
+    let child = std::process::Command::new(shell)
         .args(["-l", "-i", "-c", script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut out, &mut s);
-        String::from_utf8_lossy(&s).into_owned()
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < SHELL_WAIT => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    reader.join().ok()
+    super::output::output_within(child, SHELL_WAIT).map(|(_, out, _)| out)
 }
 
 /// Which of [`shell_allowed`] your login shell has set (names only), in one
@@ -558,7 +538,7 @@ const fn file_store_reason() -> &'static str {
     if cfg!(target_os = "macos") {
         "this build of cua keeps credentials in a file, and agent keys are only kept in the Keychain (a Cua-signed build of Cua Spaces does). Set the key for the Cua daemon instead"
     } else if cfg!(target_os = "windows") {
-        "cua is set to keep credentials in a file (CUA_CREDENTIAL_STORE=file), and agent keys are only kept in Windows Credential Manager. Set the key for the Cua daemon instead"
+        "cua is set to keep credentials in a file (CUA_CREDENTIAL_STORE=file), and agent keys are only kept in Windows Credential Manager or the Windows DPAPI store. Set the key for the Cua daemon instead"
     } else {
         "cua has no secure place to keep agent keys on this computer yet, and they are never saved to a file. Set the key for the Cua daemon instead"
     }
@@ -578,7 +558,7 @@ impl AgentKeys {
     /// credentials, and [`AgentKeys::insecure`] says so.
     pub fn new_for(store: cua_auth::Store, channel: cua_home::channel::CuaChannel) -> Self {
         let mut insecure = None;
-        let store = if store.kind() == "keychain" {
+        let store = if store.is_os_protected() {
             Some(store)
         } else if let (true, cua_auth::Store::File(p)) =
             (channel.allows_insecure_dev_store(), &store)
@@ -622,8 +602,11 @@ impl AgentKeys {
     }
 
     /// A small item kept beside the keys (what a person chose, not a secret).
-    pub(crate) fn aux_load(&self, name: &str) -> Option<Vec<u8>> {
-        self.store.as_ref()?.load_secret(name).ok().flatten()
+    pub(crate) fn aux_load(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match &self.store {
+            Some(store) => store.load_secret(name).map_err(store_err),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn aux_save(&self, name: &str, bytes: &[u8]) -> Result<()> {
@@ -691,7 +674,10 @@ impl AgentKeys {
     pub fn report(&self) -> Result<KeysReport> {
         Ok(KeysReport {
             keys: self.list()?,
-            uses: self.uses(),
+            uses: self.uses().unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "agent keys: which key each app uses can't be read");
+                BTreeMap::new()
+            }),
             providers: providers(),
             available: self.available(),
             unavailable: self.unavailable.clone(),
@@ -704,7 +690,7 @@ impl AgentKeys {
     /// Off unless they did: a saved Claude Code or ChatGPT sign-in then stays
     /// on This Mac, and other computers sign in themselves.
     pub fn copy_sign_in(&self) -> bool {
-        self.aux_load(COPY_SIGN_IN_ITEM).as_deref() == Some(b"on".as_slice())
+        matches!(self.aux_load(COPY_SIGN_IN_ITEM), Ok(Some(v)) if v == b"on")
     }
 
     /// Turns "Copy my sign-in to my other computers" on or off.
@@ -920,6 +906,9 @@ impl AgentKeys {
         if self.store.is_none() {
             return Ok(false);
         }
+        // Read before anything is removed: an app told to use the removed key
+        // must be found, or it would move to the one that takes its place.
+        let mut all = self.uses_to_change()?;
         let mut g = self.lock();
         let mut keys = self.read(&mut g, true)?;
         let Some(at) = keys.iter().position(|k| k.env == env && k.slot.is_none()) else {
@@ -940,7 +929,6 @@ impl AgentKeys {
         drop(g);
         // An app told to use the key just removed has no credential now (it says so); it is
         // not moved to the key that took its place.
-        let mut all = self.uses();
         let mut changed = false;
         for u in all
             .values_mut()
@@ -1209,25 +1197,32 @@ pub enum Chosen {
 }
 
 impl AgentKeys {
-    /// Which credential each switchable app was told to use (names only).
-    pub fn uses(&self) -> BTreeMap<String, UseChoice> {
-        let Some(store) = &self.store else {
-            return BTreeMap::new();
-        };
+    /// Which credential each switchable app was told to use (names only). An
+    /// error when what was chosen can't be read: that is not "nothing was
+    /// chosen".
+    pub fn uses(&self) -> Result<BTreeMap<String, UseChoice>> {
         let mut g = self.uses_cache.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((at, m)) = g.as_ref()
             && at.elapsed() < CACHE_FOR
         {
-            return m.clone();
+            return Ok(m.clone());
         }
-        let m = match store.load_secret(USES_NAME) {
-            Ok(Some(bytes)) => {
-                serde_json::from_slice::<BTreeMap<String, UseChoice>>(&bytes).unwrap_or_default()
-            }
-            _ => BTreeMap::new(),
+        let m: BTreeMap<String, UseChoice> = match self.aux_load(USES_NAME)? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => BTreeMap::new(),
         };
         *g = Some((Instant::now(), m.clone()));
-        m
+        Ok(m)
+    }
+
+    /// [`Self::uses`] as stored now, to change them. A store that can't be
+    /// read is an error, so no other app's choice is lost; one that holds
+    /// nothing usable starts over with what the person chooses.
+    fn uses_to_change(&self) -> Result<BTreeMap<String, UseChoice>> {
+        Ok(self
+            .aux_load(USES_NAME)?
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default())
     }
 
     /// Tells `app` (a switchable app's setup id) which saved credential to use,
@@ -1270,7 +1265,7 @@ impl AgentKeys {
                 })
             }
         };
-        let mut all = self.uses();
+        let mut all = self.uses_to_change()?;
         match new {
             Some(c) => {
                 all.insert(app.to_string(), c);
@@ -1293,7 +1288,14 @@ impl AgentKeys {
     /// What `app` was told to use, against what is saved now.
     pub fn chosen(&self, app: &str) -> Chosen {
         let app = choice_app(app);
-        let Some(u) = self.uses().remove(app) else {
+        let u = match self.uses() {
+            Ok(mut uses) => uses.remove(app),
+            Err(e) => {
+                tracing::warn!(app, error = %e, "agent keys: which key to use can't be read; none is given");
+                return Chosen::Gone;
+            }
+        };
+        let Some(u) = u else {
             return Chosen::NoChoice;
         };
         let mut g = self.lock();
@@ -1536,6 +1538,10 @@ impl AgentKeys {
         if !todo.is_empty() {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(6))
+                // A redirect would carry `x-api-key` / `x-goog-api-key` on to
+                // whatever host it names (only `Authorization` is dropped on
+                // the way), and that host's answer says nothing of the key.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| Error::Agent(e.to_string()))?;
             let mut rejected: Vec<(String, u64)> = vec![];
@@ -1610,7 +1616,15 @@ pub fn mark_rejected_for_run(harness: &str, provider: &str) {
     envs.sort_unstable();
     envs.dedup();
     // An app told to use a key beside the first one: that key is the one refused.
-    if let Some(u) = global().uses().remove(choice_app(harness))
+    let used = match global().uses() {
+        Ok(mut uses) => uses.remove(choice_app(harness)),
+        Err(e) => {
+            // Which key was refused is not known: none is marked for it.
+            tracing::warn!(error = %e, "agent keys: could not note a rejected credential");
+            return;
+        }
+    };
+    if let Some(u) = used
         && u.provider == provider
         && let Some(slot) = u.slot.as_deref()
     {
@@ -2360,6 +2374,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&vault);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dpapi_store_holds_agent_keys_without_insecure_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let dpapi = cua_auth::Store::Dpapi(dir.path().join("dpapi"));
+        let keys = AgentKeys::new_for(dpapi.clone(), cua_home::channel::CuaChannel::Stable);
+        assert!(keys.available());
+        assert!(keys.insecure().is_none());
+        keys.set("anthropic", None, "sk-ant-dpapi-test-4321")
+            .unwrap();
+        let reopened = AgentKeys::new_for(dpapi, cua_home::channel::CuaChannel::Stable);
+        let r = reopened.report().unwrap();
+        assert!(r.available && r.unavailable.is_none() && r.insecure.is_none());
+        assert_eq!(r.keys.len(), 1);
+        assert_eq!(r.keys[0].last4, "4321");
+        assert!(reopened.remove("ANTHROPIC_API_KEY").unwrap());
+    }
+
     #[test]
     fn other_names_must_be_safe_env_names() {
         for ok in ["MISTRAL_API_KEY", "groq_key", "_X", "A1"] {
@@ -2457,6 +2489,27 @@ mod tests {
         );
         assert_eq!(shell_value(&shell, "PATH"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_the_profile_leaves_running_does_not_hold_up_the_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // The profile starts an agent that keeps the shell's output open.
+        let shell = dir.path().join("fake-shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nsleep 20 &\nOPENAI_API_KEY=sk-test-0000-1234; export OPENAI_API_KEY\nshift 3\nexec /bin/sh -c \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            shell_value(&shell, "OPENAI_API_KEY").as_deref(),
+            Some("sk-test-0000-1234")
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -3089,9 +3142,9 @@ mod tests {
         assert_eq!(report.uses["hermes"].provider, "anthropic");
         // It outlives the handle, and clearing it removes it.
         let again = AgentKeys::new(cua_auth::Store::TestKeychain(dir.clone()));
-        assert_eq!(again.uses().len(), 1);
+        assert_eq!(again.uses().unwrap().len(), 1);
         again.set_use("hermes", None).unwrap();
-        assert!(again.uses().is_empty());
+        assert!(again.uses().unwrap().is_empty());
         // A key refused by a run is the chosen one, not the first.
         keys.set_use("hermes", Some(("ANTHROPIC_API_KEY", Some(&slot))))
             .unwrap();
@@ -3121,6 +3174,78 @@ mod tests {
             .unwrap()
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider's redirect is no answer about the key, and the key goes to no other host.
+    #[tokio::test]
+    async fn a_key_check_never_follows_a_redirect_with_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (elsewhere, hits) = provider().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = CheckEndpoints::all_at(&format!("http://{}/", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut vec![0u8; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {elsewhere}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let (keys, dir) = temp_keys();
+        keys.set("anthropic", None, "sk-ant-moved-4444-abcd")
+            .unwrap();
+        keys.set("google", None, "AIza-moved-5555-wxyz").unwrap();
+        let report = keys.recheck(&ep).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(report.keys.iter().all(|k| !k.expired), "nobody refused it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_that_cannot_be_read_is_neither_ignored_nor_overwritten() {
+        let (keys, dir) = temp_keys();
+        let f = BTreeMap::new();
+        keys.set("anthropic", None, "sk-ant-api03-first-aaaa")
+            .unwrap();
+        let work = "sk-ant-api03-work-bbbb";
+        let slot = keys
+            .set_slot("anthropic", None, work, None, &f, None, true)
+            .unwrap()
+            .slot
+            .unwrap();
+        let var = "ANTHROPIC_API_KEY";
+        keys.set_use("hermes", Some((var, Some(&slot)))).unwrap();
+        keys.set_use("claude-code", Some((var, None))).unwrap();
+
+        // The store does not answer for the choices.
+        let (file, aside) = (dir.join(USES_NAME), dir.join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let again = AgentKeys::new(cua_auth::Store::TestKeychain(dir.clone()));
+        // Not "nothing was chosen", which hands out another key.
+        assert_eq!(again.chosen("hermes"), Chosen::Gone);
+        // Changes that would lose the other choices are refused whole.
+        assert!(again.set_use("claude-code", None).is_err());
+        assert!(again.remove_first(var).is_err());
+        assert_eq!(again.list().unwrap().len(), 2);
+
+        // It answers again: at once, and with every choice still there.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        assert!(matches!(again.chosen("hermes"), Chosen::Found { value, .. } if value == work));
+        again.set_use("claude-code", None).unwrap();
+        assert!(matches!(again.chosen("hermes"), Chosen::Found { value, .. } if value == work));
+
+        // Choices that make no sense start over with what the person picks.
+        cua_auth::Store::TestKeychain(dir.clone())
+            .save_secret(USES_NAME, b"not json")
+            .unwrap();
+        let broken = AgentKeys::new(cua_auth::Store::TestKeychain(dir.clone()));
+        assert_eq!(broken.chosen("hermes"), Chosen::Gone);
+        broken.set_use("hermes", Some((var, None))).unwrap();
+        assert!(matches!(broken.chosen("hermes"), Chosen::Found { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,9 +7,7 @@ Claude Code can use both Cua products: Cua Driver for the apps on the computer i
 
 ## Cua Driver
 
-The Cua Driver install line already connects Claude Code. To connect it later, run `cua-driver connect --client claude`, then restart Claude Code. It adds the `cua-driver` server and installs the agent skill for native skill activation, and running it again changes nothing.
-
-`cua-driver mcp-config --client claude` prints the same setup as a command you can run yourself. See [Connect your agent](/cua-driver/guides/connect-your-agent) for the skill, permissions and the other clients.
+`cua connect setup --cua-driver --agents claude-code` adds the `cua-driver` server and installs the agent skill for native skill activation. Restart Claude Code afterwards. Running it again changes nothing. See [Connect your agent](/cua-driver/guides/connect-your-agent) for the setup by hand, permissions and the other clients.
 
 ## Cua Spaces
 

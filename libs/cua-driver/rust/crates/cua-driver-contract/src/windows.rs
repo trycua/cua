@@ -31,12 +31,100 @@ fn nullable_z_index_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type":["integer","null"]})
 }
 
+/// Tri-state checked value reported for a checkable control.
+///
+/// Serializes on the wire as `true`, `false`, or `"mixed"`. Absent when a
+/// control is not checkable or the platform does not report its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CheckedState {
+    Checked,
+    Unchecked,
+    Mixed,
+}
+
+impl CheckedState {
+    /// Boolean value when the control is definitely checked or unchecked, or
+    /// `None` for [`Self::Mixed`].
+    pub const fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Checked => Some(true),
+            Self::Unchecked => Some(false),
+            Self::Mixed => None,
+        }
+    }
+}
+
+impl Serialize for CheckedState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Checked => serializer.serialize_bool(true),
+            Self::Unchecked => serializer.serialize_bool(false),
+            Self::Mixed => serializer.serialize_str("mixed"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CheckedState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CheckedStateVisitor;
+
+        impl serde::de::Visitor<'_> for CheckedStateVisitor {
+            type Value = CheckedState;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("true, false, or \"mixed\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    CheckedState::Checked
+                } else {
+                    CheckedState::Unchecked
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "mixed" => Ok(CheckedState::Mixed),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(value), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(CheckedStateVisitor)
+    }
+}
+
+fn nullable_checked_state_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "anyOf": [
+            {"type": "boolean"},
+            {"enum": ["mixed"], "type": "string"},
+            {"type": "null"}
+        ]
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct ListAppsInput {}
 
 impl ToolInput for ListAppsInput {
     const TOOL_NAME: &'static str = "list_apps";
+}
+
+// Keep the original empty ListAppsInput constructible by existing SDK clients.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppDiscoveryInput {
+    /// Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub defaults_only: Option<bool>,
+}
+
+impl ToolInput for AppDiscoveryInput {
+    const TOOL_NAME: &'static str = ListAppsInput::TOOL_NAME;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -89,9 +177,6 @@ pub struct GetWindowStateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "positive_integer_schema")]
     pub max_depth: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "positive_integer_schema")]
-    pub max_dimension: Option<u32>,
     /// Optional per-call long-edge ceiling. Zero requests native resolution;
     /// omit it to preserve the configured session or global behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,7 +236,7 @@ impl ToolInput for GetWindowStateInput {
         if self.pid == 0 || self.window_id == 0 {
             return Err("window observation requires positive process and window IDs".into());
         }
-        if [self.max_elements, self.max_depth, self.max_dimension].contains(&Some(0)) {
+        if [self.max_elements, self.max_depth].contains(&Some(0)) {
             return Err("window observation limits must be positive".into());
         }
         if self
@@ -201,6 +286,66 @@ pub struct ListAppsOutput {
 
 impl ToolOutput for ListAppsOutput {}
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferredAppSource {
+    OsDefault,
+    Running,
+    Installed,
+}
+
+/// An application identity, without command lines, file paths or window titles.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct PreferredApp {
+    pub name: String,
+    pub identifier: String,
+    pub source: PreferredAppSource,
+}
+
+/// Each category is omitted when no permitted candidate is known.
+#[derive(
+    Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record,
+)]
+pub struct DefaultApps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub browser: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub mail: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub editor: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub pdf: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub terminal: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub music: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub chat: Option<PreferredApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PreferredApp")]
+    pub notes: Option<PreferredApp>,
+}
+
+/// The extended wire response. Older daemons can omit the summary and older
+/// clients can still read the original ListAppsOutput projection.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AppDiscoveryOutput {
+    #[serde(flatten)]
+    pub inventory: ListAppsOutput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DefaultApps")]
+    pub default_apps: Option<DefaultApps>,
+}
+
+impl ToolOutput for AppDiscoveryOutput {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct WindowBounds {
     pub x: f64,
@@ -233,6 +378,55 @@ pub struct WindowInfo {
     pub on_current_space: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_ids: Option<Vec<u64>>,
+    /// What the window is when it is not an ordinary application window.
+    /// `"window_sharing_indicator"` marks the indicator macOS attaches to an
+    /// app during capture. `"passive_popup"` marks a nonmodal popup such as
+    /// autocomplete while another window keeps keyboard focus. Skip both
+    /// when choosing an input window. Omitted for ordinary windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub kind: Option<String>,
+}
+
+/// What a native window is to a caller. Each platform classifies its windows
+/// once, where it reads them. Listing, event tracking and target selection
+/// share the answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowKind {
+    #[default]
+    Normal,
+    /// A dialog, alert or sheet that takes its owner's input.
+    ModalOrSheet,
+    /// A nonmodal popup such as autocomplete, while another window keeps
+    /// keyboard focus.
+    TransientPopup,
+    /// The control macOS attaches to an app while something captures it.
+    SharingIndicator,
+    /// Decoration that no tool can read or focus. Never listed.
+    BackdropIgnore,
+}
+
+impl WindowKind {
+    /// [`WindowInfo::kind`]. Windows a caller may choose carry none.
+    pub const fn tag(self) -> Option<&'static str> {
+        match self {
+            Self::SharingIndicator => Some("window_sharing_indicator"),
+            Self::TransientPopup => Some("passive_popup"),
+            Self::Normal | Self::ModalOrSheet | Self::BackdropIgnore => None,
+        }
+    }
+
+    pub fn from_tag(tag: Option<&str>) -> Self {
+        [Self::SharingIndicator, Self::TransientPopup]
+            .into_iter()
+            .find(|kind| kind.tag() == tag)
+            .unwrap_or_default()
+    }
+
+    /// Whether a call that names no window may mean this one.
+    pub const fn is_target(self) -> bool {
+        matches!(self, Self::Normal | Self::ModalOrSheet)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -267,6 +461,10 @@ pub struct WindowElement {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_token: Option<String>,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +475,18 @@ pub struct WindowElement {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<bool>,
+    /// Checked state for checkable controls: `true`, `false`, or `"mixed"`
+    /// (indeterminate). Currently reported on Linux from AT-SPI `CHECKABLE`
+    /// together with `CHECKED` and `INDETERMINATE`; absent when unknown or not
+    /// checkable, never `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "nullable_checked_state_schema")]
+    pub checked: Option<CheckedState>,
+    /// Whether an expandable control is expanded. Currently reported on Linux
+    /// from AT-SPI `EXPANDED` only when `EXPANDABLE`; absent when unknown or
+    /// not expandable, never `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
     /// Whether the element is a password field. Windows reports it from UIA
     /// `IsPassword`: `false` only on `Edit` controls, absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,8 +507,8 @@ pub struct WindowElement {
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
-    /// macOS only: a link's navigation target, from `AXURL`. Windows and
-    /// Linux omit this.
+    /// macOS only, from `AXURL`: a link's navigation target, or a web
+    /// area's document URL. Windows and Linux omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -311,6 +521,10 @@ pub struct WindowElement {
 pub struct WindowObservation {
     pub role: String,
     pub depth: u32,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +661,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn list_apps_summary_is_optional_and_keeps_the_inventory_projection() {
+        let mut reply = json!({"apps":[], "processes":[]});
+        assert_eq!(
+            crate::validate_success_output("list_apps", reply.clone()),
+            Ok(true)
+        );
+        let legacy: AppDiscoveryOutput = serde_json::from_value(reply.clone()).unwrap();
+        assert!(legacy.default_apps.is_none());
+        reply["default_apps"] = json!({
+            "browser":{"name":"Custom Browser","identifier":"custom.browser","source":"os_default"}
+        });
+        let output: AppDiscoveryOutput = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(
+            output.default_apps.unwrap().browser.unwrap().source,
+            PreferredAppSource::OsDefault
+        );
+        let original: ListAppsOutput = serde_json::from_value(reply.clone()).unwrap();
+        assert!(original.apps.is_empty());
+        assert_eq!(
+            crate::validate_success_output("list_apps", reply.clone()),
+            Ok(true)
+        );
+        reply["default_apps"]["browser"]["source"] = json!("guess");
+        assert!(crate::validate_success_output("list_apps", reply).is_err());
+        assert_eq!(
+            serde_json::to_value(DefaultApps::default()).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
     fn native_app_success_shapes_allow_unavailable_metadata() {
         for metadata in [
             json!({"bundle_id":"org.example.App", "kind":"desktop", "launch_path":"/Applications/Example.app", "last_used":null}),
@@ -469,6 +714,8 @@ mod tests {
             json!({"pid":7,"z_index":4,"layer":0,"space_ids":[1],"current_space_id":1,"on_current_space":true}),
             json!({"pid":7,"z_index":0,"layer":0,"minimized":false}),
             json!({"pid":null,"z_index":null,"x":-10,"y":0,"width":100,"height":80}),
+            json!({"pid":7,"z_index":5,"layer":0,"kind":"window_sharing_indicator"}),
+            json!({"pid":7,"z_index":6,"layer":0,"kind":"passive_popup"}),
         ] {
             let mut window = json!({"window_id":9007199254740993_u64,"app_name":"Example","title":"Document","bounds":{"x":-10,"y":0,"width":100,"height":80},"is_on_screen":true});
             window
@@ -527,10 +774,6 @@ mod tests {
             GetWindowStateInput::input_schema()["properties"]["max_image_dimension"]["minimum"],
             0
         );
-        assert_eq!(
-            GetWindowStateInput::input_schema()["properties"]["max_dimension"]["minimum"],
-            1
-        );
         let native_resolution: GetWindowStateInput = serde_json::from_value(json!({
             "pid": 7,
             "window_id": 9,
@@ -558,5 +801,72 @@ mod tests {
             let output: WindowStateOutput = serde_json::from_value(value).unwrap();
             assert!(output.validate().is_err());
         }
+    }
+
+    #[test]
+    fn checked_and_expanded_states_round_trip_and_reject_invalid_values() {
+        for (raw, expected) in [
+            (json!(true), Some(CheckedState::Checked)),
+            (json!(false), Some(CheckedState::Unchecked)),
+            (json!("mixed"), Some(CheckedState::Mixed)),
+            (json!(null), None),
+        ] {
+            let element: WindowElement = serde_json::from_value(json!({
+                "element_index": 0,
+                "role": "check box",
+                "depth": 1,
+                "checked": raw,
+            }))
+            .unwrap();
+            assert_eq!(element.checked, expected);
+            assert_eq!(element.expanded, None);
+            let encoded = serde_json::to_value(&element).unwrap();
+            assert_eq!(encoded.get("checked"), expected.as_ref().map(|_| &raw));
+            assert!(encoded.get("expanded").is_none());
+        }
+
+        assert_eq!(CheckedState::Checked.as_bool(), Some(true));
+        assert_eq!(CheckedState::Unchecked.as_bool(), Some(false));
+        assert_eq!(CheckedState::Mixed.as_bool(), None);
+
+        let absent: WindowElement = serde_json::from_value(json!({
+            "element_index": 1,
+            "role": "tree item",
+            "depth": 0,
+            "expanded": true,
+        }))
+        .unwrap();
+        assert_eq!(absent.checked, None);
+        assert_eq!(absent.expanded, Some(true));
+
+        for invalid in [
+            json!("true"),
+            json!("false"),
+            json!("on"),
+            json!(1),
+            json!(""),
+        ] {
+            let res = serde_json::from_value::<WindowElement>(json!({
+                "element_index": 0,
+                "role": "check box",
+                "depth": 1,
+                "checked": invalid,
+            }));
+            assert!(res.is_err(), "expected {invalid} to be rejected");
+        }
+
+        let schema = WindowStateOutput::output_schema();
+        let props = &schema["properties"]["elements"]["items"]["properties"];
+        assert_eq!(
+            props["checked"],
+            json!({
+                "anyOf": [
+                    {"type": "boolean"},
+                    {"enum": ["mixed"], "type": "string"},
+                    {"type": "null"}
+                ]
+            })
+        );
+        assert_eq!(props["expanded"], json!({"type": ["boolean", "null"]}));
     }
 }

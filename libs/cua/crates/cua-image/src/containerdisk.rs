@@ -8,38 +8,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use cua_vmm::VmmError;
+use cua_vmm::disk_image::{AdmittedDisk, DiskFormat};
 use flate2::Compression;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::cache::{CacheLock, ImageCache};
+use crate::cache::{CacheLock, ImageCache, LOCK_STALE};
 use crate::digest::HashWriter;
 use crate::error::{ImageError, Result};
 use crate::layout::PackedImage;
-use crate::manifest::{Descriptor, image_config};
+use crate::manifest::{Descriptor, image_config, total_size};
 use crate::media_types::{
     CONTAINER_DISK_PATH, CONTAINER_DISK_UID, OCI_LAYER_GZIP, is_vm_media_type,
 };
 use crate::registry::RegistryClient;
+use crate::untar::{Untar, decompressed};
 
-/// Open a layer file, transparently gunzipping it (by magic bytes). `read`
-/// counts the layer's bytes consumed so far.
+/// Opens the tar of a layer file ([`decompressed`]). `read` counts the layer's
+/// bytes consumed so far.
 fn open_layer(path: &Path, read: Arc<AtomicU64>) -> Result<Box<dyn Read>> {
-    let mut f = std::fs::File::open(path)?;
-    let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
     let f = CountingReader {
         inner: std::fs::File::open(path)?,
         read,
     };
-    if n == 2 && magic == [0x1f, 0x8b] {
-        Ok(Box::new(GzDecoder::new(BufReader::with_capacity(
-            1 << 20,
-            f,
-        ))))
-    } else {
-        Ok(Box::new(BufReader::with_capacity(1 << 20, f)))
-    }
+    Ok(decompressed(BufReader::with_capacity(1 << 20, f))?)
 }
 
 /// A reader that counts the bytes read through it.
@@ -62,27 +54,124 @@ fn is_disk_entry(path: &Path) -> bool {
     s == CONTAINER_DISK_PATH
 }
 
-/// Extract `disk/disk.img` from a (possibly gzipped) layer tar into `dest`.
-/// Returns `false` when the layer does not contain it.
+/// What admitted the disk of a cache entry (`admission.json` beside it): the
+/// file that was checked, so a later pull notices another one in its place.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Admission {
+    version: u32,
+    format: DiskFormat,
+    size: u64,
+    mtime_ns: u128,
+}
+
+impl Admission {
+    const VERSION: u32 = 1;
+    const FILE: &str = "admission.json";
+
+    /// Checks `disk`'s header and describes the file.
+    fn of(disk: &Path) -> Result<Self> {
+        let admitted = AdmittedDisk::admit(disk)?;
+        let meta = std::fs::metadata(admitted.path())?;
+        Ok(Self {
+            version: Self::VERSION,
+            format: admitted.format(),
+            size: meta.len(),
+            mtime_ns: meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        })
+    }
+
+    fn recorded(dir: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(dir.join(Self::FILE)).ok()?).ok()
+    }
+
+    fn record(&self, dir: &Path) -> Result<()> {
+        let tmp = dir.join("admission.json.partial");
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(tmp, dir.join(Self::FILE))?;
+        Ok(())
+    }
+}
+
+/// Whether the cached disk in `dir` can be used as it is: its header is
+/// checked again on every use (the record alone proves nothing), and it is
+/// the file that was admitted.
+fn cached(dir: &Path, disk: &Path) -> bool {
+    Admission::recorded(dir).is_some_and(|was| Admission::of(disk).is_ok_and(|now| now == was))
+}
+
+/// [`cached`], marked as used. Looked at again after the mark: a cache
+/// cleanup moves the disk away before it looks at the mark once more, so one
+/// of the two sees the other.
+fn reuse(dir: &Path, disk: &Path) -> bool {
+    cached(dir, disk) && {
+        cua_vmm::disk::mark_used(dir);
+        cached(dir, disk)
+    }
+}
+
+/// [`cached`], settling an entry that is not, under its lock: a disk from
+/// before admissions were recorded is admitted now, one that is refused is
+/// deleted, and one that is not the file recorded is pulled again (over it).
+fn settle(dir: &Path, disk: &Path) -> Result<bool> {
+    if !disk.exists() {
+        return Ok(false);
+    }
+    match Admission::of(disk) {
+        Ok(now) if !dir.join(Admission::FILE).exists() => {
+            now.record(dir)?;
+            Ok(true)
+        }
+        Ok(now) => Ok(Admission::recorded(dir) == Some(now)),
+        Err(e @ ImageError::Vmm(VmmError::Refused(_))) => {
+            tracing::warn!(disk = %disk.display(), error = %e, "removing an unsafe disk from the image cache");
+            std::fs::remove_file(disk)?;
+            // Its record too: the next pull may fail and leave nothing.
+            let _ = std::fs::remove_file(dir.join(Admission::FILE));
+            Ok(false)
+        }
+        // Unreadable now says nothing about what it is.
+        Err(e) => Err(e),
+    }
+}
+
+/// Extract `disk/disk.img` from a (possibly compressed) layer tar into `dest`.
+/// Returns `false` when the layer does not contain it. The disk is admitted
+/// ([`AdmittedDisk::admit`]) before it gets its name: one that refers to
+/// other files, or is no qcow2 or raw disk, is an error and leaves nothing,
+/// and so does one there is no room for: a small layer may hold a huge disk.
 pub fn extract_disk(layer: &Path, dest: &Path) -> Result<bool> {
     extract_disk_counting(layer, dest, Arc::default())
 }
 
 /// [`extract_disk`], counting the layer bytes read into `read`.
 fn extract_disk_counting(layer: &Path, dest: &Path, read: Arc<AtomicU64>) -> Result<bool> {
-    let mut archive = tar::Archive::new(open_layer(layer, read)?);
-    for entry in archive.entries()? {
+    let mut tar = Untar::new(open_layer(layer, read)?);
+    for entry in tar.entries()? {
         let mut entry = entry?;
         if entry.header().entry_type().is_file() && is_disk_entry(&entry.path()?) {
+            cua_vmm::disk::ensure_space(
+                dest.parent().unwrap_or(Path::new(".")),
+                entry.size(),
+                "extract the disk of an image",
+            )
+            .map_err(VmmError::from)?;
             let tmp = dest.with_extension("partial");
-            {
+            let extracted = (|| -> Result<()> {
                 let mut out =
                     std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
                 std::io::copy(&mut entry, &mut out)?;
                 out.flush()?;
+                drop(out);
+                AdmittedDisk::admit(&tmp)?;
+                Ok(std::fs::rename(&tmp, dest)?)
+            })();
+            if extracted.is_err() {
+                let _ = std::fs::remove_file(&tmp);
             }
-            std::fs::rename(tmp, dest)?;
-            return Ok(true);
+            return extracted.map(|()| true);
         }
     }
     Ok(false)
@@ -154,7 +243,8 @@ pub fn pack(disk: &Path, arch: &str, out_dir: &Path) -> Result<PackedImage> {
 /// Pull a containerDisk for `linux/<arch>` and return the cached qcow2.
 ///
 /// Cached per platform-manifest digest at `~/.cua/images/disks/<hex>/disk.qcow2`
-/// (so a moving tag re-pulls only when it changes).
+/// (so a moving tag re-pulls only when it changes). A disk is returned only
+/// once admitted, from the cache too ([`Admission`]).
 pub async fn pull(
     client: &RegistryClient,
     cache: &ImageCache,
@@ -164,37 +254,28 @@ pub async fn pull(
     let (pinned, manifest, digest) = client.resolve_platform(reference, arch).await?;
     let dir = cache.disk_dir(&digest)?;
     let disk = dir.join("disk.qcow2");
-    if disk.exists() {
-        cache.record_ref(reference, &digest)?;
-        cua_vmm::disk::mark_used(&dir);
-        return Ok(disk);
-    }
     let lock_path = dir.join(".lock");
-    let disk_done = disk.clone();
-    let Some(_lock) = CacheLock::acquire(
-        &lock_path,
-        move || disk_done.exists(),
-        Duration::from_secs(6 * 3600),
-    )
-    .await?
-    else {
-        cua_vmm::disk::mark_used(&dir);
-        return Ok(disk);
+    let _lock = loop {
+        if reuse(&dir, &disk) {
+            cache.record_ref(reference, &digest)?;
+            return Ok(disk);
+        }
+        if let Some(lock) =
+            CacheLock::acquire(&lock_path, || cached(&dir, &disk), LOCK_STALE).await?
+        {
+            break lock;
+        }
     };
-    if disk.exists() {
+    if settle(&dir, &disk)? {
         cua_vmm::disk::mark_used(&dir);
         return Ok(disk);
     }
     // The compressed layer and the extracted disk exist side by side until
     // the layer is deleted; qcow2 disks are already compressed, so the
     // extracted disk is about the layer's size.
-    let expected: u64 = manifest
-        .layers
-        .iter()
-        .filter(|l| !is_vm_media_type(&l.media_type))
-        .map(|l| l.size)
-        .sum::<u64>()
-        .saturating_mul(2);
+    let layers = manifest.layers.iter();
+    let expected =
+        total_size(layers.filter(|l| !is_vm_media_type(&l.media_type))).saturating_mul(2);
     cua_vmm::disk::ensure_space(cache.root(), expected, &format!("pull {reference}"))
         .map_err(cua_vmm::VmmError::from)?;
     // The pull reports one fraction over downloading and then extracting
@@ -206,7 +287,7 @@ pub async fn pull(
             continue;
         }
         let blob = cache.blob_path(&layer.digest)?;
-        if !blob.exists() {
+        if !cache.has_intact_blob(layer).await? {
             tracing::info!(reference, digest = %layer.digest, size = layer.size, "pulling containerDisk layer");
             client
                 .blob_to_file_with_progress(&pinned, layer, &blob, |n| progress.downloaded(n))
@@ -230,9 +311,15 @@ pub async fn pull(
         .map_err(|e| ImageError::Registry(e.to_string()));
         let _ = std::fs::remove_file(&blob);
         let _ = std::fs::remove_file(disk.with_extension("partial"));
-        let found = found??;
+        let found = found?.map_err(|e| match e {
+            ImageError::Vmm(VmmError::Refused(why)) => {
+                VmmError::Refused(format!("{reference}: {why}")).into()
+            }
+            e => e,
+        })?;
         progress.extract_done(layer.size);
         if found {
+            Admission::of(&disk)?.record(&dir)?;
             cache.record_ref(reference, &digest)?;
             cua_vmm::disk::mark_used(&dir);
             return Ok(disk);
@@ -267,11 +354,7 @@ struct PullProgress<'a> {
 
 impl<'a> PullProgress<'a> {
     fn new(reference: &'a str, layers: &[Descriptor]) -> Self {
-        let total = layers
-            .iter()
-            .filter(|l| !is_vm_media_type(&l.media_type))
-            .map(|l| l.size)
-            .sum();
+        let total = total_size(layers.iter().filter(|l| !is_vm_media_type(&l.media_type)));
         cua_vmm::progress::report(
             cua_vmm::progress::Progress::phase(cua_vmm::progress::Phase::Pulling).detail(reference),
         );
@@ -308,20 +391,20 @@ impl<'a> PullProgress<'a> {
     }
 
     fn downloaded(&mut self, bytes: u64) {
-        self.report(self.downloads + bytes, self.extractions);
+        self.report(self.downloads.saturating_add(bytes), self.extractions);
     }
 
     fn download_done(&mut self, size: u64) {
-        self.downloads += size;
+        self.downloads = self.downloads.saturating_add(size);
         self.report(self.downloads, self.extractions);
     }
 
     fn extracted(&mut self, bytes: u64) {
-        self.report(self.downloads, self.extractions + bytes);
+        self.report(self.downloads, self.extractions.saturating_add(bytes));
     }
 
     fn extract_done(&mut self, size: u64) {
-        self.extractions += size;
+        self.extractions = self.extractions.saturating_add(size);
         self.report(self.downloads, self.extractions);
     }
 }
@@ -366,7 +449,7 @@ impl cua_vmm::DiskResolver for ContainerDiskResolver {
         match creds {
             None => self.resolve(reference, arch).await,
             Some(c) => {
-                let client = RegistryClient::with_credentials(c.clone());
+                let client = RegistryClient::with_credentials(c, reference);
                 Ok(pull(&client, &self.cache, reference, arch.oci()).await?)
             }
         }
@@ -376,6 +459,26 @@ impl cua_vmm::DiskResolver for ContainerDiskResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_of_any_size_is_not_read_into_memory() {
+        let d = tempfile::tempdir().unwrap();
+        let layer = d.path().join("layer.tar");
+        let mut h = tar::Header::new_gnu();
+        h.set_path("long").unwrap();
+        h.set_entry_type(tar::EntryType::GNULongName);
+        h.set_size(256 << 20);
+        h.set_cksum();
+        let mut f = std::fs::File::create(&layer).unwrap();
+        f.write_all(h.as_bytes()).unwrap();
+        // Zeros that take no space.
+        f.set_len(512 + (256 << 20)).unwrap();
+        let read = Arc::new(AtomicU64::new(0));
+        let r = extract_disk_counting(&layer, &d.path().join("disk"), read.clone());
+        assert!(r.is_err());
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < 16 << 20, "{read} bytes");
+    }
 
     #[tokio::test]
     async fn a_pull_reports_one_fraction_over_download_then_extraction() {
@@ -486,6 +589,122 @@ mod tests {
         // Deterministic: packing again yields the same digest.
         let again = pack(&disk, "arm64", &d.path().join("out2")).unwrap();
         assert_eq!(again.layers[0].0.digest, desc.digest);
+    }
+
+    /// eStargz and parallel gzip write a layer as several gzip members, and a
+    /// registry may serve it zstd compressed: the disk is found in each.
+    #[test]
+    fn extract_reads_every_gzip_member_and_zstd() {
+        let d = tempfile::tempdir().unwrap();
+        let disk = d.path().join("in");
+        let payload = vec![7u8; 5000];
+        std::fs::write(&disk, &payload).unwrap();
+        let img = pack(&disk, "arm64", &d.path().join("out")).unwrap();
+        let mut raw = Vec::new();
+        open_layer(&img.layers[0].1, Arc::default())
+            .unwrap()
+            .read_to_end(&mut raw)
+            .unwrap();
+        let gz = |part: &[u8]| {
+            let mut w = GzEncoder::new(Vec::new(), Compression::default());
+            w.write_all(part).unwrap();
+            w.finish().unwrap()
+        };
+        // Split after the entry of `disk/`, as eStargz does.
+        let members = [gz(&raw[..512]), gz(&raw[512..])].concat();
+        let zstd = zstd::stream::encode_all(&raw[..], 3).unwrap();
+        for (name, blob) in [("members", members), ("zstd", zstd)] {
+            let layer = d.path().join(name);
+            std::fs::write(&layer, blob).unwrap();
+            let dest = d.path().join(format!("{name}.qcow2"));
+            assert!(extract_disk(&layer, &dest).unwrap(), "{name}");
+            assert_eq!(std::fs::read(&dest).unwrap(), payload, "{name}");
+        }
+    }
+
+    /// Whatever a layer holds is checked before it gets a name a later step
+    /// would open, and nothing of a refused disk is left.
+    #[test]
+    fn extract_refuses_a_disk_that_refers_to_other_files() {
+        let d = tempfile::tempdir().unwrap();
+        for (i, text) in ["# Disk DescriptorFile\nversion=1\n", "KDMV"]
+            .iter()
+            .enumerate()
+        {
+            let disk = d.path().join(format!("in-{i}"));
+            std::fs::write(&disk, text).unwrap();
+            let out = d.path().join(format!("out-{i}"));
+            let img = pack(&disk, "arm64", &out).unwrap();
+            let dest = out.join("disk.qcow2");
+            let err = extract_disk(&img.layers[0].1, &dest).unwrap_err();
+            assert!(
+                matches!(err, ImageError::Vmm(VmmError::Refused(_))),
+                "{err:?}"
+            );
+            assert!(!dest.exists() && !dest.with_extension("partial").exists());
+        }
+    }
+
+    /// A few KB of layer may say, and hold, a disk of any size: it is refused
+    /// before it fills this one, and nothing of it is left.
+    #[test]
+    fn extract_refuses_a_disk_there_is_no_room_for() {
+        let d = tempfile::tempdir().unwrap();
+        let layer = d.path().join("bomb.tar");
+        let mut h = tar::Header::new_gnu();
+        h.set_path(CONTAINER_DISK_PATH).unwrap();
+        h.set_mode(0o444);
+        h.set_size(1 << 60);
+        h.set_cksum();
+        let mut tar = h.as_bytes().to_vec();
+        tar.extend([0u8; 4096]);
+        std::fs::write(&layer, tar).unwrap();
+        let dest = d.path().join("disk.qcow2");
+        let err = extract_disk(&layer, &dest).unwrap_err();
+        assert!(
+            matches!(err, ImageError::Vmm(VmmError::InsufficientDisk(_))),
+            "{err:?}"
+        );
+        assert!(!dest.exists() && !dest.with_extension("partial").exists());
+    }
+
+    /// A layer cut short leaves no half of a disk.
+    #[test]
+    fn a_failed_extraction_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let layer = d.path().join("cut.tar.gz");
+        let mut h = tar::Header::new_gnu();
+        h.set_path(CONTAINER_DISK_PATH).unwrap();
+        h.set_size(1 << 20);
+        h.set_cksum();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::none());
+        gz.write_all(h.as_bytes()).unwrap();
+        gz.write_all(&[7; 64 << 10]).unwrap();
+        let mut gz = gz.finish().unwrap();
+        gz.truncate(gz.len() / 2);
+        std::fs::write(&layer, gz).unwrap();
+        let dest = d.path().join("disk.qcow2");
+        extract_disk(&layer, &dest).unwrap_err();
+        assert!(!dest.exists() && !dest.with_extension("partial").exists());
+    }
+
+    /// Sizes are the registry's word: they do not overflow the sums.
+    #[test]
+    fn layer_sizes_that_do_not_add_up_are_no_small_total() {
+        let huge = Descriptor {
+            media_type: OCI_LAYER_GZIP.into(),
+            size: u64::MAX,
+            ..Default::default()
+        };
+        let layers = [huge.clone(), huge];
+        let mut p = PullProgress::new("r", &layers);
+        assert_eq!(p.total, u64::MAX);
+        for _ in &layers {
+            p.downloaded(1);
+            p.download_done(u64::MAX);
+            p.extracted(1);
+            p.extract_done(u64::MAX);
+        }
     }
 
     #[test]

@@ -192,6 +192,20 @@ async fn a_mirror_fills_in_the_background_and_then_serves() {
         .unwrap();
     assert!(folder.join(REPO_DIR).join("objects").is_dir());
     assert!(!folder.join(".filling").exists());
+    // The process ended between the clone and the mark: the next pass
+    // checks what is there and marks it.
+    std::fs::remove_file(folder.join(".verified")).unwrap();
+    fill_or_refresh(&folder, upstream.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(GitMirrors::ready(&folder), "never ready again");
+    // What does not pass the check is cloned again.
+    std::fs::remove_file(folder.join(".verified")).unwrap();
+    std::fs::remove_file(folder.join(REPO_DIR).join("HEAD")).unwrap();
+    fill_or_refresh(&folder, upstream.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(GitMirrors::ready(&folder));
     // The alternates trick: a new repo with the mirror's objects as an
     // alternate has the commit without fetching it.
     let head = String::from_utf8(
@@ -216,4 +230,12 @@ async fn a_mirror_fills_in_the_background_and_then_serves() {
         .status()
         .unwrap();
     assert!(st.success(), "the object is found through the alternate");
+}
+
+/// The host owner's git configuration and `.netrc` can hold credentials.
+#[cfg(unix)]
+#[tokio::test]
+async fn git_runs_without_the_owners_credentials() {
+    let probe = "alias.probe=!test \"$GIT_CONFIG_GLOBAL\" = /dev/null && test ! -d \"$HOME\"";
+    git(&["-c", probe, "probe"], None, None).await.unwrap();
 }

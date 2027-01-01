@@ -9,7 +9,9 @@
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { DEMO_IDENTITY } from "@/bridge/adapters/demo-data";
 import { wasmBuilt } from "@/bridge/__tests__/testCore";
+import { accountKey } from "@/lib/account-storage";
 import { mountApp, stubBrowserApis } from "./app-harness";
 
 afterEach(cleanup);
@@ -52,11 +54,10 @@ describe.skipIf(!wasmBuilt)("the Agents page while Spaces are slow", () => {
   });
 
   it("draws the last visit's list before any Space has answered", async () => {
-    const first = await mountApp("/agents", { failsCreates: false, listsGhost: false });
+    await mountApp("/agents", { failsCreates: false, listsGhost: false });
     await found(`[data-chat='${CODEX}']`);
     // Let the pass finish and the list be kept.
-    await waitFor(() => expect(localStorage.getItem("cua.agents.lastKnown.v1")).toContain("design-review"));
-    expect(first.router).toBeDefined();
+    await waitFor(() => expect(localStorage.getItem(accountKey("cua.agents.lastKnown.v1", DEMO_IDENTITY))).toContain("design-review"));
     cleanup();
     // The next visit: not one thread call is answered, and the rows are there.
     await mountApp("/agents", { failsCreates: false, listsGhost: false, intercept: (op) => (op.startsWith("thread.") ? never() : undefined) });

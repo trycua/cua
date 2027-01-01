@@ -19880,6 +19880,15 @@ export type SpaceCreateOptions = {
      */
     forkable?: boolean,
     /**
+     * Whether a local container Space keeps its files when it stops: `keep`
+     * (the default; they are there after `start`, except `/tmp`, which gVisor
+     * keeps in memory) or `discard` (it starts warm and can take memory
+     * checkpoints, and its root filesystem is gone after a stop). Other kinds
+     * keep their disk, and a Space on a cloud or another computer ignores it.
+     * Anything else is an `InvalidArgument`.
+     */
+    files?: string,
+    /**
      * Build an image first (cached when unchanged), then fork the result.
      * `image` must be unset.
      */
@@ -19974,6 +19983,7 @@ export const SpaceCreateOptions = (() => {
         profile: undefined,
         headless: undefined,
         forkable: undefined,
+        files: undefined,
         build: undefined,
         volumes: [],
         network: undefined,
@@ -20022,6 +20032,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
                 profile: FfiConverterOptionalString.read(from),
                 headless: FfiConverterOptionalBoolean.read(from),
                 forkable: FfiConverterOptionalBoolean.read(from),
+                files: FfiConverterOptionalString.read(from),
                 build: FfiConverterOptionalTypeBuildOptions.read(from),
                 volumes: FfiConverterSequenceTypeVolumeMount.read(from),
                 network: FfiConverterOptionalString.read(from),
@@ -20057,6 +20068,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
             FfiConverterOptionalString.write(value.profile, into);
             FfiConverterOptionalBoolean.write(value.headless, into);
             FfiConverterOptionalBoolean.write(value.forkable, into);
+            FfiConverterOptionalString.write(value.files, into);
             FfiConverterOptionalTypeBuildOptions.write(value.build, into);
             FfiConverterSequenceTypeVolumeMount.write(value.volumes, into);
             FfiConverterOptionalString.write(value.network, into);
@@ -20091,6 +20103,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
              FfiConverterOptionalString.allocationSize(value.profile) +
              FfiConverterOptionalBoolean.allocationSize(value.headless) +
              FfiConverterOptionalBoolean.allocationSize(value.forkable) +
+             FfiConverterOptionalString.allocationSize(value.files) +
              FfiConverterOptionalTypeBuildOptions.allocationSize(value.build) +
              FfiConverterSequenceTypeVolumeMount.allocationSize(value.volumes) +
              FfiConverterOptionalString.allocationSize(value.network) +
@@ -35520,7 +35533,8 @@ export interface SandboxLike {
  * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
  * completion (default timeout 120 s). Local macOS Lume sandboxes only:
  * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
- * with `Unsupported`.
+ * with `Unsupported`. More than 64 MiB of output ends the command with
+ * an error.
  */
     guestSh(line: string, timeoutMs: number | undefined, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ProcessOutput>;
 /**
@@ -35915,7 +35929,8 @@ private constructor(pointer: UniffiHandle) {
  * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
  * completion (default timeout 120 s). Local macOS Lume sandboxes only:
  * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
- * with `Unsupported`.
+ * with `Unsupported`. More than 64 MiB of output ends the command with
+ * an error.
  */
     async guestSh(line: string, timeoutMs: number | undefined = undefined, asyncOpts_?: { signal: AbortSignal }): Promise<ProcessOutput> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
@@ -50163,7 +50178,7 @@ function uniffiEnsureInitialized() {
     if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot() !== 32967) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot");
     }
-    if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_guest_sh() !== 60564) {
+    if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_guest_sh() !== 32819) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_sandbox_guest_sh");
     }
     if (nativeModule().uniffi_cua_sdk_checksum_method_sandbox_id() !== 11596) {

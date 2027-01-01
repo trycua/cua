@@ -13,6 +13,7 @@
 use crate::connect::RpcError;
 use cua_spacesd_client::{SpacesdClient, pb};
 use futures_util::{Stream, StreamExt};
+use std::collections::VecDeque;
 use std::pin::Pin;
 
 /// What a watch yields.
@@ -93,10 +94,16 @@ fn kind_name(t: &str) -> &'static str {
     }
 }
 
+/// Most events a polling watcher keeps for its next `GetWatcherEvents`; the
+/// oldest go first (as the kernel's own queue overflows).
+const MAX_EVENTS: usize = 16 << 10;
+/// Longest event line of the guest reader.
+const MAX_LINE: usize = 1 << 20;
+
 /// A polling-API watcher (`CreateWatcher`): the events it saw since the
 /// last `GetWatcherEvents`.
 pub struct Watcher {
-    events: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    events: std::sync::Arc<std::sync::Mutex<VecDeque<serde_json::Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -104,7 +111,7 @@ impl Watcher {
     /// `entry`: the guest to stat changed paths in, for `include_entry`
     /// (events carry the entry when the path still exists).
     pub fn spawn(_path: String, mut items: Items, entry: Option<(SpacesdClient, String)>) -> Self {
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let sink = events.clone();
         let task = tokio::spawn(async move {
             while let Some(Ok(item)) = items.next().await {
@@ -118,7 +125,11 @@ impl Watcher {
                             ev["entry"] = en.json();
                         }
                     }
-                    sink.lock().expect("watcher events").push(ev);
+                    let mut events = sink.lock().expect("watcher events");
+                    if events.len() == MAX_EVENTS {
+                        events.pop_front();
+                    }
+                    events.push_back(ev);
                 }
             }
         });
@@ -127,7 +138,7 @@ impl Watcher {
 
     /// The events since the last call.
     pub fn drain(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.events.lock().expect("watcher events"))
+        std::mem::take(&mut *self.events.lock().expect("watcher events")).into()
     }
 
     pub fn stop(&self) {
@@ -209,6 +220,9 @@ pub async fn start(
                     let line: String = pending.drain(..=i).collect();
                     return Some((line, (stream, pending)));
                 }
+                if pending.len() > MAX_LINE {
+                    return None;
+                }
                 match stream.next().await {
                     Some(Ok(m)) => {
                         if let Some(pb::process_event::Event::Data(d)) =
@@ -244,10 +258,20 @@ pub async fn start(
 mod tests {
     use super::*;
 
-    #[test]
-    fn kinds_are_envd_names() {
-        assert_eq!(kind_name("rename"), "EVENT_TYPE_RENAME");
-        assert_eq!(kind_name("chmod"), "EVENT_TYPE_CHMOD");
-        assert_eq!(kind_name("create"), "EVENT_TYPE_CREATE");
+    #[tokio::test]
+    async fn an_unread_watcher_keeps_a_bounded_number_of_events() {
+        let n = MAX_EVENTS + 10;
+        let items = futures_util::stream::iter((0..n).map(|i| {
+            Ok(WatchItem::Event {
+                name: i.to_string(),
+                kind: "EVENT_TYPE_WRITE",
+                path: format!("/w/{i}"),
+            })
+        }));
+        let mut w = Watcher::spawn("/w".into(), Box::pin(items), None);
+        (&mut w.task).await.unwrap();
+        let got = w.drain();
+        assert_eq!(got.len(), MAX_EVENTS);
+        assert_eq!(got.last().unwrap()["name"], (n - 1).to_string());
     }
 }

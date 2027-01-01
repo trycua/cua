@@ -8,12 +8,11 @@
 //! do not replace the richer platform-owned runtime schemas.
 
 use crate::{
-    ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput,
-    ClipboardWriteOutput, CursorAction, CursorPositionOutput, CursorSemantics, DesktopStateOutput,
-    DragInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
-    GetWindowStateInput, HotkeyInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
-    ListWindowsInput, ListWindowsOutput, MoveCursorInput, Platform, PressKeyInput, SchemaMode,
-    ScreenSizeOutput, ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput,
+    outputs::DesktopObservation, ActionResult, AppDiscoveryInput, AppDiscoveryOutput, ClickInput,
+    ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput, ClipboardWriteOutput,
+    CursorAction, CursorSemantics, DragInput, GetDesktopStateInput, GetWindowStateInput,
+    HoverInput, InvokeMenuInput, ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput,
+    SchemaMode, ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput,
     ToolOutput, TypeTextInput, WindowStateOutput,
 };
 
@@ -21,30 +20,74 @@ const ALL_PLATFORMS: [Platform; 3] = [Platform::Macos, Platform::Windows, Platfo
 
 pub fn contracts() -> Vec<ToolContract> {
     vec![
+        ambient::<crate::ActiveContextInput, crate::ActiveContext>(
+            "Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.",
+            "window.active_context",
+        ),
+        ambient::<crate::ScreenLockInput, crate::ScreenLockStatus>(
+            "Read the session lock state, or wait for a change with after and timeout_ms.",
+            "screen.lock",
+        ),
+        ambient::<crate::BrowserWindowTabsInput, crate::BrowserWindowTabs>(
+            "Inspect one native browser window through accessibility only. Private or unverified windows expose no tabs or page. URLs are HTTP(S) origins. No browser debugging session is needed.",
+            "accessibility.browser.tabs",
+        ),
+        select_browser_tab(),
         list_apps(),
         list_windows(),
         get_window_state(),
         get_desktop_state(),
-        get_screen_size(),
-        get_cursor_position(),
-        move_cursor(),
         set_window_frame(),
         invoke_menu(),
         click(),
+        hover(),
         drag(),
         scroll(),
         clipboard_read(),
         clipboard_write(),
         type_text(),
         press_key(),
-        hotkey(),
     ]
 }
 
+fn ambient<I: ToolInput, O: ToolOutput>(description: &str, capability: &str) -> ToolContract {
+    let mut definition = contract::<I, O>(
+        I::TOOL_NAME,
+        description,
+        &[capability],
+        ToolAnnotations {
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+        CursorAction::Observe,
+    );
+    definition.schema_mode = SchemaMode::CanonicalRuntime;
+    definition
+}
+
+fn select_browser_tab() -> ToolContract {
+    let mut definition = contract::<crate::SelectBrowserTabInput, crate::BrowserTabSelection>(
+        crate::SelectBrowserTabInput::TOOL_NAME,
+        "Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. Uses native accessibility and verifies selection. May activate the window.",
+        &["accessibility.browser.select_tab"],
+        ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        },
+        CursorAction::App,
+    );
+    definition.schema_mode = SchemaMode::CanonicalRuntime;
+    definition
+}
+
 fn list_apps() -> ToolContract {
-    contract::<ListAppsInput, ListAppsOutput>(
+    contract::<AppDiscoveryInput, AppDiscoveryOutput>(
         "list_apps",
-        "Discover installed and running native applications.",
+        "Discover installed and running applications and the user's default or preferred apps.",
         &["app.list"],
         ToolAnnotations {
             read_only: true,
@@ -128,6 +171,21 @@ fn clipboard_write() -> ToolContract {
     contract
 }
 
+/// Shared by the portable contract and the platform-specific MCP schemas.
+/// The original input records retain their source-compatible field lists.
+pub fn capture_filter_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object", "additionalProperties": false,
+        "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+        "properties": {
+            "exclude_bundle_ids": {"type":"array","items":{"type":"string","minLength":1},"description":"Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers."},
+            "exclude_pids": {"type":"array","items":{"type":"integer","minimum":1}},
+            "include_window_ids": {"type":"array","minItems":1,"items":{"type":"integer","minimum":1},"description":"Only these exact native window IDs may appear."},
+            "include_menu_bar": {"type":"boolean","default":false,"description":"Let a filtered macOS display capture show the menu bar, which it otherwise leaves out. The driver still leaves it out unless it can verify that no excluded app owns the menu bar or a status item. Cannot be combined with include_window_ids. No effect on window captures or on other platforms."}
+        }
+    })
+}
+
 fn contract<I: ToolInput, O: ToolOutput>(
     name: &str,
     description: &str,
@@ -136,6 +194,10 @@ fn contract<I: ToolInput, O: ToolOutput>(
     cursor_action: CursorAction,
 ) -> ToolContract {
     assert_eq!(name, I::TOOL_NAME, "typed input is bound to the wrong tool");
+    let mut input_schema = I::input_schema();
+    if matches!(name, "get_desktop_state" | "get_window_state") {
+        input_schema["properties"]["capture_filter"] = capture_filter_schema();
+    }
     ToolContract {
         name: name.into(),
         description: description.into(),
@@ -145,7 +207,7 @@ fn contract<I: ToolInput, O: ToolOutput>(
         annotations,
         schema_mode: SchemaMode::PortableSubset,
         cursor_semantics: Some(CursorSemantics::new(cursor_action)),
-        input_schema: I::input_schema(),
+        input_schema,
         success_output_schema: Some(O::output_schema()),
         error_output_schema: None,
         output_validator: crate::validate_typed_output::<O>,
@@ -153,10 +215,10 @@ fn contract<I: ToolInput, O: ToolOutput>(
 }
 
 fn get_desktop_state() -> ToolContract {
-    contract::<GetDesktopStateInput, DesktopStateOutput>(
+    contract::<GetDesktopStateInput, DesktopObservation>(
         "get_desktop_state",
-        "Capture the complete primary display at native resolution for a desktop-scope GUI loop.",
-        &["screen.capture", "screen.dimensions"],
+        "Read display geometry or pointer position with metadata_only, or capture the default desktop or a named monitor for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
+        &["screen.capture", "screen.dimensions", "screen.cursor.position"],
         ToolAnnotations {
             read_only: true,
             destructive: false,
@@ -164,51 +226,6 @@ fn get_desktop_state() -> ToolContract {
             open_world: false,
         },
         CursorAction::Observe,
-    )
-}
-
-fn get_screen_size() -> ToolContract {
-    contract::<GetScreenSizeInput, ScreenSizeOutput>(
-        "get_screen_size",
-        "Return the primary display dimensions and scale factor in the platform's desktop coordinate space.",
-        &["screen.dimensions"],
-        ToolAnnotations {
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        },
-        CursorAction::Observe,
-    )
-}
-
-fn get_cursor_position() -> ToolContract {
-    contract::<GetCursorPositionInput, CursorPositionOutput>(
-        "get_cursor_position",
-        "Return the OS cursor position when the platform can observe it.",
-        &["screen.cursor.position"],
-        ToolAnnotations {
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        },
-        CursorAction::Observe,
-    )
-}
-
-fn move_cursor() -> ToolContract {
-    contract::<MoveCursorInput, ActionResult>(
-        "move_cursor",
-        "Move the real OS pointer in get_desktop_state coordinates.",
-        &["agent_cursor.move", "input.pointer.move"],
-        ToolAnnotations {
-            read_only: false,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        },
-        CursorAction::Navigate,
     )
 }
 
@@ -249,10 +266,12 @@ fn invoke_menu() -> ToolContract {
 fn click() -> ToolContract {
     contract::<ClickInput, ActionResult>(
         "click",
-        "Click coordinates or a snapshot-bound element with an explicit target and delivery mode.",
+        "Click coordinates or a snapshot-bound element with an explicit target and delivery mode. Use count 2 for a double-click or button right for a context menu.",
         &[
             "input.pointer.click",
             "input.pointer.click.left",
+            "input.pointer.click.double",
+            "input.pointer.click.right",
             "accessibility.element_tokens",
             "input.delivery_mode",
         ],
@@ -263,6 +282,25 @@ fn click() -> ToolContract {
             open_world: true,
         },
         CursorAction::Click,
+    )
+}
+
+fn hover() -> ToolContract {
+    contract::<HoverInput, ActionResult>(
+        "hover",
+        "Move the pointer to x/y without pressing a button. A window target takes window screenshot pixels. A desktop target takes desktop screenshot pixels and moves the real pointer.",
+        &[
+            "input.pointer.move",
+            "agent_cursor.move",
+            "input.delivery_mode",
+        ],
+        ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+        CursorAction::Navigate,
     )
 }
 
@@ -285,7 +323,11 @@ fn scroll() -> ToolContract {
     contract::<ScrollInput, ActionResult>(
         "scroll",
         "Scroll at an absolute point in get_desktop_state coordinates.",
-        &["input.pointer.scroll", "accessibility.element_tokens"],
+        &[
+            "input.pointer.scroll",
+            "accessibility.element_tokens",
+            "input.delivery_mode",
+        ],
         ToolAnnotations {
             read_only: false,
             destructive: false,
@@ -319,22 +361,11 @@ fn press_key() -> ToolContract {
     contract::<PressKeyInput, ActionResult>(
         "press_key",
         "Press one key, with optional modifiers, in the foreground desktop application.",
-        &["input.keyboard.press", "accessibility.element_tokens"],
-        ToolAnnotations {
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-        },
-        CursorAction::Key,
-    )
-}
-
-fn hotkey() -> ToolContract {
-    contract::<HotkeyInput, ActionResult>(
-        "hotkey",
-        "Press a key chord in the foreground desktop application.",
-        &["input.keyboard.hotkey"],
+        &[
+            "input.keyboard.press",
+            "input.keyboard.hotkey",
+            "accessibility.element_tokens",
+        ],
         ToolAnnotations {
             read_only: false,
             destructive: true,

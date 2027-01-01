@@ -8,6 +8,7 @@
 // daemon and the SDK, and hands the live services over. Every step shows on
 // the page's startup screen (`startup.get`, `startup.changed`).
 import { spawn, type ChildProcess } from "node:child_process";
+import { onFinished } from "./child-output";
 import { KEYCHAIN_NONINTERACTIVE_ENV } from "./daemon";
 import { sleep } from "./time";
 
@@ -54,6 +55,8 @@ export function parseKeychainCheck(text: string): KeychainCheckResult {
 /** The bundled `cua`'s `auth keychain`: a process of its own, so a prompt still up goes away when the check is cancelled. */
 export class BundledCuaKeychain implements KeychainAccessChecking {
   private running: ChildProcess | null = null;
+  /** The latest run asked for; a cancel ends its turn too. */
+  private turn = 0;
 
   constructor(
     readonly cua: string,
@@ -71,6 +74,7 @@ export class BundledCuaKeychain implements KeychainAccessChecking {
   }
 
   cancel(): void {
+    this.turn += 1;
     const p = this.running;
     if (p && p.exitCode === null) this.stop(p);
   }
@@ -92,7 +96,10 @@ export class BundledCuaKeychain implements KeychainAccessChecking {
   }
 
   private async run(args: string[], timeoutMs: number | null, interactive: boolean): Promise<KeychainCheckResult> {
+    const mine = ++this.turn;
     await this.stopPrevious();
+    // Cancelled, or asked again, while the one before went away: nobody would stop this one's prompt.
+    if (mine !== this.turn) return { kind: "failed", why: "stopped" };
     const env: NodeJS.ProcessEnv = { ...this.env, CUA_DAEMON_STARTED_BY: "app" };
     // Only the explicit, clicked prompt may show one.
     if (interactive) delete env[KEYCHAIN_NONINTERACTIVE_ENV];
@@ -107,15 +114,17 @@ export class BundledCuaKeychain implements KeychainAccessChecking {
       }
       this.running = child;
       let out = "";
-      child.stdout?.on("data", (d: Buffer) => (out += d.toString()));
+      child.stdout?.setEncoding("utf8").on("data", (d: string) => (out += d));
       const timer = timeoutMs === null ? null : setTimeout(() => this.stop(child), timeoutMs);
       child.on("error", (error) => {
         if (timer) clearTimeout(timer);
         resolve({ kind: "failed", why: `could not run ${this.cua}: ${error.message}` });
       });
-      child.on("exit", (_code, signal) => {
+      child.on("exit", () => {
         if (timer) clearTimeout(timer);
         if (this.running === child) this.running = null;
+      });
+      onFinished(child, (_code, signal) => {
         // Stopped or killed: never an answer (least of all access).
         resolve(signal ? { kind: "failed", why: "stopped" } : parseKeychainCheck(out));
       });

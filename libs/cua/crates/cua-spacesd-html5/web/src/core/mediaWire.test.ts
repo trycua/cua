@@ -146,6 +146,8 @@ describe("InputSequencer (§6)", () => {
     expect(s.take(1)).toBe(7);
     s.resync(undefined);
     s.resync(Number.NaN);
+    s.resync(7.5);
+    s.resync(Number.MAX_SAFE_INTEGER); // cannot be counted up from
     expect(s.peek()).toBe(8);
   });
 
@@ -238,6 +240,6 @@ describe("input mapping", () => {
     expect(normalizePoint(-5, 500, rect)).toEqual({ x_normalized: 0, y_normalized: 1 });
     expect(pointerButton(0)).toBe("left");
     expect(pointerButton(2)).toBe("right");
-    expect(pointerButton(9)).toBe("left");
+    expect(pointerButton(3)).toBeNull(); // back: not a left click
   });
 });

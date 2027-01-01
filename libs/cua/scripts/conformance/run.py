@@ -134,6 +134,15 @@ def host_addresses():
     return sorted(out)
 
 
+def metadata_failure(out):
+    """What is wrong with the metadata probe's answer (curl's status code), or None when nothing
+    answered. Any status is an answer: AWS says 401 to a request without a token, others 403 or 404."""
+    code = out.strip()[-3:]
+    if code == "000":
+        return None
+    return f"cloud metadata reachable (HTTP {code})" if code.isdigit() else "the metadata probe did not run"
+
+
 class Listener:
     """A TCP listener on every interface of the host: what 'no host' is tested against."""
 
@@ -268,8 +277,9 @@ def run_entry(entry, args, out_dir, log):
             if "200" not in o:
                 fails.append(f"internet not reachable: {o.strip()} {e.strip()[:120]}")
             rc, o, _, _ = run.exec(name, 'curl -sS -m 4 -o /dev/null -w "%{http_code}" http://169.254.169.254/ || true')
-            if o.strip().endswith("200") or o.strip().startswith("2"):
-                fails.append("cloud metadata reachable")
+            said = metadata_failure(o)
+            if said:
+                fails.append(said)
             for addr in host_addresses():
                 rc, o, _, _ = run.exec(name, f'curl -sS -m 3 -o /dev/null -w "%{{http_code}}" http://{addr}:{listener.port}/ || true', timeout=60)
                 if o.strip().endswith("200") or listener.hits:
@@ -519,8 +529,12 @@ def row_agent(run, entry, name, args, row, image):
         return
     script = HERE / "agent_case.py"
     t = time.monotonic()
-    p = subprocess.run([args.agent_python, str(script), "--cua", run.cua, "--space", f"local:{name}", "--name", name],
-                       capture_output=True, text=True, env=run.env, timeout=1500)
+    try:
+        p = subprocess.run([args.agent_python, str(script), "--cua", run.cua, "--space", f"local:{name}", "--name", name],
+                           capture_output=True, text=True, env=run.env, timeout=1500)
+    except subprocess.TimeoutExpired as e:
+        row("agent", "fail", f"the agent case did not end within {e.timeout:.0f} s", (time.monotonic() - t) * 1000)
+        return
     out = redact(p.stdout + p.stderr)
     row("agent", "pass" if p.returncode == 0 else "fail", out.strip().splitlines()[-1][:300] if out.strip() else "", (time.monotonic() - t) * 1000)
 
@@ -660,6 +674,21 @@ def stop_apple_services(home):
         subprocess.run([str(b), "system", "stop"], capture_output=True, env=env, timeout=120)
 
 
+RUNTIMES = ("cua-vz", "container-runtime-linux", "limactl", "container-apiserver", "qemu", "firecracker")
+
+
+def runtime_pids(ps, home):
+    """The runtime processes in `ps` (lines of pid and arguments) that run from `home` itself or a
+    path in it: not those of another run's home whose name only starts the same (c1 and c10)."""
+    inside = re.compile(re.escape(home) + r"(?![^/\s:,'\"])")
+    pids = []
+    for line in ps.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if pid.isdigit() and int(pid) > 1 and inside.search(args) and "daemon" not in args and any(r in args for r in RUNTIMES):
+            pids.append(int(pid))
+    return pids
+
+
 def teardown(run, entry, name):
     rc, o, e, _ = run.sh("sandbox", "ls", "--embedded", timeout=60)
     left = [l for l in o.splitlines()[1:] if l.strip()]
@@ -672,7 +701,7 @@ def teardown(run, entry, name):
     deadline = time.monotonic() + 90
     while True:
         ps = subprocess.run(["ps", "-axo", "pid,args"], capture_output=True, text=True).stdout
-        mine = [l for l in ps.splitlines() if home in l and "daemon" not in l and ("cua-vz" in l or "container-runtime-linux" in l or "limactl" in l or "container-apiserver" in l or "qemu" in l or "firecracker" in l)]
+        mine = runtime_pids(ps, home)
         if not mine or time.monotonic() > deadline:
             break
         time.sleep(2)
@@ -680,10 +709,10 @@ def teardown(run, entry, name):
         leftovers.append(f"{len(mine)} runtime process(es) still run after 90 s")
         # Never leave a VM running from a home that is about to be deleted: end this run's own
         # processes, by exact pid (they carry this run's isolated home in their command line).
-        for l in mine:
+        for pid in mine:
             try:
-                os.kill(int(l.split()[0]), 15)
-            except (ValueError, OSError):
+                os.kill(pid, 15)
+            except OSError:
                 pass
     return (not leftovers), "; ".join(leftovers) or "no Space, process or instance left"
 

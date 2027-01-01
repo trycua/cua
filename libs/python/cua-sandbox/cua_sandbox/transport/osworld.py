@@ -10,10 +10,12 @@ The OSWorld computer-server exposes:
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import httpx
-from cua_sandbox.transport.base import Transport
+from cua_sandbox.transport.base import Transport, convert_screenshot
 
 OSWORLD_SERVER_PORT = 5000
 """Port the OSWorld Flask control server listens on inside the guest."""
@@ -48,6 +50,8 @@ class OSWorldTransport(Transport):
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=self._timeout,
+            # A proxy from the environment cannot reach a VM on this machine.
+            trust_env=urlsplit(self._base_url).hostname not in ("localhost", "127.0.0.1", "::1"),
         )
 
     async def disconnect(self) -> None:
@@ -62,11 +66,14 @@ class OSWorldTransport(Transport):
             # onto the OSWorld server's /execute (shell=true), which every
             # OSWorld server generation exposes (the golden image predates
             # /run_bash_script).
-            timeout = float(params.get("timeout", 30))
+            limits = httpx.Timeout(self._timeout)
+            timeout = params.get("timeout", 30)
+            # None: no limit on the command, only on reaching the server.
+            limits.read = None if timeout is None else max(self._timeout, float(timeout) + 5)
             resp = await self._client.post(
                 "/execute",
                 json={"command": params["command"], "shell": True},
-                timeout=max(self._timeout, timeout + 5),
+                timeout=limits,
             )
             resp.raise_for_status()
             return normalize_execute_result(resp.json())
@@ -88,9 +95,9 @@ class OSWorldTransport(Transport):
         assert self._client is not None, "Transport not connected"
         resp = await self._client.get("/screenshot")
         resp.raise_for_status()
-        from cua_sandbox.transport.base import convert_screenshot
-
-        return convert_screenshot(resp.content, format, quality)
+        if format.lower() in ("jpeg", "jpg"):
+            return await asyncio.to_thread(convert_screenshot, resp.content, "jpeg", quality)
+        return resp.content
 
     async def get_screen_size(self) -> Dict[str, int]:
         assert self._client is not None, "Transport not connected"

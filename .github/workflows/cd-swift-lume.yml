@@ -77,26 +77,29 @@ jobs:
     outputs:
       version: ${{ steps.set_version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_ref || github.ref }}
 
       - name: Set version
         id: set_version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
         run: |
           # Determine version from tag or input
           if [[ "$GITHUB_REF" == refs/tags/lume-v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/lume-v}"
             echo "Using version from tag: $VERSION"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="$INPUT_VERSION"
             echo "Using version from input: $VERSION"
           else
             echo "Error: No version found in tag or input"
             exit 1
           fi
 
-          if [[ "${{ inputs.channel }}" == "nightly" ]]; then
+          if [[ "$INPUT_CHANNEL" == "nightly" ]]; then
             python3 .github/scripts/release_channels.py parse-tag \
               --component lume \
               --channel nightly \
@@ -115,7 +118,9 @@ jobs:
 
       - name: Stage nightly artifact version
         if: inputs.channel == 'nightly'
-        run: python3 .github/scripts/release_channels.py apply-version --component lume --version "${{ inputs.version }}"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/release_channels.py apply-version --component lume --version "$INPUT_VERSION"
 
       - name: Select Xcode 16.3
         run: |
@@ -155,8 +160,8 @@ jobs:
 
           # Verify certificates were imported
           echo "Verifying signing identities..."
-          CERT_COUNT=$(security find-identity -v -p codesigning build.keychain | grep -c "Developer ID Application" || echo "0")
-          INSTALLER_COUNT=$(security find-identity -v build.keychain | grep -c "Developer ID Installer" || echo "0")
+          CERT_COUNT=$(security find-identity -v -p codesigning build.keychain | grep -c "Developer ID Application" || true)
+          INSTALLER_COUNT=$(security find-identity -v build.keychain | grep -c "Developer ID Installer" || true)
 
           if [ "$CERT_COUNT" -eq 0 ]; then
             echo "Error: No Developer ID Application certificate found"
@@ -233,7 +238,7 @@ jobs:
 
       - name: Upload build log on failure
         if: failure() && steps.build_notarize.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: swift-build-log
           path: ./libs/lume/build.log
@@ -269,7 +274,7 @@ jobs:
           ls -lh release-upload
 
       - name: Upload notarized release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lume-release-assets
           path: ./libs/lume/.release/release-upload/
@@ -280,12 +285,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/lume-v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Download notarized release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: lume-release-assets
           path: release-upload
@@ -303,7 +308,7 @@ jobs:
             --product lume \
             --display-name Lume \
             --version "${{ needs.notarize.outputs.version }}" \
-            --tag "${{ github.ref_name }}" \
+            --tag "$GITHUB_REF_NAME" \
             --tag-prefix lume-v \
             --sha "${{ github.sha }}" \
             --path libs/lume \
@@ -331,7 +336,7 @@ jobs:
           fi
 
       - name: Preserve release evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lume-release-metadata-${{ needs.notarize.outputs.version }}
           path: release-metadata/
@@ -344,7 +349,7 @@ jobs:
         run: |
           python3 .github/scripts/github_release.py \
             --repository "${{ github.repository }}" \
-            --tag "${{ github.ref_name }}" \
+            --tag "$GITHUB_REF_NAME" \
             --sha "${{ github.sha }}" \
             --body release-metadata/release-body.md \
             --asset-dir release-upload

@@ -24,9 +24,13 @@
 //! that and the next packet sent carries the `discontinuity` flag.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+// Tokio's clock, matching `session.rs` so queue-age, ack and action deadlines
+// stay on the same virtual clock in tests.
+use tokio::time::Instant;
 
 use cua_media_protocol::v2::{self, ClientMessage, ErrorCode, FrameAck, ServerMessage, Stats};
 use cua_media_protocol::{
@@ -38,8 +42,12 @@ use cua_media_protocol::{
 use cua_media_transport::audio::{
     decode_audio_packet, sequence_after, AUDIO_FLAG_DISCONTINUITY, AUDIO_PACKET_HEADER_BYTES,
 };
-use cua_spacesd_provider_api::{ActionInvocation, ProviderError, ProviderErrorCode};
+use cua_spacesd_provider_api::{
+    ActionInvocation, InteractiveInputLease, ProviderError, ProviderErrorCode,
+};
 use tokio::sync::Notify;
+
+use crate::service::{MAX_WINDOW_DIMENSION_POINTS, MIN_WINDOW_DIMENSION_POINTS};
 
 use super::audio::AudioFrame;
 use super::leases::{LeaseConflict, LeaseGrant};
@@ -53,6 +61,8 @@ const ACK_WINDOW_SECONDS: f64 = 2.0;
 const MIN_ACK_WINDOW_FRAMES: usize = 8;
 const STALL_AFTER: Duration = Duration::from_secs(4);
 const STALL_PROBE_EVERY: Duration = Duration::from_secs(2);
+/// Actions of one socket performed at once; more are refused.
+const MAX_ACTIONS_IN_FLIGHT: usize = 64;
 const ACTION_FRAME_WAIT: Duration = Duration::from_millis(250);
 const MAX_QUEUED_AUDIO_US: u64 = v2::MAX_QUEUED_AUDIO_MS * 1_000;
 
@@ -88,13 +98,52 @@ struct PendingAction {
     deadline: Option<Instant>,
 }
 
+/// How long one bucket of [`RttFloor`] collects samples.
+const RTT_FLOOR_BUCKET: Duration = Duration::from_secs(15);
+
+/// The lowest ack round trip seen recently: over the last one to two buckets.
+/// It must forget, or a path that became longer for good (another network, a
+/// relay) would count as congested until the viewer reconnects.
+#[derive(Debug, Clone, Copy)]
+struct RttFloor {
+    started: Instant,
+    current_ms: f64,
+    previous_ms: Option<f64>,
+}
+
+impl RttFloor {
+    fn new(now: Instant, rtt_ms: f64) -> Self {
+        Self {
+            started: now,
+            current_ms: rtt_ms,
+            previous_ms: None,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, rtt_ms: f64) {
+        let age = now.saturating_duration_since(self.started);
+        if age < RTT_FLOOR_BUCKET {
+            self.current_ms = self.current_ms.min(rtt_ms);
+            return;
+        }
+        self.previous_ms = (age < RTT_FLOOR_BUCKET * 2).then_some(self.current_ms);
+        self.current_ms = rtt_ms;
+        self.started = now;
+    }
+
+    fn ms(&self) -> f64 {
+        self.previous_ms
+            .map_or(self.current_ms, |previous| previous.min(self.current_ms))
+    }
+}
+
 #[derive(Default)]
 struct AckState {
     enabled: bool,
     last_acked: Option<u64>,
     last_ack_at: Option<Instant>,
     in_flight: VecDeque<(u64, Instant)>,
-    min_rtt_ms: Option<f64>,
+    rtt_floor: Option<RttFloor>,
     rtt_ms: Option<f64>,
     excess_ms: f64,
     stalled_since: Option<Instant>,
@@ -112,6 +161,8 @@ struct Queues {
     video: VecDeque<Arc<VideoPacket>>,
     video_bytes: usize,
     awaiting_keyframe: bool,
+    /// Sequence of the last frame queued for this viewer.
+    last_queued: Option<u64>,
     close: Option<u16>,
     /// Set once `Close` has been handed out. A terminated viewer yields
     /// nothing more, so a polling loop always ends.
@@ -151,6 +202,7 @@ pub struct ViewerShared {
     codec: VideoCodec,
     queues: Mutex<Queues>,
     notify: Notify,
+    actions_in_flight: AtomicUsize,
 }
 
 impl ViewerShared {
@@ -167,6 +219,7 @@ impl ViewerShared {
                 video: VecDeque::new(),
                 video_bytes: 0,
                 awaiting_keyframe: false,
+                last_queued: None,
                 close: None,
                 terminated: false,
                 bitrate_kbps,
@@ -182,6 +235,7 @@ impl ViewerShared {
                 actions_dispatched: 0,
             }),
             notify: Notify::new(),
+            actions_in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -213,12 +267,20 @@ impl ViewerShared {
     }
 
     /// Queue a frame. Returns true when this viewer needs a keyframe from
-    /// the encoder (it just dropped its queue).
+    /// the encoder (it just dropped its queue, or missed a frame).
+    ///
+    /// The replay on attach and the capture thread queue frames at the same
+    /// time, so a frame can come twice, late, or not at all. Only one that
+    /// directly follows the last queued frame can be decoded after it.
     pub(crate) fn push_video(&self, packet: &Arc<VideoPacket>, replay: bool) -> bool {
         let mut needs_keyframe = false;
         {
             let mut queues = self.lock();
             if queues.close.is_some() || queues.terminated {
+                return false;
+            }
+            let last_queued = queues.last_queued;
+            if last_queued.is_some_and(|last| packet.sequence() <= last) {
                 return false;
             }
             // Action-to-frame ordering.
@@ -252,6 +314,7 @@ impl ViewerShared {
                 queues.video_bytes = 0;
                 queues.video_bytes += packet.payload.len();
                 queues.video.push_back(packet.clone());
+                queues.last_queued = Some(packet.sequence());
             } else if packet.keyframe {
                 // A keyframe supersedes everything queued before it.
                 let superseded = queues.video.len() as u64;
@@ -259,13 +322,20 @@ impl ViewerShared {
                 queues.video.clear();
                 queues.video_bytes = packet.payload.len();
                 queues.video.push_back(packet.clone());
+                queues.last_queued = Some(packet.sequence());
                 queues.awaiting_keyframe = false;
                 queues.ack.stalled_since = None;
             } else if queues.awaiting_keyframe {
                 // Dependent frame without its keyframe: undecodable here.
+            } else if last_queued.is_some_and(|last| packet.sequence() - last > 1) {
+                // What is queued still decodes; nothing after the gap does.
+                queues.frames_dropped += 1;
+                queues.awaiting_keyframe = true;
+                needs_keyframe = true;
             } else {
                 queues.video_bytes += packet.payload.len();
                 queues.video.push_back(packet.clone());
+                queues.last_queued = Some(packet.sequence());
                 let budget = queue_budget(queues.bitrate_kbps);
                 let too_old = queues
                     .video
@@ -510,8 +580,12 @@ impl ViewerShared {
             }
         }
         if let Some(rtt) = rtt.map(|rtt| rtt.max(0.0)) {
-            let min = queues.ack.min_rtt_ms.map_or(rtt, |min| min.min(rtt));
-            queues.ack.min_rtt_ms = Some(min);
+            let floor = queues
+                .ack
+                .rtt_floor
+                .get_or_insert_with(|| RttFloor::new(now, rtt));
+            floor.observe(now, rtt);
+            let min = floor.ms();
             let smoothed = queues
                 .ack
                 .rtt_ms
@@ -565,12 +639,22 @@ pub struct Viewer {
     shared: Arc<ViewerShared>,
     input_base: Option<u64>,
     uplink_denied_reported: bool,
+    /// Sequence and media time of this socket's last uplink packet. Every
+    /// client numbers its own packets, starting anywhere, so another socket
+    /// of the session says nothing about them.
+    uplink_last: Option<(u32, u64)>,
     last_geometry_revision: u64,
     latest_snapshot: Option<AccessibilitySnapshotId>,
     input_events_dispatched: Arc<AtomicU64>,
     /// Batches for the input worker, in arrival order (see `input_worker`).
-    input_jobs: Option<tokio::sync::mpsc::UnboundedSender<InputJob>>,
+    input_queue: Option<InputQueue>,
 }
+
+/// Batches of one socket waiting for its input worker; more are refused.
+/// The socket reads on only [`INPUT_REPLY_BUDGET`] after each one that waits,
+/// so it takes a delivery stuck for sixteen seconds to get here. A batch holds
+/// at most 256 events and 64 KiB of text, so this is a few MiB at most.
+const MAX_QUEUED_INPUT_BATCHES: usize = 64;
 
 /// How long `handle` waits for a batch's delivery before leaving its
 /// acknowledgement to the input worker.
@@ -578,17 +662,70 @@ const INPUT_REPLY_BUDGET: Duration = Duration::from_millis(250);
 
 /// One accepted batch for the input worker.
 struct InputJob {
-    lease: Arc<dyn cua_spacesd_provider_api::InteractiveInputLease>,
+    lease: Arc<dyn InteractiveInputLease>,
     batch: InteractiveInputBatch,
     through: u64,
     announced: crate::input_activity::Announced,
     done: tokio::sync::oneshot::Sender<()>,
 }
 
+/// What the input worker is asked to do.
+enum InputWork {
+    Deliver(InputJob),
+    /// Batches were refused here. The end of a key or button press may have
+    /// been among them, so what is held now is let go.
+    ReleaseHeld,
+}
+
+/// Why a batch was not queued.
+enum InputRefused {
+    Full,
+    Stopped,
+}
+
+/// The socket's end of its input worker's queue. The socket is the only
+/// producer and never waits for room: its frames, pings and replies would
+/// wait with it.
+struct InputQueue {
+    work: tokio::sync::mpsc::Sender<InputWork>,
+    /// The last thing queued is `ReleaseHeld`.
+    after_gap: bool,
+}
+
+impl InputQueue {
+    fn new() -> (Self, tokio::sync::mpsc::Receiver<InputWork>) {
+        // One more, which batches never take, for `ReleaseHeld`.
+        let (work, queue) = tokio::sync::mpsc::channel(MAX_QUEUED_INPUT_BATCHES + 1);
+        let queue_end = Self {
+            work,
+            after_gap: false,
+        };
+        (queue_end, queue)
+    }
+
+    /// Room for one batch, or a refusal that is marked in the queue.
+    fn admit(&mut self) -> Result<tokio::sync::mpsc::Permit<'_, InputWork>, InputRefused> {
+        if self.work.is_closed() {
+            return Err(InputRefused::Stopped);
+        }
+        // Nobody else adds, so the room can only grow after this look.
+        if self.work.capacity() <= 1 {
+            if !self.after_gap {
+                self.after_gap = self.work.try_send(InputWork::ReleaseHeld).is_ok();
+            }
+            return Err(InputRefused::Full);
+        }
+        let room = self.work.try_reserve().map_err(|_| InputRefused::Stopped)?;
+        self.after_gap = false;
+        Ok(room)
+    }
+}
+
 /// Deliver one batch through its lease and build its acknowledgement.
 async fn run_input_job(
+    session: Weak<MediaSession>,
     session_id: &WindowSessionId,
-    lease: Arc<dyn cua_spacesd_provider_api::InteractiveInputLease>,
+    lease: Arc<dyn InteractiveInputLease>,
     batch: InteractiveInputBatch,
     through: u64,
     announced: crate::input_activity::Announced,
@@ -613,6 +750,14 @@ async fn run_input_job(
     };
     let result = tokio::task::spawn_blocking(move || {
         let _guard = announced.acquire_blocking();
+        // Batches queue behind a slow delivery: the session may have been
+        // closed or revoked since this one was accepted.
+        if session.upgrade().is_none_or(|session| session.is_closed()) {
+            return Err(ProviderError::new(
+                ProviderErrorCode::TargetUnavailable,
+                "the session closed before this input was delivered",
+            ));
+        }
         lease.dispatch(&batch)
     })
     .await;
@@ -633,6 +778,27 @@ async fn run_input_job(
         }
         Ok(Err(error)) => nack(provider_code(&error), error.message),
         Err(error) => nack(ActionErrorCode::DeliveryFailed, error.to_string()),
+    }
+}
+
+/// One of a socket's [`MAX_ACTIONS_IN_FLIGHT`], given back on drop.
+struct ActionSlot(Arc<ViewerShared>);
+
+impl ActionSlot {
+    fn take(viewer: &Arc<ViewerShared>) -> Option<Self> {
+        viewer
+            .actions_in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < MAX_ACTIONS_IN_FLIGHT).then_some(running + 1)
+            })
+            .ok()?;
+        Some(Self(viewer.clone()))
+    }
+}
+
+impl Drop for ActionSlot {
+    fn drop(&mut self) {
+        self.0.actions_in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -659,10 +825,11 @@ impl Viewer {
             shared,
             input_base: None,
             uplink_denied_reported: false,
+            uplink_last: None,
             last_geometry_revision: 0,
             latest_snapshot: None,
             input_events_dispatched: Arc::new(AtomicU64::new(0)),
-            input_jobs: None,
+            input_queue: None,
         }
     }
 
@@ -725,18 +892,18 @@ impl Viewer {
             return;
         }
         uplink.packets.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut last = uplink.last_sequence.lock().unwrap();
-            if let Some(previous) = *last {
-                if !sequence_after(header.sequence, previous) {
-                    uplink.late.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                let gap = header.sequence.wrapping_sub(previous).saturating_sub(1);
+        if let Some((sequence, pts_us)) = self.uplink_last {
+            if sequence_after(header.sequence, sequence) {
+                let gap = header.sequence.wrapping_sub(sequence).saturating_sub(1);
                 uplink.lost.fetch_add(u64::from(gap), Ordering::Relaxed);
+            } else if header.pts_us <= pts_us {
+                uplink.late.fetch_add(1, Ordering::Relaxed);
+                return;
             }
-            *last = Some(header.sequence);
+            // Behind in sequence but ahead in media time: the client started
+            // its track again, from a sequence of its choice.
         }
+        self.uplink_last = Some((header.sequence, header.pts_us));
         if uplink.muted.load(Ordering::Relaxed) {
             return;
         }
@@ -761,6 +928,11 @@ impl Viewer {
     /// Handle one control message from the client. Replies are queued and
     /// come out of [`Viewer::next_outbound`].
     pub async fn handle(&mut self, message: ClientMessage) {
+        // Closed or revoked: the socket may still read what its client sent
+        // before it gets to write the close.
+        if self.session.is_closed() {
+            return;
+        }
         match message {
             ClientMessage::Ticket { .. } => self.reply(ServerMessage::error(
                 ErrorCode::InvalidMessage,
@@ -830,6 +1002,8 @@ impl Viewer {
                     Some(uplink) if uplink.grant.track_id == track_id => {
                         uplink.muted.store(muted, Ordering::Relaxed);
                         uplink.sink.set_muted(muted);
+                        // A client opens its microphone again as a new track.
+                        self.uplink_last = None;
                     }
                     _ => self.deny_uplink(),
                 }
@@ -889,13 +1063,28 @@ impl Viewer {
             }
         }
         self.input_base = Some(through + 1);
+        // Before the window's lease: a session that cannot type must not keep
+        // it from the one that can.
+        if !self.session.accepts_input() {
+            return Some(nack(
+                through,
+                ActionErrorCode::ViewOnly,
+                "interactive input is not available for this session".into(),
+            ));
+        }
         let principal = self.session.principal().clone();
         if let Some(leases) = self.session.leases() {
             match leases.acquire(self.session.target_key(), &principal.id, &principal.name) {
                 Ok(LeaseGrant::Held) => {}
-                Ok(LeaseGrant::Transferred { .. }) => {
-                    if let Some(input) = self.session.input.lock().unwrap().as_ref() {
-                        input.release_all();
+                Ok(LeaseGrant::Transferred { previous }) => {
+                    let held = self.session.inputs_of(&previous);
+                    if !held.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for input in held {
+                                input.release_all();
+                            }
+                        })
+                        .await;
                     }
                 }
                 Err(LeaseConflict {
@@ -925,24 +1114,34 @@ impl Viewer {
             }
             Err(error) => return Some(nack(through, provider_code(&error), error.message)),
         };
+        let room = match self.input_worker().admit() {
+            Ok(room) => room,
+            Err(InputRefused::Full) => {
+                return Some(nack(
+                    through,
+                    ActionErrorCode::RateLimited,
+                    "the target is too far behind on input; this batch was dropped".into(),
+                ));
+            }
+            Err(InputRefused::Stopped) => {
+                return Some(nack(
+                    through,
+                    ActionErrorCode::DeliveryFailed,
+                    "the input worker stopped".into(),
+                ));
+            }
+        };
         // Presence: this viewer's principal now drives the pointer; the
         // cursor-shape probe waits for (and aborts on) this injection.
         let announced = crate::input_activity::global().announce(&principal.id);
         let (done, finished) = tokio::sync::oneshot::channel();
-        let job = InputJob {
+        room.send(InputWork::Deliver(InputJob {
             lease,
             batch,
             through,
             announced,
             done,
-        };
-        if let Err(tokio::sync::mpsc::error::SendError(job)) = self.input_worker().send(job) {
-            return Some(nack(
-                job.through,
-                ActionErrorCode::DeliveryFailed,
-                "the input worker stopped".into(),
-            ));
-        }
+        }));
         // The worker acknowledges the batch itself. A quick delivery (every
         // native session) is acknowledged before this returns; a slow one
         // (tool-backed Hyprland input) is acknowledged when it finishes,
@@ -952,15 +1151,31 @@ impl Viewer {
     }
 
     /// The ordered input worker of this socket, started on first use.
-    fn input_worker(&mut self) -> &tokio::sync::mpsc::UnboundedSender<InputJob> {
+    fn input_worker(&mut self) -> &mut InputQueue {
         let session_id = self.session_id();
         let shared = self.shared.clone();
         let dispatched = self.input_events_dispatched.clone();
-        self.input_jobs.get_or_insert_with(|| {
-            let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<InputJob>();
+        let workers = self.session.input_workers.clone();
+        let session = Arc::downgrade(&self.session);
+        self.input_queue.get_or_insert_with(|| {
+            let (jobs, mut queue) = InputQueue::new();
+            workers.fetch_add(1, Ordering::AcqRel);
             tokio::spawn(async move {
-                while let Some(job) = queue.recv().await {
+                let mut used: Option<Arc<dyn InteractiveInputLease>> = None;
+                while let Some(work) = queue.recv().await {
+                    let job = match work {
+                        InputWork::Deliver(job) => job,
+                        InputWork::ReleaseHeld => {
+                            if let Some(lease) = used.clone() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || lease.release_all()).await;
+                            }
+                            continue;
+                        }
+                    };
+                    used = Some(job.lease.clone());
                     let ack = run_input_job(
+                        session.clone(),
                         &session_id,
                         job.lease,
                         job.batch,
@@ -971,6 +1186,13 @@ impl Viewer {
                     .await;
                     shared.push_control(ack);
                     let _ = job.done.send(());
+                }
+                // The socket is gone and its last batch is delivered. A key
+                // or button it held has nobody left to let go of it, unless
+                // another socket of the session is still driving.
+                let last = workers.fetch_sub(1, Ordering::AcqRel) == 1;
+                if let Some(lease) = used.filter(|_| last) {
+                    let _ = tokio::task::spawn_blocking(move || lease.release_all()).await;
                 }
             });
             jobs
@@ -1038,6 +1260,14 @@ impl Viewer {
         let Some(providers) = self.session.providers() else {
             return;
         };
+        let Some(slot) = ActionSlot::take(&self.shared) else {
+            self.reply(fail(
+                ActionErrorCode::RateLimited,
+                "too many actions are still being performed",
+                None,
+            ));
+            return;
+        };
         let boundary = self.session.video.lock().unwrap().next_sequence;
         {
             let mut queues = self.shared.lock();
@@ -1064,6 +1294,7 @@ impl Viewer {
         let policy = self.session.policy();
         let shared = self.shared.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let outcome = providers.actions.perform(&target, invocation, policy).await;
             let mut queues = shared.lock();
             let action_id = action.action_id.clone();
@@ -1171,6 +1402,18 @@ impl Viewer {
                 0,
                 0,
                 Some("this session observes geometry only".into()),
+            ));
+            return;
+        }
+        let points = MIN_WINDOW_DIMENSION_POINTS..=MAX_WINDOW_DIMENSION_POINTS;
+        if !points.contains(&request.width_points) || !points.contains(&request.height_points) {
+            self.reply(result(
+                false,
+                0,
+                0,
+                Some(format!(
+                    "window dimensions must be between {MIN_WINDOW_DIMENSION_POINTS} and {MAX_WINDOW_DIMENSION_POINTS} points"
+                )),
             ));
             return;
         }

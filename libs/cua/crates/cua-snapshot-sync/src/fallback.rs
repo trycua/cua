@@ -2,7 +2,8 @@
 //! cannot be reached (asleep, off the LAN): in your S3 bucket, or in a
 //! folder every host mounts (your Cua Volume, a NAS share). The bake host
 //! publishes it once; every other host fetches the files it lacks from
-//! there, resuming and verifying them like a LAN copy.
+//! there, resuming and verifying them like a LAN copy. Others may write to that
+//! folder (a Space that mounts it, another host): a link in it is never followed.
 //!
 //! Layout under the prefix:
 //!
@@ -19,10 +20,12 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 
 use crate::pull::BlobSource;
 use crate::store::Store;
-use crate::{Error, Manifest, Progress, ProgressFn, Result, valid_sha};
+use crate::{Error, Manifest, Progress, ProgressFn, Result, folder, valid_sha};
 
 /// Bytes read per range request.
 const CHUNK: u64 = 8 << 20;
+/// The most a small object (a manifest, a name) may be.
+const MAX_SMALL: u64 = 64 << 20;
 
 /// A flat object store: what the fallback needs of S3 or a folder.
 #[async_trait::async_trait]
@@ -37,6 +40,12 @@ pub trait ObjectStore: Send + Sync {
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()>;
     /// Writes `key` from a local file without holding it in memory.
     async fn put_file(&self, key: &str, file: &Path) -> Result<()>;
+    /// Removes `key`, if it is there.
+    async fn delete(&self, key: &str) -> Result<()>;
+}
+
+fn too_big(key: &str, max: u64) -> Error {
+    Error::Corrupt(format!("{key} is more than the {max} bytes it may be"))
 }
 
 /// A folder (a mounted Cua Volume, a NAS share): keys are relative paths.
@@ -60,41 +69,78 @@ impl DirStore {
         DirStore { root }
     }
 
-    fn path(&self, key: &str) -> Result<PathBuf> {
+    /// Runs `f` on the folder and the steps of `key` in it, off the async
+    /// threads (a share may be slow to answer).
+    async fn at<T: Send + 'static>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&Path, &[&str]) -> std::io::Result<T> + Send + 'static,
+    ) -> Result<T> {
         if key
             .split('/')
             .any(|c| c.is_empty() || c == "." || c == "..")
         {
             return Err(Error::Invalid(format!("bad key {key:?}")));
         }
-        Ok(self.root.join(key))
+        let (root, steps) = (self.root.clone(), key.to_string());
+        let done = tokio::task::spawn_blocking(move || {
+            let steps: Vec<&str> = steps.split('/').collect();
+            f(&root, &steps)
+        });
+        done.await
+            .map_err(std::io::Error::other)?
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    Error::NotFound(format!("{key} in {}", self.root.display()))
+                }
+                std::io::ErrorKind::InvalidInput => {
+                    Error::Denied(format!("{key} in {}: {e}", self.root.display()))
+                }
+                _ => Error::Unavailable(format!("{}: {e}", self.root.display())),
+            })
+    }
+
+    async fn open(&self, key: &str) -> Result<tokio::fs::File> {
+        self.at(key, folder::open).await.map(Into::into)
+    }
+
+    /// Writes `from` to `key`: whole or not at all, also after a power cut.
+    /// Owner-only, as a manifest holds the guest token and a file the memory
+    /// of a guest.
+    async fn write(&self, key: &str, mut from: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
+        let (f, pending) = self.at(key, folder::create).await?;
+        let mut f = tokio::fs::File::from_std(f);
+        tokio::io::copy(&mut from, &mut f).await?;
+        f.flush().await?;
+        f.sync_all().await?;
+        drop(f);
+        pending.keep()?;
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl ObjectStore for DirStore {
     async fn head(&self, key: &str) -> Result<Option<u64>> {
-        match tokio::fs::metadata(self.path(key)?).await {
-            Ok(m) => Ok(Some(m.len())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Error::Unavailable(format!("{}: {e}", self.root.display()))),
+        match self.open(key).await {
+            Ok(f) => Ok(Some(f.metadata().await?.len())),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>> {
-        tokio::fs::read(self.path(key)?).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::NotFound(format!("{key} in {}", self.root.display()))
-            } else {
-                Error::Unavailable(format!("{}: {e}", self.root.display()))
-            }
-        })
+        let mut out = Vec::new();
+        let f = self.open(key).await?;
+        match f.take(MAX_SMALL + 1).read_to_end(&mut out).await {
+            Ok(n) if n as u64 > MAX_SMALL => Err(too_big(key, MAX_SMALL)),
+            Ok(_) => Ok(out),
+            Err(e) => Err(Error::Unavailable(format!("{}: {e}", self.root.display()))),
+        }
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let mut f = tokio::fs::File::open(self.path(key)?)
-            .await
-            .map_err(|e| Error::Unavailable(format!("{}: {e}", self.root.display())))?;
+        let mut f = self.open(key).await?;
         f.seek(std::io::SeekFrom::Start(offset)).await?;
         let mut out = Vec::with_capacity(len as usize);
         f.take(len).read_to_end(&mut out).await?;
@@ -102,25 +148,18 @@ impl ObjectStore for DirStore {
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
-        let p = self.path(key)?;
-        if let Some(d) = p.parent() {
-            tokio::fs::create_dir_all(d).await?;
-        }
-        let tmp = p.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, &p).await?;
-        Ok(())
+        self.write(key, bytes.as_slice()).await
     }
 
     async fn put_file(&self, key: &str, file: &Path) -> Result<()> {
-        let p = self.path(key)?;
-        if let Some(d) = p.parent() {
-            tokio::fs::create_dir_all(d).await?;
+        self.write(key, tokio::fs::File::open(file).await?).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        match self.at(key, folder::remove).await {
+            Err(Error::NotFound(_)) => Ok(()),
+            r => r,
         }
-        let tmp = p.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-        tokio::fs::copy(file, &tmp).await?;
-        tokio::fs::rename(&tmp, &p).await?;
-        Ok(())
     }
 }
 
@@ -150,6 +189,25 @@ const PART: u64 = 64 << 20;
 #[cfg(feature = "s3")]
 fn s3err(op: &str, key: &str, e: impl std::fmt::Display) -> Error {
     Error::Unavailable(format!("s3 {op} {key}: {e}"))
+}
+
+/// The bytes of `body`, at most `max`: an endpoint that ignores `Range`
+/// answers with the whole object.
+#[cfg(feature = "s3")]
+async fn collect(
+    mut body: aws_sdk_s3::primitives::ByteStream,
+    key: &str,
+    max: u64,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(b) = body.next().await {
+        let b = b.map_err(|e| s3err("get", key, e))?;
+        if (out.len() + b.len()) as u64 > max {
+            return Err(too_big(key, max));
+        }
+        out.extend_from_slice(&b);
+    }
+    Ok(out)
 }
 
 #[cfg(feature = "s3")]
@@ -220,12 +278,7 @@ impl ObjectStore for S3Store {
                     s3err("get", key, aws_sdk_s3::error::DisplayErrorContext(e))
                 }
             })?;
-        Ok(o.body
-            .collect()
-            .await
-            .map_err(|e| s3err("get", key, e))?
-            .into_bytes()
-            .to_vec())
+        collect(o.body, key, MAX_SMALL).await
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -241,12 +294,7 @@ impl ObjectStore for S3Store {
             .send()
             .await
             .map_err(|e| s3err("get", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
-        Ok(o.body
-            .collect()
-            .await
-            .map_err(|e| s3err("get", key, e))?
-            .into_bytes()
-            .to_vec())
+        collect(o.body, key, len).await
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
@@ -288,7 +336,7 @@ impl ObjectStore for S3Store {
             .await
             .map_err(|e| s3err("upload", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
         let id = up.upload_id().unwrap_or_default().to_string();
-        let result: Result<Vec<CompletedPart>> = async {
+        let result: Result<()> = async {
             let mut parts = Vec::new();
             let mut offset = 0u64;
             let mut n = 1i32;
@@ -321,38 +369,51 @@ impl ObjectStore for S3Store {
                 offset += len;
                 n += 1;
             }
-            Ok(parts)
+            self.client
+                .complete_multipart_upload()
+                .bucket(&self.bucket)
+                .key(key)
+                .upload_id(&id)
+                .multipart_upload(
+                    CompletedMultipartUpload::builder()
+                        .set_parts(Some(parts))
+                        .build(),
+                )
+                .send()
+                .await
+                .map_err(|e| s3err("upload", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
+            Ok(())
         }
         .await;
-        match result {
-            Ok(parts) => {
-                self.client
-                    .complete_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .upload_id(&id)
-                    .multipart_upload(
-                        CompletedMultipartUpload::builder()
-                            .set_parts(Some(parts))
-                            .build(),
-                    )
-                    .send()
-                    .await
-                    .map_err(|e| s3err("upload", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self
-                    .client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .upload_id(&id)
-                    .send()
-                    .await;
-                Err(e)
-            }
+        // Parts of an upload that is neither completed nor aborted stay in
+        // the bucket, unseen and billed.
+        if result.is_err()
+            && let Err(e) = self
+                .client
+                .abort_multipart_upload()
+                .bucket(&self.bucket)
+                .key(key)
+                .upload_id(&id)
+                .send()
+                .await
+        {
+            tracing::warn!(
+                "s3: the parts of a failed upload of {key} may be left in the bucket: {}",
+                aws_sdk_s3::error::DisplayErrorContext(e)
+            );
         }
+        result
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| s3err("delete", key, aws_sdk_s3::error::DisplayErrorContext(e)))?;
+        Ok(())
     }
 }
 
@@ -451,15 +512,23 @@ impl FallbackStore {
                 .files
                 .get(&sha)
                 .ok_or_else(|| Error::NotFound(format!("file {sha} of {}", m.name)))?;
-            if crate::hash::Stamp::of(&file.path)? != file.stamp {
-                return Err(Error::Corrupt(format!(
+            let unchanged = || match crate::hash::Stamp::of(&file.path) {
+                Ok(s) if s == file.stamp => Ok(()),
+                Ok(_) => Err(Error::Corrupt(format!(
                     "{} changed since it was exported; export it again",
                     file.path.display()
-                )));
+                ))),
+                Err(e) => Err(e.into()),
+            };
+            unchanged()?;
+            let key = self.blob_key(&sha);
+            self.store.put_file(&key, &file.path).await?;
+            if let Err(e) = unchanged() {
+                // Changed under the upload. Left there, a copy of the right
+                // size would count as this file for every later publish.
+                self.store.delete(&key).await?;
+                return Err(e);
             }
-            self.store
-                .put_file(&self.blob_key(&sha), &file.path)
-                .await?;
             done += size;
             report(done, false);
         }
@@ -476,8 +545,10 @@ impl FallbackStore {
         Ok(done)
     }
 
-    /// The latest manifest published under `name`.
+    /// The latest manifest published under `name`, which is the name it
+    /// carries too.
     pub async fn manifest_by_name(&self, name: &str) -> Result<Manifest> {
+        crate::store::valid_name(name)?;
         let d = self
             .store
             .get(&format!("{}names/{name}", self.prefix))
@@ -494,6 +565,12 @@ impl FallbackStore {
         if m.digest() != digest {
             return Err(Error::Corrupt(format!(
                 "manifest {digest} does not match its digest"
+            )));
+        }
+        if m.name != name {
+            return Err(Error::Corrupt(format!(
+                "names/{name} is the manifest of another snapshot, {}",
+                m.name
             )));
         }
         Ok(m)
@@ -546,6 +623,9 @@ impl BlobSource for FallbackStore {
                     "{}: {key} ended early",
                     self.label
                 )));
+            }
+            if b.len() as u64 > n {
+                return Err(too_big(&key, size));
             }
             f.write_all(&b).await?;
             have += b.len() as u64;
@@ -615,6 +695,256 @@ mod tests {
         }
     }
 
+    /// A copy that fails takes its (many gigabytes of) temporary file along.
+    #[tokio::test]
+    async fn a_failed_copy_leaves_nothing_in_the_shared_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let vol = dir.path().join("vol");
+        let d = DirStore::new(vol.to_str().unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"bytes").unwrap();
+        // The destination is a directory: the last step, the move, fails.
+        std::fs::create_dir_all(vol.join("blobs/x/full")).unwrap();
+        assert!(d.put_file("blobs/x", &file).await.is_err());
+        assert!(d.put("blobs/x", b"bytes".to_vec()).await.is_err());
+        let left: Vec<_> = std::fs::read_dir(vol.join("blobs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["x"]);
+        // One that works still arrives.
+        d.put_file("blobs/y", &file).await.unwrap();
+        assert_eq!(d.get("blobs/y").await.unwrap(), b"bytes");
+    }
+
+    /// S3 keeps (and bills) the parts of an upload until it is completed or
+    /// aborted: one whose completion is refused is aborted.
+    #[tokio::test]
+    async fn an_upload_that_cannot_be_completed_is_aborted() {
+        use axum::response::IntoResponse as _;
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let log = log.clone();
+            async move {
+                let q = req.uri().query().unwrap_or_default().to_string();
+                let method = req.method().to_string();
+                let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+                let begins = method == "POST" && !q.contains("uploadId=");
+                let step = match method.as_str() {
+                    "POST" if begins => "create",
+                    "PUT" => "part",
+                    "POST" => "complete",
+                    "DELETE" if q.contains("uploadId=up-1") => "abort",
+                    _ => "other",
+                };
+                log.lock().unwrap().push(step.to_string());
+                match step {
+                    "create" => "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key>\
+                                 <UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
+                        .into_response(),
+                    "part" => [("etag", "\"e\"")].into_response(),
+                    "complete" => (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "<Error><Code>InvalidPart</Code><Message>no</Message></Error>",
+                    )
+                        .into_response(),
+                    _ => axum::http::StatusCode::NO_CONTENT.into_response(),
+                }
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let conf = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "id", "secret", None, None, "test",
+            ))
+            .endpoint_url(format!("http://{addr}"))
+            .force_path_style(true)
+            .build();
+        let s3 = S3Store {
+            client: aws_sdk_s3::Client::from_conf(conf),
+            bucket: "b".into(),
+        };
+        // Sparse, and one byte too large for a single request.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big");
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(PART + 1)
+            .unwrap();
+        let e = s3.put_file("k", &file).await.unwrap_err();
+        assert!(e.to_string().contains("InvalidPart"), "{e}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["create", "part", "part", "complete", "abort"]
+        );
+    }
+
+    /// A folder that does something else than asked, once each.
+    struct Odd {
+        dir: DirStore,
+        /// Answers a range with this many bytes.
+        range: Option<usize>,
+        /// A file written to while it is uploaded.
+        touch: Option<PathBuf>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Odd {
+        async fn head(&self, key: &str) -> Result<Option<u64>> {
+            self.dir.head(key).await
+        }
+        async fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.dir.get(key).await
+        }
+        async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+            match self.range {
+                Some(n) => Ok(vec![0; n]),
+                None => self.dir.get_range(key, offset, len).await,
+            }
+        }
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+            self.dir.put(key, bytes).await
+        }
+        async fn put_file(&self, key: &str, file: &Path) -> Result<()> {
+            if let Some(p) = &self.touch {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                std::fs::write(p, b"SMALL")?;
+            }
+            self.dir.put_file(key, file).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.dir.delete(key).await
+        }
+    }
+
+    async fn small_export(dir: &Path) -> (Store, Manifest) {
+        std::fs::write(dir.join("f"), b"small").unwrap();
+        let a = Store::at(dir.join("a"));
+        let f = FileSpec {
+            id: "f0".into(),
+            path: dir.join("f"),
+            dir: None,
+            qcow2_backing: None,
+        };
+        let v = serde_json::json!({});
+        let m = a.export("w0", "qemu", "abi", v.clone(), v, vec![], vec![f]);
+        let m = m.await.unwrap().0;
+        (a, m)
+    }
+
+    /// A store that ignores the range asked for does not fill the disk.
+    #[tokio::test]
+    async fn a_range_answer_longer_than_asked_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let vol = |range| {
+            let dir = DirStore::new(d.path().join("vol").to_str().unwrap());
+            let touch = None;
+            FallbackStore::new(Arc::new(Odd { dir, range, touch }), "", "odd")
+        };
+        vol(None).publish(&a, &m, None).await.unwrap();
+        let partial = d.path().join("partial");
+        let e = vol(Some(1 << 20))
+            .fetch(&m.files[0].sha256, 5, &partial, &|_| ())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Corrupt(_)), "{e}");
+        assert!(std::fs::metadata(&partial).unwrap().len() <= 5);
+    }
+
+    /// A file that changes while it is uploaded leaves no copy that later
+    /// publishes would take for it.
+    #[tokio::test]
+    async fn a_file_that_changes_under_the_upload_is_not_left_there() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let vol = |touch| {
+            let dir = DirStore::new(d.path().join("vol").to_str().unwrap());
+            let range = None;
+            FallbackStore::new(Arc::new(Odd { dir, range, touch }), "", "odd")
+        };
+        let e = vol(Some(d.path().join("f")))
+            .publish(&a, &m, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Corrupt(_)), "{e}");
+        // Exported and published again, it can be pulled.
+        let (a, m) = small_export(d.path()).await;
+        vol(None).publish(&a, &m, None).await.unwrap();
+        let b = Store::at(d.path().join("b"));
+        crate::pull::pull(&b, &m, vec![Arc::new(vol(None))], None)
+            .await
+            .unwrap();
+    }
+
+    /// The manifest holds the guest token: nobody else on the host reads it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_folder_copy_is_owner_only_and_leaves_no_scraps() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let root = d.path().join("vol");
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        vol.publish(&a, &m, None).await.unwrap();
+        for f in [
+            format!("manifests/{}", m.digest()),
+            format!("blobs/{}", m.files[0].sha256),
+        ] {
+            let mode = std::fs::metadata(root.join(&f))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{f}");
+        }
+        // A write that fails (here: a directory is in its place).
+        std::fs::create_dir_all(root.join("names/x/y")).unwrap();
+        let dir = DirStore::new(root.to_str().unwrap());
+        assert!(dir.put("names/x", b"z".to_vec()).await.is_err());
+        let left: Vec<_> = std::fs::read_dir(root.join("names"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains("part-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// The store is shared: a name in it that leads to another snapshot does
+    /// not have that one restored in its place.
+    #[tokio::test]
+    async fn a_name_that_leads_to_another_snapshot_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let root = d.path().join("vol");
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        vol.publish(&a, &m, None).await.unwrap();
+        std::fs::copy(root.join("names/w0"), root.join("names/w1")).unwrap();
+        let e = vol.manifest_by_name("w1").await.unwrap_err();
+        assert!(matches!(e, Error::Corrupt(_)), "{e}");
+        assert_eq!(vol.manifest_by_name("w0").await.unwrap(), m);
+    }
+
+    /// A name is one part of a key, never a path to another object.
+    #[tokio::test]
+    async fn a_name_that_is_a_path_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let root = d.path().join("vol");
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        vol.publish(&a, &m, None).await.unwrap();
+        std::fs::create_dir(root.join("names/sub")).unwrap();
+        std::fs::copy(root.join("names/w0"), root.join("names/sub/w0")).unwrap();
+        for name in ["sub/w0", "sub\\w0", "", ".w0"] {
+            let e = vol.manifest_by_name(name).await.unwrap_err();
+            assert!(matches!(e, Error::Invalid(_)), "{name:?}: {e}");
+        }
+    }
+
     #[tokio::test]
     async fn missing_names_bad_keys_and_buckets() {
         let dir = tempfile::tempdir().unwrap();
@@ -637,5 +967,93 @@ mod tests {
             S3Store::new(&S3Location::default()).await,
             Err(Error::Invalid(_))
         ));
+    }
+
+    /// Whoever can write to the shared folder (a Space that mounts it) cannot
+    /// have this host read its own files through a link there, nor say what
+    /// is in them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_in_the_shared_folder_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let (root, host) = (d.path().join("vol"), d.path().join("host"));
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        vol.publish(&a, &m, None).await.unwrap();
+        // The host's own file, as long as the blob it stands in for.
+        std::fs::create_dir(&host).unwrap();
+        std::fs::write(host.join("key"), b"s3cr!").unwrap();
+        let sha = &m.files[0].sha256;
+        let blob = root.join("blobs").join(sha);
+        std::fs::remove_file(&blob).unwrap();
+        symlink(host.join("key"), &blob).unwrap();
+        let partial = d.path().join("partial");
+        let e = vol.fetch(sha, 5, &partial, &|_| ()).await.unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
+        assert!(!partial.exists(), "the host's file was copied");
+        // Nor through a link in a directory's place.
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::remove_dir(root.join("blobs")).unwrap();
+        std::fs::write(host.join(sha), b"s3cr!").unwrap();
+        symlink(&host, root.join("blobs")).unwrap();
+        let e = vol.fetch(sha, 5, &partial, &|_| ()).await.unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
+        assert!(!partial.exists(), "the host's file was copied");
+        // The folder itself may be one.
+        symlink(&root, d.path().join("mounted")).unwrap();
+        let vol = FallbackStore::dir(d.path().join("mounted").to_str().unwrap());
+        assert_eq!(vol.manifest_by_name("w0").await.unwrap(), m);
+    }
+
+    /// Publishing never writes outside the shared folder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publishing_does_not_follow_a_link_out_of_the_shared_folder() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let (root, host) = (d.path().join("vol"), d.path().join("host"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&host).unwrap();
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        for dir in ["blobs", "manifests", "names"] {
+            symlink(&host, root.join(dir)).unwrap();
+            let e = vol.publish(&a, &m, None).await.unwrap_err();
+            assert!(matches!(e, Error::Denied(_)), "{dir}: {e}");
+            let wrote = std::fs::read_dir(&host).unwrap().count();
+            assert_eq!(wrote, 0, "{dir}: written outside the folder");
+            std::fs::remove_file(root.join(dir)).unwrap();
+        }
+        // A link in a file's place is replaced, not written through.
+        std::fs::write(host.join("key"), b"private").unwrap();
+        std::fs::create_dir_all(root.join("names")).unwrap();
+        symlink(host.join("key"), root.join("names/w0")).unwrap();
+        vol.publish(&a, &m, None).await.unwrap();
+        assert_eq!(std::fs::read(host.join("key")).unwrap(), b"private");
+        assert_eq!(vol.manifest_by_name("w0").await.unwrap(), m);
+    }
+
+    /// A pipe left in a file's place has no writer: a pull does not wait for
+    /// one for ever.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipe_in_the_shared_folder_does_not_hold_a_pull() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("names")).unwrap();
+        let pipe = d.path().join("names/w0");
+        let c = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a C string, for the length of the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let vol = FallbackStore::dir(d.path().to_str().unwrap());
+        let second = std::time::Duration::from_secs(1);
+        let r = tokio::time::timeout(second, vol.manifest_by_name("w0")).await;
+        // A writer that comes and goes lets a reader still waiting end.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+        let e = r.expect("it waits for a writer").unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
     }
 }

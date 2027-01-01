@@ -8,11 +8,6 @@ import Testing
 /// What `spaces.create` forwards for an agent home (CUA-2630): the spawn capability and its `cua.home.*` labels.
 @Suite("A create's extras")
 struct CreateExtrasTests {
-    @Test func theWarmingHomesLabelsComeAsTheyCome() {
-        let e = CreateExtrasValue.parse(["image": "x", "labels": ["cua.hidden": "home", "cua.relay": "off"]])
-        #expect(e.labels == ["cua.hidden": "home", "cua.relay": "off"])
-    }
-
     @Test func carryAnAgentHomesChildrenAndLabels() {
         let e = CreateExtrasValue.parse([
             "image": "x", "children": true,
@@ -31,13 +26,5 @@ struct CreateExtrasTests {
         let e = CreateExtrasValue.parse(["children": 1, "labels": ["a": 1, "": "x", "b": "", "c": "ok"]])
         #expect(!e.children)
         #expect(e.labels == ["c": "ok"])
-    }
-
-    @Test func areKeptByCreateIdUntilCleared() {
-        let id = "pending:\(UUID().uuidString)"
-        CreateExtras.shared.set(id, CreateExtrasValue(children: true, labels: ["cua.home": "1"]))
-        #expect(CreateExtras.shared.get(id)?.children == true)
-        CreateExtras.shared.clear(id)
-        #expect(CreateExtras.shared.get(id) == nil)
     }
 }

@@ -172,8 +172,13 @@ export class TranscriptAdapter {
     const fresh = this.diff(tail, events, now);
     if (fresh === '') return events;
     this.consumed = tail;
-    for (const event of this.extract(fresh, now)) events.push(event);
+    for (const event of this.extract(tail, tail.length - fresh.length, now)) events.push(event);
     return events;
+  }
+
+  /** A status change the runtime reported, numbered with the derived events. */
+  state(state: AgentStatus, reason: string, now: () => Date = () => new Date()): StateEvent {
+    return { kind: 'state', state, reason, seq: this.seq++, observedAt: now().toISOString(), derived: false };
   }
 
   /** Reset for a new turn that restarts the session (codex `resume` does this). */
@@ -182,17 +187,15 @@ export class TranscriptAdapter {
   }
 
   private diff(tail: string, events: ThreadEvent[], now: () => Date): string {
-    if (this.consumed === '') return tail;
+    // An empty tail (a poll the Space could not answer) carries no output, so
+    // it says nothing about what was lost either.
+    if (tail === '' || this.consumed === '') return tail;
     if (tail === this.consumed) return '';
     if (tail.startsWith(this.consumed)) return tail.slice(this.consumed.length);
     // The window scrolled. Find the longest suffix of `consumed` that prefixes
     // `tail`; everything after it is new.
-    const max = Math.min(this.consumed.length, tail.length);
-    for (let overlap = max; overlap > 0; overlap--) {
-      if (tail.startsWith(this.consumed.slice(this.consumed.length - overlap))) {
-        return tail.slice(overlap);
-      }
-    }
+    const overlap = overlapLength(this.consumed, tail);
+    if (overlap > 0) return tail.slice(overlap);
     events.push(
       this.make<ErrorEvent>(
         {
@@ -206,15 +209,30 @@ export class TranscriptAdapter {
     return tail;
   }
 
-  private *extract(fresh: string, now: () => Date): Generator<ThreadEvent> {
-    const text = fresh.trim();
-    if (text !== '') yield this.make<TextEvent>({ kind: 'text', text }, now);
+  /** Events of `tail` from `known` on; what comes before was read by an earlier poll. */
+  private *extract(tail: string, known: number, now: () => Date): Generator<ThreadEvent> {
+    const text = tail.slice(known).trim();
+    if (text === '') return;
+    yield this.make<TextEvent>({ kind: 'text', text }, now);
 
-    for (const url of matchAll(fresh, URL_PATTERN)) {
-      yield this.make<LinkEvent>({ kind: 'link', url: trimTrailingPunctuation(url) }, now);
+    // A poll can end inside a word: read it again from its start, and report
+    // only what reaches into the new output.
+    let start = known;
+    while (start > 0 && /\S/.test(tail.charAt(start - 1))) start--;
+    const words = tail.slice(start);
+    const reported = known - start;
+    const fresh = (found: Found[]): string[] =>
+      unique(
+        found
+          .map(({ at, value }) => ({ at, value: trimTrailingPunctuation(value) }))
+          .filter(({ at, value }) => at + value.length > reported)
+          .map(({ value }) => value),
+      );
+
+    for (const url of fresh(findUrls(words))) {
+      yield this.make<LinkEvent>({ kind: 'link', url }, now);
     }
-    for (const path of matchAll(fresh, PATH_PATTERN)) {
-      const clean = trimTrailingPunctuation(path);
+    for (const clean of fresh(findPaths(words))) {
       if (IMAGE_SUFFIX.test(clean)) {
         yield this.make<ImageEvent>(
           { kind: 'image', mimeType: mimeForPath(clean), path: clean },
@@ -224,8 +242,11 @@ export class TranscriptAdapter {
         yield this.make<FileEvent>({ kind: 'file', path: clean }, now);
       }
     }
-    const approval = detectApproval(fresh);
-    if (approval) {
+    // A prompt can arrive after its menu, or in pieces. One whose line was
+    // already a prompt at the last poll was reported then.
+    const promptStart = tail.trimEnd().lastIndexOf('\n') + 1;
+    const approval = detectApproval(tail);
+    if (approval && !(promptStart < known && detectApproval(tail.slice(0, known)))) {
       yield this.make<ApprovalRequestEvent>(
         { kind: 'approval_request', prompt: approval.prompt, options: approval.options },
         now,
@@ -247,12 +268,63 @@ export class TranscriptAdapter {
 }
 
 // -- derivation heuristics, deliberately conservative -----------------------
+//
+// The transcript is whatever an agent printed, so every step here is linear in
+// its length: a backtracking pattern would let one long line block the caller's
+// event loop for minutes.
+
+/** How much of the new tail is searched for in the old one, and how many matches are tried. */
+const SEED_LENGTH = 128;
+const MAX_SEED_MATCHES = 16;
+
+/** The length of the longest suffix of `before` that is a prefix of `after`. */
+function overlapLength(before: string, after: string): number {
+  // An overlap of at least a seed starts where the seed does; the first is the longest.
+  const seed = after.slice(0, SEED_LENGTH);
+  let at = before.indexOf(seed, before.length - after.length);
+  for (let tried = 0; at >= 0; at = before.indexOf(seed, at + 1)) {
+    // Repetitive output matches almost everywhere, and trying each match is quadratic.
+    if (tried++ === MAX_SEED_MATCHES) return repetitiveOverlapLength(before, after);
+    // `===` compares memory; `startsWith` goes character by character.
+    if (before.slice(at) === after.slice(0, before.length - at)) return before.length - at;
+  }
+  let length = seed.length - 1;
+  while (length > 0 && !before.endsWith(seed.slice(0, length))) length--;
+  return length;
+}
+
+/** {@link overlapLength} in linear time whatever the text (Knuth-Morris-Pratt). */
+function repetitiveOverlapLength(before: string, after: string): number {
+  const border = new Int32Array(after.length);
+  const extend = (matched: number, char: number): number => {
+    let k = matched;
+    while (k > 0 && (k === after.length || after.charCodeAt(k) !== char)) k = border[k - 1] ?? 0;
+    return after.charCodeAt(k) === char ? k + 1 : k;
+  };
+  for (let i = 1; i < after.length; i++) border[i] = extend(border[i - 1] ?? 0, after.charCodeAt(i));
+  let matched = 0;
+  for (let i = Math.max(0, before.length - after.length); i < before.length; i++) {
+    matched = extend(matched, before.charCodeAt(i));
+  }
+  return matched;
+}
 
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"')\]]+/g;
-/** Absolute POSIX paths only, with a file extension. A bare `/root` is a
- *  directory mention, not a produced artefact, and is not reported. */
-const PATH_PATTERN = /(?<![\w:/])\/(?:[\w.@+-]+\/)+[\w.@+-]+\.[A-Za-z0-9]{1,8}\b/g;
+/** Characters a reported path is made of, slashes between non-empty names. */
+const PATH_RUN = /\/?[\w.@+-]+(?:\/[\w.@+-]+)*/g;
+const PATH_START = /(?<![\w:/])\//;
+const FILE_SUFFIX = /(?<=[\w.@+-])\.[A-Za-z0-9]{1,8}\b/g;
 const IMAGE_SUFFIX = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+
+/** A match and where it starts. */
+interface Found {
+  at: number;
+  value: string;
+}
+
+function findUrls(text: string): Found[] {
+  return [...text.matchAll(URL_PATTERN)].map((match) => ({ at: match.index, value: match[0] }));
+}
 
 function mimeForPath(path: string): string {
   const suffix = path.toLowerCase().split('.').pop() ?? '';
@@ -264,61 +336,74 @@ function mimeForPath(path: string): string {
   return 'image/png';
 }
 
-function matchAll(text: string, pattern: RegExp): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const match of text.matchAll(pattern)) {
-    const value = match[0];
-    if (!seen.has(value)) {
-      seen.add(value);
-      out.push(value);
-    }
+/**
+ * Absolute POSIX paths only, with a directory and a file extension. A bare
+ * `/root` is a directory mention, not a produced artefact, and is not reported.
+ */
+function findPaths(text: string): Found[] {
+  const out: Found[] = [];
+  for (const run of text.matchAll(PATH_RUN)) {
+    // Judged with the character before it: the slash of `https://host/a.png`
+    // or `src/a.png` does not start a path.
+    const before = /[\w:/]/.test(text.charAt(run.index - 1)) ? 'x' : ' ';
+    const start = (before + run[0]).search(PATH_START) - 1;
+    if (start < 0) continue;
+    let end = start;
+    for (const suffix of run[0].matchAll(FILE_SUFFIX)) end = suffix.index + suffix[0].length;
+    const path = run[0].slice(start, end);
+    if (path.lastIndexOf('/') > 0) out.push({ at: run.index + start, value: path });
   }
   return out;
 }
 
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
 function trimTrailingPunctuation(value: string): string {
-  return value.replace(/[).,;:'"\]]+$/, '');
+  let end = value.length;
+  while (end > 0 && `).,;:'"]`.includes(value.charAt(end - 1))) end--;
+  return value.slice(0, end);
 }
 
 /**
  * Spot a terminal prompt that is waiting on a human.
  *
- * Only fires on a prompt at the very end of the fresh output — a question in
+ * Only fires on a prompt at the very end of the output — a question in
  * the middle of the scrollback has already been answered. Recognizes the two
  * common shapes: a `[y/N]`-style suffix and a numbered choice list followed by
  * a prompt line.
  */
 export function detectApproval(
-  fresh: string,
+  output: string,
 ): { prompt: string; options: string[] } | null {
-  const lines = fresh.split(/\r?\n/);
-  let lastIndex = lines.length - 1;
-  while (lastIndex >= 0 && (lines[lastIndex] ?? '').trim() === '') lastIndex--;
-  if (lastIndex < 0) return null;
-  const tail = (lines[lastIndex] ?? '').trim();
+  // Read from the end, line by line: the rest of the scrollback is not looked at.
+  const end = output.trimEnd().length;
+  if (end === 0) return null;
+  let start = output.lastIndexOf('\n', end - 1) + 1;
+  const tail = output.slice(start, end).trim();
 
-  const yesNo = tail.match(/(.*?)\s*[[(]\s*(y(?:es)?)\s*\/\s*(n(?:o)?)\s*[\])]\s*[?:]?\s*$/i);
+  const question = /[?:]$/.test(tail) ? tail.slice(0, -1).trimEnd() : tail;
+  const yesNo = question.match(/[[(]\s*(y(?:es)?)\s*\/\s*(n(?:o)?)\s*[\])]$/i);
   if (yesNo) {
     return {
-      prompt: (yesNo[1] ?? '').trim() || tail,
-      options: [yesNo[2] ?? 'y', yesNo[3] ?? 'n'],
+      prompt: question.slice(0, yesNo.index).trim() || tail,
+      options: [yesNo[1] ?? 'y', yesNo[2] ?? 'n'],
     };
   }
 
   // A numbered menu: collect contiguous "1) …" / "2. …" lines above the prompt.
   const options: string[] = [];
-  let cursor = lastIndex;
-  const promptLooksLikeQuestion = /[?:]\s*$/.test(tail) || /^[>❯]/.test(tail);
+  const promptLooksLikeQuestion = /[?:]$/.test(tail) || /^[>❯]/.test(tail);
   if (!promptLooksLikeQuestion) return null;
-  cursor--;
-  while (cursor >= 0) {
-    const candidate = (lines[cursor] ?? '').trim();
-    const numbered = candidate.match(/^(\d+)\s*[).]\s+(.*)$/);
+  while (start > 0) {
+    const lineEnd = start - 1;
+    start = lineEnd > 0 ? output.lastIndexOf('\n', lineEnd - 1) + 1 : 0;
+    const candidate = output.slice(start, lineEnd).trim();
+    const numbered = candidate.match(/^\d+\s*[).](?=\s)/);
     if (!numbered) break;
-    options.unshift(numbered[2] ?? '');
-    cursor--;
+    options.push(candidate.slice(numbered[0].length).trim());
   }
   if (options.length < 2) return null;
-  return { prompt: tail, options };
+  return { prompt: tail, options: options.reverse() };
 }

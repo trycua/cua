@@ -169,6 +169,10 @@ fn percent_decode(s: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = s.get(i + 1..i + 3)?;
+            // `from_str_radix` alone takes a sign: `%+f` is no escape.
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -253,7 +257,9 @@ mod tests {
 
     #[test]
     fn bad_escapes_are_ignored_and_items_are_bounded() {
-        assert_eq!(parse(&["file:///a%zz"]).ignored.len(), 1);
+        for bad in ["file:///a%zz", "file:///a%+f", "file:///a%2"] {
+            assert_eq!(parse(&[bad]).ignored, [bad]);
+        }
         let many: Vec<String> = (0..1000).map(|i| format!("/tmp/{i}")).collect();
         assert_eq!(parse(&many).files.len(), MAX_DROP_ITEMS);
     }

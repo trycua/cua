@@ -16,6 +16,8 @@
  *   (the Tauri `agent_setup_detect` row).
  */
 
+import type { AgentSetupOutcome } from "./volume";
+
 /** cua-agents' `RunStatus`, verbatim. `unknown` is never a guess. */
 export type AgentRunStatus = "running" | "idle" | "failed" | "crashed" | "unknown";
 
@@ -77,6 +79,8 @@ export interface AgentEvent {
   category: AgentEventCategory;
   /** One line for an `activity` event. */
   summary?: string;
+  /** The `tool_id` of the subagent call it happened inside: a `message` there is the subagent's, not the agent's. */
+  parent_tool_id?: string;
 }
 
 /** `agent_events`: the events after a cursor. */
@@ -412,6 +416,12 @@ export interface ConnectPartResult {
   where: string | null;
   /** Why, when it failed, needs a permission or was skipped. */
   line: string | null;
+}
+
+/** What Disconnect did. A part that could not be taken out is a `failed` outcome, not an error. */
+export interface DisconnectResult {
+  outcomes?: AgentSetupOutcome[];
+  removed_sign_ins: string[];
 }
 
 /** What Connect did for one agent (`cua_agent_setup::connection::ConnectResult`). */

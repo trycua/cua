@@ -7,7 +7,7 @@ description: Build or adapt a bounded computer-use loop where Cua Driver observe
 
 Keep the decision layer above Cua Driver. Driver supplies observations and
 executes actions; the application constructs complete candidates; TypeSafe Jev
-returns one candidate ID. Never let Jev invent tool names, coordinates, refs,
+returns one candidate ID. Never let Jev invent tool names, coordinates, handles,
 targets, delivery modes, or other arguments.
 
 Use the example at `libs/cua-driver/examples/jev-use/` as the runnable reference.
@@ -24,7 +24,11 @@ For native desktop applications, use `NativeAccessibilitySource` and
 `cua.jev_choice_request_v2`, which adds a per-candidate `source` (`page`, `ax`,
 or `visual`), compact value-free `elements`, and optional `progress` counted
 from the runner's own performed actions. Browser tasks keep sending v1.
-Prefer browser DOM and semantic evidence. The optional visual adapter consumes
+Use a persistent `cua-driver mcp --legacy-mcp` connection for the named tools.
+Bind with `get_browser_state`. The example uses `browser_cdp` to read its own
+loopback form and keeps the returned DOM handles in `FixturePageSource`.
+Send only the bounded observation and candidate descriptions to Jev.
+The optional visual adapter consumes
 the public `cua.visual_regions_v1` result only when Driver advertises both
 `parse_visual_regions` and the capture-bound `click.capture_id` input.
 Use the checked-in fixtures for deterministic development; do not add a model,
@@ -57,7 +61,7 @@ extension artifact, or Driver implementation detail to the recipe.
 
 ## Freshness and visual evidence
 
-- Treat Driver page refs, accessibility tokens, screenshot IDs, and visual
+- Treat CDP object IDs, accessibility tokens, screenshot IDs, and visual
   region IDs as observation-local. Never reuse them after the UI changes.
 - Require visual bounds and centers to remain inside the exact screenshot
   coordinate space and tied to the same target and snapshot.

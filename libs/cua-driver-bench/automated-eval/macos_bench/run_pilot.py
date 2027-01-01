@@ -39,6 +39,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "swift"))
 
 import arms  # noqa: E402
+import bench_core as core  # noqa: E402
+import bench_v2 as v2  # noqa: E402
 import codex_events  # noqa: E402
 import desktop_runtime as desktop
 
@@ -340,7 +342,11 @@ def run_agent(
     stderr_path = trial_dir / "codex.stderr"
     started = time.monotonic()
     done = threading.Event()
-    with events_path.open("w", encoding="utf-8") as events, stderr_path.open("wb") as err:
+    with (
+        events_path.open("w", encoding="utf-8") as events,
+        stderr_path.open("wb") as err,
+        contextlib.ExitStack() as cleanup,
+    ):
         proc = subprocess.Popen(
             arms.codex_argv(workspace, model),
             cwd=workspace,
@@ -351,6 +357,7 @@ def run_agent(
             start_new_session=True,
         )
         desktop.record_or_reap(proc, "codex")
+        cleanup.push(desktop.stop_on_error(proc))
 
         def pump() -> None:
             assert proc.stdout is not None
@@ -421,16 +428,16 @@ def launch_apps(
                 env.pop(str(name), None)
             cwd = Path(app.get("cwd", variables["bundle"]))
             command = compare._resolve_executable(app["command"])
-            out = (log_dir / f"{app['id']}.log").open("wb")
-            proc = subprocess.Popen(
-                command,
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=out,
-                start_new_session=True,
-            )
+            with (log_dir / f"{app['id']}.log").open("wb") as out:
+                proc = subprocess.Popen(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=out,
+                    start_new_session=True,
+                )
             desktop.record_or_reap(proc, str(app["id"]))
             procs.append(proc)
             ready = app.get("ready")
@@ -508,24 +515,9 @@ def evaluate_bench(
     command = compare.expand_placeholders(
         descriptor["semantics"]["evaluate"], {**variables, **extra}
     )
-    completed = subprocess.run(
-        command, cwd=task.bundle, capture_output=True, text=True, timeout=600
+    return v2.evaluation_fields(
+        v2.run_evaluator(command, result, timeout=600, cwd=task.bundle, logs=artifacts)
     )
-    (artifacts / "evaluator.stdout").write_text(completed.stdout[-4000:], "utf-8")
-    (artifacts / "evaluator.stderr").write_text(completed.stderr[-4000:], "utf-8")
-    if not result.is_file():
-        return {"passed": False, "score": None, "error": "evaluator wrote no result"}
-    data = json.loads(result.read_text("utf-8"))
-    return {
-        "passed": bool(data.get("passed")),
-        "score": data.get("score"),
-        "checks": {
-            name: bool(check.get("passed")) if isinstance(check, dict) else check
-            for name, check in (
-                data.get("checks") or (data.get("detail") or {}).get("checks") or {}
-            ).items()
-        },
-    }
 
 
 # ---------------------------------------------------------------- probes
@@ -579,37 +571,8 @@ def evaluate_probe(
 ) -> dict[str, Any]:
     assert task.probe_dir is not None
     result = artifacts / "evaluator-result.json"
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(task.probe_dir / "evaluate.py"),
-            "--seed",
-            str(seed),
-            "--state",
-            str(paths["state"]),
-            "--events",
-            str(paths["events"]),
-            "--result",
-            str(result),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    (artifacts / "evaluator.stderr").write_text(completed.stderr[-4000:], "utf-8")
-    if not result.is_file():
-        return {"passed": False, "score": None, "error": "evaluator wrote no result"}
-    data = json.loads(result.read_text("utf-8"))
-    return {
-        "passed": bool(data.get("passed")),
-        "score": data.get("score"),
-        "checks": {
-            name: bool(check.get("passed")) if isinstance(check, dict) else check
-            for name, check in (
-                data.get("checks") or (data.get("detail") or {}).get("checks") or {}
-            ).items()
-        },
-    }
+    command = v2.probe_command(task.probe_dir, seed, paths["state"], paths["events"], result)
+    return v2.evaluation_fields(v2.run_evaluator(command, result, timeout=120, logs=artifacts))
 
 
 # ---------------------------------------------------------------- one trial
@@ -627,6 +590,8 @@ def run_trial(
 ) -> dict[str, Any]:
     trial_id = f"{order_index:03d}-{arm}-{task.id}-r{run_index}"
     trial_dir = out / "trials" / trial_id
+    # A directory without a results row is what an interrupted attempt left: start it over.
+    shutil.rmtree(trial_dir, ignore_errors=True)
     trial_dir.mkdir(parents=True)
     artifacts = trial_dir / "artifacts"
     artifacts.mkdir()
@@ -720,6 +685,10 @@ def run_trial(
             )
         else:
             evaluation = evaluate_probe(task, seed, paths, artifacts)
+        if evaluation.get("harness_error"):
+            # the harness failed, not the agent: re-run, never scored
+            status = "infra_error"
+            note = f"{evaluation['harness_error']}: {evaluation.get('error', '')}"
     except KeyboardInterrupt:
         raise
     except Exception as error:  # noqa: BLE001 - record and continue the matrix
@@ -730,15 +699,18 @@ def run_trial(
         if codex_home.is_dir():
             try:
                 arms.unlink_chatgpt_auth(codex_home)
-            except RuntimeError as error:
+            except (OSError, RuntimeError) as error:
                 status = "infra_error"
                 note = str(error)
-        sentinel.stop()
+        cleanup = v2.Cleanup()
+        cleanup.run("sentinel", sentinel.stop)
         for proc in procs:
-            kill_group(proc.pid)
-        sweep_processes(str(trial_dir))
+            cleanup.run("task app", kill_group, proc.pid)
+        cleanup.run("trial processes", sweep_processes, str(trial_dir))
         if task.group == "probe" and "clipboard" in task.tags:
-            sweep_processes("/Calculator.app/Contents/MacOS/Calculator")
+            calculator = "/Calculator.app/Contents/MacOS/Calculator"
+            cleanup.run("Calculator", sweep_processes, calculator)
+        row["cleanup_errors"] = cleanup.errors
     summary_sentinel = sentinel.summary()
     hid = summary_sentinel.get("hid_events", {}) if sentinel.enabled else {}
     hid_total = sum(int(v) for v in hid.values()) if hid else 0
@@ -766,6 +738,7 @@ def run_trial(
             "est_cost_usd_upper": cost["upper"],
             "disturbance": {
                 "available": bool(summary_sentinel.get("available")),
+                "window_closed": summary_sentinel.get("window_closed"),
                 "front_changes": summary_sentinel.get("front_changes", 0),
                 "front_changed_to": summary_sentinel.get("front_changed_to", []),
                 "key_loss": summary_sentinel.get("key_loss", 0),
@@ -887,7 +860,11 @@ def main() -> int:
         print(f"{len(schedule)} trials")
         return 0
 
-    daemon: subprocess.Popen[bytes] | None = None
+    needs_build = any(tasks[t].group == "probe" for t in selected)
+    if needs_build and (args.build_dir is None or not (args.build_dir / "BenchLab.app").exists()):
+        parser.error(
+            "--build-dir with BenchLab.app is required for probe tasks (see swift/build.sh)"
+        )
     if args.cua_app is not None:
         if args.cua_skills is None:
             parser.error("--cua-skills is required with --cua-app")
@@ -897,45 +874,81 @@ def main() -> int:
     if problems:
         print("\n".join(problems), file=sys.stderr)
         return 2
+    if args.cua_app is None or "cua-driver-mcp" not in args.arms:
+        return run_schedule(args, tasks, schedule)
+    daemon = desktop.start_driver(
+        arms.CUA_DRIVER_BIN, args.cua_socket, args.out.resolve() / "cua-daemon"
+    )
+    try:
+        return run_schedule(args, tasks, schedule)
+    finally:
+        kill_group(daemon.pid)
+        with contextlib.suppress(OSError):
+            os.unlink(args.cua_socket)
+
+
+def run_schedule(
+    args: argparse.Namespace, tasks: dict[str, Task], schedule: list[dict[str, Any]]
+) -> int:
     import mcp_preflight
 
-    if args.cua_app is not None and "cua-driver-mcp" in args.arms:
-        daemon = desktop.start_driver(
-            arms.CUA_DRIVER_BIN, args.cua_socket, args.out.resolve() / "cua-daemon"
-        )
     for arm in args.arms:
         ok, detail = mcp_preflight.live_check(arm)
         if not ok:
             print(f"arm {arm} is not usable on this host: {detail}", file=sys.stderr)
-            if daemon is not None:
-                kill_group(daemon.pid)
             return 3
-    needs_build = any(tasks[t].group == "probe" for t in selected)
-    if needs_build and (args.build_dir is None or not (args.build_dir / "BenchLab.app").exists()):
-        parser.error(
-            "--build-dir with BenchLab.app is required for probe tasks (see swift/build.sh)"
-        )
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "trials").mkdir(exist_ok=True)
+    lock = core.lock_run(out)
+    if lock is None:
+        print(f"another run is writing to {out}", file=sys.stderr)
+        return 2
+    with lock:
+        return run_trials(args, tasks, schedule, out)
+
+
+def run_trials(
+    args: argparse.Namespace,
+    tasks: dict[str, Task],
+    schedule: list[dict[str, Any]],
+    out: Path,
+) -> int:
+    """Run what ``out`` has no final row for yet. The caller holds the lock of ``out``."""
     results = out / "results.jsonl"
-    done = set()
-    if results.exists():
-        for line in results.read_text("utf-8").splitlines():
-            row = json.loads(line)
-            done.add((row["arm"], row["task"], row["run_index"]))
+    core.drop_torn_tail(results)
+    rows = core.load_rows(results)
+    # The last row of each trial: an excluded first attempt still has its retry to come.
+    recorded = {(row["arm"], row["task"], row["run_index"]): row for row in rows}
     (out / "manifest.json").write_text(
         json.dumps({**environment_manifest(args), "schedule": schedule}, indent=2) + "\n", "utf-8"
     )
     compare = _load_compare()
-    spent = 0.0
-    if results.exists():
-        spent = sum(
-            json.loads(ln).get("est_cost_usd") or 0 for ln in results.read_text().splitlines()
+    spent = sum(row.get("est_cost_usd") or 0 for row in rows)
+
+    def needs_retry(row: dict[str, Any]) -> bool:
+        # Pre-registered rerun policy: at most one retry per verified infrastructure failure.
+        return bool(row["excluded"]) and row.get("attempt", 1) == 1 and not args.no_agent
+
+    def attempt(entry: dict[str, Any], number: int) -> dict[str, Any]:
+        row = run_trial(
+            args,
+            compare,
+            tasks[entry["task"]],
+            entry["arm"],
+            entry["run_index"],
+            entry["order_index"] + 1000 * (number - 1),
+            out,
+            args.build_dir,
         )
+        if number > 1:
+            row["attempt"] = number
+        core.append_row(results, row)
+        return row
+
     for entry in schedule:
-        key = (entry["arm"], entry["task"], entry["run_index"])
-        if key in done:
+        row = recorded.get((entry["arm"], entry["task"], entry["run_index"]))
+        if row is not None and not needs_retry(row):
             continue
         if spent >= args.budget_usd:
             print(
@@ -944,54 +957,20 @@ def main() -> int:
             )
             break
         try:
-            row = run_trial(
-                args,
-                compare,
-                tasks[entry["task"]],
-                entry["arm"],
-                entry["run_index"],
-                entry["order_index"],
-                out,
-                args.build_dir,
-            )
+            if row is None:
+                row = attempt(entry, 1)
+                spent += row.get("est_cost_usd") or 0
+            if needs_retry(row):
+                row = attempt(entry, 2)
+                spent += row.get("est_cost_usd") or 0
         except KeyboardInterrupt as stop:
             print(f"stopped: {stop}", file=sys.stderr)
             break
-        spent += row.get("est_cost_usd") or 0
-        with results.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row) + "\n")
-        if row["excluded"] and not args.no_agent:
-            # Pre-registered rerun policy: at most one retry per verified infrastructure failure.
-            try:
-                retry = run_trial(
-                    args,
-                    compare,
-                    tasks[entry["task"]],
-                    entry["arm"],
-                    entry["run_index"],
-                    entry["order_index"] + 1000,
-                    out,
-                    args.build_dir,
-                )
-            except KeyboardInterrupt as stop:
-                print(f"stopped: {stop}", file=sys.stderr)
-                break
-            retry["attempt"] = 2
-            spent += retry.get("est_cost_usd") or 0
-            with results.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(retry) + "\n")
-            row = retry
         print(
             f"{row['trial_id']}: {row['status']} passed={row['passed']} "
             f"wall={row['wall_s']}s steps={row['steps']} est=${row['est_cost_usd']:.2f} total=${spent:.2f}",
             flush=True,
         )
-    if daemon is not None:
-        kill_group(daemon.pid)
-        try:
-            os.unlink(args.cua_socket)
-        except OSError:
-            pass
     return 0
 
 

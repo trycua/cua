@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 from cua_sandbox.transport.base import Transport
 
@@ -27,10 +28,12 @@ class Shell:
     async def run(
         self,
         command: str,
-        timeout: int = 30,
+        timeout: Optional[float] = 30,
         background: bool = False,
     ) -> CommandResult:
         """Run a shell command and return the result.
+
+        ``timeout`` is in seconds; None waits for as long as the command runs.
 
         When ``background=True``, returns immediately with ``stdout=str(pid)``
         and ``returncode=0``; poll for completion via a sentinel file or by
@@ -47,7 +50,8 @@ class Shell:
             return CommandResult(
                 stdout=result.get("stdout", ""),
                 stderr=result.get("stderr", ""),
-                returncode=rc if rc is not None else 0,
+                # No exit status is not a success.
+                returncode=rc if rc is not None else -1,
             )
         # Some transports return a result object instead of a dict.
         return CommandResult(

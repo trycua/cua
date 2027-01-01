@@ -38,8 +38,6 @@ use cua_spaces::{Error, Result};
 pub const FILE: &str = "grants.json";
 /// Most grants one Space keeps.
 pub const MAX: usize = 100;
-/// Longest action kept, in characters.
-const ACTION_MAX: usize = 200;
 
 /// One standing answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,14 +63,23 @@ pub struct Grant {
     pub from_phone: bool,
 }
 
-/// The action as compared: lowercase, one line, spaces collapsed.
+impl Grant {
+    /// Whether this is the standing answer `key` names. Taken from the action
+    /// the person saw: earlier versions kept a `key` cut short.
+    fn is(&self, k: &str) -> bool {
+        key(&self.agent, &self.action) == k
+    }
+}
+
+/// The action as compared: lowercase, one line, spaces collapsed, and all of
+/// it. An action compared by its beginning would let a yes to one cover
+/// another that only starts the same.
 pub fn normalize(action: &str) -> String {
-    let flat = action
+    action
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase();
-    flat.chars().take(ACTION_MAX).collect()
+        .to_lowercase()
 }
 
 /// A grant's key.
@@ -135,7 +142,7 @@ fn load(store: &ThreadStore) -> Result<Vec<Grant>> {
 }
 
 fn save(store: &ThreadStore, all: &[Grant]) -> Result<()> {
-    std::fs::create_dir_all(store.dir())?;
+    cua_home::create_private_dir(store.dir())?;
     cua_home::write_private(&path(store), &serde_json::to_vec_pretty(all)?).map_err(Error::from)
 }
 
@@ -164,7 +171,7 @@ pub fn find_at(
     let k = key(agent, action);
     Ok(list(store)?
         .into_iter()
-        .find(|g| g.key == k && now_ms.saturating_sub(g.ts_ms) < TTL_MS))
+        .find(|g| g.is(&k) && now_ms.saturating_sub(g.ts_ms) < TTL_MS))
 }
 
 /// Remembers a grant (the same request again keeps the first).
@@ -175,7 +182,7 @@ pub fn add(store: &ThreadStore, g: Grant) -> Result<()> {
     // from being kept.
     let now = cua_volume::now_ms();
     all.retain(|x| now.saturating_sub(x.ts_ms) < TTL_MS);
-    if all.iter().any(|x| x.key == g.key) {
+    if all.iter().any(|x| x.is(&key(&g.agent, &g.action))) {
         return Ok(());
     }
     if all.len() >= MAX {
@@ -194,7 +201,20 @@ pub fn revoke(store: &ThreadStore, agent: &str, action: &str) -> Result<usize> {
     let mut all = load(store)?;
     let k = key(agent, action);
     let before = all.len();
-    all.retain(|g| g.key != k);
+    all.retain(|g| !g.is(&k));
+    let gone = before - all.len();
+    if gone > 0 {
+        save(store, &all)?;
+    }
+    Ok(gone)
+}
+
+/// Takes back every grant of `agent`. Returns how many went.
+pub fn revoke_agent(store: &ThreadStore, agent: &str) -> Result<usize> {
+    let _l = lock().lock().expect("grants lock");
+    let mut all = load(store)?;
+    let before = all.len();
+    all.retain(|g| g.agent != agent);
     let gone = before - all.len();
     if gone > 0 {
         save(store, &all)?;
@@ -352,5 +372,37 @@ mod tests {
         assert!(inside.is_some());
         let gone = find_at(&s, "claude", "install a package", then + TTL_MS).unwrap();
         assert!(gone.is_none(), "the same request asks again after a day");
+    }
+
+    #[test]
+    fn a_standing_answer_covers_the_whole_action_not_its_beginning() {
+        let (_d, s) = store();
+        let shared = "run the build ".repeat(20);
+        let allowed = format!("{shared} and show the result");
+        let other = format!("{shared} and delete the home folder");
+        let g = |key: String, action: &str| Grant {
+            key,
+            agent: "claude".into(),
+            action: action.into(),
+            approval: 4,
+            by: "acct".into(),
+            by_name: "Ada".into(),
+            ts_ms: cua_volume::now_ms(),
+            device: None,
+            from_phone: false,
+        };
+        add(&s, g(key("claude", &allowed), &allowed)).unwrap();
+        assert!(find(&s, "claude", &allowed).unwrap().is_some());
+        assert!(find(&s, "claude", &other).unwrap().is_none());
+        assert_eq!(revoke(&s, "claude", &other).unwrap(), 0);
+        assert_eq!(revoke(&s, "claude", &allowed).unwrap(), 1);
+
+        // One kept by an earlier version, under the cut key: it is still
+        // found and taken back by the action the person allowed.
+        let cut: String = normalize(&allowed).chars().take(200).collect();
+        add(&s, g(format!("claude\u{0}{cut}"), &allowed)).unwrap();
+        assert!(find(&s, "claude", &cut).unwrap().is_none());
+        assert!(find(&s, "claude", &allowed).unwrap().is_some());
+        assert_eq!(revoke(&s, "claude", &allowed).unwrap(), 1);
     }
 }

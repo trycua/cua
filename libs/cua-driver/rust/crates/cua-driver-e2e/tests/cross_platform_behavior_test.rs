@@ -132,16 +132,71 @@ fn host_specs() -> Vec<HostSpec> {
     hosts
 }
 
+/// Every harness host name `CUA_E2E_HARNESS_FILTER` may name on this platform:
+/// the shared hosts from `host_specs` plus the embedded-browser-only hosts.
+#[cfg(target_os = "windows")]
+const KNOWN_HARNESS_HOSTS: &[&str] = &["electron", "tauri", "webview2"];
+#[cfg(target_os = "macos")]
+const KNOWN_HARNESS_HOSTS: &[&str] = &["electron", "tauri", "wkwebview"];
+#[cfg(target_os = "linux")]
+const KNOWN_HARNESS_HOSTS: &[&str] = &["electron", "tauri"];
+
 fn retain_selected_hosts(hosts: &mut Vec<HostSpec>) {
-    if let Ok(filter) = std::env::var("CUA_E2E_HARNESS_FILTER") {
-        let selected = filter
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .collect::<std::collections::HashSet<_>>();
-        if !selected.is_empty() {
-            hosts.retain(|host| selected.contains(host.name));
-        }
+    let filter = std::env::var("CUA_E2E_HARNESS_FILTER").ok();
+    retain_hosts_named_by(hosts, filter.as_deref());
+}
+
+/// Keeps the hosts a comma-separated harness filter names; an absent or empty
+/// filter keeps every host. A token that names no known host panics, so a typo
+/// or a stale shard definition cannot silently shrink a certification run.
+fn retain_hosts_named_by(hosts: &mut Vec<HostSpec>, filter: Option<&str>) {
+    let Some(filter) = filter else {
+        return;
+    };
+    let selected = filter
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<std::collections::BTreeSet<_>>();
+    if selected.is_empty() {
+        return;
+    }
+    let unknown = selected
+        .iter()
+        .filter(|name| !KNOWN_HARNESS_HOSTS.contains(*name))
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        unknown.is_empty(),
+        "CUA_E2E_HARNESS_FILTER names unknown harness hosts: {} (known: {})",
+        unknown.join(", "),
+        KNOWN_HARNESS_HOSTS.join(", ")
+    );
+    hosts.retain(|host| selected.contains(host.name));
+}
+
+#[test]
+fn harness_filter_keeps_named_hosts_and_rejects_unknown_names() {
+    let names = |filter: Option<&str>| {
+        let mut hosts = KNOWN_HARNESS_HOSTS
+            .iter()
+            .copied()
+            .map(|name| HostSpec {
+                name,
+                path: PathBuf::new(),
+                args: Vec::new(),
+                title: "",
+            })
+            .collect::<Vec<_>>();
+        retain_hosts_named_by(&mut hosts, filter);
+        hosts.into_iter().map(|host| host.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(None), KNOWN_HARNESS_HOSTS);
+    assert_eq!(names(Some(" , ")), KNOWN_HARNESS_HOSTS);
+    assert_eq!(names(Some(" tauri ,electron")), ["electron", "tauri"]);
+    for filter in ["electron,wkwebvew", "appkit", "electron,,nope"] {
+        let rejected = panic::catch_unwind(|| names(Some(filter)));
+        assert!(rejected.is_err(), "{filter:?} must be rejected");
     }
 }
 
@@ -178,12 +233,67 @@ fn run_host_case_with_outcome<F>(
 where
     F: FnOnce(&mut Fixture) -> Observation,
 {
+    run_cell(case, spec, &mut HostSession::default(), test)
+}
+
+#[derive(Default)]
+struct HostSession {
+    warm: bool,
+    cached: Option<(Fixture, serde_json::Value)>,
+}
+
+impl HostSession {
+    fn for_matrix() -> Self {
+        Self {
+            warm: std::env::var("CUA_E2E_WARM_FIXTURES").as_deref() == Ok("1")
+                && std::env::var_os("WAYLAND_DISPLAY").is_none(),
+            cached: None,
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        spec: &HostSpec,
+        label: &str,
+        evidence: &mut Evidence,
+    ) -> (Fixture, Option<serde_json::Value>) {
+        if let Some((mut fixture, initial)) = self.cached.take() {
+            if fixture.reset_document(&initial) {
+                fixture.driver.prepare_next_cell(label);
+                *evidence = evidence_for_driver(&fixture.driver);
+                eprintln!("[REUSE] {label} pid={} window={}", fixture.pid, fixture.wid);
+                return (fixture, Some(initial));
+            }
+            // A missing acknowledgement, stale AX tree or uncertain focus
+            // disqualifies this host for reuse. Still execute every cell.
+            eprintln!(
+                "[COLD] {} could not verify a clean document for {label}",
+                spec.name
+            );
+            self.warm = false;
+        }
+        let fixture = launch_host_with_evidence(spec, label, evidence, self.warm);
+        // Always compare against the cold launch, never a later snapshot.
+        let initial = self.warm.then(|| fixture.journal.snapshot());
+        (fixture, initial)
+    }
+}
+
+fn run_cell<F>(
+    case: CaseSpec,
+    spec: &HostSpec,
+    session: &mut HostSession,
+    test: F,
+) -> Option<Box<dyn Any + Send>>
+where
+    F: FnOnce(&mut Fixture) -> Observation,
+{
     write_declaration_from_env(&case).expect("write E2E case declaration");
     let started = Instant::now();
     let mut evidence = Evidence::default();
     let delivery = case.delivery;
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut fixture = launch_host_with_evidence(spec, &case.cell_id, &mut evidence);
+        let (mut fixture, initial) = session.acquire(spec, &case.cell_id, &mut evidence);
         let sentinel = if delivery == Delivery::Background {
             let mut sentinel = ForegroundSentinel::launch(&mut fixture.driver);
             if let Some(dir) = fixture.driver.recording_dir() {
@@ -230,6 +340,11 @@ where
             test(&mut fixture)
         };
         drop(sentinel);
+        if let Some(initial) = initial {
+            fixture.persist_state();
+            fixture.driver.finish_cell();
+            session.cached = Some((fixture, initial));
+        }
         observation.evidence = evidence.clone();
         observation
     }));
@@ -237,7 +352,8 @@ where
         Ok(observation) => {
             let result = CaseResult::evaluate(case, observation, started.elapsed());
             write_result_from_env(&result).expect("write E2E case result");
-            if result.test_status == cua_driver_testkit::e2e::TestStatus::Fail {
+            if result.test_status != cua_driver_testkit::e2e::TestStatus::Pass {
+                session.cached = None;
                 return Some(Box::new(result.message));
             }
             None
@@ -320,6 +436,51 @@ fn tee_stderr(stderr: std::process::ChildStderr) -> StderrTail {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        self.persist_state();
+    }
+}
+
+impl Fixture {
+    fn reset_document(&mut self, initial: &serde_json::Value) -> bool {
+        // The foreground sentinel just exited. The OS may still be
+        // transferring activation. Retry only this between-cell setup.
+        let target = serde_json::json!({"pid": self.pid, "window_id": self.wid});
+        if self
+            .driver
+            .call("bring_to_front", target.clone())
+            .is_error()
+        {
+            thread::sleep(Duration::from_millis(250));
+            let raised = self.driver.call("bring_to_front", target);
+            if raised.is_error() {
+                eprintln!("[RESET] could not focus fixture: {}", raised.text());
+                return false;
+            }
+        }
+        self.journal.request_new_document();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if self.journal.matches_focused_document(initial) {
+                let state = window_state(self);
+                if !state.is_error()
+                    && state.tree_text().contains("WEB_HARNESS_MARKER_v1")
+                    && self.journal.matches_focused_document(initial)
+                {
+                    assert_laid_out(self);
+                    return true;
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        eprintln!(
+            "[RESET] timed out verifying fixture (state matches: {}, focused and clean: {})",
+            self.journal.snapshot() == *initial,
+            self.journal.matches_focused_document(initial)
+        );
+        false
+    }
+
+    fn persist_state(&self) {
         if let Some(dir) = self.driver.recording_dir() {
             std::fs::write(
                 dir.join("fixture-state.json"),
@@ -349,7 +510,12 @@ fn accessibility_readiness_timeout(host_name: &str) -> Duration {
     }
 }
 
-fn launch_host_with_evidence(spec: &HostSpec, scenario: &str, evidence: &mut Evidence) -> Fixture {
+fn launch_host_with_evidence(
+    spec: &HostSpec,
+    scenario: &str,
+    evidence: &mut Evidence,
+    reusable: bool,
+) -> Fixture {
     if !spec.path.exists() {
         panic!(
             "{} fixture is required but was not staged at {:?}",
@@ -370,7 +536,14 @@ fn launch_host_with_evidence(spec: &HostSpec, scenario: &str, evidence: &mut Evi
     let mut command = Command::new(&spec.path);
     command
         .args(&spec.args)
-        .env("CUA_E2E_FIXTURE_JOURNAL_URL", journal.url())
+        .env(
+            "CUA_E2E_FIXTURE_JOURNAL_URL",
+            if reusable {
+                format!("{}?reuse", journal.url())
+            } else {
+                journal.url().to_owned()
+            },
+        )
         .stdout(Stdio::inherit())
         .stderr(if spec.name == "tauri" {
             Stdio::piped()
@@ -471,7 +644,7 @@ fn window_state(fixture: &mut Fixture) -> ToolResponse {
         serde_json::json!({
             "pid": fixture.pid as i64,
             "window_id": fixture.wid,
-            "capture_mode": "ax",
+
             "timeout_ms": 10_000
         }),
     );
@@ -978,26 +1151,44 @@ fn action_target_args(
 
 fn run_pointer_action(
     fixture: &mut Fixture,
-    tool: &str,
+    action: &str,
     addressing: &str,
     delivery: &str,
     expected_marker: &str,
 ) -> Observation {
     let pre = snapshot(fixture);
     let journal_before = fixture.journal.snapshot();
-    let args = action_target_args(fixture, &pre, "border-click-target", addressing, delivery);
-    let response = fixture.driver.call(tool, args);
+    let mut args = action_target_args(fixture, &pre, "border-click-target", addressing, delivery);
+    match action {
+        "right_click" => args["button"] = serde_json::json!("right"),
+        "double_click" => args["count"] = serde_json::json!(2),
+        "left_click" => {}
+        _ => unreachable!(),
+    }
+    let response = fixture.driver.call("click", args);
     if let Some(code) = background_refusal_code(&response, delivery) {
+        return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
+    }
+    if delivery == "foreground" && addressing == "ax" && kwin_gates_element_gesture(action) {
+        assert!(
+            response.is_error()
+                && response.structured()["code"] == "foreground_unavailable"
+                && response.structured()["effect"] == "refused",
+            "{}: {action} by element did not refuse exactly: {}",
+            fixture.name,
+            response.raw
+        );
+        let code = RefusalCode::ForegroundUnavailable;
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
     assert!(
         !response.is_error(),
-        "{}: {tool} {addressing}/{delivery} failed: {}",
+        "{}: {action} {addressing}/{delivery} failed: {}",
         fixture.name,
         response.text()
     );
     assert_fixture_contains(fixture, expected_marker);
-    if tool == "click" {
+    if action == "left_click" {
         assert_native_hyprland_semantic_route(
             fixture,
             "left_click",
@@ -1007,6 +1198,13 @@ fn run_pointer_action(
         );
     }
     delivered_observation()
+}
+
+/// Whether KWin leaves this gesture on an element without a route. AT-SPI has no
+/// such action, and KWin's input gate takes only a point the caller verified,
+/// not one the driver derives from the element's frame.
+fn kwin_gates_element_gesture(action: &str) -> bool {
+    matches!(action, "right_click" | "double_click") && cua_driver_testkit::e2e::kwin_session()
 }
 
 fn delivered_observation() -> Observation {
@@ -1028,7 +1226,6 @@ fn sdk_window_input(fixture: &Fixture) -> GetWindowStateInput {
         // target on slow hosts (#4149), so use the documented retry budget.
         timeout_ms: Some(5000),
         max_depth: None,
-        max_dimension: None,
         max_image_dimension: None,
         tree_format: None,
         since: None,
@@ -1110,8 +1307,14 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
             .expect("canonical macOS harness must specify its authorized daemon socket");
         CuaDriver::connect(Some(socket)).expect("connect SDK to authorized macOS daemon")
     };
+    // KWin grants its interfaces to the registered driver only, and a window
+    // handle there belongs to the process that listed the window, so the SDK
+    // talks to the daemon that listed the fixture's.
     #[cfg(not(target_os = "macos"))]
-    let sdk = {
+    let sdk = if cua_driver_testkit::e2e::kwin_session() {
+        CuaDriver::connect(Some(fixture.driver.socket().to_owned()))
+            .expect("connect SDK to the fixture's KWin daemon")
+    } else {
         use cua_driver_sdk::{
             ConfiguredDriverOptions, RuntimeAuthorizationOptions, SessionPermissionMode,
         };
@@ -1120,12 +1323,10 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         // its child process, without changing this test process's environment.
         if std::env::var_os("CUA_E2E_UNRESTRICTED_GUI").is_some() {
             CuaDriver::create_configured(ConfiguredDriverOptions {
-                claude_code_compatibility: false,
                 authorization: RuntimeAuthorizationOptions {
                     allowed_modes: vec![SessionPermissionMode::Unrestricted],
                     compatibility_mode: SessionPermissionMode::Unrestricted,
                     compatibility_capability_manifest_path: None,
-                    compatibility_bounded_manifest_path: None,
                     unrestricted_acknowledged: true,
                     max_session_ttl_seconds: 300,
                     max_idle_ttl_seconds: 300,
@@ -1212,7 +1413,7 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         assert!(
             matches!(mismatch, DriverError::Tool { ref tool, ref error_code, .. }
             if tool == "click" && matches!(error_code.as_str(),
-                "conflicting_element_target" | "window_target_not_found" | "window_target_mismatch")),
+                "conflicting_element_target" | "window_not_found" | "window_pid_mismatch")),
             "expected typed window-identity refusal, got {mismatch:?}"
         );
         thread::sleep(Duration::from_millis(150));
@@ -1242,26 +1443,6 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         sdk.shutdown().await.expect("shut down typed SDK client");
     });
     delivered_observation()
-}
-
-fn browser_ref_by_label(snapshot: &ToolResponse, label_fragment: &str) -> String {
-    snapshot.structured()["refs"]
-        .as_array()
-        .and_then(|refs| {
-            refs.iter().find(|entry| {
-                entry["label"]
-                    .as_str()
-                    .is_some_and(|label| label.contains(label_fragment))
-            })
-        })
-        .and_then(|entry| entry["ref"].as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            panic!(
-                "browser snapshot is missing ref label {label_fragment:?}: {}",
-                snapshot.raw
-            )
-        })
 }
 
 fn refused_without_fixture_mutation(
@@ -1424,11 +1605,9 @@ fn run_hotkey_action(fixture: &mut Fixture, addressing: &str, delivery: &str) ->
     let pre = snapshot(fixture);
     let journal_before = fixture.journal.snapshot();
     let mut hotkey_args = action_target_args(fixture, &pre, "keyboard-input", addressing, delivery);
-    hotkey_args
-        .as_object_mut()
-        .expect("hotkey arguments object")
-        .insert("keys".to_owned(), serde_json::json!(["ctrl", "shift", "h"]));
-    let response = fixture.driver.call("hotkey", hotkey_args);
+    hotkey_args["key"] = serde_json::json!("h");
+    hotkey_args["modifiers"] = serde_json::json!(["ctrl", "shift"]);
+    let response = fixture.driver.call("press_key", hotkey_args);
     if let Some(code) = background_refusal_code(&response, delivery) {
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
@@ -1506,8 +1685,9 @@ fn run_macos_selection_hotkeys(fixture: &mut Fixture) {
     let select_all = |fixture: &mut Fixture| {
         let state = snapshot(fixture);
         let mut args = action_target_args(fixture, &state, "keyboard-input", "px", "foreground");
-        args["keys"] = serde_json::json!(["cmd", "a"]);
-        let response = fixture.driver.call("hotkey", args);
+        args["key"] = serde_json::json!("a");
+        args["modifiers"] = serde_json::json!(["cmd"]);
+        let response = fixture.driver.call("press_key", args);
         assert!(!response.is_error(), "Cmd+A failed: {}", response.raw);
         assert_eq!(
             response.action_effect(),
@@ -1530,8 +1710,9 @@ fn run_macos_selection_hotkeys(fixture: &mut Fixture) {
     let _clipboard = TextClipboardGuard::replace(PASTED);
     let state = snapshot(fixture);
     let mut paste_args = action_target_args(fixture, &state, "keyboard-input", "px", "foreground");
-    paste_args["keys"] = serde_json::json!(["cmd", "v"]);
-    let pasted = fixture.driver.call("hotkey", paste_args);
+    paste_args["key"] = serde_json::json!("v");
+    paste_args["modifiers"] = serde_json::json!(["cmd"]);
+    let pasted = fixture.driver.call("press_key", paste_args);
     assert!(!pasted.is_error(), "Cmd+V failed: {}", pasted.raw);
     assert_eq!(
         pasted.action_effect(),
@@ -1811,12 +1992,17 @@ fn shared_case_with_native_hyprland(
         Vec::new()
     } else if cfg!(target_os = "windows") && delivery_kind == Delivery::Background {
         match (spec.name, action, targeting) {
-            ("electron", "right_click" | "double_click" | "drag", _) => {
-                vec![RefusalCode::BackgroundOccluded]
+            // A posted wheel needs a visible page, and the sentinel covers this
+            // one. An indexed scroll container goes through UIA's ScrollPattern
+            // instead, with the host shielded from self-activation, so it is
+            // delivered (and the focus sentinel proves nothing moved).
+            ("electron", "right_click" | "double_click" | "drag", _)
+            | ("electron", "scroll", Targeting::Px) => {
+                vec![RefusalCode::TargetOccluded]
             }
             (
                 "electron",
-                "type_text" | "type_submit" | "press_key" | "hotkey" | "scroll" | "editor_save",
+                "type_text" | "type_submit" | "press_key" | "hotkey" | "editor_save",
                 _,
             ) => {
                 vec![RefusalCode::BackgroundUnavailable]
@@ -1824,7 +2010,10 @@ fn shared_case_with_native_hyprland(
             ("tauri", "hotkey", _) | ("tauri", "scroll", Targeting::Px) => {
                 vec![RefusalCode::BackgroundUnavailable]
             }
-            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::BackgroundOccluded],
+            ("tauri", "type_text" | "type_submit" | "editor_save", Targeting::Ax) => {
+                vec![RefusalCode::BackgroundUnavailable]
+            }
+            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::TargetOccluded],
             _ => Vec::new(),
         }
     } else if cfg!(target_os = "macos") && delivery_kind == Delivery::Background {
@@ -1832,8 +2021,8 @@ fn shared_case_with_native_hyprland(
             ("electron", "type_text" | "type_submit" | "editor_save", Targeting::Ax) => {
                 vec![RefusalCode::BackgroundUnavailable]
             }
-            // Electron scroll is delivered in the background through
-            // accessibility (reveal scroll), including inner scrollers.
+            // Electron drops background wheel events, so scroll refuses.
+            ("electron", "scroll", _) => vec![RefusalCode::BackgroundUnavailable],
             // The shared drag cell is a pointer-event drag, which the
             // background window-routed drag delivers (CUA-1207). Electron
             // takes it from the app's main process, which holds the button
@@ -1848,12 +2037,13 @@ fn shared_case_with_native_hyprland(
         // unfocused toplevel. Focus-free AT-SPI button actions are the
         // exception, by element or (on X11) at the button's pixel: they are
         // externally verified by the fixture and the focus/z-order/leak
-        // sentinels.
+        // sentinels. A scroll by element fires the element's (or its nearest
+        // scrollable ancestor's) AT-SPI scroll action, also focus-free.
         if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
             Vec::new()
         } else {
             match (action, targeting) {
-                ("left_click" | "child_window", Targeting::Ax) => Vec::new(),
+                ("left_click" | "child_window" | "scroll", Targeting::Ax) => Vec::new(),
                 ("left_click" | "child_window", Targeting::Px) if linux_x11 => Vec::new(),
                 _ => vec![RefusalCode::BackgroundUnavailable],
             }
@@ -1886,10 +2076,15 @@ fn shared_case_with_native_hyprland(
             }
             _ => Vec::new(),
         }
+    } else if delivery_kind == Delivery::Foreground
+        && targeting == Targeting::Ax
+        && kwin_gates_element_gesture(action)
+    {
+        vec![RefusalCode::ForegroundUnavailable]
     } else {
         Vec::new()
     };
-    let expected_background_refusal = !expected_refusals.is_empty();
+    let expected_refusal = !expected_refusals.is_empty();
     let mut oracles = vec![OracleKind::FixtureState];
     if delivery_kind == Delivery::Background {
         oracles.extend([
@@ -1902,7 +2097,7 @@ fn shared_case_with_native_hyprland(
         {
             oracles.push(OracleKind::Cursor);
         }
-        if !expected_background_refusal
+        if !expected_refusal
             && cfg!(target_os = "windows")
             && (matches!(action, "press_key" | "hotkey" | "type_submit")
                 || (action == "type_text" && targeting == Targeting::Px))
@@ -1954,7 +2149,7 @@ fn shared_case_with_native_hyprland(
         route,
         oracles,
     );
-    if expected_background_refusal {
+    if expected_refusal {
         case.expecting_refusal(expected_refusals)
     } else {
         case
@@ -2091,139 +2286,55 @@ fn run_browser_tool_roundtrip(fixture: &mut Fixture) -> Observation {
         .expect("active tab_id")
         .to_owned();
 
-    let first_snapshot = fixture.driver.call(
-        "get_browser_state",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        first_snapshot.structured()["status"].as_str(),
-        Some("ok"),
-        "Electron browser snapshot failed: {}",
-        first_snapshot.raw
-    );
-    let increment_ref = browser_ref_by_label(&first_snapshot, "id=btn-increment");
-    let click = fixture.driver.call(
-        "browser_click",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": increment_ref,
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        click.action_effect(),
-        Some("unverifiable"),
-        "trusted browser click failed: {}",
-        click.raw
-    );
-    assert_eq!(click.action_route(), Some("trusted_input"));
-    assert_fixture_text(fixture, "lbl-counter", "counter=1");
-
-    let second_snapshot = fixture.driver.call(
-        "get_browser_state",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "session": session,
-        }),
-    );
-    let input_ref = browser_ref_by_label(&second_snapshot, "id=txt-input");
-    let typed = fixture.driver.call(
-        "browser_type",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": input_ref,
-            "text": "browser-v1",
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        typed.action_effect(),
-        Some("unverifiable"),
-        "browser type failed: {}",
-        typed.raw
-    );
-    assert_fixture_value(fixture, "txt-input", "browser-v1");
-    assert_fixture_text(fixture, "lbl-input-mirror", "mirror=browser-v1");
-
-    let stale = fixture.driver.call(
-        "browser_click",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": increment_ref,
-            "session": session,
-        }),
-    );
-    assert_eq!(stale.action_effect(), Some("refused"), "{}", stale.raw);
+    let active_tab = format!("tab_id={tab_id} active=true ");
     assert!(
-        stale.text().contains("browser_ref_stale"),
-        "older snapshot ref should retain its diagnostic code: {}",
-        stale.raw
+        bind.text()
+            .lines()
+            .any(|line| line.starts_with(&active_tab)),
+        "bind text must expose the active tab used for the next CDP command: {}",
+        bind.text()
+    );
+
+    let command = |fixture: &mut Fixture, method: &str, params: serde_json::Value| {
+        let result = fixture.driver.call(
+            "browser_cdp",
+            serde_json::json!({
+                "target_id":target_id, "tab_id":tab_id, "session":session,
+                "method":method, "params":params,
+            }),
+        );
+        assert_eq!(
+            result.structured()["status"],
+            "ok",
+            "{method}: {}",
+            result.raw
+        );
+        result.structured().clone()
+    };
+    let before = command(
+        fixture,
+        "Runtime.evaluate",
+        serde_json::json!({
+            "expression":"document.getElementById('btn-increment').click(); document.getElementById('txt-input').focus()"
+        }),
     );
     assert_fixture_text(fixture, "lbl-counter", "counter=1");
+    command(
+        fixture,
+        "Input.insertText",
+        serde_json::json!({"text":"browser-cdp"}),
+    );
+    assert_fixture_value(fixture, "txt-input", "browser-cdp");
+    assert_fixture_text(fixture, "lbl-input-mirror", "mirror=browser-cdp");
 
-    let navigated = fixture.driver.call(
-        "browser_navigate",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "url": "about:blank",
-            "session": session,
-        }),
+    command(
+        fixture,
+        "Page.navigate",
+        serde_json::json!({"url":"about:blank"}),
     );
-    assert_eq!(
-        navigated.structured()["status"].as_str(),
-        Some("ok"),
-        "browser navigation failed: {}",
-        navigated.raw
-    );
-    assert_eq!(
-        navigated.structured()["refs_invalidated"].as_bool(),
-        Some(true),
-        "browser navigation must invalidate page refs: {}",
-        navigated.raw
-    );
-    let blank_snapshot = fixture.driver.call(
-        "get_browser_state",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        blank_snapshot.structured()["url"].as_str(),
-        Some("about:blank"),
-        "browser did not reach the requested page: {}",
-        blank_snapshot.raw
-    );
-    let stale_after_navigation = fixture.driver.call(
-        "browser_click",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": input_ref,
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        stale_after_navigation.action_effect(),
-        Some("refused"),
-        "{}",
-        stale_after_navigation.raw
-    );
-    assert!(
-        stale_after_navigation.text().contains("browser_ref_stale"),
-        "navigation-invalidated ref should retain its diagnostic code: {}",
-        stale_after_navigation.raw
-    );
+    let blank = command(fixture, "Page.getFrameTree", serde_json::json!({}));
+    assert_eq!(blank["result"]["frameTree"]["frame"]["url"], "about:blank");
+    assert!(blank["nav_epoch"].as_u64().unwrap() > before["nav_epoch"].as_u64().unwrap());
     let ended = fixture
         .driver
         .call("end_session", serde_json::json!({ "session": session }));
@@ -2326,28 +2437,10 @@ fn embedded_browser_case(spec: &HostSpec) -> CaseSpec {
     }
 }
 
-/// The refusal an embedded browser row declares, or `None` when it must
-/// bind. Browser identity is not accepted on niri: its Linux browser route
-/// has no exact window geometry there, so Electron binding fails closed.
+/// The niri harness uses floating windows, whose exact placement and PID
+/// the browser route can attest. Require the full Electron round trip there too.
 fn embedded_browser_refusal(spec: &HostSpec) -> Option<RefusalCode> {
-    if spec.name != "electron" {
-        Some(RefusalCode::BrowserRouteUnavailable)
-    } else if niri_session() {
-        Some(RefusalCode::BrowserWrongTargetRefused)
-    } else {
-        None
-    }
-}
-
-fn niri_session() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        platform_linux::wayland::is_wayland() && platform_linux::wayland::niri::is_session()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    (spec.name != "electron").then_some(RefusalCode::BrowserRouteUnavailable)
 }
 
 #[test]
@@ -2395,10 +2488,12 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
     const PASTED: &str = "cua-background-paste";
     let mut failure = None;
     let mut selected = 0usize;
-    for spec in host_specs()
+    let paste_specs = host_specs()
         .into_iter()
         .filter(|spec| matches!(spec.name, "tauri" | "wkwebview"))
-    {
+        .collect::<Vec<_>>();
+    let paste_hosts = paste_specs.len();
+    for spec in paste_specs {
         for addressing in ["ax", "px"] {
             let oracles = vec![
                 OracleKind::FixtureState,
@@ -2431,8 +2526,9 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
                 let state = snapshot(fixture);
                 let mut args =
                     action_target_args(fixture, &state, "keyboard-input", addressing, "background");
-                args["keys"] = serde_json::json!(["cmd", "v"]);
-                let response = fixture.driver.call("hotkey", args);
+                args["key"] = serde_json::json!("v");
+                args["modifiers"] = serde_json::json!(["cmd"]);
+                let response = fixture.driver.call("press_key", args);
                 assert!(
                     !response.is_error(),
                     "{}: background Cmd+V ({addressing}) failed: {}",
@@ -2440,7 +2536,7 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
                     response.raw
                 );
                 assert!(
-                    response.text().contains("key equivalent of Edit > Paste"),
+                    response.text().contains("the menu command Edit > Paste"),
                     "{}: background Cmd+V ({addressing}) did not run Edit > Paste: {}",
                     fixture.name,
                     response.raw
@@ -2453,14 +2549,126 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
             }
         }
     }
-    let filtered = ["CUA_E2E_HARNESS_FILTER", "CUA_E2E_CELL_FILTER"]
-        .iter()
-        .any(|name| std::env::var(name).is_ok_and(|filter| !filter.trim().is_empty()));
-    if selected == 0 && filtered {
+    // A harness filter that keeps no WebKit host (for example electron alone)
+    // legitimately selects nothing, and so may a cell filter aimed at another
+    // row. A filter that keeps tauri or wkwebview must run their paste rows.
+    let cell_filtered =
+        std::env::var("CUA_E2E_CELL_FILTER").is_ok_and(|filter| !filter.trim().is_empty());
+    if selected == 0 && (paste_hosts == 0 || cell_filtered) {
         eprintln!("no WebKit paste rows matched CUA_E2E_HARNESS_FILTER or CUA_E2E_CELL_FILTER");
         return;
     }
     assert!(selected > 0, "no WebKit paste cells were selected");
+    resume_first_failure(failure);
+}
+
+/// set_value with a numeric-looking value on a web text input puts that exact
+/// text in the page. Chromium takes a CFNumber AXValue write on a text input
+/// as success and empties the field.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn web_set_value_keeps_numeric_text_exact() {
+    const VALUE: &str = "007";
+    let mut failure = None;
+    let mut selected = 0usize;
+    for spec in host_specs() {
+        let case = CaseSpec::delivered(
+            format!("macos-{}-set-value-numeric-text-ax-background", spec.name),
+            spec.name,
+            "platform-webview",
+            "set_value_numeric_text",
+            Targeting::Ax,
+            Delivery::Background,
+            Scope::Window,
+            cua_driver_testkit::e2e::DriverRoute::MacosAxValue,
+            vec![OracleKind::FixtureState],
+        );
+        if !cell_selected(&case) {
+            continue;
+        }
+        selected += 1;
+        let result = run_host_case_with_outcome(case, &spec, |fixture| {
+            let state = snapshot(fixture);
+            let mut args =
+                action_target_args(fixture, &state, "keyboard-input", "ax", "background");
+            args.as_object_mut()
+                .expect("action arguments object")
+                .remove("delivery_mode");
+            args["value"] = serde_json::json!(VALUE);
+            let response = fixture.driver.call("set_value", args);
+            assert!(
+                !response.is_error(),
+                "{}: set_value failed: {}",
+                fixture.name,
+                response.raw
+            );
+            assert_fixture_value(fixture, "keyboard-input", VALUE);
+            delivered_observation()
+        });
+        if failure.is_none() {
+            failure = result;
+        }
+    }
+    let filtered = ["CUA_E2E_HARNESS_FILTER", "CUA_E2E_CELL_FILTER"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|filter| !filter.trim().is_empty()));
+    if selected == 0 && filtered {
+        eprintln!("no web set_value rows matched CUA_E2E_HARNESS_FILTER or CUA_E2E_CELL_FILTER");
+        return;
+    }
+    assert!(selected > 0, "no web set_value cells were selected");
+    resume_first_failure(failure);
+}
+
+/// A click on a segment of a Chromium date input focuses it, and text typed in front fills it.
+/// Chromium offers no press on a segment and ignores several characters in one key event (#10921).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn chromium_date_segments_take_focus_and_typed_text() {
+    let Some(spec) = host_specs()
+        .into_iter()
+        .find(|spec| spec.name == "electron")
+    else {
+        eprintln!("CUA_E2E_HARNESS_FILTER keeps no Chromium host");
+        return;
+    };
+    let case = CaseSpec::delivered(
+        "macos-electron-date-segments-type-text-ax-foreground".to_owned(),
+        spec.name,
+        "chromium",
+        "type_date_segments",
+        Targeting::Ax,
+        Delivery::Foreground,
+        Scope::Window,
+        cua_driver_testkit::e2e::DriverRoute::MacosCgEventHid,
+        vec![OracleKind::FixtureState],
+    );
+    if !cell_selected(&case) {
+        eprintln!("the date segment row did not match CUA_E2E_CELL_FILTER");
+        return;
+    }
+    let failure = run_host_case_with_outcome(case, &spec, |fixture| {
+        for (segment, text) in [("Month", "01"), ("Day", "21"), ("Year", "2027")] {
+            let state = snapshot(fixture);
+            let args = action_target_args(fixture, &state, segment, "ax", "background");
+            let clicked = fixture.driver.call("click", args);
+            assert!(
+                !clicked.is_error() && clicked.action_effect() == Some("confirmed"),
+                "the click did not focus {segment}: {}",
+                clicked.raw
+            );
+            let state = snapshot(fixture);
+            let mut args = action_target_args(fixture, &state, segment, "ax", "foreground");
+            args["text"] = serde_json::json!(text);
+            let typed = fixture.driver.call("type_text", args);
+            assert!(!typed.is_error(), "typing {segment} failed: {}", typed.raw);
+        }
+        assert_fixture_value(fixture, "date-input", "2027-01-21");
+        assert_fixture_value(fixture, "number-input", "42");
+        delivered_observation()
+    });
     resume_first_failure(failure);
 }
 
@@ -2479,10 +2687,13 @@ fn shared_web_action_matrix_is_state_verified() {
                 failure = result;
             }
         }
-        for (action, tool, marker) in [
-            ("left_click", "click", "last_action=left_click"),
-            ("right_click", "right_click", "last_action=right_click"),
-            ("double_click", "double_click", "last_action=double_click"),
+        // Keep SDK lifecycle, child windows and persisted editor state cold.
+        // The other cells get a new document, recording and sentinel each.
+        let mut session = HostSession::for_matrix();
+        for (action, marker) in [
+            ("left_click", "last_action=left_click"),
+            ("right_click", "last_action=right_click"),
+            ("double_click", "last_action=double_click"),
         ] {
             for addressing in ["ax", "px"] {
                 for delivery in ["background", "foreground"] {
@@ -2491,8 +2702,8 @@ fn shared_web_action_matrix_is_state_verified() {
                         continue;
                     }
                     selected += 1;
-                    let result = run_host_case_with_outcome(case, &spec, |fixture| {
-                        run_pointer_action(fixture, tool, addressing, delivery, marker)
+                    let result = run_cell(case, &spec, &mut session, |fixture| {
+                        run_pointer_action(fixture, action, addressing, delivery, marker)
                     });
                     if failure.is_none() {
                         failure = result;
@@ -2526,6 +2737,9 @@ fn shared_web_action_matrix_is_state_verified() {
                 run_child_window_action as fn(&mut Fixture, &str, &str) -> Observation,
             ),
         ] {
+            if action == "child_window" {
+                session = HostSession::default();
+            }
             for addressing in ["ax", "px"] {
                 for delivery in ["background", "foreground"] {
                     let case = shared_case(&spec, action, addressing, delivery);
@@ -2533,7 +2747,7 @@ fn shared_web_action_matrix_is_state_verified() {
                         continue;
                     }
                     selected += 1;
-                    let result = run_host_case_with_outcome(case, &spec, |fixture| {
+                    let result = run_cell(case, &spec, &mut session, |fixture| {
                         run(fixture, addressing, delivery)
                     });
                     if failure.is_none() {

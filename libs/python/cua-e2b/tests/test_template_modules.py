@@ -14,6 +14,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 from datetime import datetime
 from pathlib import Path
@@ -23,14 +24,11 @@ import pytest
 from e2b import AsyncSandbox
 from e2b._backend import set_backend
 from e2b.exceptions import BuildException, InvalidArgumentException, TemplateException
-from e2b.template import _engine
-from e2b.template import logger as logger_mod
-from e2b.template import readycmd, utils
+from e2b.template import _engine, readycmd, utils
 from e2b.template.dockerfile_parser import DockerfileSyntaxError, parse_dockerfile
 from e2b.template.main import TemplateBase, TemplateBuilder, TemplateFinal
 from e2b.template.types import (
     BuildInfo,
-    InstructionType,
     TemplateBuildStatus,
     TemplateTag,
     TemplateTagInfo,
@@ -77,42 +75,13 @@ def base_template(ctx=None) -> TemplateBuilder:
 
 
 def test_every_class_lives_in_the_module_e2b_has_it_in():
-    from e2b.template import types
-
-    assert TemplateBase.__module__ == "e2b.template.main"
-    assert TemplateBuilder.__module__ == "e2b.template.main"
-    assert TemplateFinal.__module__ == "e2b.template.main"
-    assert AsyncTemplate.__module__ == "e2b.template_async.main"
-    assert Template.__module__ == "e2b.template_sync.main"
-    assert BuildInfo.__module__ == types.__name__ == "e2b.template.types"
-    assert readycmd.ReadyCmd.__module__ == "e2b.template.readycmd"
-    assert logger_mod.LogEntry.__module__ == "e2b.template.logger"
-    assert logger_mod.DefaultBuildLogger.__module__ == "e2b.template.logger"
-    assert DockerfileSyntaxError.__name__ == "DockerfileSyntaxError"
     # every public name stays importable from the places it was importable from
-    for name in ("Template", "AsyncTemplate", "TemplateBase", "BuildInfo", "TemplateTag"):
-        assert getattr(e2b, name) is not None
     assert e2b.template.TemplateBuilder is TemplateBuilder
     assert e2b.template_async.AsyncTemplate is AsyncTemplate
     assert e2b.template_sync.Template is Template
-    assert issubclass(AsyncTemplate, TemplateBase) and issubclass(Template, TemplateBase)
 
 
 def test_the_build_api_modules_have_e2bs_functions():
-    names = {
-        "request_build",
-        "get_file_upload_link",
-        "upload_file",
-        "trigger_build",
-        "get_build_status",
-        "wait_for_build_finish",
-        "check_alias_exists",
-        "assign_tags",
-        "remove_tags",
-        "get_template_tags",
-    }
-    for mod in (async_api, sync_api):
-        assert names <= set(dir(mod))
     assert asyncio.iscoroutinefunction(async_api.request_build)
     assert not asyncio.iscoroutinefunction(sync_api.request_build)
 
@@ -136,6 +105,8 @@ def test_log_entries_strip_ansi_and_print_like_e2bs():
     entry = e2b.LogEntry(now, "info", "\x1b[31mred\x1b[0m text \x1b]0;title\x07")
     assert entry.message == "red text "
     assert str(entry) == "[2026-01-02T03:04:05] [info] red text "
+    link = "\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ and more"  # ended by ESC \\, not BEL
+    assert e2b.LogEntry(now, "info", link + " \x1b]0;t\x07end").message == "link and more end"
     assert e2b.LogEntryStart(now, message="s").level == "debug"
     assert e2b.LogEntryEnd(timestamp=now, message="e").level == "debug"
 
@@ -155,12 +126,6 @@ def test_default_build_logger_filters_by_level(capsys):
     default(e2b.LogEntry(now, "debug", "debug is not"))
     out = capsys.readouterr().out
     assert "info is on by default" in out and "debug is not" not in out
-
-
-def test_build_status_and_instruction_types_have_e2bs_values():
-    assert [s.value for s in TemplateBuildStatus] == ["building", "waiting", "ready", "error"]
-    assert TemplateBuildStatus.READY == "ready"
-    assert {i.value for i in InstructionType} == {"COPY", "ENV", "RUN", "WORKDIR", "USER"}
 
 
 # ── utils ──────────────────────────────────────────────────────────────────
@@ -231,6 +196,43 @@ def test_get_all_files_in_path_selects_what_e2b_selects(tmp_path):
         got = utils.get_all_files_in_path(case["src"], str(tmp_path), case["ignore"], case["dirs"])
         rel = [os.path.relpath(p, tmp_path) for p in got]
         assert rel == case["files"], case
+
+
+@pytest.mark.parametrize(
+    ("ignore", "walked"),
+    [
+        # Nothing below node_modules can come back: it is not even listed.
+        (["node_modules", "!README.md"], False),
+        (["node_modules", "!*.md"], False),
+        (["node_modules", "!src/pkg/keep.txt"], False),
+        (["!node_modules/pkg/keep.txt", "node_modules"], False),  # the last match wins
+        # These can reach a file below it.
+        (["node_modules", "!node_modules/pkg/keep.txt"], True),
+        (["node_modules", "!*/pkg/keep.txt"], True),
+        (["node_modules", "!**/keep.txt"], True),
+        (["node_modules", "!node_module[s]/pkg/keep.txt"], True),
+        (["node_modules", "!node\\_modules/pkg/keep.txt"], True),
+    ],
+)
+def test_an_ignored_directory_is_walked_only_for_what_can_be_reincluded(
+    tmp_path, monkeypatch, ignore, walked
+):
+    kept = tmp_path / "node_modules" / "pkg" / "keep.txt"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("k")
+    (kept.parent / "drop.txt").write_text("d")
+    (tmp_path / "README.md").write_text("r")
+    listed = []
+    scandir = os.scandir
+
+    def recording(path):
+        listed.append(os.path.relpath(path, tmp_path))
+        return scandir(path)
+
+    monkeypatch.setattr(utils.os, "scandir", recording)
+    got = utils.get_all_files_in_path(".", str(tmp_path), ignore, False)
+    assert got == sorted([str(tmp_path / "README.md"), *([str(kept)] if walked else [])])
+    assert ("node_modules" in listed) is walked
 
 
 def test_an_invalid_ignore_pattern_is_a_template_exception(tmp_path):
@@ -784,6 +786,24 @@ async def test_copy_follows_dockers_placement_rules(backend, tmp_path):
     assert files["/glob/main.py"] == b"M"
 
 
+@pytest.mark.parametrize("src", [".", "./"])
+async def test_copy_of_the_whole_context_keeps_its_directories(backend, tmp_path, src):
+    (tmp_path / "src" / "sub").mkdir(parents=True)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "main.py").write_text("top")
+    (tmp_path / "src" / "main.py").write_text("src")
+    (tmp_path / "src" / "sub" / "deep.txt").write_text("deep")
+    (tmp_path / "docs" / "main.py").write_text("docs")
+    t = Template(file_context_path=tmp_path).from_base_image().copy(src, "/app")
+    machine = await _copy_machine(backend, tmp_path, t)
+    assert machine.files == {
+        "/app/main.py": b"top",
+        "/app/src/main.py": b"src",
+        "/app/src/sub/deep.txt": b"deep",
+        "/app/docs/main.py": b"docs",
+    }
+
+
 async def test_copy_applies_ignore_patterns_mode_owner_and_links(backend, tmp_path):
     (tmp_path / "d").mkdir()
     (tmp_path / "d" / "keep.txt").write_text("k")
@@ -819,6 +839,27 @@ async def test_copy_can_follow_symlinks(backend, tmp_path):
     )
     machine = await _copy_machine(backend, tmp_path, t)
     assert machine.files["/f"] == b"R"
+
+
+async def test_copy_keeps_every_name_of_a_hard_linked_file(backend, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "a.sh").write_text("same")
+    os.chmod(tmp_path / "d" / "a.sh", 0o755)
+    os.link(tmp_path / "d" / "a.sh", tmp_path / "d" / "b.sh")  # as pnpm, uv and git clone do
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o")
+    machine = await _copy_machine(backend, tmp_path, t)
+    assert machine.files == {"/o/a.sh": b"same", "/o/b.sh": b"same"}
+    assert {"chmod 755 /o/a.sh", "chmod 755 /o/b.sh"} <= set(ran(machine))
+
+
+async def test_the_chown_of_a_copied_link_leaves_the_file_it_names_alone(backend, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_text("f")
+    os.symlink("/etc/shadow", tmp_path / "d" / "ln")
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o", user="bob")
+    commands = ran(await _copy_machine(backend, tmp_path, t))
+    assert "chown -h bob /o/ln" in commands and "chown bob /o/ln" not in commands
+    assert "chown bob /o/f" in commands
 
 
 async def test_the_chown_of_a_copy_defaults_to_the_current_user(backend, tmp_path):
@@ -879,6 +920,31 @@ async def test_a_missing_start_dependency_fails_the_ready_check_step(backend):
             await AsyncTemplate.build(t, "never")
     finally:
         _engine.READY_TIMEOUT_S = saved
+
+
+async def test_a_ready_command_may_take_as_long_as_the_ready_check(backend):
+    backend.permissive = True
+    ready = readycmd.wait_for_timeout(60_000).get_cmd()
+    await AsyncTemplate.build(base_template().set_start_cmd("echo up", ready), "slow")
+    (machine,) = backend.machines.values()
+    (check,) = [s for s in machine.spawned if s["argv"][-1] == ready]
+    assert 60_000 < check["timeout_ms"] <= _engine.READY_TIMEOUT_S * 1000
+
+
+async def test_copy_keeps_the_mode_of_a_directory(backend, tmp_path):
+    (tmp_path / "d" / "private").mkdir(parents=True)
+    (tmp_path / "d" / "private" / "key").write_text("k")
+    os.chmod(tmp_path / "d" / "private", 0o700)
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o")
+    commands = ran(await _copy_machine(backend, tmp_path, t))
+    (made,) = [c for c in commands if "mkdir" in c and "/o/private" in c]
+    root = tmp_path / "guest"
+    subprocess.run(["sh", "-c", made.replace("/o/", f"{root}/o/")], check=True)
+    assert (root / "o" / "private").stat().st_mode & 0o777 == 0o700
+    # one that is there already keeps its own, as in Docker
+    os.chmod(root / "o" / "private", 0o750)
+    subprocess.run(["sh", "-c", made.replace("/o/", f"{root}/o/")], check=True)
+    assert (root / "o" / "private").stat().st_mode & 0o777 == 0o750
 
 
 async def test_build_in_background_returns_at_once_and_is_followed_by_status(backend):

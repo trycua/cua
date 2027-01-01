@@ -39,6 +39,8 @@ concurrency:
 
 env:
   CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
@@ -52,17 +54,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/linux-rust-prep
         with:
           free-more: "true"
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          shared-key: libs-cua-qemu-tests
+          shared-key: libs-cua-qemu-density
       - name: nftables and gVisor
         run: |
           set -euo pipefail
@@ -94,7 +98,7 @@ jobs:
     runs-on: ${{ vars.CUA_KVM_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: KVM is available
         run: |
           if [ ! -e /dev/kvm ]; then
@@ -111,13 +115,14 @@ jobs:
           free-more: "true"
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: x86_64-unknown-linux-musl
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          shared-key: libs-cua-qemu-tests
+          shared-key: libs-cua-qemu-density
       - name: Set up pasta (secure network)
         uses: ./.github/actions/setup-pasta
       - name: QEMU and build tools

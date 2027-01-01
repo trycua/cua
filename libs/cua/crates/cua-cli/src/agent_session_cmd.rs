@@ -226,9 +226,14 @@ pub(crate) fn start_params(
     }))
 }
 
-/// `local` (this machine's coordinator) unless `--on` names the pool.
+/// `local` (this machine's coordinator) unless `--on` names the pool, or the
+/// session attaches a durable Space (durable Spaces live in the pool).
 fn target_of_start(a: &RunArgs) -> Result<&'static str, CuaError> {
-    Ok(crate::runs::target_of(a.on.as_deref())?.0)
+    let (target, _) = crate::runs::target_of(a.on.as_deref())?;
+    if a.on.is_none() && !matches!(a.sandbox.trim(), "" | "auto") {
+        return Ok("pool");
+    }
+    Ok(target)
 }
 
 /// Asks the coordinator that has session `name`: this machine's, else the
@@ -286,7 +291,7 @@ pub async fn start(
     if json && !a.follow {
         line(out, v.to_string());
     } else {
-        eprintln!(
+        crate::errln!(
             "{}",
             crate::util::hint(&format!(
                 "{name} started as a durable session (epoch {}); follow with: cua agent logs session:{name} -f",
@@ -296,7 +301,7 @@ pub async fn start(
         if a.on.as_deref() == Some("auto")
             && let Some(w) = storage_warning(cua).await
         {
-            eprintln!("{}", crate::util::hint(&w));
+            crate::errln!("{}", crate::util::hint(&w));
         }
     }
     if !a.follow {
@@ -501,7 +506,7 @@ pub async fn logs(
                 line(out, json!({"epoch": o["epoch"], "text": text}).to_string());
             }
         } else {
-            let _ = out.write_all(text.as_bytes());
+            crate::util::write_log(out, text.as_bytes());
             let _ = out.flush();
         }
         from = o["next"].as_u64().unwrap_or(from);
@@ -661,6 +666,24 @@ mod tests {
         assert_eq!(target_of_start(&a).unwrap(), "pool");
         assert_eq!(
             target_of_start(&args(&["--durable", "auto", "pi", "x"])).unwrap(),
+            "local"
+        );
+        // Attaching a durable Space routes to the pool (where durable Spaces
+        // live) even when `--on` is omitted; an explicit `--on local` is kept.
+        assert_eq!(
+            target_of_start(&args(&["--durable", "research", "pi", "x"])).unwrap(),
+            "pool"
+        );
+        assert_eq!(
+            target_of_start(&args(&[
+                "--durable",
+                "research",
+                "pi",
+                "x",
+                "--on",
+                "local"
+            ]))
+            .unwrap(),
             "local"
         );
     }

@@ -1,5 +1,11 @@
 import pytest
-from cua_bench.actions import parse_action_string, repr_to_action, snake_case_to_action
+from cua_bench.actions import (
+    action_to_dict,
+    dict_to_action,
+    parse_action_string,
+    repr_to_action,
+    snake_case_to_action,
+)
 from cua_bench.types import (
     ClickAction,
     DoneAction,
@@ -18,236 +24,6 @@ from cua_bench.types import (
 
 class TestReprToAction:
     """Test suite for repr_to_action function with all action types."""
-
-    def test_click_action(self):
-        """Test ClickAction parsing."""
-        action = ClickAction(x=100, y=200)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, ClickAction)
-        assert parsed.x == 100
-        assert parsed.y == 200
-
-    def test_right_click_action(self):
-        """Test RightClickAction parsing."""
-        action = RightClickAction(x=150, y=250)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, RightClickAction)
-        assert parsed.x == 150
-        assert parsed.y == 250
-
-    def test_double_click_action(self):
-        """Test DoubleClickAction parsing."""
-        action = DoubleClickAction(x=75, y=125)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, DoubleClickAction)
-        assert parsed.x == 75
-        assert parsed.y == 125
-
-    def test_middle_click_action(self):
-        """Test MiddleClickAction parsing."""
-        action = MiddleClickAction(x=300, y=400)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, MiddleClickAction)
-        assert parsed.x == 300
-        assert parsed.y == 400
-
-    def test_drag_action_with_duration(self):
-        """Test DragAction parsing with custom duration."""
-        action = DragAction(from_x=10, from_y=20, to_x=30, to_y=40, duration=2.5)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, DragAction)
-        assert parsed.from_x == 10
-        assert parsed.from_y == 20
-        assert parsed.to_x == 30
-        assert parsed.to_y == 40
-        assert parsed.duration == 2.5
-
-    def test_drag_action_default_duration(self):
-        """Test DragAction parsing with default duration."""
-        action = DragAction(from_x=50, from_y=60, to_x=70, to_y=80)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, DragAction)
-        assert parsed.from_x == 50
-        assert parsed.from_y == 60
-        assert parsed.to_x == 70
-        assert parsed.to_y == 80
-        assert parsed.duration == 1.0  # default value
-
-    def test_move_to_action_with_duration(self):
-        """Test MoveToAction parsing with custom duration."""
-        action = MoveToAction(x=200, y=300, duration=1.5)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, MoveToAction)
-        assert parsed.x == 200
-        assert parsed.y == 300
-        assert parsed.duration == 1.5
-
-    def test_move_to_action_default_duration(self):
-        """Test MoveToAction parsing with default duration."""
-        action = MoveToAction(x=100, y=150)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, MoveToAction)
-        assert parsed.x == 100
-        assert parsed.y == 150
-        assert parsed.duration == 0.0  # default value
-
-    def test_scroll_action_up(self):
-        """Test ScrollAction parsing with up direction."""
-        action = ScrollAction(direction="up", amount=150)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, ScrollAction)
-        assert parsed.direction == "up"
-        assert parsed.amount == 150
-
-    def test_scroll_action_down(self):
-        """Test ScrollAction parsing with down direction."""
-        action = ScrollAction(direction="down", amount=200)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, ScrollAction)
-        assert parsed.direction == "down"
-        assert parsed.amount == 200
-
-    def test_scroll_action_defaults(self):
-        """Test ScrollAction parsing with default values."""
-        action = ScrollAction()
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, ScrollAction)
-        assert parsed.direction == "up"  # default value
-        assert parsed.amount == 100  # default value
-
-    def test_type_action(self):
-        """Test TypeAction parsing."""
-        action = TypeAction(text="Hello, World!")
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, TypeAction)
-        assert parsed.text == "Hello, World!"
-
-    def test_type_action_empty_text(self):
-        """Test TypeAction parsing with empty text."""
-        action = TypeAction(text="")
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, TypeAction)
-        assert parsed.text == ""
-
-    def test_type_action_special_chars(self):
-        """Test TypeAction parsing with special characters."""
-        action = TypeAction(text="Test with symbols: @#$%")
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, TypeAction)
-        assert parsed.text == "Test with symbols: @#$%"
-
-    def test_key_action(self):
-        """Test KeyAction parsing."""
-        action = KeyAction(key="Enter")
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, KeyAction)
-        assert parsed.key == "Enter"
-
-    def test_key_action_special_keys(self):
-        """Test KeyAction parsing with special keys."""
-        special_keys = ["Escape", "Tab", "Space", "F1", "Ctrl+C", "Alt+Tab"]
-
-        for key in special_keys:
-            action = KeyAction(key=key)
-            action_repr = repr(action)
-            parsed = repr_to_action(action_repr)
-
-            assert isinstance(parsed, KeyAction)
-            assert parsed.key == key
-
-    def test_hotkey_action(self):
-        """Test HotkeyAction parsing."""
-        action = HotkeyAction(keys=["ctrl", "c"])
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, HotkeyAction)
-        assert parsed.keys == ["ctrl", "c"]
-
-    def test_hotkey_action_multiple_keys(self):
-        """Test HotkeyAction parsing with multiple keys."""
-        action = HotkeyAction(keys=["ctrl", "shift", "z"])
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, HotkeyAction)
-        assert parsed.keys == ["ctrl", "shift", "z"]
-
-    def test_hotkey_action_single_key(self):
-        """Test HotkeyAction parsing with single key."""
-        action = HotkeyAction(keys=["f5"])
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, HotkeyAction)
-        assert parsed.keys == ["f5"]
-
-    def test_done_action(self):
-        """Test DoneAction parsing."""
-        action = DoneAction()
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, DoneAction)
-
-    def test_wait_action_with_seconds(self):
-        """Test WaitAction parsing with custom seconds."""
-        action = WaitAction(seconds=3.5)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, WaitAction)
-        assert parsed.seconds == 3.5
-
-    def test_wait_action_default_seconds(self):
-        """Test WaitAction parsing with default seconds."""
-        action = WaitAction()
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, WaitAction)
-        assert parsed.seconds == 1.0  # default value
-
-    def test_wait_action_integer_seconds(self):
-        """Test WaitAction parsing with integer seconds."""
-        action = WaitAction(seconds=5)
-        action_repr = repr(action)
-        parsed = repr_to_action(action_repr)
-
-        assert isinstance(parsed, WaitAction)
-        assert parsed.seconds == 5
-
-    # Edge cases and error handling
 
     def test_invalid_input_none(self):
         """Test with None input."""
@@ -373,6 +149,53 @@ class TestReprRoundTrip:
             # Verify it's the same type and has same attributes
             assert type(parsed_action) is type(original_action)
             assert repr(parsed_action) == repr(original_action)
+
+
+class TestDictRoundTrip:
+    """dict_to_action / action_to_dict round-trip and default-value fidelity."""
+
+    ALL_ACTIONS = [
+        ClickAction(x=10, y=20),
+        RightClickAction(x=30, y=40),
+        DoubleClickAction(x=50, y=60),
+        MiddleClickAction(x=70, y=80),
+        DragAction(from_x=0, from_y=0, to_x=100, to_y=100),
+        DragAction(from_x=0, from_y=0, to_x=100, to_y=100, duration=2.5),
+        MoveToAction(x=200, y=300),
+        MoveToAction(x=200, y=300, duration=1.5),
+        ScrollAction(),
+        ScrollAction(direction="down", amount=5, x=100, y=200),
+        TypeAction(text="hello"),
+        KeyAction(key="enter"),
+        HotkeyAction(keys=["ctrl", "c"]),
+        WaitAction(),
+        WaitAction(seconds=3.0),
+        DoneAction(),
+    ]
+
+    @pytest.mark.parametrize("action", ALL_ACTIONS, ids=repr)
+    def test_round_trip(self, action):
+        recovered = dict_to_action(action_to_dict(action))
+        assert type(recovered) is type(action)
+        assert recovered == action
+
+    def test_moveto_default_duration_matches_dataclass(self):
+        """dict_to_action must use the same default duration as MoveToAction."""
+        from_dict = dict_to_action({"type": "MoveToAction", "x": 1, "y": 2})
+        from_ctor = MoveToAction(x=1, y=2)
+        assert from_dict.duration == from_ctor.duration
+
+    def test_drag_default_duration_matches_dataclass(self):
+        from_dict = dict_to_action(
+            {"type": "DragAction", "from_x": 0, "from_y": 0, "to_x": 1, "to_y": 1}
+        )
+        from_ctor = DragAction(from_x=0, from_y=0, to_x=1, to_y=1)
+        assert from_dict.duration == from_ctor.duration
+
+    def test_wait_default_seconds_matches_dataclass(self):
+        from_dict = dict_to_action({"type": "WaitAction"})
+        from_ctor = WaitAction()
+        assert from_dict.seconds == from_ctor.seconds
 
 
 if __name__ == "__main__":

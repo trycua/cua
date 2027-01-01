@@ -2,7 +2,7 @@
 // server owns the SDK's RoutineStore and GroupChatStore and sends their
 // state in the snapshot; the page posts what the user did.
 import { cursorArt, cursorArtSvg, presenceColor, presenceTextColor, type PresenceDrawable } from "@trycua/cua/spaces/presence"
-import { h, icon } from "./dom.js"
+import { cssColor, h, icon } from "./dom.js"
 
 let assigned: Record<string, string> = {}
 
@@ -31,7 +31,7 @@ export function setAssignedColors(colors: Record<string, string>): boolean {
  * presence color from the SDK, the one it requests when it joins.
  */
 export function botAvatarColor(botID: string): string {
-  return assigned[botID] ?? presenceColor(botID)
+  return cssColor(assigned[botID], presenceColor(botID))
 }
 
 let koalaSrc = ""
@@ -332,7 +332,7 @@ export function renderCursors(cursors: CursorView[], me: string | null): HTMLEle
     svg.setAttribute("height", "16")
     const path = document.createElementNS(ns, "path")
     path.setAttribute("d", "M2 1.5v12l3.4-3.1 2.3 4.9 2-.9-2.3-4.8H12z")
-    path.setAttribute("fill", c.color || "#3b82f6")
+    path.setAttribute("fill", cssColor(c.color))
     path.setAttribute("stroke", "#fff")
     path.setAttribute("stroke-width", "1")
     svg.append(path)
@@ -341,7 +341,7 @@ export function renderCursors(cursors: CursorView[], me: string | null): HTMLEle
         "div",
         { class: "cursor", "data-participant": c.participantId, style: `left:${x.toFixed(2)}%;top:${y.toFixed(2)}%` },
         svg,
-        h("span", { class: "cursor-name", style: `background:${c.color || "#3b82f6"}` }, c.displayName),
+        h("span", { class: "cursor-name", style: `background:${cssColor(c.color)}` }, c.displayName),
       ),
     )
   }
@@ -366,7 +366,7 @@ export function renderDrawables(drawables: readonly PresenceDrawable[]): HTMLEle
     const x = Math.min(1, Math.max(0, d.x)) * 100
     const y = Math.min(1, Math.max(0, d.y)) * 100
     const glyph = h("span", { class: "cursor-art", style: `width:${CURSOR_PX}px;height:${CURSOR_PX}px` })
-    glyph.innerHTML = cursorArtSvg(d.shape, d.color || "#3b82f6", CURSOR_PX)
+    glyph.innerHTML = cursorArtSvg(d.shape, cssColor(d.color), CURSOR_PX)
     layer.append(
       h(
         "div",
@@ -377,7 +377,7 @@ export function renderDrawables(drawables: readonly PresenceDrawable[]): HTMLEle
           style: `left:${x.toFixed(2)}%;top:${y.toFixed(2)}%;opacity:${d.alpha.toFixed(2)};transform:translate(${-art.hotspot[0] * k}px, ${-art.hotspot[1] * k}px)`,
         },
         glyph,
-        h("span", { class: "cursor-name", style: `background:${d.color || "#3b82f6"};color:${presenceTextColor(d.color || "#3b82f6")}` }, d.displayName),
+        h("span", { class: "cursor-name", style: `background:${cssColor(d.color)};color:${presenceTextColor(cssColor(d.color))}` }, d.displayName),
       ),
     )
   }

@@ -51,8 +51,8 @@ pub struct HostOpened {
     pub ip: String,
     /// The share slot (the public port; the Space's spacesd serves it).
     pub slot: u16,
-    /// The firewall rule.
-    pub rule: String,
+    /// The firewall rules.
+    pub rules: Vec<String>,
 }
 
 /// What a sweep removed.
@@ -192,7 +192,12 @@ impl CloudShares {
                 cloud_title(&m.provider)
             ))
         })?;
+        // The Space's own region: the link may point elsewhere by now.
         let conn = self.conn(&m.provider)?;
+        let conn = resources
+            .iter()
+            .find(|r| r.provider == m.provider && r.id == m.instance)
+            .map_or(conn.clone(), |r| conn.at(r));
         let owner = self.owner()?;
         let ip = api
             .machine_address(&conn, &m.instance)
@@ -224,7 +229,7 @@ impl CloudShares {
             provider: m.provider,
             ip,
             slot,
-            rule: rec.rule,
+            rules: rec.rules,
         })
     }
 
@@ -295,13 +300,14 @@ impl CloudShares {
 
     /// Removes the share edge now (Settings).
     pub async fn remove_edge(&self) -> Result<()> {
-        let Some(c) = self.edges.record().conn else {
-            return Ok(());
-        };
-        let Some(api) = self.net(&c.provider) else {
-            return Ok(());
-        };
-        self.edges.remove(api.as_ref()).await
+        // One that could not be removed before is tried again too.
+        let mut first_err = None;
+        for api in &self.nets {
+            if let Err(e) = self.edges.remove(api.as_ref()).await {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Closes the rules of shares not in `live` (and expired or orphaned

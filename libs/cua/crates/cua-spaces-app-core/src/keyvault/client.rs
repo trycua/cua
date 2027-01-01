@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub use cua_keyvault::Zeroizing;
 use cua_keyvault::broker::{
     ApproveOptions, InitRequest, Inventory, ItemPage, LockOutcome, Status, UnlockRequest,
+    VerifyPassphraseRequest,
 };
 use cua_keyvault::ipc::{Request, VerificationView};
 use cua_keyvault::model::Grant;
@@ -216,8 +217,8 @@ fn mirror<T: Serialize, U: serde::de::DeserializeOwned>(v: &T) -> Result<U, KvFa
     })?)
 }
 
-/// What a command returned.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// What a command returned. `Debug` never prints the recovery key.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum KvOutcome {
     /// Nothing to show.
@@ -262,6 +263,21 @@ pub enum KvOutcome {
         /// Grant.
         grant: KvGrant,
     },
+}
+
+impl std::fmt::Debug for KvOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RecoveryKey { key } => f
+                .debug_struct("RecoveryKey")
+                .field("key", &key.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            other => match serde_json::to_string(other) {
+                Ok(json) => f.write_str(&json),
+                Err(_) => f.write_str("KvOutcome"),
+            },
+        }
+    }
 }
 
 /// The page commands, over any [`KvTransport`].
@@ -466,6 +482,18 @@ impl KeyvaultCommands {
             .call(Request::Unlock(UnlockRequest {
                 passphrase: Some(passphrase.as_str().to_string()),
                 recovery_key: None,
+            }))
+            .await
+            .map(|_| ())
+    }
+
+    /// Checks the passphrase, locked or unlocked, changing nothing: what an
+    /// app asks for to know the owner is there. (Unlocking answers `Ok` for
+    /// any passphrase once the vault is unlocked.)
+    pub async fn verify_passphrase(&self, passphrase: Zeroizing<String>) -> Result<(), KvFailure> {
+        self.transport
+            .call(Request::VerifyPassphrase(VerifyPassphraseRequest {
+                passphrase: passphrase.as_str().to_string(),
             }))
             .await
             .map(|_| ())
@@ -739,5 +767,22 @@ impl KeyvaultCommands {
                 KvOutcome::Done
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_holds_the_recovery_key() {
+        let shown = format!(
+            "{:?}",
+            KvOutcome::RecoveryKey {
+                key: Some("ABCD-EFGH".into())
+            }
+        );
+        assert!(!shown.contains("ABCD"), "{shown}");
+        assert!(format!("{:?}", KvOutcome::Revoked { count: 3 }).contains('3'));
     }
 }

@@ -48,7 +48,10 @@ def sources(task, harness: str, name: str = "initial") -> TaskSources:
         payload, expected_pid=payload["pid"], expected_window_id=payload["window_id"]
     )
     ax = NativeAccessibilitySource.from_observation(
-        observation, HARNESSES[harness].platform, redact=task.redact_text, text_method=task.text_method
+        observation,
+        HARNESSES[harness].platform,
+        redact=task.redact_text,
+        text_method=task.text_method,
     )
     return TaskSources(ax=ax)
 
@@ -145,7 +148,10 @@ class TaskProgressTest(unittest.TestCase):
 
     def test_counter_request_reports_increments_done(self) -> None:
         task = native_task("appkit-counter", Path("/tmp/none.json"))
-        history = [performed(task, 1, "ax:button:increment"), performed(task, 2, "ax:button:increment")]
+        history = [
+            performed(task, 1, "ax:button:increment"),
+            performed(task, 2, "ax:button:increment"),
+        ]
         request = request_for("appkit-counter", history)
         validate_request(request)
         self.assertEqual(request["progress"][0]["done"], 2)
@@ -170,7 +176,9 @@ class TaskProgressTest(unittest.TestCase):
 
     def test_save_precondition_clears_once_the_note_is_set(self) -> None:
         task = native_task("appkit-save-note", Path("/tmp/none.json"))
-        request = request_for("appkit-save-note", [performed(task, 1, "ax:text_input:note:set:note")])
+        request = request_for(
+            "appkit-save-note", [performed(task, 1, "ax:text_input:note:set:note")]
+        )
         save = {c["id"]: c for c in request["candidates"]}["ax:button:save-note"]
         self.assertEqual(
             save["description"],
@@ -184,7 +192,9 @@ class TaskProgressTest(unittest.TestCase):
         request = request_for("appkit-counter", history)
         increment = {c["id"]: c for c in request["candidates"]}["ax:button:increment"]
         self.assertTrue(
-            increment["description"].endswith("This run already did this the 3 time(s) the task requires.")
+            increment["description"].endswith(
+                "This run already did this the 3 time(s) the task requires."
+            )
         )
 
     def test_unordered_steps_have_no_precondition(self) -> None:
@@ -220,9 +230,7 @@ class TaskProgressTest(unittest.TestCase):
                 validate_request(request)
 
     def test_same_progress_on_every_harness(self) -> None:
-        requests = {
-            harness: request_for(f"{harness}-save-note", []) for harness in HARNESSES
-        }
+        requests = {harness: request_for(f"{harness}-save-note", []) for harness in HARNESSES}
         progress = {json.dumps(r["progress"]) for r in requests.values()}
         self.assertEqual(len(progress), 1)
 

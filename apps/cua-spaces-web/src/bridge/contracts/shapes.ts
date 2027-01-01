@@ -30,6 +30,7 @@ import type {
   ConnectionReport,
   ConnectionRow,
   ConnectResult,
+  DisconnectResult,
   PersistentAgent,
   SpaceAgentRun,
 } from "./agents";
@@ -118,7 +119,7 @@ import type {
 } from "../ops/thread";
 import type { PresenceCursorWire, PresenceJoinInfo, PresenceParticipantWire } from "../ops/presence";
 import type { StartupState } from "../ops/startup";
-import type { StreamTicket } from "../ops/stream";
+import type { PasteClipboardResult, StreamTicket } from "../ops/stream";
 import type {
   AgentMenuPrefs,
   AppTarget,
@@ -710,7 +711,9 @@ const VolumeShape = ref(
     os,
     home: nullable(str),
     requests: list(obj<DriveRequestInput>()({ id: str, principal: str, prefix: str, mode: str, reason: str })),
+    requestsError: opt(str),
     grants: list(obj<DriveGrantInput>()({ id: str, principal: str, prefix: str, mode: str, revoked: opt(bool) })),
+    grantsError: opt(str),
     mount: nullable(DriveMountShape),
     sync: nullable(object({ device_id: str, device_name: str, feed: str })),
   }),
@@ -888,6 +891,7 @@ const createOptions = (strict: boolean) =>
     env: strict ? (WizardEnvShape as never) : optNull(WizardEnvShape),
     macosVmsRunning: optNull(num),
     pending: opt(bool),
+    hostsError: optNull(str),
   });
 const NewSpaceOptionsShape = ref("NewSpaceOptions", createOptions(false));
 
@@ -1084,7 +1088,8 @@ const ConnectResultsShape = list(
     }),
   ),
 );
-const DisconnectShape = object({ removed_sign_ins: list(str) });
+const AgentSetupOutcomesShape = list(obj<AgentSetupOutcome>()({ agents: strings, target: str, item: str, change: str, detail: str }));
+const DisconnectShape = obj<DisconnectResult>()({ outcomes: opt(AgentSetupOutcomesShape), removed_sign_ins: list(str) });
 const SignInStartShape = object({ id: str, url: str, code: str });
 const SignInWaitShape = object({ imported: any, refused: any, line: any });
 const AgentDetailShape = ref(
@@ -1743,7 +1748,7 @@ export const OP_SHAPES: Record<OpName, Schema> = {
   "volume.revoke": nul,
   "volume.resolve": nul,
   "volume.reveal": nul,
-  "agents.setupDriver": list(obj<AgentSetupOutcome>()({ agents: strings, target: str, item: str, change: str, detail: str })),
+  "agents.setupDriver": AgentSetupOutcomesShape,
 
   "machines.rename": nul,
   "machines.remove": nul,
@@ -1752,6 +1757,7 @@ export const OP_SHAPES: Record<OpName, Schema> = {
   "spaces.setSettings": nullable(SpacesSettingsShape),
   "spaces.resolveDefault": nullable(DefaultSpaceShape),
   "spaces.openStream": obj<StreamTicket>()({ wsUrl: str, expiresAt: nullable(str) }),
+  "spaces.pasteClipboard": obj<PasteClipboardResult>()({ sent: bool }),
   "nudges.pending": list(obj<RiskyRequest>()({ id: str, agent: str, action: str, atMs: num, expiresMs: num })),
   "agents.recentThreads": list(RecentThreadShape),
   "agents.computerSignIn": obj<ComputerSignInState>()({

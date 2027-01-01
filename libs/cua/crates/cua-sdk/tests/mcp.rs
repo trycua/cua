@@ -222,7 +222,9 @@ async fn suite(daemon: bool) {
             config.url,
             format!("{base}/v1/sandboxes/direct:{authority}/svc/env/mcp")
         );
-        assert_eq!(config.headers[0].value, "Bearer daemon-token");
+        let bearer = &config.headers[0].value;
+        assert!(bearer.starts_with("Bearer cua_svc_"), "{}", bearer.len());
+        assert!(!bearer.contains("daemon-token"));
     } else {
         assert_eq!(config.url, format!("{}/mcp", mcp_server.url));
     }
@@ -286,6 +288,19 @@ async fn suite(daemon: bool) {
         space.bash("uname".into(), None).await,
         Err(CuaError::CapabilityMissing(_))
     ));
+    // Its service token ends when the Space is forgotten. Added again, a
+    // handle from before reconnects with the new one: at most the call that
+    // found the old connection refused fails.
+    spaces.remove(info.id.clone()).await.unwrap();
+    let again = spaces
+        .add(format!("{}/mcp", mcp_server.url), None, None)
+        .await
+        .unwrap();
+    assert_eq!(again.id, info.id);
+    let add = || space.call_tool("add".into(), Some(r#"{"a":2,"b":3}"#.into()), None, None);
+    let first = add().await;
+    assert_eq!(first.is_err(), daemon, "the old token ended");
+    add().await.unwrap();
     spaces.remove(info.id).await.unwrap();
 }
 

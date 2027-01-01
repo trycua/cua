@@ -4,6 +4,7 @@
 //! `ProcessService`: detached, reattachable processes with a bounded
 //! scrollback ring, PTYs, sequenced input, signals and exit retention.
 
+pub mod command_line;
 #[cfg(windows)]
 mod conpty;
 pub mod ledger;
@@ -51,8 +52,6 @@ use spawn::{PtyMaster, SpawnSpec, Spawned};
 
 /// Capability feature for the exec ledger and fencing epoch.
 pub const EXEC_LEDGER_FEATURE: &str = "process.exec_ledger";
-/// Default keepalive interval on process streams.
-pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Metadata fallback for the keepalive interval, in milliseconds.
 pub const KEEPALIVE_METADATA: &str = "x-cua-keepalive-interval-ms";
 /// Exited processes are kept at least this long...
@@ -61,6 +60,17 @@ pub const RETENTION_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 pub const RETENTION_MIN_COUNT: usize = 256;
 /// Grace between SIGTERM and SIGKILL.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
+/// How often a group that was told to end is looked at.
+#[cfg(unix)]
+const GROUP_POLL: Duration = Duration::from_millis(50);
+/// How long to wait for a group to be gone after SIGKILL.
+#[cfg(unix)]
+const GROUP_GONE: Duration = Duration::from_secs(5);
+/// Members keep a group's id taken. Once the leader is reaped, a group not
+/// seen for this long may have ended and its id may be another's, so it is
+/// not signalled any more.
+#[cfg(unix)]
+const GROUP_SEEN: Duration = Duration::from_secs(1);
 /// How long to keep draining output after the process exits (a background
 /// grandchild may hold the pipes open forever).
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
@@ -78,6 +88,25 @@ const COALESCE_BELOW: usize = 16 * 1024;
 struct InputState {
     writer: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     sequences: HashMap<String, u64>,
+    partial: Option<PartialInput>,
+}
+
+impl InputState {
+    fn new(writer: Option<Box<dyn AsyncWrite + Send + Unpin>>) -> Self {
+        Self {
+            writer,
+            sequences: HashMap::new(),
+            partial: None,
+        }
+    }
+}
+
+/// Sequenced input whose request went away while the process was not reading:
+/// `written` bytes of it are in the pipe, so its retry goes on from there.
+struct PartialInput {
+    writer_id: String,
+    sequence: u64,
+    written: usize,
 }
 
 /// One managed process.
@@ -90,11 +119,17 @@ pub struct ProcessEntry {
     /// `StartProcessRequest.epoch` (0: unfenced).
     epoch: u64,
     config: ProcessConfig,
-    pty: Option<PtyMaster>,
+    /// Set when it runs under a PTY. The master is let go as the process
+    /// ends: an ended entry is kept for a while, and must not keep a
+    /// terminal with it.
+    pty: Option<Mutex<Option<PtyMaster>>>,
     started_at: SystemTime,
     output: Arc<Output>,
     input: tokio::sync::Mutex<InputState>,
     end: Mutex<Option<(ProcessEnd, Instant)>>,
+    /// Set as the process is reaped, which is before `end` is: its pid may
+    /// belong to another process from then on.
+    reaped: Mutex<bool>,
     attached: AtomicU32,
     timed_out: AtomicBool,
     #[cfg(not(unix))]
@@ -110,6 +145,11 @@ impl ProcessEntry {
     /// Its output ring.
     pub fn output(&self) -> &Arc<Output> {
         &self.output
+    }
+
+    /// Its PTY, while it has one and has not ended.
+    fn pty_master(&self) -> Option<PtyMaster> {
+        self.pty.as_ref()?.lock().expect("pty lock").clone()
     }
 
     /// Waits until it has ended, and how.
@@ -130,9 +170,32 @@ impl ProcessEntry {
         }
     }
 
-    /// Sends `signal` to the process group (see `SignalProcess`).
-    pub fn signal_group(&self, signal: Signal) -> Result<(), Status> {
-        self.send_signal(signal, true)
+    /// Whether the group still has a member, seen last at `seen`; with `kill`
+    /// it is sent SIGKILL. Unlike [`Self::send_signal`] this also works after
+    /// the end was recorded, for members the leader left behind.
+    #[cfg(unix)]
+    fn group_alive(&self, kill: bool, seen: &mut Instant) -> bool {
+        // SAFETY: getpgrp(2) takes nothing and cannot fail.
+        let own = unsafe { libc::getpgrp() };
+        let group = i32::try_from(self.pid).ok();
+        let Some(group) = group.filter(|g| *g > 1 && *g != own) else {
+            return false;
+        };
+        // Held over the kill: until the leader is reaped the id is its own.
+        let reaped = self.reaped.lock().expect("reaped lock");
+        if *reaped && seen.elapsed() > GROUP_SEEN {
+            tracing::warn!(pid = self.pid, "lost sight of a process group");
+            return false;
+        }
+        let signal = if kill { libc::SIGKILL } else { 0 };
+        // SAFETY: kill(2) takes no pointers; the group is one we started and
+        // its id is still taken (above).
+        let sent = unsafe { libc::kill(-group, signal) } == 0;
+        let alive = sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if alive {
+            *seen = Instant::now();
+        }
+        alive
     }
 
     fn running(&self) -> bool {
@@ -205,33 +268,67 @@ impl ProcessEntry {
         }
     }
 
-    /// Sends `signal` to the process or its group. Refuses once the process
-    /// has been reaped, so a recycled pid is never signalled.
+    /// Runs `wait`, which reaps the process, and sets `reaped` in the same
+    /// step, so a signal is sent either before it or not at all.
+    async fn reap<T>(&self, wait: impl std::future::Future<Output = T>) -> T {
+        let mut wait = std::pin::pin!(wait);
+        std::future::poll_fn(|cx| {
+            let mut reaped = self.reaped.lock().expect("reaped lock");
+            let polled = wait.as_mut().poll(cx);
+            *reaped = polled.is_ready();
+            polled
+        })
+        .await
+    }
+
+    /// Marks the process as timed out, unless it has ended already: its output
+    /// can still be draining then, for something it left running.
+    fn time_out(&self) -> bool {
+        let reaped = self.reaped.lock().expect("reaped lock");
+        if !*reaped {
+            self.timed_out.store(true, Ordering::SeqCst);
+        }
+        !*reaped
+    }
+
+    /// Sends `signal` to the process or its group. The process itself is not
+    /// signalled once it has been reaped, so a recycled pid never is. Its
+    /// group still is while its output drains: members it left behind keep
+    /// the group id taken.
     fn send_signal(&self, signal: Signal, group: bool) -> Result<(), Status> {
-        let end = self.end.lock().expect("end lock");
-        if end.is_some() {
-            return Err(status(
+        let exited = || {
+            status(
                 Code::FailedPrecondition,
                 ErrorReason::ProcessNotFound,
                 format!("process {} has already exited", self.pid),
-            ));
+            )
+        };
+        let end = self.end.lock().expect("end lock");
+        if end.is_some() {
+            return Err(exited());
         }
         #[cfg(unix)]
         {
             let Some(native) = spawn::native_signal(signal) else {
                 return Err(crate::error::invalid("signal is required"));
             };
+            let reaped = self.reaped.lock().expect("reaped lock");
+            if *reaped && !group {
+                return Err(exited());
+            }
             let target = if group {
                 -(self.pid as i32)
             } else {
                 self.pid as i32
             };
-            // SAFETY: kill(2) with a pid we spawned and have not reaped (the
-            // end lock is held, and the waiter takes it before recording the
-            // exit), so the pid cannot have been recycled.
+            // SAFETY: kill(2) with the group of a process we spawned, or with
+            // its pid while it is not reaped (the lock is held).
             let rc = unsafe { libc::kill(target, native) };
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) && *reaped {
+                    return Err(exited());
+                }
                 if error.raw_os_error() == Some(libc::ESRCH) && group {
                     // Group already gone; fall back to the leader.
                     // SAFETY: as above.
@@ -295,7 +392,11 @@ impl ProcessEntry {
 /// Registry of managed processes.
 pub struct ProcessManager {
     ctx: ServerContext,
+    /// Held briefly: calls take it on the runtime's workers.
     entries: Mutex<Vec<Arc<ProcessEntry>>>,
+    /// Held by one start at a time, from its checks until its process is in
+    /// `entries`. Taken before `entries`, and only on a blocking thread.
+    starting: Mutex<()>,
     next_id: AtomicU64,
     /// The exec ledger and fencing epoch, opened on first use so servers
     /// that never see a `request_id` or epoch never touch the data dir.
@@ -331,6 +432,7 @@ impl ProcessManager {
         let manager = Arc::new(Self {
             ctx,
             entries: Mutex::new(Vec::new()),
+            starting: Mutex::new(()),
             next_id: AtomicU64::new(1),
             ledger: Mutex::new(None),
         });
@@ -387,6 +489,7 @@ impl ProcessManager {
     /// Applies a request's fencing epoch: 0 passes, lower than current is
     /// refused, higher advances the epoch and kills every running process
     /// started with a lower non-zero epoch. Returns how many were killed.
+    /// Blocking: it waits for a start that is under way.
     pub fn fence(&self, epoch: u64) -> Result<u32, Status> {
         if epoch == 0 {
             return Ok(0);
@@ -405,6 +508,8 @@ impl ProcessManager {
         if !advanced {
             return Ok(0);
         }
+        // A start that saw the old epoch lists its process first.
+        let _starting = self.starting.lock().expect("start lock");
         let stale: Vec<Arc<ProcessEntry>> = self
             .entries
             .lock()
@@ -545,9 +650,7 @@ impl ProcessManager {
             .or_else(crate::config::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
 
-        let mut env: BTreeMap<String, String> = std::env::vars()
-            .filter(|(k, _)| !spawn::SCRUBBED_ENV.contains(&k.as_str()))
-            .collect();
+        let mut env = inherited_env(std::env::vars_os());
         if let Some(user) = &switch_user {
             env.insert("HOME".into(), user.home.display().to_string());
             env.insert("USER".into(), user.name.clone());
@@ -603,8 +706,26 @@ impl ProcessManager {
         })
     }
 
+    /// [`Self::start`] on a blocking thread, then `with` what it did. A caller
+    /// that goes away does not stop the start: `with` runs all the same, and
+    /// its result is dropped.
+    pub async fn start_off_worker<T: Send + 'static>(
+        self: &Arc<Self>,
+        request: StartProcessRequest,
+        with: impl FnOnce(Started) -> T + Send + 'static,
+    ) -> Result<T, Status> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.start(&request).map(with))
+            .await
+            .map_err(|e| crate::error::internal(format!("process start: {e}")))?
+    }
+
     /// Starts a process. Returns the entry, or a `ProcessEnd` describing why
     /// it could not start.
+    ///
+    /// Blocking: the working directory or the executable may be on the Cua
+    /// Volume, which this runtime serves, so on a worker it could wait for
+    /// itself ([`Self::start_off_worker`]).
     pub fn start(self: &Arc<Self>, request: &StartProcessRequest) -> Result<Started, Status> {
         if request.request_id.len() > ledger::MAX_REQUEST_ID {
             return Err(crate::error::invalid(format!(
@@ -621,20 +742,24 @@ impl ProcessManager {
         self.fence(request.epoch)?;
         let request_id = request.request_id.as_str();
 
+        let starting = self.starting.lock().expect("start lock");
         let mut entries = self.entries.lock().expect("registry lock");
+        if request.epoch != 0 {
+            // Again under the start lock: the epoch may have advanced since
+            // `fence`, and whoever advanced it has then listed the processes
+            // to kill without this one.
+            let current = self.with_ledger(|ledger| ledger.epoch())?;
+            if request.epoch < current {
+                return Err(stale_epoch(request.epoch, current));
+            }
+        }
         if !request_id.is_empty() {
             if let Some(existing) = entries.iter().rev().find(|e| e.request_id == request_id) {
                 return Ok(Started::Attached(existing.clone()));
             }
-            // Under the registry lock, so a concurrent start of the same key
+            // Under the start lock, so a concurrent start of the same key
             // cannot slip between the lookup and the `started` record.
-            let known = self.with_ledger(|ledger| {
-                let current = ledger.epoch();
-                if request.epoch != 0 && request.epoch < current {
-                    return Err(stale_epoch(request.epoch, current));
-                }
-                Ok(ledger.get(request_id).cloned())
-            })??;
+            let known = self.with_ledger(|ledger| ledger.get(request_id).cloned())?;
             if let Some(record) = known {
                 return Ok(Started::Replay(record.to_proto()));
             }
@@ -658,6 +783,7 @@ impl ProcessManager {
             // An exited process's tag may be reused: evict the old entry.
             entries.retain(|e| e.tag != request.tag);
         }
+        drop(entries);
         let started_at = SystemTime::now();
         if !request_id.is_empty() {
             let record = ledger::Record {
@@ -680,11 +806,25 @@ impl ProcessManager {
             }
             Ok(Started::Failed(end))
         };
-        if !spec.cwd.is_dir() {
+        #[cfg(test)]
+        crate::filesystem::offworker::testing::arming(&spec.cwd);
+        // Only what is certain is refused here. This process may not be able to
+        // look at a directory that the process's own user can enter.
+        let bad_cwd = match std::fs::metadata(&spec.cwd) {
+            Ok(meta) if meta.is_dir() => None,
+            Ok(_) => Some("is not a directory"),
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                    Some("does not exist")
+                }
+                _ => None,
+            },
+        };
+        if let Some(why) = bad_cwd {
             return failed(
                 self,
                 ProcessEnd {
-                    error: format!("working directory {} does not exist", spec.cwd.display()),
+                    error: format!("working directory {} {why}", spec.cwd.display()),
                     ended_at: Some(crate::util::now_ts()),
                     ..Default::default()
                 },
@@ -701,7 +841,11 @@ impl ProcessManager {
                 let message = if error.kind() == std::io::ErrorKind::NotFound {
                     format!("executable not found: {}", spec.command)
                 } else {
-                    format!("failed to start {}: {error}", spec.command)
+                    format!(
+                        "failed to start {} in {}: {error}",
+                        spec.command,
+                        spec.cwd.display()
+                    )
                 };
                 return failed(
                     self,
@@ -734,25 +878,26 @@ impl ProcessManager {
             request_id: request.request_id.clone(),
             epoch: request.epoch,
             config,
-            pty: pty.clone(),
+            pty: pty.clone().map(|master| Mutex::new(Some(master))),
             started_at,
             output: Arc::new(if request_id.is_empty() {
                 Output::new(scrollback)
             } else {
                 Output::with_digest(scrollback)
             }),
-            input: tokio::sync::Mutex::new(InputState {
-                writer,
-                sequences: HashMap::new(),
-            }),
+            input: tokio::sync::Mutex::new(InputState::new(writer)),
             end: Mutex::new(None),
+            reaped: Mutex::new(false),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
             #[cfg(not(unix))]
             kill: Mutex::new(Some(kill_tx)),
         });
-        entries.push(entry.clone());
-        drop(entries);
+        self.entries
+            .lock()
+            .expect("registry lock")
+            .push(entry.clone());
+        drop(starting);
 
         // Readers.
         let mut readers = Vec::new();
@@ -784,9 +929,8 @@ impl ProcessManager {
             tokio::spawn(async move {
                 tokio::time::sleep(limit).await;
                 if let Some(entry) = weak.upgrade() {
-                    if entry.running() {
-                        entry.timed_out.store(true, Ordering::SeqCst);
-                        terminate(entry).await;
+                    if entry.time_out() {
+                        terminate(entry, KILL_GRACE).await;
                     }
                 }
             });
@@ -796,31 +940,33 @@ impl ProcessManager {
         let manager = self.clone();
         let waited = entry.clone();
         tokio::spawn(async move {
+            let mut child = child;
             #[cfg(unix)]
-            let status = {
-                let mut child = child;
-                child.wait().await
-            };
+            let status = waited.reap(child.wait()).await;
             #[cfg(not(unix))]
-            let status = {
-                let mut child = child;
-                tokio::select! {
-                    status = child.wait() => status,
-                    _ = kill_rx => {
-                        let _ = child.start_kill();
-                        child.wait().await
+            let status = waited
+                .reap(async {
+                    tokio::select! {
+                        status = child.wait() => status,
+                        _ = kill_rx => {
+                            let _ = child.start_kill();
+                            child.wait().await
+                        }
                     }
-                }
-            };
+                })
+                .await;
             // ConPTY keeps the output pipe open after the child exits;
             // closing the pseudo console lets the reader reach EOF.
             #[cfg(windows)]
-            if let Some(master) = waited.pty.clone() {
+            if let Some(master) = waited.pty_master() {
                 let _ = tokio::task::spawn_blocking(move || master.close()).await;
             }
             // Drain what the readers still have, bounded.
             let drain = futures_util::future::join_all(readers);
             let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, drain).await;
+            // Before the end is recorded, so the ledger's byte count, digest
+            // and tail are of the same output that subscribers get.
+            waited.output.seal();
             let mut end = ProcessEnd {
                 timed_out: waited.timed_out.load(Ordering::SeqCst),
                 ended_at: Some(crate::util::now_ts()),
@@ -842,7 +988,9 @@ impl ProcessManager {
                 Err(error) => end.error = format!("wait failed: {error}"),
             }
             *waited.end.lock().expect("end lock") = Some((end.clone(), Instant::now()));
-            waited.input.lock().await.writer = None;
+            if let Some(pty) = &waited.pty {
+                pty.lock().expect("pty lock").take();
+            }
             if !waited.request_id.is_empty() {
                 // Recorded before the output closes, so a client that saw
                 // `ProcessEnd` finds the outcome in the ledger.
@@ -860,6 +1008,9 @@ impl ProcessManager {
             waited.output.close();
             manager.refresh_count();
             manager.sweep();
+            // Last: a write that waits for something the process left behind
+            // to read holds this lock until it sees the end reported above.
+            waited.input.lock().await.writer = None;
         });
         self.refresh_count();
         Ok(Started::New(entry))
@@ -947,19 +1098,19 @@ impl ProcessManager {
             pty: None,
             started_at: SystemTime::now(),
             output: Arc::new(Output::new(1024)),
-            input: tokio::sync::Mutex::new(InputState {
-                writer: None,
-                sequences: HashMap::new(),
-            }),
+            input: tokio::sync::Mutex::new(InputState::new(None)),
             end: Mutex::new(exited_ago.map(|ago| {
                 (
                     ProcessEnd {
                         exit_code: Some(0),
                         ..Default::default()
                     },
-                    Instant::now() - ago,
+                    Instant::now()
+                        .checked_sub(ago)
+                        .expect("the clock is old enough"),
                 )
             })),
+            reaped: Mutex::new(exited_ago.is_some()),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
             #[cfg(not(unix))]
@@ -968,6 +1119,16 @@ impl ProcessManager {
         self.entries.lock().unwrap().push(entry.clone());
         entry
     }
+}
+
+/// The driver's own environment as a managed process inherits it. Variables
+/// that are not UTF-8 are left out: the contract's environment is text.
+fn inherited_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> BTreeMap<String, String> {
+    vars.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(key, _)| !crate::secrets::ENV_VARS.contains(&key.as_str()))
+        .collect()
 }
 
 async fn pump(
@@ -984,22 +1145,29 @@ async fn pump(
     }
 }
 
-/// SIGTERM to the group, then SIGKILL after [`KILL_GRACE`].
-async fn terminate(entry: Arc<ProcessEntry>) {
+/// SIGTERM to the group, then SIGKILL to what is left of it after `grace`:
+/// a member can outlive the leader. Returns once the group is gone.
+async fn terminate(entry: Arc<ProcessEntry>, grace: Duration) {
+    #[cfg(unix)]
+    let mut seen = Instant::now();
     if entry.send_signal(Signal::Term, true).is_err() {
         return;
     }
-    let mut progress = entry.output.subscribe();
-    let exited = tokio::time::timeout(KILL_GRACE, async {
-        while entry.running() {
-            if progress.changed().await.is_err() {
-                break;
+    // Elsewhere the first signal already ended the process.
+    #[cfg(not(unix))]
+    let _ = grace;
+    #[cfg(unix)]
+    for (kill, wait) in [(false, grace), (true, GROUP_GONE)] {
+        if kill && !entry.group_alive(true, &mut seen) {
+            return;
+        }
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            tokio::time::sleep(GROUP_POLL).await;
+            if !entry.group_alive(false, &mut seen) {
+                return;
             }
         }
-    })
-    .await;
-    if exited.is_err() || entry.running() {
-        let _ = entry.send_signal(Signal::Kill, true);
     }
 }
 
@@ -1154,7 +1322,7 @@ fn subscribe<T: Send + 'static>(
         }
         entry.attached.fetch_sub(1, Ordering::SeqCst);
         if disconnected && kill_on_disconnect && entry.running() {
-            terminate(entry).await;
+            terminate(entry, KILL_GRACE).await;
         }
     });
     ReceiverStream::new(rx)
@@ -1164,19 +1332,42 @@ fn keepalive_interval<T>(
     field: Option<&cua_proto::wkt::Duration>,
     request: &Request<T>,
 ) -> Duration {
-    duration(field)
-        .filter(|d| !d.is_zero())
-        .or_else(|| {
-            request
-                .metadata()
-                .get(KEEPALIVE_METADATA)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|ms| *ms > 0)
-                .map(Duration::from_millis)
-        })
-        .unwrap_or(DEFAULT_KEEPALIVE)
-        .max(Duration::from_millis(100))
+    let asked = duration(field).filter(|d| !d.is_zero()).or_else(|| {
+        request
+            .metadata()
+            .get(KEEPALIVE_METADATA)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+    });
+    crate::util::keepalive(asked)
+}
+
+fn process_exited() -> Status {
+    status(
+        Code::FailedPrecondition,
+        ErrorReason::Unspecified,
+        "process has exited",
+    )
+}
+
+/// Runs a write to the input of `entry`, but not past the end of the process:
+/// something it started can hold the pipe open without ever reading it.
+async fn until_exit(
+    entry: &ProcessEntry,
+    write: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<(), Status> {
+    tokio::select! {
+        biased;
+        written = write => written.map_err(|e| {
+            status(
+                Code::FailedPrecondition,
+                ErrorReason::DeliveryFailed,
+                format!("write: {e}"),
+            )
+        }),
+        _ = entry.ended() => Err(process_exited()),
+    }
 }
 
 /// Writes one input chunk, enforcing sequence rules.
@@ -1231,30 +1422,45 @@ async fn apply_input(
             _ => {}
         }
     }
-    let Some(writer) = state.writer.as_mut() else {
+    if !entry.running() {
+        return Err(process_exited());
+    }
+    let InputState {
+        writer,
+        sequences,
+        partial,
+    } = &mut *state;
+    let Some(writer) = writer.as_mut() else {
         return Err(status(
             Code::FailedPrecondition,
             ErrorReason::Unspecified,
-            if entry.running() {
-                "stdin is closed or was not requested (set StartProcessRequest.stdin)"
-            } else {
-                "process has exited"
-            },
+            "stdin is closed or was not requested (set StartProcessRequest.stdin)",
         ));
     };
-    writer
-        .write_all(bytes)
-        .await
-        .and(writer.flush().await)
-        .map_err(|e| {
-            status(
-                Code::FailedPrecondition,
-                ErrorReason::DeliveryFailed,
-                format!("write: {e}"),
-            )
-        })?;
+    let written = partial
+        .take()
+        .filter(|p| sequence != 0 && p.sequence == sequence && p.writer_id == writer_id)
+        .map_or(0, |p| p.written.min(bytes.len()));
+    // Kept up to date as the bytes go out: this request can be cancelled at
+    // any wait.
+    let progress = partial.insert(PartialInput {
+        writer_id: writer_id.to_owned(),
+        sequence,
+        written,
+    });
+    until_exit(entry, async {
+        while progress.written < bytes.len() {
+            match writer.write(&bytes[progress.written..]).await? {
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                n => progress.written += n,
+            }
+        }
+        writer.flush().await
+    })
+    .await?;
+    *partial = None;
     if sequence != 0 {
-        state.sequences.insert(writer_id.to_owned(), sequence);
+        sequences.insert(writer_id.to_owned(), sequence);
     }
     Ok(SendInputResponse {
         applied_sequence: sequence,
@@ -1312,45 +1518,56 @@ impl ProcessService for ProcessServiceImpl {
         let keepalive = keepalive_interval(request.get_ref().keepalive_interval.as_ref(), &request);
         let body = request.into_inner();
         let wrap = |event| StartProcessResponse { event: Some(event) };
-        match self.manager.start(&body)? {
-            Started::New(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry,
-                0,
-                keepalive,
-                body.kill_on_disconnect,
-                false,
-                wrap,
-            )))),
-            // A retry of a known request: replay everything retained from
-            // the start, never run it again. A retry never kills the
-            // original on disconnect.
-            Started::Attached(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry, 0, keepalive, false, true, wrap,
-            )))),
-            Started::Replay(record) => {
-                let events: Vec<_> = replay_events(record)
-                    .into_iter()
-                    .map(|e| Ok(wrap(e)))
-                    .collect();
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
-            }
-            Started::Failed(end) => {
-                let events = vec![
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::Start(ProcessStart {
-                            tag: body.tag.clone(),
-                            started_at: end.ended_at,
-                            request_id: body.request_id.clone(),
-                            ..Default::default()
+        let (kill_on_disconnect, tag, request_id) = (
+            body.kill_on_disconnect,
+            body.tag.clone(),
+            body.request_id.clone(),
+        );
+        // Subscribed where it starts: a caller that is gone by then has
+        // disconnected, which may have to end the process.
+        let events = move |started| -> Self::StartProcessStream {
+            match started {
+                Started::New(entry) => Box::pin(subscribe(
+                    entry,
+                    0,
+                    keepalive,
+                    kill_on_disconnect,
+                    false,
+                    wrap,
+                )),
+                // A retry of a known request: replay everything retained from
+                // the start, never run it again. A retry never kills the
+                // original on disconnect.
+                Started::Attached(entry) => {
+                    Box::pin(subscribe(entry, 0, keepalive, false, true, wrap))
+                }
+                Started::Replay(record) => {
+                    let events: Vec<_> = replay_events(record)
+                        .into_iter()
+                        .map(|e| Ok(wrap(e)))
+                        .collect();
+                    Box::pin(tokio_stream::iter(events))
+                }
+                Started::Failed(end) => {
+                    let events = vec![
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::Start(ProcessStart {
+                                tag,
+                                started_at: end.ended_at,
+                                request_id,
+                                ..Default::default()
+                            })),
                         })),
-                    })),
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::End(end)),
-                    })),
-                ];
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::End(end)),
+                        })),
+                    ];
+                    Box::pin(tokio_stream::iter(events))
+                }
             }
-        }
+        };
+        let stream = self.manager.start_off_worker(body, events).await?;
+        Ok(Response::new(stream))
     }
 
     async fn connect_process(
@@ -1458,10 +1675,7 @@ impl ProcessService for ProcessServiceImpl {
                 // VEOF (Ctrl-D) at the start of a line ends input in canonical
                 // mode; Windows consoles take Ctrl-Z then Enter.
                 let eof: &[u8] = if cfg!(windows) { b"\x1a\r" } else { b"\x04" };
-                writer
-                    .write_all(eof)
-                    .await
-                    .map_err(|e| crate::error::internal(format!("write EOF: {e}")))?;
+                until_exit(&entry, writer.write_all(eof)).await?;
             }
         } else if let Some(mut writer) = state.writer.take() {
             let _ = writer.shutdown().await;
@@ -1475,20 +1689,22 @@ impl ProcessService for ProcessServiceImpl {
     ) -> Result<Response<ResizePtyResponse>, Status> {
         let body = request.into_inner();
         let entry = self.manager.select(body.process.as_ref())?;
-        let Some(master) = &entry.pty else {
+        if entry.pty.is_none() {
             return Err(status(
                 Code::FailedPrecondition,
                 ErrorReason::Unspecified,
                 "process does not run under a PTY",
             ));
-        };
+        }
         let size = body
             .size
             .ok_or_else(|| crate::error::invalid("size is required"))?;
         if size.cols == 0 || size.rows == 0 {
             return Err(crate::error::invalid("cols and rows must be at least 1"));
         }
-        master
+        entry
+            .pty_master()
+            .ok_or_else(process_exited)?
             .resize(
                 size.cols.min(u16::MAX as u32) as u16,
                 size.rows.min(u16::MAX as u32) as u16,
@@ -1519,7 +1735,10 @@ impl ProcessService for ProcessServiceImpl {
         request: Request<AdvanceEpochRequest>,
     ) -> Result<Response<AdvanceEpochResponse>, Status> {
         let body = request.into_inner();
-        let killed = self.manager.fence(body.epoch)?;
+        let manager = self.manager.clone();
+        let killed = tokio::task::spawn_blocking(move || manager.fence(body.epoch))
+            .await
+            .map_err(|e| crate::error::internal(format!("epoch change: {e}")))??;
         Ok(Response::new(AdvanceEpochResponse {
             epoch: self.manager.epoch()?,
             killed,
@@ -1580,6 +1799,33 @@ impl ProcessService for ProcessServiceImpl {
             data,
             truncated,
         }))
+    }
+}
+
+/// A process group whose leader ends on SIGTERM and whose member does not.
+#[cfg(all(test, unix))]
+mod testing {
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// A script whose background member ignores SIGTERM and adds a byte to
+    /// `beat` ten times a second (for a minute at most).
+    pub fn stubborn(beat: &Path) -> String {
+        format!(
+            "(trap '' TERM; i=0; while [ $i -lt 600 ]; do printf x >> \"{}\"; \
+             sleep 0.1; i=$((i+1)); done) & wait",
+            beat.display()
+        )
+    }
+
+    pub fn beats(beat: &Path) -> u64 {
+        std::fs::metadata(beat).map_or(0, |m| m.len())
+    }
+
+    pub async fn assert_silent(beat: &Path) {
+        let before = beats(beat);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(beats(beat), before, "a member of the group still runs");
     }
 }
 
@@ -1646,6 +1892,32 @@ mod tests {
         assert!(entries.iter().any(|e| e.tag == "new-0"));
         assert!(!entries.iter().any(|e| e.tag == "old-0"));
         assert!(entries.iter().any(|e| e.tag == "old-299"));
+    }
+
+    /// The leader dies of SIGTERM and leaves a member that ignores it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_ends_group_members_that_ignore_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("beat");
+        let manager = manager();
+        let started = manager.start(&StartProcessRequest {
+            config: Some(ProcessConfig {
+                command: "sh".into(),
+                args: vec!["-c".into(), testing::stubborn(&beat)],
+                timeout: Some(crate::util::proto_duration(Duration::from_secs(1))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let Ok(Started::New(entry)) = started else {
+            panic!("did not start");
+        };
+        let end = entry.ended().await;
+        assert!(end.timed_out);
+        assert!(testing::beats(&beat) > 0, "the member never ran");
+        tokio::time::sleep(KILL_GRACE + Duration::from_secs(1)).await;
+        testing::assert_silent(&beat).await;
     }
 
     #[tokio::test]
@@ -1750,6 +2022,101 @@ mod tests {
             Started::Replay(record) => record,
             _ => panic!("expected a ledger replay"),
         }
+    }
+
+    /// Whether this process holds the master of the terminal `slave`.
+    #[cfg(unix)]
+    fn holds_master_of(slave: &str) -> bool {
+        extern "C" {
+            fn ptsname_r(fd: libc::c_int, buf: *mut libc::c_char, len: usize) -> libc::c_int;
+        }
+        (0..4096).any(|fd| {
+            let mut name = [0u8; 128];
+            // SAFETY: a buffer of the given length; a descriptor that is
+            // closed or not a master is an error.
+            let rc = unsafe { ptsname_r(fd, name.as_mut_ptr().cast(), name.len()) };
+            let len = name.iter().position(|b| *b == 0).unwrap_or(0);
+            rc == 0 && &name[..len] == slave.as_bytes()
+        })
+    }
+
+    /// Ended processes stay listed; their terminals must not stay open, or
+    /// enough short commands use up every terminal and descriptor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_process_lets_go_of_its_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        // The line end is printf's: not every `tty` ends its line (uutils
+        // 0.10, the one in Ubuntu 26.04, does not).
+        let line = r#"printf '%s\n' "$(tty)"; read line"#;
+        let mut request = sh(dir.path(), line, "", 0);
+        request.pty = Some(cua_proto::env::v1::PtyConfig::default());
+        let entry = new_entry(manager.start(&request).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let slave = loop {
+            let read = entry.output.read_from(0, 1024);
+            let text: Vec<u8> = read.chunks.iter().flat_map(|c| c.data.to_vec()).collect();
+            let text = String::from_utf8(text).unwrap();
+            if let Some((name, _)) = text.split_once("\r\n") {
+                break name.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line with the terminal's name: output {text:?}, end {:?}",
+                entry.end_event()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            holds_master_of(&slave),
+            "{slave} is not found while it runs"
+        );
+
+        let input = cua_proto::env::v1::ProcessInput {
+            input: Some(Input::Pty(b"\n".to_vec())),
+        };
+        apply_input(&entry, Some(&input), 0, "").await.unwrap();
+        exited(&entry).await;
+        while holds_master_of(&slave) {
+            assert!(Instant::now() < deadline, "{slave} is still open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let listed = manager.list(true, "");
+        assert!(listed.iter().any(|p| p.pid == entry.pid() && p.pty));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_working_directory_out_of_reach_is_not_called_missing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root reaches everything.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        let cwd = locked.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let manager = manager_in(dir.path());
+        let error = |cwd: &std::path::Path| match manager.start(&sh(cwd, "true", "", 0)) {
+            Ok(Started::Failed(end)) => end.error,
+            _ => panic!("it started"),
+        };
+        mode(0o000);
+        let out_of_reach = error(&cwd);
+        mode(0o700);
+        assert!(
+            out_of_reach.contains("ermission denied") && !out_of_reach.contains("does not exist"),
+            "{out_of_reach}"
+        );
+        assert!(error(&locked.join("none")).contains("does not exist"));
+        let file = locked.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(error(&file).contains("is not a directory"));
     }
 
     #[cfg(unix)]
@@ -1877,5 +2244,269 @@ mod tests {
         assert_eq!(manager_in(dir.path()).epoch().unwrap(), 5);
         unfenced.send_signal(Signal::Kill, true).unwrap();
         exited(&unfenced).await;
+    }
+
+    fn shell(script: &str) -> StartProcessRequest {
+        StartProcessRequest {
+            config: Some(ProcessConfig {
+                command: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                ..Default::default()
+            }),
+            stdin: true,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn started(manager: &Arc<ProcessManager>, script: &str) -> Arc<ProcessEntry> {
+        match manager.start(&shell(script)).unwrap() {
+            Started::New(entry) => entry,
+            _ => panic!("not started"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn stdin(bytes: Vec<u8>) -> cua_proto::env::v1::ProcessInput {
+        cua_proto::env::v1::ProcessInput {
+            input: Some(Input::Stdin(bytes)),
+        }
+    }
+
+    /// What a process started may hold its input open and never read it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stuck_write_does_not_hide_the_end() {
+        let manager = manager();
+        let entry = started(
+            &manager,
+            "exec 3<&0; sleep 15 <&3 >/dev/null 2>&1 & sleep 1; exit 7",
+        );
+        let input = stdin(vec![b'x'; 1024 * 1024]);
+        let ended = async { tokio::join!(apply_input(&entry, Some(&input), 0, ""), entry.ended()) };
+        let (written, end) = tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the end was never reported");
+        assert_eq!(written.unwrap_err().code(), Code::FailedPrecondition);
+        assert_eq!(end.exit_code, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sequenced_input_cut_off_halfway_is_not_repeated() {
+        let manager = manager();
+        let entry = started(&manager, "sleep 1; cksum");
+        let bytes: Vec<u8> = (0..400_000u32).flat_map(u32::to_le_bytes).collect();
+        let input = stdin(bytes[..1_000_000].to_vec());
+        // The pipe is full long before the end: the request is cancelled.
+        let first = apply_input(&entry, Some(&input), 1, "w");
+        let first = tokio::time::timeout(Duration::from_millis(300), first).await;
+        assert!(first.is_err());
+        let retried = apply_input(&entry, Some(&input), 1, "w").await.unwrap();
+        assert!(!retried.duplicate);
+        drop(entry.input.lock().await.writer.take());
+        entry.ended().await;
+        let output = entry.output.read_from(0, 1024);
+        let output = String::from_utf8_lossy(&output.chunks[0].data).into_owned();
+        assert_eq!(output.split_whitespace().nth(1), Some("1000000"));
+    }
+
+    #[tokio::test]
+    async fn an_endless_keepalive_does_not_end_the_stream() {
+        use futures_util::StreamExt as _;
+        let service = ProcessServiceImpl::new(manager());
+        let mut request = shell("sleep 1; exit 3");
+        request.keepalive_interval = Some(cua_proto::wkt::Duration {
+            seconds: i64::MAX,
+            nanos: 0,
+        });
+        let events = service.start_process(Request::new(request)).await.unwrap();
+        let events: Vec<_> = events.into_inner().collect().await;
+        let last = events.into_iter().last().unwrap().unwrap();
+        let Some(Event::End(end)) = last.event.unwrap().event else {
+            panic!("no end");
+        };
+        assert_eq!(end.exit_code, Some(3));
+    }
+
+    /// A command can leave something running that never stops writing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn output_of_what_was_left_behind_does_not_hide_the_end() {
+        use futures_util::StreamExt as _;
+        let service = ProcessServiceImpl::new(manager());
+        let request = shell("yes & left=$!; (sleep 12; kill $left) & exit 3");
+        let events = service.start_process(Request::new(request)).await.unwrap();
+        let end = events.into_inner().filter_map(|event| async move {
+            // Slower than the writer, as a client over a network is.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            match event.unwrap().event.unwrap().event {
+                Some(Event::End(end)) => Some(end),
+                _ => None,
+            }
+        });
+        let mut end = std::pin::pin!(end);
+        let end = tokio::time::timeout(Duration::from_secs(8), end.next())
+            .await
+            .expect("the end was never sent");
+        assert_eq!(end.unwrap().exit_code, Some(3));
+    }
+
+    /// The pid is free for others as soon as the process is reaped, which is
+    /// before its output has drained and its end is recorded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reaped_process_is_not_signalled() {
+        let manager = manager();
+        let entry = started(&manager, "sleep 30 & exit 0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(entry.pid as i32, 0) } == 0 {
+            assert!(Instant::now() < deadline, "never reaped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entry.running(), "its output still drains");
+        let refused = entry.send_signal(Signal::Term, false).unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        // What it left in its group can still be stopped.
+        entry.send_signal(Signal::Kill, true).unwrap();
+        assert_eq!(entry.ended().await.exit_code, Some(0));
+    }
+
+    /// A command that ended in time did not time out, and what it left
+    /// running is not stopped, when its limit passes while its output drains.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_limit_that_passes_after_the_exit_is_not_a_timeout() {
+        // What is left running ends once it cannot write here.
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("beat");
+        let manager = manager();
+        let mut request = shell(&format!(
+            "(i=0; while [ $i -lt 100 ]; do printf x >> \"{}\" || exit; \
+             sleep 0.1; i=$((i+1)); done) & exit 0",
+            beat.display()
+        ));
+        request.config.as_mut().unwrap().timeout =
+            Some(crate::util::proto_duration(Duration::from_secs(1)));
+        let Started::New(entry) = manager.start(&request).unwrap() else {
+            panic!("not started");
+        };
+        let end = entry.ended().await;
+        let before = testing::beats(&beat);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = testing::beats(&beat);
+        assert_eq!((end.exit_code, end.timed_out), (Some(0), false));
+        assert!(after > before, "what it left running was stopped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_overtaken_by_a_newer_epoch_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        manager.fence(1).unwrap();
+        let starting = {
+            let entries = manager.entries.lock().unwrap();
+            let advancing = &manager;
+            let (manager, request) = (manager.clone(), sh(dir.path(), "true", "", 1));
+            let starting = tokio::task::spawn_blocking(move || manager.start(&request).map(|_| ()));
+            // It has passed `fence` and waits for the registry when the epoch
+            // advances.
+            std::thread::sleep(Duration::from_millis(500));
+            advancing
+                .with_ledger(|ledger| ledger.advance(2))
+                .unwrap()
+                .unwrap();
+            drop(entries);
+            starting
+        };
+        let refused = starting.await.unwrap().unwrap_err();
+        let info = crate::error::error_info(&refused).unwrap();
+        assert_eq!(info.reason, ErrorReason::StaleEpoch as i32);
+    }
+
+    /// A working directory on the Cua Volume answers only once this runtime
+    /// has served it, so a start must not hold the runtime's worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let service = ProcessServiceImpl::new(manager_in(dir.path()));
+        let ran = runs_while_arming(dir.path());
+        let request = Request::new(sh(dir.path(), "true", "", 0));
+        assert!(service.start_process(request).await.is_ok());
+        ran.await.unwrap();
+    }
+
+    /// Nor may it hold the registry, which every other process call takes on
+    /// a worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_calls_are_answered_while_a_process_starts() {
+        use crate::filesystem::offworker::testing::works_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        let answered = {
+            let manager = manager.clone();
+            works_while_arming(dir.path(), move || {
+                assert!(manager.list(true, "").is_empty(), "not started yet");
+            })
+        };
+        let starting = {
+            let request = sh(dir.path(), "true", "", 0);
+            tokio::task::spawn_blocking(move || manager.start(&request).map(new_entry))
+        };
+        starting.await.unwrap().unwrap();
+        answered.await.unwrap();
+    }
+
+    /// The supervisor of a service starts its process on the same runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_service_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let services =
+            services::ServiceManager::start(manager_in(dir.path()), &dir.path().join("data"));
+        let ran = runs_while_arming(&cwd);
+        let spec = cua_proto::env::v1::ServiceSpec {
+            name: "web".into(),
+            config: sh(&cwd, "sleep 30", "", 0).config,
+            ..Default::default()
+        };
+        services.put(spec).await.unwrap();
+        ran.await.unwrap();
+        services.delete("web").await.unwrap();
+    }
+
+    #[test]
+    fn no_secret_is_inherited_in_any_spelling() {
+        let mut vars = vec![("KEPT".into(), "value".into())];
+        for prefix in ["CUA_ENV", "CUA_SPACESD", "CUA_GUESTD"] {
+            for secret in ["TOKEN", "LOGIN_KEYCHAIN_PW"] {
+                vars.push((format!("{prefix}_{secret}").into(), "secret".into()));
+            }
+        }
+        vars.push(("CUA_RELAY_TOKEN".into(), "secret".into()));
+        let env = inherited_env(vars.into_iter());
+        assert_eq!(env, BTreeMap::from([("KEPT".into(), "value".into())]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_text_is_not_inherited() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let odd = std::ffi::OsString::from_vec(vec![b'x', 0xff]);
+        let vars = [
+            ("KEPT".into(), "value".into()),
+            ("ODD".into(), odd.clone()),
+            (odd, "value".into()),
+        ];
+        let env = inherited_env(vars.into_iter());
+        assert_eq!(env, BTreeMap::from([("KEPT".into(), "value".into())]));
     }
 }

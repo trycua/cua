@@ -39,7 +39,7 @@ import {
   type ProviderWay,
 } from "@/bridge";
 import { connectedAppsState, setConnectedAppsState, useConnectedApps, useConnectedAppsState, type ConnectedApps } from "@/hooks/use-connected-apps";
-import { withSwitch } from "@/lib/connected-apps";
+import { failureText, removalFailure, withSwitch } from "@/lib/connected-apps";
 
 type Step = ConnectorsInput["busy"][number]["step"];
 
@@ -83,8 +83,8 @@ export const useProviderSheetOpen = () => useConnectState((s) => s.sheet !== nul
 export const useImporting = () => useConnectState((s) => s.importing);
 
 /** What a Connect that opened the import sheet is waiting for: it settles once the sheet is done with. */
-let pendingImport: ((outcome: "connected" | "sheet") => void) | null = null;
-const settleImport = (outcome: "connected" | "sheet") => {
+let pendingImport: ((outcome: ConnectOutcome) => void) | null = null;
+const settleImport = (outcome: ConnectOutcome) => {
   const done = pendingImport;
   pendingImport = null;
   done?.(outcome);
@@ -101,11 +101,17 @@ export const useSheetWay = () => useConnectState((s) => s.sheet?.way ?? null);
 
 /** The device-code sign-in waiting now (its code and page), for its sheet. */
 export const useDeviceSignIn = () => useConnectState((s) => s.device);
-export const closeDeviceSignIn = () => set({ device: null });
+/** Leaves the device-code sign-in shown (closing its sheet): what waited on it goes on at once. */
+let leaveDevice: (() => void) | null = null;
+export const closeDeviceSignIn = () => {
+  set({ device: null });
+  leaveDevice?.();
+};
 
 /** Tests start clean. */
 export function resetConnectState(): void {
   pendingImport = null;
+  leaveDevice = null;
   set({ busy: [], failures: [], sheet: null, query: "", moreOpen: false, shellKeys: [], device: null, importing: null });
 }
 
@@ -114,7 +120,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** Why an app's last Connect failed, in the words it was told ("" when it did not). */
 export const connectFailureLine = (agent: string): string => useConnectState.getState().failures.find((f) => f.id === `app:${agent}`)?.line ?? "";
 
-/** How a connect ended: `connected`, waiting on the provider sheet (`sheet`), or `failed`. */
+/** How a connect ended: `connected`, waiting on the provider sheet or left there by the person (`sheet`), or `failed`. */
 export type ConnectOutcome = "connected" | "sheet" | "failed";
 
 export interface Connectors {
@@ -178,30 +184,46 @@ export function useConnectors(): Connectors {
 
   /** An app's device-code sign-in: the code shows in its sheet while the host waits for it to be entered. */
   const runDevice = useCallback(
-    async (app: string, provider: string): Promise<boolean> => {
-      if (!data) return false;
+    async (app: string, provider: string): Promise<ConnectOutcome> => {
+      if (!data) return "failed";
+      // One device sign-in is shown at a time: a new one leaves the last.
+      closeDeviceSignIn();
       const id = `provider:${provider}`;
       start(id, "signing-in");
       start(`app:${app}`, "signing-in");
+      let leave: (() => void) | null = null;
       try {
         const started = await data.call("agents.signInStart", { agent: app });
         set({ device: { app, provider, url: started.url, code: started.code } });
-        const r = await data.call("agents.signInWait", { id: started.id });
+        const left = new Promise<null>((resolve) => {
+          leave = leaveDevice = () => resolve(null);
+        });
+        const waiting = data.call("agents.signInWait", { id: started.id });
+        const r = await Promise.race([waiting, left]);
+        if (!r) {
+          // The person closed the sheet. Approved after all, the sign-in still shows.
+          void waiting.then((late) => (late.imported ? reload() : undefined)).catch(() => undefined);
+          return "sheet";
+        }
         if (!r.imported) {
           const line = r.line ?? "The sign-in didn't finish. Try again.";
           fail(id, line);
           fail(`app:${app}`, line);
-          return false;
+          return "failed";
         }
         await reload();
-        return true;
+        return "connected";
       } catch (e) {
         // The app's row shows its own failure line; the provider sheet shows the provider's.
         fail(id, message(e));
         fail(`app:${app}`, message(e));
-        return false;
+        return "failed";
       } finally {
-        set({ device: null });
+        // Not another sign-in's sheet, shown since.
+        if (leave && leaveDevice === leave) {
+          leaveDevice = null;
+          set({ device: null });
+        }
         stop(id);
         stop(`app:${app}`);
       }
@@ -234,11 +256,16 @@ export function useConnectors(): Connectors {
         if (plan.device) {
           if (plan.tools) {
             start(id, "connecting");
-            await data.call("agents.connect", { agents: [agent], signIn: false });
+            const [result] = await data.call("agents.connect", { agents: [agent], signIn: false });
             await data.call("agents.setupDriver", { agents: [agent] }).catch(() => undefined);
             setConnectedAppsState(withSwitch(connectedAppsState(), agent, true));
+            if (result && !result.tools_ok) {
+              await reload();
+              fail(id, result.tools_line ?? "Couldn't add Cua to it.");
+              return "failed";
+            }
           }
-          return (await runDevice(agent, plan.tokenProvider ?? "openai")) ? "connected" : "failed";
+          return await runDevice(agent, plan.tokenProvider ?? "openai");
         }
         if (plan.tools) {
           start(id, "connecting");
@@ -290,6 +317,7 @@ export function useConnectors(): Connectors {
       if (result && plan?.tools && !result.tools_ok) {
         set({ importing: null });
         fail(id, result.tools_line ?? "Couldn't add Cua to it.");
+        settleImport("failed");
         return false;
       }
       if (!result?.sign_in?.imported) {
@@ -313,6 +341,8 @@ export function useConnectors(): Connectors {
       const open = useConnectState.getState().sheet;
       if (!data || !open?.provider || !sheet) return false;
       const id = `provider:${open.provider}`;
+      // Not a sheet opened since, while this one's was being saved.
+      const done = () => set((s) => (s.sheet === open ? { sheet: null } : s));
       try {
         if (way.id === "app-token" && way.app) {
           // Reads another app's sign-in: ask first (the import sheet), then read.
@@ -320,22 +350,22 @@ export function useConnectors(): Connectors {
           return true;
         } else if (way.id === "app-device" && way.app) {
           set({ sheet: null });
-          return await runDevice(way.app, open.provider);
+          return (await runDevice(way.app, open.provider)) === "connected";
         } else if (way.id === "shell" && way.env) {
           start(id, "connecting");
           await data.call("agentKeys.fromShell", { env: way.env, ...choices });
           await keys.refresh();
-          set({ sheet: null });
+          done();
         } else if (way.id === "token" && value?.trim()) {
           // A token from `claude setup-token`: the daemon saves it as the sign-in it is, not as a key.
           start(id, "connecting");
           await keys.save(open.provider, value.trim(), null);
-          set({ sheet: null });
+          done();
         } else if ((way.id === "key" && value?.trim()) || (way.id === "endpoint" && (value?.trim() || way.secret === "optional"))) {
           // Saving never waits on the provider: the check runs later, in the background.
           start(id, "connecting");
           await keys.save(open.provider, (value ?? "").trim(), null, choices);
-          set({ sheet: null });
+          done();
         } else {
           return false;
         }
@@ -380,6 +410,8 @@ export function useConnectors(): Connectors {
     [keys],
   );
 
+  const nameOf = useCallback((agent: string) => apps.rows?.find((r) => r.agent === agent)?.name ?? agent, [apps.rows]);
+
   const setToggle = useCallback(
     async (agent: string, which: "skills" | "mcp" | "auto", on: boolean) => {
       if (which === "auto") {
@@ -392,16 +424,23 @@ export function useConnectors(): Connectors {
       try {
         // Only that part: in, or out (the other stays as it is).
         const part = { skills: which === "skills", mcp: which === "mcp" };
-        if (on) await data.call("agents.connect", { agents: [agent], signIn: false, ...part });
-        else await data.call("agents.disconnect", { agents: [agent], signIn: false, ...part });
+        let line: string | null = null;
+        if (on) {
+          const [result] = await data.call("agents.connect", { agents: [agent], signIn: false, ...part });
+          const refused = result?.parts?.find((p) => p.part === which && p.status === "failed");
+          if (refused || result?.tools_ok === false) line = failureText(nameOf(agent), refused?.line ?? result?.tools_line ?? "");
+        } else {
+          line = removalFailure(nameOf(agent), await data.call("agents.disconnect", { agents: [agent], signIn: false, ...part }));
+        }
         await reload();
+        if (line) fail(id, line);
       } catch (e) {
         fail(id, message(e));
       } finally {
         stop(id);
       }
     },
-    [data, reload],
+    [data, nameOf, reload],
   );
 
   const removeFromApp = useCallback(
@@ -410,16 +449,18 @@ export function useConnectors(): Connectors {
       const id = `app:${agent}`;
       start(id, "connecting");
       try {
-        await data.call("agents.disconnect", { agents: [agent], signIn: false });
+        const result = await data.call("agents.disconnect", { agents: [agent], signIn: false });
         setConnectedAppsState(withSwitch(connectedAppsState(), agent, false));
         await reload();
+        const line = removalFailure(nameOf(agent), result);
+        if (line) fail(id, line);
       } catch (e) {
         fail(id, message(e));
       } finally {
         stop(id);
       }
     },
-    [data, reload],
+    [data, nameOf, reload],
   );
 
   return {

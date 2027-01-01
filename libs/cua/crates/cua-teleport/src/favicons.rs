@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::TeleportError;
+use crate::cookies::host_key_in_site;
 
 /// Largest icon kept (bytes).
 pub const MAX_ICON_BYTES: usize = 16 * 1024;
@@ -32,36 +33,6 @@ pub fn favicons_db(profile_dir: &Path) -> PathBuf {
     profile_dir.join("Favicons")
 }
 
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn private_copy(src: &Path) -> Result<(TempDir, PathBuf), TeleportError> {
-    let dir = std::env::temp_dir().join(format!("cua-favicons-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir)
-        .map_err(|e| TeleportError::Provider(format!("temp dir for Favicons: {e}")))?;
-    let guard = TempDir(dir.clone());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let dst = dir.join("Favicons");
-    crate::plain_copy::copy_named("Favicons", src, &dst)?;
-    // Recent commits live in the sidecars of a WAL or journal database.
-    for ext in ["-wal", "-shm", "-journal"] {
-        let mut from = src.as_os_str().to_owned();
-        from.push(ext);
-        let mut to = dst.as_os_str().to_owned();
-        to.push(ext);
-        let _ = crate::plain_copy::copy_data_only(Path::new(&from), Path::new(&to));
-    }
-    Ok((guard, dst))
-}
-
 fn is_png(b: &[u8]) -> bool {
     b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
 }
@@ -76,16 +47,17 @@ pub fn read_favicons(db: &Path, sites: &[String]) -> Result<Vec<Favicon>, Telepo
             db.display()
         )));
     }
-    let (_guard, copy) = private_copy(db)?;
+    let copy = crate::plain_copy::PrivateCopy::of("Favicons", db)?;
     let run = || -> rusqlite::Result<Vec<Favicon>> {
         let conn = rusqlite::Connection::open_with_flags(
-            &copy,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            copy.path(),
+            // Writable: SQLite must be able to roll back a copied journal.
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         let mut stmt = conn.prepare(
-            "SELECT b.image_data FROM icon_mapping m \
+            "SELECT m.page_url, b.image_data FROM icon_mapping m \
              JOIN favicon_bitmaps b ON b.icon_id = m.icon_id \
-             WHERE m.page_url LIKE ?1 ESCAPE '\\' OR m.page_url LIKE ?2 ESCAPE '\\' \
+             WHERE m.page_url LIKE ?1 ESCAPE '\\' \
              ORDER BY ABS(b.width - 32) ASC, b.last_updated DESC",
         )?;
         let mut out = Vec::new();
@@ -94,11 +66,12 @@ pub fn read_favicons(db: &Path, sites: &[String]) -> Result<Vec<Favicon>, Telepo
                 .replace('\\', "\\\\")
                 .replace('%', "\\%")
                 .replace('_', "\\_");
-            let exact = format!("%://{esc}/%");
-            let sub = format!("%.{esc}/%");
-            let rows = stmt.query_map([exact, sub], |r| r.get::<_, Option<Vec<u8>>>(0))?;
-            for row in rows {
-                if let Some(png) = row?
+            let mut rows = stmt.query([format!("%{esc}%")])?;
+            while let Some(row) = rows.next()? {
+                // The site may also stand in the path of someone else's page.
+                let page: String = row.get(0)?;
+                if host_key_in_site(&page, site)
+                    && let Some(png) = row.get::<_, Option<Vec<u8>>>(1)?
                     && is_png(&png)
                     && png.len() <= MAX_ICON_BYTES
                 {
@@ -194,6 +167,28 @@ mod tests {
         // A look-alike never matches, and the live file is untouched.
         assert!(!out.iter().any(|f| f.png == png(9)));
         assert_eq!(std::fs::metadata(&db).unwrap().modified().unwrap(), before);
+    }
+
+    /// Another page that only mentions the site never lends it its icon.
+    #[test]
+    fn an_icon_comes_from_the_sites_own_host() {
+        let d = tempfile::tempdir().unwrap();
+        let db = favicons_db(d.path());
+        write_favicons_db_for_tests(
+            &db,
+            &[
+                ("https://evil.test/?u=https://github.com/", 32, &png(9)),
+                ("https://evil.test/x.github.com/", 32, &png(9)),
+                ("https://github.com/", 16, &png(1)),
+                ("https://alice.github.io/", 32, &png(9)),
+                ("http://localhost:3000/", 32, &png(2)),
+            ],
+        )
+        .unwrap();
+        let sites = ["github.com", "github.io", "localhost"].map(String::from);
+        let out = read_favicons(&db, &sites).unwrap();
+        let got: Vec<_> = out.iter().map(|f| (f.site.as_str(), &f.png)).collect();
+        assert_eq!(got, [("github.com", &png(1)), ("localhost", &png(2))]);
     }
 
     #[test]

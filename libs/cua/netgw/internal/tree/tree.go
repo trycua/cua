@@ -35,6 +35,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/trycua/cua/libs/cua/netgw/internal/serve"
 )
 
 // Range holds every VM's tree address.
@@ -105,10 +107,18 @@ func normalName(name string) string {
 // Peers holds the peers file in force and reloads it when it changes. No
 // file (yet) means no peers and no ingress: nothing is carried.
 type Peers struct {
-	path    string
-	current atomic.Pointer[File]
-	mu      sync.Mutex
-	last    []byte
+	path     string
+	current  atomic.Pointer[File]
+	mu       sync.Mutex
+	last     []byte
+	onChange []func()
+}
+
+// OnChange registers fn, called after every reload that changed the peers.
+func (p *Peers) OnChange(fn func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onChange = append(p.onChange, fn)
 }
 
 // Open reads path (missing is fine: no peers until it appears).
@@ -140,32 +150,38 @@ func mustJSON(f *File) []byte {
 // Reload reads the file again; a file that doesn't parse keeps the old one.
 // A missing file means no peers.
 func (p *Peers) Reload() (bool, error) {
-	if p.path == "" {
-		return false, nil
+	fns, err := p.reload()
+	for _, fn := range fns {
+		fn()
 	}
+	return fns != nil, err
+}
+
+// reload returns what to call when the peers changed (nil: they did not).
+func (p *Peers) reload() ([]func(), error) {
+	if p.path == "" {
+		return nil, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	data, err := os.ReadFile(p.path)
 	if errors.Is(err, os.ErrNotExist) {
 		data = nil
 	} else if err != nil {
-		return false, err
+		return nil, err
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.last != nil && bytes.Equal(data, p.last) {
-		return false, nil
+		return nil, nil
 	}
-	if data == nil {
-		p.last = []byte{}
-		p.current.Store(&File{peers: map[netip.Addr]string{}, names: map[string]netip.Addr{}})
-		return true, nil
+	f := &File{peers: map[netip.Addr]string{}, names: map[string]netip.Addr{}}
+	if data != nil {
+		if f, err = parse(data); err != nil {
+			return nil, err
+		}
 	}
-	f, err := parse(data)
-	if err != nil {
-		return false, err
-	}
-	p.last = data
+	p.last = append([]byte{}, data...)
 	p.current.Store(f)
-	return true, nil
+	return append([]func(){}, p.onChange...), nil
 }
 
 // Watch reloads every interval until stop closes.
@@ -209,8 +225,22 @@ func (p *Peers) Socket(addr netip.Addr) (string, bool) {
 	return s, ok
 }
 
+// refusal is why this VM takes no connection from member addr now ("": it
+// does). Only a running member of its tree may connect, and only while the
+// VM's own settings reach its tree.
+func (p *Peers) refusal(addr netip.Addr) string {
+	f := p.current.Load()
+	if !f.Ingress {
+		return "this Space takes no connections from its tree"
+	}
+	if _, ok := f.peers[addr.Unmap()]; !ok {
+		return "not a member of this tree"
+	}
+	return ""
+}
+
 // Dial opens member sock's ingress and asks for port, as from. It returns
-// once the member's guest accepted.
+// once the member's guest accepted, or when ctx ends.
 func Dial(ctx context.Context, sock string, from netip.Addr, port uint16) (net.Conn, error) {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", sock)
@@ -220,6 +250,9 @@ func Dial(ctx context.Context, sock string, from netip.Addr, port uint16) (net.C
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(dl)
 	}
+	// Cancelling ctx ends the exchange below, not only the dial.
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
 	if _, err := fmt.Fprintf(c, "CUATREE 1 %s %d\n", from, port); err != nil {
 		c.Close()
 		return nil, err
@@ -232,6 +265,10 @@ func Dial(ctx context.Context, sock string, from netip.Addr, port uint16) (net.C
 	if line != "OK" {
 		c.Close()
 		return nil, fmt.Errorf("tree member refused: %s", strings.TrimPrefix(line, "NO "))
+	}
+	if !stop() {
+		c.Close()
+		return nil, ctx.Err()
 	}
 	_ = c.SetDeadline(time.Time{})
 	return c, nil
@@ -258,15 +295,28 @@ func readLine(r io.Reader) (string, error) {
 // stack, the relay through the namespace or a published port).
 type GuestDialer func(ctx context.Context, port uint16) (net.Conn, error)
 
-// Serve answers member connections on ln until it closes.
+// Serve answers member connections on ln until it closes. A change of the
+// peers file ends the open ones of a member that left the tree, and all of
+// them once this VM takes none.
 func Serve(ln net.Listener, peers *Peers, dial GuestDialer, timeout time.Duration) {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
+	links := NewLinks(MaxLinks, maxLinksPerMember)
+	peers.OnChange(func() {
+		links.EndUnless(func(m netip.Addr) bool { return peers.refusal(m) == "" })
+	})
+	// The connections that have yet to say who they are count too.
+	slots := make(chan struct{}, MaxLinks)
+	serve.Accept(ln, func(c net.Conn) {
+		select {
+		case slots <- struct{}{}:
+		default:
+			c.Close()
 			return
 		}
-		go serveOne(c, peers, dial, timeout)
-	}
+		go func() {
+			defer func() { <-slots }()
+			serveOne(c, peers, links, dial, timeout)
+		}()
+	})
 }
 
 // ParseRequest reads "CUATREE 1 <from> <port>".
@@ -286,72 +336,47 @@ func ParseRequest(line string) (netip.Addr, uint16, error) {
 	return from, uint16(port), nil
 }
 
-func serveOne(c net.Conn, peers *Peers, dial GuestDialer, timeout time.Duration) {
+func serveOne(c net.Conn, peers *Peers, links *Links, dial GuestDialer, timeout time.Duration) {
+	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(timeout))
 	line, err := readLine(c)
 	if err != nil {
-		c.Close()
 		return
 	}
 	from, port, err := ParseRequest(line)
 	if err != nil {
 		fmt.Fprintf(c, "NO %v\n", err)
-		c.Close()
 		return
 	}
-	// Only a running member of this tree, and only while this VM's own
-	// settings reach its tree.
-	if !peers.Ingress() {
-		fmt.Fprintln(c, "NO this Space takes no connections from its tree")
-		c.Close()
+	link, ok := links.Add(from)
+	if !ok {
+		fmt.Fprintln(c, "NO too many connections")
 		return
 	}
-	if _, ok := peers.Socket(from); !ok {
-		fmt.Fprintln(c, "NO not a member of this tree")
-		c.Close()
+	defer link.End()
+	if why := peers.refusal(from); why != "" {
+		fmt.Fprintf(c, "NO %s\n", why)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if !link.Attach(c) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(link.Ctx, timeout)
 	guest, err := dial(ctx, port)
 	cancel()
 	if err != nil {
 		fmt.Fprintf(c, "NO %v\n", err)
-		c.Close()
+		return
+	}
+	defer guest.Close()
+	if !link.Attach(guest) {
 		return
 	}
 	if _, err := fmt.Fprintln(c, "OK"); err != nil {
-		c.Close()
-		guest.Close()
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
 	Splice(c, guest)
-}
-
-// Splice copies both ways until either side ends, then closes both.
-func Splice(a, b net.Conn) {
-	var once sync.Once
-	closeBoth := func() {
-		once.Do(func() {
-			a.Close()
-			b.Close()
-		})
-	}
-	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			closeBoth()
-		}
-		done <- struct{}{}
-	}
-	go cp(a, b)
-	go cp(b, a)
-	<-done
-	<-done
-	closeBoth()
 }
 
 // Listen listens on the Unix socket at path (a stale one from an earlier

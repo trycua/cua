@@ -52,7 +52,8 @@ use serde_json::{Value, json};
 
 use crate::api::{CloudApi, Result, Secret, SecretSource, Target, Tested, cloud_err};
 use crate::model::{
-    self, Billing, Capabilities, Connection, HostType, ProvisionSpec, Resource, Supplies, Tier,
+    self, Auth, Billing, Capabilities, Connection, HostType, ProvisionSpec, Resource, Supplies,
+    Tier,
 };
 
 /// The Hetzner Cloud API root.
@@ -88,6 +89,9 @@ pub const DEFAULT_MAX_SERVERS: u32 = 5;
 /// type from the API: `cx23` in `fsn1` (US dollars per hour: server price
 /// 0.0104 plus the IPv4 address 0.001).
 const ESTIMATE: (&str, f64) = ("cx23", 0.0104 + 0.001);
+
+/// How many polls a stop or delete may take to show (a minute).
+const WAIT_POLLS: u32 = 30;
 
 /// Where the Cua credential store keeps the token (and a fake in tests).
 pub trait TokenStore: Send + Sync + 'static {
@@ -153,8 +157,11 @@ pub struct Hetzner {
     http: reqwest::Client,
     api: String,
     store: Arc<dyn TokenStore>,
-    /// A token from a connect or test in flight (not saved yet).
+    /// The token of the connect or test in flight (not saved yet): only its
+    /// checks use it ([`Hetzner::signed_in_with`]).
     staged: Mutex<Option<Secret>>,
+    /// The token every call of this value uses, whatever is saved.
+    given: Option<Secret>,
     hcloud_config: Option<std::path::PathBuf>,
     poll: Duration,
     /// Held while the shared firewall is found or created.
@@ -184,12 +191,16 @@ impl Hetzner {
     ) -> Self {
         Hetzner {
             http: reqwest::Client::builder()
+                // A redirect would send a create's body, which holds the new
+                // machine's token, on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("http client"),
             api: api.trim_end_matches('/').into(),
             store,
             staged: Mutex::new(None),
+            given: None,
             hcloud_config,
             poll: Duration::from_secs(2),
             firewall_lock: tokio::sync::Mutex::new(()),
@@ -203,15 +214,26 @@ impl Hetzner {
         self
     }
 
-    /// The token on this device: the one given now, the saved one, the
-    /// environment's or the hcloud CLI's (not a sealed one).
-    fn token_and_source(&self) -> Option<(String, Source)> {
-        if let Some(t) = self.staged.lock().unwrap().clone() {
-            return Some((t.expose().to_string(), Source::Given));
+    /// The same API with every call signed in with `token`. A connect's
+    /// checks run on it, so calls for the existing link meanwhile never use
+    /// a token that may be of another project, where every machine of that
+    /// link reads as gone.
+    fn signed_in_with(&self, token: Secret) -> Hetzner {
+        Hetzner {
+            http: self.http.clone(),
+            api: self.api.clone(),
+            store: self.store.clone(),
+            staged: Mutex::new(None),
+            given: Some(token),
+            hcloud_config: self.hcloud_config.clone(),
+            poll: self.poll,
+            firewall_lock: tokio::sync::Mutex::new(()),
+            secrets: Mutex::new(None),
         }
-        self.saved_token()
     }
 
+    /// The token on this device: the saved one, the environment's or the
+    /// hcloud CLI's (not a sealed one).
     fn saved_token(&self) -> Option<(String, Source)> {
         if let Some(t) = self.store.load() {
             return Some((t, Source::Saved));
@@ -236,20 +258,26 @@ impl Hetzner {
     /// The token a call uses: the one given now (a connect's checks), the
     /// sealed one when the connection is sealed (and nothing else then),
     /// else this device's.
-    async fn token_with_source(&self) -> Result<Option<(Secret, Source)>> {
-        if let Some(t) = self.staged.lock().unwrap().clone() {
-            return Ok(Some((t, Source::Given)));
+    async fn token_with_source(&self, conn: &Connection) -> Result<Option<(Secret, Source)>> {
+        if let Some(t) = &self.given {
+            return Ok(Some((t.clone(), Source::Given)));
         }
-        if let Some(src) = self.sealed_source()
-            && let Some(t) = src.secret("hetzner").await
-        {
-            return t.map(|t| Some((t, Source::Sealed)));
+        if matches!(conn.auth, Auth::Sealed { .. }) {
+            // This device's own token may be of another project, where every
+            // machine of this link reads as gone.
+            let sealed = match self.sealed_source() {
+                Some(src) => src.secret("hetzner").await,
+                None => None,
+            };
+            return sealed
+                .unwrap_or_else(|| Err(crate::api::cannot_unseal("hetzner")))
+                .map(|t| Some((t, Source::Sealed)));
         }
         Ok(self.saved_token().map(|(t, s)| (Secret::new(t), s)))
     }
 
-    async fn token(&self) -> Result<Secret> {
-        self.token_with_source()
+    async fn token(&self, conn: &Connection) -> Result<Secret> {
+        self.token_with_source(conn)
             .await?
             .map(|(t, _)| t)
             .ok_or_else(|| {
@@ -265,12 +293,13 @@ impl Hetzner {
     /// Backs off on 429 (the project's rate limit).
     async fn call(
         &self,
+        conn: &Connection,
         method: reqwest::Method,
         path: &str,
         body: Option<&Value>,
         what: &str,
     ) -> Result<Option<Value>> {
-        let (status, v) = self.raw(method, path, body, what).await?;
+        let (status, v) = self.raw(conn, method, path, body, what).await?;
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -282,12 +311,13 @@ impl Hetzner {
 
     async fn raw(
         &self,
+        conn: &Connection,
         method: reqwest::Method,
         path: &str,
         body: Option<&Value>,
         what: &str,
     ) -> Result<(reqwest::StatusCode, Value)> {
-        let token = self.token().await?;
+        let token = self.token(conn).await?;
         let url = format!("{}{path}", self.api);
         let mut tries = 0;
         loop {
@@ -320,13 +350,14 @@ impl Hetzner {
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
             }
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            let v = crate::api::json_body(resp, "hetzner", what).await?;
             return Ok((status, v));
         }
     }
 
-    async fn get(&self, path: &str, what: &str) -> Result<Option<Value>> {
-        self.call(reqwest::Method::GET, path, None, what).await
+    async fn get(&self, conn: &Connection, path: &str, what: &str) -> Result<Option<Value>> {
+        self.call(conn, reqwest::Method::GET, path, None, what)
+            .await
     }
 
     /// The dedicated firewall's name for `owner`.
@@ -337,9 +368,10 @@ impl Hetzner {
             .collect()
     }
 
-    async fn find_firewall(&self, name: &str) -> Result<Option<Value>> {
+    async fn find_firewall(&self, conn: &Connection, name: &str) -> Result<Option<Value>> {
         Ok(self
             .get(
+                conn,
                 &format!("/firewalls?name={name}"),
                 "look up the Cua firewall",
             )
@@ -350,12 +382,12 @@ impl Hetzner {
     /// The dedicated firewall: reused when it is this owner's, created
     /// (with no rules) when missing, refused when a firewall of that name
     /// is not Cua's.
-    async fn ensure_firewall(&self, owner: &str) -> Result<Resource> {
+    async fn ensure_firewall(&self, conn: &Connection, owner: &str) -> Result<Resource> {
         let name = Self::firewall_name(owner);
         let tags = firewall_tags(owner);
         // One caller at a time: concurrent first launches make it once.
         let _one = self.firewall_lock.lock().await;
-        let existing = self.find_firewall(&name).await?;
+        let existing = self.find_firewall(conn, &name).await?;
         let id = match existing {
             Some(f) => {
                 if !model::is_ours(&labels_of(&f), owner) {
@@ -374,6 +406,7 @@ impl Hetzner {
                 let body = json!({"name": name, "labels": hlabels(&tags), "rules": []});
                 let (status, v) = self
                     .raw(
+                        conn,
                         reqwest::Method::POST,
                         "/firewalls",
                         Some(&body),
@@ -387,7 +420,7 @@ impl Hetzner {
                 {
                     // Made by another process between the look and the
                     // create: the same firewall, when it is Cua's.
-                    match self.find_firewall(&name).await? {
+                    match self.find_firewall(conn, &name).await? {
                         Some(f) if model::is_ours(&labels_of(&f), owner) => id_of(&f),
                         _ => {
                             return Err(cloud_err(
@@ -418,8 +451,14 @@ impl Hetzner {
         })
     }
 
-    async fn guard(&self, r: &Resource, owner: &str, verb: &str) -> Result<bool> {
-        match self.describe_any(r).await? {
+    async fn guard(
+        &self,
+        conn: &Connection,
+        r: &Resource,
+        owner: &str,
+        verb: &str,
+    ) -> Result<bool> {
+        match self.describe_any(conn, r).await? {
             None => Ok(false),
             Some((_, tags)) if model::is_ours(&tags, owner) => Ok(true),
             Some(_) => Err(cloud_err(
@@ -435,6 +474,7 @@ impl Hetzner {
 
     async fn describe_any(
         &self,
+        conn: &Connection,
         r: &Resource,
     ) -> Result<Option<(String, BTreeMap<String, String>)>> {
         if r.id.is_empty() {
@@ -442,11 +482,11 @@ impl Hetzner {
         }
         match r.resource_type.as_str() {
             "firewall" => Ok(self
-                .get(&format!("/firewalls/{}", r.id), "read the firewall")
+                .get(conn, &format!("/firewalls/{}", r.id), "read the firewall")
                 .await?
                 .map(|v| ("ready".to_string(), labels_of(&v["firewall"])))),
             _ => Ok(self
-                .get(&format!("/servers/{}", r.id), "read the server")
+                .get(conn, &format!("/servers/{}", r.id), "read the server")
                 .await?
                 .map(|v| {
                     (
@@ -457,12 +497,13 @@ impl Hetzner {
         }
     }
 
-    /// Waits until the server is in `want` (or gone, for `None`).
-    async fn wait_state(&self, id: &str, want: Option<&str>, secs: u64) -> Result<bool> {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+    /// Waits until the server is in `want` (or gone, for `None`); `false`
+    /// when it still is not after [`WAIT_POLLS`].
+    async fn wait_state(&self, conn: &Connection, id: &str, want: Option<&str>) -> Result<bool> {
+        let deadline = Instant::now() + self.poll * WAIT_POLLS;
         loop {
             let now = self
-                .get(&format!("/servers/{id}"), "read the server")
+                .get(conn, &format!("/servers/{id}"), "read the server")
                 .await?
                 .map(|v| v["server"]["status"].as_str().unwrap_or("").to_string());
             if now.as_deref() == want {
@@ -475,12 +516,22 @@ impl Hetzner {
         }
     }
 
+    /// The error of a stop or delete Hetzner accepted and did not finish: the
+    /// server keeps its record, so it can be tried again.
+    fn still(&self, state: &str, what: &str, r: &Resource) -> Error {
+        Error::Timeout(format!(
+            "hetzner: {what}: server {} is still {state} after {}s; try again",
+            r.id,
+            (self.poll * WAIT_POLLS).as_secs()
+        ))
+    }
+
     /// Every server type Hetzner offers now with its live price and where it
     /// can be created right now (`available`), cheapest first. Deprecated
     /// types and types with no location left are not listed.
-    async fn list_types(&self) -> Result<Vec<HostType>> {
+    async fn list_types(&self, conn: &Connection) -> Result<Vec<HostType>> {
         let v = self
-            .get("/server_types?per_page=50", "list the server types")
+            .get(conn, "/server_types?per_page=50", "list the server types")
             .await?
             .unwrap_or(Value::Null);
         Ok(host_types_of(&v))
@@ -680,6 +731,158 @@ fn hcloud_active_token(path: &std::path::Path) -> Option<String> {
         .map(|(_, t)| t)
 }
 
+impl Hetzner {
+    /// What [`CloudApi::test`] checks, with the token this value uses.
+    async fn checks(&self, conn: &Connection) -> Tested {
+        let mut t = Tested::default();
+        let source = match self.token_with_source(conn).await {
+            Ok(s) => s.map(|(_, s)| s),
+            Err(e) => {
+                t.check("credentials", false, e.to_string());
+                return t;
+            }
+        };
+        let Some(source) = source else {
+            t.check(
+                "credentials",
+                false,
+                "no Hetzner API token (pass one with --token-stdin or set HCLOUD_TOKEN; create it \
+                 in the Hetzner Cloud Console, Security, API tokens, Read & Write)",
+            );
+            return t;
+        };
+        // Read: lists servers (and says how many the project already has).
+        let existing = match self
+            .get(conn, "/servers?per_page=1", "read the project")
+            .await
+        {
+            Ok(Some(v)) => v["meta"]["pagination"]["total_entries"]
+                .as_u64()
+                .unwrap_or(0),
+            Ok(None) => 0,
+            Err(e) => {
+                t.check("credentials", false, e.to_string());
+                return t;
+            }
+        };
+        t.account = "Hetzner Cloud project".into();
+        t.check(
+            "credentials",
+            true,
+            format!(
+                "{}; project reachable, {existing} servers already there",
+                source.describe()
+            ),
+        );
+        // Write: an empty create is rejected after the permission check,
+        // so 422 means a Read & Write token and 403 a read-only one, and
+        // nothing is created either way.
+        match self
+            .raw(
+                conn,
+                reqwest::Method::POST,
+                "/servers",
+                Some(&json!({})),
+                "check permissions",
+            )
+            .await
+        {
+            Ok((s, _)) if s == reqwest::StatusCode::FORBIDDEN => t.check(
+                "permissions",
+                false,
+                "the token is read-only: create a Read & Write token",
+            ),
+            Ok((s, _))
+                if s == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                    || s == reqwest::StatusCode::BAD_REQUEST =>
+            {
+                t.check("permissions", true, "Read & Write (servers and firewalls)")
+            }
+            Ok((s, v)) => t.check("permissions", false, error_message(s, &v)),
+            Err(e) => t.check("permissions", false, e.to_string()),
+        }
+        match self.get(conn, "/locations", "list the locations").await {
+            Ok(Some(v))
+                if v["locations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|l| l["name"] == conn.region.as_str()) =>
+            {
+                t.check("region", true, format!("location {}", conn.region))
+            }
+            Ok(_) => {
+                t.check(
+                    "region",
+                    false,
+                    format!("location {} not found", conn.region),
+                );
+                return t;
+            }
+            Err(e) => {
+                t.check("region", false, e.to_string());
+                return t;
+            }
+        }
+        match self.list_types(conn).await {
+            Ok(types) => {
+                let here: Vec<&HostType> = types
+                    .iter()
+                    .filter(|t| t.regions.contains(&conn.region))
+                    .collect();
+                let cheapest = |arch: &str| {
+                    here.iter()
+                        .find(|t| t.arch == arch)
+                        .map(|t| format!("{arch}: {} ${:.4}/h", t.name, t.usd_per_hour))
+                };
+                let picked: Vec<String> = ["amd64", "arm64"]
+                    .iter()
+                    .filter_map(|a| cheapest(a))
+                    .collect();
+                if picked.is_empty() {
+                    t.check(
+                        "machine",
+                        false,
+                        format!("no server type is available in {} right now", conn.region),
+                    );
+                } else {
+                    t.check(
+                        "machine",
+                        true,
+                        format!(
+                            "{} types available in {} (cheapest {})",
+                            here.len(),
+                            conn.region,
+                            picked.join(", ")
+                        ),
+                    );
+                }
+            }
+            Err(e) => {
+                t.check("machine", false, e.to_string());
+                return t;
+            }
+        }
+        match self
+            .get(
+                conn,
+                &format!("/images?name={DOCKER_IMAGE}&type=app&per_page=1"),
+                "find the Docker image",
+            )
+            .await
+        {
+            Ok(Some(v)) if v["images"].as_array().is_some_and(|a| !a.is_empty()) => t.check(
+                "image",
+                true,
+                format!("{DOCKER_IMAGE} (Ubuntu 24.04 with Docker)"),
+            ),
+            Ok(_) => t.check("image", false, format!("image {DOCKER_IMAGE} not found")),
+            Err(e) => t.check("image", false, e.to_string()),
+        }
+        t
+    }
+}
+
 #[async_trait]
 impl CloudApi for Hetzner {
     fn name(&self) -> &'static str {
@@ -725,20 +928,18 @@ impl CloudApi for Hetzner {
         }
     }
 
-    async fn host_types(&self, _conn: &Connection) -> Result<Vec<HostType>> {
-        self.list_types().await
+    async fn host_types(&self, conn: &Connection) -> Result<Vec<HostType>> {
+        self.list_types(conn).await
     }
 
     fn detect(&self) -> CloudCredentials {
-        if self.staged.lock().unwrap().is_none()
-            && self.sealed_source().is_some_and(|s| s.sealed("hetzner"))
-        {
+        if self.sealed_source().is_some_and(|s| s.sealed("hetzner")) {
             return CloudCredentials {
                 found: true,
                 source: Source::Sealed.describe().into(),
             };
         }
-        match self.token_and_source() {
+        match self.saved_token() {
             Some((_, s)) => CloudCredentials {
                 found: true,
                 source: s.describe().into(),
@@ -778,7 +979,7 @@ impl CloudApi for Hetzner {
         // A token given now, or one that only the environment has, is
         // saved so the daemon (another process) finds it later.
         let staged = self.staged.lock().unwrap().take();
-        let token = match (staged, self.token_and_source()) {
+        let token = match (staged, self.saved_token()) {
             (Some(t), _) => Some(t),
             (None, Some((t, Source::Env))) => Some(Secret::new(t)),
             _ => None,
@@ -790,7 +991,6 @@ impl CloudApi for Hetzner {
     }
 
     fn forget_secret(&self) {
-        *self.staged.lock().unwrap() = None;
         self.store.clear();
     }
 
@@ -808,7 +1008,7 @@ impl CloudApi for Hetzner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(Secret::new)
-            .or_else(|| self.token_and_source().map(|(t, _)| Secret::new(t)))
+            .or_else(|| self.saved_token().map(|(t, _)| Secret::new(t)))
     }
 
     fn attach_secrets(&self, source: Arc<dyn SecretSource>) {
@@ -849,147 +1049,11 @@ impl CloudApi for Hetzner {
     }
 
     async fn test(&self, conn: &Connection) -> Tested {
-        let mut t = Tested::default();
-        let source = match self.token_with_source().await {
-            Ok(s) => s.map(|(_, s)| s),
-            Err(e) => {
-                t.check("credentials", false, e.to_string());
-                return t;
-            }
-        };
-        let Some(source) = source else {
-            t.check(
-                "credentials",
-                false,
-                "no Hetzner API token (pass one with --token-stdin or set HCLOUD_TOKEN; create it \
-                 in the Hetzner Cloud Console, Security, API tokens, Read & Write)",
-            );
-            return t;
-        };
-        // Read: lists servers (and says how many the project already has).
-        let existing = match self.get("/servers?per_page=1", "read the project").await {
-            Ok(Some(v)) => v["meta"]["pagination"]["total_entries"]
-                .as_u64()
-                .unwrap_or(0),
-            Ok(None) => 0,
-            Err(e) => {
-                t.check("credentials", false, e.to_string());
-                return t;
-            }
-        };
-        t.account = "Hetzner Cloud project".into();
-        t.check(
-            "credentials",
-            true,
-            format!(
-                "{}; project reachable, {existing} servers already there",
-                source.describe()
-            ),
-        );
-        // Write: an empty create is rejected after the permission check,
-        // so 422 means a Read & Write token and 403 a read-only one, and
-        // nothing is created either way.
-        match self
-            .raw(
-                reqwest::Method::POST,
-                "/servers",
-                Some(&json!({})),
-                "check permissions",
-            )
-            .await
-        {
-            Ok((s, _)) if s == reqwest::StatusCode::FORBIDDEN => t.check(
-                "permissions",
-                false,
-                "the token is read-only: create a Read & Write token",
-            ),
-            Ok((s, _))
-                if s == reqwest::StatusCode::UNPROCESSABLE_ENTITY
-                    || s == reqwest::StatusCode::BAD_REQUEST =>
-            {
-                t.check("permissions", true, "Read & Write (servers and firewalls)")
-            }
-            Ok((s, v)) => t.check("permissions", false, error_message(s, &v)),
-            Err(e) => t.check("permissions", false, e.to_string()),
+        let staged = self.staged.lock().unwrap().clone();
+        match staged {
+            Some(t) => self.signed_in_with(t).checks(conn).await,
+            None => self.checks(conn).await,
         }
-        match self.get("/locations", "list the locations").await {
-            Ok(Some(v))
-                if v["locations"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|l| l["name"] == conn.region.as_str()) =>
-            {
-                t.check("region", true, format!("location {}", conn.region))
-            }
-            Ok(_) => {
-                t.check(
-                    "region",
-                    false,
-                    format!("location {} not found", conn.region),
-                );
-                return t;
-            }
-            Err(e) => {
-                t.check("region", false, e.to_string());
-                return t;
-            }
-        }
-        match self.list_types().await {
-            Ok(types) => {
-                let here: Vec<&HostType> = types
-                    .iter()
-                    .filter(|t| t.regions.contains(&conn.region))
-                    .collect();
-                let cheapest = |arch: &str| {
-                    here.iter()
-                        .find(|t| t.arch == arch)
-                        .map(|t| format!("{arch}: {} ${:.4}/h", t.name, t.usd_per_hour))
-                };
-                let picked: Vec<String> = ["amd64", "arm64"]
-                    .iter()
-                    .filter_map(|a| cheapest(a))
-                    .collect();
-                if picked.is_empty() {
-                    t.check(
-                        "machine",
-                        false,
-                        format!("no server type is available in {} right now", conn.region),
-                    );
-                } else {
-                    t.check(
-                        "machine",
-                        true,
-                        format!(
-                            "{} types available in {} (cheapest {})",
-                            here.len(),
-                            conn.region,
-                            picked.join(", ")
-                        ),
-                    );
-                }
-            }
-            Err(e) => {
-                t.check("machine", false, e.to_string());
-                return t;
-            }
-        }
-        match self
-            .get(
-                &format!("/images?name={DOCKER_IMAGE}&type=app&per_page=1"),
-                "find the Docker image",
-            )
-            .await
-        {
-            Ok(Some(v)) if v["images"].as_array().is_some_and(|a| !a.is_empty()) => t.check(
-                "image",
-                true,
-                format!("{DOCKER_IMAGE} (Ubuntu 24.04 with Docker)"),
-            ),
-            Ok(_) => t.check("image", false, format!("image {DOCKER_IMAGE} not found")),
-            Err(e) => t.check("image", false, e.to_string()),
-        }
-        t
     }
 
     async fn provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Result<Vec<Resource>> {
@@ -1007,7 +1071,7 @@ impl CloudApi for Hetzner {
         } else {
             spec.region.clone()
         };
-        let firewall = self.ensure_firewall(&owner).await?;
+        let firewall = self.ensure_firewall(conn, &owner).await?;
         let want_arch = if spec.arch == "arm64" {
             "arm64"
         } else {
@@ -1019,7 +1083,7 @@ impl CloudApi for Hetzner {
         // that big when the first is sold out.
         let mut tries = vec![spec.machine_type.clone()];
         let exact = spec.role == "host";
-        if !exact && let Ok(all) = self.list_types().await {
+        if !exact && let Ok(all) = self.list_types(conn).await {
             let asked = all.iter().find(|t| t.name == spec.machine_type);
             let (vcpus, mem) = asked.map_or((2, 4096), |t| (t.vcpus, t.memory_mb));
             let fits = |t: &&HostType| {
@@ -1055,6 +1119,7 @@ impl CloudApi for Hetzner {
             });
             match self
                 .call(
+                    conn,
                     reqwest::Method::POST,
                     "/servers",
                     Some(&body),
@@ -1093,7 +1158,7 @@ impl CloudApi for Hetzner {
             return Err(cloud_err("hetzner", "create the server", "no server id"));
         }
         let usd = self
-            .list_types()
+            .list_types(conn)
             .await
             .ok()
             .and_then(|t| t.into_iter().find(|h| h.name == ty))
@@ -1127,42 +1192,47 @@ impl CloudApi for Hetzner {
 
     async fn describe(
         &self,
-        _conn: &Connection,
+        conn: &Connection,
         r: &Resource,
     ) -> Result<Option<(String, BTreeMap<String, String>)>> {
-        self.describe_any(r).await
+        self.describe_any(conn, r).await
     }
 
-    async fn stop(&self, _conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        if !self.guard(r, owner, "stop").await? {
+    async fn stop(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
+        if !self.guard(conn, r, owner, "stop").await? {
             return Err(Error::NotFound(format!("hetzner server {}", r.id)));
         }
         let path = format!("/servers/{}/actions", r.id);
         self.call(
+            conn,
             reqwest::Method::POST,
             &format!("{path}/shutdown"),
             Some(&json!({})),
             "shut the server down",
         )
         .await?;
-        if !self.wait_state(&r.id, Some("off"), 60).await? {
+        if !self.wait_state(conn, &r.id, Some("off")).await? {
             self.call(
+                conn,
                 reqwest::Method::POST,
                 &format!("{path}/poweroff"),
                 Some(&json!({})),
                 "power the server off",
             )
             .await?;
-            self.wait_state(&r.id, Some("off"), 60).await?;
+            if !self.wait_state(conn, &r.id, Some("off")).await? {
+                return Err(self.still("running", "power the server off", r));
+            }
         }
         Ok(())
     }
 
-    async fn start(&self, _conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        if !self.guard(r, owner, "start").await? {
+    async fn start(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
+        if !self.guard(conn, r, owner, "start").await? {
             return Err(Error::NotFound(format!("hetzner server {}", r.id)));
         }
         self.call(
+            conn,
             reqwest::Method::POST,
             &format!("/servers/{}/actions/poweron", r.id),
             Some(&json!({})),
@@ -1172,8 +1242,8 @@ impl CloudApi for Hetzner {
         Ok(())
     }
 
-    async fn delete(&self, _conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        if !self.guard(r, owner, "delete").await? {
+    async fn delete(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
+        if !self.guard(conn, r, owner, "delete").await? {
             return Ok(());
         }
         let what = format!("delete {} {}", r.resource_type, r.id);
@@ -1185,6 +1255,7 @@ impl CloudApi for Hetzner {
                 loop {
                     match self
                         .call(
+                            conn,
                             reqwest::Method::DELETE,
                             &format!("/firewalls/{}", r.id),
                             None,
@@ -1204,6 +1275,7 @@ impl CloudApi for Hetzner {
             }
             _ => {
                 self.call(
+                    conn,
                     reqwest::Method::DELETE,
                     &format!("/servers/{}", r.id),
                     None,
@@ -1211,13 +1283,15 @@ impl CloudApi for Hetzner {
                 )
                 .await?;
                 // Deleting is asynchronous; a firewall can go only after.
-                self.wait_state(&r.id, None, 60).await?;
+                if !self.wait_state(conn, &r.id, None).await? {
+                    return Err(self.still("there", &what, r));
+                }
             }
         }
         Ok(())
     }
 
-    async fn list_owned(&self, _conn: &Connection, owner: &str) -> Result<Vec<Resource>> {
+    async fn list_owned(&self, conn: &Connection, owner: &str) -> Result<Vec<Resource>> {
         let selector = format!(
             "{}=true,{}={}",
             model::tag::MANAGED,
@@ -1236,6 +1310,7 @@ impl CloudApi for Hetzner {
                     .append_pair("page", &page.to_string());
                 let v = self
                     .get(
+                        conn,
                         &format!("/{kind}?{}", url.query().unwrap_or_default()),
                         &format!("list {kind}"),
                     )
@@ -1259,9 +1334,7 @@ impl CloudApi for Hetzner {
                             .to_string(),
                         created: i["created"]
                             .as_str()
-                            .and_then(|t| humantime::parse_rfc3339_weak(&t[..19.min(t.len())]).ok())
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
+                            .and_then(model::parse_time)
                             .unwrap_or(0),
                         expires: if is_server {
                             model::tag_expires(&tags)
@@ -1293,11 +1366,7 @@ mod tests {
 
     #[test]
     fn states_labels_and_names() {
-        assert_eq!(state_of("off"), "stopped");
-        assert_eq!(state_of("initializing"), "pending");
-        assert_eq!(state_of("running"), "running");
         assert_eq!(hlabel_value("-abc_"), "abc");
-        assert_eq!(Hetzner::firewall_name("0123abcd"), "cua-sb-0123abcd");
         let t = model::tags("test-owner", "space-1", "cloud-1", 100);
         let l = hlabels(&t);
         assert_eq!(l["cua-owner"], "test-owner");

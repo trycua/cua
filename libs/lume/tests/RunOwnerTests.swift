@@ -68,19 +68,19 @@ struct RunOwnerTests {
         let owner = try #require(RunOwner.current(child))
         try owner.save(record)
         let probe = OwnerProbe(pids: [getpid(), child])
-        #expect(owner.verified(record: record, config: config, probe: probe))
-        #expect(!owner.verified(record: record, config: config, probe: OwnerProbe(pids: nil)))
+        #expect(owner.verified(record: record, lock: config, probe: probe))
+        #expect(!owner.verified(record: record, lock: config, probe: OwnerProbe(pids: nil)))
         let recycled = RunOwner(pid: child, seconds: owner.seconds + 1,
             microseconds: owner.microseconds)
         try recycled.save(record)
-        #expect(!recycled.verified(record: record, config: config, probe: probe))
+        #expect(!recycled.verified(record: record, lock: config, probe: probe))
         try owner.save(record)
         release.fileHandleForWriting.write(Data([1]))
         _ = ready.fileHandleForReading.readData(ofLength: 1)
         #expect(owner.matches)
-        #expect(!owner.verified(record: record, config: config, probe: probe))
+        #expect(!owner.verified(record: record, lock: config, probe: probe))
         owner.remove(record)
-        #expect(!owner.verified(record: record, config: config, probe: probe))
+        #expect(!owner.verified(record: record, lock: config, probe: probe))
     }
 
     @Test func readersDoNotProveLockOwnership() throws {
@@ -90,16 +90,24 @@ struct RunOwnerTests {
         let reader = try FileHandle(forReadingFrom: url)
         defer { try? reader.close() }
         #expect(RunOwner.lockHeld(url) == false)
+        #expect(flock(reader.fileDescriptor, LOCK_SH | LOCK_NB) == 0)
+        #expect(RunOwner.lockHeld(url) == false)
         #expect(flock(reader.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
         #expect(RunOwner.lockHeld(url) == true)
+        // Probing must not acquire or disturb the caller's exclusive lock.
+        let second = try FileHandle(forReadingFrom: url)
+        defer { try? second.close() }
+        #expect(flock(second.fileDescriptor, LOCK_EX | LOCK_NB) != 0)
         flock(reader.fileDescriptor, LOCK_UN)
         #expect(RunOwner.lockHeld(url) == false)
+        let missing = url.appendingPathExtension("missing")
+        #expect(RunOwner.lockHeld(missing) == nil)
         let owner = try #require(RunOwner.current())
         let record = url.appendingPathExtension("owner")
         defer { try? FileManager.default.removeItem(at: record) }
         try owner.save(record)
-        #expect(!owner.verified(record: record, config: url,
+        #expect(!owner.verified(record: record, lock: url,
             probe: OwnerProbe(pids: [getpid(), getpid() + 1])))
-        #expect(!owner.verified(record: record, config: url, probe: OwnerProbe(pids: nil)))
+        #expect(!owner.verified(record: record, lock: url, probe: OwnerProbe(pids: nil)))
     }
 }

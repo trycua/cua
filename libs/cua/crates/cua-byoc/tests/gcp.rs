@@ -22,6 +22,9 @@ use cua_byoc::gcp::{Gcp, TokenSource};
 use cua_byoc::model::{self, Connection, ProvisionSpec, Resource};
 use serde_json::{Value, json};
 
+#[path = "support/redirect.rs"]
+mod redirect;
+
 #[derive(Default)]
 struct Fake {
     networks: BTreeMap<String, Value>,
@@ -35,6 +38,8 @@ struct Fake {
     expire_next: bool,
     /// Answer the next calls with this status (`429`, `503`), this many times.
     throttle: Option<(u16, u32)>,
+    /// Answer the instance listing with a success whose body is cut off.
+    cut_off: bool,
 }
 
 type S = Arc<Mutex<Fake>>;
@@ -98,6 +103,9 @@ async fn handle(
         )
             .into_response()
     };
+    if f.cut_off && method == Method::GET && path.ends_with("/instances") {
+        return (StatusCode::OK, "{\"items\": [{\"name\": \"cu").into_response();
+    }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method.as_str(), parts.as_slice()) {
         ("POST", ["crm", "v1", "projects", p]) if p.ends_with(":testIamPermissions") => {
@@ -689,4 +697,61 @@ async fn the_boot_log_is_the_serial_console() {
     let mut gone = made[0].clone();
     gone.id = "cua-gcp-zzzz".into();
     assert_eq!(gcp.boot_log(&c, &gone).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn without_a_zone_nothing_is_reported_absent() {
+    let (gcp, _) = start().await;
+    let nowhere = Connection {
+        zone: String::new(),
+        region: "europe-west4".into(),
+        ..conn(&gcp)
+    };
+    // Compute's 404 for such a URL must not read as "no instances".
+    let e = gcp.list_owned(&nowhere, "owner1").await.unwrap_err();
+    assert!(e.to_string().contains("no zone"), "{e}");
+    let r = Resource {
+        provider: "gcp".into(),
+        id: "cua-1".into(),
+        resource_type: "instance".into(),
+        ..Default::default()
+    };
+    assert!(gcp.describe(&nowhere, &r).await.is_err());
+    assert!(gcp.delete(&nowhere, &r, "owner1").await.is_err());
+}
+
+/// A success that was cut off is no answer: read as an empty listing, a
+/// sweep or a failed create would forget machines that still run.
+#[tokio::test]
+async fn a_cut_off_listing_is_an_error_not_an_empty_project() {
+    let (gcp, s) = start().await;
+    let conn = conn(&gcp);
+    gcp.provision(&conn, &spec("cua-a", "me")).await.unwrap();
+    s.lock().unwrap().cut_off = true;
+    let e = gcp.list_owned(&conn, "me").await.unwrap_err();
+    assert!(e.to_string().contains("could not be read"), "{e}");
+    s.lock().unwrap().cut_off = false;
+    assert_eq!(gcp.list_owned(&conn, "me").await.unwrap().len(), 2);
+}
+
+/// A create's body holds the new machine's token: a redirect of it is a
+/// refusal, never followed.
+#[tokio::test]
+async fn a_create_never_follows_a_redirect() {
+    let cloud = axum::Router::new()
+        .fallback(handle)
+        .with_state(S::default());
+    let (url, redirected, got) = redirect::redirecting(cloud, Method::POST, "/instances").await;
+    let gcp = Gcp::with_endpoints(
+        &format!("{url}/compute/v1"),
+        &format!("{url}/crm/v1"),
+        Arc::new(StaticToken),
+        None,
+    );
+    let made = gcp
+        .provision(&conn(&gcp), &spec("cua-gcp-aaaa", "owner1"))
+        .await;
+    assert!(made.is_err());
+    assert!(*redirected.lock().unwrap() > 0);
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
 }

@@ -3,8 +3,8 @@
 //!
 //! `cua join` redeems a join code on this computer's daemon (it needs the
 //! user's Cua sign-in) and keeps the member key it gets in the credential
-//! store (the OS keychain on signed builds), under
-//! `space-member.<member id>`. It is never printed and never written to an
+//! store (the OS keychain on signed builds), under a store-safe name derived
+//! from the member id. It is never printed and never written to an
 //! MCP config: `<cua home>/members.json` keeps only which memberships
 //! exist (Space, handle, ids). Every later call carries the key and, when
 //! this computer has a device key, a fresh signature by it; the daemon
@@ -21,6 +21,7 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::util::{boxed, line};
 use cua_sdk::{Cua, CuaError};
 use cua_spaces::mcp::member::exit;
 use cua_spaces::mcp::{McpServer, ToolBackend, ToolOutcome};
@@ -137,28 +138,40 @@ fn index_path() -> PathBuf {
     crate::util::cua_home().join("members.json")
 }
 
-/// The memberships this computer holds.
-pub fn memberships() -> Vec<Membership> {
-    std::fs::read(index_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// The memberships this computer holds. A list that is there and cannot be
+/// read is an error, never an empty one: the next save would drop them all.
+pub fn memberships() -> Result<Vec<Membership>, CuaError> {
+    let path = index_path();
+    let failed = |e: &dyn std::fmt::Display| {
+        CuaError::Internal(format!(
+            "the Spaces this computer joined cannot be read from {}: {e}",
+            path.display()
+        ))
+    };
+    match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| failed(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(failed(&e)),
+    }
 }
 
 fn save_memberships(all: &[Membership]) -> Result<(), CuaError> {
-    let path = index_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(crate::util::internal)?;
-    }
     cua_home::write_private(
-        &path,
+        &index_path(),
         &serde_json::to_vec_pretty(all).map_err(crate::util::internal)?,
     )
     .map_err(crate::util::internal)
 }
 
 fn secret_name(member_id: &str) -> String {
-    format!("space-member.{member_id}")
+    // Named secrets accept only lowercase ASCII letters and hyphens. Encode
+    // both nibbles of every byte so punctuation and case never alias another ID.
+    let mut name = String::from("space-member-");
+    for byte in member_id.bytes() {
+        name.push(char::from(b'a' + (byte >> 4)));
+        name.push(char::from(b'a' + (byte & 0x0f)));
+    }
+    name
 }
 
 fn store() -> cua_auth::Store {
@@ -225,19 +238,36 @@ pub fn credential(m: &Membership) -> Result<Value, CuaError> {
 /// The membership `sel` (`<space>/<handle>`, by Space name or id) names,
 /// or the only one.
 pub fn pick(sel: Option<&str>) -> Result<Membership, CuaError> {
-    let all = memberships();
+    pick_from(memberships()?, sel)
+}
+
+fn pick_from(all: Vec<Membership>, sel: Option<&str>) -> Result<Membership, CuaError> {
     match sel.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             let (space, handle) = s
                 .rsplit_once('/')
                 .ok_or_else(|| CuaError::InvalidArgument(format!("{s}: use <space>/<handle>")))?;
-            all.into_iter()
-                .find(|m| m.handle == handle && (m.space_name == space || m.space == space))
-                .ok_or_else(|| {
-                    CuaError::NotFound(format!(
-                        "this computer hasn't joined {s}; run cua join <code> first"
-                    ))
-                })
+            let mut named: Vec<Membership> = all
+                .into_iter()
+                .filter(|m| m.handle == handle && (m.space_name == space || m.space == space))
+                .collect();
+            // Two people's Spaces may share a name: which one is not guessed.
+            if named.iter().any(|m| m.space != named[0].space) {
+                let ids: Vec<String> = named
+                    .iter()
+                    .map(|m| format!("{}/{} ({}'s)", m.space, m.handle, m.space_owner_name))
+                    .collect();
+                return Err(CuaError::InvalidArgument(format!(
+                    "this computer joined several Spaces as {s}; name one by its id: {}",
+                    printable(&ids.join(", "))
+                )));
+            }
+            // Joined again: the last one is the one that works.
+            named.pop().ok_or_else(|| {
+                CuaError::NotFound(format!(
+                    "this computer hasn't joined {s}; run cua join <code> first"
+                ))
+            })
         }
         None => match all.len() {
             0 => Err(CuaError::NotFound(
@@ -312,12 +342,28 @@ pub async fn call(
     Ok(Ok(serde_json::from_str(&r.text).unwrap_or(Value::Null)))
 }
 
+/// Prints a line for a person. Posts, names and titles in it are other
+/// people's words, so nothing in it may drive the terminal.
 fn say(out: &mut dyn Write, s: impl AsRef<str>) {
-    let _ = writeln!(out, "{}", s.as_ref());
+    line(out, printable(s.as_ref()));
+}
+
+/// `text`, safe to print: control characters other than line breaks and tabs
+/// (terminal escape sequences start with one) and bidirectional overrides
+/// become U+FFFD.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
 }
 
 fn refuse(f: ToolFailure) -> i32 {
-    eprintln!("{}", f.message);
+    crate::errln!("{}", printable(&f.message));
     f.exit_code()
 }
 
@@ -373,9 +419,11 @@ pub async fn join(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     if !signed_in() {
-        eprintln!("Sign in to Cua first (cua auth login), then run cua join <code> again.");
+        crate::errln!("Sign in to Cua first (cua auth login), then run cua join <code> again.");
         return Ok(exit::NOT_SIGNED_IN);
     }
+    // Before the code is spent: what it gives must have a place to go.
+    memberships()?;
     let device = this_device();
     let signed = device.get("public_key").is_some();
     let r = match call(
@@ -408,13 +456,13 @@ pub async fn join(
     store()
         .save_secret(&secret_name(&m.member_id), field("key").as_bytes())
         .map_err(|e| CuaError::Internal(e.to_string()))?;
-    let mut all = memberships();
+    let mut all = memberships()?;
     all.retain(|x| x.member_id != m.member_id);
     all.push(m.clone());
     save_memberships(&all)?;
     let pending = r["state"] == "pending";
     if json_out {
-        say(
+        line(
             out,
             json!({"space": m.space, "space_name": m.space_name, "handle": m.handle, "state": r["state"], "device": r["device"]}).to_string(),
         );
@@ -468,12 +516,14 @@ pub async fn thread(
             member,
         } => {
             let mut m = pick(member.as_deref())?;
-            let r = match call(
-                cua,
-                "thread_join",
-                json!({"name": name, "harness": harness, "version": version, "icon": icon}),
-                Some(&m),
-            )
+            let r = match boxed(|| {
+                call(
+                    cua,
+                    "thread_join",
+                    json!({"name": name, "harness": harness, "version": version, "icon": icon}),
+                    Some(&m),
+                )
+            })
             .await?
             {
                 Ok(v) => v,
@@ -483,7 +533,7 @@ pub async fn thread(
             if let Some(h) = r["handle"].as_str()
                 && h != m.handle
             {
-                let mut all = memberships();
+                let mut all = memberships()?;
                 for x in all.iter_mut().filter(|x| x.member_id == m.member_id) {
                     x.handle = h.to_string();
                 }
@@ -491,7 +541,7 @@ pub async fn thread(
                 m.handle = h.to_string();
             }
             if json_out {
-                say(out, r.to_string());
+                line(out, r.to_string());
                 return Ok(0);
             }
             let reported = r["member"]["identity"]["harness"]["id"]
@@ -534,12 +584,14 @@ pub async fn thread(
                     format!(" waiting for @{} in {}…", m.handle, m.space_name),
                 );
             }
-            let r = match call(cua, "thread_inbox", json!({"wait_ms": wait_ms}), Some(&m)).await? {
+            let r = match boxed(|| call(cua, "thread_inbox", json!({"wait_ms": wait_ms}), Some(&m)))
+                .await?
+            {
                 Ok(v) => v,
                 Err(f) => return Ok(refuse(f)),
             };
             if json_out {
-                say(out, r.to_string());
+                line(out, r.to_string());
                 return Ok(0);
             }
             let tasks = r["tasks"].as_array().cloned().unwrap_or_default();
@@ -577,12 +629,12 @@ pub async fn thread(
             if let Some(view) = view_arg(desktop, window, app, title) {
                 args["view"] = view;
             }
-            let r = match call(cua, "thread_post", args, Some(&m)).await? {
+            let r = match boxed(|| call(cua, "thread_post", args, Some(&m))).await? {
                 Ok(v) => v,
                 Err(f) => return Ok(refuse(f)),
             };
             if json_out {
-                say(out, r.to_string());
+                line(out, r.to_string());
             } else {
                 say(out, format!(" ✓ Posted #{}", r["entry"]["seq"]));
             }
@@ -594,19 +646,21 @@ pub async fn thread(
             member,
         } => {
             let m = pick(member.as_deref())?;
-            let r = match call(
-                cua,
-                "thread_read",
-                json!({"after": after, "limit": limit}),
-                Some(&m),
-            )
+            let r = match boxed(|| {
+                call(
+                    cua,
+                    "thread_read",
+                    json!({"after": after, "limit": limit}),
+                    Some(&m),
+                )
+            })
             .await?
             {
                 Ok(v) => v,
                 Err(f) => return Ok(refuse(f)),
             };
             if json_out {
-                say(out, r.to_string());
+                line(out, r.to_string());
                 return Ok(0);
             }
             for e in r["entries"].as_array().cloned().unwrap_or_default() {
@@ -684,10 +738,17 @@ pub fn member_server(cua: Arc<Cua>, sel: &str) -> Result<McpServer, CuaError> {
 /// removed, so the keys stop at once. Called when this computer signs out
 /// or is removed from the account.
 pub async fn forget_this_computer() -> Vec<String> {
-    let all = memberships();
-    if all.is_empty() {
-        return vec![];
-    }
+    let all = match memberships() {
+        Ok(all) if all.is_empty() => return vec![],
+        Ok(all) => all,
+        // Which keys are in the store is not known, so the list stays; the
+        // members this computer connected stop all the same.
+        Err(e) => {
+            crate::errln!("cua: {e}");
+            let this = this_device();
+            return revoke_device_members(this["id"].as_str().unwrap_or_default()).await;
+        }
+    };
     let mut devices: Vec<String> = all.iter().map(|m| m.device_id.clone()).collect();
     devices.sort();
     devices.dedup();
@@ -696,11 +757,35 @@ pub async fn forget_this_computer() -> Vec<String> {
         removed.extend(revoke_device_members(device).await);
     }
     let s = store();
-    for m in &all {
-        let _ = s.clear_secret(&secret_name(&m.member_id));
+    if let Err(e) = forget_keys(&s, all) {
+        crate::errln!("cua: {e}");
     }
-    let _ = save_memberships(&[]);
     removed
+}
+
+/// Clears the keys of `all` from `store`. A membership whose key could not be
+/// cleared stays listed, so the key is found again the next time.
+fn forget_keys(store: &cua_auth::Store, all: Vec<Membership>) -> Result<(), CuaError> {
+    let mut why = String::new();
+    let left: Vec<Membership> = all
+        .into_iter()
+        .filter(|m| match store.clear_secret(&secret_name(&m.member_id)) {
+            Ok(_) => false,
+            Err(e) => {
+                why = e.to_string();
+                true
+            }
+        })
+        .collect();
+    save_memberships(&left)?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(CuaError::Internal(format!(
+        "{} of this computer's Space keys could not be removed from {}: {why}",
+        left.len(),
+        keychain_words()
+    )))
 }
 
 /// Removes the members bound to `device` on this computer's daemon (when
@@ -738,6 +823,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn member_credentials_round_trip_without_overwriting_each_other() {
+        let _env = crate::util::test_env::isolated();
+        let home = tempfile::tempdir().unwrap();
+        for store in [
+            cua_auth::Store::File(home.path().join("credentials.json")),
+            cua_auth::Store::TestKeychain(home.path().join("vault")),
+        ] {
+            // The first ID is the shape returned by thread_join_redeem.
+            // The others must not alias it by dropping punctuation or case.
+            let ids = [
+                "mem_652cf79a39be44a7",
+                "mem-652cf79a39be44a7",
+                "MEM_652cf79a39be44a7",
+            ];
+            for (i, id) in ids.iter().enumerate() {
+                store
+                    .save_secret(&secret_name(id), &[i as u8, 0xff])
+                    .unwrap();
+            }
+            for (i, id) in ids.iter().enumerate() {
+                assert_eq!(
+                    store.load_secret(&secret_name(id)).unwrap(),
+                    Some(vec![i as u8, 0xff]),
+                );
+            }
+            assert!(store.clear_secret(&secret_name(ids[0])).unwrap());
+            assert_eq!(store.load_secret(&secret_name(ids[0])).unwrap(), None);
+            assert!(!store.clear_secret(&secret_name(ids[0])).unwrap());
+            assert_eq!(
+                store.load_secret(&secret_name(ids[1])).unwrap(),
+                Some(vec![1, 0xff]),
+            );
+        }
+    }
+
+    #[test]
     fn mcp_lines_follow_each_harness() {
         assert_eq!(
             mcp_line("codex", "ubuntu-build", "codex"),
@@ -770,6 +891,87 @@ mod tests {
         ] {
             assert!(!mcp_line(h, "s", "x").contains("cuamk_"));
         }
+    }
+
+    fn member(id: &str, space: &str, name: &str, owner: &str) -> Membership {
+        Membership {
+            member_id: id.into(),
+            space: space.into(),
+            space_name: name.into(),
+            handle: "codex".into(),
+            owner_name: "you".into(),
+            space_owner_name: owner.into(),
+            device_id: "dev".into(),
+            device_name: "laptop".into(),
+            signed: false,
+        }
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_never_taken_for_an_empty_one() {
+        let _env = crate::util::test_env::isolated();
+        assert_eq!(memberships().unwrap(), []);
+        let all = [member("m1", "s1", "build", "Ada")];
+        save_memberships(&all).unwrap();
+        assert_eq!(memberships().unwrap(), all);
+        std::fs::write(index_path(), b"[{\"member_id\": \"m1\"").unwrap();
+        let e = memberships().unwrap_err();
+        assert!(e.to_string().contains("cannot be read"), "{e}");
+        assert!(pick(Some("build/codex")).is_err());
+    }
+
+    #[test]
+    fn a_key_that_could_not_be_cleared_stays_listed() {
+        let _env = crate::util::test_env::isolated();
+        let home = tempfile::tempdir().unwrap();
+        let all = vec![member("m1", "s1", "build", "Ada")];
+        let store = cua_auth::Store::File(home.path().join("credentials.json"));
+        let name = secret_name("m1");
+        store.save_secret(&name, b"key").unwrap();
+        // A folder where the key's file was: removing the file fails.
+        let entry = std::fs::read_dir(home.path()).unwrap().next().unwrap();
+        let file = entry.unwrap().path();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(forget_keys(&store, all.clone()).is_err());
+        assert_eq!(memberships().unwrap(), all);
+        std::fs::remove_dir(&file).unwrap();
+        store.save_secret(&name, b"key").unwrap();
+        forget_keys(&store, all).unwrap();
+        assert_eq!(memberships().unwrap(), []);
+        assert_eq!(store.load_secret(&name).unwrap(), None);
+    }
+
+    #[test]
+    fn two_spaces_of_one_name_are_told_apart_by_id() {
+        let all = || {
+            vec![
+                member("m1", "s1", "build", "Ada"),
+                member("m2", "s2", "build", "Bob\u{1b}"),
+                member("m3", "s3", "docs", "Ada"),
+                member("m4", "s3", "docs", "Ada"),
+            ]
+        };
+        let id = |sel| pick_from(all(), Some(sel)).map(|m| m.member_id);
+        let e = id("build/codex").unwrap_err().to_string();
+        assert!(
+            e.contains("s1/codex (Ada's), s2/codex (Bob\u{fffd}'s)"),
+            "{e}"
+        );
+        assert_eq!(id("s1/codex").unwrap(), "m1");
+        assert_eq!(id("s2/codex").unwrap(), "m2");
+        assert_eq!(id("docs/codex").unwrap(), "m4");
+        assert!(matches!(id("gone/codex"), Err(CuaError::NotFound(_))));
+    }
+
+    #[test]
+    fn other_peoples_words_cannot_drive_the_terminal() {
+        let mut out = Vec::new();
+        say(&mut out, "a\u{1b}]52;c;eA==\u{7}b\u{9b}2J\u{202e}c\r\n\td");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "a\u{fffd}]52;c;eA==\u{fffd}b\u{fffd}2J\u{fffd}c\u{fffd}\n\td\n"
+        );
     }
 }
 

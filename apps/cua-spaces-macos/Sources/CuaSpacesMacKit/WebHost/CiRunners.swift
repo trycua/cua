@@ -97,38 +97,17 @@ enum CiRunners {
         }
     }
 
+    /// The most a job's log may print here.
+    private static let outputLimit = 16 << 20
+
     /// Runs `cua ci app <operation>` off the main thread with `input` on
     /// stdin; stopped after `timeout` seconds.
     static func run(cua: String, operation: String, input: [String: Any], timeout: TimeInterval = CiRunners.timeout) async -> (status: Int32, stdout: String, stderr: String) {
-        await Task.detached { () -> (Int32, String, String) in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: cua)
-            process.arguments = arguments(operation: operation)
-            process.environment = ProcessInfo.processInfo.environment
-            let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-            process.standardInput = stdin
-            process.standardOutput = stdout
-            process.standardError = stderr
-            do { try process.run() } catch { return (-1, "", "Could not start cua: \(error.localizedDescription)") }
-            let timer = DispatchSource.makeTimerSource(queue: .global())
-            nonisolated(unsafe) var timedOut = false
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler { timedOut = true; process.terminate() }
-            timer.resume()
-            // The arguments, then end of input; a closed pipe (cua exited early) is cua's own failure to report.
-            let body = (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8)
-            try? stdin.fileHandleForWriting.write(contentsOf: body)
-            try? stdin.fileHandleForWriting.close()
-            // Both pipes to EOF, so a chatty child never blocks on a full one.
-            nonisolated(unsafe) var errData = Data()
-            let errReader = Thread { errData = stderr.fileHandleForReading.readDataToEndOfFile() }
-            errReader.start()
-            let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            while !errReader.isFinished { usleep(1_000) }
-            timer.cancel()
-            if timedOut { return (-1, "", "CI Runners timed out after \(Int(timeout)) seconds") }
-            return (process.terminationStatus, String(decoding: outData, as: UTF8.self), String(decoding: errData, as: UTF8.self))
-        }.value
+        let body = (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8)
+        let r = await BoundedProcess.result(cua, arguments(operation: operation), input: body,
+                                            timeout: timeout, outputLimit: outputLimit)
+        if let why = r.launchFailure { return (-1, "", "Could not start cua: \(why)") }
+        if r.timedOut { return (-1, "", "CI Runners timed out after \(Int(timeout)) seconds") }
+        return (r.status, r.stdout, r.stderr)
     }
 }

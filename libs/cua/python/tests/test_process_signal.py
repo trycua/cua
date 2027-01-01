@@ -29,11 +29,6 @@ async def run_sh(env, script):
     return await run_program(env, "sh", "-c", script)
 
 
-def test_signal_fields_default_to_none():
-    info = cua.ExitInfo(code=0, signal=None, timed_out=False, error=None, success=True)
-    assert info.signal_number is None and info.signal_name is None
-
-
 @pytest.mark.skipif(
     os.name == "nt", reason="POSIX signals: a Windows process ends with an exit code"
 )

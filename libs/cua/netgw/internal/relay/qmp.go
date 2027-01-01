@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +24,20 @@ type publisher struct {
 	conn  net.Conn
 	r     *bufio.Reader
 	ports map[uint16]uint16 // guest port -> loopback port
+	// recent are the published guest ports, the last asked for at the end.
+	recent []uint16
 }
+
+const (
+	// maxPublished is the most guest ports published at once. Each is a
+	// listening socket of QEMU, and the ports asked for are the other
+	// members' choice: without a limit one of them could use up this VM's
+	// file descriptors. Past it, the port unused longest makes room (its
+	// open connections stay).
+	maxPublished = 128
+	// maxMessage is the longest line the monitor may send.
+	maxMessage = 256 << 10
+)
 
 func newPublisher(path string) *publisher {
 	return &publisher{path: path, ports: map[uint16]uint16{}}
@@ -44,10 +58,20 @@ func (p *publisher) publish(ctx context.Context, port uint16) (uint16, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if h, ok := p.ports[port]; ok {
+		p.recent = append(slices.DeleteFunc(p.recent, func(o uint16) bool { return o == port }), port)
 		return h, nil
+	}
+	// The wait for the lock may have used up the caller's time.
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	if err := p.connect(ctx); err != nil {
 		return 0, err
+	}
+	for len(p.recent) >= maxPublished {
+		if err := p.unpublishOldest(); err != nil {
+			return 0, err
+		}
 	}
 	host, err := freePort()
 	if err != nil {
@@ -63,7 +87,24 @@ func (p *publisher) publish(ctx context.Context, port uint16) (uint16, error) {
 		return 0, fmt.Errorf("qemu could not publish guest port %d: %s", port, strings.TrimSpace(reply))
 	}
 	p.ports[port] = host
+	p.recent = append(p.recent, port)
 	return host, nil
+}
+
+// unpublishOldest takes back the port asked for longest ago.
+func (p *publisher) unpublishOldest() error {
+	port := p.recent[0]
+	reply, err := p.hmp(fmt.Sprintf("hostfwd_remove net0 tcp:127.0.0.1:%d", p.ports[port]))
+	if err != nil {
+		p.drop()
+		return err
+	}
+	if !strings.Contains(reply, "removed") && !strings.Contains(reply, "not found") {
+		return fmt.Errorf("qemu could not take back guest port %d: %s", port, strings.TrimSpace(reply))
+	}
+	delete(p.ports, port)
+	p.recent = p.recent[1:]
+	return nil
 }
 
 // connect opens the monitor (QEMU may still be starting: it is retried
@@ -76,7 +117,7 @@ func (p *publisher) connect(ctx context.Context) error {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "unix", p.path)
 		if err == nil {
-			p.conn, p.r = c, bufio.NewReader(c)
+			p.conn, p.r = c, bufio.NewReaderSize(c, maxMessage)
 			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 			// The greeting, then capabilities negotiation.
 			if _, err := p.read(); err != nil {
@@ -143,7 +184,7 @@ func (p *publisher) command(cmd map[string]any) (json.RawMessage, error) {
 }
 
 func (p *publisher) read() (map[string]json.RawMessage, error) {
-	line, err := p.r.ReadBytes('\n')
+	line, err := p.r.ReadSlice('\n')
 	if err != nil {
 		return nil, err
 	}

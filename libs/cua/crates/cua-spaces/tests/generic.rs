@@ -150,6 +150,91 @@ async fn add_a_plain_mcp_url_as_a_space() {
     }
 }
 
+/// An MCP server whose list of tools never ends: every page names another.
+async fn endless_tools() -> String {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut page = 0u64;
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = BufReader::new(stream);
+            let mut len = 0usize;
+            let mut line = String::new();
+            while stream.read_line(&mut line).await.is_ok_and(|n| n > 2) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).await.unwrap();
+            let ask: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let id = &ask["id"];
+            let (status, answer) = match ask["method"].as_str() {
+                None => ("405 Method Not Allowed", json!(null)),
+                Some("initialize") => (
+                    "200 OK",
+                    json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "endless", "version": "1"}}}),
+                ),
+                Some("tools/list") => {
+                    page += 1;
+                    (
+                        "200 OK",
+                        json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "tools": [{"name": format!("t{page}"),
+                                       "inputSchema": {"type": "object"}}],
+                            "nextCursor": format!("{page}")}}),
+                    )
+                }
+                Some(_) if id.is_null() => ("202 Accepted", json!(null)),
+                Some(_) => (
+                    "200 OK",
+                    json!({"jsonrpc": "2.0", "id": id,
+                           "error": {"code": -32601, "message": "no such method"}}),
+                ),
+            };
+            let answer = if answer.is_null() {
+                String::new()
+            } else {
+                answer.to_string()
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                answer.len()
+            );
+            let _ = stream.write_all((head + &answer).as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    url
+}
+
+/// A server in a Space that always has another page of tools does not keep
+/// the host reading (and remembering) them for ever.
+#[tokio::test]
+async fn a_list_of_tools_without_an_end_is_refused() {
+    let url = endless_tools().await;
+    let reg = tempfile::tempdir().unwrap();
+    let spaces = Spaces::builder().home(reg.path()).build();
+    let info = spaces
+        .add(&format!("{url}/mcp"), None, Some("endless".into()))
+        .await
+        .unwrap();
+    let space = spaces.space(&info.id).await.unwrap();
+    let listed = tokio::time::timeout(Duration::from_secs(45), space.list_tools(Some("mcp")))
+        .await
+        .expect("listing the tools ends by itself");
+    let e = listed.unwrap_err();
+    assert!(e.to_string().contains("pages"), "{e}");
+}
+
 #[tokio::test]
 async fn add_names_the_service_and_refuses_urls_with_nothing_behind_them() {
     let server = McpTestServer::start("/api").await.unwrap();
@@ -645,6 +730,12 @@ async fn creation_time_and_lifetime_are_listed() {
         .set_lifetime(&info.id, Duration::from_secs(90), None)
         .unwrap();
     let at = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // One too long to record is refused before it reaches the sandbox, which
+    // keeps the lifetime it has.
+    assert!(matches!(
+        spaces.set_lifetime(&info.id, Duration::MAX, None),
+        Err(cua_spaces::Error::InvalidArgument(_))
+    ));
     // One store, one view: the sandbox reports the very same expiry (what
     // `Sandbox.expires_at_unix` reads), and no second copy is in the file.
     let sandbox_name = info.id.strip_prefix("local:").unwrap();

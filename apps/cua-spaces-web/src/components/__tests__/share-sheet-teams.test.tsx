@@ -8,7 +8,7 @@ import { BridgeProvider, defaultTeam, eligibleTeams, useShareSheet } from "@/bri
 import type { DataAdapter } from "@/bridge/adapter";
 import { createDemoAdapter } from "@/bridge/adapters/demo";
 import type { CoreClient } from "@/bridge/core";
-import type { ShareInput, ShareSheetAction, ShareSheetState } from "@/bridge/contracts/share";
+import type { ShareEntry, ShareInput, ShareSheetAction, ShareSheetState } from "@/bridge/contracts/share";
 import ShareSheet from "@/components/share-sheet";
 
 afterEach(() => {
@@ -111,13 +111,13 @@ function cardCore(): CoreClient {
   };
 }
 
-function host(teams: typeof TEAMS | Record<string, never> = TEAMS) {
+function host(teams: typeof TEAMS | Record<string, never> = TEAMS, list: () => Promise<ShareEntry[]> = () => Promise.resolve([])) {
   const base = createDemoAdapter({ latencyMs: 0, stepMs: 0, signedIn: true, onboarded: true });
   const shared: Record<string, unknown>[] = [];
   const adapter = Object.assign(Object.create(base) as DataAdapter, {
     call: ((op: string, args: Record<string, unknown>) => {
       if (op === "teams.list") return Promise.resolve(teams);
-      if (op === "sharing.list") return Promise.resolve([]);
+      if (op === "sharing.list") return list();
       if (op === "sharing.share") {
         shared.push(args);
         return Promise.resolve([{ who: args.who, role: "editor" }]);
@@ -128,10 +128,10 @@ function host(teams: typeof TEAMS | Record<string, never> = TEAMS) {
   return { adapter, shared };
 }
 
-function Opener() {
+function Opener({ signedIn = true }: { signedIn?: boolean }) {
   const { open } = useShareSheet();
   return (
-    <button type="button" onClick={() => void open({ id: "relay:abc", name: "Build box", sdk: undefined }, true)}>
+    <button type="button" onClick={() => void open({ id: "relay:abc", name: "Build box", sdk: undefined }, signedIn)}>
       open
     </button>
   );
@@ -190,5 +190,64 @@ describe("Teams in Share and Add a machine", () => {
     expect(document.querySelector("[data-share-action]")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Start a team" }));
     await waitFor(() => expect(opened).toEqual(["https://app.cua.ai/buy/teams?from=app_card_invite"]));
+  });
+});
+
+describe("who the Share sheet says a Space is shared with", () => {
+  const ada: ShareEntry = { who: "ada@x.test", role: "editor" };
+  const team: ShareEntry = { who: `team:${ACME}`, role: "editor" };
+  const q = (sel: string) => document.querySelector(sel);
+
+  async function openSheet(list: () => Promise<ShareEntry[]>, signedIn = true) {
+    const { adapter, shared } = host(TEAMS, list);
+    render(
+      <BridgeProvider adapter={adapter} core={shareCore()}>
+        <Opener signedIn={signedIn} />
+        <ShareSheet />
+      </BridgeProvider>,
+    );
+    await act(() => new Promise((r) => setTimeout(r, 10)));
+    fireEvent.click(screen.getByText("open"));
+    await waitFor(() => expect(q("[data-share-sheet]")).toBeTruthy());
+    return { shared };
+  }
+
+  it("does not say nobody has access when the list could not be read, and reads it again on Try again", async () => {
+    let reads = 0;
+    await openSheet(() => (++reads === 1 ? Promise.reject(new Error("relay: connection refused")) : Promise.resolve([ada, team])));
+    await waitFor(() => expect(q("[data-share-list-error]")).toBeTruthy());
+    expect(q("[data-share-list-error]")!.textContent).toContain("Couldn't load who this Space is shared with.");
+    expect(q("[data-share-list-error]")!.textContent).toContain("Connection refused");
+    expect(q("[data-share-empty]")).toBeNull();
+    // Acme may already have the Space: offering it here could replace its role.
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(q("[data-share-team]")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(q('[data-share-row="ada@x.test"]')).toBeTruthy());
+    expect(reads).toBe(2);
+    expect(q("[data-share-list-error]")).toBeNull();
+    expect([...document.querySelectorAll("[data-share-team]")].map((b) => b.textContent)).toEqual(["Share with Beta"]);
+  });
+
+  it("says it is loading, not that nobody has access, until the list is read", async () => {
+    let answer!: (shares: ShareEntry[]) => void;
+    await openSheet(() => new Promise((r) => (answer = r)));
+    expect(q("[data-share-loading]")).toBeTruthy();
+    expect(q("[data-share-empty]")).toBeNull();
+    await act(async () => answer([]));
+    expect(q("[data-share-loading]")).toBeNull();
+    expect(q("[data-share-empty]")!.textContent).toBe("Not shared");
+  });
+
+  it("says nothing about who has access while signed out: the list is not read", async () => {
+    let reads = 0;
+    await openSheet(() => {
+      reads++;
+      return Promise.resolve([ada]);
+    }, false);
+    expect(reads).toBe(0);
+    expect(q("[data-share-empty]")).toBeNull();
+    expect(q("[data-share-loading]")).toBeNull();
   });
 });

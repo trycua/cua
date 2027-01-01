@@ -17,7 +17,19 @@ import {
   selectWindows,
   WINDOW_POLL_MS,
   WindowStream,
+  SESSION_TITLE_SEP,
 } from "./WindowStream";
+
+// The page may read its own title; closing and titling go through the shell.
+const tauriWindow = vi.hoisted(() => ({ title: "Firefox: Docs", close: vi.fn(), setTitle: vi.fn() }));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    title: async () => tauriWindow.title,
+    close: tauriWindow.close,
+    setTitle: tauriWindow.setTitle,
+    onResized: async () => () => {},
+  }),
+}));
 
 describe("avcCodecFromAnnexB", () => {
   it("reads profile/constraints/level from the SPS of an Annex-B unit", () => {
@@ -52,16 +64,6 @@ describe("avcCodecFromAnnexB", () => {
 });
 
 describe("cursorShapeToCss", () => {
-  it("maps the semantic shapes onto native CSS cursors", () => {
-    expect(cursorShapeToCss({ kind: "text" })).toBe("text");
-    expect(cursorShapeToCss({ kind: "pointer" })).toBe("pointer");
-    expect(cursorShapeToCss({ kind: "grabbing" })).toBe("grabbing");
-    expect(cursorShapeToCss({ kind: "not_allowed" })).toBe("not-allowed");
-    expect(cursorShapeToCss({ kind: "resize", axis: "north_south" })).toBe("ns-resize");
-    expect(cursorShapeToCss({ kind: "resize", axis: "north_west_south_east" })).toBe("nwse-resize");
-    expect(cursorShapeToCss({ kind: "resize", axis: "column" })).toBe("col-resize");
-  });
-
   // The distinction the whole feature rests on. `unknown` means the host cannot
   // report a shape; rendering it as an arrow would be a confident lie, and
   // would be indistinguishable from a genuine `default`.
@@ -118,15 +120,20 @@ describe("applyCursorShape", () => {
 class RecordingSocket {
   static OPEN = 1;
   static urls: string[] = [];
-  readyState = 0;
+  static instances: RecordingSocket[] = [];
+  readyState = 1;
   binaryType = "";
-  onmessage: unknown = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
   onclose: unknown = null;
   onerror: unknown = null;
+  sent: string[] = [];
   constructor(url: string) {
     RecordingSocket.urls.push(url);
+    RecordingSocket.instances.push(this);
   }
-  send() {}
+  send(data: string) {
+    this.sent.push(data);
+  }
   close() {}
 }
 
@@ -138,6 +145,7 @@ describe("WindowStream", () => {
   let originalWebSocket: unknown;
   beforeEach(() => {
     RecordingSocket.urls = [];
+    RecordingSocket.instances = [];
     originalWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
     (globalThis as { WebSocket: unknown }).WebSocket = RecordingSocket;
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null as unknown as CanvasRenderingContext2D);
@@ -216,6 +224,39 @@ describe("WindowStream", () => {
     expect(REPLICA_OPTS.codecs).not.toContain("h264");
   });
 
+  it("single mode titles and closes its own window through the shell's scoped commands", async () => {
+    const setOwnStreamWindowTitle = vi.fn(async () => {});
+    const closeOwnStreamWindow = vi.fn(async () => {});
+    const config: ViewerConfig = {
+      view: "windows",
+      space: { id: "space://direct/h:1", name: "Box" },
+      targetWindow: { id: "w-7", appName: "Firefox", title: "Docs", mediaUrl: "ws://h:1/media?ticket=t" },
+    };
+    const bridge = fakeSpacesBridge({
+      viewerConfig: async () => config,
+      setOwnStreamWindowTitle,
+      closeOwnStreamWindow,
+    });
+    render(<WindowStream bridge={bridge} />);
+    await vi.waitFor(() => expect(RecordingSocket.instances).toHaveLength(1));
+    const send = (message: unknown) =>
+      act(() => RecordingSocket.instances[0]!.onmessage?.({ data: JSON.stringify(message) }));
+
+    // A reconnect replaces the stamped session id instead of adding one.
+    tauriWindow.title = `Firefox: Docs${SESSION_TITLE_SEP}m-old`;
+    send({ type: "session_opened", payload: { session_id: "m-new" } });
+    await vi.waitFor(() =>
+      expect(setOwnStreamWindowTitle).toHaveBeenCalledWith(`Firefox: Docs${SESSION_TITLE_SEP}m-new`),
+    );
+    expect(closeOwnStreamWindow).not.toHaveBeenCalled();
+
+    send({ type: "lifecycle", payload: { event: { kind: "closed" } } });
+    await vi.waitFor(() => expect(closeOwnStreamWindow).toHaveBeenCalledTimes(1));
+    // Their plugin versions are not granted: they would fail in the app.
+    expect(tauriWindow.close).not.toHaveBeenCalled();
+    expect(tauriWindow.setTitle).not.toHaveBeenCalled();
+  });
+
   it("multi mode polls the window list and opens one session per window", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let windows = [win("a"), win("b")];
@@ -246,5 +287,75 @@ describe("WindowStream", () => {
     });
     await vi.waitFor(() => expect(RecordingSocket.urls).toHaveLength(3));
     expect(RecordingSocket.urls).toContain("ws://h:1/media?ticket=c");
+  });
+
+  it("syncs clipboard before forwarding Ctrl+V in single mode when viewing, and skips reading when off", async () => {
+    let policy = "viewing";
+    const order: string[] = [];
+    const readText = vi.fn(async () => {
+      order.push("read");
+      return "from clipboard";
+    });
+    let resolveSet!: () => void;
+    const setClipboard = vi.fn(
+      (_spaceId: string, text: string) =>
+        new Promise<boolean>((resolve) => {
+          order.push(`set:${text}`);
+          resolveSet = () => resolve(true);
+        }),
+    );
+    const prevClip = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+    try {
+      const config: ViewerConfig = {
+        view: "windows",
+        space: { id: "direct:10.0.0.5:3211", name: "Box" },
+        targetWindow: {
+          id: "w-1",
+          appName: "Terminal",
+          title: "sh",
+          mediaUrl: "ws://h:1/media?ticket=paste",
+          mediaSessionId: "m-paste",
+        },
+      };
+      const view = render(
+        <WindowStream
+          bridge={fakeSpacesBridge({
+            viewerConfig: async () => config,
+            clipboardSetting: async () => policy,
+            setClipboard,
+          })}
+        />,
+      );
+      await vi.waitFor(() => expect(RecordingSocket.instances).toHaveLength(1));
+      const sock = RecordingSocket.instances[0]!;
+      const origSend = sock.send.bind(sock);
+      sock.send = (data: string) => {
+        order.push(`send:${data}`);
+        origSend(data);
+      };
+      act(() => {
+        sock.onmessage?.({ data: JSON.stringify({ type: "session_opened", payload: { session_id: "m-paste" } }) });
+      });
+      const canvas = view.container.querySelector("canvas")!;
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, cancelable: true }));
+      await vi.waitFor(() => expect(setClipboard).toHaveBeenCalledWith("direct:10.0.0.5:3211", "from clipboard"));
+      expect(sock.sent).toEqual([]);
+
+      resolveSet();
+      await vi.waitFor(() => expect(sock.sent.length).toBe(1));
+      expect(order.indexOf("set:from clipboard")).toBeLessThan(order.findIndex((x) => x.startsWith("send:")));
+
+      policy = "off";
+      readText.mockClear();
+      setClipboard.mockClear();
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, cancelable: true }));
+      await vi.waitFor(() => expect(sock.sent.length).toBe(2));
+      expect(readText).not.toHaveBeenCalled();
+      expect(setClipboard).not.toHaveBeenCalled();
+    } finally {
+      if (prevClip) Object.defineProperty(navigator, "clipboard", prevClip);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });

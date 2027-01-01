@@ -55,6 +55,11 @@ pub fn is_warming_home<S: std::hash::BuildHasher>(
     labels.contains_key("cua.hidden")
 }
 
+/// Takes a home's marks off `labels`: what a copy of a home must not keep.
+pub fn strip_labels(labels: &mut BTreeMap<String, String>) {
+    labels.retain(|k, _| k != LABEL_HOME && !k.starts_with("cua.home.") && k != "cua.hidden");
+}
+
 /// Where the app writes what the person approved while a home runs.
 pub fn grants_path(cua_home: &Path) -> PathBuf {
     cua_home.join("agent-home").join("grants.json")

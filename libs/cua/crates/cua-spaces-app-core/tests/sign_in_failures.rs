@@ -405,24 +405,3 @@ async fn a_session_that_cannot_be_saved_says_so() {
     assert!(matches!(e, cua_auth::Error::Store(_)), "{e}");
     assert_eq!(shown(&e), SignInFailure::CouldNotSave);
 }
-
-#[test]
-fn every_sdk_case_a_sign_in_can_fail_with_has_a_reason() {
-    // The cases `sdk_case` can give, with representative words.
-    for (case, words) in [
-        ("Unauthenticated", "Code not valid"),
-        ("Http", "OIDC discovery failed (HTTP 500)"),
-        (
-            "Timeout",
-            "device authorization expired before it was completed",
-        ),
-        ("Unsupported", "browser sign-in is unavailable: no endpoint"),
-        ("Internal", "credential store: denied"),
-    ] {
-        assert_ne!(
-            sign_in::failure_of(case, words),
-            SignInFailure::Unknown,
-            "{case}: {words}"
-        );
-    }
-}

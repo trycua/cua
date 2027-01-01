@@ -577,7 +577,7 @@ final class LumeMCPServer {
 
     // MARK: - Tool Call Handler
 
-    private func handleToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
+    func handleToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
         let startedAt = Date()
         let result: CallTool.Result
         do {
@@ -708,14 +708,21 @@ final class LumeMCPServer {
                 isError: true)
         }
 
-        var sharedDirectories: [SharedDirectory] = []
-        if let sharedDir = args?["shared_dir"]?.stringValue {
-            // Expand ~ to home directory
-            let expandedPath = (sharedDir as NSString).expandingTildeInPath
-            sharedDirectories.append(SharedDirectory(hostPath: expandedPath, tag: "shared", readOnly: false))
+        let sharedDirectories: [SharedDirectory]
+        do {
+            sharedDirectories = try Self.sharedDirectories(args)
+        } catch {
+            return CallTool.Result(content: [.text("Error: \(error)")], isError: true)
         }
 
-        // Run VM in detached task to avoid blocking (same pattern as HTTP API)
+        if controller.isGuestRunning(name: name, storage: storage) {
+            return CallTool.Result(
+                content: [.text("Error: \(VMError.alreadyRunning(name).localizedDescription)")],
+                isError: true)
+        }
+
+        // `runVM` returns only when the guest stops, so it runs in its own task.
+        let run = VMRunOutcome()
         Task.detached { @MainActor @Sendable in
             do {
                 let vmController = LumeController()
@@ -728,7 +735,9 @@ final class LumeMCPServer {
                     vncPolicy: vncPolicy,
                     telemetryTransport: .mcpStdio
                 )
+                run.end = .success(())
             } catch {
+                run.end = .failure(error)
                 Logger.error(
                     "Failed to start VM in background task",
                     metadata: [
@@ -738,11 +747,30 @@ final class LumeMCPServer {
             }
         }
 
-        // Wait briefly for VM to initialize and get IP
-        try await Task.sleep(nanoseconds: 2_000_000_000)  // 2 seconds
+        let start = try await Self.waitForStart(
+            of: run, isStarted: { controller.isGuestRunning(name: name, storage: storage) })
+        switch start {
+        case .failed(let reason):
+            return CallTool.Result(
+                content: [.text("Error: VM '\(name)' did not start: \(reason)")], isError: true)
+        case .pending:
+            return CallTool.Result(
+                content: [
+                    .text(
+                        "VM '\(name)' is still starting. "
+                            + "Call lume_get_vm to see when its status is running.")
+                ])
+        case .started:
+            break
+        }
 
-        // Get VM details after starting to return IP
+        // The guest may have stopped again by now; report only what is true.
         let vmDetails = try controller.getDetails(name: name, storage: storage)
+        guard vmDetails.status == "running" else {
+            return CallTool.Result(
+                content: [.text("Error: VM '\(name)' started but is now \(vmDetails.status)")],
+                isError: true)
+        }
         var response = "VM '\(name)' started successfully."
         if let ip = vmDetails.ipAddress {
             response += "\nIP Address: \(ip)"
@@ -753,6 +781,40 @@ final class LumeMCPServer {
         }
 
         return CallTool.Result(content: [.text(response)])
+    }
+
+    /// The directory `lume_run_vm` shares with the guest, from its `shared_dir`.
+    static func sharedDirectories(_ args: [String: Value]?) throws -> [SharedDirectory] {
+        guard let path = args?["shared_dir"]?.stringValue else { return [] }
+        return [
+            try .automounted(
+                hostPath: (path as NSString).expandingTildeInPath, readOnly: false)
+        ]
+    }
+
+    enum VMStart: Equatable {
+        case started
+        case failed(String)
+        /// Neither running nor failed yet, such as while its image is pulled.
+        case pending
+    }
+
+    /// Waits until the guest started or its run ended, for up to `timeout` seconds.
+    static func waitForStart(
+        of run: VMRunOutcome, isStarted: () -> Bool, timeout: TimeInterval = 30,
+        interval: TimeInterval = 0.25
+    ) async throws -> VMStart {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while true {
+            switch run.end {
+            case .failure(let error): return .failed(error.localizedDescription)
+            case .success: return .failed("it stopped right after it started")
+            case nil: break
+            }
+            if isStarted() { return .started }
+            if ContinuousClock.now >= deadline { return .pending }
+            try await Task.sleep(for: .seconds(interval))
+        }
     }
 
     private func handleStopVM(_ args: [String: Value]?) async throws -> CallTool.Result {
@@ -793,6 +855,14 @@ final class LumeMCPServer {
         try controller.updateSettings(
             name: name, diskSize: diskSize, storage: storage, noBackup: noBackup,
             keepBackup: keepBackup, dryRun: dryRun)
+        if dryRun {
+            return CallTool.Result(
+                content: [
+                    .text(
+                        "Dry run: VM '\(name)' disk can be resized to \(diskSizeString). "
+                            + "Nothing was changed.")
+                ])
+        }
         return CallTool.Result(
             content: [.text("VM '\(name)' disk resized to \(diskSizeString) successfully.")])
     }
@@ -941,4 +1011,10 @@ extension Value {
         }
         return nil
     }
+}
+
+/// How the run of a VM in a background task ended; nil while it goes on.
+@MainActor
+final class VMRunOutcome {
+    var end: Result<Void, Error>?
 }

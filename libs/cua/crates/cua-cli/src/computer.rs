@@ -3,6 +3,7 @@
 //! keyboard, clipboard, windows (`WindowsService`) and accessibility
 //! (`AccessibilityService`).
 
+use crate::shell;
 use cua_sdk::{CuaError, SpacesdClient};
 use cua_spacesd_client::{KeySpec, pb};
 use std::sync::Arc;
@@ -233,13 +234,15 @@ impl Computer {
         Ok((n.width as f64 / s, n.height as f64 / s))
     }
 
-    /// Runs a shell line.
+    /// Runs a line in the guest's shell (`/bin/sh`, `cmd.exe` on Windows).
     pub async fn shell(
         &self,
         line: &str,
         timeout_ms: Option<u32>,
     ) -> Result<cua_sdk::ProcessOutput, CuaError> {
-        self.env.sh(line.to_string(), timeout_ms).await
+        let mut cmd = shell::command_of(&shell::line_argv(&self.env, line).await?);
+        cmd.timeout_ms = timeout_ms;
+        self.env.run(cmd).await
     }
 
     // ----------------------------------------------------------- windows
@@ -383,22 +386,12 @@ impl Computer {
         args: Vec<String>,
         focus_wait: std::time::Duration,
     ) -> Result<(u32, Option<pb::WindowInfo>), CuaError> {
-        let before: std::collections::HashSet<String> = self
-            .windows("")
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(window_id)
-            .collect();
+        let before = self.windows("").await.ok();
         let pid = self.launch(app, args).await?;
         let deadline = tokio::time::Instant::now() + focus_wait;
         loop {
-            let new = self
-                .windows("")
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .find(|w| !before.contains(&window_id(w)) && !window_id(w).is_empty());
+            let now = self.windows("").await.unwrap_or_default();
+            let new = new_window(before.as_deref(), now);
             if let Some(w) = new {
                 if !w.focused {
                     // Best effort: the window is there even if it cannot be
@@ -519,6 +512,20 @@ impl Computer {
 /// Internal helper windows hidden from listings.
 const SKIP_TITLES: &[&str] = &["Chrome Legacy Window"];
 
+/// The first window of `now` that was not there `before`. Without a list from
+/// before, none is known to be new: guessing would raise a window of another
+/// app, and what is typed next would go there.
+fn new_window(
+    before: Option<&[pb::WindowInfo]>,
+    now: Vec<pb::WindowInfo>,
+) -> Option<pb::WindowInfo> {
+    let before = before?;
+    now.into_iter().find(|w| {
+        let id = window_id(w);
+        !id.is_empty() && !before.iter().any(|b| window_id(b) == id)
+    })
+}
+
 /// A window's id.
 pub fn window_id(w: &pb::WindowInfo) -> String {
     w.r#ref.as_ref().map(|r| r.id.clone()).unwrap_or_default()
@@ -593,14 +600,27 @@ fn mouse_button(b: &str) -> Result<pb::MouseButton, CuaError> {
     })
 }
 
-/// Splits `cmd+c`, `ctrl-shift-s` into keys.
+/// Splits `cmd+c`, `ctrl-shift-s` into keys. A `+` or `-` where a key belongs
+/// is that key: `cmd+-` is cmd and minus, `ctrl++` is ctrl and plus.
 pub fn split_keys(s: &str) -> Vec<String> {
-    s.replace('-', "+")
-        .split('+')
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(str::to_string)
-        .collect()
+    const SEPARATORS: [char; 2] = ['+', '-'];
+    let mut keys = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let end = match rest.strip_prefix(SEPARATORS) {
+            // Only the end or another separator can follow a key.
+            Some(after) if after.is_empty() || after.trim_start().starts_with(SEPARATORS) => 1,
+            _ => rest.find(SEPARATORS).unwrap_or(rest.len()),
+        };
+        let (key, after) = rest.split_at(end);
+        let key = key.trim();
+        if !key.is_empty() {
+            keys.push(key.to_string());
+        }
+        let after = after.trim_start();
+        rest = after.strip_prefix(SEPARATORS).unwrap_or(after).trim_start();
+    }
+    keys
 }
 
 #[cfg(test)]
@@ -620,6 +640,60 @@ mod tests {
     fn splits_hotkeys() {
         assert_eq!(split_keys("cmd+c"), ["cmd", "c"]);
         assert_eq!(split_keys("ctrl-shift-s"), ["ctrl", "shift", "s"]);
+    }
+
+    #[test]
+    fn plus_and_minus_are_keys_where_a_key_belongs() {
+        for (spec, keys) in [
+            ("cmd+-", &["cmd", "-"][..]),
+            ("cmd--", &["cmd", "-"]),
+            ("ctrl++", &["ctrl", "+"]),
+            ("ctrl-+", &["ctrl", "+"]),
+            ("ctrl+shift++", &["ctrl", "shift", "+"]),
+            ("ctrl+-+shift", &["ctrl", "-", "shift"]),
+            (" cmd + - ", &["cmd", "-"]),
+            ("-", &["-"]),
+            ("+", &["+"]),
+        ] {
+            assert_eq!(split_keys(spec), keys, "{spec:?}");
+            for key in keys {
+                assert!(KeySpec::parse(key).is_ok(), "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stray_separators_add_no_key() {
+        for (spec, keys) in [
+            ("", &[][..]),
+            ("  ", &[]),
+            ("cmd+", &["cmd"]),
+            ("+c", &["c"]),
+            ("cmd++c", &["cmd", "c"]),
+            ("ctrl + shift - s", &["ctrl", "shift", "s"]),
+            ("cmd+é", &["cmd", "é"]),
+        ] {
+            assert_eq!(split_keys(spec), keys, "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_is_new_only_against_a_known_list() {
+        let w = |id: &str| pb::WindowInfo {
+            r#ref: Some(pb::WindowRef {
+                id: id.into(),
+                epoch: 1,
+            }),
+            ..Default::default()
+        };
+        let id = |n: Option<pb::WindowInfo>| n.map(|n| window_id(&n));
+        let now = || vec![w(""), w("mail"), w("app")];
+        assert_eq!(
+            id(new_window(Some(&[w("mail")]), now())),
+            Some("app".into())
+        );
+        assert_eq!(id(new_window(Some(&[]), now())), Some("mail".into()));
+        assert_eq!(id(new_window(None, now())), None, "the list was unreadable");
     }
 
     #[test]

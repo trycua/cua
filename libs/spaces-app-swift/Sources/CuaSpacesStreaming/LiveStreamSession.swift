@@ -40,6 +40,8 @@ public final class LiveStreamSession: ObservableObject {
     @Published public private(set) var surfaceSize: CGSize = .zero
     @Published public private(set) var status: Status = .idle
     @Published public private(set) var windows: [StreamWindow] = []
+    /// Why the last window list failed (`nil` once one is read).
+    @Published public private(set) var windowsFailure: String?
     @Published public private(set) var source: StreamSource = .desktop
     @Published public private(set) var title: String = ""
     /// True while a stream that dropped opens again by itself (its Space or
@@ -66,6 +68,8 @@ public final class LiveStreamSession: ObservableObject {
     @Published public private(set) var localParticipant: Participant?
     /// The display name this session joined under, if it has joined.
     @Published public private(set) var presenceName: String?
+    /// The color asked for with that name: every open joins again with it.
+    private var presenceColor: String?
     /// The SDK's presence model (interpolated cursors, shapes, idle fade,
     /// staleness), fed every event of this session. `PresenceOverlay` draws
     /// it. Nil until presence is joined.
@@ -114,7 +118,9 @@ public final class LiveStreamSession: ObservableObject {
     private var currentTargetHandle: TargetHandle?
     private var presence: SpacePresence?
     private var presenceTask: Task<Void, Never>?
-    private var presenceJoining = false
+    /// The generation whose presence join is in flight. A join left behind by
+    /// a stop must not keep the next open from joining.
+    private var presenceJoining: UInt64?
     private var roster = PresenceRoster()
     private var nextInputSequence: UInt64 = 1
     /// Recent batches by first sequence, so the ones the Space refused as
@@ -127,6 +133,11 @@ public final class LiveStreamSession: ObservableObject {
         case input([InteractiveInputEvent])
         case paste([InteractiveInputEvent], String)
     }
+    /// Input for the stream `reopenActivating` is opening again: the refused
+    /// batches, then whatever is sent until it is up. Nil when none is.
+    private var reopenInput: [[InteractiveInputEvent]]?
+    /// Counts those reopens: one that was dropped leaves the next one's input.
+    private var reopens: UInt64 = 0
     /// Clipboard transfers started and the newest one that landed, and its
     /// text while the stream lasts.
     private var clipboardStarted: UInt64 = 0
@@ -150,6 +161,12 @@ public final class LiveStreamSession: ObservableObject {
     /// Why the last open failed, while reconnecting (the status stays
     /// `.connecting` between tries).
     private var lastOpenFailure: String?
+    /// Why the transport a reopen brought up dropped again before that reopen
+    /// was over: the try failed, whatever the status says.
+    private var lostWhileReopening: String?
+    /// The streamed target closed. A frame of it still in the decoder is not
+    /// a sign that it is back.
+    private var targetClosed = false
     /// The wait before each reopen of a stream that dropped; after the last
     /// try fails, the stream fails (Try again). About half a minute in all:
     /// the app's supervisor starts a daemon that died again within seconds.
@@ -202,11 +219,24 @@ public final class LiveStreamSession: ObservableObject {
     }
     private var openReported = false
 
+    /// Reads the windows the source menu offers. A list that could not be
+    /// read says why in `windowsFailure` and keeps the last one; it is not
+    /// the stream's failure: the picture and its reconnects go on.
     public func refreshWindows() async {
+        _ = try? await listWindows()
+    }
+
+    /// The Space's windows now, or why they could not be listed.
+    @discardableResult
+    func listWindows() async throws -> [StreamWindow] {
         do {
-            windows = try await provider.availableWindows()
+            let listed = try await provider.availableWindows()
+            windows = listed
+            windowsFailure = nil
+            return listed
         } catch {
-            status = .failed("could not list windows: \(error)")
+            windowsFailure = "could not list windows: \(error)"
+            throw error
         }
     }
 
@@ -215,15 +245,25 @@ public final class LiveStreamSession: ObservableObject {
         guard newSource != source || status == .idle else { return }
         cancelReconnect()
         dropHeldInput()
-        await teardownTransport()
+        let old = detachTransport()
         if newSource != source { activatesOnInput = false }
         source = newSource
         title = newSource.label
+        status = .connecting
+        let generation = generation
+        await old.close()
+        // Stopped, started or switched again while the old one closed: that
+        // call decides what is open now.
+        guard self.generation == generation else {
+            await opening?.value
+            return
+        }
         await begin()
     }
 
     /// Opens the current source. A start while one is in flight joins it;
-    /// a start while streaming does nothing.
+    /// a start while streaming does nothing; one after a failure closes the
+    /// transport that failed and opens another.
     public func start() async {
         // A stream that dropped is already opening again.
         if reconnecting != nil { return }
@@ -232,26 +272,78 @@ public final class LiveStreamSession: ObservableObject {
             return
         }
         // A transport already open (streaming or suspended) stays.
-        guard media == nil else { return }
+        if media != nil {
+            guard case .failed = status else { return }
+            let old = detachTransport()
+            status = .connecting
+            let generation = generation
+            await old.close()
+            // Stopped, started or switched while the old one closed: that
+            // call decides what is open now.
+            guard self.generation == generation else {
+                await opening?.value
+                return
+            }
+        }
         await begin()
+    }
+
+    /// The view showing this session went away while the session was popped
+    /// out: nothing is left to stop it but the panel, when it closes.
+    private(set) var stopsWhenPoppedIn = false
+
+    /// The screen view for this session appeared: starts the stream unless it
+    /// runs already. `name`: who joins presence. Runs in the view's `.task`,
+    /// so it is cancelled when the view goes away.
+    func screenAppeared(as name: String?) async {
+        stopsWhenPoppedIn = false
+        if let name { await joinPresence(as: name) }
+        await refreshWindows()
+        // The view went away while the window list was on its way, and its
+        // stop has already run: a stream opened now is one nobody would stop.
+        guard !Task.isCancelled else { return }
+        if status == .idle { await start() }
+    }
+
+    /// The screen view for this session went away.
+    func screenDisappeared() async {
+        if isPoppedOut {
+            stopsWhenPoppedIn = true
+        } else {
+            await stop()
+        }
+    }
+
+    /// The pop-out showing this session closed.
+    func poppedIn() {
+        isPoppedOut = false
+        guard stopsWhenPoppedIn else { return }
+        stopsWhenPoppedIn = false
+        Task { await stop() }
     }
 
     public func stop() async {
         cancelReconnect()
         dropHeldInput()
-        await teardownTransport()
+        // Idle at once: a start that arrives while the old transport closes
+        // opens a new one, which nothing below may touch.
+        let old = detachTransport()
         activatesOnInput = false
         status = .idle
         frame = nil
         decodedFrameCount = 0
         droppedBeforeKeyframeCount = 0
         decodeFailureCount = 0
+        await old.close()
     }
 
-    /// A fresh open of the current source, superseding any in flight.
-    private func begin() async {
+    /// A fresh open of the current source, superseding any in flight. False
+    /// when it was itself superseded.
+    @discardableResult
+    private func begin() async -> Bool {
         generation &+= 1
         let generation = generation
+        targetClosed = false
         status = .connecting
         frame = nil
         let carried = openClock
@@ -266,14 +358,22 @@ public final class LiveStreamSession: ObservableObject {
         }
         opening = task
         await task.value
-        if self.generation == generation { opening = nil }
+        guard self.generation == generation else { return false }
+        opening = nil
+        return true
     }
 
     /// The stream dropped while it was up: open it again, backing off, with
     /// `isReconnecting` set and the status `.connecting`; `.failed` only
     /// when every try fails.
     private func transportLost(_ why: String) {
-        guard reconnecting == nil else { return }
+        guard reconnecting == nil else {
+            // The reopen under way brought this one up: that try failed.
+            lostWhileReopening = why
+            status = .connecting
+            frame = nil
+            return
+        }
         guard !reconnectDelays.isEmpty else {
             status = .failed(why)
             return
@@ -289,13 +389,27 @@ public final class LiveStreamSession: ObservableObject {
     private func reconnect(after lost: String) async {
         var why = lost
         for delay in reconnectDelays {
-            await teardownTransport()
+            // Cancelled: the session belongs to whoever cancelled this.
+            if Task.isCancelled { return }
+            let old = detachTransport()
             status = .connecting
+            await old.close()
             try? await Task.sleep(for: delay)
             if Task.isCancelled { return }
             lastOpenFailure = nil
+            lostWhileReopening = nil
             await begin()
             if Task.isCancelled { return }
+            if targetClosed {
+                // The window is gone: another try cannot bring it back.
+                reconnecting = nil
+                isReconnecting = false
+                return
+            }
+            if let lost = lostWhileReopening {
+                why = lost
+                continue
+            }
             if media != nil, status == .streaming {
                 // Open again; `isReconnecting` lasts until its first frame.
                 reconnecting = nil
@@ -304,7 +418,13 @@ public final class LiveStreamSession: ObservableObject {
             why = lastOpenFailure ?? why
         }
         reconnecting = nil
-        isReconnecting = false
+        fail(why)
+    }
+
+    /// The stream failed. Unless the reopen loop is still trying, nothing is
+    /// reconnecting any more.
+    private func fail(_ why: String) {
+        if reconnecting == nil { isReconnecting = false }
         status = .failed(why)
     }
 
@@ -315,32 +435,42 @@ public final class LiveStreamSession: ObservableObject {
         lastOpenFailure = nil
     }
 
-    private func teardownTransport() async {
+    /// What `detachTransport` took out of the session, still to be closed.
+    private struct Detached {
+        var presence: SpacePresence?
+        var media: SpaceStreamSession?
+
+        func close() async {
+            if let presence { try? await presence.leave() }
+            if let media { _ = try? await media.close() }
+        }
+    }
+
+    /// Takes the transport out of the session and resets its state, all before
+    /// the first await: closing takes a round trip to the Space, and a start,
+    /// stop or switch that arrives during it must find nothing half torn down.
+    private func detachTransport() -> Detached {
         // Anything opening now is superseded; it closes its own transport.
         generation &+= 1
+        let detached = Detached(presence: presence, media: media)
         opening = nil
         presenceTask?.cancel()
-        presenceTask = nil
-        if let presence { try? await presence.leave() }
-        presence = nil
-        presenceView = nil
-        roster = PresenceRoster()
+        clearPresence()
         relay?.detach()
         relay = nil
-        if let media { _ = try? await media.close() }
         media = nil
         sessionID = nil
         currentTargetHandle = nil
-        participants = []
-        localParticipant = nil
         nextInputSequence = 1
         sentBatches = []
         inputFailure = nil
+        targetClosed = false
         decoder?.reset()
         decoder = nil
         // A frame still waiting for the main actor is let go now.
         mailbox?.clear()
         mailbox = nil
+        return detached
     }
 
     // MARK: - Source
@@ -386,7 +516,7 @@ public final class LiveStreamSession: ObservableObject {
             // viewer's participant when it opens the media session, so the
             // Space attributes this viewer's input to its own presence cursor
             // (never an agent's) and draws no agent cursor for it.
-            if let presenceName, presence == nil { await startPresence(presenceName, color: nil, upTo: Self.presenceWait) }
+            if let presenceName, presence == nil { await startPresence(presenceName, color: presenceColor, upTo: Self.presenceWait) }
             openClock.mark(.presence)
             guard self.generation == generation else { return }
             let policy = activatesOnInput ? "allow_activation" : SpaceStreamProvider.inputPolicy(for: source)
@@ -406,14 +536,17 @@ public final class LiveStreamSession: ObservableObject {
             relay.setSession(id)
             if case let .window(window) = source {
                 currentTargetHandle = TargetHandle(window.id)
-                if window.surfaceSize != .zero { surfaceSize = window.surfaceSize }
+                if let size = StreamGeometry.surface(window.surfaceSize) { surfaceSize = size }
             } else {
                 title = "Full desktop"
             }
             guard media.codec() == "h264" else {
-                status = .failed("the server selected \(media.codec()); this client decodes h264")
+                fail("the server selected \(media.codec()); this client decodes h264")
                 return
             }
+            // The window closed while this was opening: the stream has failed,
+            // and nothing more comes on it.
+            guard !targetClosed else { return }
             status = .streaming
             // A session joined mid-GOP sees only P-frames until the next
             // natural keyframe. The SDK gates on a keyframe; ask for one now.
@@ -422,11 +555,11 @@ public final class LiveStreamSession: ObservableObject {
         } catch {
             relay.detach()
             guard self.generation == generation else { return }
-            if isReconnecting {
+            if reconnecting != nil {
                 // The reopen loop tries again (or fails with this).
                 lastOpenFailure = "\(error)"
             } else {
-                status = .failed("\(error)")
+                fail("\(error)")
             }
         }
     }
@@ -440,16 +573,20 @@ public final class LiveStreamSession: ObservableObject {
             let kind = body["kind"] as? String ?? body["event"] as? String ?? ""
             if let g = body["geometry"] as? [String: Any],
                let w = (g["width_px"] as? NSNumber)?.doubleValue,
-               let h = (g["height_px"] as? NSNumber)?.doubleValue {
+               let h = (g["height_px"] as? NSNumber)?.doubleValue,
+               let size = StreamGeometry.surface(CGSize(width: w, height: h)) {
                 // Authoritative for the coordinate space — see `StreamGeometry`.
-                surfaceSize = CGSize(width: w, height: h)
+                surfaceSize = size
                 decoder?.reset()
                 requestKeyframeThrottled(force: true)
             }
             if let newTitle = body["title"] as? String, !newTitle.isEmpty { title = newTitle }
             if kind.contains("suspend") { status = .suspended(body["reason"] as? String ?? kind) }
             if kind.contains("resume") { status = .streaming }
-            if kind.contains("close") { status = .failed("the streamed target closed") }
+            if kind.contains("close") {
+                targetClosed = true
+                fail("the streamed target closed")
+            }
         case "interactive_input_acknowledgement", "interactive_input_ack", "input_ack":
             if let through = (body["through_sequence"] as? NSNumber)?.uint64Value {
                 inputEventsAcknowledged = through
@@ -470,7 +607,7 @@ public final class LiveStreamSession: ObservableObject {
                 inputFailure = nil
             }
         case "error":
-            status = .failed("stream \(body["code"] ?? "error"): \(body["message"] ?? "")")
+            fail("stream \(body["code"] ?? "error"): \(body["message"] ?? "")")
         case "closed":
             // The transport dropped under a stream that was up (the Space or
             // the local daemon went away): it opens again by itself.
@@ -490,9 +627,11 @@ public final class LiveStreamSession: ObservableObject {
     /// Announce this client as a participant, so the cursor it publishes is
     /// attributed rather than dropped. Needs the Space's `presence` feature.
     public func joinPresence(as name: String, color: String? = nil) async {
+        // The screen view joins by name alone: the color stays that name's.
+        if color != nil || name != presenceName { presenceColor = color }
         presenceName = name
         guard presence == nil, media != nil else { return }
-        await startPresence(name, color: color)
+        await startPresence(name, color: presenceColor)
     }
 
     /// The longest a stream's open waits for presence to join before it opens
@@ -520,15 +659,28 @@ public final class LiveStreamSession: ObservableObject {
 
     private func startPresence(_ name: String, color: String?) async {
         // One join at a time: the stream's open and the view may both ask.
-        guard presence == nil, !presenceJoining else { return }
-        presenceJoining = true
-        defer { presenceJoining = false }
+        let generation = generation
+        guard presence == nil, presenceJoining != generation else { return }
+        presenceJoining = generation
+        defer { if presenceJoining == generation { presenceJoining = nil } }
         do {
             let session = try await provider.joinPresence(name: name, color: color, source: source)
+            // Stopped or switched during the join: nothing would ever leave it.
+            guard self.generation == generation, presence == nil else {
+                try? await session.leave()
+                return
+            }
             presence = session
             presenceView = session.view()
-            let me = try await session.me()
-            let members = try await session.roster()
+            let me: PresenceParticipant, members: [PresenceMember]
+            do {
+                me = try await session.me()
+                members = try await session.roster()
+            } catch {
+                return presenceEnded(session)
+            }
+            // Torn down during those reads: teardown left it already.
+            guard presence === session else { return }
             publish(roster.apply(me: me, members: members, surfaceSize: surfaceSize))
             presenceTask = Task { [weak self] in
                 // Bounded per call; ends with the task (teardown cancels it),
@@ -540,7 +692,7 @@ public final class LiveStreamSession: ObservableObject {
                 // next call, spinning the main actor on SDK calls for as
                 // long as the stream stayed open.
                 var failures = 0
-                while !Task.isCancelled {
+                while !Task.isCancelled, self != nil {
                     let event: CuaSDK.PresenceEvent?
                     do {
                         event = try await session.nextEvent(timeoutMs: 1_000)
@@ -555,9 +707,12 @@ public final class LiveStreamSession: ObservableObject {
                         continue
                     }
                     guard let event else { break }
-                    self?.apply(event)
+                    self?.apply(event, from: session)
                 }
-                if !Task.isCancelled { self?.presenceEnded(session) }
+                guard !Task.isCancelled else { return }
+                // A session released without `stop()` still leaves.
+                guard let self else { return _ = try? await session.leave() }
+                self.presenceEnded(session)
             }
         } catch {
             // Presence is optional: a Space without it still streams.
@@ -575,16 +730,25 @@ public final class LiveStreamSession: ObservableObject {
     /// reconnect or a source switch) joins again.
     private func presenceEnded(_ session: SpacePresence) {
         guard presence === session else { return }
+        clearPresence()
+        Task { try? await session.leave() }
+    }
+
+    private func clearPresence() {
         presenceTask = nil
         presence = nil
+        // It names the window of the stream that is going away.
+        pendingCursor = nil
         presenceView = nil
         roster = PresenceRoster()
         participants = []
         localParticipant = nil
-        Task { try? await session.leave() }
     }
 
-    private func apply(_ event: CuaSDK.PresenceEvent) {
+    private func apply(_ event: CuaSDK.PresenceEvent, from session: SpacePresence) {
+        // Torn down while this event was on its way: the roster is another
+        // session's now, or nobody's, and nothing would take it out again.
+        guard presence === session else { return }
         _ = presenceView?.apply(event: event, localMs: presenceNowMs())
         publish(roster.apply(event: event, surfaceSize: surfaceSize))
     }
@@ -643,7 +807,9 @@ public final class LiveStreamSession: ObservableObject {
     private var pendingCursor: PresenceCursor?
     private var cursorSend: Task<Void, Never>?
 
-    private func ingest(_ buffer: CVPixelBuffer, descriptor: VideoFrameDescriptor, skipped: Int = 0) {
+    /// Publishes one decoded frame. Internal for tests.
+    func ingest(_ buffer: CVPixelBuffer, descriptor: VideoFrameDescriptor, skipped: Int = 0) {
+        guard !targetClosed else { return }
         lastFrameReceivedAt = descriptor.receivedAt
         openClock.mark(.decoded)
         frame = buffer
@@ -652,7 +818,8 @@ public final class LiveStreamSession: ObservableObject {
         // frame costs one render and the main thread keeps up.
         let dimensions = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
         if lastFrameDimensions != dimensions { lastFrameDimensions = dimensions }
-        let surface = CGSize(width: descriptor.width_px, height: descriptor.height_px)
+        let surface = StreamGeometry.surface(CGSize(width: descriptor.width_px, height: descriptor.height_px))
+            ?? dimensions
         if surfaceSize != surface { surfaceSize = surface }
         // Counted here rather than read from the decoder, which is replaced on
         // every source switch; frames the mailbox replaced were decoded too.
@@ -686,16 +853,26 @@ public final class LiveStreamSession: ObservableObject {
             heldInput?.append(.input(events))
             return
         }
+        if reopenInput != nil {
+            reopenInput?.append(events)
+            return
+        }
         let mapped = provider.commandAsControl ? InputEncoder.commandAsControl(events) : events
         let batch = mapped.filter(\.isDispatchable)
         guard !batch.isEmpty, let media, let sessionID else { return }
         guard let text = try? interactiveInputText(
             session: sessionID, firstSequence: nextInputSequence, events: batch) else { return }
+        do {
+            try media.sendText(json: text)
+        } catch {
+            // It never left: not counted as sent, and said like a refusal.
+            inputFailure = "input was not sent: \(error)"
+            return
+        }
         sentBatches.append((first: nextInputSequence, events: batch))
         if sentBatches.count > Self.resendableBatches { sentBatches.removeFirst() }
         nextInputSequence += UInt64(batch.count)
         inputEventsSent += batch.count
-        try? media.sendText(json: text)
     }
 
     /// Send a paste chord after putting this Mac's clipboard `text` on the
@@ -772,27 +949,42 @@ public final class LiveStreamSession: ObservableObject {
         }
     }
 
-    /// Input held for a paste was meant for the stream that is going away.
+    /// Input held for a paste or a reopen was meant for the stream that is
+    /// going away.
     private func dropHeldInput() {
         heldInput = nil
+        reopenInput = nil
         pasteGeneration &+= 1
         newestClipboard = nil
     }
 
     /// The Space can reach the streamed window only by activating it: reopen
     /// the window with `allow_activation` and resend the refused batch and
-    /// everything sent after it.
+    /// everything sent after it, during the reopen too.
     private func reopenActivating(resending through: UInt64) {
         activatesOnInput = true
-        let refused = sentBatches
+        reopenInput = sentBatches
             .filter { $0.first + UInt64($0.events.count) > through }
             .map(\.events)
+        reopens &+= 1
+        let reopen = reopens
+        let old = detachTransport()
+        status = .connecting
+        let generation = generation
         Task { @MainActor [weak self] in
+            await old.close()
             guard let self else { return }
-            await self.teardownTransport()
-            await self.begin()
+            // Stopped or switched meanwhile: that stays, and dropped the
+            // input. Started meanwhile: that open is the same window's.
+            if self.generation == generation {
+                await self.begin()
+            } else {
+                await self.opening?.value
+            }
+            guard reopen == self.reopens, let input = self.reopenInput else { return }
+            self.reopenInput = nil
             guard self.media != nil else { return }
-            for events in refused { self.send(events) }
+            for events in input { self.send(events) }
         }
     }
 }

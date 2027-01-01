@@ -52,10 +52,6 @@ def check_thunderbird_prefs(result: str, rule: Dict[str, Dict[str, Dict[str, Any
                 continue
 
             key: str = match_.group("key")
-            # value: str = match_.group("val")
-            # if value in {"true", "false"}:
-            # value = value.title()
-            # value: V = eval(value)
             value = json.loads(match_.group("val"))
             if key in expect_rules:
                 logger.debug("K: %s, V: %s", key, repr(value))
@@ -164,8 +160,8 @@ def check_thunderbird_folder(
         with open(path, "r") as inf:
             data = inf.read().strip()
             messages = []
-            for mail in data.split("FROM - "):
-                if mail.strip():
+            for mail in re.split(r"^From - ", data, flags=re.IGNORECASE | re.MULTILINE):
+                if not mail.strip():
                     continue
                 if kwargs.get("remove_deleted", True) and re.search(
                     r"X-Mozilla-Status: 000[89]", mail

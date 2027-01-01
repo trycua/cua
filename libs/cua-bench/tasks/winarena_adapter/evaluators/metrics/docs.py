@@ -3,6 +3,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from io import BytesIO
 from typing import Any, Dict, List
 
@@ -72,6 +73,21 @@ def contains_page_break(docx_file):
                     # logger.info(f"Page break found in {br}, {print(br_elems)}, {print(run)}, {print(paragraph)}")
                     return 1
     return 0
+
+
+def _marked_characters(document, mark):
+    """The document's characters, without blanks, each with ``mark(run)`` of its run.
+
+    Unlike runs, which an editor splits anywhere, they can be compared between
+    two documents with the same text.
+    """
+    return [
+        (character, mark(run))
+        for paragraph in document.paragraphs
+        for run in paragraph.runs
+        for character in run.text
+        if not character.isspace()
+    ]
 
 
 def compare_docx_files(file1, file2, **options):
@@ -316,12 +332,9 @@ def compare_font_names(docx_file, rules: List[Dict[str, Any]]):
 
     expected_font = rules["font_name"]
 
-    for paragraph in doc.paragraphs:
-        for run in paragraph.runs:
-            font_name = run.font.name
-            if font_name != expected_font:
-                return 0
-    return 1
+    fonts = [run.font.name for paragraph in doc.paragraphs for run in paragraph.runs]
+    # A document without text has no text in the expected font.
+    return 1 if fonts and all(font == expected_font for font in fonts) else 0
 
 
 def compare_subscript_contains(docx_file1, docx_file2):
@@ -335,12 +348,11 @@ def compare_subscript_contains(docx_file1, docx_file2):
         logger.error(f"Error: {e}")
         return 0
 
-    for para1, para2 in zip(doc1.paragraphs, doc2.paragraphs):
-        for run1, run2 in zip(para1.runs, para2.runs):
-            # check if two paras both contain subscript
-            if run1.font.subscript and run2.font.subscript:
-                return 1
-    return 0
+    # Some character has to be a subscript in both documents
+    marked1, marked2 = (
+        _marked_characters(doc, lambda run: bool(run.font.subscript)) for doc in (doc1, doc2)
+    )
+    return int(any(a == b and a[1] for a, b in zip(marked1, marked2)))
 
 
 def has_page_numbers_in_footers(docx_file):
@@ -353,13 +365,13 @@ def has_page_numbers_in_footers(docx_file):
         logger.error(f"Error: {e}")
         return 0
 
+    # A typed number is the same on every page: a page number is a PAGE field
+    word = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     for section in doc.sections:
-        footer = section.footer
-        if footer is None:
-            return 0
-        footer_text = footer.paragraphs[0].text if footer.paragraphs else ""
-        if not any(char.isdigit() for char in footer_text):
-            # if no digit in footer, then no page number
+        footer = section.footer._element
+        codes = [element.text for element in footer.iter(f"{word}instrText")]
+        codes += [element.get(f"{word}instr") for element in footer.iter(f"{word}fldSimple")]
+        if not any(re.match(r"\s*PAGE\b", code or "", re.IGNORECASE) for code in codes):
             return 0
     return 1
 
@@ -374,6 +386,8 @@ def is_first_line_centered(docx_file):
         logger.error(f"Error: {e}")
         return 0
 
+    if not doc.paragraphs:
+        return 0
     first_paragraph = doc.paragraphs[0]
 
     # check if the first line is center justified
@@ -436,8 +450,7 @@ def check_tabstops(docx_file1, docx_file2, **kwargs) -> float:
                 return 0.0
             difference += abs(t1.position - t2.position)
         minus += difference / paragraph_width
-    score = 1 - (minus / len(para1))
-    return score
+    return max(0.0, 1 - minus / len(para1))
 
 
 def compare_contains_image(docx_file1, docx_file2):
@@ -498,16 +511,23 @@ def evaluate_strike_through_last_paragraph(file_path1, file_path2):
     except Exception as e:
         logger.error(f"Error: {e}")
         return 0
+    reference = Document(file_path2)
 
-    # Get the last paragraph
-    last_paragraph = document.paragraphs[-1]
+    # Get the last paragraph (not the empty ones after it, which have no runs to check)
+    paragraphs = [p for p in document.paragraphs if p.text.strip()]
+    if not paragraphs:
+        return 0
 
     # Check if any run in the last paragraph has strike-through formatting
-    for run in last_paragraph.runs:
+    for run in paragraphs[-1].runs:
         if not run.font.strike:
             return 0  # At least one word does not have strike-through formatting
 
-    return 1  # All words in the last paragraph have strike-through formatting
+    # All words in the last paragraph have it; the others have it as in the reference
+    struck1, struck2 = (
+        _marked_characters(doc, lambda run: bool(run.font.strike)) for doc in (document, reference)
+    )
+    return int(struck1 == struck2)
 
 
 def evaluate_conversion(file_path):
@@ -568,13 +588,19 @@ def check_italic_font_size_14(path1, path2):
     except Exception as e:
         logger.error(f"Error: {e}")
         return 0
+    reference = Document(path2)
 
-    for paragraph in document.paragraphs:
-        for run in paragraph.runs:
-            if run.italic:
-                # Check if font size is 14
-                if run.font.size is None or run.font.size.pt != 14:
-                    return 0
+    def italic_size(run):
+        return bool(run.italic), run.font.size.pt if run.font.size else None
+
+    # What is italic in the reference still is, and all that is italic has size 14
+    italics1 = _marked_characters(document, italic_size)
+    italics2 = _marked_characters(reference, italic_size)
+    if len(italics1) != len(italics2):
+        return 0
+    for (_, (italic, size)), (_, (expected, _)) in zip(italics1, italics2):
+        if (italic or expected) and not (italic and size == 14):
+            return 0
     return 1
 
 
@@ -748,6 +774,7 @@ def compare_highlighted_text(file1, file2):
         return 0
 
     def extract_highlighted_text(file_path):
+        """The highlighted text of each paragraph, however it is split into runs."""
         highlighted_texts = []
 
         # Open the .docx file as a zip file and read the document.xml
@@ -761,28 +788,34 @@ def compare_highlighted_text(file1, file2):
             "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
         }
 
-        # Find all runs with highlight property
-        for run in root.findall(".//w:r", namespaces):
-            highlight = run.find(".//w:highlight", namespaces)
-            if (
-                highlight is not None
-                and highlight.get(
-                    "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
-                )
-                != "none"
-            ):
-                text = run.find(".//w:t", namespaces)
-                if text is not None:
-                    highlighted_texts.append(text.text)
+        for paragraph in root.findall(".//w:p", namespaces):
+            texts = []
+            # Find all runs with highlight property
+            for run in paragraph.findall(".//w:r", namespaces):
+                highlight = run.find(".//w:highlight", namespaces)
+                if (
+                    highlight is not None
+                    and highlight.get(
+                        "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
+                    )
+                    != "none"
+                ):
+                    texts += [text.text or "" for text in run.findall(".//w:t", namespaces)]
+            text = " ".join("".join(texts).split())
+            if text:
+                highlighted_texts.append(text)
 
         return highlighted_texts
 
     # Read the highlighted text from both documents
-    doc1_highlighted = extract_highlighted_text(file1)
     doc2_highlighted = extract_highlighted_text(file2)
+    try:
+        doc1_highlighted = extract_highlighted_text(file1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, ET.ParseError) as e:
+        logger.info("The document is not a DOCX file: %s", e)
+        return 0
 
-    # Compare the sets of highlighted text to check if they are the same
-    if set(doc1_highlighted) == set(doc2_highlighted):
+    if doc1_highlighted == doc2_highlighted:
         return 1
     else:
         return 0

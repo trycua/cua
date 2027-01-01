@@ -251,9 +251,14 @@ async fn suite_body(t: Topology, w: &World, cua: &Arc<Cua>) {
 
     // --- driver tools
     let tools = space.list_tools(None).await.unwrap();
-    assert!(tools.iter().any(|t| t.name == "get_screen_size"));
+    assert!(tools.iter().any(|t| t.name == "get_desktop_state"));
     let r = space
-        .call_tool("get_screen_size".into(), None, Some("mcp".into()), None)
+        .call_tool(
+            "get_desktop_state".into(),
+            Some(r#"{"metadata_only":"display"}"#.into()),
+            Some("mcp".into()),
+            None,
+        )
         .await
         .unwrap();
     assert!(!r.is_error);

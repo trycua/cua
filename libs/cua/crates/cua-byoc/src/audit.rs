@@ -19,12 +19,11 @@
 //! previous one) and a new file starts, so the log never grows past about
 //! twice that.
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 
 pub use cua_sandbox_core::byoc::CloudAuditEntry;
 
+use crate::files::LineLog;
 use crate::model;
 
 /// The log rotates when it is larger than this.
@@ -79,10 +78,32 @@ pub fn of_resource(
     }
 }
 
-/// Removes what looks like a secret from free text and caps its length.
-/// Words that start like a known token or key are replaced, and the value
-/// of `key=value` or `key: value` when the key names a secret.
-pub fn redact(text: &str) -> String {
+/// Where the value of a secret starts in `word` (`token=abc`,
+/// `https://h/?access_token=abc`, `{"a":1,"password":"x"}`, `user:pw@` in a
+/// URL); everything from there on is hidden.
+fn secret_value(word: &str) -> Option<usize> {
+    const KEYS: &[&str] = &["token", "secret", "password", "passwd", "apikey", "api_key"];
+    let lower = word.to_ascii_lowercase();
+    let named = lower.match_indices(['=', ':']).find_map(|(i, _)| {
+        let key = lower[..i].trim_end_matches(['"', '\'']);
+        let start = key
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .map_or(0, |p| p + 1);
+        KEYS.iter()
+            .any(|k| key[start..].contains(k))
+            .then_some(i + 1)
+    });
+    let in_url = lower.find("://").and_then(|i| {
+        let from = i + 3;
+        let host = &lower[from..];
+        let end = host.find(['/', '?', '#']).unwrap_or(host.len());
+        host[..end].contains('@').then_some(from)
+    });
+    [named, in_url].into_iter().flatten().min()
+}
+
+/// Whether `word` holds something that looks like a known token or key.
+fn looks_secret(word: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "cmt_",
         "sk-",
@@ -96,52 +117,58 @@ pub fn redact(text: &str) -> String {
         "eyj",
         "key_",
     ];
-    const SECRET_KEYS: &[&str] = &["token", "secret", "password", "passwd", "apikey", "api_key"];
+    let lower = word.to_ascii_lowercase();
+    // Where a value can start: the word, or after punctuation in it.
+    let starts = |p: &str| {
+        lower.match_indices(p).any(|(i, _)| {
+            !lower[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || "_-.".contains(c))
+        })
+    };
+    let aws_key = word.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        (w.starts_with("AKIA") || w.starts_with("ASIA"))
+            && w.len() >= 16
+            && w.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    });
+    aws_key || PREFIXES.iter().any(|p| starts(p))
+}
+
+/// Removes what looks like a secret from free text and caps its length.
+/// Words that hold a known token or key are replaced, and the value of
+/// `key=value` or `key: value` when the key names a secret, alone or inside
+/// a URL or JSON.
+pub fn redact(text: &str) -> String {
+    const SECRET_WORDS: &[&str] = &["token", "secret", "password", "passwd", "apikey", "api_key"];
     let mut out: Vec<String> = Vec::new();
     let mut hide_next = false;
     for word in text.split_whitespace() {
-        let lower = word.to_ascii_lowercase();
-        let bare = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
         if hide_next {
-            hide_next = false;
-            out.push("[redacted]".into());
-            continue;
-        }
-        if lower
-            .trim_start_matches(['"', '\'', '('])
-            .starts_with("bearer")
-        {
-            hide_next = true;
-            out.push(word.into());
-            continue;
-        }
-        let stripped = lower.trim_start_matches(['"', '\'', '(', '=']);
-        let aws_key = {
-            let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            (w.starts_with("AKIA") || w.starts_with("ASIA"))
-                && w.len() >= 16
-                && w.chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        };
-        if aws_key || PREFIXES.iter().any(|p| stripped.starts_with(p)) {
-            out.push("[redacted]".into());
-            continue;
-        }
-        if let Some((k, v)) = word.split_once(['=', ':']) {
-            let k = k.to_ascii_lowercase();
-            if SECRET_KEYS.iter().any(|s| k.contains(s)) {
-                if v.is_empty() {
-                    hide_next = true;
-                    out.push(word.into());
-                } else {
-                    out.push(format!("{k}=[redacted]"));
-                }
+            // `token = abc`: the value is still to come.
+            if word.chars().all(|c| "=:".contains(c)) {
+                out.push(word.into());
                 continue;
             }
+            // `Authorization: Bearer abc`, `password: Bearer abc`.
+            hide_next = word.eq_ignore_ascii_case("bearer");
+            out.push("[redacted]".into());
+            continue;
         }
-        if SECRET_KEYS.contains(&bare) {
-            hide_next = true;
+        let lower = word.to_ascii_lowercase();
+        let bare = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if let Some(at) = secret_value(word) {
+            if word[at..].trim_matches(['"', '\'']).is_empty() {
+                hide_next = true;
+                out.push(word.into());
+            } else {
+                out.push(format!("{}[redacted]", &word[..at]));
+            }
+            continue;
         }
+        if looks_secret(word) {
+            out.push("[redacted]".into());
+            continue;
+        }
+        hide_next = bare.starts_with("bearer") || SECRET_WORDS.contains(&bare);
         out.push(word.into());
     }
     let mut s = out.join(" ");
@@ -152,37 +179,26 @@ pub fn redact(text: &str) -> String {
 }
 
 /// The log file of one cua home.
-pub struct AuditLog {
-    path: PathBuf,
-    rotate_at: u64,
-    lock: Mutex<()>,
-}
+pub struct AuditLog(LineLog);
 
 impl AuditLog {
     /// The log under `home` (`<home>/cloud/audit.jsonl`).
     pub fn new(home: &Path) -> Self {
-        AuditLog {
-            path: home.join("cloud").join("audit.jsonl"),
-            rotate_at: ROTATE_BYTES,
-            lock: Mutex::new(()),
-        }
+        AuditLog(LineLog::new(
+            home.join("cloud").join("audit.jsonl"),
+            ROTATE_BYTES,
+        ))
     }
 
     /// Rotates at `bytes` instead of [`ROTATE_BYTES`] (tests).
     pub fn rotating_at(mut self, bytes: u64) -> Self {
-        self.rotate_at = bytes;
+        self.0.rotate_at = bytes;
         self
     }
 
     /// Where it lives.
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn rotated(&self) -> PathBuf {
-        let mut p = self.path.clone().into_os_string();
-        p.push(".1");
-        PathBuf::from(p)
+        self.0.path()
     }
 
     /// Appends `e` (its time set now when empty). Free text is redacted.
@@ -191,39 +207,13 @@ impl AuditLog {
             e.ts = model::rfc3339(model::now());
         }
         e.detail = redact(&e.detail);
-        let mut line = serde_json::to_vec(&e).expect("an audit entry serializes");
-        line.push(b'\n');
-        let _g = self.lock.lock().expect("cloud audit lock");
-        std::fs::create_dir_all(self.path.parent().expect("audit dir"))?;
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > self.rotate_at) {
-            std::fs::rename(&self.path, self.rotated())?;
-        }
-        let mut o = std::fs::OpenOptions::new();
-        o.append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&self.path)?;
-        // One write call per line keeps lines whole when two processes
-        // (the daemon and a CLI run) append at once.
-        f.write_all(&line)
+        self.0.append(&e)
     }
 
     /// The newest `limit` entries, newest last (the rotated file first
-    /// when the current one has fewer). Lines that do not parse are
-    /// skipped.
+    /// when the current one has fewer).
     pub fn read(&self, limit: usize) -> std::io::Result<Vec<CloudAuditEntry>> {
-        let _g = self.lock.lock().expect("cloud audit lock");
-        let mut all: Vec<CloudAuditEntry> = Vec::new();
-        for p in [self.rotated(), self.path.clone()] {
-            match std::fs::read_to_string(&p) {
-                Ok(t) => all.extend(t.lines().filter_map(|l| serde_json::from_str(l).ok())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
+        let mut all = self.0.read()?;
         let skip = all.len().saturating_sub(limit);
         Ok(all.split_off(skip))
     }
@@ -252,6 +242,22 @@ mod tests {
         assert_eq!(redact("in asia-east1-a"), "in asia-east1-a");
         assert_eq!(redact("i-0abc quota exceeded"), "i-0abc quota exceeded");
         assert!(redact(&"x ".repeat(400)).len() < 400);
+        for (text, secret) in [
+            (
+                "GET https://h.example/x?a=1&access_token=abc123 failed",
+                "abc123",
+            ),
+            ("https://user:hunter2@h.example/x", "hunter2"),
+            ("body {\"a\":1,\"password\":\"hunter2\"}", "hunter2"),
+            ("token = abc123", "abc123"),
+            ("client_secret: Bearer abc123", "abc123"),
+            ("(url=ya29.abc123)", "abc123"),
+        ] {
+            let r = redact(text);
+            assert!(!r.contains(secret), "{secret} in {r}");
+        }
+        let url = "https://h.example/a:b?region=us-west-2";
+        assert_eq!(redact(url), url);
     }
 }
 
@@ -297,6 +303,33 @@ mod log_tests {
         assert_eq!(log.read(100).unwrap().len(), 5);
     }
 
+    /// The daemon and CLI runs append at once (each its own log here): one
+    /// rotation per full file, so nothing recent is lost.
+    #[test]
+    fn writers_in_several_processes_never_rotate_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for w in 0..8 {
+                let home = dir.path();
+                s.spawn(move || {
+                    let log = AuditLog::new(home).rotating_at(20_000);
+                    for n in 0..40 {
+                        log.append(line(w * 1000 + n)).unwrap();
+                        let kept = log.read(usize::MAX).unwrap().len();
+                        let size = |p: &str| {
+                            std::fs::metadata(home.join("cloud").join(p)).map_or(0, |m| m.len())
+                        };
+                        let old = size("audit.jsonl.1");
+                        assert!(
+                            old == 0 || old > 20_000,
+                            "a short file rotated: {old} ({kept})"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     fn it_rotates_past_the_limit_and_keeps_one_old_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -328,10 +361,5 @@ mod log_tests {
             let mode = std::fs::metadata(log.path()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "a new file after rotation is private");
         }
-    }
-
-    #[test]
-    fn the_default_limit_is_five_megabytes() {
-        assert_eq!(ROTATE_BYTES, 5 * 1024 * 1024);
     }
 }

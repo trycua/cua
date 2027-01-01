@@ -550,6 +550,148 @@ async fn elastic_capacity_takes_the_overflow_and_named_runs() {
     host.kill();
 }
 
+/// What a Space submits stays on the owner's own machines: with those full, a
+/// job that names no machine waits (while the owner's goes to the cloud),
+/// asks for no new cloud machine, and one that names a cloud's machine by
+/// whatever name is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_from_a_space_never_reaches_or_grows_a_cloud() {
+    use cua_spaces_cluster::coordinator::requests::{self, Caller};
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut links: HashMap<String, Arc<dyn NodeLink>> = HashMap::new();
+    for (name, cpus) in [("mini", 1), ("modal", 64), ("c7g-1", 64)] {
+        let jobs = NodeJobs::open(
+            NodeConfig {
+                dir: root.path().join(name),
+                millicpus_total: cpus * 1000,
+                memory_total_mb: 1 << 16,
+                jobs_max: 0,
+                min_available_mb: 0,
+                retention: Duration::from_secs(3600),
+                output_retention: Duration::from_secs(3600),
+                boot_id: name.into(),
+            },
+            Arc::new(FakeExec::new()),
+        )
+        .unwrap();
+        let link = cua_cluster::link::LocalLink::new(jobs, name, "linux");
+        links.insert(name.into(), Arc::new(link));
+    }
+    let factory: LinkFactory = Arc::new(move |r: &NodeRow| links.get(&r.name).cloned());
+    let coord = Coordinator::start(config(&root.path().join("c")), Some(factory))
+        .await
+        .unwrap();
+    let node = |name: &str, via: &str, provider: &str, state: &str| NodeRow {
+        name: name.into(),
+        via: via.into(),
+        provider: provider.into(),
+        state: state.into(),
+        os: "linux".into(),
+        ..Default::default()
+    };
+    for row in [
+        node("mini", "local", "", "ready"),
+        node("modal", "provider", "modal", "ready"),
+        node("c7g-1", "relay", "aws", "ready"),
+    ] {
+        coord.add_node(row).await.unwrap();
+    }
+    wait_for("hosts up", Duration::from_secs(10), async || {
+        (coord.nodes().iter().filter(|n| n.health == "ready").count() == 3).then_some(())
+    })
+    .await;
+    let ask = async |run: &str, on: &str, from_space: bool, gang: bool, ms: &str| {
+        let env = if from_space {
+            json!({"CUA_PARENT_SPACE": "local:a", "CUA_RUN_SUBMITTER": "pc:local:a"})
+        } else {
+            json!({})
+        };
+        let p = json!({"run": run, "command": ["sleep", ms], "on": on, "gang": gang,
+            "cpus": 1, "memory_mb": 64, "timeout_secs": 60, "env": env});
+        requests::answer(&coord, "submit", p, &Caller::local()).await
+    };
+    let node_of = async |run: &str| {
+        let run = run.to_string();
+        coord
+            .store()
+            .call(move |c| store::jobs(c, &run, "", 0, 10, false))
+            .await
+            .unwrap()
+            .first()
+            .map(|j| j.node.clone())
+            .unwrap_or_default()
+    };
+    // Named: a cloud, the elastic one, a cloud's machine by its own name.
+    for on in [
+        "modal",
+        "cloud:modal",
+        "cloud:aws",
+        "CLOUD:AWS",
+        "c7g-1",
+        "c7g",
+    ] {
+        for gang in [false, true] {
+            let (status, body) = ask("named", on, true, gang, "1").await;
+            assert_eq!(status, 403, "{on}: {body}");
+        }
+    }
+    // The same, said by one job of a list.
+    let listed = json!({"run": "named", "jobs": [{"spec": {"job_id": "", "attempt": 0,
+        "argv": ["true"], "millicpus": 100, "memory_mb": 64, "timeout_secs": 60,
+        "max_output_bytes": 1024, "on": "c7g-1", "env": {"CUA_RUN_SUBMITTER": "pc:local:a"}}}]});
+    let (status, body) = requests::answer(&coord, "submit", listed, &Caller::local()).await;
+    assert_eq!(status, 403, "{body}");
+    // The owner may, and one of the owner's own machines is anyone's to name.
+    assert_eq!(ask("owner-c7g", "c7g-1", false, false, "1").await.0, 200);
+    assert_eq!(ask("fill", "mini", true, false, "4000").await.0, 200);
+    wait_for("mini is full", Duration::from_secs(10), async || {
+        (node_of("fill").await == "mini").then_some(())
+    })
+    .await;
+    // Not named: the Space's wait for the one machine of the owner's, and the
+    // owner's job of the same shape, sent after them, does not.
+    for (run, on) in [("auto", "auto"), ("unsaid", "")] {
+        assert_eq!(ask(run, on, true, false, "1").await.0, 200);
+    }
+    assert_eq!(ask("auto-gang", "auto", true, true, "1").await.0, 200);
+    assert_eq!(ask("owner-auto", "auto", false, false, "1").await.0, 200);
+    wait_for(
+        "the owner's overflows",
+        Duration::from_secs(3),
+        async || (!node_of("owner-auto").await.is_empty()).then_some(()),
+    )
+    .await;
+    assert_ne!(node_of("owner-auto").await, "mini");
+    for run in ["auto", "unsaid", "auto-gang"] {
+        assert_eq!(node_of(run).await, "", "{run} waits");
+    }
+    let demand = coord.pending_demand(Duration::ZERO);
+    assert!(demand.is_empty(), "{demand:?}");
+    // Room again: they run there, and nowhere else.
+    wait_for("they ran", Duration::from_secs(20), async || {
+        for run in ["auto", "unsaid", "auto-gang"] {
+            if node_of(run).await != "mini" {
+                return None;
+            }
+        }
+        Some(())
+    })
+    .await;
+    // A computer that takes only work naming it, with a cloud beside it: a
+    // Space's run goes to it, having nowhere else to go.
+    coord
+        .add_node(node("mini", "local", "", "pinned"))
+        .await
+        .unwrap();
+    assert_eq!(ask("pinned", "auto", true, false, "1").await.0, 200);
+    wait_for("it runs here", Duration::from_secs(10), async || {
+        (node_of("pinned").await == "mini").then_some(())
+    })
+    .await;
+    coord.stop();
+}
+
 /// `--on aws`: a job pinned to a cloud (`cloud:aws`) runs only on hosts that
 /// cloud supplied, never on your own machine or another cloud's host, and
 /// one pinned to a cloud with no host yet waits and counts as that cloud's
@@ -869,6 +1011,242 @@ async fn a_durable_space_on_relay_machines_moves_when_its_machine_dies() {
     for h in &mut hosts {
         h.kill();
     }
+}
+
+/// On a single-host pool, a durable Space whose host goes down and comes back
+/// must not stay stranded in `pending` forever because `row.node` stays
+/// excluded after `generation` reaches 1; it cleans the old copy and places
+/// the next generation once the host returns (#6257).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_space_on_a_single_host_recovers_after_host_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let mut host = Host::new("a", root.path(), exec, 8).await;
+    let coord = Coordinator::start(config(&root.path().join("c")), Some(links()))
+        .await
+        .unwrap();
+    coord.add_node(host.row()).await.unwrap();
+    wait_for("host up", Duration::from_secs(10), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    let first = coord
+        .durable_create("research", DurableSpec::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (first.state.as_str(), first.generation),
+        ("running", 1),
+        "{first:?}"
+    );
+    let old = host
+        .spaces
+        .0
+        .lock()
+        .unwrap()
+        .spaces
+        .iter()
+        .map(|s| s.local_space.clone())
+        .find(|s| s.starts_with("local:research-"))
+        .expect("first copy");
+
+    // The only host goes down: the Space becomes pending.
+    host.kill();
+    wait_for("pending", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "pending").then_some(())
+    })
+    .await;
+
+    // The host comes back: the stale copy is deleted and generation 2 is placed.
+    host.start();
+    let recovered = wait_for("recovered", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "running" && v.generation == 2).then_some(v)
+    })
+    .await;
+    assert_eq!(recovered.node, "a");
+    assert_eq!(recovered.restored, "from-scratch");
+    assert_ne!(recovered.space, first.space);
+    assert!(
+        host.spaces.0.lock().unwrap().deleted.contains(&old),
+        "stale copy should be cleaned before or during recovery"
+    );
+    let lease = coord
+        .durable_acquire("research", "agent-1", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(lease.state, "running");
+    assert_eq!(lease.generation, 2);
+
+    coord.durable_delete("research").await.unwrap();
+    coord.stop();
+    host.kill();
+}
+
+/// While a failed stale-copy cleanup entry remains for `row.node`, the
+/// durable loop must not re-place the next generation on that same host; once
+/// cleanup succeeds, recovery proceeds on that host (#6257).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_space_waits_for_stale_cleanup_before_re_placing_on_same_host() {
+    let root = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let mut host = Host::new("a", root.path(), exec, 8).await;
+    let coord = Coordinator::start(config(&root.path().join("c")), Some(links()))
+        .await
+        .unwrap();
+    coord.add_node(host.row()).await.unwrap();
+    wait_for("host up", Duration::from_secs(10), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    let first = coord
+        .durable_create("research", DurableSpec::default())
+        .await
+        .unwrap();
+    let old = host
+        .spaces
+        .0
+        .lock()
+        .unwrap()
+        .spaces
+        .iter()
+        .map(|s| s.local_space.clone())
+        .find(|s| s.starts_with("local:research-"))
+        .expect("first copy");
+
+    host.spaces.0.lock().unwrap().fail_delete = true;
+    host.kill();
+    wait_for("pending", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "pending").then_some(())
+    })
+    .await;
+
+    // Host returns, but deleting the old copy keeps failing.
+    host.start();
+    wait_for("host ready again", Duration::from_secs(15), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    host.spaces.0.lock().unwrap().delete_attempts = 0;
+    // Waiting for two cleanup attempts after readiness guarantees at least one
+    // full `durable_loop` tick (clean + place) completed while the host was up.
+    wait_for(
+        "blocked cleanup ticks",
+        Duration::from_secs(15),
+        async || (host.spaces.0.lock().unwrap().delete_attempts >= 2).then_some(()),
+    )
+    .await;
+    let blocked = coord.durable_get("research").await.unwrap();
+    assert_eq!(
+        (blocked.state.as_str(), blocked.generation),
+        ("pending", 1),
+        "{blocked:?}"
+    );
+    {
+        let st = host.spaces.0.lock().unwrap();
+        assert_eq!(st.spaces.len(), 1, "must not double-place while stale");
+        assert_eq!(st.spaces[0].local_space, old);
+        assert!(st.deleted.is_empty());
+    }
+
+    // Allowing cleanup lets the durable loop delete the old copy and place gen 2.
+    host.spaces.0.lock().unwrap().fail_delete = false;
+    let recovered = wait_for("recovered", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "running" && v.generation == 2).then_some(v)
+    })
+    .await;
+    assert_eq!(recovered.node, "a");
+    assert_ne!(recovered.space, first.space);
+    {
+        let st = host.spaces.0.lock().unwrap();
+        assert!(st.deleted.contains(&old));
+        assert_eq!(st.spaces.len(), 1);
+    }
+
+    coord.durable_delete("research").await.unwrap();
+    coord.stop();
+    host.kill();
+}
+
+/// Repeated `durable_delete` calls while cleanup fails do not duplicate the
+/// stale entry, and a bare `relay:` id with an empty suffix is not queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_delete_deduplicates_stale_and_ignores_empty_relay_id() {
+    let root = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let mut host = Host::new("a", root.path(), exec, 8).await;
+    let coord = Coordinator::start(config(&root.path().join("c")), Some(links()))
+        .await
+        .unwrap();
+    coord.add_node(host.row()).await.unwrap();
+    wait_for("host up", Duration::from_secs(10), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    coord
+        .durable_create("research", DurableSpec::default())
+        .await
+        .unwrap();
+    let copy = host.spaces.0.lock().unwrap().spaces[0].local_space.clone();
+
+    host.spaces.0.lock().unwrap().fail_delete = true;
+    coord.durable_delete("research").await.unwrap();
+    coord.durable_delete("research").await.unwrap();
+    let stale_json: String = coord
+        .store()
+        .call(|c| {
+            c.query_row(
+                "SELECT stale FROM durable WHERE name = 'research'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    let stale: Vec<(String, String)> = serde_json::from_str(&stale_json).unwrap();
+    assert_eq!(stale, vec![("a".to_string(), copy)]);
+
+    // Seed a deleted row with an empty `relay:` suffix and a sentinel stale
+    // entry so `durable_loop` cannot remove it before `durable_delete` runs;
+    // `durable_delete` must not queue `("a", "relay:")` alongside the sentinel.
+    coord
+        .store()
+        .call(|c| {
+            c.execute(
+                "INSERT INTO durable(name, spec, state, node, local_space, id, stale, created_ms, updated_ms)
+                 VALUES('empty-relay', '{}', 'deleted', 'a', '', 'relay:', '[[\"a\",\"local:keep\"]]', 1, 1)",
+                [],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    coord.durable_delete("empty-relay").await.unwrap();
+    let empty_stale_json: String = coord
+        .store()
+        .call(|c| {
+            c.query_row(
+                "SELECT stale FROM durable WHERE name = 'empty-relay'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    let empty_stale: Vec<(String, String)> = serde_json::from_str(&empty_stale_json).unwrap();
+    assert_eq!(
+        empty_stale,
+        vec![("a".to_string(), "local:keep".to_string())]
+    );
+
+    coord.stop();
+    host.kill();
 }
 
 /// A machine that takes over with an empty database rebuilds durable

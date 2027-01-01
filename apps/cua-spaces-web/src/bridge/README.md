@@ -298,7 +298,7 @@ under a host-neutral name; nothing here is a new mechanism. Types are in
 | `agents.signIn`                  | `{ agent }`                                                        | `AgentSetupRow[]`                                                          | unsupported (no command starts an agent's own sign-in) |
 | `agents.status`                  | `{ refresh? }`                                                     | `ConnectionReport` (CONTRACT §4, snake_case)                               | `cua connect status --json`                            |
 | `agents.connect`                 | `{ agents, signIn, skills?, mcp?, driver? }`                       | `ConnectResult[]` (one `parts` entry per part asked for)                   | `cua connect setup --sign-in`                          |
-| `agents.disconnect`              | `{ agents, signIn }`                                               | `{ removed_sign_ins }`                                                     | `cua connect remove --sign-in`                         |
+| `agents.disconnect`              | `{ agents, signIn }`                                               | `{ outcomes, removed_sign_ins }`; a part that stayed is a `failed` outcome | `cua connect remove --sign-in`                         |
 
 Event: `{ type: "agents.changed" }` when an agent is paused, resumed or saved,
 or a run starts or ends. The store refetches `agents.list` and the runs.
@@ -416,6 +416,10 @@ native app already runs.
 | `volume.resolve`                  | `{ path }`                                                 | `null`                                                                                              | `volume_sync_resolve`                                                           |
 | `volume.reveal`                   | `{ path }`                                                 | `null`                                                                                              | show a path inside the mounted volume in Finder (Tauri `drive_reveal`)          |
 | `agents.setupDriver`              | `{ agents }`                                               | `AgentSetupOutcome[]`                                                                               | `cua agents setup --cua-driver` (`AgentSetupRunning.setUpCuaDriver`)            |
+
+A failed `volume_requests` or `volume_grants` is never an empty list alone: the
+Electron and Tauri hosts add `requestsError` / `grantsError` with the reason
+and still answer the rest; the Swift host rejects the whole read.
 
 | Host     | Answers                                                                                                                       |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------- |

@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { displayPairingCode, normalizePairingCode, pairingLinkRelay } from "../pairing-code";
+import { displayPairingCode, joinTarget, normalizePairingCode, pairingLinkRelay, relayAddress } from "../pairing-code";
 
 // The same cases as `cua_host::pairing` (libs/cua/crates/cua-host/src/pairing.rs).
 describe("pairing codes", () => {
@@ -37,5 +37,42 @@ describe("pairing codes", () => {
     expect(pairingLinkRelay("https://cua.ai/add/K7QM-4XPB-2RHD?relay=https%3A%2F%2Frelay.example")).toBe("https://relay.example");
     expect(pairingLinkRelay("https://cua.ai/add/K7QM-4XPB-2RHD")).toBeNull();
     expect(pairingLinkRelay("K7QM-4XPB-2RHD")).toBeNull();
+  });
+});
+
+describe("relayAddress", () => {
+  it("shows the real host in one form", () => {
+    expect(relayAddress(" https://Relay.Example/ ")).toBe("https://relay.example");
+    expect(relayAddress("http://localhost:8787")).toBe("http://localhost:8787");
+    expect(relayAddress("https://relay.cua.ai.example.com")).toBe("https://relay.cua.ai.example.com");
+  });
+  it("refuses what is not a plain http(s) address", () => {
+    for (const bad of ["", "relay.example", "file:///etc", "javascript:alert(1)", "https://relay.cua.ai@relay.example", "https://a:b@relay.example"])
+      expect(relayAddress(bad)).toBeNull();
+  });
+});
+
+describe("joinTarget", () => {
+  const link = { code: "K7QM4XPB2RHD", relay: "https://relay.example" };
+  it("keeps the opening link's relay with its own code only", () => {
+    expect(joinTarget("k7qm 4xpb 2rhd", link)).toEqual({
+      code: "K7QM4XPB2RHD",
+      relay: "https://relay.example",
+      address: "https://relay.example",
+      fromLink: true,
+    });
+    expect(joinTarget("K7QM-4XPB-9TCW", link)).toEqual({ code: "K7QM4XPB9TCW", relay: null, address: "https://relay.cua.ai", fromLink: false });
+  });
+  it("a link in the field names its own relay, or the default one", () => {
+    expect(joinTarget("https://cua.ai/add/K7QM-4XPB-2RHD?relay=https%3A%2F%2Fother.example", link).address).toBe("https://other.example");
+    expect(joinTarget("https://cua.ai/add/K7QM-4XPB-2RHD", link).relay).toBeNull();
+  });
+  it("reads the relay of an opening link given whole", () => {
+    expect(joinTarget("K7QM-4XPB-2RHD", { code: "https://cua.ai/add/K7QM-4XPB-2RHD?relay=https%3A%2F%2Fr.example", relay: null }).address).toBe(
+      "https://r.example",
+    );
+  });
+  it("has no usable address for a relay that can't be one", () => {
+    expect(joinTarget("K7QM-4XPB-2RHD", { ...link, relay: "ftp://relay.example" }).address).toBeNull();
   });
 });

@@ -39,6 +39,8 @@ pub mod util;
 pub use axum;
 pub use tonic;
 
+pub use cua_spacesd_teleport::host::secrets;
+
 pub use auth::{caller, CallerIdentity, TicketClaims, TicketError, TicketScope, ViewerGrant};
 pub use config::ServerConfig;
 pub use context::{AudioUplinkPolicy, ServerContext};

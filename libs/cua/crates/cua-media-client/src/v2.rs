@@ -19,16 +19,15 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use cua_media_protocol::v2::{
-    decode_server_text, encode_client_text, AudioConfig, ClientMessage, ErrorCode, FrameAck, Hello,
-    ServerMessage, SessionOpened, Stats, WIRE_VERSION,
+    decode_server_text, encode_client_text, AudioConfig, AudioTrackStateKind, ClientMessage,
+    ErrorCode, FrameAck, Hello, ServerMessage, SessionOpened, Stats, WIRE_VERSION,
 };
 use cua_media_protocol::{
     InteractiveInputBatch, InteractiveInputEvent, StreamPreferences, SurfaceGeometry,
     VideoFrameDescriptor, WindowLifecycleEvent, WindowSessionId, WireHeader,
-    MAX_INTERACTIVE_INPUT_EVENTS,
 };
 use cua_media_transport::audio::{
-    decode_audio_packet, is_audio_packet, sequence_after, AudioPacketHeader,
+    decode_audio_packet, is_audio_packet, sequence_after, track_restarted, AudioPacketHeader,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,10 +75,25 @@ impl std::fmt::Display for MediaClientError {
 
 impl std::error::Error for MediaClientError {}
 
+pub use cua_media_transport::audio::MAX_AUDIO_TRACKS;
+
+/// Whether `id` may be configured: a track that exists always may.
+pub(crate) fn check_track_limit<T>(tracks: &HashMap<u16, T>, id: u16) -> Result<(), String> {
+    if tracks.len() >= MAX_AUDIO_TRACKS && !tracks.contains_key(&id) {
+        return Err(format!(
+            "audio track {id} is over the limit of {MAX_AUDIO_TRACKS}"
+        ));
+    }
+    Ok(())
+}
+
+/// What packets are checked against. The server writes the rest of the
+/// `audio_config`, names of any length included, so it is not kept.
 #[derive(Debug)]
 struct TrackState {
-    config: AudioConfig,
+    config_epoch: u8,
     last_sequence: Option<u32>,
+    last_pts_us: u64,
 }
 
 #[derive(Debug)]
@@ -182,14 +196,22 @@ impl MediaClient {
                 Ok(MediaEvent::Opened(opened))
             }
             ServerMessage::AudioConfig(config) => {
+                check_track_limit(&self.tracks, config.track_id).map_err(MediaClientError)?;
                 self.tracks.insert(
                     config.track_id,
                     TrackState {
-                        config: config.clone(),
+                        config_epoch: config.config_epoch,
                         last_sequence: None,
+                        last_pts_us: 0,
                     },
                 );
                 Ok(MediaEvent::AudioConfigured(config))
+            }
+            ServerMessage::AudioTrackState(track) => {
+                if track.state == AudioTrackStateKind::Ended {
+                    self.tracks.remove(&track.track_id);
+                }
+                Ok(MediaEvent::Message(ServerMessage::AudioTrackState(track)))
             }
             ServerMessage::Lifecycle { event, .. } => {
                 match &event {
@@ -211,6 +233,13 @@ impl MediaClient {
                 expected_sequence: Some(expected),
                 ..
             } => {
+                // Sequences start at 1 and only grow. One with no room left
+                // after it would refuse all input from here on.
+                if expected == 0 || expected > u64::MAX / 2 {
+                    return Err(MediaClientError(format!(
+                        "the server expects input sequence {expected}"
+                    )));
+                }
                 self.next_input_sequence = expected;
                 Ok(MediaEvent::Message(ServerMessage::error(
                     ErrorCode::InputSequenceGap,
@@ -230,15 +259,17 @@ impl MediaClient {
             let Some(track) = self.tracks.get_mut(&header.track_id) else {
                 return Ok(None);
             };
-            if track.config.config_epoch != header.config_epoch {
+            if track.config_epoch != header.config_epoch {
                 return Ok(None);
             }
-            let lost = match track.last_sequence {
+            let restarted = track_restarted(header.discontinuity, header.pts_us, track.last_pts_us);
+            let lost = match track.last_sequence.filter(|_| !restarted) {
                 Some(previous) if !sequence_after(header.sequence, previous) => return Ok(None),
                 Some(previous) => header.sequence.wrapping_sub(previous).wrapping_sub(1),
                 None => 0,
             };
             track.last_sequence = Some(header.sequence);
+            track.last_pts_us = header.pts_us;
             return Ok(Some(MediaEvent::Audio {
                 header,
                 payload: payload.to_vec(),
@@ -257,17 +288,19 @@ impl MediaClient {
         {
             return Ok(None);
         }
+        // First: a late packet of an earlier codec epoch changes nothing.
+        if self
+            .last_sequence
+            .is_some_and(|last| descriptor.sequence.0 <= last)
+        {
+            return Ok(None);
+        }
         if self.codec_epoch != Some(descriptor.codec_epoch.0) {
             if !descriptor.keyframe {
                 self.awaiting_keyframe = true;
                 return Ok(None);
             }
             self.codec_epoch = Some(descriptor.codec_epoch.0);
-        }
-        if let Some(last) = self.last_sequence {
-            if descriptor.sequence.0 <= last {
-                return Ok(None);
-            }
         }
         if descriptor.keyframe {
             self.awaiting_keyframe = false;
@@ -316,22 +349,29 @@ impl MediaClient {
         }))
     }
 
-    /// One interactive input batch per call (split beyond 256 events).
+    /// One interactive input batch per call, split where `events` are more, or
+    /// more text, than one batch may hold. All
+    /// of `events` is sent or, on an error, none of it: the sequence only
+    /// moves past events the caller got a frame for.
     pub fn input(
         &mut self,
         events: Vec<InteractiveInputEvent>,
     ) -> Result<Vec<String>, MediaClientError> {
         let mut frames = Vec::new();
-        for chunk in events.chunks(MAX_INTERACTIVE_INPUT_EVENTS) {
+        let mut next = self.next_input_sequence;
+        for events in InteractiveInputBatch::split_events(events) {
             let batch = InteractiveInputBatch {
                 session_id: self.session_id(),
-                first_sequence: self.next_input_sequence,
-                events: chunk.to_vec(),
+                first_sequence: next,
+                events,
             };
             let through = batch.validate().map_err(MediaClientError)?;
-            self.next_input_sequence = through + 1;
+            next = through
+                .checked_add(1)
+                .ok_or_else(|| MediaClientError("the input sequence is used up".into()))?;
             frames.push(encode_client_text(&ClientMessage::InteractiveInput(batch)));
         }
+        self.next_input_sequence = next;
         Ok(frames)
     }
 
@@ -359,10 +399,10 @@ impl MediaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_media_protocol::v2::{encode_server_text, MediaTargetRef};
+    use cua_media_protocol::v2::{decode_client_text, encode_server_text, MediaTargetRef};
     use cua_media_protocol::{
         CodecEpoch, FrameSequence, GeometryEpoch, InputKeyState, SessionPolicy, TargetEpoch,
-        VideoCodec, WindowGeometryControl,
+        VideoCodec, WindowGeometryControl, MAX_INTERACTIVE_INPUT_EVENTS,
     };
 
     fn opened() -> SessionOpened {
@@ -468,27 +508,110 @@ mod tests {
     }
 
     #[test]
+    fn a_late_packet_of_an_earlier_epoch_does_not_stop_the_video() {
+        let mut client = attached();
+        assert!(client.apply_binary(&video(10, 1, true)).unwrap().is_some());
+        assert!(client.apply_binary(&video(20, 2, true)).unwrap().is_some());
+        // Late: a keyframe and a delta of the epoch before.
+        assert!(client.apply_binary(&video(11, 1, true)).unwrap().is_none());
+        assert!(client.apply_binary(&video(12, 1, false)).unwrap().is_none());
+        assert!(!client.awaiting_keyframe());
+        assert!(client.apply_binary(&video(21, 2, false)).unwrap().is_some());
+    }
+
+    fn audio_config(track_id: u16) -> AudioConfig {
+        AudioConfig {
+            track_id,
+            config_epoch: 1,
+            direction: cua_media_protocol::v2::AudioDirection::Down,
+            codec: cua_media_protocol::v2::AudioCodecName::Opus,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_ms: 20,
+            bitrate_kbps: 64,
+            fec: true,
+            dtx: true,
+            opus_pre_skip: 312,
+            source: cua_media_protocol::v2::AudioSourceRef {
+                source_id: "desktop".into(),
+                kind: "desktop".into(),
+                desktop_fallback: false,
+            },
+        }
+    }
+
+    #[test]
+    fn a_server_cannot_add_audio_tracks_without_end() {
+        let mut client = attached();
+        let mut add = |id| client.apply(ServerMessage::AudioConfig(audio_config(id)));
+        let added = (1..=1_000).filter(|id| add(*id).is_ok()).count();
+        assert_eq!(added, 256);
+        add(1).expect("a track that exists can change");
+        client
+            .apply(ServerMessage::AudioTrackState(
+                cua_media_protocol::v2::AudioTrackState {
+                    track_id: 1,
+                    state: AudioTrackStateKind::Ended,
+                    reason: None,
+                },
+            ))
+            .unwrap();
+        client
+            .apply(ServerMessage::AudioConfig(audio_config(1_000)))
+            .expect("a track that ended makes room for another");
+    }
+
+    #[test]
+    fn a_track_does_not_hold_the_names_the_server_gave_it() {
+        // No heap memory behind a track, so the track limit bounds memory.
+        assert!(!std::mem::needs_drop::<TrackState>());
+        let mut client = attached();
+        let mut config = audio_config(1);
+        config.source.source_id = "s".repeat(1024 * 1024);
+        assert_eq!(
+            client
+                .apply(ServerMessage::AudioConfig(config.clone()))
+                .unwrap(),
+            MediaEvent::AudioConfigured(config)
+        );
+    }
+
+    #[test]
+    fn audio_resumes_after_the_track_restarts() {
+        let mut client = attached();
+        client
+            .apply(ServerMessage::AudioConfig(audio_config(1)))
+            .unwrap();
+        let mut packet = |discontinuity, sequence, pts_us| {
+            let packet = cua_media_transport::audio::encode_audio_packet(
+                &AudioPacketHeader {
+                    discontinuity,
+                    dtx: false,
+                    track_id: 1,
+                    sequence,
+                    pts_us,
+                    frame_samples: 960,
+                    config_epoch: 1,
+                },
+                &[1, 2, 3],
+            );
+            match client.apply_binary(&packet).unwrap() {
+                Some(MediaEvent::Audio { lost, .. }) => Some(lost),
+                _ => None,
+            }
+        };
+        assert_eq!(packet(false, 1_000, 1_000_000), Some(0));
+        assert_eq!(packet(true, 5, 2_000_000), Some(0));
+        assert_eq!(packet(false, 7, 2_040_000), Some(1));
+        // A reordered packet from before the restart stays dropped.
+        assert_eq!(packet(true, 4, 1_980_000), None);
+    }
+
+    #[test]
     fn audio_loss_is_counted_per_track_and_stale_epochs_dropped() {
         let mut client = attached();
         client
-            .apply(ServerMessage::AudioConfig(AudioConfig {
-                track_id: 1,
-                config_epoch: 1,
-                direction: cua_media_protocol::v2::AudioDirection::Down,
-                codec: cua_media_protocol::v2::AudioCodecName::Opus,
-                sample_rate_hz: 48_000,
-                channels: 2,
-                frame_ms: 20,
-                bitrate_kbps: 64,
-                fec: true,
-                dtx: true,
-                opus_pre_skip: 312,
-                source: cua_media_protocol::v2::AudioSourceRef {
-                    source_id: "desktop".into(),
-                    kind: "desktop".into(),
-                    desktop_fallback: false,
-                },
-            }))
+            .apply(ServerMessage::AudioConfig(audio_config(1)))
             .unwrap();
         let packet = |sequence: u32, epoch: u8| {
             cua_media_transport::audio::encode_audio_packet(
@@ -546,5 +669,65 @@ mod tests {
             .unwrap();
         let resynced = client.input(vec![key(InputKeyState::Up)]).unwrap();
         assert!(resynced[0].contains("\"first_sequence\":42"));
+    }
+
+    fn typed(text: &str) -> InteractiveInputEvent {
+        InteractiveInputEvent::TextCommit { text: text.into() }
+    }
+
+    #[test]
+    fn a_resync_to_a_sequence_with_no_room_after_it_does_not_stop_input() {
+        for expected in [0, u64::MAX, u64::MAX - 1] {
+            let mut client = attached();
+            let resync = client.apply(ServerMessage::Error {
+                code: ErrorCode::InputSequenceGap,
+                message: "gap".into(),
+                expected_sequence: Some(expected),
+            });
+            assert!(resync.is_err(), "{expected}");
+            for sequence in [5000, 5001] {
+                let frames = client.input(vec![typed("a")]).unwrap();
+                assert!(frames[0].contains(&format!("\"first_sequence\":{sequence}")));
+            }
+        }
+    }
+
+    #[test]
+    fn long_text_is_typed_in_batches_the_server_accepts() {
+        let mut client = attached();
+        // Three bytes a character: the limit falls inside one.
+        let text = "\u{20ac}".repeat(50_000);
+        let frames = client
+            .input(vec![typed("a"), typed(&text), typed("b")])
+            .unwrap();
+        let mut expected = 5000;
+        let mut received = String::new();
+        for frame in &frames {
+            let ClientMessage::InteractiveInput(batch) = decode_client_text(frame).unwrap() else {
+                panic!("an input batch")
+            };
+            assert_eq!(batch.first_sequence, expected);
+            expected = batch.validate().unwrap() + 1;
+            for event in batch.events {
+                let InteractiveInputEvent::TextCommit { text } = event else {
+                    panic!("a text commit")
+                };
+                received.push_str(&text);
+            }
+        }
+        assert_eq!(received, format!("a{text}b"));
+        let next = client.input(vec![typed("c")]).unwrap();
+        assert!(next[0].contains(&format!("\"first_sequence\":{expected}")));
+    }
+
+    #[test]
+    fn input_that_is_refused_uses_no_sequence_numbers() {
+        let mut client = attached();
+        // The second chunk is not valid, so the caller gets no frame at all.
+        let mut events = vec![typed("a"); MAX_INTERACTIVE_INPUT_EVENTS];
+        events.push(typed(""));
+        assert!(client.input(events).is_err());
+        let next = client.input(vec![typed("b")]).unwrap();
+        assert!(next[0].contains("\"first_sequence\":5000"), "{}", next[0]);
     }
 }

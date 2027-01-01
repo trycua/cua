@@ -24,7 +24,9 @@ The lifecycle uses only public cua-sandbox API (``Image``, ``Sandbox.ephemeral``
 from __future__ import annotations
 
 import logging
+import os
 import re
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Optional
@@ -35,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 #: Sandbox boot deadline in seconds (a first start can pull an image).
 TIME_TO_START_S = 900
+
+#: When set, every sandbox is named ``<prefix>-<8 hex digits>`` instead of an
+#: SDK word pair, so whoever started the run can tell its sandboxes from others.
+NAME_PREFIX_ENV = "CUA_BENCH_SANDBOX_NAME_PREFIX"
 
 
 @dataclass
@@ -62,18 +68,18 @@ def build_image(spec: EnvSpec, image_cls: Any = None) -> Any:
     kind = spec.kind  # "container" | "vm"
     if spec.image:
         image = image_cls.from_registry(spec.image, os_type=spec.os_type, kind=kind)
-        for port in getattr(spec, "ports", ()) or ():
-            image = image.expose(port)
-        return image
-    factory = {
-        "linux": image_cls.linux,
-        "windows": image_cls.windows,
-        "macos": image_cls.macos,
-        "android": image_cls.android,
-    }[spec.os_type]
-    if spec.os_version:
-        return factory(version=spec.os_version, kind=kind)
-    return factory(kind=kind)
+    else:
+        factory = {
+            "linux": image_cls.linux,
+            "windows": image_cls.windows,
+            "macos": image_cls.macos,
+            "android": image_cls.android,
+        }[spec.os_type]
+        version = {"version": spec.os_version} if spec.os_version else {}
+        image = factory(kind=kind, **version)
+    for port in spec.ports:
+        image = image.expose(port)
+    return image
 
 
 def index_runtime(ref: str, os_type: str = "linux") -> Optional[str]:
@@ -140,7 +146,8 @@ def ephemeral_kwargs(spec: EnvSpec, target: Target) -> dict:
     """Keyword arguments for ``Sandbox.ephemeral`` on ``target``.
 
     ``cpu``/``memory_mb`` size the sandbox (the SDK sizes local containers and
-    VMs with them). Nothing is published for the display: images with cua-spacesd serve
+    VMs with them): the target's (``--cpu``, ``--memory``), else the task's.
+    Nothing is published for the display: images with cua-spacesd serve
     the viewer on the ``env`` service every sandbox declares, so
     ``Sandbox.get_display_url()`` returns a viewer link.
     """
@@ -149,12 +156,16 @@ def ephemeral_kwargs(spec: EnvSpec, target: Target) -> dict:
         "time_to_start": TIME_TO_START_S,
         "telemetry_enabled": False,
     }
+    if prefix := os.environ.get(NAME_PREFIX_ENV):
+        kwargs["name"] = f"{prefix}-{uuid.uuid4().hex[:8]}"
     if spec.runtime is not None:
         kwargs["runtime"] = spec.runtime
-    if target.cpu is not None:
-        kwargs["cpu"] = target.cpu
-    if target.memory_mb is not None:
-        kwargs["memory_mb"] = target.memory_mb
+    cpu = target.cpu if target.cpu is not None else spec.cpu
+    if cpu is not None:
+        kwargs["cpu"] = cpu
+    memory_mb = target.memory_mb if target.memory_mb is not None else spec.memory_mb
+    if memory_mb is not None:
+        kwargs["memory_mb"] = memory_mb
     if spec.server_port is not None:
         kwargs["server_port"] = spec.server_port
     return kwargs

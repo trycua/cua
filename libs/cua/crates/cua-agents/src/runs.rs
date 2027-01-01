@@ -26,7 +26,7 @@ use crate::{Error, Result, installables, quote};
 use cua_spacesd_client::{Command, DownloadOptions, SpacesdClient, UploadOptions, pb};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Run records directory under the guest user's home.
@@ -48,11 +48,19 @@ pub const BRIDGE_SERVER: &str = "cua";
 pub const CODEX_AUTH_ENV: &str = "CODEX_AUTH_JSON";
 /// Largest events page read at once.
 pub const PAGE_BYTES: u64 = 512 * 1024;
+/// How much of a run's log [`Agents::result`] reads.
+const ALL_EVENTS_BYTES: u64 = 8 * 1024 * 1024;
+/// The most read of a run's own JSON files (`run.json`, `meta.json`,
+/// `state.json`) and of a sign-in file. The computer can write anything
+/// there, and this process holds it in memory.
+const RECORD_BYTES: u64 = 16 * 1024 * 1024;
+/// How long [`Agents::wait`] keeps asking a computer that does not answer.
+const WAIT_UNREACHABLE: Duration = Duration::from_secs(60);
 const RS: &str = "\x1e--cua--\x1e";
 
 /// An MCP server the agent gets for the run (ACP `session/new`
 /// `mcpServers`): remote over HTTP, or a stdio command in the sandbox.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {
     pub name: String,
     /// `http(s)://` URL (streamable HTTP).
@@ -70,6 +78,43 @@ pub struct McpServer {
     pub env: BTreeMap<String, String>,
 }
 
+/// The keys of a map whose values are secrets, for `Debug`.
+pub(crate) struct Names<'a>(pub(crate) &'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for Names<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, "[redacted]")))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for McpServer {
+    /// The names in `headers` and `env`, never the values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServer")
+            .field("name", &self.name)
+            .field("url", &self.url.as_deref().map(without_credentials))
+            .field("headers", &Names(&self.headers))
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &Names(&self.env))
+            .finish()
+    }
+}
+
+/// `url` without the `user:password@` or `token@` it may carry.
+fn without_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
 /// A file attached to the first prompt, uploaded into the run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attachment {
@@ -82,8 +127,47 @@ pub struct Attachment {
 /// caller says otherwise.
 pub const DEFAULT_IDLE_EXIT_SECS: u32 = 1800;
 
+/// The longest an install may take: a wait for another one that holds the
+/// same lock (30 minutes at most) and the install itself.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// How long a runner that has recorded its end may take to go. It gives the
+/// agent 3 seconds to stop and exits by itself about a second later.
+const RUNNER_EXIT_WAIT: Duration = Duration::from_secs(10);
+
+/// The most of an install's line that is kept; a longer one is no progress
+/// report.
+const LINE_MAX: usize = 64 * 1024;
+
+/// The newest progress reports of an install that are kept. A real one makes
+/// a few for each tool.
+const PROGRESS_MAX: usize = 1000;
+
+/// Splits output that arrives in pieces into its lines.
+#[derive(Default)]
+struct Lines {
+    part: Vec<u8>,
+}
+
+impl Lines {
+    /// The lines `data` completed. A character split between two pieces
+    /// stays whole.
+    fn push(&mut self, data: &[u8]) -> Vec<String> {
+        let mut out = vec![];
+        for piece in data.split_inclusive(|b| *b == b'\n') {
+            let room = LINE_MAX.saturating_sub(self.part.len());
+            self.part.extend_from_slice(&piece[..piece.len().min(room)]);
+            if piece.ends_with(b"\n") {
+                out.push(String::from_utf8_lossy(&self.part).into_owned());
+                self.part.clear();
+            }
+        }
+        out
+    }
+}
+
 /// Options for [`Agents::start`]. Everything is optional.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct RunOptions {
     /// Working directory (default: the run's own `work/`).
     pub cwd: Option<String>,
@@ -138,6 +222,11 @@ pub struct RunOptions {
     /// (names the provider and model, no secrets): Hermes starts from it, not
     /// from the guest's own setup. Ignored for other harnesses and with an
     /// endpoint.
+    /// For persistent Hermes, supplied settings update the saved config;
+    /// unrelated settings and an existing `model.context_length` remain.
+    /// Routing and fallbacks still come from the connection. Unchanged YAML
+    /// nodes retain their scalar spelling and comments; edited sections may
+    /// be reformatted when inherited settings need to be made explicit.
     pub hermes_config: Option<String>,
     /// Continue this session of the harness's own (Claude Code, Codex or
     /// Hermes keep it on the computer the run is on) instead of opening a
@@ -147,6 +236,29 @@ pub struct RunOptions {
     /// With `resume_session`: the earlier conversation as text, put before
     /// the first prompt only when the agent cannot reload the session.
     pub resume_context: Option<String>,
+}
+
+impl std::fmt::Debug for RunOptions {
+    /// What a log needs to tell runs apart: the names in `env`, never the
+    /// values, and no file contents.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let files: Vec<&str> = self.files.iter().map(|a| a.name.as_str()).collect();
+        f.debug_struct("RunOptions")
+            .field("cwd", &self.cwd)
+            .field("repo", &self.repo.as_deref().map(without_credentials))
+            .field("branch", &self.branch)
+            .field("files", &files)
+            .field("env", &Names(&self.env))
+            .field("mcp_servers", &self.mcp_servers)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("exit_when_idle", &self.exit_when_idle)
+            .field("label", &self.label)
+            .field("home", &self.home)
+            .field("durable", &self.durable.as_ref().map(|d| d.epoch))
+            .field("resume_session", &self.resume_session)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The most of `resume_context` a run takes.
@@ -183,6 +295,12 @@ fn resume_section(opts: &RunOptions) -> Result<Value> {
         )));
     }
     Ok(json!({"sessionId": id, "context": context}))
+}
+
+/// `s` as it goes between the quotes of a JSON string.
+fn json_inner(s: &str) -> String {
+    let quoted = Value::from(s).to_string();
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 /// `meta.json`.
@@ -718,6 +836,21 @@ impl Agents {
         }
     }
 
+    /// The whole of a small file, refused when it is over [`RECORD_BYTES`].
+    async fn read_record(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let bytes = self.read(path, 0, RECORD_BYTES + 1).await?;
+        if bytes
+            .as_ref()
+            .is_some_and(|b| b.len() as u64 > RECORD_BYTES)
+        {
+            return Err(Error::Guest(format!(
+                "{path} is over {} MB",
+                RECORD_BYTES / (1024 * 1024)
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// Installs `ids` (and their dependencies) now, reporting progress.
     pub async fn ensure(
         &self,
@@ -816,22 +949,28 @@ impl Agents {
     ) -> Result<Vec<installables::Progress>> {
         let mut h = self
             .guest
-            .spawn(Command::new("/bin/sh").arg("-c").arg(script))
+            .spawn(
+                Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .timeout(INSTALL_TIMEOUT),
+            )
             .await?;
-        let mut seen = vec![];
-        let mut buf = String::new();
+        let mut seen = VecDeque::new();
+        let mut lines = Lines::default();
         let mut stderr = String::new();
         let mut exit = None;
-        // Bounded: an install ends or the guest stream ends.
-        for _ in 0..1_000_000 {
+        // Bounded: an install ends or the guest stops it.
+        loop {
             match h.next_event().await? {
                 Some(cua_spacesd_client::ProcessEvent::Stdout { data, .. }) => {
-                    buf.push_str(&String::from_utf8_lossy(&data));
-                    while let Some(nl) = buf.find('\n') {
-                        let line: String = buf.drain(..=nl).collect();
+                    for line in lines.push(&data) {
                         if let Some(p) = installables::Progress::parse(&line) {
                             progress(&p);
-                            seen.push(p);
+                            if seen.len() == PROGRESS_MAX {
+                                seen.pop_front();
+                            }
+                            seen.push_back(p);
                         }
                     }
                 }
@@ -849,7 +988,7 @@ impl Agents {
             }
         }
         match exit {
-            Some(s) if s.success() => Ok(seen),
+            Some(s) if s.success() => Ok(seen.into()),
             _ => Err(Error::Install(
                 seen.iter()
                     .rev()
@@ -1050,12 +1189,12 @@ impl Agents {
             s.push_str(&format!(
                 "if [ ! -e {cwd}/.git ]; then\n\
                  cua_event notice {msg}\n\
-                 git clone --quiet --depth 50 {branch}{url} {cwd} >> {q}/install.log 2>&1 \
+                 GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 50 {branch}-- {url} {cwd} >> {q}/install.log 2>&1 \
                  || {{ cua_state failed '\"git clone failed; see install.log\"'; cua_event error 'git clone failed'; exit 1; }}\n\
                  fi\n",
                 cwd = quote(cwd),
                 url = quote(url),
-                msg = quote(&format!("cloning {url}")),
+                msg = quote(&json_inner(&format!("cloning {}", without_credentials(url)))),
             ));
         }
         for line in prelude {
@@ -1137,6 +1276,30 @@ impl Agents {
             Some(h) => format!("{h}/work"),
             None => format!("{rdir}/work"),
         });
+        let started = self
+            .start_in(h, prompt, opts, run_id.clone(), home_dir, cwd)
+            .await;
+        // Nobody learns the id of a run that did not start: do not leave its
+        // directory, with the credentials in it, behind. One whose process is
+        // there after all (its answer was lost) keeps it.
+        if started.is_err() && self.alive(&run_id).await == Some(false) {
+            let _ = self.guest.remove(&rdir, true).await;
+        }
+        started
+    }
+
+    /// [`Agents::start`] once its options are checked: makes the run's
+    /// directory, writes its files and starts it.
+    async fn start_in(
+        &self,
+        h: &Harness,
+        prompt: &str,
+        opts: RunOptions,
+        run_id: String,
+        home_dir: Option<String>,
+        cwd: String,
+    ) -> Result<Started> {
+        let rdir = self.run_dir(&run_id);
         let mut notes = vec![];
         // The run directory is private to the guest user. With a repo, the
         // clone creates the working directory.
@@ -1216,13 +1379,38 @@ impl Agents {
         if opts.durable.as_ref().is_some_and(|d| d.guard) {
             launch.env.extend(crate::durable::guard_env(h));
         }
+        let hermes_config_path = if h.id == "hermes" {
+            home_dir
+                .as_deref()
+                .map(|d| format!("{d}/hermes/config.yaml"))
+        } else {
+            None
+        };
         futures_util::future::try_join_all(launch.files.iter().map(|f| {
             let path = if f.rel.starts_with('/') {
                 f.rel.clone()
             } else {
                 format!("{rdir}/{}", f.rel)
             };
-            async move { self.write(&path, f.body.clone(), 0o600).await }
+            let preserve_hermes_config = hermes_config_path.as_deref() == Some(path.as_str());
+            async move {
+                let body = if preserve_hermes_config {
+                    let limit = harness::MAX_HERMES_CONFIG_BYTES;
+                    let existing = self
+                        .read(&path, 0, (limit + 1) as u64)
+                        .await?
+                        .unwrap_or_default();
+                    if existing.len() > limit {
+                        return Err(Error::Invalid(format!(
+                            "cannot update Hermes config {path}: file exceeds {limit} bytes"
+                        )));
+                    }
+                    harness::merge_hermes_config(&path, &existing, &f.body)?
+                } else {
+                    f.body.clone()
+                };
+                self.write(&path, body, 0o600).await
+            }
         }))
         .await?;
         // Secrets: the caller's env, plus MCP header values.
@@ -1235,7 +1423,7 @@ impl Agents {
             && !auth.trim().is_empty()
         {
             let file = format!("{}/.codex/auth.json", self.home.trim_end_matches('/'));
-            let existing = self.read(&file, 0, 0).await?.unwrap_or_default();
+            let existing = self.read_record(&file).await?.unwrap_or_default();
             if codex_auth_replaces(&auth, &existing) {
                 self.write(&file, auth.into_bytes(), 0o600).await?;
             }
@@ -1288,17 +1476,7 @@ impl Agents {
             }
         }
         // Attachments.
-        let mut files = vec![];
-        for a in &opts.files {
-            let name = std::path::Path::new(&a.name)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .filter(|n| !n.is_empty() && n != "." && n != "..")
-                .ok_or_else(|| Error::Invalid(format!("bad attachment name {:?}", a.name)))?;
-            let path = format!("{rdir}/attachments/{name}");
-            self.write(&path, a.bytes.clone(), 0o600).await?;
-            files.push(path);
-        }
+        let files = self.attach(&rdir, &opts.files, true).await?;
         // The run's files are uploaded together, once they are all known.
         let mut uploads: Vec<(String, Vec<u8>, u32)> = vec![];
         let (command, args) = match &launch.wrapper {
@@ -1357,7 +1535,7 @@ impl Agents {
             cwd: cwd.clone(),
             created_at: now(),
             label: opts.label.clone(),
-            repo: opts.repo.clone(),
+            repo: opts.repo.as_deref().map(without_credentials),
             home: opts.home.clone(),
             cred_hash: Some(credential_hash(h.id, &opts.env)),
         };
@@ -1416,9 +1594,10 @@ impl Agents {
     /// (a re-driver) owns the epoch counter; the run's secrets are still in
     /// the run directory.
     pub async fn redrive(&self, run_id: &str, epoch: u64) -> Result<Started> {
+        valid_run_id(run_id)?;
         let rdir = self.run_dir(run_id);
         let raw = self
-            .read(&format!("{rdir}/run.json"), 0, 0)
+            .read_record(&format!("{rdir}/run.json"))
             .await?
             .ok_or_else(|| Error::NotFound(format!("run {run_id}")))?;
         let next = crate::durable::redrive_run_json(&raw, epoch)?;
@@ -1439,59 +1618,85 @@ impl Agents {
         })
     }
 
+    /// Whether the run's process lives; `None` when the computer did not say.
     async fn alive(&self, run_id: &str) -> Option<bool> {
+        self.has_process(run_id).await.ok()
+    }
+
+    async fn has_process(&self, run_id: &str) -> Result<bool> {
         let tag = format!("{TAG_PREFIX}{run_id}");
-        let procs = self.guest.list_processes(false).await.ok()?;
-        Some(procs.iter().any(|p| p.tag == tag))
+        let procs = self.guest.list_processes(false).await?;
+        Ok(procs.iter().any(|p| p.tag == tag))
     }
 
     async fn json_file(&self, path: &str) -> Result<Option<Value>> {
         Ok(self
-            .read(path, 0, 0)
+            .read_record(path)
             .await?
             .and_then(|b| serde_json::from_slice(&b).ok()))
     }
 
-    /// One run's status. Never disturbs the run. The three guest reads it
-    /// takes (meta, state, whether the process lives) go out together, so it
-    /// costs one round trip.
-    pub async fn status(&self, run_id: &str) -> Result<RunInfo> {
-        valid_run_id(run_id)?;
+    /// What a status is made of: the run's metadata, its state, and whether
+    /// its process lives. The three guest reads go out together, so it costs
+    /// one round trip.
+    async fn read_run(&self, run_id: &str) -> Result<(RunMeta, Value, Result<bool>)> {
         let rdir = self.run_dir(run_id);
         let (meta_path, state_path) = (format!("{rdir}/meta.json"), format!("{rdir}/state.json"));
         let (meta, state, alive) = tokio::join!(
             self.json_file(&meta_path),
             self.json_file(&state_path),
-            self.alive(run_id)
+            self.has_process(run_id)
         );
-        let meta: Option<RunMeta> = match meta {
-            Ok(m) => m.and_then(|v| serde_json::from_value(v).ok()),
-            Err(e) => {
-                return Ok(RunInfo {
-                    run_id: run_id.into(),
-                    harness: None,
-                    status: RunStatus::Unknown,
-                    phase: "unknown".into(),
-                    reason: format!("could not read the run: {e}"),
-                    turn: 0,
-                    session_id: None,
-                    stop_reason: None,
-                    error: None,
-                    alive: None,
-                    accepts_message: false,
-                    meta: None,
-                });
-            }
-        };
-        let Some(meta) = meta else {
+        let (meta, state) = (meta?, state?);
+        let Some(meta) = meta.and_then(|v| serde_json::from_value::<RunMeta>(v).ok()) else {
             return Err(Error::NotFound(format!("no run {run_id} in this sandbox")));
         };
-        let state = state.ok().flatten().unwrap_or(Value::Null);
-        Ok(info(run_id, meta, &state, alive))
+        Ok((meta, state.unwrap_or(Value::Null), alive))
+    }
+
+    /// One run's status. Never disturbs the run.
+    pub async fn status(&self, run_id: &str) -> Result<RunInfo> {
+        valid_run_id(run_id)?;
+        match self.read_run(run_id).await {
+            Ok((meta, state, alive)) => Ok(info(run_id, meta, &state, alive.ok())),
+            Err(e @ Error::NotFound(_)) => Err(e),
+            Err(e) => Ok(RunInfo {
+                run_id: run_id.into(),
+                harness: None,
+                status: RunStatus::Unknown,
+                phase: "unknown".into(),
+                reason: format!("could not read the run: {e}"),
+                turn: 0,
+                session_id: None,
+                stop_reason: None,
+                error: None,
+                alive: None,
+                accepts_message: false,
+                meta: None,
+            }),
+        }
     }
 
     /// Every run in the sandbox, newest first.
     pub async fn list(&self) -> Result<Vec<RunInfo>> {
+        match read_runs(&self.guest).await? {
+            Some(runs) => Ok(runs),
+            None => self.list_by_shell().await,
+        }
+    }
+
+    /// [`Agents::list`] over `guest` without opening an [`Agents`], which
+    /// runs commands on the computer. Use it for a list an app refreshes on
+    /// its own: a command there counts as someone connected.
+    pub async fn list_on(guest: &SpacesdClient) -> Result<Vec<RunInfo>> {
+        match read_runs(guest).await? {
+            Some(runs) => Ok(runs),
+            None => Agents::new(guest.clone()).await?.list_by_shell().await,
+        }
+    }
+
+    /// The list on a cua-spacesd without `AgentRunsService`.
+    async fn list_by_shell(&self) -> Result<Vec<RunInfo>> {
         let root = format!("{}/{RUNS_DIR}", self.home.trim_end_matches('/'));
         let out = self
             .sh(
@@ -1519,10 +1724,7 @@ impl Agents {
             });
             runs.push(info(&meta.run_id.clone(), meta, &state, alive));
         }
-        runs.sort_by(|a, b| {
-            let t = |r: &RunInfo| r.meta.as_ref().map(|m| m.created_at).unwrap_or(0.0);
-            t(b).total_cmp(&t(a))
-        });
+        newest_first(&mut runs);
         Ok(runs)
     }
 
@@ -1541,28 +1743,89 @@ impl Agents {
         .await
     }
 
-    /// Every event (bounded to the last 8 MiB).
+    /// The newest events: all of them, or those whole in the last
+    /// [`ALL_EVENTS_BYTES`] of a longer log.
     async fn all_events(&self, run_id: &str) -> Result<Vec<AgentEvent>> {
         let path = format!("{}/events.jsonl", self.run_dir(run_id));
+        let len = match self.guest.stat(&path).await {
+            Ok(e) => e.size,
+            Err(cua_spacesd_client::Error::PathNotFound(_)) => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        // From the byte before: when it ends a line, the next one is whole.
+        let from = len.saturating_sub(ALL_EVENTS_BYTES + 1);
         let bytes = self
-            .read(&path, 0, 8 * 1024 * 1024)
+            .read(&path, from, ALL_EVENTS_BYTES + 1)
             .await?
             .unwrap_or_default();
-        Ok(events::page(&bytes, 0, usize::MAX).events)
+        let whole = match bytes.iter().position(|b| *b == b'\n') {
+            Some(nl) if from > 0 => &bytes[nl + 1..],
+            _ => &bytes[..],
+        };
+        Ok(events::page(whole, 0, usize::MAX).events)
     }
 
-    async fn post(&self, run_id: &str, msg: Value) -> Result<()> {
-        let name = format!(
-            "{:013}-{:04x}.json",
+    /// Puts `msg` in the run's inbox and returns its path there.
+    async fn post(&self, run_id: &str, msg: Value) -> Result<String> {
+        let path = format!(
+            "{}/inbox/{:013}-{:04x}.json",
+            self.run_dir(run_id),
             (now() * 1000.0) as u64,
             rand::random::<u16>()
         );
-        self.write(
-            &format!("{}/inbox/{name}", self.run_dir(run_id)),
-            serde_json::to_vec(&msg)?,
-            0o600,
-        )
-        .await
+        self.write(&path, serde_json::to_vec(&msg)?, 0o600).await?;
+        Ok(path)
+    }
+
+    /// Whether `message` waits in the inbox with no runner to read it. A
+    /// runner that has recorded its end reads no more, though its process
+    /// lives on for some seconds while it stops the agent: this waits for it
+    /// to go. `before` is what stands when the computer does not answer.
+    async fn left_unread(&self, run_id: &str, message: &str, before: &RunInfo) -> bool {
+        let state_path = format!("{}/state.json", self.run_dir(run_id));
+        let deadline = tokio::time::Instant::now() + RUNNER_EXIT_WAIT;
+        loop {
+            let (state, alive) = tokio::join!(self.json_file(&state_path), self.alive(run_id));
+            if alive.or(before.alive) == Some(false) {
+                break;
+            }
+            let ended = state.ok().flatten().is_some_and(|s| {
+                matches!(
+                    s.get("status").and_then(Value::as_str),
+                    Some("exited" | "failed")
+                )
+            });
+            if !ended {
+                return false;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        !matches!(self.read(message, 0, 1).await, Ok(None))
+    }
+
+    /// Uploads a message's files into the run and returns their paths. The
+    /// first message's go right into `attachments/`; a name already used
+    /// there, and any later message's, gets a folder of its own, so a file
+    /// an earlier prompt points to is never replaced.
+    async fn attach(&self, rdir: &str, files: &[Attachment], first: bool) -> Result<Vec<String>> {
+        let mut paths: Vec<String> = vec![];
+        for a in files {
+            let name = std::path::Path::new(&a.name)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .ok_or_else(|| Error::Invalid(format!("bad attachment name {:?}", a.name)))?;
+            let mut path = format!("{rdir}/attachments/{name}");
+            if !first || paths.contains(&path) {
+                let own = rand::random::<u64>();
+                path = format!("{rdir}/attachments/{own:016x}/{name}");
+            }
+            self.write(&path, a.bytes.clone(), 0o600).await?;
+            paths.push(path);
+        }
+        Ok(paths)
     }
 
     /// Sends a follow-up. A running turn finishes first (the prompt is
@@ -1586,8 +1849,9 @@ impl Agents {
     }
 
     /// [`Self::send_with_model`] for a caller that read the run's status
-    /// just now (`before`): with a live runner it is one guest write, no
-    /// status reads around it. The events say what the turn it starts did.
+    /// just now (`before`). After the write it looks once whether the runner
+    /// is still there to read the message, and restarts the run when it is
+    /// not. The events say what the turn it starts did.
     pub async fn send_after(
         &self,
         run_id: &str,
@@ -1600,31 +1864,22 @@ impl Agents {
             return Err(Error::Guest(before.reason.clone()));
         }
         let rdir = self.run_dir(run_id);
-        let mut paths = vec![];
-        for a in &files {
-            let name = std::path::Path::new(&a.name)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .ok_or_else(|| Error::Invalid(format!("bad attachment name {:?}", a.name)))?;
-            let p = format!("{rdir}/attachments/{name}");
-            self.write(&p, a.bytes.clone(), 0o600).await?;
-            paths.push(p);
-        }
-        self.post(
-            run_id,
-            match model {
-                Some(m) => json!({"op": "prompt", "text": text, "files": paths, "model": m}),
-                None => json!({"op": "prompt", "text": text, "files": paths}),
-            },
-        )
-        .await?;
-        if before.alive == Some(false) {
+        let paths = self.attach(&rdir, &files, false).await?;
+        let message = self
+            .post(
+                run_id,
+                match model {
+                    Some(m) => json!({"op": "prompt", "text": text, "files": paths, "model": m}),
+                    None => json!({"op": "prompt", "text": text, "files": paths}),
+                },
+            )
+            .await?;
+        if self.left_unread(run_id, &message, before).await {
             // Restart: installs are cached, the runner resumes the session.
-            if before.status == RunStatus::Failed {
-                let mut state = self
-                    .json_file(&format!("{rdir}/state.json"))
-                    .await?
-                    .unwrap_or_else(|| json!({}));
+            // `starting` tells another sender that this runner is a new one.
+            // The file is the computer's: it may not hold an object.
+            let state = self.json_file(&format!("{rdir}/state.json")).await?;
+            if let Some(mut state) = state.filter(Value::is_object) {
                 state["status"] = json!("starting");
                 state["error"] = Value::Null;
                 self.write(
@@ -1634,7 +1889,13 @@ impl Agents {
                 )
                 .await?;
             }
-            self.spawn_run(run_id).await?;
+            // Another message may have restarted the run just before: that
+            // runner reads this one from the inbox too.
+            if let Err(e) = self.spawn_run(run_id).await
+                && self.alive(run_id).await != Some(true)
+            {
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1666,8 +1927,9 @@ impl Agents {
                 process_group: true,
             })
             .await;
-        if s.alive == Some(true) {
-            self.post(run_id, json!({"op": "stop"})).await?;
+        // A run whose files cannot be read can still be stopped.
+        if s.alive == Some(true) || (s.alive.is_none() && self.alive(run_id).await == Some(true)) {
+            let stop = self.post(run_id, json!({"op": "stop"})).await?;
             for _ in 0..30 {
                 if self.alive(run_id).await == Some(false) {
                     return self.status(run_id).await;
@@ -1690,6 +1952,13 @@ impl Agents {
                     .await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if self.alive(run_id).await == Some(false) {
+                    // A run ended before its runner read the inbox (still
+                    // installing) leaves the request there, and it would stop
+                    // the next start before that reads its message.
+                    match self.guest.remove(&stop, false).await {
+                        Ok(_) | Err(cua_spacesd_client::Error::PathNotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     break;
                 }
             }
@@ -1704,18 +1973,44 @@ impl Agents {
         Ok(summarize(run_id, s.status, &evs))
     }
 
-    /// Waits until no turn is running (or `timeout`), then returns the result.
+    /// The result once no turn is running, else the phase the run is in.
+    /// Fails when the computer could not say: that is not an end.
+    async fn ended(&self, run_id: &str) -> Result<std::result::Result<RunResult, String>> {
+        let (meta, state, alive) = self.read_run(run_id).await?;
+        let s = info(run_id, meta, &state, Some(alive?));
+        if s.status == RunStatus::Running {
+            return Ok(Err(s.phase));
+        }
+        let evs = self.all_events(run_id).await?;
+        Ok(Ok(summarize(run_id, s.status, &evs)))
+    }
+
+    /// Waits until no turn is running (or `timeout`), then returns the
+    /// result. A computer that stops answering for a while (a lost
+    /// connection) does not end the wait; one that stays away does, with its
+    /// error.
     pub async fn wait(&self, run_id: &str, timeout: Duration) -> Result<RunResult> {
+        valid_run_id(run_id)?;
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut answered = tokio::time::Instant::now();
         loop {
-            let s = self.status(run_id).await?;
-            if s.status != RunStatus::Running {
-                return self.result(run_id).await;
-            }
+            let phase = match self.ended(run_id).await {
+                Ok(Ok(result)) => return Ok(result),
+                Ok(Err(phase)) => {
+                    answered = tokio::time::Instant::now();
+                    phase
+                }
+                Err(Error::Client(e))
+                    if (e.is_retryable() || matches!(e, cua_spacesd_client::Error::Timeout(_)))
+                        && answered.elapsed() < WAIT_UNREACHABLE =>
+                {
+                    format!("not answering ({e})")
+                }
+                Err(e) => return Err(e),
+            };
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::Timeout(format!(
-                    "{run_id} is still {} after {timeout:?}",
-                    s.phase
+                    "{run_id} is still {phase} after {timeout:?}"
                 )));
             }
             tokio::time::sleep(Duration::from_millis(750)).await;
@@ -1730,9 +2025,14 @@ impl Agents {
             .ok_or_else(|| Error::NotFound(format!("no run {run_id}")))?;
         let out = self
             .sh(
+                // Only GNU find has `-printf`; a macOS Space has BSD find and
+                // stat.
                 &format!(
-                    "find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
-                     -printf '%s\\t%T@\\t%p\\n' 2>/dev/null | head -n 2000; true",
+                    "if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then \
+                     set -- -printf '%s\\t%T@\\t%p\\n'; \
+                     else set -- -exec stat -f '%z%t%Fm%t%N' '{{}}' +; fi; \
+                     find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
+                     \"$@\" 2>/dev/null | head -n 2000; true",
                     cwd = quote(&meta.cwd),
                     rdir = quote(&self.run_dir(run_id)),
                 ),
@@ -1754,15 +2054,45 @@ impl Agents {
             .collect())
     }
 
-    /// Stops the run and deletes its directory (secrets included).
+    /// Stops the run and deletes its directory (secrets included). A run
+    /// that is not known to have stopped keeps it: without its directory
+    /// nothing could find or stop the agent any more.
     pub async fn remove(&self, run_id: &str) -> Result<()> {
         let s = self.status(run_id).await?;
-        if s.alive == Some(true) {
+        if s.alive != Some(false) {
             self.stop(run_id).await?;
+        }
+        if s.alive != Some(false) && self.alive(run_id).await != Some(false) {
+            return Err(Error::Guest(format!(
+                "{run_id} did not stop, so it was not removed; try again"
+            )));
         }
         self.guest.remove(&self.run_dir(run_id), true).await?;
         Ok(())
     }
+}
+
+fn newest_first(runs: &mut [RunInfo]) {
+    let t = |r: &RunInfo| r.meta.as_ref().map(|m| m.created_at).unwrap_or(0.0);
+    runs.sort_by(|a, b| t(b).total_cmp(&t(a)));
+}
+
+/// Every run, newest first, from `AgentRunsService`: a read that starts
+/// nothing on the computer. `None` when its cua-spacesd does not serve it.
+async fn read_runs(guest: &SpacesdClient) -> Result<Option<Vec<RunInfo>>> {
+    let Some(records) = guest.agent_run_records().await? else {
+        return Ok(None);
+    };
+    let mut runs: Vec<RunInfo> = records
+        .into_iter()
+        .filter_map(|r| {
+            let meta = serde_json::from_slice::<RunMeta>(&r.meta_json).ok()?;
+            let state = serde_json::from_slice(&r.state_json).unwrap_or(Value::Null);
+            Some(info(&r.run_id, meta, &state, Some(r.alive)))
+        })
+        .collect();
+    newest_first(&mut runs);
+    Ok(Some(runs))
 }
 
 fn info(run_id: &str, meta: RunMeta, state: &Value, alive: Option<bool>) -> RunInfo {
@@ -1798,7 +2128,8 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
     let last: Vec<&AgentEvent> = evs.iter().filter(|e| e.turn == turn).collect();
     let text = last
         .iter()
-        .filter(|e| e.kind == "message")
+        // What a subagent said is its own, not the agent's answer.
+        .filter(|e| e.kind == "message" && e.parent_tool_id.is_none())
         .filter_map(|e| e.text.as_deref())
         .collect::<Vec<_>>()
         .join("");
@@ -1812,7 +2143,7 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
         usage: ended
             .and_then(|e| e.raw.get("usage").cloned())
             .filter(|u| !u.is_null()),
-        error: evs
+        error: last
             .iter()
             .rev()
             .find(|e| e.kind == "error")
@@ -2110,6 +2441,40 @@ mod tests {
         assert!(r.usage.is_some());
     }
 
+    fn log(lines: &[Value]) -> Vec<AgentEvent> {
+        let raw: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let evs = events::page(raw.as_bytes(), 0, usize::MAX).events;
+        assert_eq!(evs.len(), lines.len());
+        evs
+    }
+
+    #[test]
+    fn a_subagents_words_are_not_the_result() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "update", "update": {
+                "_meta": {"claudeCode": {"parentToolUseId": "toolu_1"}},
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "I am the subagent. "}}}),
+            json!({"seq": 2, "turn": 1, "type": "update", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "All done."}}}),
+        ]);
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).text, "All done.");
+    }
+
+    #[test]
+    fn a_result_has_the_error_of_its_own_turn_only() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "error", "message": "signed out"}),
+            json!({"seq": 2, "turn": 1, "type": "turn_ended", "stopReason": "error"}),
+            json!({"seq": 3, "turn": 2, "type": "turn_started", "prompt": "again"}),
+            json!({"seq": 4, "turn": 2, "type": "turn_ended", "stopReason": "end_turn"}),
+        ]);
+        let failed = summarize("run-1", RunStatus::Idle, &evs[..2]);
+        assert_eq!(failed.error.as_deref(), Some("signed out"));
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).error, None);
+    }
+
     /// Every run's environment names the run, so a Cua program inside it
     /// records no agent runs of its own (the host that started it does).
     #[test]
@@ -2226,5 +2591,94 @@ mod tests {
                 .to_string()
                 .starts_with("Couldn't create the agent's folders on this computer")
         );
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    fn clone_script(repo: &str) -> String {
+        Agents::launch_script(
+            "/root",
+            &harness::HARNESSES[0],
+            "/tmp/run-1",
+            "/r",
+            false,
+            Some((repo, None, "/w")),
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_repo_is_never_an_option_of_git() {
+        let s = clone_script("--upload-pack=touch /tmp/x");
+        assert!(s.contains("-- '--upload-pack=touch /tmp/x' /w"), "{s}");
+    }
+
+    /// The notice is a line of the event log, which clients show.
+    #[test]
+    fn the_clone_notice_is_json_without_the_repos_credentials() {
+        for (repo, shown) in [
+            (
+                "https://user:tok-secret@git.example/o/r",
+                "https://git.example/o/r",
+            ),
+            ("/a \"b\"\\c", "/a \"b\"\\c"),
+            ("git@git.example:o/r", "git@git.example:o/r"),
+        ] {
+            let s = clone_script(repo);
+            let notice = s
+                .lines()
+                .find_map(|l| l.strip_prefix("cua_event notice "))
+                .unwrap();
+            // As the shell unquotes it.
+            let text = notice.trim_matches('\'').replace("'\"'\"'", "'");
+            let v: Value = serde_json::from_str(&format!("\"{text}\"")).unwrap();
+            assert_eq!(v, format!("cloning {shown}"));
+        }
+    }
+
+    #[test]
+    fn debug_output_names_secrets_without_their_values() {
+        let server = McpServer {
+            name: "docs".into(),
+            url: Some("https://u:url-secret@mcp.example".into()),
+            headers: BTreeMap::from([("Authorization".into(), "header-secret".into())]),
+            env: BTreeMap::from([("TOKEN".into(), "server-secret".into())]),
+            ..Default::default()
+        };
+        let opts = RunOptions {
+            repo: Some("https://repo-secret@git.example/o/r".into()),
+            env: BTreeMap::from([("ANTHROPIC_API_KEY".into(), "key-secret".into())]),
+            mcp_servers: vec![server],
+            durable: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut said = format!("{opts:?}");
+        // A durable driver takes no repo.
+        let opts = RunOptions { repo: None, ..opts };
+        let spec = crate::durable::durable_driver_spec("claude-code", "hi", &opts).unwrap();
+        said.push_str(&format!("{spec:?}"));
+        assert!(!said.contains("-secret"), "{said}");
+        assert!(said.contains("ANTHROPIC_API_KEY") && said.contains("Authorization"));
+    }
+}
+
+#[cfg(test)]
+mod lines_tests {
+    use super::*;
+
+    #[test]
+    fn output_in_pieces_keeps_its_characters_and_its_size_in_bounds() {
+        let mut l = Lines::default();
+        assert!(l.push(b"caf\xc3").is_empty());
+        assert_eq!(l.push(b"\xa9\nnext"), ["caf\u{e9}\n"]);
+        for _ in 0..100 {
+            assert!(l.push(&[b'x'; 4096]).is_empty());
+        }
+        assert!(l.part.len() <= LINE_MAX);
+        assert_eq!(l.push(b"\nok\n").last().unwrap(), "ok\n");
     }
 }

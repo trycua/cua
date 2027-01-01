@@ -24,7 +24,7 @@
 //!   `not_excluded` with a reason instead of pretending the pixels are clean.
 //!
 //! Adapters implement [`OverlayCaptureExcluder`] with the native mechanism
-//! (window display affinity, an emptied X11 shape, a ScreenCaptureKit filter)
+//! (window display affinity, hiding the cursors, a ScreenCaptureKit filter)
 //! and nothing else.
 
 use std::sync::Mutex;
@@ -34,14 +34,16 @@ pub use cua_driver_contract::{AgentOverlayCapture, AgentOverlayCaptureStatus};
 /// Outcome of asking a platform to keep its overlays out of the next capture.
 #[derive(Debug)]
 pub enum ExclusionStart<H> {
-    /// No Driver overlay pixels are on screen; the capture runs as is.
-    NotPresent,
+    /// No Driver overlay pixels are on screen. `hold` keeps it that way until
+    /// [`OverlayCaptureExcluder::restore`] runs, where the adapter can.
+    NotPresent { hold: Option<H> },
     /// The overlay is out of the captures that follow until
     /// [`OverlayCaptureExcluder::restore`] runs. `hidden` carries whatever the
     /// adapter needs to verify the capture or to restore the overlay.
     Excluded { method: &'static str, hidden: H },
-    /// The overlay may be on screen and could not be kept out.
-    Unsupported { reason: String },
+    /// The overlay may be on screen and could not be kept out. What the
+    /// adapter did hide stays hidden until it is restored.
+    Unsupported { reason: String, hold: Option<H> },
 }
 
 /// What an adapter found when it inspected the captured pixels.
@@ -49,9 +51,6 @@ pub enum ExclusionStart<H> {
 pub enum ResidualCheck {
     /// Nothing of the overlay is left in the capture.
     Clean,
-    /// Overlay pixels were still present and were replaced with the desktop
-    /// the overlay last saw under them. `method` names that repair.
-    Repaired { method: &'static str },
     /// Overlay pixels are still present in the capture.
     Residual { reason: String },
 }
@@ -65,8 +64,8 @@ pub trait OverlayCaptureExcluder {
     /// Keep every Driver overlay out of the captures that follow.
     fn exclude(&self) -> ExclusionStart<Self::Hidden>;
 
-    /// Undo a successful [`Self::exclude`]. Called exactly once per
-    /// `Excluded` start, after the capture, whether or not it succeeded.
+    /// Undo a successful [`Self::exclude`]. Called exactly once per state it
+    /// returned, after the capture, whether or not it succeeded.
     fn restore(&self, hidden: Self::Hidden);
 }
 
@@ -94,11 +93,19 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     match excluder.exclude() {
-        ExclusionStart::NotPresent => {
+        ExclusionStart::NotPresent { hold } => {
+            let _restore = RestoreOnDrop {
+                excluder,
+                hidden: hold,
+            };
             let (value, _) = capture(None)?;
             Ok((value, AgentOverlayCapture::not_present()))
         }
-        ExclusionStart::Unsupported { reason } => {
+        ExclusionStart::Unsupported { reason, hold } => {
+            let _restore = RestoreOnDrop {
+                excluder,
+                hidden: hold,
+            };
             let (value, _) = capture(None)?;
             Ok((value, AgentOverlayCapture::not_excluded(reason)))
         }
@@ -112,9 +119,6 @@ where
             let (value, check) = result?;
             let report = match check {
                 ResidualCheck::Clean => AgentOverlayCapture::excluded(method),
-                ResidualCheck::Repaired { method: repair } => {
-                    AgentOverlayCapture::excluded(format!("{method}+{repair}"))
-                }
                 ResidualCheck::Residual { reason } => AgentOverlayCapture::not_excluded(reason),
             };
             Ok((value, report))
@@ -134,33 +138,6 @@ impl<X: OverlayCaptureExcluder> Drop for RestoreOnDrop<'_, X> {
             self.excluder.restore(hidden);
         }
     }
-}
-
-/// Append the one-line caveat an agent reading only the text content needs:
-/// nothing for a clean capture, the reason when overlay pixels may be present.
-pub fn append_summary_note(summary: &mut String, report: &AgentOverlayCapture) {
-    if report.is_clean() {
-        return;
-    }
-    summary.push_str("; the Driver's agent cursor overlay may appear in this image");
-    if let Some(reason) = &report.reason {
-        summary.push_str(" (");
-        summary.push_str(reason);
-        summary.push(')');
-    }
-}
-
-/// Excluder for builds and platforms with no overlay window at all.
-pub struct NoOverlay;
-
-impl OverlayCaptureExcluder for NoOverlay {
-    type Hidden = ();
-
-    fn exclude(&self) -> ExclusionStart<()> {
-        ExclusionStart::NotPresent
-    }
-
-    fn restore(&self, _hidden: ()) {}
 }
 
 #[cfg(test)]
@@ -211,9 +188,10 @@ mod tests {
                         hidden: 7,
                     }
                 }
-                Mode::Absent => ExclusionStart::NotPresent,
+                Mode::Absent => ExclusionStart::NotPresent { hold: None },
                 Mode::Unsupported => ExclusionStart::Unsupported {
                     reason: "fake platform cannot hide".into(),
+                    hold: None,
                 },
             }
         }
@@ -327,24 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn repaired_pixels_name_both_mechanisms() {
-        let fake = Fake::new(Mode::Present);
-        let (_, report) = capture_excluding_overlays(&fake, |_| {
-            Ok::<_, String>((
-                (),
-                ResidualCheck::Repaired {
-                    method: "save_under",
-                },
-            ))
-        })
-        .unwrap();
-        assert_eq!(
-            report,
-            AgentOverlayCapture::excluded("fake_hide+save_under")
-        );
-    }
-
-    #[test]
     fn concurrent_captures_never_overlap_their_exclusions() {
         let fake = Arc::new(Fake::new(Mode::Present));
         let threads: Vec<_> = (0..8)
@@ -367,28 +327,5 @@ mod tests {
         assert_eq!(fake.counters.excluded.load(Ordering::SeqCst), 200);
         assert_eq!(fake.counters.restored.load(Ordering::SeqCst), 200);
         assert_eq!(fake.counters.max_hidden.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn summary_note_is_added_only_when_overlay_pixels_may_remain() {
-        let mut clean = String::from("desktop screenshot");
-        append_summary_note(&mut clean, &AgentOverlayCapture::excluded("m"));
-        append_summary_note(&mut clean, &AgentOverlayCapture::not_present());
-        assert_eq!(clean, "desktop screenshot");
-
-        let mut caveat = String::from("desktop screenshot");
-        append_summary_note(&mut caveat, &AgentOverlayCapture::not_excluded("no API"));
-        assert_eq!(
-            caveat,
-            "desktop screenshot; the Driver's agent cursor overlay may appear in this image (no API)"
-        );
-    }
-
-    #[test]
-    fn no_overlay_excluder_reports_not_present() {
-        let (_, report) =
-            capture_excluding_overlays(&NoOverlay, |_| Ok::<_, String>(((), ResidualCheck::Clean)))
-                .unwrap();
-        assert_eq!(report.status, AgentOverlayCaptureStatus::NotPresent);
     }
 }

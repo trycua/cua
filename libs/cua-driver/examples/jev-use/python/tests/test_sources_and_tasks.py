@@ -8,10 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import REDACTED_TOKEN, parse_visual_regions
-from sources import BrowserSemanticSource, CandidateSource, VisualRegionSource
+from sources import FIXTURE_ACTION, FixturePageSource, VisualRegionSource
 from tasks import (
-    FIXTURE_GOAL,
-    SUBMIT_IDS,
     FixtureFormTask,
     Task,
     TaskSources,
@@ -35,26 +33,25 @@ def observation():
 
 
 class CandidateSourceTest(unittest.TestCase):
-    def test_sources_implement_one_interface_with_distinct_kinds(self) -> None:
-        page: CandidateSource = BrowserSemanticSource(PAGE["snapshots"]["before_typing"])
-        visual: CandidateSource = VisualRegionSource(observation())
-        self.assertEqual((page.kind, visual.kind), ("page", "visual"))
-
     def test_page_source_addresses_refs_with_exact_browser_arguments(self) -> None:
         snapshot = PAGE["snapshots"]["after_typing"]
-        page = BrowserSemanticSource(snapshot)
+        page = FixturePageSource(snapshot)
         button = page.find("button", "Submit")
         self.assertIsNotNone(button)
-        self.assertEqual((button.source, button.handle["ref"]), ("page", "p4:2"))
+        self.assertEqual((button.source, button.handle), ("page", "p4:2"))
         candidate = page.click(button, candidate_id="c", description="d")
-        self.assertEqual(candidate.tool, "browser_click")
+        self.assertEqual(candidate.tool, "browser_cdp")
         self.assertEqual(
-            dict(candidate.arguments),
+            candidate.wire_arguments(),
             {
                 "target_id": snapshot["target_id"],
                 "tab_id": snapshot["tab_id"],
-                "ref": "p4:2",
-                "input_route": "dom_event",
+                "method": "Runtime.callFunctionOn",
+                "params": {
+                    "objectId": "p4:2",
+                    "functionDeclaration": FIXTURE_ACTION,
+                    "arguments": [],
+                },
             },
         )
         self.assertIsNone(page.find("button", "Cancel"))
@@ -78,18 +75,11 @@ class CandidateSourceTest(unittest.TestCase):
 
 
 class FixtureTaskSpecTest(unittest.TestCase):
-    def test_built_in_task_declares_its_spec(self) -> None:
+    def test_built_in_task_redacts_its_secret_parameter(self) -> None:
         task: Task = FixtureFormTask("secret-token", "http://127.0.0.1:9/", 3)
-        self.assertEqual(task.goal, FIXTURE_GOAL)
-        self.assertEqual(task.max_steps, 3)
-        self.assertEqual(task.completion_candidate_ids, SUBMIT_IDS)
-        self.assertEqual(task.allowed_action_kinds, {"browser_type", "browser_click", "click"})
         [parameter] = task.parameters
         self.assertTrue(parameter.secret)
-        self.assertEqual((parameter.value, parameter.redaction), ("secret-token", REDACTED_TOKEN))
-        self.assertEqual(
-            task.redact({"a": ["x secret-token y"]}), {"a": [f"x {REDACTED_TOKEN} y"]}
-        )
+        self.assertEqual(task.redact({"a": ["x secret-token y"]}), {"a": [f"x {REDACTED_TOKEN} y"]})
 
     def test_oracle_classification_uses_the_task_budget(self) -> None:
         task = FixtureFormTask("t", max_steps=2)
@@ -100,20 +90,22 @@ class FixtureTaskSpecTest(unittest.TestCase):
 
     def test_candidates_outside_the_allowed_action_kinds_are_refused(self) -> None:
         task = FixtureFormTask(PAGE["token"])
-        object.__setattr__(task, "allowed_action_kinds", frozenset({"browser_type"}))
+        object.__setattr__(task, "allowed_action_kinds", frozenset({"click"}))
         sources = fixture_sources(PAGE["snapshots"]["after_typing"])
-        with self.assertRaisesRegex(ValueError, "browser_click"):
+        with self.assertRaisesRegex(ValueError, "browser_cdp"):
             task.candidates(sources)
-        before = task.candidates(fixture_sources(PAGE["snapshots"]["before_typing"]))
-        self.assertEqual(before[0].tool, "browser_type")
+        before = FixtureFormTask(PAGE["token"]).candidates(
+            fixture_sources(PAGE["snapshots"]["before_typing"])
+        )
+        self.assertEqual(before[0].tool, "browser_cdp")
 
     def test_state_summary_reads_the_step_sources(self) -> None:
         task = FixtureFormTask(VISUAL["token"])
         after = VISUAL["snapshots"]["after_typing"]
-        pending = TaskSources(BrowserSemanticSource(after), None, visual_path=True)
+        pending = TaskSources(FixturePageSource(after), None, visual_path=True)
         self.assertEqual(task.state_summary(pending)["submit_button"], "visual_check_pending")
         parsed = TaskSources(
-            BrowserSemanticSource(after), VisualRegionSource(observation()), visual_path=True
+            FixturePageSource(after), VisualRegionSource(observation()), visual_path=True
         )
         self.assertEqual(
             task.state_summary(parsed),

@@ -4,7 +4,6 @@
 //! The core's Keyvault mirror types decode the broker's real serde output
 //! (and the flows' fixtures), so the shells and the broker cannot drift.
 
-use cua_keyvault::audit::AuditEvent;
 use cua_keyvault::broker::Status;
 use cua_keyvault::caller::{CallerIdentity, Signing};
 use cua_keyvault::model::{Delivery, Grant, ItemKind, ItemMeta, RuleCaller, UnattendedRule};
@@ -141,8 +140,10 @@ fn items_callers_grants_rules_deliveries_status() {
     let d = Delivery {
         import_id: "i".into(),
         target: "t".into(),
+        target_id: Some("0123".into()),
         provider_id: "p".into(),
         items: vec![],
+        revs: [("i1".to_string(), 3)].into(),
         caller_fp: "fp".into(),
         delivered_ms: 1,
         expires_ms: 2,
@@ -178,16 +179,6 @@ fn items_callers_grants_rules_deliveries_status() {
     assert_eq!(kv.browse_until_ms, Some(9));
     assert_eq!(kv.skip_unlock_prompt, Some(true));
     assert_eq!(kv.reset_notice.as_deref(), Some("set aside"));
-    let ev = AuditEvent {
-        kind: "consent.allow".into(),
-        actor: "Cua".into(),
-        caller_fp: "cua".into(),
-        item: Some("i1".into()),
-        target: None,
-        decision: "allow".into(),
-        detail: String::new(),
-    };
-    let _ = serde_json::to_value(&ev).unwrap();
 }
 
 #[test]

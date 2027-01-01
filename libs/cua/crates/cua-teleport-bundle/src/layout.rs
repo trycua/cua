@@ -12,6 +12,10 @@
 //!   destination home (the receiver writes there), and how the app is
 //!   relaunched ([`LaunchSpec`]).
 //!
+//! The landing functions are allowlists. A bundle is untrusted, so a path the
+//! sender of that app never writes has no landing place: it is `None`, for the
+//! receiver to leave out, never a path to fall back on.
+//!
 //! Every function here is pure: it maps names and platforms to relative paths
 //! and never touches a filesystem. Callers join the results onto a home
 //! directory they resolved themselves.
@@ -32,6 +36,26 @@ pub const PROVIDER_IDS: &[&str] = &[
     whatsapp::ID,
     claude_code::ID,
 ];
+
+/// Whether `within`, relative to an app's profile, is one of `files` or is
+/// inside one of `dirs`.
+fn is_listed<'a>(
+    within: &str,
+    files: impl IntoIterator<Item = &'a str>,
+    dirs: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    files.into_iter().any(|file| file == within)
+        || dirs.into_iter().any(|dir| {
+            within
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+/// The names of a `(name, sensitive)` table.
+fn names(table: &'static [(&'static str, bool)]) -> impl Iterator<Item = &'static str> {
+    table.iter().map(|(name, _)| *name)
+}
 
 /// A launch spec with no windows to restore.
 fn plain_launch(program: impl Into<String>, args: Vec<String>) -> LaunchSpec {
@@ -54,7 +78,7 @@ fn plain_launch(program: impl Into<String>, args: Vec<String>) -> LaunchSpec {
 /// destination platform's real user-data dir, so a macOS guest receives the
 /// profile where macOS Chrome reads it.
 pub mod chrome {
-    use super::Platform;
+    use super::{Platform, is_listed, names};
 
     /// Provider id.
     pub const ID: &str = "chrome";
@@ -119,7 +143,9 @@ pub mod chrome {
         ("History", true),
         ("Preferences", false),
         ("Bookmarks", false),
-        ("Web Data", false),
+        // The browser's sign-in refresh tokens (which outlive its cookies),
+        // autofill and saved cards.
+        ("Web Data", true),
     ];
 
     /// Curated directories copied recursively for a full-profile transfer.
@@ -199,16 +225,6 @@ pub mod chrome {
         format!("{LINUX_USER_DATA_DIR}/{profile}/{rel}")
     }
 
-    /// Remap a bundle path (canonical Linux layout) to a destination-home-relative
-    /// path under `platform`'s user-data dir. Paths outside the canonical prefix
-    /// pass through unchanged so nothing is silently dropped.
-    pub fn remap_to_platform(rel_path: &str, platform: Platform) -> String {
-        match rel_path.strip_prefix(&format!("{LINUX_USER_DATA_DIR}/")) {
-            Some(within) => format!("{}/{}", user_data_dir_for(platform), within),
-            None => rel_path.to_string(),
-        }
-    }
-
     /// The Chrome program on `platform`. macOS goes through the app bundle's
     /// inner binary, which accepts `--user-data-dir` and URL arguments; Linux
     /// resolves `google-chrome` on `PATH`.
@@ -268,26 +284,20 @@ pub mod chrome {
         },
     ];
 
-    /// Whether `name` is a Chrome profile directory (`Default`, `Profile 1`).
-    pub fn is_profile_dir(name: &str) -> bool {
-        name == "Default" || name.strip_prefix("Profile ").is_some_and(|n| !n.is_empty())
-    }
-
-    /// Where a bundle path lands under `user_data_dir` (home-relative): the
-    /// canonical Linux prefix is replaced and the sender's profile directory
-    /// (`Profile 1`) becomes `Default`, so everything of one capture lives in
-    /// one profile, the one a plain launch opens. Returns the path and the
-    /// sender's profile name when the path was inside one.
-    pub fn land_path<'a>(rel_path: &'a str, user_data_dir: &str) -> (String, Option<&'a str>) {
-        let Some(within) = rel_path.strip_prefix(&format!("{LINUX_USER_DATA_DIR}/")) else {
-            return (rel_path.to_string(), None);
-        };
-        match within.split_once('/') {
-            Some((profile, rest)) if is_profile_dir(profile) => {
-                (format!("{user_data_dir}/Default/{rest}"), Some(profile))
-            }
-            _ => (format!("{user_data_dir}/{within}"), None),
-        }
+    /// Where a bundle path lands under `user_data_dir` (home-relative), and the
+    /// sender's profile name. The canonical Linux prefix is replaced and the
+    /// sender's profile directory (`Profile 1`) becomes `Default`, so everything
+    /// of one capture lives in one profile, the one a plain launch opens. `None`
+    /// for what is not a session file of a profile ([`PROFILE_FILES`],
+    /// [`SESSION_FILES`], [`PROFILE_DIRS`]).
+    pub fn land_path<'a>(rel_path: &'a str, user_data_dir: &str) -> Option<(String, &'a str)> {
+        let within = rel_path
+            .strip_prefix(LINUX_USER_DATA_DIR)?
+            .strip_prefix('/')?;
+        let (profile, rest) = within.split_once('/')?;
+        let files = names(PROFILE_FILES).chain(SESSION_FILES.iter().copied());
+        is_listed(rest, files, names(PROFILE_DIRS))
+            .then(|| (format!("{user_data_dir}/Default/{rest}"), profile))
     }
 
     /// Where the app is installed on a macOS source (install probe).
@@ -296,7 +306,7 @@ pub mod chrome {
 
 /// Firefox and Firefox-family browsers.
 pub mod firefox {
-    use super::Platform;
+    use super::{Platform, is_listed, names};
 
     /// Provider id.
     pub const ID: &str = "firefox";
@@ -332,7 +342,8 @@ pub mod firefox {
         ("permissions.sqlite", false),
         ("webappsstore.sqlite", false),
         ("prefs.js", false),
-        ("sessionstore.jsonlz4", false),
+        // Session cookies and typed form data, next to the open tabs.
+        ("sessionstore.jsonlz4", true),
         ("extensions.json", false),
         ("addonStartup.json.lz4", false),
         ("extension-preferences.json", false),
@@ -345,7 +356,7 @@ pub mod firefox {
     /// Curated profile directories copied recursively.
     pub const PROFILE_DIRS: &[(&str, bool)] = &[
         ("storage", false),
-        ("sessionstore-backups", false),
+        ("sessionstore-backups", true),
         ("extensions", false),
         ("browser-extension-data", false),
     ];
@@ -412,6 +423,16 @@ user_pref("network.proxy.socks_remote_dns", true);
         }
     }
 
+    /// Where a bundle path lands, relative to the destination profile. `None`
+    /// for what is not a session file ([`PROFILE_FILES`], [`PROFILE_DIRS`]): a
+    /// profile also has files that load code, as `pkcs11.txt` does.
+    pub fn within_profile(rel_path: &str) -> Option<&str> {
+        rel_path
+            .strip_prefix(BUNDLE_PREFIX)?
+            .strip_prefix('/')
+            .filter(|within| is_listed(within, names(PROFILE_FILES), names(PROFILE_DIRS)))
+    }
+
     /// The Firefox program on `platform`.
     pub fn launch_program_for(platform: Platform) -> String {
         match platform {
@@ -439,7 +460,7 @@ user_pref("network.proxy.socks_remote_dns", true);
 /// those are encrypted with an app-specific "<App> Safe Storage" key in the
 /// login Keychain. One [`ElectronApp`] descriptor drives both halves.
 pub mod electron {
-    use super::{LaunchSpec, Platform, plain_launch};
+    use super::{LaunchSpec, Platform, is_listed, names, plain_launch};
 
     /// Static description of one Electron/Chromium app.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,18 +475,26 @@ pub mod electron {
         /// (macOS `~/Library/Application Support/<dir>`, Linux `~/.config/<dir>`,
         /// Windows `%APPDATA%/<dir>`).
         pub support_dir: &'static str,
+        /// The program that starts the app on Linux (`code` for Visual Studio
+        /// Code): often not its display name.
+        pub linux_program: &'static str,
+        /// The program that starts the app on Windows.
+        pub windows_program: &'static str,
         /// macOS login-Keychain services this app's session depends on. Usually the
         /// "<App> Safe Storage" key that decrypts its cookies; some apps (Unity Hub)
         /// ALSO keep the actual auth token in a separate service (e.g. "unity" /
         /// account "auth-tokens:<id>"), so this is a list — every matching item is
         /// carried and reinstalled on the destination.
         pub keychain_services: &'static [&'static str],
-        /// Extra profile files/dirs to carry beyond the standard set (e.g. Slack's
+        /// Extra profile files to carry beyond [`PROFILE_FILES`].
+        pub extra_files: &'static [&'static str],
+        /// Extra profile dirs to carry beyond [`PROFILE_DIRS`] (e.g. Slack's
         /// `storage`).
-        pub extra: &'static [&'static str],
-        /// Extra files/dirs to carry that live in `$HOME`, NOT under the app-support
-        /// profile dir — e.g. Unity Hub's `~/.plastic4`, which holds the Unity
-        /// Version Control (Plastic) client credentials. Captured under the
+        pub extra_dirs: &'static [&'static str],
+        /// Extra files to carry that live in `$HOME`, NOT under the app-support
+        /// profile dir — e.g. Unity Hub's `~/.plastic4/tokens.conf`, a Unity
+        /// Version Control (Plastic) client credential. Each is one exact file,
+        /// never a directory: nothing else may land in the home. Captured under the
         /// [`HOME_PREFIX`] bundle prefix and restored relative to the destination's
         /// home.
         pub home_extra: &'static [&'static str],
@@ -485,8 +514,11 @@ pub mod electron {
         display: "Slack",
         app_ids: &["com.tinyspeck.slackmacgap", "slack", "Slack"],
         support_dir: "Slack",
+        linux_program: "slack",
+        windows_program: "Slack.exe",
         keychain_services: &["Slack Safe Storage"],
-        extra: &["storage"],
+        extra_files: &[],
+        extra_dirs: &["storage"],
         home_extra: &[],
     };
 
@@ -496,9 +528,12 @@ pub mod electron {
         display: "Discord",
         app_ids: &["com.hnc.Discord", "discord", "Discord"],
         support_dir: "discord",
+        linux_program: "discord",
+        windows_program: "Discord.exe",
         // Discord names its Keychain item with a lowercase 'd'.
         keychain_services: &["discord Safe Storage"],
-        extra: &[],
+        extra_files: &[],
+        extra_dirs: &[],
         home_extra: &[],
     };
 
@@ -515,8 +550,11 @@ pub mod electron {
             "Visual Studio Code",
         ],
         support_dir: "Code",
+        linux_program: "code",
+        windows_program: "Code.exe",
         keychain_services: &["Code Safe Storage"],
-        extra: &[],
+        extra_files: &[],
+        extra_dirs: &[],
         home_extra: &[],
     };
 
@@ -526,8 +564,11 @@ pub mod electron {
         display: "Notion",
         app_ids: &["notion.id", "notion", "Notion"],
         support_dir: "Notion",
+        linux_program: "notion",
+        windows_program: "Notion.exe",
         keychain_services: &["Notion Safe Storage"],
-        extra: &[],
+        extra_files: &[],
+        extra_dirs: &[],
         home_extra: &[],
     };
 
@@ -548,8 +589,10 @@ pub mod electron {
         display: "Unity Hub",
         app_ids: &["com.unity3d.unityhub", "unityhub", "unity-hub", "Unity Hub"],
         support_dir: "UnityHub",
+        linux_program: "unityhub",
+        windows_program: "Unity Hub.exe",
         keychain_services: &["UnityHub Safe Storage", "unity"],
-        extra: &[
+        extra_files: &[
             "accounts.db",
             "accounts.db-shm",
             "accounts.db-wal",
@@ -558,6 +601,7 @@ pub mod electron {
             "user-settings.json",
             "editors.json",
         ],
+        extra_dirs: &[],
         // Unity Version Control (Plastic) client credentials: listing and cloning
         // a UVCS repo needs this profile. Individual config files, not the
         // `.plastic4` directory: that also holds `logs/`, which reaches hundreds
@@ -586,9 +630,23 @@ pub mod electron {
         APPS.iter().copied().find(|app| app.id == id)
     }
 
+    /// The built-in Electron app shown as `display`.
+    fn app_shown_as(display: &str) -> Option<&'static ElectronApp> {
+        APPS.iter().find(|app| app.display == display)
+    }
+
+    /// The program that starts the app shown as `display` on Linux. An app not
+    /// in [`APPS`] is taken to be named like its program.
+    fn linux_program(display: &str) -> String {
+        app_shown_as(display).map_or_else(
+            || display.to_lowercase(),
+            |app| app.linux_program.to_string(),
+        )
+    }
+
     /// Standard Chromium profile files that carry the logged-in session. The
-    /// `-wal`/`-shm` sidecars are included so a Cookies DB captured while the app
-    /// runs (WAL mode) still carries its most recent writes.
+    /// logs beside a database (`-wal`, `-shm`, `-journal`) are listed for older
+    /// senders, which sent them as files; now they are applied before sending.
     pub const PROFILE_FILES: &[(&str, bool)] = &[
         ("Cookies", true),
         ("Cookies-journal", true),
@@ -641,14 +699,22 @@ pub mod electron {
 
     /// Where a bundle path lands on `platform`, relative to the destination
     /// home: `home/…` payloads relative to the home itself, `electron/…`
-    /// profile contents in the profile dir. `None` for anything else.
+    /// profile contents in the profile dir. `None` for anything the app does not
+    /// list: only the exact files of [`ElectronApp::home_extra`] land in the
+    /// home, and only session files in the profile (`User/settings.json` of
+    /// Visual Studio Code, say, can name programs to run).
     pub fn remap(app: &ElectronApp, rel_path: &str, platform: Platform) -> Option<String> {
-        if let Some(within) = rel_path.strip_prefix(&format!("{HOME_PREFIX}/")) {
-            return Some(within.to_string());
+        let (prefix, within) = rel_path.split_once('/')?;
+        match prefix {
+            HOME_PREFIX => app.home_extra.contains(&within).then(|| within.to_string()),
+            BUNDLE_PREFIX => {
+                let files = names(PROFILE_FILES).chain(app.extra_files.iter().copied());
+                let dirs = names(PROFILE_DIRS).chain(app.extra_dirs.iter().copied());
+                is_listed(within, files, dirs)
+                    .then(|| format!("{}/{within}", profile_dir(app, platform)))
+            }
+            _ => None,
         }
-        rel_path
-            .strip_prefix(&format!("{BUNDLE_PREFIX}/"))
-            .map(|within| format!("{}/{within}", profile_dir(app, platform)))
     }
 
     /// `pgrep -f`/`pkill -f` pattern matching a running instance on `platform`
@@ -658,7 +724,7 @@ pub mod electron {
     pub fn process_pattern(platform: Platform, display: &str) -> Option<String> {
         match platform {
             Platform::MacOS => Some(format!("{display}.app/Contents/MacOS/")),
-            Platform::Linux => Some(display.to_lowercase()),
+            Platform::Linux => Some(linux_program(display)),
             Platform::Windows => None,
         }
     }
@@ -668,8 +734,14 @@ pub mod electron {
     pub fn launch_spec_for(platform: Platform, display: &str) -> LaunchSpec {
         match platform {
             Platform::MacOS => plain_launch("open", vec!["-a".to_string(), display.to_string()]),
-            Platform::Linux => plain_launch(display.to_lowercase(), Vec::new()),
-            Platform::Windows => plain_launch(format!("{display}.exe"), Vec::new()),
+            Platform::Linux => plain_launch(linux_program(display), Vec::new()),
+            Platform::Windows => plain_launch(
+                app_shown_as(display).map_or_else(
+                    || format!("{display}.exe"),
+                    |app| app.windows_program.to_string(),
+                ),
+                Vec::new(),
+            ),
         }
     }
 }
@@ -679,6 +751,8 @@ pub mod electron {
 /// Its "stay logged in" state lives in a few Valve KeyValues files plus any
 /// `ssfn*` sentry files that mark a machine as Steam-Guard-trusted.
 pub mod steam {
+    use std::path::{Path, PathBuf};
+
     use super::{LaunchSpec, Platform, plain_launch};
 
     /// Provider id.
@@ -690,8 +764,9 @@ pub mod steam {
     /// Canonical (root-relative) bundle prefix.
     pub const BUNDLE_PREFIX: &str = "steam";
     /// Curated login files, relative to the Steam root. All are sensitive.
-    pub const LOGIN_FILES: &[&str] =
-        &["config/config.vdf", "config/loginusers.vdf", "registry.vdf"];
+    pub const LOGIN_FILES: &[&str] = &["config/config.vdf", "config/loginusers.vdf", REGISTRY_FILE];
+    /// The registry, which names the account to sign in automatically.
+    pub const REGISTRY_FILE: &str = "registry.vdf";
     /// Prefix of the Steam Guard sentry files in the Steam root.
     pub const SENTRY_PREFIX: &str = "ssfn";
 
@@ -705,11 +780,43 @@ pub mod steam {
         }
     }
 
-    /// Where a bundle path lands on `platform`, relative to the home.
+    /// Whether [`LOGIN_FILES`] entry `name` is beside the Steam root, not in it:
+    /// Linux Steam keeps its registry in `~/.steam`.
+    fn is_beside_root(name: &str, platform: Platform) -> bool {
+        platform == Platform::Linux && name == REGISTRY_FILE
+    }
+
+    /// Where [`LOGIN_FILES`] entry `name` is read from, given the source's Steam
+    /// `root`.
+    pub fn login_file(root: &Path, name: &str, platform: Platform) -> PathBuf {
+        match root.parent() {
+            Some(beside) if is_beside_root(name, platform) => beside.join(name),
+            _ => root.join(name),
+        }
+    }
+
+    /// Whether `name`, in the Steam root, is a Steam Guard sentry file:
+    /// `ssfn` and the machine's number.
+    pub fn is_sentry(name: &str) -> bool {
+        name.strip_prefix(SENTRY_PREFIX).is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    }
+
+    /// Where a bundle path lands on `platform`, relative to the home: the place
+    /// [`login_file`] reads it from. `None` for anything but [`LOGIN_FILES`] and
+    /// the sentry files.
     pub fn remap(rel_path: &str, platform: Platform) -> Option<String> {
-        rel_path
-            .strip_prefix(&format!("{BUNDLE_PREFIX}/"))
-            .map(|within| format!("{}/{within}", root_for(platform)))
+        let within = rel_path.strip_prefix(BUNDLE_PREFIX)?.strip_prefix('/')?;
+        if !LOGIN_FILES.contains(&within) && !is_sentry(within) {
+            return None;
+        }
+        let root = root_for(platform);
+        let dir = match root.rsplit_once('/') {
+            Some((beside, _)) if is_beside_root(within, platform) => beside,
+            _ => root,
+        };
+        Some(format!("{dir}/{within}"))
     }
 
     /// Launch spec on `platform`.
@@ -830,21 +937,24 @@ pub mod claude_code {
 
     /// A launch spec that opens a terminal running `claude` on the guest
     /// desktop (`DISPLAY=:1`), preferring `xfce4-terminal` over `xterm`. The
-    /// launcher installs Claude Code on demand and runs under `--hold`, so a
-    /// failed install or launch stays visible instead of flashing shut.
+    /// launcher says how to install a missing Claude Code and runs under
+    /// `--hold`, so a failed launch stays visible instead of flashing shut.
+    ///
+    /// The launcher is passed to the terminal as an argument. It is never
+    /// written to a shared directory, where another account on the guest could
+    /// swap it before it runs.
     pub fn launch_terminal_spec() -> LaunchSpec {
-        let script = "cat > /tmp/cua-claude-launch.sh <<'EOS'\n\
-#!/bin/bash\n\
-export PATH=\"$HOME/.cua/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\n\
-if ! command -v claude >/dev/null 2>&1; then\n\
-  echo 'Claude Code is not installed in this sandbox. The sender installs it (pinned, verified) before teleport; or run: cua agent ensure <sandbox> claude-code'\n\
-  exec bash\n\
-fi\n\
-exec claude\n\
-EOS\n\
-chmod +x /tmp/cua-claude-launch.sh\n\
-xfce4-terminal --hold --title='Claude Code' -e /tmp/cua-claude-launch.sh \
-        || xterm -hold -title 'Claude Code' -e /tmp/cua-claude-launch.sh";
+        // No single quotes inside: the whole launcher is one quoted word.
+        let script = r#"launcher='
+export PATH="$HOME/.cua/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+if ! command -v claude >/dev/null 2>&1; then
+  echo "Claude Code is not installed in this sandbox. The sender installs it (pinned, verified) before teleport; or run: cua agent ensure <sandbox> claude-code"
+  exec bash
+fi
+exec claude
+'
+xfce4-terminal --hold --title="Claude Code" -x bash -c "$launcher" \
+  || xterm -hold -title "Claude Code" -e bash -c "$launcher""#;
         LaunchSpec {
             program: "bash".to_string(),
             args: vec!["-lc".to_string(), script.to_string()],
@@ -857,34 +967,36 @@ xfce4-terminal --hold --title='Claude Code' -e /tmp/cua-claude-launch.sh \
 
 /// Where bundle path `rel_path` of provider `provider_id` lands on a
 /// `platform` destination, relative to the destination home, the same place
-/// the receiver writes it. `None` for bundle-internal entries that are not a
-/// file in the home (a tab list, the carried keychain item) and for
-/// providers or paths this layout does not know.
+/// the receiver writes it. `rel_path` is a file, or a directory item of a
+/// manifest. `None` for bundle-internal entries that are not a file in the
+/// home (a tab list, the carried keychain item) and for providers or paths
+/// this layout does not list.
 ///
 /// Consent screens show this, so a macOS Space lists
 /// `Library/Application Support/Google/Chrome/…`, not the canonical Linux
 /// layout the bundle travels in.
 pub fn landing_path(provider_id: &str, rel_path: &str, platform: Platform) -> Option<String> {
-    let canonical = |prefix: &str| rel_path.starts_with(&format!("{prefix}/"));
-    match provider_id {
-        chrome::ID if canonical(chrome::LINUX_USER_DATA_DIR) => {
-            Some(chrome::remap_to_platform(rel_path, platform))
+    let land = |rel_path: &str| match provider_id {
+        chrome::ID => {
+            chrome::land_path(rel_path, chrome::user_data_dir_for(platform)).map(|(path, _)| path)
         }
-        firefox::ID => rel_path
-            .strip_prefix(&format!("{}/", firefox::BUNDLE_PREFIX))
-            .filter(|_| rel_path != firefox::TABS_JSON)
-            .map(|within| {
-                format!(
-                    "{}/Profiles/{}/{within}",
-                    firefox::root_for(platform),
-                    firefox::DEST_PROFILE
-                )
-            }),
+        firefox::ID => firefox::within_profile(rel_path).map(|within| {
+            format!(
+                "{}/Profiles/{}/{within}",
+                firefox::root_for(platform),
+                firefox::DEST_PROFILE
+            )
+        }),
         steam::ID => steam::remap(rel_path, platform),
         whatsapp::ID => whatsapp::remap(rel_path),
         claude_code::ID => claude_code::remap(rel_path),
         id => electron::app(id).and_then(|app| electron::remap(&app, rel_path, platform)),
-    }
+    };
+    // Most manifests name a directory item without a trailing slash.
+    land(rel_path).or_else(|| {
+        let dir = land(&format!("{rel_path}/"))?;
+        Some(dir.trim_end_matches('/').to_string())
+    })
 }
 
 #[cfg(test)]
@@ -897,23 +1009,23 @@ mod tests {
         let ud = ".config/chromium";
         assert_eq!(
             land_path(".config/google-chrome/Profile 1/Cookies", ud),
-            (".config/chromium/Default/Cookies".into(), Some("Profile 1"))
+            Some((".config/chromium/Default/Cookies".into(), "Profile 1"))
         );
         assert_eq!(
             land_path(".config/google-chrome/Default/Local Storage/x", ud),
-            (
-                ".config/chromium/Default/Local Storage/x".into(),
-                Some("Default")
-            )
+            Some((".config/chromium/Default/Local Storage/x".into(), "Default"))
         );
-        // Not inside a profile: kept (under the destination's dir), no profile.
-        assert_eq!(
-            land_path(".config/google-chrome/Local State", ud),
-            (".config/chromium/Local State".into(), None)
-        );
-        assert_eq!(land_path("other/x", ud), ("other/x".into(), None));
-        assert!(!chrome::is_profile_dir("Profile "));
-        assert!(!chrome::is_profile_dir("Crashpad"));
+        // Not a session file of a profile: nowhere.
+        for path in [
+            ".config/google-chrome/Local State",
+            ".config/google-chrome/Default",
+            ".config/google-chrome/Default/Extensions/x/background.js",
+            ".config/google-chrome/Default/Cookies/x",
+            ".config/google-chrome-beta/Default/Cookies",
+            "other/x",
+        ] {
+            assert_eq!(land_path(path, ud), None, "{path}");
+        }
         // Chromium (the Spaces image) is a candidate, after Google Chrome.
         assert_eq!(LINUX_BROWSERS[0].program, "google-chrome");
         assert!(
@@ -947,23 +1059,9 @@ mod tests {
     }
 
     #[test]
-    fn chrome_remaps_the_canonical_layout_per_platform() {
+    fn chrome_lands_in_the_user_data_dir_of_the_platform() {
         let rel = chrome::dest_rel_path("Default", "Cookies");
         assert_eq!(rel, ".config/google-chrome/Default/Cookies");
-        assert_eq!(
-            chrome::remap_to_platform(&rel, Platform::MacOS),
-            "Library/Application Support/Google/Chrome/Default/Cookies"
-        );
-        assert_eq!(chrome::remap_to_platform(&rel, Platform::Linux), rel);
-        assert_eq!(
-            chrome::remap_to_platform(&rel, Platform::Windows),
-            "AppData/Local/Google/Chrome/User Data/Default/Cookies"
-        );
-        // Unexpected paths pass through untouched.
-        assert_eq!(
-            chrome::remap_to_platform("tabs.json", Platform::MacOS),
-            "tabs.json"
-        );
         assert!(chrome::launch_program_for(Platform::MacOS).ends_with("MacOS/Google Chrome"));
     }
 
@@ -1006,6 +1104,12 @@ mod tests {
         assert_eq!(
             landing_path(electron::SLACK.id, "electron/Cookies", Platform::MacOS),
             electron::remap(&electron::SLACK, "electron/Cookies", Platform::MacOS)
+        );
+        // A directory item, as the manifests of both kinds name it.
+        let storage = chrome::dest_rel_path("Profile 1", "Local Storage");
+        assert_eq!(
+            landing_path(chrome::ID, &storage, Platform::Linux).as_deref(),
+            Some(".config/google-chrome/Default/Local Storage")
         );
         assert_eq!(landing_path("nope", "x/y", Platform::MacOS), None);
     }
@@ -1066,6 +1170,102 @@ mod tests {
         assert_eq!(hub.macos_app(), "/Applications/Unity Hub.app");
     }
 
+    /// Paths no sender writes, under every prefix a bundle can use.
+    #[test]
+    fn a_path_the_app_does_not_list_lands_nowhere() {
+        let prefixes = [
+            "",
+            "home/",
+            "electron/",
+            "steam/",
+            "steam/config/",
+            "firefox/",
+            "claude/",
+            ".config/google-chrome/",
+            ".config/google-chrome/Default/",
+        ];
+        let names = [
+            ".bashrc",
+            ".ssh/authorized_keys",
+            ".plastic4/other.conf",
+            ".plastic4/tokens.conf/x",
+            ".config/autostart/x.desktop",
+            "Library/LaunchAgents/x.plist",
+            "User/settings.json",
+            "pkcs11.txt",
+            "ssfn",
+            "ssfn1/x",
+            "Local Storage.x/y",
+        ];
+        for id in PROVIDER_IDS {
+            for platform in [Platform::MacOS, Platform::Linux, Platform::Windows] {
+                for path in prefixes
+                    .iter()
+                    .flat_map(|p| names.map(|n| format!("{p}{n}")))
+                {
+                    assert_eq!(landing_path(id, &path, platform), None, "{id} {path}");
+                }
+            }
+        }
+    }
+
+    /// The home itself takes the exact files Unity Hub lists, of Unity Hub only.
+    #[test]
+    fn only_listed_home_payloads_land_in_the_home() {
+        for app in electron::APPS {
+            for file in electron::UNITY_HUB.home_extra {
+                let lands = electron::remap(app, &electron::home_rel(file), Platform::Linux);
+                let expected = (app.id == "unity-hub").then_some(*file);
+                assert_eq!(lands.as_deref(), expected, "{} {file}", app.id);
+            }
+        }
+    }
+
+    /// Whatever the sender reads from its Steam lands where Steam reads it.
+    #[test]
+    fn steam_login_files_land_where_they_are_read_from() {
+        for platform in [Platform::MacOS, Platform::Linux, Platform::Windows] {
+            let root = std::path::Path::new(steam::root_for(platform));
+            for file in steam::LOGIN_FILES {
+                let lands = steam::remap(&format!("steam/{file}"), platform).unwrap();
+                let read = steam::login_file(root, file, platform);
+                assert_eq!(std::path::Path::new(&lands), read, "{platform:?}");
+            }
+        }
+        assert_eq!(
+            steam::remap("steam/registry.vdf", Platform::Linux).as_deref(),
+            Some(".steam/registry.vdf")
+        );
+        assert_eq!(
+            steam::remap("steam/ssfn123", Platform::Linux).as_deref(),
+            Some(".steam/steam/ssfn123")
+        );
+    }
+
+    /// Two apps are not started by the name they are shown under.
+    #[test]
+    fn every_electron_app_is_started_by_its_own_program() {
+        let program = |platform, app: &electron::ElectronApp| {
+            electron::launch_spec_for(platform, app.display).program
+        };
+        let got: Vec<_> = electron::APPS
+            .iter()
+            .map(|a| (program(Platform::Linux, a), program(Platform::Windows, a)))
+            .collect();
+        let want = [
+            ("slack", "Slack.exe"),
+            ("discord", "Discord.exe"),
+            ("code", "Code.exe"),
+            ("notion", "Notion.exe"),
+            ("unityhub", "Unity Hub.exe"),
+        ];
+        assert_eq!(got, want.map(|(l, w)| (l.to_string(), w.to_string())));
+        assert_eq!(
+            electron::process_pattern(Platform::Linux, "Unity Hub").as_deref(),
+            Some("unityhub")
+        );
+    }
+
     #[test]
     fn steam_whatsapp_and_claude_remaps() {
         assert_eq!(
@@ -1095,5 +1295,14 @@ mod tests {
             claude_code::launch_terminal_spec().env,
             [("DISPLAY".to_string(), ":1".to_string())]
         );
+        // The launcher is an argument, never a file in a shared directory.
+        let spec = claude_code::launch_terminal_spec();
+        assert_eq!((spec.program.as_str(), spec.args.len()), ("bash", 2));
+        let script = &spec.args[1];
+        for shared in ["/tmp", "cat >", "chmod"] {
+            assert!(!script.contains(shared), "{shared} in {script}");
+        }
+        assert_eq!(script.matches('\'').count(), 2, "one quoted launcher");
+        assert_eq!(script.matches("bash -c \"$launcher\"").count(), 2);
     }
 }

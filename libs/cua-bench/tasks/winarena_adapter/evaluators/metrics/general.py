@@ -233,7 +233,8 @@ def check_accessibility_tree(result: str, rules: List[Dict[str, Any]]) -> float:
 
         if "text" in r:
             match_func: Callable[[str], Number] = functools.partial(
-                operator.eq if r["exact"] else (lambda a, b: fuzz.ratio(a, b) / 100.0), r["text"]
+                operator.eq if r.get("exact", True) else (lambda a, b: fuzz.ratio(a, b) / 100.0),
+                r["text"],
             )
             match_score: Number = 0
             for elm in elements:
@@ -282,7 +283,7 @@ def check_json(
         return 0.0
     with open(result) as f:
         if is_yaml:
-            result: Dict[str, Any] = yaml.load(f, Loader=yaml.Loader)
+            result: Dict[str, Any] = yaml.safe_load(f)
         else:
             result: Dict[str, Any] = json.load(f)
 

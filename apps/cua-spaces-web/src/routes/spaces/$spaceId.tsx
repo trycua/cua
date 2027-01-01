@@ -89,7 +89,7 @@ import {
 import { VolumeGrantDialog } from "@/components/network/volume-grant-dialog";
 
 export const Route = createFileRoute("/spaces/$spaceId")({
-  component: SpaceDetailPage,
+  component: SpaceDetailRoute,
   // Apps and files dropped on this Space's tile in the notch, by name (the host holds their paths).
   validateSearch: (s: Record<string, unknown>): { dropped?: string[] } => {
     const dropped = parseDropped(s.dropped);
@@ -100,6 +100,13 @@ export const Route = createFileRoute("/spaces/$spaceId")({
 type Confirm = "stop" | "delete" | null;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** One page per Space: going from one to another starts afresh, so a draft, a
+ * reply or an open confirm never carries over into a Space it was not for. */
+function SpaceDetailRoute() {
+  const { spaceId } = Route.useParams();
+  return <SpaceDetailPage key={spaceId} />;
+}
 
 function SpaceDetailPage() {
   const t = useT();
@@ -155,6 +162,7 @@ function SpaceDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dropped, space?.id]);
   const thisMachine = machines.find((m) => m.current);
+  const thisMachineServiceStopped = Boolean(thisMachine?.serviceStopped);
   const hostArch = thisMachine?.arch ?? null;
   // As this device sees it: a machine on the relay greyed out while this
   // device is not enrolled.
@@ -390,8 +398,14 @@ function SpaceDetailPage() {
         <span className="text-xs">{pending}</span>
       ) : space.id === "this-mac" ? (
         <StateLabel
-          state={isUnsharedDesktop(space) ? "stopped" : "running"}
-          word={isUnsharedDesktop(space) ? t("computers.row.not_sharing") : t("computers.tile.sharing")}
+          state={isUnsharedDesktop(space) || thisMachineServiceStopped ? "stopped" : "running"}
+          word={
+            thisMachineServiceStopped
+              ? t("computers.row.service_stopped")
+              : isUnsharedDesktop(space)
+                ? t("computers.row.not_sharing")
+                : t("computers.tile.sharing")
+          }
         />
       ) : (
         <StateLabel state={state} space={space} />
@@ -543,7 +557,8 @@ function SpaceDetailPage() {
       <>
         <ThisMacCall
           spaceName={space.name}
-          shared={!isUnsharedDesktop(space)}
+          shared={!isUnsharedDesktop(space) && !thisMachineServiceStopped}
+          serviceStopped={thisMachineServiceStopped}
           live={thread}
           identity={session?.signedIn ? (session.account.identity ?? null) : null}
           facts={detail.facts}

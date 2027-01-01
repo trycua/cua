@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { drawsOwnCursor, PresenceLayer } from "./presenceLayer";
+import { drawsOwnCursor, PresenceLayer, renderCursor } from "./presenceLayer";
 
 describe("drawsOwnCursor", () => {
   it("draws yours only when everything holds", () => {
@@ -95,5 +95,22 @@ describe("PresenceLayer system cursor", () => {
     expect(s.drawn()).toBe(false);
     expect(s.surface.style.cursor).toBe("");
     s.layer.destroy();
+  });
+});
+
+describe("renderCursor", () => {
+  it("draws the participant's colour", () => {
+    const el = document.createElement("div");
+    renderCursor(el, "default", "#3cb44b", "Ada");
+    expect(el.innerHTML).toContain("#3cb44b");
+  });
+
+  it("never puts a colour that is not one into the page", () => {
+    for (const shape of ["default", "text", "pointer"]) {
+      const el = document.createElement("div");
+      renderCursor(el, shape, '"><b class="injected"></b>', "Ada");
+      expect(el.querySelector(".injected")).toBeNull();
+      expect(el.innerHTML).not.toContain("injected");
+    }
   });
 });

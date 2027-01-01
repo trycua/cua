@@ -9,8 +9,9 @@
  */
 import { randomBytes } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
+import { STATUS_CODES, createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
+import type { Duplex } from "node:stream"
 import { tmpdir } from "node:os"
 import { basename, extname, join, normalize } from "node:path"
 import { WebSocketServer, type WebSocket } from "ws"
@@ -109,6 +110,13 @@ const MIME: Record<string, string> = {
 
 const MAX_BODY = 256 * 1024 * 1024
 
+/** Unsent bytes on one event socket after which state snapshots wait: each is
+ * complete, so a page that reads slowly only needs the next one. */
+const EVENTS_HIGH_WATER = 1024 * 1024
+/** Unsent bytes after which the socket is dropped. The page reconnects and
+ * starts from a fresh snapshot. */
+const EVENTS_LIMIT = 64 * 1024 * 1024
+
 async function body(req: IncomingMessage, limit = MAX_BODY): Promise<Buffer> {
   const chunks: Buffer[] = []
   let size = 0
@@ -129,11 +137,30 @@ async function json<T>(req: IncomingMessage): Promise<T> {
   }
 }
 
+/** The request's URL, or a 400. The path is checked to decode, so route
+ * handlers and `serveStatic` can call `decodeURIComponent` on any part of it. */
+function requestUrl(req: IncomingMessage): URL {
+  try {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    decodeURIComponent(url.pathname)
+    return url
+  } catch {
+    throw new HttpError(400, "malformed URL")
+  }
+}
+
 const bigintSafe = (_: string, v: unknown) => (typeof v === "bigint" ? Number(v) : v)
 
 function send(res: ServerResponse, status: number, value: unknown): void {
+  const text = JSON.stringify(value, bigintSafe)
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" })
-  res.end(JSON.stringify(value, bigintSafe))
+  res.end(text)
+}
+
+/** What a teleport approval covers: the app, the scope, and every item with
+ * its sensitivity (sizes are estimates and drift while the app runs). */
+function manifestKey(m: TeleportManifest): string {
+  return JSON.stringify([m.app, m.scope, m.items.map((i) => [i.relativePath, i.isSensitive])])
 }
 
 /** The app state behind the server. */
@@ -146,7 +173,10 @@ export class Session {
   /** Every Bot the page has named, so a routine or group can reach it after a restart. */
   private readonly bots: RoutineStorage
   readonly knownBots = new Map<string, Bot>()
-  private pendingManifests = new Map<string, TeleportManifest>()
+  /** Manifests the page has shown, each with the Space it was shown for. */
+  private pendingManifests = new Map<string, { spaceId: string; manifest: TeleportManifest }>()
+  /** Bumped by every selection, so a slow one cannot replace a later one. */
+  private selecting = 0
   private settledPolls = new Map<string, number>()
   readonly listeners = new Set<(event: unknown) => void>()
 
@@ -180,11 +210,15 @@ export class Session {
     return this.selected
   }
 
+  /** Selects a Space. When selections overlap, the last one asked for wins. */
   async select(id: string): Promise<SpaceInfo> {
+    const mine = ++this.selecting
     const all = await this.backend.spaces.list()
     const info = all.find((s) => s.id === id)
     if (!info) throw new HttpError(404, `no Space ${id}`)
     const space = await this.backend.spaces.space(id)
+    if (mine !== this.selecting) return info
+    if (this.selected?.info.id !== id) this.leaveSpace()
     const store = new BotStore(space, this.options.endpoint)
     for (const b of this.knownBots.values()) store.register(b)
     this.selected = { info, space, store }
@@ -194,16 +228,39 @@ export class Session {
     return info
   }
 
-  rememberManifest(m: TeleportManifest): string {
+  /** Forgets a deleted Space. Its routines stop starting agents there: a Space
+   * added by address keeps running after it is removed. */
+  deselect(id: string): void {
+    if (this.selected?.info.id !== id) return
+    this.leaveSpace()
+    this.routines.attach({ fire: async () => ({ kind: "refused", reason: "no Space is selected" }) })
+  }
+
+  /** Ends what belongs to the selected Space: its presence and its approvals. */
+  private leaveSpace(): void {
+    this.selected = null
+    this.pendingManifests.clear()
+    void this.leavePresence().catch(() => {})
+  }
+
+  /** Leaves presence. It is over for this app even when the Space cannot be told. */
+  async leavePresence(): Promise<void> {
+    const p = this.presence
+    this.presence = null
+    await p?.session.leave()
+  }
+
+  rememberManifest(spaceId: string, manifest: TeleportManifest): string {
     const id = randomBytes(8).toString("hex")
-    this.pendingManifests.set(id, m)
+    this.pendingManifests.set(id, { spaceId, manifest })
     return id
   }
 
-  takeManifest(id: string): TeleportManifest | undefined {
+  /** The manifest shown as `id` for this Space, once. */
+  takeManifest(id: string, spaceId: string): TeleportManifest | undefined {
     const m = this.pendingManifests.get(id)
     this.pendingManifests.delete(id)
-    return m
+    return m?.spaceId === spaceId ? m.manifest : undefined
   }
 
   /** One tick of the single poll loop: one roster call plus one status probe
@@ -332,7 +389,7 @@ const routes: Array<[string, RegExp, Handler]> = [
       // #region docs:ts-delete
       const said = await s.backend.spaces.delete_(id)
       // #endregion docs:ts-delete
-      if (s.selected?.info.id === id) s.selected = null
+      s.deselect(id)
       return { deleted: said }
     },
   ],
@@ -476,9 +533,9 @@ const routes: Array<[string, RegExp, Handler]> = [
     /^\/api\/teleport\/manifest$/,
     async (s, req) => {
       const b = await json<{ app?: string; scope?: string }>(req)
-      const { space } = s.requireSpace()
+      const { info, space } = s.requireSpace()
       const manifest = await space.teleportManifest(b.app || "firefox", b.scope).catch(needsCuaSpaces)
-      return { manifestId: s.rememberManifest(manifest), manifest }
+      return { manifestId: s.rememberManifest(info.id, manifest), manifest }
     },
   ],
   [
@@ -487,15 +544,14 @@ const routes: Array<[string, RegExp, Handler]> = [
     async (s, req) => {
       // The human saw `manifestId`'s manifest in the page and chose items.
       // The approver refuses unless the manifest the SDK is about to act on
-      // is the one they saw, item for item.
+      // is the one they saw, item for item, for the Space they saw it for.
       const b = await json<{ manifestId?: string; include?: string[]; acknowledgeSensitive?: boolean }>(req)
-      const seen = b.manifestId ? s.takeManifest(b.manifestId) : undefined
-      if (!seen) throw new HttpError(400, "approve a manifest first (POST /api/teleport/manifest)")
+      const seen = b.manifestId && s.selected ? s.takeManifest(b.manifestId, s.selected.info.id) : undefined
+      if (!seen) throw new HttpError(400, "approve a manifest for this Space first (POST /api/teleport/manifest)")
       const { store } = s.requireSpace()
-      const key = (m: TeleportManifest) => m.items.map((i) => i.relativePath).join("\n")
       const { receipt } = await store.teleport(
         seen.app,
-        (m) => (key(m) === key(seen) ? { include: b.include, acknowledgeSensitive: b.acknowledgeSensitive === true } : undefined),
+        (m) => (manifestKey(m) === manifestKey(seen) ? { include: b.include, acknowledgeSensitive: b.acknowledgeSensitive === true } : undefined),
         seen.scope,
       ).catch(needsCuaSpaces)
       return receipt
@@ -553,17 +609,27 @@ const routes: Array<[string, RegExp, Handler]> = [
     /^\/api\/presence\/join$/,
     async (s, req) => {
       const b = await json<{ displayName?: string }>(req)
-      const { space } = s.requireSpace()
+      const { info, space } = s.requireSpace()
       if (!space.supports("presence")) throw new HttpError(409, "this Space has no presence service")
-      if (s.presence) await s.presence.session.leave().catch(() => {})
+      await s.leavePresence().catch(() => {})
       // #region docs:ts-presence
       const session = await space.joinPresence(
         { id: `openkoalabots-${randomBytes(4).toString("hex")}`, displayName: b.displayName || "Operator", color: "", agent: false },
         10_000n,
       )
       // #endregion docs:ts-presence
-      const me = await session.me()
-      const members = await session.roster()
+      let me: Awaited<ReturnType<SpacePresenceLike["me"]>>
+      let members: Awaited<ReturnType<SpacePresenceLike["roster"]>>
+      try {
+        me = await session.me()
+        members = await session.roster()
+        if (s.selected?.info.id !== info.id) throw new HttpError(409, "another Space was selected")
+      } catch (e) {
+        await session.leave().catch(() => {})
+        throw e
+      }
+      // A join that overlapped this one.
+      void s.leavePresence().catch(() => {})
       s.presence = { session, events: [], roster: PresenceRoster.from(me, members) }
       void pumpPresence(s, session)
       return { me, roster: members, entries: s.presence.roster.entries }
@@ -599,8 +665,7 @@ const routes: Array<[string, RegExp, Handler]> = [
     "POST",
     /^\/api\/presence\/leave$/,
     async (s) => {
-      await s.presence?.session.leave()
-      s.presence = null
+      await s.leavePresence()
       return { ok: true }
     },
   ],
@@ -637,6 +702,8 @@ async function pumpPresence(s: Session, session: SpacePresenceLike): Promise<voi
     try {
       e = await session.nextEvent(5_000n)
     } catch {
+      // The session is over: say so, rather than show its last roster forever.
+      if (s.presence?.session === session) await s.leavePresence().catch(() => {})
       return
     }
     if (!e) {
@@ -658,42 +725,68 @@ function serveStatic(root: string, url: URL, res: ServerResponse): boolean {
   if (!path.startsWith(root)) return false
   if (!existsSync(path) || statSync(path).isDirectory()) path = join(root, "index.html")
   if (!existsSync(path)) return false
+  const content = readFileSync(path)
   res.writeHead(200, { "content-type": MIME[extname(path)] ?? "application/octet-stream" })
-  res.end(readFileSync(path))
+  res.end(content)
   return true
+}
+
+/** Answers an upgrade request with an HTTP error and closes its socket. */
+function refuseUpgrade(socket: Duplex, status: 400 | 401): void {
+  socket.once("finish", () => socket.destroy())
+  socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
 }
 
 export async function startServer(backend: Backend, opts: ServerOptions = {}): Promise<RunningServer> {
   const token = opts.token ?? randomBytes(24).toString("base64url")
   const session = new Session(backend, { dataDir: opts.dataDir, endpoint: opts.endpoint })
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    if (!url.pathname.startsWith("/api/")) {
-      if (opts.webRoot && serveStatic(opts.webRoot, url, res)) return
-      res.writeHead(404).end()
-      return
-    }
-    if (req.headers.authorization !== `Bearer ${token}`) return send(res, 401, { error: "missing or wrong bearer" })
-    const route = routes.find(([method, re]) => method === req.method && re.test(url.pathname))
-    if (!route) return send(res, 404, { error: `no route ${req.method} ${url.pathname}` })
+    // An error that escapes this async handler would end the process, so all of
+    // it runs inside the try.
+    let authorized = false
     try {
+      const url = requestUrl(req)
+      if (!url.pathname.startsWith("/api/")) {
+        if (opts.webRoot && serveStatic(opts.webRoot, url, res)) return
+        res.writeHead(404).end()
+        return
+      }
+      if (req.headers.authorization !== `Bearer ${token}`) throw new HttpError(401, "missing or wrong bearer")
+      authorized = true
+      const route = routes.find(([method, re]) => method === req.method && re.test(url.pathname))
+      if (!route) throw new HttpError(404, `no route ${req.method} ${url.pathname}`)
       send(res, 200, await route[2](session, req, url, url.pathname.match(route[1]) as RegExpMatchArray))
     } catch (e) {
-      const status = e instanceof HttpError ? e.status : 500
-      send(res, status, { error: e instanceof Error ? e.message : String(e) })
+      if (res.headersSent) {
+        res.destroy()
+        return
+      }
+      if (e instanceof HttpError) return send(res, e.status, { error: e.message })
+      // Details (a file path, say) only for a caller with the bearer.
+      send(res, 500, { error: !authorized ? "internal error" : e instanceof Error ? e.message : String(e) })
     }
   })
   const wss = new WebSocketServer({ noServer: true })
   server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    if (url.pathname !== "/events" || url.searchParams.get("token") !== token) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n")
-      socket.destroy()
-      return
+    // Node leaves an upgraded socket without an error listener; a client reset
+    // would otherwise be an uncaught exception.
+    socket.on("error", () => socket.destroy())
+    let url: URL
+    try {
+      url = requestUrl(req)
+    } catch {
+      return refuseUpgrade(socket, 400)
     }
+    if (url.pathname !== "/events" || url.searchParams.get("token") !== token) return refuseUpgrade(socket, 401)
     wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
-      const listener = (event: unknown) => ws.send(JSON.stringify(event, bigintSafe))
+      const listener = (event: unknown) => {
+        if (ws.bufferedAmount > EVENTS_LIMIT) return ws.terminate()
+        if (ws.bufferedAmount > EVENTS_HIGH_WATER && (event as { type?: string }).type === "state") return
+        ws.send(JSON.stringify(event, bigintSafe))
+      }
       session.listeners.add(listener)
+      // ws closes the connection itself after an error (a malformed frame, say).
+      ws.on("error", () => {})
       ws.on("close", () => session.listeners.delete(listener))
       listener({ type: "state", state: session.snapshot() })
     })
@@ -718,8 +811,7 @@ export async function startServer(backend: Backend, opts: ServerOptions = {}): P
     async close() {
       clearInterval(timer)
       session.routines.stopScheduler()
-      await session.presence?.session.leave().catch(() => {})
-      session.presence = null
+      await session.leavePresence().catch(() => {})
       for (const c of wss.clients) c.terminate()
       wss.close()
       await new Promise<void>((r) => server.close(() => r()))

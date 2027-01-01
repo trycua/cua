@@ -10,8 +10,9 @@ import type { AppCreateSpaceArgs, AppSpace, AppWizardEnv, SpaceCreateProgress } 
 import { AppModel } from "../model/app-model";
 import { RUNTIME_FIX_ACTIONS, type RuntimeFix, type RuntimeFixAction } from "../model/windows-runtime";
 import { createExtras, createExtrasOf, createNetworks, kindOf, osOf, runtimeOf } from "../model/backend";
-import { isCancelled } from "../model/errors";
-import { cuaHomeOf, homeGrantsOf, writeHomeGrants } from "../model/home-grants";
+import { isCancelled, words } from "../model/errors";
+import { cuaHome } from "../model/daemon";
+import { forgetHomeGrants, homeGrantsOf, writeHomeGrants } from "../model/home-grants";
 import { bool, string } from "./args";
 import type { BridgeContext } from "./context";
 import { Failure, type BridgeArgs, type Handlers } from "./host";
@@ -45,7 +46,13 @@ export function spacesState(model: AppModel) {
  * `NewSpaceOptions` (plus `macosVmsRunning`; `pending` while the launch is
  * still starting, when every probe would wait).
  */
-export function createOptions(env: AppWizardEnv, macosVmsRunning: number | null, pending: boolean, fix: RuntimeFix | null = null) {
+export function createOptions(
+  env: AppWizardEnv,
+  macosVmsRunning: number | null,
+  pending: boolean,
+  fix: RuntimeFix | null = null,
+  hostsError: string | null = null,
+) {
   const out: Record<string, unknown> = {
     local: {
       available: env.localAvailable,
@@ -63,6 +70,7 @@ export function createOptions(env: AppWizardEnv, macosVmsRunning: number | null,
     macosVmsRunning,
   };
   if (pending) out.pending = true;
+  if (hostsError !== null) out.hostsError = hostsError;
   return out;
 }
 
@@ -130,7 +138,7 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
     "spaces.createOptions": async () => {
       if (!model.servicesIn) return createOptions(model.knownNewSpaceEnv(), null, true);
       const env = await model.newSpaceEnv();
-      return createOptions(env, model.runningMacosVms, false, model.runtimeFix);
+      return createOptions(env, model.runningMacosVms, false, model.runtimeFix, model.hostsError);
     },
     "spaces.fixRuntime": (args) => {
       const action = string(args, "action");
@@ -173,6 +181,13 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
         createNetworks.delete(pendingId);
         createExtras.delete(pendingId);
       }
+      // A new agent home may have the name, so the id, of a deleted one: what the person approved for that one is not for this one.
+      // Before the page hears of it and starts an agent there; when it can't be dropped, no agent starts.
+      if (extras.labels?.["cua.home"] === "1") {
+        await forgetHomeGrants(cuaHome(ctx.env), id).catch((error: unknown) => {
+          throw Failure.failed(`The Space was made, but what an earlier one with its name was allowed could not be cleared: ${words(error)}`);
+        });
+      }
       const made = model.spaces.find((s) => s.id === id);
       // A create the first run started: "<Space> is ready", window or not.
       if (args.notifyWhenReady === true) {
@@ -187,9 +202,13 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
       model.setPower(s, bool(args, "on"));
       return spacesState(model);
     },
-    "spaces.delete": (args) => {
-      const s = space(args);
-      model.delete(s, args.removeOnly === true);
+    // `{id, removeOnly?, wait?}`: answers the list at once, the row Deleting. With `wait` it answers when
+    // the delete ended, and a failure is the answer: the page has no banner to read it from.
+    "spaces.delete": async (args) => {
+      const gone = model.delete(space(args), args.removeOnly === true);
+      if (args.wait === true) await gone;
+      // Not waited for: the model restored the row and logged why.
+      else gone.catch(() => {});
       return spacesState(model);
     },
     // `{ids}`: each row shows Deleting until its own result; `{results}` once all are done.
@@ -239,7 +258,7 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
       const [clipboard, volume] = [word("clipboard"), word("volume")];
       // An agent home's grants (CUA-2630): the file this machine's daemon reads.
       const home = homeGrantsOf(args.home);
-      if (home) await writeHomeGrants(cuaHomeOf(ctx.env), string(args, "spaceId"), home);
+      if (home) await writeHomeGrants(cuaHome(ctx.env), string(args, "spaceId"), home);
       if (home && clipboard === null && volume === null) return {};
       if (!b.setAccess) throw Failure.unsupported("these settings");
       await b.setAccess(string(args, "spaceId"), clipboard, volume);

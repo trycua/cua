@@ -15,6 +15,8 @@ mkdir -p "$CDB_HOME" && cd "$CDB_HOME"
 
 if [ ! -x cua-driver-rs-0.38.0-linux-x86_64/cua-driver ]; then
   curl -fsSL -o cd.tgz https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.38.0/cua-driver-rs-0.38.0-linux-x86_64.tar.gz
+  # As in the release's SHA256SUMS: nothing of an archive that differs is unpacked or run.
+  echo "a305cbd531f94d6413c5db300c33df68e3adbe8b92b9604cf8e645c5f6cb1fa3  cd.tgz" | sha256sum -c -
   tar -xzf cd.tgz && rm cd.tgz
 fi
 mkdir -p agent-desktop && (cd agent-desktop && [ -d node_modules/agent-desktop ] || npm install --no-audit --no-fund --silent agent-desktop@1.2.0)

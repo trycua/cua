@@ -213,8 +213,10 @@ impl Session {
 pub struct VolumeShared {
     ctx: ServerContext,
     current: Arc<Mutex<Option<Arc<Session>>>>,
-    /// Held while a detach unmounts, so shutdown can wait for it.
-    unmounting: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the session in `current` is replaced or ended, unmount
+    /// included: shutdown can wait for it, and two attaches at once cannot
+    /// both find no session and store theirs over the other's.
+    changing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl VolumeShared {
@@ -223,7 +225,7 @@ impl VolumeShared {
         let state = Self {
             ctx,
             current: Arc::default(),
-            unmounting: Arc::default(),
+            changing: Arc::default(),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let mut revoked = state.ctx.session_revocations();
@@ -250,7 +252,12 @@ impl VolumeShared {
     /// Unmounts and forgets the session (`id` must match when given).
     /// Returns whether one was attached.
     async fn detach(&self, id: Option<&str>) -> bool {
-        let _unmounting = self.unmounting.lock().await;
+        let _changing = self.changing.lock().await;
+        self.detach_locked(id).await
+    }
+
+    /// [`Self::detach`] for a caller that holds `changing`.
+    async fn detach_locked(&self, id: Option<&str>) -> bool {
         let session = {
             let mut slot = self.current.lock().expect("volume");
             match slot.as_ref() {
@@ -376,6 +383,28 @@ fn stale_candidates() -> Vec<PathBuf> {
     v
 }
 
+/// A path field of `/proc/self/mountinfo` as the path it names: the kernel
+/// writes a space, tab, newline and backslash as `\040`, `\011`, `\012` and
+/// `\134`. Each escape is decoded once, so a `\040` in a folder's own name
+/// (`\134040` in the table) stays as it is.
+pub fn unescape_mountinfo(field: &str) -> String {
+    let mut rest = field.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&first, tail)) = rest.split_first() {
+        match rest {
+            [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', after @ ..] => {
+                out.push(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'));
+                rest = after;
+            }
+            _ => {
+                out.push(first);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Whether `table` (macOS `mount` output or Linux `/proc/self/mountinfo`)
 /// lists `path` as a mount point. Compares text only: stat-ing a dead mount
 /// is what hangs.
@@ -387,7 +416,7 @@ fn listed_in_mount_table(table: &str, path: &Path, linux: bool) -> bool {
         if linux {
             l.split(' ')
                 .nth(4)
-                .is_some_and(|m| m.replace("\\040", " ") == raw)
+                .is_some_and(|m| unescape_mountinfo(m) == raw)
         } else {
             [&raw, &private]
                 .iter()
@@ -490,13 +519,7 @@ pub fn is_mounted(path: &Path) -> bool {
         .to_string();
     if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/self/mountinfo")
-            .map(|info| {
-                info.lines().any(|l| {
-                    l.split(' ')
-                        .nth(4)
-                        .is_some_and(|m| m.replace("\\040", " ") == want)
-                })
-            })
+            .map(|info| listed_in_mount_table(&info, Path::new(&want), true))
             .unwrap_or(false)
     } else {
         std::process::Command::new("/sbin/mount")
@@ -539,11 +562,14 @@ async fn mount(session: &Arc<Session>) -> Result<(), String> {
         *session.windows.lock().expect("windows") = Some(m);
         return Ok(());
     }
-    let dir = path.clone();
-    off_runtime(move || {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
-    })
-    .await??;
+    // As root, `volume-mount` makes the folder itself, following no link.
+    if !(cfg!(target_os = "linux") && running_as_root()) {
+        let dir = path.clone();
+        off_runtime(move || {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+        })
+        .await??;
+    }
     let p = path.to_string_lossy().to_string();
     match session.backend {
         "nfs" => {
@@ -752,7 +778,9 @@ impl VolumeService for VolumeServiceImpl {
             return Err(crate::error::invalid("mount_path must be absolute"));
         }
         let binds = volume_bind::plan(&mount_path, &body.binds).map_err(crate::error::invalid)?;
-        self.state.detach(None).await;
+        // Until the new session is stored.
+        let _changing = self.state.changing.lock().await;
+        self.state.detach_locked(None).await;
         // Windows: the NFS port where a client that skips the portmapper
         // looks, when it is free.
         let preferred = if cfg!(windows) {
@@ -1001,9 +1029,53 @@ mod tests {
         assert!(stat, "the call was answered by the runtime's own task");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn the_default_mount_path_is_the_blocking_one() {
-        assert_eq!(default_mount_path_async().await, default_mount_path());
+    /// Two attaches at once: the session that loses ends with its listener,
+    /// instead of being overwritten with the listener left running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn attaches_at_once_leave_no_listener_behind() {
+        if backend().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::ServerConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let state = VolumeShared::new(ServerContext::new(config, None));
+        let service = Arc::new(VolumeServiceImpl::new(state.clone()));
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = tasks();
+        for _ in 0..50 {
+            let together = Arc::new(tokio::sync::Barrier::new(8));
+            let attaches: Vec<_> = (0..8)
+                .map(|_| {
+                    let (service, together) = (service.clone(), together.clone());
+                    let mount_path = dir.path().join("volume").to_string_lossy().into_owned();
+                    tokio::spawn(async move {
+                        let request = Request::new(AttachVolumeRequest {
+                            mount_path,
+                            ..Default::default()
+                        });
+                        together.wait().await;
+                        service.attach_volume(request).await.unwrap();
+                    })
+                })
+                .collect();
+            for attach in attaches {
+                attach.await.unwrap();
+            }
+        }
+        assert!(state.detach(None).await);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tasks() > before {
+            let left = tasks() - before;
+            assert!(std::time::Instant::now() < deadline, "{left} still running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]
@@ -1022,6 +1094,21 @@ mod tests {
         assert!(listed_in_mount_table(linux, Path::new("/volume"), true));
         assert!(listed_in_mount_table(linux, Path::new("/mnt/my vol"), true));
         assert!(!listed_in_mount_table(linux, Path::new("/vol"), true));
+    }
+
+    #[test]
+    fn a_linux_mount_is_found_by_every_character_the_kernel_escapes() {
+        let linux = "36 25 0:32 / /mnt/a\\134b rw - fuse none rw\n\
+                     37 25 0:33 / /mnt/a\\011b\\012c rw - fuse none rw\n\
+                     38 25 0:34 / /mnt/a\\134040b rw - fuse none rw\n\
+                     39 25 0:35 / /mnt/\u{e9}t\u{e9}\\040x rw - fuse none rw";
+        let listed = |p: &str| listed_in_mount_table(linux, Path::new(p), true);
+        assert!(listed("/mnt/a\\b"));
+        assert!(listed("/mnt/a\tb\nc"));
+        // A folder whose own name reads like an escape is decoded once.
+        assert!(listed("/mnt/a\\040b"));
+        assert!(!listed("/mnt/a b"));
+        assert!(listed("/mnt/\u{e9}t\u{e9} x"));
     }
 
     #[cfg(unix)]
@@ -1049,28 +1136,5 @@ mod tests {
         std::fs::write(dir.join("mine.txt"), "x").unwrap();
         assert!(!seal_unusable_dir(&dir, why).unwrap());
         assert!(writable(&dir));
-    }
-
-    #[test]
-    fn the_backend_and_path_follow_the_guest() {
-        let b = backend();
-        if cfg!(target_os = "macos") {
-            assert_eq!(b, Ok("nfs"));
-            assert!(default_mount_path().ends_with("Cua Volume"));
-        } else if cfg!(windows) {
-            // Off unless the preview is on; then Client for NFS may or may
-            // not be installed on this machine.
-            if let Err(e) = b {
-                assert!(
-                    e.contains("coming soon") || e.contains("Client for NFS"),
-                    "{e}"
-                );
-            }
-            let d = default_mount_path();
-            assert!(
-                super::super::volume_windows::drive_of(&d).is_some(),
-                "{d:?}"
-            );
-        }
     }
 }

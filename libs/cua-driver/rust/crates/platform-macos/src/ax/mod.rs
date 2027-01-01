@@ -9,7 +9,7 @@
 //! and is passed to `click`, `type_text`, etc. to identify the target element
 //! without requiring pixel coordinates.
 //!
-//! # Tree format (treeMarkdown)
+//! # Tree format
 //! ```text
 //!   - [0] AXButton "OK" [actions=[press]]
 //!     - AXStaticText = "OK"
@@ -22,18 +22,20 @@
 pub mod actions;
 pub(crate) mod batch;
 pub mod bindings;
+pub(crate) mod browser_tabs;
 pub mod enablement;
 pub mod exact_target;
 pub mod launch;
 pub(crate) mod main_thread;
-pub mod reveal_scroll;
+pub(crate) mod menu_reads;
+pub(crate) mod popup_host;
+pub mod responsiveness;
+#[cfg(test)]
+mod row_tests;
 pub mod snapshot;
 pub mod tree;
 pub(crate) mod web_effect;
+pub(crate) mod web_popup;
 pub mod window_scope;
 
-pub use snapshot::Snapshots;
-pub use tree::{
-    walk_tree, walk_tree_bounded, AXNode, TreeWalkResult, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS,
-};
 pub use window_scope::WindowScope;

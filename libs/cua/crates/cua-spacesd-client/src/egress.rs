@@ -67,7 +67,10 @@ impl EgressPolicy {
             s.push_str("remove_policy\nexit 0\n");
             return Ok(s);
         }
-        s.push_str("ensure_nft\nremove_policy\n");
+        // The old loop first: it would add the old policy's domains to the
+        // new set. The old rules stay in force until the new ones replace
+        // them, so a change (or one that fails) never leaves the guest open.
+        s.push_str("ensure_nft\nstop_refresh\n");
         let mut rules = String::new();
         rules.push_str("    oif lo accept\n    ct state established,related accept\n");
         if !p.block_all {
@@ -79,7 +82,11 @@ impl EgressPolicy {
             }
         }
         rules.push_str("    counter drop\n");
-        s.push_str("nft -f - <<'NFT'\ntable inet cua_egress {\n");
+        // One transaction. Naming the table first makes the delete valid when
+        // there is no policy yet.
+        s.push_str(
+            "nft -f - <<'NFT'\ntable inet cua_egress\ndelete table inet cua_egress\ntable inet cua_egress {\n",
+        );
         if !p.block_all && !p.allow_domains.is_empty() {
             s.push_str("  set cua_allowed { type ipv4_addr; flags interval; }\n");
         }
@@ -93,7 +100,7 @@ impl EgressPolicy {
                 .map(|d| d.trim_start_matches("*.").to_string())
                 .collect();
             s.push_str(&format!(
-                "cat >/run/cua-egress-refresh.sh <<'REF'\n{REFRESH}\nREF\nchmod 700 /run/cua-egress-refresh.sh\nsh /run/cua-egress-refresh.sh once '{}'\n(setsid sh /run/cua-egress-refresh.sh loop '{}' >/dev/null 2>&1 </dev/null & echo $! >/run/cua-egress.pid)\n",
+                "cat >/run/cua-egress-refresh.sh <<'REF'\n{REFRESH}\nREF\nchmod 700 /run/cua-egress-refresh.sh\nsh /run/cua-egress-refresh.sh once '{}'\n(setsid sh /run/cua-egress-refresh.sh loop '{}' >/dev/null 2>&1 </dev/null &)\n",
                 domains.join(" "),
                 domains.join(" ")
             ));
@@ -112,9 +119,17 @@ ensure_nft() {
   elif command -v dnf >/dev/null 2>&1; then dnf install -y nftables >/dev/null 2>&1 || true; fi
   command -v nft >/dev/null 2>&1 || { echo "nftables is not available in this guest" >&2; exit 5; }
 }
+stop_refresh() {
+  for dir in /proc/[0-9]*; do
+    # Only `sh /run/cua-egress-refresh.sh loop ...` itself: this script's own
+    # command line names the file too, and a stored pid may be another's.
+    case "$(tr '\000' ' ' 2>/dev/null <"$dir/cmdline" || true)" in
+      "sh /run/cua-egress-refresh.sh loop "*) kill "${dir##*/}" 2>/dev/null || true ;;
+    esac
+  done
+}
 remove_policy() {
-  if [ -f /run/cua-egress.pid ]; then kill "$(cat /run/cua-egress.pid)" 2>/dev/null || true; rm -f /run/cua-egress.pid; fi
-  pkill -f 'cua-egress-refresh.sh' 2>/dev/null || true
+  stop_refresh
   command -v nft >/dev/null 2>&1 && nft delete table inet cua_egress 2>/dev/null || true
 }
 "#;
@@ -180,7 +195,7 @@ impl SpacesdClient {
         } else {
             Err(Error::Protocol(format!(
                 "egress policy: {}",
-                out.stderr_str().trim()
+                crate::error::printable(out.stderr_str().trim())
             )))
         }
     }
@@ -249,6 +264,122 @@ mod tests {
         for bad in ["a b", "x;rm", "-a.com", "a..com", "a.com/x", ""] {
             assert!(!valid_domain(bad), "{bad}");
         }
+    }
+
+    /// The old loop is stopped, and only it: not the shell running this very
+    /// script, whose command line contains the script's whole text.
+    #[cfg(unix)]
+    #[test]
+    fn applying_a_policy_stops_the_old_loop_and_nothing_else() {
+        let script = EgressPolicy {
+            allow_domains: vec!["example.com".into()],
+            ..Default::default()
+        }
+        .script()
+        .unwrap();
+        assert!(!script.contains("pkill"), "matches the script's own shell");
+        let proc = tempfile::tempdir().unwrap();
+        let own = format!("/bin/sh\0-c\0{script}\0");
+        let sudo = format!("sudo\0-n\0/bin/sh\0-c\0{script}\0");
+        for (pid, cmdline) in [
+            (101, own.as_str()),
+            (102, sudo.as_str()),
+            (103, "sh\0/run/cua-egress-refresh.sh\0loop\0example.com\0"),
+            (104, "sshd\0"),
+            (105, ""),
+        ] {
+            let dir = proc.path().join(pid.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+        }
+        // A process that ended meanwhile.
+        std::fs::create_dir(proc.path().join("106")).unwrap();
+        // The script's own functions, with `kill` replaced by one that only
+        // says what it would stop, against the fake process table.
+        let start = script.find("stop_refresh() {").unwrap();
+        let end = start + script[start..].find("remove_policy() {").unwrap();
+        let functions =
+            script[start..end].replace("/proc/", &format!("{}/", proc.path().display()));
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "set -e\nkill() {{ echo \"kill $*\"; }}\n{functions}\nstop_refresh\necho done"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "kill 103\ndone\n");
+    }
+
+    /// Runs `policy`'s script over a guest whose rules are `old`, with an
+    /// `nft` that keeps the rules in a file and refuses a load when `fails`.
+    /// Returns whether the script worked, the rules after it and the `nft`
+    /// commands it ran.
+    #[cfg(unix)]
+    fn apply(policy: &EgressPolicy, fails: bool) -> (bool, String, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let proc = dir.path().join("proc");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&proc).unwrap();
+        let (rules, log) = (dir.path().join("rules"), dir.path().join("log"));
+        std::fs::write(&rules, "old").unwrap();
+        let load = if fails {
+            "cat >/dev/null; exit 1".to_string()
+        } else {
+            format!("cat >'{}'", rules.display())
+        };
+        let nft = format!(
+            "echo \"$*\" >>'{}'\ncase \"$*\" in\n'delete table inet cua_egress') rm -f '{}' ;;\n'-f -') {load} ;;\nesac",
+            log.display(),
+            rules.display()
+        );
+        for (name, body) in [("id", "echo 0"), ("uname", "echo Linux"), ("nft", &nft)] {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = policy
+            .script()
+            .unwrap()
+            .replace("/proc/", &format!("{}/", proc.display()));
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            std::fs::read_to_string(&rules).unwrap_or_default(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_a_policy_never_leaves_the_guest_open() {
+        let policy = EgressPolicy {
+            allow_cidrs: vec!["192.0.2.0/24".into()],
+            ..Default::default()
+        };
+        // Refused rules: the policy before them stays in force.
+        let (ok, rules, _) = apply(&policy, true);
+        assert!(!ok, "a policy that was not applied is an error");
+        assert_eq!(rules, "old");
+        // Accepted ones replace it in a single transaction.
+        let (ok, rules, log) = apply(&policy, false);
+        assert!(ok);
+        assert_eq!(log, "-f -\n", "the old policy went in a step of its own");
+        assert!(
+            rules.starts_with(
+                "table inet cua_egress\ndelete table inet cua_egress\ntable inet cua_egress {\n"
+            ) && rules.contains("ip daddr 192.0.2.0/24 accept"),
+            "{rules}"
+        );
+        // An open policy still removes it.
+        let (ok, rules, _) = apply(&EgressPolicy::open(), false);
+        assert!(ok);
+        assert_eq!(rules, "");
     }
 
     proptest! {

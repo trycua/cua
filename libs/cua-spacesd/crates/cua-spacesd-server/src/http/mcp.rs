@@ -235,12 +235,28 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolProvider for Sessions {
-        fn tools_list(&self) -> Value {
-            json!({"tools": []})
+        async fn tools_list(&self) -> Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+            std::borrow::Cow::Owned(json!({"tools": []}))
         }
 
         async fn invoke_tool(&self, _name: &str, arguments: Value) -> Result<Value, String> {
-            let session = arguments["_session_id"].as_str().unwrap_or("").to_owned();
+            self.invoke_with_transport(_name, arguments, None).await
+        }
+        async fn invoke_with_transport(
+            &self,
+            _name: &str,
+            arguments: Value,
+            owner: Option<&str>,
+        ) -> Result<Value, String> {
+            let session = arguments["session"]
+                .as_str()
+                .or(owner)
+                .unwrap_or("")
+                .to_owned();
             self.0.lock().unwrap().push(session);
             Ok(json!({"content": [], "isError": false}))
         }
@@ -254,13 +270,9 @@ mod tests {
         }
     }
 
-    /// `move_cursor` from one MCP session; returns the session the server
+    /// `hover` from one MCP session; returns the session the server
     /// assigned (or echoed).
-    async fn move_cursor(
-        state: &McpState,
-        mcp_session: Option<&str>,
-        agent: Option<&str>,
-    ) -> String {
+    async fn hover(state: &McpState, mcp_session: Option<&str>, agent: Option<&str>) -> String {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::AUTHORIZATION,
@@ -273,7 +285,7 @@ mod tests {
             headers.insert(AGENT_SESSION_HEADER, HeaderValue::from_str(a).unwrap());
         }
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "move_cursor", "arguments": {"x": 10, "y": 10}}});
+            "params": {"name": "hover", "arguments": {"x": 10, "y": 10}}});
         let response = handle(
             State(state.clone()),
             Method::POST,
@@ -295,15 +307,15 @@ mod tests {
     async fn one_agent_run_is_one_driver_session_across_mcp_sessions() {
         let tools = Arc::new(Sessions::default());
         let state = state(tools.clone());
-        let first = move_cursor(&state, None, Some("run-84a8dc1f")).await;
-        let second = move_cursor(&state, None, Some("run-84a8dc1f")).await;
-        move_cursor(&state, Some(&first), Some("run-84a8dc1f")).await;
+        let first = hover(&state, None, Some("run-84a8dc1f")).await;
+        let second = hover(&state, None, Some("run-84a8dc1f")).await;
+        hover(&state, Some(&first), Some("run-84a8dc1f")).await;
         assert_ne!(first, second, "two MCP sessions");
         let seen = tools.0.lock().unwrap().clone();
         assert_eq!(seen, vec!["agent-run-84a8dc1f"; 3]);
 
         // Another run is another cursor.
-        move_cursor(&state, Some(&first), Some("run-00000002")).await;
+        hover(&state, Some(&first), Some("run-00000002")).await;
         assert_eq!(
             tools.0.lock().unwrap().last().unwrap(),
             "agent-run-00000002"
@@ -316,39 +328,19 @@ mod tests {
     async fn without_an_agent_the_mcp_session_is_the_driver_session() {
         let tools = Arc::new(Sessions::default());
         let state = state(tools.clone());
-        let a = move_cursor(&state, None, None).await;
-        let b = move_cursor(&state, None, Some("bad value/../x")).await;
+        let a = hover(&state, None, None).await;
+        let b = hover(&state, None, Some("bad value/../x")).await;
         let long = "x".repeat(65);
-        let c = move_cursor(&state, Some("mcp-client-chosen"), Some(&long)).await;
+        let c = hover(&state, Some("mcp-client-chosen"), Some(&long)).await;
         assert_eq!(c, "mcp-client-chosen");
         assert_eq!(*tools.0.lock().unwrap(), vec![a, b, c]);
     }
 
-    /// A session-owning tool through the real registry, which keys the
-    /// caller's session (and so its overlay cursor) runtime-privately.
-    struct CursorTool {
-        def: cua_driver_core::tool::ToolDef,
-        seen: Arc<Mutex<Vec<String>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for CursorTool {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            &self.def
-        }
-
-        async fn invoke(&self, args: Value) -> cua_driver_core::protocol::ToolResult {
-            let session = args["_session_id"].as_str().unwrap_or("").to_owned();
-            self.seen.lock().unwrap().push(session);
-            cua_driver_core::protocol::ToolResult::text("moved")
-        }
-    }
-
     fn registry_state(seen: Arc<Mutex<Vec<String>>>) -> McpState {
-        let mut registry = cua_driver_core::tool::ToolRegistry::new();
-        registry.register(Box::new(CursorTool {
-            def: cua_driver_core::tool::ToolDef {
-                name: "move_cursor".into(),
+        let mut registry = cua_driver_core::wire::Wire::new();
+        registry.register_call_handler(
+            cua_driver_core::wire::ToolDef {
+                name: "hover".into(),
                 description: "test cursor".into(),
                 input_schema: json!({"type": "object"}),
                 read_only: true,
@@ -356,8 +348,11 @@ mod tests {
                 idempotent: true,
                 open_world: false,
             },
-            seen,
-        }));
+            move |call, _, _| {
+                seen.lock().unwrap().push(call.session().unwrap().into());
+                async { cua_driver_core::protocol::ToolResult::text("moved") }
+            },
+        );
         McpState {
             ctx: ServerContext::new(ServerConfig::default(), Some(TOKEN.into())),
             tools: Arc::new(registry),
@@ -395,8 +390,8 @@ mod tests {
         });
         let cursors: Arc<Mutex<Vec<String>>> = Arc::default();
         let state = registry_state(cursors.clone());
-        let session = move_cursor(&state, None, Some("run-finished-7f3a")).await;
-        move_cursor(&state, None, Some("run-keepgoing-7f3a")).await;
+        let session = hover(&state, None, Some("run-finished-7f3a")).await;
+        hover(&state, None, Some("run-keepgoing-7f3a")).await;
         let cursors = cursors.lock().unwrap().clone();
         let (finished, keepgoing) = (cursors[0].clone(), cursors[1].clone());
         assert!(
@@ -431,8 +426,8 @@ mod tests {
         });
         let cursors: Arc<Mutex<Vec<String>>> = Arc::default();
         let state = registry_state(cursors.clone());
-        let session = move_cursor(&state, None, None).await;
-        let other = move_cursor(&state, None, None).await;
+        let session = hover(&state, None, None).await;
+        let other = hover(&state, None, None).await;
         let cursors = cursors.lock().unwrap().clone();
         assert_eq!(
             delete(&state, Some(&session), None).await,

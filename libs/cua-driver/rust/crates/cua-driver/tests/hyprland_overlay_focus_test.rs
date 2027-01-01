@@ -255,7 +255,6 @@ fn native_overlay_never_maps_an_active_hyprland_client() {
         .envs(state.env())
         .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-        .env("CUA_OVERLAY_DEBUG", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -283,21 +282,12 @@ fn native_overlay_never_maps_an_active_hyprland_client() {
     daemon_call(&socket, "start_session", json!({"session": SESSION}));
     daemon_call(
         &socket,
-        "set_agent_cursor_motion",
-        json!({
-            "session": SESSION,
-            "glide_duration_ms": 250,
-            "idle_hide_ms": 0
-        }),
+        "set_agent_cursor",
+        serde_json::json!({"session": SESSION, "enabled": true}),
     );
     daemon_call(
         &socket,
-        "set_agent_cursor_enabled",
-        json!({"session": SESSION, "enabled": true}),
-    );
-    daemon_call(
-        &socket,
-        "move_cursor",
+        "hover",
         json!({"session": SESSION, "x": 500.0, "y": 500.0}),
     );
     thread::sleep(Duration::from_secs(1));

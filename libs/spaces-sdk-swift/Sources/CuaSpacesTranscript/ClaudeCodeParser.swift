@@ -162,11 +162,11 @@ public struct ClaudeCodeParser: Sendable {
     private func parseBulletRow(lines: [String], frame: RenderedFrame,
                                 at row: Int) -> BulletResult? {
         let line = lines[row]
-        let trimmedLeading = line.drop(while: { $0 == " " })
-        guard let first = trimmedLeading.first, Self.bulletGlyphs.contains(first) else {
+        let trimmedLeading = line.droppingSpaces
+        guard let first = trimmedLeading.leadingGlyph, Self.bulletGlyphs.contains(first) else {
             return nil
         }
-        let head = String(trimmedLeading.dropFirst()).trimmed
+        let head = trimmedLeading.droppingGlyph.trimmed
         guard !head.isEmpty else { return nil }
 
         // Gather the continuation block: the `⎿` result rows and any indented
@@ -179,11 +179,11 @@ public struct ClaudeCodeParser: Sendable {
             let candidate = lines[scan]
             let stripped = candidate.trimmed
             if stripped.isEmpty { break }
-            let firstNonSpace = candidate.drop(while: { $0 == " " }).first
+            let firstNonSpace = candidate.droppingSpaces.leadingGlyph
             if let glyph = firstNonSpace, Self.bulletGlyphs.contains(glyph) { break }
             if let glyph = firstNonSpace, Self.continuationGlyphs.contains(glyph) {
                 sawContinuationMarker = true
-                resultLines.append(String(candidate.drop(while: { $0 == " " }).dropFirst()).trimmed)
+                resultLines.append(candidate.droppingSpaces.droppingGlyph.trimmed)
                 lastRow = scan
                 scan += 1
                 continue
@@ -191,7 +191,7 @@ public struct ClaudeCodeParser: Sendable {
             // An indented row only belongs to this entry once a `⎿` has
             // introduced the block. Otherwise it is a wrapped prose line and
             // is handled as part of the message body below.
-            if sawContinuationMarker && candidate.hasPrefix("    ") {
+            if sawContinuationMarker && candidate.isIndented(by: 4) {
                 resultLines.append(stripped)
                 lastRow = scan
                 scan += 1
@@ -305,11 +305,11 @@ public struct ClaudeCodeParser: Sendable {
                 prose += 1
                 continue
             }
-            let firstNonSpace = candidate.drop(while: { $0 == " " }).first
+            let firstNonSpace = candidate.droppingSpaces.leadingGlyph
             if let glyph = firstNonSpace,
                Self.bulletGlyphs.contains(glyph) || Self.continuationGlyphs.contains(glyph)
                 || Self.promptGlyphs.contains(glyph) { break }
-            guard candidate.hasPrefix("  "), !Self.isHorizontalRule(candidate) else { break }
+            guard candidate.isIndented(by: 2), !Self.isHorizontalRule(candidate) else { break }
             if parseModeIndicator(line: candidate, row: prose) != nil { break }
             if parseTurnBoundary(line: candidate, row: prose) != nil { break }
             if parseAgentRunning(line: candidate, row: prose) != nil { break }
@@ -383,14 +383,17 @@ public struct ClaudeCodeParser: Sendable {
     }
 
     private func dominantBackground(frame: RenderedFrame, row: Int) -> TerminalColor? {
-        var counts: [TerminalColor: Int] = [:]
+        var counts: [(colour: TerminalColor, count: Int)] = []
         for column in 0..<frame.screen.columns {
-            if let background = frame.screen[row, column].attributes.background {
-                counts[background, default: 0] += 1
+            guard let background = frame.screen[row, column].attributes.background else { continue }
+            if let index = counts.firstIndex(where: { $0.colour == background }) {
+                counts[index].count += 1
+            } else {
+                counts.append((background, 1))
             }
         }
-        // Require a real run, not a stray cell.
-        return counts.filter { $0.value >= 4 }.max { $0.value < $1.value }?.key
+        // Require a real run, not a stray cell. The leftmost of equals wins.
+        return counts.filter { $0.count >= 4 }.max { $0.count < $1.count }?.colour
     }
 
     // MARK: - Composer
@@ -433,7 +436,7 @@ public struct ClaudeCodeParser: Sendable {
             if Self.isHorizontalRule(candidate) {
                 // A pair of rules with nothing prompt-shaped between them is
                 // a divider, not the composer.
-                guard body.contains(where: { $0.drop(while: { $0 == " " }).first.map(Self.promptGlyphs.contains) ?? false })
+                guard body.contains(where: { $0.droppingSpaces.leadingGlyph.map(Self.promptGlyphs.contains) ?? false })
                 else { return nil }
                 return ComposerBox(firstRow: row, lastRow: scan, body: body)
             }
@@ -448,11 +451,11 @@ public struct ClaudeCodeParser: Sendable {
         var promptColumn = 0
         for (offset, raw) in box.body.enumerated() {
             var text = raw.trimmed
-            if let first = text.first, Self.promptGlyphs.contains(first) {
+            if let first = text.leadingGlyph, Self.promptGlyphs.contains(first) {
                 if offset == 0 {
-                    promptColumn = (raw.count - raw.drop(while: { $0 == " " }).count) + 2
+                    promptColumn = raw.unicodeScalars.prefix { $0 == " " }.count + 2
                 }
-                text = String(text.dropFirst()).trimmed
+                text = text.droppingGlyph.trimmed
             }
             content.append(text)
         }
@@ -465,7 +468,7 @@ public struct ClaudeCodeParser: Sendable {
         var placeholder: String?
         if !joined.isEmpty, box.firstRow + 1 < frame.screen.rows {
             let attributes = frame.screen.attributes(row: box.firstRow + 1)
-            let bodyAttributes = attributes.dropFirst(promptColumn).prefix(joined.count)
+            let bodyAttributes = attributes.dropFirst(promptColumn).prefix(content[0].count)
             if !bodyAttributes.isEmpty && bodyAttributes.allSatisfy({ $0.dim }) {
                 placeholder = joined
             }
@@ -487,7 +490,8 @@ public struct ClaudeCodeParser: Sendable {
         // The footer is recognisable by its cycle hint, which is the one part
         // that has not moved across releases.
         guard lowered.contains("shift+tab to cycle") || lowered.contains("shift-tab to cycle")
-                || lowered.hasPrefix("⏵⏵") || lowered.hasPrefix("⏸") else { return nil }
+                || lowered.unicodeScalars.starts(with: "⏵⏵".unicodeScalars)
+                || lowered.leadingGlyph == "⏸" else { return nil }
 
         let hint = Self.captureGroup(in: text, pattern: "\\((shift\\+tab to cycle[^)]*)\\)")
         let mode: PermissionMode
@@ -509,20 +513,22 @@ public struct ClaudeCodeParser: Sendable {
 
     private func parseAgentRunning(line: String, row: Int) -> AgentRunning? {
         let text = line.trimmed
-        guard let first = text.first, Self.spinnerGlyphs.contains(first) else { return nil }
-        let rest = String(text.dropFirst()).trimmed
+        guard let first = text.leadingGlyph, Self.spinnerGlyphs.contains(first) else { return nil }
+        let rest = text.droppingGlyph.trimmed
         guard !rest.isEmpty else { return nil }
 
         // "Channeling… (3s · ↓ 59 tokens)" — the verb is the leading word with
         // its ellipsis removed. Claude Code rotates these words constantly;
         // they are quoted back, never mapped onto a state vocabulary we made
         // up, because "Channeling" does not mean anything the SDK can define.
-        let verb = rest.split(separator: " ").first
+        let verb = rest.unicodeScalars.split(separator: " ").first
             .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "…·.")) }
             .flatMap { $0.isEmpty ? nil : $0 }
         let elapsed = Self.captureGroup(in: rest, pattern: "for (\\d+)s").flatMap { Int($0) }
             ?? Self.captureGroup(in: rest, pattern: "\\((\\d+)s").flatMap { Int($0) }
-        let tokensText = Self.captureGroup(in: rest, pattern: "([\\d,]+) tokens")
+        // Starts only where a number starts and never gives digits back, or a
+        // row full of digits takes quadratic time.
+        let tokensText = Self.captureGroup(in: rest, pattern: "(?<![\\d,])([\\d,]++) tokens")
         let tokens = tokensText.flatMap { Int($0.replacingOccurrences(of: ",", with: "")) }
         let hint = Self.captureGroup(in: rest, pattern: "(esc to interrupt[^)]*)")
 
@@ -541,7 +547,7 @@ public struct ClaudeCodeParser: Sendable {
             return TurnBoundary(kind: .interrupted, text: text, region: FrameRegion(row: row))
         }
         // "✻ Baked for 4s · done 5:55 PM" — the CLI's own completion line.
-        if let first = text.first, Self.spinnerGlyphs.contains(first),
+        if let first = text.leadingGlyph, Self.spinnerGlyphs.contains(first),
            lowered.contains("· done") {
             return TurnBoundary(kind: .completed, text: text, region: FrameRegion(row: row))
         }
@@ -558,8 +564,8 @@ public struct ClaudeCodeParser: Sendable {
     private func parseErrorBanner(line: String, row: Int) -> ErrorBanner? {
         let text = line.trimmed
         guard !text.isEmpty else { return nil }
-        if let first = text.first, Self.errorGlyphs.contains(first) {
-            return ErrorBanner(text: String(text.dropFirst()).trimmed,
+        if let first = text.leadingGlyph, Self.errorGlyphs.contains(first) {
+            return ErrorBanner(text: text.droppingGlyph.trimmed,
                                region: FrameRegion(row: row))
         }
         let lowered = text.lowercased()
@@ -623,7 +629,7 @@ public struct ClaudeCodeParser: Sendable {
     /// agent actually named can filter on `provenance == .observed`.
     private func parseActivitySummary(lines: [String], at row: Int) -> SummaryResult? {
         let line = lines[row]
-        guard line.hasPrefix("  "), !line.hasPrefix("   ") else { return nil }
+        guard line.isIndented(by: 2), !line.isIndented(by: 3) else { return nil }
         let text = line.trimmed
         guard let first = text.first, first.isUppercase else { return nil }
         let words = text.split(separator: " ")
@@ -635,9 +641,9 @@ public struct ClaudeCodeParser: Sendable {
         var scan = row + 1
         while scan < lines.count {
             let candidate = lines[scan]
-            let firstNonSpace = candidate.drop(while: { $0 == " " }).first
+            let firstNonSpace = candidate.droppingSpaces.leadingGlyph
             guard let glyph = firstNonSpace, Self.continuationGlyphs.contains(glyph) else { break }
-            resultLines.append(String(candidate.drop(while: { $0 == " " }).dropFirst()).trimmed)
+            resultLines.append(candidate.droppingSpaces.droppingGlyph.trimmed)
             last = scan
             scan += 1
         }
@@ -666,15 +672,15 @@ public struct ClaudeCodeParser: Sendable {
     /// row reaching here is a sent message.
     private func parseUserMessage(lines: [String], at row: Int) -> UserResult? {
         let line = lines[row]
-        let stripped = line.drop(while: { $0 == " " })
-        guard let marker = stripped.first, Self.promptGlyphs.contains(marker),
-              stripped.dropFirst().hasPrefix(" ") else { return nil }
-        var body = [String(stripped.dropFirst(2)).trimmed]
+        let stripped = line.droppingSpaces
+        guard let marker = stripped.leadingGlyph, Self.promptGlyphs.contains(marker),
+              stripped.droppingGlyph.isIndented(by: 1) else { return nil }
+        var body = [stripped.droppingGlyph.trimmed]
         var scan = row + 1
         while scan < lines.count {
             let candidate = lines[scan]
-            guard candidate.hasPrefix("  "), !candidate.trimmed.isEmpty else { break }
-            let firstNonSpace = candidate.drop(while: { $0 == " " }).first
+            guard candidate.isIndented(by: 2), !candidate.trimmed.isEmpty else { break }
+            let firstNonSpace = candidate.droppingSpaces.leadingGlyph
             if let glyph = firstNonSpace, Self.promptGlyphs.contains(glyph) { break }
             if let glyph = firstNonSpace,
                Self.bulletGlyphs.contains(glyph) || Self.continuationGlyphs.contains(glyph)
@@ -749,7 +755,7 @@ extension ClaudeCodeParser {
         // `     9 +def multiply(a, b):`  (added)
         // A right-aligned line number, then an optional `+`/`-`, then source.
         let stripped = text.drop(while: { $0 == " " || $0 == "\u{a0}" })
-        let digits = stripped.prefix(while: { $0.isNumber })
+        let digits = stripped.prefix(while: { $0.isASCII && $0.isNumber })
         guard !digits.isEmpty, let number = Int(digits) else { return nil }
         var rest = stripped.dropFirst(digits.count)
         guard rest.hasPrefix(" ") else { return nil }
@@ -792,7 +798,7 @@ extension ClaudeCodeParser {
             selected = true
             break
         }
-        let digits = working.prefix(while: { $0.isNumber })
+        let digits = working.prefix(while: { $0.isASCII && $0.isNumber })
         guard !digits.isEmpty else { return nil }
         let rest = working.dropFirst(digits.count)
         guard rest.hasPrefix(".") || rest.hasPrefix(")") else { return nil }
@@ -832,6 +838,27 @@ enum Markdown {
             out.append(text)
         }
         return out.joined(separator: "\n")
+    }
+}
+
+// A mark on a space makes the two one `Character`, so spaces and glyphs are
+// read as scalars.
+extension String {
+    /// The first character without the marks that belong to it: `⚠` is often
+    /// drawn as `⚠` and U+FE0F.
+    var leadingGlyph: Character? { unicodeScalars.first.map(Character.init) }
+
+    /// Without the leading glyph and its marks.
+    var droppingGlyph: String {
+        String(String.UnicodeScalarView(unicodeScalars.dropFirst().drop { $0.cellWidth == 0 }))
+    }
+
+    var droppingSpaces: String {
+        String(String.UnicodeScalarView(unicodeScalars.drop { $0 == " " }))
+    }
+
+    func isIndented(by columns: Int) -> Bool {
+        unicodeScalars.starts(with: repeatElement(" ", count: columns))
     }
 }
 

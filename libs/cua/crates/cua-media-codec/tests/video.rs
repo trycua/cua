@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use common::*;
 use cua_media_codec::backends::{open_decoder, open_encoder, EncoderFactory};
-use cua_media_codec::bitstream::has_parameter_sets;
+use cua_media_codec::bitstream::{
+    annex_b_nals, h264_sps_max_num_reorder_frames, has_parameter_sets, nal_type,
+};
 use cua_media_codec::probe::{EncoderInfo, ProbeStatus};
 use cua_media_codec::select::{
     select, ClientDecoder, DecoderKind, FallbackEncoder, FallbackPolicy, SelectionPrefs,
@@ -155,6 +157,20 @@ fn keyframe_and_epoch_behaviour(backend: Backend) {
         has_parameter_sets(VideoCodec::H264, &first.data),
         "first AU lacks SPS/PPS"
     );
+    // Every SPS carries VUI bitstream_restriction declaring no frame
+    // reordering; without it, spec-following decoders hold frames back.
+    let sps_nals: Vec<&[u8]> = annex_b_nals(&first.data)
+        .into_iter()
+        .filter(|nal| nal_type(VideoCodec::H264, nal) == Some(7))
+        .collect();
+    assert!(!sps_nals.is_empty(), "{backend:?}: first AU lacks SPS");
+    for nal in sps_nals {
+        assert_eq!(
+            h264_sps_max_num_reorder_frames(nal),
+            Some(0),
+            "{backend:?}: SPS does not declare max_num_reorder_frames = 0"
+        );
+    }
     for i in 1..10 {
         let au = encode(&mut enc, 320, 240, i);
         assert!(
@@ -171,8 +187,12 @@ fn keyframe_and_epoch_behaviour(backend: Backend) {
     next.bitrate_kbps = 400;
     assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
     assert_eq!(encode(&mut enc, 320, 240, 11).codec_epoch, 1);
+    // Raising it above what the encoder opened with does too.
+    next.bitrate_kbps = 3_000;
+    assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+    assert_eq!(encode(&mut enc, 320, 240, 12).codec_epoch, 1);
     // A size change restarts: new epoch, keyframe with parameter sets.
-    let resized = encode(&mut enc, 160, 120, 12);
+    let resized = encode(&mut enc, 160, 120, 13);
     assert!(resized.keyframe && has_parameter_sets(VideoCodec::H264, &resized.data));
     assert_eq!((resized.codec_epoch, resized.width), (2, 160));
 }
@@ -364,6 +384,94 @@ fn fallback_engages_on_injected_runtime_error_with_new_epoch_and_keyframe() {
     assert_eq!(enc.failed.len(), 2, "{:?}", enc.failed);
 }
 
+fn openh264_only() -> FallbackEncoder {
+    let choice = select(
+        &[usable(Backend::OpenH264, LatencyClass::SoftwareRealtime)],
+        &[ClientDecoder::new(
+            DecoderKind::OpenH264,
+            &[VideoCodec::H264],
+            false,
+        )],
+        &SelectionPrefs::default(),
+    )
+    .unwrap();
+    let cfg = EncoderConfig::new(VideoCodec::H264, 320, 240, 30).with_bitrate_kbps(800);
+    FallbackEncoder::open(&choice, &cfg).unwrap()
+}
+
+fn encode_one(enc: &mut FallbackEncoder, index: u32) -> AccessUnit {
+    let px = motion(320, 240, index);
+    enc.encode(&VideoFrame::bgra(320, 240, u64::from(index) * 33_333, &px))
+        .unwrap()
+        .remove(0)
+}
+
+/// A backend that fails to change its rate is given up; with no other left,
+/// the stream would end here.
+#[test]
+fn a_higher_bitrate_keeps_the_only_encoder() {
+    let mut enc = openh264_only();
+    encode_one(&mut enc, 0);
+    for (index, kbps) in (1..).zip([2_500, 600, 8_000]) {
+        let next = enc.config().clone().with_bitrate_kbps(kbps);
+        assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+        assert_eq!(encode_one(&mut enc, index).codec_epoch, 1);
+    }
+    assert!(enc.failed.is_empty(), "{:?}", enc.failed);
+}
+
+#[test]
+fn the_rate_can_change_before_the_first_frame() {
+    let mut enc = openh264_only();
+    let mut next = enc.config().clone().with_bitrate_kbps(400);
+    next.fps = 15;
+    assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+    let unit = encode_one(&mut enc, 0);
+    assert!(unit.keyframe && unit.codec_epoch == 1);
+    assert!(enc.failed.is_empty(), "{:?}", enc.failed);
+}
+
+/// OpenH264 takes at most 3840x2160. A window dragged past that and back must
+/// not cost the stream its only encoder.
+#[test]
+fn a_size_the_only_encoder_refuses_does_not_end_it() {
+    let mut enc = openh264_only();
+    encode_one(&mut enc, 0);
+    let (width, height) = (3_842, 2_162);
+    let large = vec![0u8; width as usize * height as usize * 4];
+    let before = enc.config().clone();
+
+    let refused = enc.encode(&VideoFrame::bgra(width, height, 33_333, &large));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(encode_one(&mut enc, 2).codec_epoch, 1);
+
+    let mut next = before.clone();
+    (next.width, next.height) = (width, height);
+    let refused = enc.reconfigure(&next);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(enc.config(), &before);
+    assert_eq!(encode_one(&mut enc, 3).codec_epoch, 1);
+    assert!(enc.failed.is_empty(), "{:?}", enc.failed);
+}
+
+/// Callers change the rate on a copy of `config()`.
+#[test]
+fn a_rate_change_after_a_resize_does_not_restart_the_encoder() {
+    let mut enc = openh264_only();
+    let px = motion(160, 120, 0);
+    let resized = enc.encode(&VideoFrame::bgra(160, 120, 0, &px)).unwrap();
+    assert_eq!((enc.config().width, enc.config().height), (160, 120));
+    let next = enc.config().clone().with_bitrate_kbps(400);
+    assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+    let px = motion(160, 120, 1);
+    let unit = enc
+        .encode(&VideoFrame::bgra(160, 120, 33_333, &px))
+        .unwrap()
+        .remove(0);
+    assert!(!unit.keyframe);
+    assert_eq!(unit.codec_epoch, resized[0].codec_epoch);
+}
+
 #[test]
 fn probe_reports_software_encoder_and_real_hardware_state() {
     let infos = cua_media_codec::probe::probe_with(&cua_media_codec::probe::Isolation::InProcess);
@@ -432,4 +540,131 @@ fn isolated_probe_through_the_probe_binary() {
         std::time::Duration::from_secs(60),
     );
     assert!(!info.is_usable());
+}
+
+fn software_and_native_encoders() -> Vec<Backend> {
+    let mut out = vec![Backend::OpenH264];
+    if cfg!(target_os = "macos") {
+        out.push(Backend::VideoToolbox);
+    }
+    out
+}
+
+/// Planes shorter than the frame they claim to hold, and strides that do
+/// not fit a row, are an error in every encoder: never a panic, and never a
+/// read past the end of the buffer.
+#[test]
+fn a_buffer_that_does_not_hold_the_frame_is_an_error() {
+    const W: u32 = 64;
+    const H: u32 = 48;
+    let y = vec![16u8; 64 * 48];
+    let uv = vec![128u8; 64 * 24];
+    let quarter = vec![128u8; 32 * 24];
+    let bgra = vec![0u8; 64 * 48 * 4];
+    let nv12 = |y, y_stride, uv, uv_stride| FrameData::Nv12 {
+        y,
+        y_stride,
+        uv,
+        uv_stride,
+    };
+    let i420 = |y, u, v, strides| FrameData::I420 { y, u, v, strides };
+    let bad = [
+        ("short NV12 luma", nv12(&y[..64], 64, &uv[..], 64)),
+        ("short NV12 chroma", nv12(&y[..], 64, &uv[..64], 64)),
+        ("narrow NV12 stride", nv12(&y[..], 32, &uv[..], 64)),
+        (
+            "huge NV12 stride",
+            nv12(&y[..], usize::MAX / 2, &uv[..], 64),
+        ),
+        (
+            "short BGRA",
+            FrameData::Bgra {
+                data: &bgra[..256],
+                stride: 256,
+            },
+        ),
+        (
+            "narrow BGRA stride",
+            FrameData::Bgra {
+                data: &bgra,
+                stride: 128,
+            },
+        ),
+        (
+            "huge BGRA stride",
+            FrameData::Bgra {
+                data: &bgra,
+                stride: usize::MAX / 47 + 1,
+            },
+        ),
+        (
+            "short I420 luma",
+            i420(&y[..64], &quarter[..], &quarter[..], [64, 32, 32]),
+        ),
+        (
+            "short I420 chroma",
+            i420(&y[..], &quarter[..], &quarter[..32], [64, 32, 32]),
+        ),
+    ];
+    for backend in software_and_native_encoders() {
+        let cfg = EncoderConfig::new(VideoCodec::H264, W, H, 30);
+        let mut enc = open_encoder(backend, &cfg).expect("encoder");
+        for (what, data) in bad {
+            let frame = VideoFrame {
+                width: W,
+                height: H,
+                pts_us: 0,
+                data,
+            };
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enc.encode(&frame)));
+            assert!(
+                matches!(got, Ok(Err(CodecError::InvalidArgument(_)))),
+                "{backend:?}, {what}: {got:?}"
+            );
+        }
+        // The encoder still works, and the first frame it takes is a keyframe.
+        let units = enc
+            .encode(&VideoFrame::bgra(W, H, 0, &bgra))
+            .expect("a whole frame");
+        assert!(units[0].keyframe, "{backend:?}");
+    }
+}
+
+/// Planes may be padded, longer than they need to be, or end right after the
+/// last row's pixels.
+#[test]
+fn padded_and_trimmed_i420_planes_encode() {
+    let (w, h) = (64usize, 48usize);
+    let (y_stride, c_stride) = (80usize, 48usize);
+    let plane = |stride: usize, row: usize, rows: usize, extra: isize| {
+        let len = if extra < 0 {
+            stride * (rows - 1) + row
+        } else {
+            stride * rows + extra as usize
+        };
+        vec![128u8; len]
+    };
+    for backend in software_and_native_encoders() {
+        for extra in [-1, 0, 100] {
+            let y = plane(y_stride, w, h, extra);
+            let u = plane(c_stride, w / 2, h / 2, extra);
+            let v = plane(c_stride, w / 2, h / 2, extra);
+            let cfg = EncoderConfig::new(VideoCodec::H264, w as u32, h as u32, 30);
+            let mut enc = open_encoder(backend, &cfg).expect("encoder");
+            let units = enc
+                .encode(&VideoFrame {
+                    width: w as u32,
+                    height: h as u32,
+                    pts_us: 0,
+                    data: FrameData::I420 {
+                        y: &y,
+                        u: &u,
+                        v: &v,
+                        strides: [y_stride, c_stride, c_stride],
+                    },
+                })
+                .expect("encode");
+            assert!(units[0].keyframe, "{backend:?}, extra {extra}");
+        }
+    }
 }

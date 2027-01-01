@@ -99,6 +99,16 @@ pub fn conforming_proxy_tool_result(
 }
 
 fn conforming_tool_result_inner(tool: &str, result: Value, has_schema: bool) -> Value {
+    let mut result = held_to_advertised_schema(tool, result, has_schema);
+    // Validation above reads the typed `u64` ids; only the wire copy carries
+    // the decimal string a JSON double cannot round (#5617).
+    if let Some(structured) = result.get_mut("structuredContent") {
+        cua_driver_contract::window_id::stringify_unsafe_window_ids(structured);
+    }
+    result
+}
+
+fn held_to_advertised_schema(tool: &str, result: Value, has_schema: bool) -> Value {
     let Value::Object(mut result) = result else {
         return internal_error_result(format!(
             "internal result mismatch for {tool}: tool result is not an object"
@@ -193,6 +203,26 @@ pub fn tool_error_result(message: impl Into<String>, structured: Value) -> Value
     })
 }
 
+/// Refuse a reply that nests deeper than a client's `serde_json` reads, with
+/// the error that client would report. The stdio relay treats a record it
+/// cannot parse as a lost daemon, so such a reply must not reach the wire.
+pub fn readable_by_client(reply: Value) -> serde_json::Result<Value> {
+    /// `serde_json` stops at the 128th open array or object.
+    const MAX_NESTING: usize = 127;
+    fn fits(value: &Value, levels: usize) -> bool {
+        match value {
+            Value::Array(items) => levels > 0 && items.iter().all(|v| fits(v, levels - 1)),
+            Value::Object(fields) => levels > 0 && fields.values().all(|v| fits(v, levels - 1)),
+            _ => true,
+        }
+    }
+    if fits(&reply, MAX_NESTING) {
+        Ok(reply)
+    } else {
+        serde_json::from_str(&reply.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The boundary is asserted the way a strict MCP client sees it: every
@@ -220,15 +250,27 @@ mod tests {
         );
     }
 
-    /// The shape this boundary exists for: the bare diagnostic the transport
-    /// paths invent satisfies neither arm, which is what produced the `-32602`
-    /// reports.
     #[test]
-    fn a_bare_exit_code_diagnostic_does_not_validate() {
-        let schema = advertised_tool_output_schema(ACTION_TOOL).expect("schema");
-        let compiled = jsonschema::validator_for(&schema).expect("schema compiles");
-
-        assert!(!compiled.is_valid(&json!({"exit_code": 1})));
+    fn a_reply_is_refused_exactly_when_a_client_cannot_parse_it() {
+        for array in [true, false] {
+            for depth in [0, 1, 126, 127, 128, 129, 400] {
+                let nested = (0..depth).fold(json!(1), |inner, _| {
+                    if array {
+                        json!([inner])
+                    } else {
+                        json!({ "k": inner })
+                    }
+                });
+                let parsed = serde_json::from_str::<Value>(&nested.to_string());
+                match (readable_by_client(nested), parsed) {
+                    (Ok(kept), Ok(parsed)) => assert_eq!(kept, parsed),
+                    (Err(refused), Err(error)) => {
+                        assert_eq!(refused.to_string(), error.to_string())
+                    }
+                    other => panic!("depth {depth}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -376,41 +418,6 @@ mod tests {
             "session": "cursor-state-test",
             "enabled": true,
             "position": position,
-            "theme": {
-                "id": "cua-default",
-                "version": "1",
-                "profile": "default",
-                "reduced_motion": "auto",
-                "fallback": null,
-            },
-            "visual_state": {
-                "requested_action": "idle",
-                "resolved_action": "idle",
-                "modifiers": [],
-                "phase": "idle",
-                "frame": 0,
-                "preempted_count": 0,
-            },
-            "motion": {
-                "start_handle": 0.3,
-                "end_handle": 0.3,
-                "arc_size": 0.25,
-                "arc_flow": 0.0,
-                "spring": 0.72,
-                "glide_duration_ms": 750.0,
-                "dwell_after_click_ms": 400.0,
-                "idle_hide_ms": 3000.0,
-                "turn_radius": 12.0,
-                "style": "signature_arc",
-                "timing": "native",
-                "effects": {
-                    "trail": false,
-                    "glow": true,
-                    "magnet": false,
-                    "ripple": true,
-                    "squish": true,
-                },
-            },
         })
     }
 
@@ -452,6 +459,34 @@ mod tests {
             result["structuredContent"]["code"],
             TOOL_OUTPUT_INVALID_CODE
         );
+    }
+
+    /// #5617: a window id above 2^53 - 1 leaves the boundary as its exact
+    /// decimal string, which the advertised schema accepts; a smaller id keeps
+    /// its integer wire form.
+    #[test]
+    fn a_window_id_a_double_would_round_leaves_as_its_decimal_string() {
+        const UNSAFE_ID: u64 = 8_150_598_731_930_175_945;
+        let window = |window_id: u64| {
+            json!({
+                "window_id": window_id, "pid": 2, "app_name": "Example", "title": "Doc",
+                "bounds": {"x": 0, "y": 0, "width": 10, "height": 10},
+                "is_on_screen": true, "z_index": null,
+            })
+        };
+        let success = json!({
+            "content": [{"type": "text", "text": "2 windows"}],
+            "isError": false,
+            "structuredContent": {"windows": [window(UNSAFE_ID), window(9)]},
+        });
+
+        let result = conforming_tool_result("list_windows", success);
+
+        assert_conforms("list_windows", &result);
+        assert_eq!(result["isError"], false, "{result}");
+        let windows = &result["structuredContent"]["windows"];
+        assert_eq!(windows[0]["window_id"], "8150598731930175945");
+        assert_eq!(windows[1]["window_id"], 9);
     }
 
     /// A tool with no advertised schema has no contract to violate, so its

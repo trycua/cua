@@ -36,19 +36,26 @@
 //! path (XAML hosts can self-foreground on UIA-driven layout changes); the
 //! bypass is a no-op for classic Win32 hosts.
 
+use std::mem::ManuallyDrop;
 use std::thread::sleep;
 use std::time::Duration;
 
+use crate::scroll_amount::{step_amounts, Amount};
+use cua_driver_contract::{ScrollBy, ScrollDirection};
 use windows::core::Interface;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationScrollItemPattern,
-    IUIAutomationScrollPattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
-    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
-    UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    IUIAutomationElement, IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, ScrollAmount,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId,
 };
+
+/// View an element the caller retains. The reference stays the caller's, so the
+/// view must not release it on any path out of a function, early ones included.
+unsafe fn borrow(element_ptr: usize) -> ManuallyDrop<IUIAutomationElement> {
+    ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _))
+}
 
 /// Return UIA's live IsOffscreen state for a retained element pointer.
 ///
@@ -64,10 +71,8 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
         return None;
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
-    let result = elem.CurrentIsOffscreen().ok().map(|value| value.as_bool());
-    std::mem::forget(elem);
-    result
+    let elem = borrow(element_ptr);
+    elem.CurrentIsOffscreen().ok().map(|value| value.as_bool())
 }
 
 /// Ask the UIA element behind `element_ptr` to scroll itself into view, then
@@ -85,7 +90,7 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
 /// `element_ptr` must be a live `IUIAutomationElement` vtable pointer. Callers
 /// hold it alive through a `RetainedElement` guard (its COM `AddRef`) for the
 /// duration of this call. We borrow the pointer without consuming the cache's
-/// refcount (the constructed handle is `forget`-ten before return).
+/// refcount.
 pub unsafe fn scroll_into_view_and_recenter(
     host_hwnd: u64,
     element_ptr: usize,
@@ -97,11 +102,11 @@ pub unsafe fn scroll_into_view_and_recenter(
     // (`scroll_item_into_view`) touches UIA directly, so on a worker thread that
     // never called `CoInitializeEx` it would otherwise fail with
     // `CO_E_NOTINITIALIZED`. Fire-and-forget + idempotent (the crate convention,
-    // see `uia::mod` / `tools::page`): a redundant init just returns S_FALSE /
+    // see `uia::mod`): a redundant init just returns S_FALSE /
     // RPC_E_CHANGED_MODE, which the `let _ =` swallows.
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let elem = borrow(element_ptr);
 
     // A recentred point only counts if it actually lands inside the host window
     // - otherwise the coordinate tap would still miss. This mirrors the caller's
@@ -119,16 +124,23 @@ pub unsafe fn scroll_into_view_and_recenter(
         }
     };
 
-    let result = scroll_item_into_view(host_hwnd, &elem)
+    scroll_item_into_view(host_hwnd, &elem)
         .and_then(actionable)
-        .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable));
-
-    // Don't Release the cache's ref - the RetainedElement guard owns it.
-    std::mem::forget(elem);
-    result
+        .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable))
 }
 
-/// Scroll a cached UIA scroll container in the requested direction.
+fn native_amount(amount: Amount) -> ScrollAmount {
+    match amount {
+        Amount::LargeDecrement => ScrollAmount_LargeDecrement,
+        Amount::SmallDecrement => ScrollAmount_SmallDecrement,
+        Amount::None => ScrollAmount_NoAmount,
+        Amount::LargeIncrement => ScrollAmount_LargeIncrement,
+        Amount::SmallIncrement => ScrollAmount_SmallIncrement,
+    }
+}
+
+/// Scroll a cached UIA scroll container by `amount` lines or pages in the
+/// requested direction.
 ///
 /// WebView2/Tauri content can expose a real `ScrollPattern` even though its
 /// top-level host HWND ignores `WM_VSCROLL`. Keeping this on the UIA channel
@@ -139,40 +151,44 @@ pub unsafe fn scroll_into_view_and_recenter(
 ///
 /// `element_ptr` must be a live `IUIAutomationElement` pointer that the caller
 /// retains for the duration of the call.
+///
+/// `shield_hwnd` is the host top level to run the `Scroll` calls under the
+/// foreground-steal shield (`fg_bypass::run_with_uwp_bypass`), or `0` for none.
+/// A Chromium/Electron `ScrollPattern.Scroll` reaches the browser's focus path
+/// and self-activates the host exactly like `InvokePattern.Invoke`; the shield
+/// is what keeps that from moving the user's foreground window. The shield also
+/// covers `settle`, because the renderer handles the scroll on a later turn.
 pub unsafe fn scroll_element(
     element_ptr: usize,
-    direction: &str,
+    direction: ScrollDirection,
+    by: ScrollBy,
     amount: u32,
+    shield_hwnd: isize,
+    settle: Duration,
 ) -> anyhow::Result<()> {
     if element_ptr == 0 {
         anyhow::bail!("cached UIA scroll element is null");
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let elem = borrow(element_ptr);
     let pattern = elem
         .GetCurrentPattern(UIA_ScrollPatternId)
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern unavailable: {e}"))?;
     let scroll = pattern
         .cast::<IUIAutomationScrollPattern>()
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern cast failed: {e}"))?;
-    let vertical = match direction {
-        "up" => ScrollAmount_LargeDecrement,
-        "down" => ScrollAmount_LargeIncrement,
-        "left" => ScrollAmount_LargeDecrement,
-        "right" => ScrollAmount_LargeIncrement,
-        other => anyhow::bail!("unknown scroll direction {other:?}"),
-    };
-    let horizontal = matches!(direction, "left" | "right");
-    for _ in 0..amount.max(1) {
-        let result = if horizontal {
-            scroll.Scroll(vertical, ScrollAmount_NoAmount)
-        } else {
-            scroll.Scroll(ScrollAmount_NoAmount, vertical)
-        };
-        result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
-    }
-    std::mem::forget(elem);
-    Ok(())
+    let (horizontal, vertical) = step_amounts(direction, by);
+    let (horizontal, vertical) = (native_amount(horizontal), native_amount(vertical));
+    crate::uia::fg_bypass::run_with_uwp_bypass(shield_hwnd, || {
+        for _ in 0..amount.max(1) {
+            scroll
+                .Scroll(horizontal, vertical)
+                .map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
+        }
+        // Keep the shield up while the host handles the queued scroll.
+        sleep(settle);
+        Ok(())
+    })
 }
 
 /// Strategy 1: `ScrollItemPattern::ScrollIntoView` on the element itself.
@@ -194,11 +210,7 @@ unsafe fn scroll_ancestors_into_view(
     host_hwnd: u64,
     elem: &IUIAutomationElement,
 ) -> Option<(i32, i32)> {
-    // COM is already initialized by `scroll_into_view_and_recenter` (this fn's
-    // only caller), so no redundant `CoInitializeEx` here.
-    let automation: IUIAutomation =
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-    let walker = automation.ControlViewWalker().ok()?;
+    let walker = super::nav::with_client(|client| client.walker.clone()).ok()?;
 
     // Collect every vertically-scrollable ancestor. Nested controls are common:
     // a ListItem may already be visible inside its ListBox while that entire

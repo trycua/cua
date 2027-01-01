@@ -214,9 +214,10 @@ enum CommandDocExtractor {
                 OptionDoc(name: "organization", shortName: nil, help: "Organization to pull from", type: "String", defaultValue: "trycua", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "VM storage location name, or a direct path to the VM location", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "username", shortName: nil, help: "Registry username for authentication", type: "String", defaultValue: nil, isOptional: true),
-                OptionDoc(name: "password", shortName: nil, help: "Registry password for authentication", type: "String", defaultValue: nil, isOptional: true),
+                OptionDoc(name: "password", shortName: nil, help: "Registry password for authentication. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: nil, isOptional: true),
             ],
             flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the registry password as one line from standard input; prompts without echo on a terminal. Requires --username", defaultValue: false),
                 FlagDoc(name: "force", shortName: nil, help: "Download again even if the image is cached", defaultValue: false),
                 FlagDoc(name: "verbose", shortName: nil, help: "Enable verbose logging", defaultValue: false),
             ],
@@ -431,19 +432,22 @@ enum CommandDocExtractor {
                 OptionDoc(name: "organization", shortName: nil, help: "Organization to pull images from", type: "String", defaultValue: "trycua", isOptional: true),
                 OptionDoc(name: "vnc", shortName: nil, help: "VNC server policy. disabled starts the VM with no VNC listener and reports a null vncUrl", type: "VNCPolicy", defaultValue: "enabled", isOptional: true, possibleValues: values(VNCPolicy.self)),
                 OptionDoc(name: "vnc-port", shortName: nil, help: "Port for the VNC server (0 picks a free port)", type: "Int", defaultValue: "0", isOptional: true),
-                OptionDoc(name: "vnc-password", shortName: nil, help: "Password for the VNC server (default: a random passphrase)", type: "String", defaultValue: nil, isOptional: true),
+                OptionDoc(name: "vnc-password", shortName: nil, help: "Password for the VNC server (default: a random password). Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters", type: "String", defaultValue: nil, isOptional: true),
+                OptionDoc(name: "vnc-listen", shortName: nil, help: "Who can reach the VNC server: loopback (this Mac only) or all (every network interface, including the guest, the LAN and VPNs)", type: "VNCListen", defaultValue: "loopback", isOptional: true, possibleValues: values(VNCListen.self)),
                 OptionDoc(name: "recovery-mode", shortName: nil, help: "For macOS VMs only, boot into recovery mode", type: "Bool", defaultValue: "false", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "VM storage location name, or a direct path to the VM location", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "disk-path", shortName: nil, help: "Use this disk image instead of disk.img in the VM directory", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "nvram-path", shortName: nil, help: "Use this NVRAM file instead of nvram.bin in the VM directory", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "network", shortName: nil, help: "Network override for this run: nat, bridged, or bridged:<interface> (default: the VM's configured mode)", type: "String", defaultValue: nil, isOptional: true),
+                OptionDoc(name: "audio-device", shortName: nil, help: "Sound device for the guest. host uses the host's audio input and output; null-output is an output-only device that discards the sound, so guest apps can play audio while nothing reaches the host speakers and there is no microphone; none attaches no sound device", type: "AudioDevice", defaultValue: "host", isOptional: true, possibleValues: values(AudioDevice.self)),
                 OptionDoc(name: "time-vsock", shortName: nil, help: "Serve the host's UTC time to the guest on this vsock port, for guests with no clock to read at boot. Each connection receives one line, time-v1 <seconds> <nanoseconds>. Off by default", type: "Int", defaultValue: nil, isOptional: true),
+                OptionDoc(name: "vsock-unix", shortName: nil, help: "Carry guest vsock connections on PORT to the host Unix stream socket at PATH, as PORT=PATH. Repeatable. Each connection opens a new connection to PATH; PATH must be an absolute path to a socket (symbolic links are refused). At most 8 connections per port at a time", type: "String", defaultValue: nil, isOptional: true),
             ],
             flags: [
                 FlagDoc(name: "no-display", shortName: "d", help: "Compatibility alias for --display none", defaultValue: false),
                 FlagDoc(name: "detach", shortName: nil, help: "Run the VM in the background and return immediately", defaultValue: false),
                 FlagDoc(name: "clipboard", shortName: nil, help: "Sync the clipboard both ways over SSH. Automatic with the native macOS display", defaultValue: false),
-                FlagDoc(name: "no-audio-device", shortName: nil, help: "Leave the virtio sound device (host audio input and output) out of the VM, so the guest has no audio device", defaultValue: false),
+                FlagDoc(name: "no-audio-device", shortName: nil, help: "Alias for --audio-device none: leave the virtio sound device out of the VM, so the guest has no audio device. Cannot be combined with --audio-device", defaultValue: false),
                 FlagDoc(name: "no-clipboard-device", shortName: nil, help: "Leave the clipboard-sharing device (SPICE agent port) out of the VM and turn off clipboard sync, so the guest shares no clipboard with the host. Cannot be combined with --clipboard", defaultValue: false),
             ],
             subcommands: [],
@@ -452,7 +456,9 @@ enum CommandDocExtractor {
                 ExampleDoc("lume run my-vm --shared-dir ~/src:ro --display none", "Headless, with a read-only shared folder"),
                 ExampleDoc("lume run my-vm --detach --display none --vnc disabled", "In the background with no VNC listener"),
                 ExampleDoc("lume run my-vm --no-audio-device --no-clipboard-device", "With no audio or clipboard-sharing device"),
+                ExampleDoc("lume run my-vm --display none --audio-device null-output", "Headless, with a silent audio output so guest apps can play media"),
                 ExampleDoc("lume run my-vm --time-vsock 5000", "Serve the host's time to the guest on vsock port 5000"),
+                ExampleDoc("lume run my-vm --vsock-unix 6000=/tmp/app.sock", "Carry guest vsock port 6000 to a host Unix socket"),
             ]
         )
     }
@@ -531,11 +537,13 @@ enum CommandDocExtractor {
             ],
             options: [
                 OptionDoc(name: "user", shortName: "u", help: "SSH username", type: "String", defaultValue: "lume", isOptional: true),
-                OptionDoc(name: "password", shortName: "p", help: "SSH and sudo password", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "password", shortName: "p", help: "SSH and sudo password. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: "lume", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "VM storage location to use", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "timeout", shortName: "t", help: "SSH command timeout in seconds", type: "Int", defaultValue: "30", isOptional: true),
             ],
-            flags: [],
+            flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the guest password as one line from standard input; prompts without echo on a terminal", defaultValue: false),
+            ],
             subcommands: [],
             examples: [
                 ExampleDoc("lume \(name) my-vm"),
@@ -557,11 +565,13 @@ enum CommandDocExtractor {
             ],
             options: [
                 OptionDoc(name: "user", shortName: "u", help: "SSH username", type: "String", defaultValue: "lume", isOptional: true),
-                OptionDoc(name: "password", shortName: "p", help: "SSH password", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "password", shortName: "p", help: "SSH password. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: "lume", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "Storage location name or path", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "timeout", shortName: "t", help: "Command timeout in seconds (0 for no timeout)", type: "Int", defaultValue: "60", isOptional: true),
             ],
-            flags: [],
+            flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the guest password as one line from standard input; prompts without echo on a terminal", defaultValue: false),
+            ],
             subcommands: [],
             examples: [
                 ExampleDoc("lume ssh my-vm", "Interactive shell"),
@@ -584,11 +594,12 @@ enum CommandDocExtractor {
             ],
             options: [
                 OptionDoc(name: "user", shortName: "u", help: "SSH username", type: "String", defaultValue: "lume", isOptional: true),
-                OptionDoc(name: "password", shortName: "p", help: "SSH password", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "password", shortName: "p", help: "SSH password. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: "lume", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "Storage location name or path", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "timeout", shortName: "t", help: "Transfer timeout in seconds (0 for no timeout)", type: "Int", defaultValue: "600", isOptional: true),
             ],
             flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the guest password as one line from standard input; prompts without echo on a terminal", defaultValue: false),
                 FlagDoc(name: "recursive", shortName: "r", help: "Copy directories recursively", defaultValue: false),
             ],
             subcommands: [],

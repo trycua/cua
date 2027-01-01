@@ -71,16 +71,61 @@ impl Drop for ChildReaper {
     }
 }
 
+/// Maximum retries when launching a freshly copied or written executable
+/// returns `ExecutableFileBusy` (`ETXTBSY`). Matches the 1 s ceiling used by
+/// `platform-linux` proc_fs tests.
+const ETXTBSY_MAX_RETRIES: usize = 100;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn is_executable_file_busy(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ETXTBSY) {
+        return true;
+    }
+    error.kind() == std::io::ErrorKind::ExecutableFileBusy
+}
+
+fn retry_executable_file_busy_with<T>(
+    max_retries: usize,
+    delay: Duration,
+    mut launch: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    // A just-written or copied executable is briefly ETXTBSY on Linux while a
+    // concurrent fork still holds its write descriptor before calling execve.
+    let mut attempts = 0;
+    loop {
+        match launch() {
+            Err(error) if is_executable_file_busy(&error) && attempts < max_retries => {
+                attempts += 1;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            result => break result,
+        }
+    }
+}
+
+/// Run a process-launch closure (such as `Command::spawn` or
+/// `Command::output`), retrying briefly when the OS reports
+/// `ExecutableFileBusy` (`ETXTBSY`).
+pub fn retry_executable_file_busy<T>(
+    launch: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    retry_executable_file_busy_with(ETXTBSY_MAX_RETRIES, ETXTBSY_RETRY_DELAY, launch)
+}
+
 /// Spawn a command, assigning it to the kill-on-close job on Windows so it can
 /// never outlive the test process. On other platforms a plain spawn (the
-/// [`ChildReaper`] still kills it on drop).
+/// [`ChildReaper`] still kills it on drop). Retries briefly on
+/// `ExecutableFileBusy` (`ETXTBSY`) for freshly copied or written executables.
 pub fn spawn_in_job(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let child = cmd.spawn()?;
+    let child = retry_executable_file_busy(|| cmd.spawn())?;
     #[cfg(target_os = "windows")]
     win::assign_child(&child);
     Ok(child)
@@ -188,15 +233,90 @@ mod win {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::process_group_target;
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
 
+    use super::{retry_executable_file_busy, retry_executable_file_busy_with};
+
+    #[cfg(unix)]
     #[test]
     fn process_group_target_is_exact_and_never_all_processes() {
+        use super::process_group_target;
+
         assert_eq!(process_group_target(42), Some(-42));
         assert_eq!(process_group_target(0), None);
         assert_eq!(process_group_target(1), None);
         assert_eq!(process_group_target(u32::MAX), None);
+    }
+
+    #[test]
+    fn retry_executable_file_busy_returns_immediately_on_success() {
+        let mut calls = 0;
+        let value = retry_executable_file_busy(|| {
+            calls += 1;
+            Ok(7)
+        })
+        .expect("immediate success should return value");
+        assert_eq!(value, 7);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn retry_executable_file_busy_succeeds_after_transient_errors() {
+        let mut calls = 0;
+        let value = retry_executable_file_busy_with(3, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(Error::new(ErrorKind::ExecutableFileBusy, "busy"))
+            } else {
+                Ok("started")
+            }
+        })
+        .expect("should succeed once executable is no longer busy");
+        assert_eq!(value, "started");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn retry_executable_file_busy_stops_after_max_retries() {
+        let mut calls = 0;
+        let error = retry_executable_file_busy_with::<()>(3, Duration::ZERO, || {
+            calls += 1;
+            Err(Error::new(ErrorKind::ExecutableFileBusy, "still busy"))
+        })
+        .expect_err("should stop once retries are exhausted");
+        assert_eq!(error.kind(), ErrorKind::ExecutableFileBusy);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn retry_executable_file_busy_does_not_retry_other_errors() {
+        let mut calls = 0;
+        let error = retry_executable_file_busy_with::<()>(3, Duration::ZERO, || {
+            calls += 1;
+            Err(Error::new(ErrorKind::PermissionDenied, "denied"))
+        })
+        .expect_err("non-ETXTBSY error must fail immediately");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_executable_file_busy_retries_raw_unix_etxtbsy() {
+        let mut calls = 0;
+        let value = retry_executable_file_busy(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok(42)
+            }
+        })
+        .expect("raw ETXTBSY should be retried");
+        assert_eq!(value, 42);
+        assert_eq!(calls, 2);
     }
 }

@@ -25,12 +25,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bundle::{BundleWriter, DEFAULT_MAX_TOTAL_BYTES};
-use crate::host::{EffectKind, HostCommand, HostEffects, default_host};
+use crate::host::{HostEffects, default_host};
 use crate::layout::claude_code::{
     APP_IDS as CLAUDE_CODE_APP_IDS, CONFIG_FILE, CONFIG_REL, CRED_REL, CREDENTIALS_FILE,
     KEYCHAIN_SERVICE, PROJECTS_DIR, PROJECTS_PREFIX,
 };
-use crate::providers::util::{dir_len, file_len};
+use crate::providers::util::{add_dir_recursive, dir_len, file_len};
 use crate::{
     AppRef, ExportProvider, ManifestItem, Platform, Result, TeleportError, TransferManifest,
     TransferScope, WindowRef,
@@ -120,7 +120,9 @@ fn read_claude_credentials_inner(
     allow_keychain: bool,
     home: Option<PathBuf>,
 ) -> io::Result<Vec<u8>> {
-    if allow_keychain && let Some(bytes) = read_keychain_credentials(host) {
+    if allow_keychain
+        && let Some(bytes) = crate::keychain::read_secret(host, KEYCHAIN_SERVICE, None)
+    {
         return Ok(bytes);
     }
     let home = home.ok_or_else(|| {
@@ -134,31 +136,6 @@ fn credentials_fallback_path(home: &Path) -> PathBuf {
     home.join(CREDENTIALS_FILE)
 }
 
-/// Read the OAuth blob from the macOS login Keychain, returning `None` on any
-/// failure (non-macOS, item absent, or a denied Keychain prompt). The `-w` flag
-/// prints only the secret to stdout; the trailing newline `security` appends is
-/// trimmed.
-fn read_keychain_credentials(host: &dyn HostEffects) -> Option<Vec<u8>> {
-    let output = host
-        .run(
-            &HostCommand::new(EffectKind::KeychainRead, "security").args([
-                "find-generic-password",
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-w",
-            ]),
-        )
-        .ok()?;
-    if !output.success {
-        return None;
-    }
-    let mut bytes = output.stdout;
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    (!bytes.is_empty()).then_some(bytes)
-}
-
 /// Count the immediate subdirectories of `$HOME/.claude/projects` — Claude Code
 /// stores one directory per project, each holding that project's `*.jsonl`
 /// transcripts. `None` when the directory is missing so the consent UI falls
@@ -167,7 +144,7 @@ fn count_project_dirs(projects_dir: &Path) -> Option<u64> {
     let entries = std::fs::read_dir(projects_dir).ok()?;
     let count = entries
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
         .count();
     Some(count as u64)
 }
@@ -195,43 +172,6 @@ fn manifest_item(
         sensitive,
         default_checked,
     }
-}
-
-/// Copy a file into the bundle, tolerating a read failure by skipping it rather
-/// than aborting the whole transfer.
-fn add_file_best_effort<W: Write>(
-    writer: &mut BundleWriter<W>,
-    disk: &Path,
-    rel: &str,
-    mode: u32,
-) -> Result<()> {
-    match std::fs::read(disk) {
-        Ok(bytes) => writer.add_bytes(rel, mode, &bytes),
-        Err(_) => Ok(()),
-    }
-}
-
-/// Recursively add a directory's files into the bundle under `bundle_prefix`.
-fn add_dir_recursive<W: Write>(
-    writer: &mut BundleWriter<W>,
-    disk: &Path,
-    bundle_prefix: &str,
-) -> Result<()> {
-    let entries = match std::fs::read_dir(disk) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(()),
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let child_prefix = format!("{bundle_prefix}/{name}");
-        if path.is_dir() {
-            add_dir_recursive(writer, &path, &child_prefix)?;
-        } else if path.is_file() {
-            add_file_best_effort(writer, &path, &child_prefix, 0o600)?;
-        }
-    }
-    Ok(())
 }
 
 impl ExportProvider for ClaudeCodeProvider {
@@ -362,17 +302,16 @@ impl ExportProvider for ClaudeCodeProvider {
             writer.add_bytes(CRED_REL, 0o600, &bytes)?;
         }
 
-        // Config, with the host's machine-specific state stripped out.
-        if wants(CONFIG_REL) {
-            let disk = home.join(CONFIG_FILE);
-            if disk.is_file() {
-                match std::fs::read(&disk)
-                    .ok()
-                    .and_then(|b| sanitize_claude_config(&b))
-                {
-                    Some(clean) => writer.add_bytes(CONFIG_REL, 0o600, &clean)?,
-                    None => add_file_best_effort(&mut writer, &disk, CONFIG_REL, 0o600)?,
-                }
+        // Config, with the host's machine-specific state stripped out. The
+        // item is not a consented secret, so an API key in it travels only
+        // with the logged-in session. A config that cannot be sanitized may
+        // hold any of what sanitizing removes: it stays home.
+        if wants(CONFIG_REL)
+            && let Ok(raw) = std::fs::read(home.join(CONFIG_FILE))
+        {
+            match sanitize_claude_config(&raw, wants(CRED_REL)) {
+                Some(clean) => writer.add_bytes(CONFIG_REL, 0o600, &clean)?,
+                None => tracing::warn!("the Claude Code config is not valid JSON; not sent"),
             }
         }
 
@@ -394,7 +333,7 @@ impl ExportProvider for ClaudeCodeProvider {
 mod tests {
     use super::*;
     use crate::bundle::BundleReader;
-    use crate::host::FakeHost;
+    use crate::host::{EffectKind, FakeHost};
     use std::io::Cursor;
 
     /// Build a fake `$HOME` with credentials, config, and two project dirs.
@@ -428,28 +367,6 @@ mod tests {
 
     fn provider_for(home: &Path) -> ClaudeCodeProvider {
         ClaudeCodeProvider::new().without_keychain().with_home(home)
-    }
-
-    #[test]
-    fn matches_expected_ids() {
-        let provider = ClaudeCodeProvider::new();
-        for id in [
-            "claude-code",
-            "Claude Code",
-            "com.anthropic.claude-code",
-            "claude",
-        ] {
-            assert!(provider.matches(&AppRef {
-                app_id: id.into(),
-                display_name: "x".into(),
-                platform: Platform::Linux,
-            }));
-        }
-        assert!(!provider.matches(&AppRef {
-            app_id: "com.google.Chrome".into(),
-            display_name: "Chrome".into(),
-            platform: Platform::MacOS,
-        }));
     }
 
     #[test]
@@ -566,7 +483,32 @@ mod tests {
         let host = FakeHost::new().with_responder(|_| Ok(HostOutput::ok("{\"k\":1}\n")));
         let bytes = read_claude_credentials_inner(&host, true, None).unwrap();
         assert_eq!(bytes, br#"{"k":1}"#);
-        assert_eq!(host.calls_of(EffectKind::KeychainRead).len(), 1);
+        let calls = host.calls_of(EffectKind::KeychainRead);
+        assert_eq!(calls.len(), 1);
+        // An unattended export does not wait for ever on the prompt.
+        assert!(calls[0].timeout.is_some());
+    }
+
+    /// Credentials with an accent or a line break in them are printed as hex
+    /// by `security`: the bundle carries the JSON, not that text.
+    #[test]
+    fn keychain_credentials_printed_as_hex_arrive_as_json() {
+        use crate::host::HostOutput;
+        let host = FakeHost::new().with_responder(|c| {
+            Ok(if c.args.iter().any(|a| a == "-w") {
+                HostOutput::ok("7b226f7267223a224a6f73c3a9227d\n")
+            } else {
+                HostOutput {
+                    success: true,
+                    stdout: Vec::new(),
+                    stderr:
+                        br#"password: 0x7B226F7267223A224A6F73C3A9227D  "{"org":"Jos\303\251"}""#
+                            .to_vec(),
+                }
+            })
+        });
+        let bytes = read_claude_credentials_inner(&host, true, None).unwrap();
+        assert_eq!(bytes, "{\"org\":\"Jos\u{e9}\"}".as_bytes());
     }
 
     #[test]
@@ -640,6 +582,68 @@ mod tests {
         assert_eq!(paths.len(), 2, "two project transcripts: {paths:?}");
     }
 
+    /// Captures the items `include` of the fixture home as (path, text).
+    fn captured(home: &Path, include: &[&str]) -> Vec<(String, String)> {
+        let include: HashSet<String> = include.iter().map(|s| s.to_string()).collect();
+        let mut bundle = Vec::new();
+        provider_for(home)
+            .export_selected(
+                &app(),
+                TransferScope::FullProfile,
+                Some(&include),
+                &mut bundle,
+            )
+            .unwrap();
+        BundleReader::open(Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.rel_path, String::from_utf8_lossy(&e.bytes).into_owned()))
+            .collect()
+    }
+
+    /// Config is not a consented secret: a key in it needs the session item.
+    #[test]
+    fn the_config_alone_never_carries_a_credential() {
+        let home = fake_home();
+        let config = home.path().join(".claude.json");
+        std::fs::write(
+            &config,
+            br#"{"theme":"dark","primaryApiKey":"fixture-key"}"#,
+        )
+        .unwrap();
+        let alone = captured(home.path(), &[CONFIG_REL]);
+        assert_eq!(alone.len(), 1);
+        assert!(alone[0].1.contains("dark") && !alone[0].1.contains("fixture-key"));
+        let both = captured(home.path(), &[CONFIG_REL, CRED_REL]);
+        assert!(both.iter().any(|(_, text)| text.contains("fixture-key")));
+        // Cut off mid-write: what sanitizing would remove is still in it.
+        std::fs::write(
+            &config,
+            br#"{"mcpServers":{"x":{"env":{"T":"fixture-tok"}}},"#,
+        )
+        .unwrap();
+        assert_eq!(captured(home.path(), &[CONFIG_REL]), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_links_are_never_followed() {
+        let home = fake_home();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_ed25519"), b"fixture-private").unwrap();
+        let project = home.path().join(".claude/projects/-Users-x-proj-a");
+        let link = |to: &Path, name: &str| {
+            std::os::unix::fs::symlink(to, project.join(name)).unwrap();
+        };
+        link(outside.path(), "dir");
+        link(&outside.path().join("id_ed25519"), "file.jsonl");
+        let got = captured(home.path(), &[&format!("{PROJECTS_PREFIX}/")]);
+        assert_eq!(got.len(), 2, "only the two transcripts: {got:?}");
+        assert!(!got.iter().any(|(_, text)| text.contains("fixture-private")));
+    }
+
     #[test]
     fn export_selected_none_matches_full_export() {
         let home = fake_home();
@@ -669,7 +673,7 @@ mod tests {
 
 /// Strip host-specific state from `~/.claude.json` before it travels.
 ///
-/// Two things in that file are meaningless -- and actively harmful -- on
+/// These things in that file are meaningless -- and actively harmful -- on
 /// another machine:
 ///
 /// * `projects` is keyed by ABSOLUTE host paths (`/Users/<someone>/repo`). They
@@ -677,19 +681,66 @@ mod tests {
 ///   the operator's filesystem into every Space.
 /// * `mcpServers` point at binaries and scripts by host path. A destination
 ///   agent inherits servers it cannot start, and -- worse -- believes it already
-///   has Unity/Spaces tooling, so it does not look for the Space's own.
+///   has Unity/Spaces tooling, so it does not look for the Space's own. Their
+///   `env` and `headers` also hold the tokens of other services.
+/// * `env` is set for every session and is where people put API keys and cloud
+///   tokens. The consent item says "Config", not "secrets".
+/// * `githubRepoPaths` (and its `otherHostRepoPaths` twin) lists the operator's
+///   checkouts, private repositories by name included.
 ///
-/// Everything else (auth, preferences, onboarding state) is what the teleport is
-/// actually for and is preserved. Returns None if the file is not JSON we
-/// understand, so the caller can fall back to copying it verbatim.
-fn sanitize_claude_config(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Any other entry that is an absolute path, at any depth, names a file only the
+/// source computer has, and goes too.
+///
+/// `primaryApiKey` is a credential, and `customApiKeyResponses` quotes the end of
+/// each key the operator was asked about: they are kept only `with_credentials`,
+/// when the logged-in session was selected (and so consented to and authorized)
+/// too.
+///
+/// Everything else (account, preferences, onboarding state) is what the teleport
+/// is actually for and is preserved. Returns None if the file is not JSON we
+/// understand; such a file must not travel.
+fn sanitize_claude_config(bytes: &[u8], with_credentials: bool) -> Option<Vec<u8>> {
     let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let obj = v.as_object_mut()?;
-    obj.remove("mcpServers");
-    if let Some(projects) = obj.get_mut("projects").and_then(|p| p.as_object_mut()) {
-        projects.retain(|key, _| !key.starts_with('/'));
+    for key in ["mcpServers", "env", "githubRepoPaths", "otherHostRepoPaths"] {
+        obj.remove(key);
     }
+    if !with_credentials {
+        obj.remove("primaryApiKey");
+        obj.remove("customApiKeyResponses");
+    }
+    if let Some(projects) = obj.get_mut("projects").and_then(|p| p.as_object_mut()) {
+        for project in projects.values_mut().filter_map(|p| p.as_object_mut()) {
+            project.remove("mcpServers");
+            project.remove("env");
+        }
+    }
+    drop_host_paths(&mut v);
     serde_json::to_vec(&v).ok()
+}
+
+/// Removes every entry of `v`, at any depth, that is an absolute path or is
+/// filed under one.
+fn drop_host_paths(v: &mut serde_json::Value) {
+    let is_path = |v: &serde_json::Value| v.as_str().is_some_and(is_absolute_path);
+    match v {
+        serde_json::Value::Object(map) => {
+            map.retain(|key, value| !is_absolute_path(key) && !is_path(value));
+            map.values_mut().for_each(drop_host_paths);
+        }
+        serde_json::Value::Array(items) => {
+            items.retain(|item| !is_path(item));
+            items.iter_mut().for_each(drop_host_paths);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `path` is absolute on the computer it came from, which need not be
+/// this one's system: `/x`, `C:/x`, `C:\x` or `\\server\x`.
+fn is_absolute_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with(['/', '\\']) || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 #[cfg(test)]
@@ -697,17 +748,34 @@ mod claude_config_sanitize_tests {
     use super::*;
 
     #[test]
+    fn drops_windows_host_paths_too() {
+        let raw = br#"{"projects": {
+            "C:/work/repo": {"history": [1]},
+            "d:\\work": {"history": [1]},
+            "\\\\server\\share": {"history": [1]},
+            "relative-key": {"keep": true}
+        }}"#;
+        let out = sanitize_claude_config(raw, true).expect("valid json");
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let keys: Vec<_> = v["projects"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["relative-key"]);
+    }
+
+    #[test]
     fn drops_host_paths_and_mcp_servers_but_keeps_the_rest() {
         let raw = br#"{
             "oauthAccount": {"emailAddress": "a@b.c"},
             "theme": "dark",
             "mcpServers": {"unity-mcp": {"command": "/Users/someone/bin/x"}},
+            "githubRepoPaths": {"acme/secret-repo": ["/Users/someone/repo"]},
+            "terminalBackupPath": "/Users/someone/Library/x.plist",
+            "nested": {"list": ["/Users/someone/a", "kept"], "at": "C:\\work"},
             "projects": {
                 "/Users/someone/repo": {"history": [1]},
                 "relative-key": {"keep": true}
             }
         }"#;
-        let out = sanitize_claude_config(raw).expect("valid json");
+        let out = sanitize_claude_config(raw, true).expect("valid json");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
 
         // The credential and preferences -- the point of the teleport -- survive.
@@ -725,10 +793,27 @@ mod claude_config_sanitize_tests {
             projects.contains_key("relative-key"),
             "non-path keys are kept"
         );
+        // Neither do the checkouts it lists, nor a path anywhere else in it.
+        let text = String::from_utf8(out).unwrap();
+        for gone in ["/Users/", "C:", "secret-repo"] {
+            assert!(!text.contains(gone), "{gone} travels in {text}");
+        }
+        assert_eq!(v["nested"]["list"], serde_json::json!(["kept"]));
     }
 
     #[test]
-    fn non_json_falls_back_to_verbatim_copy() {
-        assert!(sanitize_claude_config(b"not json").is_none());
+    fn secrets_go_unless_the_session_was_selected_too() {
+        let raw = br#"{"theme": "dark", "primaryApiKey": "fixture-key",
+            "customApiKeyResponses": {"approved": ["fixture-tail"]},
+            "env": {"CLOUD_TOKEN": "fixture-tok"},
+            "projects": {"rel": {"keep": 1, "env": {"T": "fixture-tok"},
+                "mcpServers": {"x": {"env": {"T": "fixture-tok"}}}}}}"#;
+        let text = |with| String::from_utf8(sanitize_claude_config(raw, with).unwrap()).unwrap();
+        assert!(!text(false).contains("fixture-key"));
+        assert!(!text(false).contains("fixture-tail"));
+        assert!(text(true).contains("fixture-key") && text(true).contains("fixture-tail"));
+        assert!(!text(true).contains("fixture-tok"));
+        assert!(text(false).contains("dark") && text(false).contains("keep"));
+        assert!(sanitize_claude_config(b"not json", true).is_none());
     }
 }

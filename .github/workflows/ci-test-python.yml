@@ -59,22 +59,30 @@ jobs:
     if: ${{ !failure() && !cancelled() && (!startsWith(github.head_ref, 'release-please--branches--')) && needs.quick.outputs.skip != 'true' }}
     name: Test ${{ matrix.package }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false # Test all packages even if one fails
       matrix:
         package:
           - core
-          - agent
           - som
           - cua-e2b
+          - bench-ui
+          - cua-sandbox-apps
+        include:
+          # The one test in this file opens a real window; the runner has no display.
+          - package: bench-ui
+            pytest-args: --ignore=tests/test_port_detection.py
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -104,7 +112,7 @@ jobs:
         run: |
           cd libs/python/${{ matrix.package }}
           if [ -d tests ]; then
-            python -m pytest tests/ -v --tb=short --cov --cov-report=term --cov-report=xml \
+            python -m pytest tests/ -v --tb=short ${{ matrix.pytest-args }} --cov --cov-report=term --cov-report=xml \
               --durations=25 --durations-min=1.0 --junitxml="$RUNNER_TEMP/pytest-${{ matrix.package }}.xml"
           else
             echo "No tests directory found, skipping tests"
@@ -139,7 +147,9 @@ jobs:
       CARGO_BUILD_JOBS: "4"
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/linux-rust-prep
 
@@ -147,7 +157,9 @@ jobs:
         uses: ./.github/actions/setup-protoc
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
 
       - uses: ./.github/actions/rust-cache
         with:
@@ -193,15 +205,17 @@ jobs:
   summary:
     name: Test Summary
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: [quick, test, cua-sandbox]
     if: ${{ !cancelled() && needs.quick.outputs.skip != 'true' }}
 
     steps:
       - name: Check test results
+        env:
+          LANES: ${{ toJSON(needs) }}
         run: |
-          if [ "${{ needs.test.result }}" == "failure" ] || [ "${{ needs.cua-sandbox.result }}" == "failure" ]; then
-            echo "❌ Some tests failed. Please check the logs above."
-            exit 1
-          else
-            echo "✅ All tests passed!"
-          fi
+          # A cancelled or timed-out lane is not a pass, and neither is a failed
+          # `quick`, which skips the tests.
+          bad=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key)=\(.value.result)"' <<< "$LANES")
+          if [[ -n "$bad" ]]; then echo "::error::lanes not green: $bad"; exit 1; fi
+          echo "All applicable tests passed."

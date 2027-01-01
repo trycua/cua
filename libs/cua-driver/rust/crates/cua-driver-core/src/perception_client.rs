@@ -3,7 +3,7 @@
 
 //! Bounded, single-use IPC client for the optional perception worker.
 
-pub mod containment;
+pub(crate) mod containment;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,14 +13,13 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 
 use cua_driver_contract::{VisualParseError, VisualParseErrorCode};
 
-#[cfg(test)]
-use containment::ContainmentLimits;
-use containment::{ContainedChild, WorkerExit, WorkerStdin, WorkerStdout};
+use containment::{ContainedChild, ContainmentLimits, WorkerExit};
 
 const PROTOCOL_VERSION: &str = "cua-perception/1";
 // A default-registry capture expands to four base64 bytes per three PNG bytes.
@@ -53,7 +52,6 @@ pub struct PerceptionWorkerConfig {
     pub warm_worker: Option<WarmWorkerPolicy>,
     pub expected_extension_identity: Option<ExpectedExtensionIdentity>,
     installed: bool,
-    windows_acl_lease_path: Option<PathBuf>,
     #[cfg(test)]
     containment: ContainmentLimits,
 }
@@ -68,7 +66,6 @@ impl PerceptionWorkerConfig {
             warm_worker: None,
             expected_extension_identity: None,
             installed: false,
-            windows_acl_lease_path: None,
             #[cfg(test)]
             containment: ContainmentLimits::default(),
         }
@@ -76,12 +73,6 @@ impl PerceptionWorkerConfig {
 
     pub fn with_bounded_reuse(mut self, policy: WarmWorkerPolicy) -> Self {
         self.warm_worker = Some(policy);
-        self
-    }
-
-    /// Coordinate Windows worker ACL grants with extension lifecycle changes.
-    pub fn with_windows_acl_lease_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.windows_acl_lease_path = Some(path.into());
         self
     }
 
@@ -124,27 +115,15 @@ impl PerceptionWorkerConfig {
         config
     }
 
-    fn containment_limits(&self) -> containment::ContainmentLimits {
+    fn containment_limits(&self) -> ContainmentLimits {
         #[cfg(test)]
-        {
-            let mut limits = self.containment.clone();
-            limits.windows_acl_lease_path = self.windows_acl_lease_path.clone();
-            limits
-        }
+        return self.containment.clone();
         #[cfg(not(test))]
-        {
-            containment::ContainmentLimits {
-                windows_acl_lease_path: self.windows_acl_lease_path.clone(),
-                ..containment::ContainmentLimits::default()
-            }
-        }
+        ContainmentLimits::default()
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn with_test_containment(
-        mut self,
-        containment: containment::ContainmentLimits,
-    ) -> Self {
+    pub(crate) fn with_test_containment(mut self, containment: ContainmentLimits) -> Self {
         self.containment = containment;
         self
     }
@@ -276,7 +255,6 @@ impl PerceptionClient {
                 None,
             ));
         }
-        config.containment_limits().validate()?;
         Ok(Self {
             config: Some(Arc::new(config)),
             state: Arc::new(PerceptionState::default()),
@@ -285,11 +263,6 @@ impl PerceptionClient {
 
     pub fn is_available(&self) -> bool {
         self.config.is_some()
-    }
-
-    /// The verified worker configuration, when an extension is installed.
-    pub fn worker_config(&self) -> Option<&PerceptionWorkerConfig> {
-        self.config.as_deref()
     }
 
     /// Cancel any in-flight request and synchronously drop an idle worker.
@@ -312,7 +285,11 @@ impl PerceptionClient {
                 VisualParseErrorCode::NotInstalled,
                 "the optional cua-perception extension is not installed",
                 false,
-                None,
+                Some(
+                    "Do not call parse_visual_regions again until it is installed. Read \
+                     controls from get_window_state elements or inspect the screenshot instead."
+                        .to_owned(),
+                ),
             )
         })?;
         if cancellation.is_cancelled() {
@@ -364,8 +341,8 @@ impl PerceptionClient {
         let result = worker
             .parse(config, capture_id, width, height, png_bytes)
             .await?;
-        // Dropping the writer closes the pipe on every platform, which is what
-        // the worker observes as end of file; a named-pipe shutdown would not.
+        // Dropping the writer closes the pipe, which the worker observes as end
+        // of file.
         worker.stdin.take();
         match worker.contained.wait().await.map_err(map_crash_error)? {
             WorkerExit::Success => Ok(result),
@@ -466,17 +443,11 @@ pub trait PerceptionClientResolver: Send + Sync + 'static {
     /// and must not hash payloads.
     fn fingerprint(&self) -> String;
 
-    /// Fully verify the installed extension and build its client. A missing or
+    /// Validate the installed bundle and build its client. A missing or
     /// unusable installation yields [`PerceptionClient::unavailable`], which is
-    /// kept until the fingerprint changes. [`ResolutionDeferred`] means the
-    /// state could not be read right now and the next request resolves again.
-    fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred>;
+    /// kept until the fingerprint changes.
+    fn resolve(&self) -> PerceptionClient;
 }
-
-/// The installation could not be inspected now, for example because another
-/// command holds the extension lock without changing the fingerprint.
-#[derive(Debug)]
-pub struct ResolutionDeferred;
 
 /// The perception client a registered `parse_visual_regions` tool uses.
 ///
@@ -613,9 +584,7 @@ impl LivePerceptionClient {
         }
         // The fingerprint is sampled before verification, so a change racing
         // with resolution is observed again by the next request.
-        let Ok(client) = self.resolver.resolve() else {
-            return PerceptionClient::unavailable();
-        };
+        let client = self.resolver.resolve();
         let mut state = self.lock_state();
         if let Some((_, replaced)) = state.current.replace((fingerprint, client.clone())) {
             replaced.state.drop_idle_worker();
@@ -629,9 +598,9 @@ impl LivePerceptionClient {
 struct WarmWorker {
     contained: ContainedChild,
     /// Taken to close the request pipe when the worker should observe end of
-    /// file, which is the only way a named-pipe parent end signals it.
-    stdin: Option<WorkerStdin>,
-    stdout: WorkerStdout,
+    /// file.
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
     _working_directory: tempfile::TempDir,
     last_used: Instant,
     idle_generation: u64,
@@ -650,14 +619,12 @@ impl WarmWorker {
                     Some(cause.to_string()),
                 )
             })?;
-        let limits = config.containment_limits();
         let mut contained = containment::spawn(
             &config.executable,
             &config.args,
             working_directory.path(),
-            &limits,
-        )
-        .await?;
+            &config.containment_limits(),
+        )?;
         let mut stdin = contained.take_stdin().ok_or_else(|| {
             error(
                 VisualParseErrorCode::WorkerLaunchFailed,
@@ -1178,13 +1145,38 @@ fn fixture_python_config_from(
     ];
     #[cfg(not(target_os = "macos"))]
     let candidates = ["/usr/bin/python3", "/usr/local/bin/python3"];
+    // The selected Command Line Tools can live outside /Library. Execute
+    // the interpreter directly because the system shim needs xcrun.
+    #[cfg(target_os = "macos")]
+    let selected = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .filter(|p| p.is_absolute() && p.join("usr/bin/python3").is_file());
+    #[cfg(target_os = "macos")]
+    let mut candidates = selected
+        .iter()
+        .map(|root| root.join("usr/bin/python3"))
+        .chain(candidates.into_iter().map(PathBuf::from));
+    #[cfg(not(target_os = "macos"))]
+    let mut candidates = candidates.into_iter().map(PathBuf::from);
     let interpreter = candidates
-        .into_iter()
-        .map(PathBuf::from)
         .find(|candidate| validate_fixture_path(candidate, true).is_ok())
         .ok_or_else(|| "no trusted fixture python interpreter is installed".to_owned())?;
     let resolved_interpreter = validate_fixture_path(&interpreter, true)?;
     let readable_roots = host_python_readable_roots();
+    #[cfg(target_os = "macos")]
+    let readable_roots = readable_roots
+        .into_iter()
+        .chain(
+            selected
+                .iter()
+                .map(|root| root.join("Library/Frameworks/Python3.framework"))
+                .filter(|p| p.is_dir()),
+        )
+        .collect();
     #[cfg(target_os = "macos")]
     let executable_paths = {
         let mut paths: Vec<_> = macos_fixture_executable_candidates(&interpreter)
@@ -1207,7 +1199,7 @@ fn fixture_python_config_from(
 
 #[cfg(all(test, unix, target_os = "macos"))]
 fn macos_fixture_executable_candidates(interpreter: &std::path::Path) -> Vec<PathBuf> {
-    vec![
+    let mut paths=vec![
         interpreter.to_path_buf(),
         PathBuf::from("/usr/bin/env"),
         PathBuf::from("/usr/bin/python3"),
@@ -1220,7 +1212,14 @@ fn macos_fixture_executable_candidates(interpreter: &std::path::Path) -> Vec<Pat
         PathBuf::from("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9"),
         PathBuf::from("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Python3"),
         PathBuf::from("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"),
-    ]
+    ];
+    if let Some(root) = interpreter.ancestors().nth(3) {
+        let framework = root.join("Library/Frameworks/Python3.framework/Versions/Current");
+        for name in ["Python3", "Resources/Python.app/Contents/MacOS/Python"] {
+            paths.push(framework.join(name));
+        }
+    }
+    paths
 }
 
 #[cfg(all(test, unix))]
@@ -1366,7 +1365,6 @@ else:
             warm_worker: None,
             expected_extension_identity: None,
             installed: false,
-            windows_acl_lease_path: None,
         })
         .unwrap()
     }
@@ -1388,7 +1386,6 @@ else:
             warm_worker: Some(policy),
             expected_extension_identity: None,
             installed: false,
-            windows_acl_lease_path: None,
         })
         .unwrap()
     }
@@ -1922,7 +1919,6 @@ write_frame({'protocol':'cua-perception/1','request_id':request['request_id'],'s
             warm_worker: None,
             expected_extension_identity: None,
             installed: false,
-            windows_acl_lease_path: None,
         })
         .unwrap();
         let failure = client
@@ -1970,8 +1966,7 @@ write_frame({'protocol':'cua-perception/1','request_id':request['request_id'],'s
             "/opt/cua/worker",
             "cua-perception",
             "0.1.0",
-        )
-        .with_windows_acl_lease_path("/opt/cua/.locks/cua-perception.runtime-acl.lock");
+        );
         assert_eq!(
             config.args,
             [
@@ -1982,12 +1977,6 @@ write_frame({'protocol':'cua-perception/1','request_id':request['request_id'],'s
             ]
         );
         let expected = config.expected_extension_identity.as_ref();
-        assert_eq!(
-            config.containment_limits().windows_acl_lease_path,
-            Some(PathBuf::from(
-                "/opt/cua/.locks/cua-perception.runtime-acl.lock"
-            ))
-        );
         assert!(verify_expected_extension_identity(
             &json!({
                 "identity": {
@@ -2030,7 +2019,6 @@ write_frame({'protocol':'cua-perception/1','request_id':request['request_id'],'s
                 version: "0.1.0".into(),
             }),
             installed: true,
-            windows_acl_lease_path: None,
         })
         .unwrap();
         let failure = client
@@ -2076,8 +2064,8 @@ write_frame({'protocol':'cua-perception/1','request_id':request['request_id'],'s
             self.0.lock().unwrap().0.clone()
         }
 
-        fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred> {
-            Ok(self.0.lock().unwrap().1.clone())
+        fn resolve(&self) -> PerceptionClient {
+            self.0.lock().unwrap().1.clone()
         }
     }
 
@@ -2351,93 +2339,5 @@ write_frame({'protocol':'cua-perception/1','request_id':request['request_id'],'s
             .as_u64()
             .unwrap();
         assert_ne!(original_pid, replacement_pid);
-    }
-
-    /// A stand-in for an installed extension's health or self-test hook. A
-    /// shipped hook is the extension's own native binary, so as with the worker
-    /// fixtures the interpreter is opted into the sandbox explicitly rather
-    /// than by widening the boundary for everyone.
-    fn fixture_hook(mode: &str) -> (tempfile::TempDir, PathBuf, Vec<String>) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("fixture-hook.py");
-        let script = r#"#!/usr/bin/env python3
-import sys, time
-
-mode = sys.argv[1]
-if mode == 'chatty':
-    sys.stdout.buffer.write(b'x' * (4 * 1024 * 1024))
-    sys.stdout.buffer.flush()
-elif mode == 'hang':
-    time.sleep(120)
-elif mode == 'fail':
-    sys.exit(7)
-sys.exit(0)
-"#;
-        std::fs::write(&path, with_fixture_interpreter(script)).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        (directory, path, vec![mode.to_owned()])
-    }
-
-    async fn run_fixture_hook(mode: &str, timeout: Duration) -> containment::HookOutcome {
-        let (_directory, hook, args) = fixture_hook(mode);
-        containment::run_contained_hook(&hook, &args, &fixture_limits(&args), timeout)
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_contained_hook_reports_how_it_exited() {
-        assert_eq!(
-            run_fixture_hook("ok", Duration::from_secs(30)).await,
-            containment::HookOutcome::Succeeded
-        );
-        assert!(matches!(
-            run_fixture_hook("fail", Duration::from_secs(30)).await,
-            containment::HookOutcome::Failed(_)
-        ));
-    }
-
-    /// A hook that never exits is killed at its deadline rather than holding
-    /// the install or status command open.
-    #[tokio::test]
-    async fn a_contained_hook_that_outlives_its_deadline_is_killed() {
-        let started = Instant::now();
-        assert_eq!(
-            run_fixture_hook("hang", Duration::from_millis(500)).await,
-            containment::HookOutcome::TimedOut
-        );
-        assert!(started.elapsed() < Duration::from_secs(30));
-    }
-
-    /// The hook's output is discarded as it arrives, so a hook that fills its
-    /// pipe still finishes instead of blocking until its deadline.
-    #[tokio::test]
-    async fn a_contained_hook_that_floods_its_output_still_finishes() {
-        assert_eq!(
-            run_fixture_hook("chatty", Duration::from_secs(30)).await,
-            containment::HookOutcome::Succeeded
-        );
-    }
-
-    /// A hook gets no more authority than a parse: the same boundary refuses a
-    /// launch it cannot fully contain.
-    #[tokio::test]
-    async fn a_contained_hook_refuses_a_missing_entrypoint() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("absent-hook");
-        let failure = containment::run_contained_hook(
-            &missing,
-            &[],
-            &ContainmentLimits::default(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            failure.code,
-            VisualParseErrorCode::WorkerLaunchFailed | VisualParseErrorCode::UnsupportedPlatform
-        ));
     }
 }

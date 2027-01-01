@@ -7,8 +7,8 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 /**
- * Android: the Rust core is not linked yet (build it with cargo-ndk, see
- * docs/DESIGN.md "Android"). Until then `available` is false and the app
+ * Android: the Rust core is not linked yet (build it with cargo-ndk).
+ * Until then `available` is false and the app
  * says so; nothing here pretends to answer.
  */
 class CuaCoreModule : Module() {

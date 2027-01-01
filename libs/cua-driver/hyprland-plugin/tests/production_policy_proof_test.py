@@ -27,7 +27,7 @@ REFUSALS = {
     ('managed_deny', 'calc'): {'code': 'permission_denied',
                                'message': "Permission denied: managed policy: tool 'type_text' is explicitly denied"},
     ('managed_deny', 'inkscape'): {'code': 'permission_denied',
-                                   'message': "Permission denied: managed policy: tool 'hotkey' is explicitly denied"},
+                                   'message': "Permission denied: managed policy: tool 'press_key' is explicitly denied"},
     **{(case, app): OUTSIDE_MANIFEST for case in ('resource_wrong_pid', 'resource_wrong_window')
        for app in ('calc', 'inkscape')},
 }
@@ -133,14 +133,14 @@ class PolicyTests(unittest.TestCase):
                             self.assertIsNone(managed)
                             continue
                         # Literal reviewed documents; the evidence fixture above builds its own copy.
-                        tools = ['get_window_state', 'type_text', 'press_key', 'hotkey']
+                        tools = ['get_window_state', 'type_text', 'press_key']
                         window = {'pid': 21 if case == 'resource_wrong_pid' else 20,
                                   'window_id': 201 if case == 'resource_wrong_window' else 200}
                         self.assertEqual(manifest, {'version': 3, 'expires_after': '5m', 'idle_timeout': '2m',
                                                     'allow': {'tools': tools},
                                                     'resources': {'desktop': {'windows': [window]}}})
                         if case == 'managed_deny':
-                            denied = 'type_text' if app == 'calc' else 'hotkey'
+                            denied = 'type_text' if app == 'calc' else 'press_key'
                             self.assertEqual(managed, {'allow': {'tools': tools}, 'deny': {'tools': [denied]}})
                         else:
                             self.assertEqual(managed, {'allow': {'tools': tools}} if case == 'managed_allow' else None)
@@ -414,7 +414,7 @@ class OrchestrationTests(unittest.TestCase):
                 for kind, pressed in [('agent_admitted', 0), ('keyboard_key', 1),
                                       ('keyboard_key', 0), ('agent_action_end', 0)]:
                     events.append([len(events) + 1, len(events), kind, 100, 100, 1, pressed])
-                if tool == 'hotkey' and arguments['keys'] == ['ctrl', 's']:
+                if tool == 'press_key' and arguments.get('modifiers') == ['ctrl'] and arguments['key'] == 's':
                     before = document.read_bytes()
                     document.write_bytes(changed_ods(before) if app == 'calc' else
                                          before.replace(b'x="40"', b'x="42"'))
@@ -454,7 +454,7 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(observed['observer'],
                              [default, bounded] if case == 'managed_deny' else [])
             for index, (name, tool) in enumerate(calls):
-                if tool not in ('type_text', 'press_key', 'hotkey'):
+                if tool not in ('type_text', 'press_key'):
                     continue
                 observer = 'observer' if name == 'denied' else name
                 self.assertEqual(calls[index - 1], (observer, 'get_window_state'))
@@ -464,14 +464,14 @@ class OrchestrationTests(unittest.TestCase):
     def test_inkscape_missing_grounding_stops_before_dispatch_without_retry(self):
         # Missing selection before Right is owned by the next test.
         for missing, expected_actions in ((('observer', 'select'), []),
-                (('control', 'select'), [('denied', 'hotkey')])):
+                (('control', 'select'), [('denied', 'press_key')])):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
                 status, report, calls, clients = self.exercise(
                     Path(temporary), app='inkscape', missing_grounding=missing)
             self.assertEqual(status, 1)
             self.assertEqual(report['error']['type'], 'GroundingUnavailable')
             self.assertEqual([(name, tool) for name, tool in calls
-                              if tool in ('type_text', 'press_key', 'hotkey')], expected_actions)
+                              if tool in ('type_text', 'press_key')], expected_actions)
             self.assertNotIn('response', report['actions'][-1])
 
     def test_inkscape_missing_selection_status_refuses_before_right_without_retry(self):
@@ -484,7 +484,7 @@ class OrchestrationTests(unittest.TestCase):
             'type': 'GroundingUnavailable',
             'message': 'cannot prove the single rectangle is selected before Right'})
         self.assertEqual([(name, tool) for name, tool in calls
-                          if tool in ('type_text', 'press_key', 'hotkey')], [('control', 'hotkey')])
+                          if tool in ('type_text', 'press_key')], [('control', 'press_key')])
         default = {**report['plan']['target'], 'session': 'policy-proof'}
         control = next(client for client in clients if client.name == 'control')
         self.assertEqual(control.snapshots,
@@ -504,11 +504,11 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual([client.name for client in clients], ['observer', 'denied', 'control'])
         self.assertTrue(all(client.profile['mode'] == 'unrestricted' for client in clients))
         actions = [(name, tool) for name, tool in calls
-                   if tool in ('type_text', 'press_key', 'hotkey')]
+                   if tool in ('type_text', 'press_key')]
         self.assertEqual(actions, [('denied', 'type_text'), ('control', 'type_text'),
-                                   ('control', 'press_key'), ('control', 'hotkey')])
+                                   ('control', 'press_key'), ('control', 'press_key')])
         for index, (name, tool) in enumerate(calls):
-            if tool not in ('type_text', 'press_key', 'hotkey'):
+            if tool not in ('type_text', 'press_key'):
                 continue
             observer = 'observer' if name == 'denied' else name
             self.assertEqual(calls[index - 1], (observer, 'get_window_state'))
@@ -533,7 +533,7 @@ class OrchestrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             status, report, calls, clients = self.exercise(Path(temporary), 'foreground_target')
         self.assertEqual(status, 1)
-        self.assertFalse(any(tool in ('type_text', 'press_key', 'hotkey') for _, tool in calls))
+        self.assertFalse(any(tool in ('type_text', 'press_key') for _, tool in calls))
         self.assertIn('target is the primary client', report['error']['message'])
 
 

@@ -83,6 +83,8 @@ serde_json.workspace = true
 base64.workspace = true
 rand.workspace = true
 sha2.workspace = true
+# Constant-time token comparison (`cua skills record` and `cua trajectory view`).
+subtle = "2"
 # Sign-in and the credential store shared with the SDK, daemon and apps.
 cua-auth.workspace = true
 # `cua agents ...` and the onboarding after `cua auth login`.

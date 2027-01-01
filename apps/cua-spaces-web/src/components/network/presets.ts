@@ -159,3 +159,59 @@ export function validEntry(entry: string): boolean {
   const e = entry.trim();
   return /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/i.test(e) || /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(e);
 }
+
+/** A port a service can listen on. */
+export const validPort = (s: string) => /^\d+$/.test(s.trim()) && Number(s) > 0 && Number(s) < 65536;
+
+/** An entry Custom's `list` takes: what is always blocked can't be allowed. */
+export const canAddEntry = (entry: string, list: "allow" | "deny") => validEntry(entry) && !(list === "allow" && alwaysBlocked(entry));
+
+/** `n` with this port open too. */
+export function withPort(n: SpaceNetwork, port: string): SpaceNetwork {
+  const ports = n.localhostPorts ?? [];
+  const p = Number(port);
+  return ports.includes(p) ? n : { ...n, localhostPorts: [...ports, p] };
+}
+
+/** `n` with this entry at the end of one of Custom's lists. */
+export function withEntry(n: SpaceNetwork, entry: string, list: "allow" | "deny"): SpaceNetwork {
+  const e = entry.trim().toLowerCase();
+  return { ...n, [list]: [...n[list].filter((x) => x !== e), e] };
+}
+
+/** What the sheet's text fields hold, not in the network yet. */
+export interface SheetFields {
+  port: string;
+  entry: string;
+  /** The list `entry` goes to. */
+  list: "allow" | "deny";
+  /** The exit is the proxy whose address is in `proxy`. */
+  useProxy: boolean;
+  proxy: string;
+}
+
+/** The proxy field holds an address to save: a whole one, or the one the host already has (it may take forms `validProxy` doesn't). */
+export const proxyReady = (n: SpaceNetwork, proxy: string) => validProxy(proxy) || (proxy !== "" && proxy === n.via);
+
+/**
+ * The network Save sends: `n` with what is still in the fields on show. Null
+ * when one of them can't be used: an empty port list means every port and no
+ * exit means the Space's own network, so leaving it out would open more than
+ * the sheet shows.
+ */
+export function networkToSave(n: SpaceNetwork, f: SheetFields): SpaceNetwork | null {
+  let out = n;
+  if (extrasOf(n.preset).localhost && f.port.trim()) {
+    if (!validPort(f.port)) return null;
+    out = withPort(out, f.port);
+  }
+  if (n.preset === "custom" && f.entry.trim()) {
+    if (!canAddEntry(f.entry, f.list)) return null;
+    out = withEntry(out, f.entry, f.list);
+  }
+  if (n.preset !== "none" && f.useProxy) {
+    if (!proxyReady(n, f.proxy)) return null;
+    out = { ...out, via: f.proxy.trim() };
+  }
+  return out;
+}

@@ -6,11 +6,15 @@ import Foundation
 enum LayerDownloadError: Error, LocalizedError {
     case badStatus(Int)
     case noResponse
+    /// `actual` is what had arrived when the download stopped.
+    case sizeMismatch(expected: Int64, actual: Int64)
 
     var errorDescription: String? {
         switch self {
         case .badStatus(let code): return "Layer download failed with HTTP status \(code)"
         case .noResponse: return "Layer download returned no HTTP response"
+        case .sizeMismatch(let expected, let actual):
+            return "Layer download has \(actual) bytes instead of \(expected)"
         }
     }
 }
@@ -25,14 +29,19 @@ enum LayerDownloadError: Error, LocalizedError {
 /// task, which stops the transfer and removes URLSession's temp file.
 enum LayerDownload {
     /// Downloads `request` to `destination` and returns the number of bytes written.
+    /// With an `expectedSize`, a body of any other size is an error, and one that
+    /// is larger is cut off as soon as it exceeds it.
+    /// `onBytes` gets the bytes written so far and the expected total (-1 if unknown).
     static func run(
         request: URLRequest,
         configuration: URLSessionConfiguration,
         to destination: URL,
-        onBytes: @escaping @Sendable (Int64) -> Void
+        expectedSize: Int64? = nil,
+        onBytes: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws -> Int64 {
         try Task.checkCancellation()
-        let delegate = Delegate(destination: destination, onBytes: onBytes)
+        let delegate = Delegate(
+            destination: destination, expectedSize: expectedSize, onBytes: onBytes)
         let session = URLSession(
             configuration: configuration, delegate: delegate, delegateQueue: nil)
         // The session keeps its delegate alive until it is invalidated.
@@ -50,15 +59,20 @@ enum LayerDownload {
 
     private final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         private let destination: URL
-        private let onBytes: @Sendable (Int64) -> Void
+        private let expectedSize: Int64?
+        private let onBytes: @Sendable (Int64, Int64) -> Void
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Int64, Error>?
-        private var moveError: Error?
+        private var bodyError: Error?
         private var moved = false
         private var bytesWritten: Int64 = 0
 
-        init(destination: URL, onBytes: @escaping @Sendable (Int64) -> Void) {
+        init(
+            destination: URL, expectedSize: Int64?,
+            onBytes: @escaping @Sendable (Int64, Int64) -> Void
+        ) {
             self.destination = destination
+            self.expectedSize = expectedSize
             self.onBytes = onBytes
         }
 
@@ -72,14 +86,40 @@ enum LayerDownload {
         }
 
         func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(
+                CredentialRedirectGuard.redirected(
+                    request, from: response.url, originalURL: task.originalRequest?.url))
+        }
+
+        func urlSession(
             _ session: URLSession, downloadTask: URLSessionDownloadTask,
             didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
             totalBytesExpectedToWrite: Int64
         ) {
-            // Only a successful response carries blob bytes.
-            guard statusCode(of: downloadTask) == 200 else { return }
+            // Only a successful response carries blob bytes; the body of any other
+            // is not wanted, however long it is.
+            guard statusCode(of: downloadTask) == 200 else {
+                lock.withLock {
+                    bodyError = statusCode(of: downloadTask).map(LayerDownloadError.badStatus)
+                        ?? .noResponse
+                }
+                downloadTask.cancel()
+                return
+            }
+            if let expectedSize, totalBytesWritten > expectedSize {
+                lock.withLock {
+                    bodyError = LayerDownloadError.sizeMismatch(
+                        expected: expectedSize, actual: totalBytesWritten)
+                }
+                downloadTask.cancel()
+                return
+            }
             lock.withLock { self.bytesWritten = totalBytesWritten }
-            onBytes(totalBytesWritten)
+            onBytes(totalBytesWritten, totalBytesExpectedToWrite)
         }
 
         func urlSession(
@@ -89,6 +129,13 @@ enum LayerDownload {
             guard statusCode(of: downloadTask) == 200 else { return }
             let fm = FileManager.default
             do {
+                if let expectedSize {
+                    let actual = try fm.attributesOfItem(atPath: location.path)[.size] as? NSNumber
+                    guard actual?.int64Value == expectedSize else {
+                        throw LayerDownloadError.sizeMismatch(
+                            expected: expectedSize, actual: actual?.int64Value ?? 0)
+                    }
+                }
                 if fm.fileExists(atPath: destination.path) {
                     try fm.removeItem(at: destination)
                 }
@@ -101,26 +148,31 @@ enum LayerDownload {
                     if let size { bytesWritten = size }
                 }
             } catch {
-                lock.withLock { moveError = error }
+                lock.withLock { bodyError = error }
             }
         }
 
         func urlSession(
             _ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?
         ) {
-            let (continuation, moveError, moved, written) = lock.withLock {
+            let (continuation, bodyError, moved, written) = lock.withLock {
                 let c = self.continuation
                 self.continuation = nil
-                return (c, self.moveError, self.moved, self.bytesWritten)
+                return (c, self.bodyError, self.moved, self.bytesWritten)
             }
             guard let continuation else { return }
+            if let bodyError {
+                continuation.resume(throwing: bodyError)
+                return
+            }
             if let error {
                 if (error as NSError).domain == NSURLErrorDomain
                     && (error as NSError).code == NSURLErrorCancelled
                 {
                     continuation.resume(throwing: CancellationError())
                 } else {
-                    continuation.resume(throwing: error)
+                    // A redirect may have led to a presigned URL.
+                    continuation.resume(throwing: RegistryURL.redacted(error))
                 }
                 return
             }
@@ -132,9 +184,7 @@ enum LayerDownload {
                 continuation.resume(throwing: LayerDownloadError.badStatus(status))
                 return
             }
-            if let moveError {
-                continuation.resume(throwing: moveError)
-            } else if !moved {
+            if !moved {
                 continuation.resume(throwing: LayerDownloadError.noResponse)
             } else {
                 continuation.resume(returning: written)

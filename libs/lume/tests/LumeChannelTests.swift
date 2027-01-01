@@ -22,8 +22,12 @@ struct LumeChannelTests {
         #expect(c.lumeAPI == "http://127.0.0.1:7777")
         #expect(c.lumeDir(userHome: fakeHome).path == "/Users/dev/.lume")
         #expect(c.lumeDaemonLabel == "com.trycua.lume_daemon")
-        #expect(c.lumeDaemonLogPath(environment: [:]) == "/tmp/lume_daemon.log")
-        #expect(c.lumeDaemonErrorLogPath(environment: [:]) == "/tmp/lume_daemon.error.log")
+        #expect(
+                c.lumeDaemonLogPath(environment: [:], userHome: fakeHome)
+                    == fakeHome.path + "/Library/Logs/lume/lume_daemon.log")
+        #expect(
+                c.lumeDaemonErrorLogPath(environment: [:], userHome: fakeHome)
+                    == fakeHome.path + "/Library/Logs/lume/lume_daemon.error.log")
         #expect(c.lumeLogDir(userHome: fakeHome).path == "/Users/dev/Library/Logs/lume")
         #expect(c.supportsSelfUpdate)
     }
@@ -36,17 +40,14 @@ struct LumeChannelTests {
         #expect(c.lumeAPI == "http://127.0.0.1:7787")
         #expect(c.lumeDir(userHome: fakeHome).path == "/Users/dev/.lume-local")
         #expect(c.lumeDaemonLabel == "com.trycua.lume_daemon.local")
-        #expect(c.lumeDaemonLogPath(environment: [:]) == "/tmp/lume_daemon.local.log")
-        #expect(c.lumeDaemonErrorLogPath(environment: [:]) == "/tmp/lume_daemon.local.error.log")
+        #expect(
+            c.lumeDaemonLogPath(environment: [:], userHome: fakeHome)
+                == fakeHome.path + "/Library/Logs/lume-local/lume_daemon.local.log")
+        #expect(
+            c.lumeDaemonErrorLogPath(environment: [:], userHome: fakeHome)
+                == fakeHome.path + "/Library/Logs/lume-local/lume_daemon.local.error.log")
         #expect(c.lumeLogDir(userHome: fakeHome).path == "/Users/dev/Library/Logs/lume-local")
         #expect(!c.supportsSelfUpdate)
-    }
-
-    @Test("The API URL names the port")
-    func apiNamesItsPort() {
-        for c in LumeChannel.allCases {
-            #expect(c.lumeAPI == "http://127.0.0.1:\(c.lumePort)")
-        }
     }
 
     @Test("Stable and Local share no path, label, port or log")
@@ -56,8 +57,8 @@ struct LumeChannelTests {
                 c.lumeBinName,
                 c.lumeDir(userHome: fakeHome).path,
                 c.lumeDaemonLabel,
-                c.lumeDaemonLogPath(environment: [:]),
-                c.lumeDaemonErrorLogPath(environment: [:]),
+                c.lumeDaemonLogPath(environment: [:], userHome: fakeHome),
+                c.lumeDaemonErrorLogPath(environment: [:], userHome: fakeHome),
                 c.lumeLogDir(userHome: fakeHome).path,
                 String(c.lumePort),
                 LumeLayout.resolve(channel: c, environment: [:], userHome: fakeHome)
@@ -103,11 +104,6 @@ struct LumeChannelTests {
         #expect(
             LumeChannel.resolve(executablePaths: ["lume-local", "/src/lume/.build/debug/lume"])
                 == .local)
-    }
-
-    @Test("This test process is Stable")
-    func currentProcessIsStable() {
-        #expect(LumeChannel.current == .stable)
     }
 
     // MARK: - Home and VM directory
@@ -270,16 +266,18 @@ struct LumeChannelTests {
         #expect(
             LumeChannel.local.lumeDaemonLogPath(environment: ["LUME_LOCAL_LOG_DIR": "/var/tmp/lume-logs/"])
                 == "/var/tmp/lume-logs/lume_daemon.local.log")
-        // Unset, empty or relative falls back to /tmp.
+        // Unset, empty or relative falls back to ~/Library/Logs/lume-local.
         for value in [nil, "", "relative/logs"] {
             var e: [String: String] = [:]
             if let value { e["LUME_LOCAL_LOG_DIR"] = value }
-            #expect(LumeChannel.local.lumeDaemonLogDir(environment: e) == "/tmp")
+            #expect(
+                LumeChannel.local.lumeDaemonLogDir(environment: e, userHome: fakeHome)
+                    == fakeHome.path + "/Library/Logs/lume-local")
         }
-        // Stable's logs do not move.
-        #expect(LumeChannel.stable.lumeDaemonLogDir(environment: env) == "/tmp")
-        #expect(LumeChannel.stable.lumeDaemonLogPath(environment: env) == "/tmp/lume_daemon.log")
-        #expect(LumeChannel.stable.lumeDaemonErrorLogPath(environment: env) == "/tmp/lume_daemon.error.log")
+        // Stable's logs do not move, and stay out of the shared /tmp.
+        #expect(
+            LumeChannel.stable.lumeDaemonLogDir(environment: env, userHome: fakeHome)
+                == fakeHome.path + "/Library/Logs/lume")
     }
 
     @Test("The logs readers (API and CLI) follow a custom Local log directory")
@@ -307,12 +305,17 @@ struct LumeChannelTests {
         #expect(tail["error"] == nil)
 
         // lume-local logs info|error|all
-        #expect(Logs.readLogFile(path: info) == "one\ntwo\nthree")
-        #expect(Logs.readLogFile(path: error) == "boom")
+        var output = Data()
+        try Logs.write(
+            [.init(name: "Info", path: info), .init(name: "Error", path: error)], lines: nil
+        ) { output.append($0) }
+        #expect(
+            String(decoding: output, as: UTF8.self)
+                == "=== Info Logs ===\none\ntwo\nthree\n\n=== Error Logs ===\nboom\n")
 
-        // Without the variable the same readers look in /tmp, not in the custom directory.
-        let fallback = LumeChannel.local.lumeDaemonLogPath(environment: [:])
-        #expect(fallback == "/tmp/lume_daemon.local.log")
+        // Without the variable the same readers look in ~/Library/Logs/lume-local, not in the custom directory.
+        let fallback = LumeChannel.local.lumeDaemonLogPath(environment: [:], userHome: fakeHome)
+        #expect(fallback == fakeHome.path + "/Library/Logs/lume-local/lume_daemon.local.log")
         #expect(!fallback.hasPrefix(custom.path))
     }
 

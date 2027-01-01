@@ -4571,6 +4571,12 @@
         },
         "pending": {
           "type": "boolean"
+        },
+        "hostsError": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7209,6 +7215,9 @@
             ]
           }
         },
+        "requestsError": {
+          "type": "string"
+        },
         "grants": {
           "type": "array",
           "items": {
@@ -7237,6 +7246,9 @@
               "mode"
             ]
           }
+        },
+        "grantsError": {
+          "type": "string"
         },
         "mount": {
           "anyOf": [
@@ -7625,6 +7637,12 @@
         },
         "pending": {
           "type": "boolean"
+        },
+        "hostsError": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -8863,6 +8881,39 @@
     "agents.disconnect": {
       "type": "object",
       "properties": {
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agents": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "target": {
+                "type": "string"
+              },
+              "item": {
+                "type": "string"
+              },
+              "change": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agents",
+              "target",
+              "item",
+              "change",
+              "detail"
+            ]
+          }
+        },
         "removed_sign_ins": {
           "type": "array",
           "items": {
@@ -10747,6 +10798,17 @@
       "required": [
         "wsUrl",
         "expiresAt"
+      ]
+    },
+    "spaces.pasteClipboard": {
+      "type": "object",
+      "properties": {
+        "sent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sent"
       ]
     },
     "spaces.reach": {
@@ -12692,6 +12754,39 @@
     "agents.disconnect": {
       "type": "object",
       "properties": {
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agents": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "target": {
+                "type": "string"
+              },
+              "item": {
+                "type": "string"
+              },
+              "change": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agents",
+              "target",
+              "item",
+              "change",
+              "detail"
+            ]
+          }
+        },
         "removed_sign_ins": {
           "type": "array",
           "items": {

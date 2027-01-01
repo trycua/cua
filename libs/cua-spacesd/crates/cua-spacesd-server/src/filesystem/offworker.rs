@@ -66,6 +66,74 @@ impl<T: Send + 'static> Drop for OffWorker<T> {
     }
 }
 
+/// Finds blocking filesystem work on an async worker.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    /// Told when the watch of a path is being armed, and what that waits for.
+    type Arming = (PathBuf, oneshot::Sender<()>, mpsc::Receiver<()>);
+    static ARMING: Mutex<Vec<Arming>> = Mutex::new(Vec::new());
+
+    /// Holds the next watch of `path` while it is being armed until a task of
+    /// this runtime has run, which it cannot when arming holds its only
+    /// worker. The task ends once it has.
+    pub(crate) fn runs_while_arming(path: &Path) -> tokio::task::JoinHandle<()> {
+        works_while_arming(path, || ())
+    }
+
+    /// [`runs_while_arming`], for a task that does `work`.
+    pub(crate) fn works_while_arming(
+        path: &Path,
+        work: impl FnOnce() + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let (started, arming) = oneshot::channel();
+        let (ran, wait) = mpsc::channel();
+        ARMING
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), started, wait));
+        tokio::spawn(async move {
+            arming.await.expect("the watch is armed");
+            work();
+            ran.send(()).expect("the watch is still being armed");
+        })
+    }
+
+    /// Called by what arms a watch of `path`, or starts a process in it.
+    pub(crate) fn arming(path: &Path) {
+        let held = {
+            let mut arming = ARMING.lock().unwrap();
+            let at = arming.iter().position(|(held, ..)| held == path);
+            at.map(|at| arming.swap_remove(at))
+        };
+        if let Some((_, started, wait)) = held {
+            let _ = started.send(());
+            wait.recv_timeout(Duration::from_secs(10))
+                .expect("no other task ran while the watch was armed");
+        }
+    }
+
+    std::thread_local! {
+        static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Marks this thread as an async worker (a `#[tokio::test]` body and the
+    /// tasks it spawns share one).
+    pub(crate) fn this_is_a_worker() {
+        WORKER.set(true);
+    }
+
+    /// Called by what blocks on the filesystem.
+    pub(crate) fn blocks() {
+        assert!(!WORKER.get(), "filesystem work on an async worker");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

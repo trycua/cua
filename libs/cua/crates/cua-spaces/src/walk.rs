@@ -13,6 +13,10 @@
 //! - `.git/` is always skipped when ignore files are honored; symlinks are
 //!   never followed or sent. Git's global excludes and `.git/info/exclude`
 //!   are not consulted.
+//! - Only folders and regular files are sent: reading a named pipe waits for
+//!   a writer that may never come, and a socket or a device has no contents.
+//! - An ignore file that can't be read stops the walk: what it would have
+//!   left out is never sent.
 
 use crate::error::{Error, Result};
 use ignore::Match;
@@ -57,21 +61,45 @@ pub struct Walk {
     pub skipped: Vec<String>,
 }
 
-fn matcher(dir: &Path, names: &[&str]) -> Option<Gitignore> {
+/// An ignore file's line as a pattern. A byte that is not UTF-8 stands for
+/// any one byte: a name written in another encoding is still left out.
+fn pattern(line: &[u8]) -> String {
+    let mut out = String::with_capacity(line.len());
+    for chunk in line.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|_| '?'));
+    }
+    out
+}
+
+fn matcher(dir: &Path, names: &[&str]) -> Result<Option<Gitignore>> {
     let mut builder = GitignoreBuilder::new(dir);
     let mut any = false;
     for name in names {
         let path = dir.join(name);
         if path.is_file() {
-            // A malformed line is skipped, not fatal (git does the same).
-            let _ = builder.add(&path);
+            let text = std::fs::read(&path).map_err(|e| {
+                Error::Transfer(format!(
+                    "{}: {e}; nothing was sent, as it may name files to leave out",
+                    path.display()
+                ))
+            })?;
+            let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
+            for line in text.split(|b| *b == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                // A malformed line is skipped, not fatal (git does the same).
+                let _ = builder.add_line(Some(path.clone()), &pattern(line));
+            }
             any = true;
         }
     }
     if !any {
-        return None;
+        return Ok(None);
     }
-    builder.build().ok()
+    builder
+        .build()
+        .map(Some)
+        .map_err(|e| Error::Transfer(format!("the ignore files of {}: {e}", dir.display())))
 }
 
 fn ignored(stack: &[Gitignore], path: &Path, is_dir: bool) -> bool {
@@ -109,7 +137,7 @@ pub fn walk(root: &Path, respect_ignore_files: bool) -> Result<Walk> {
     let mut root_names: Vec<&str> = NESTED_IGNORE_FILES.to_vec();
     root_names.extend(ROOT_ONLY_IGNORE_FILES);
     let base: Vec<Gitignore> = if respect_ignore_files {
-        matcher(root, &root_names).into_iter().collect()
+        matcher(root, &root_names)?.into_iter().collect()
     } else {
         vec![]
     };
@@ -127,7 +155,7 @@ pub fn walk(root: &Path, respect_ignore_files: bool) -> Result<Walk> {
             };
             let path = child.path();
             let meta = std::fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
+            if !meta.is_dir() && !meta.is_file() {
                 continue;
             }
             let is_dir = meta.is_dir();
@@ -152,7 +180,7 @@ pub fn walk(root: &Path, respect_ignore_files: bool) -> Result<Walk> {
             }
             if is_dir {
                 let mut nested = matchers.clone();
-                if respect_ignore_files && let Some(m) = matcher(&path, &NESTED_IGNORE_FILES) {
+                if respect_ignore_files && let Some(m) = matcher(&path, &NESTED_IGNORE_FILES)? {
                     nested.push(m);
                 }
                 stack.push((path, rel, nested));
@@ -164,9 +192,15 @@ pub fn walk(root: &Path, respect_ignore_files: bool) -> Result<Walk> {
     Ok(out)
 }
 
-/// A single file as a walk entry named `name`.
+/// A single regular file as a walk entry named `name`.
 pub fn single(path: &Path, name: &str) -> Result<WalkEntry> {
     let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::invalid(format!(
+            "{} is not a file or folder that can be sent",
+            path.display()
+        )));
+    }
     Ok(entry(path.to_path_buf(), name.to_string(), &meta))
 }
 
@@ -256,6 +290,53 @@ mod tests {
         ]);
         let w = walk(dir.path(), true).unwrap();
         assert!(!rels(&w).contains(&"vendor/keep.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_not_sent() {
+        let dir = tree(&[("a", "")]);
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for respect in [true, false] {
+            assert_eq!(rels(&walk(dir.path(), respect).unwrap()), vec!["a"]);
+        }
+        assert!(matches!(
+            single(&pipe, "pipe"),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn an_ignore_file_in_another_encoding_still_applies() {
+        let dir = tree(&[(".env", ""), ("a", ""), ("na-ve.key", "")]);
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            b"\xef\xbb\xbf*.log\r\n# caf\xe9\r\n.env\r\nna\xefve.key\r\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("b.log"), "").unwrap();
+        let w = walk(dir.path(), true).unwrap();
+        assert_eq!(rels(&w), vec![".gitignore", "a"]);
+        assert_eq!(w.skipped, vec![".env", "b.log", "na-ve.key"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_that_cannot_be_read_stops_the_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tree(&[("sub/.gitignore", ".env\n"), ("sub/.env", "")]);
+        let ignore = dir.path().join("sub/.gitignore");
+        std::fs::set_permissions(&ignore, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&ignore).is_ok() {
+            return; // root reads every file
+        }
+        let e = walk(dir.path(), true)
+            .map(drop)
+            .expect_err("nothing is sent");
+        assert!(e.to_string().contains(".gitignore"), "{e}");
+        assert!(walk(dir.path(), false).is_ok());
     }
 
     #[test]

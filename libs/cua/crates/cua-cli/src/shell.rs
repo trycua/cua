@@ -23,6 +23,64 @@ pub fn command_of(argv: &[String]) -> SpacesdCommand {
     }
 }
 
+/// Whether the guest of `env` is Windows (no `/bin/sh`: its shell is `cmd.exe`).
+pub async fn is_windows(env: &SpacesdClient) -> bool {
+    env.capabilities()
+        .await
+        .is_ok_and(|c| c.os_family.eq_ignore_ascii_case("windows"))
+}
+
+/// The argv that runs `line` with `/bin/sh -c`.
+pub fn sh_argv(line: &str) -> Vec<String> {
+    vec!["/bin/sh".into(), "-c".into(), line.into()]
+}
+
+/// `cmd.exe /d /s /c LINE`. The guest's cua-spacesd hands LINE over as typed
+/// when it reports [`CMD_LINE_FEATURE`].
+pub fn windows_argv(line: &str) -> Vec<String> {
+    vec![
+        "cmd.exe".into(),
+        "/d".into(),
+        "/s".into(),
+        "/c".into(),
+        line.into(),
+    ]
+}
+
+/// The capability of a cua-spacesd that passes the line of a `cmd.exe /c` on
+/// as typed. One without it writes each `"` in the line as `\"`.
+const CMD_LINE_FEATURE: &str = "process.cmd_line";
+
+/// The argv that runs `line` in the `cmd.exe` of `env`'s guest. An error when
+/// the guest's cua-spacesd would change the quotes in it: the command would do
+/// something else, and could still exit 0.
+pub async fn cmd_argv(env: &SpacesdClient, line: &str) -> Result<Vec<String>, CuaError> {
+    if line.contains('"') {
+        let caps = env.capabilities().await?;
+        let kept = |f: &cua_sdk::SpacesdFeature| f.name == CMD_LINE_FEATURE && f.supported;
+        if !caps.features.iter().any(kept) {
+            return Err(CuaError::Unsupported(format!(
+                "this Windows guest's cua-spacesd ({}) is too old to pass double quotes to \
+                 cmd.exe, and this command needs them: {line}\n\
+                 update cua-spacesd in the guest or create the sandbox again from a current \
+                 image; until then, copy a script in with `cua sb cp` and run it by a path \
+                 without spaces",
+                caps.version
+            )));
+        }
+    }
+    Ok(windows_argv(line))
+}
+
+/// The argv that runs `line` in the shell of `env`'s guest.
+pub async fn line_argv(env: &SpacesdClient, line: &str) -> Result<Vec<String>, CuaError> {
+    if is_windows(env).await {
+        cmd_argv(env, line).await
+    } else {
+        Ok(sh_argv(line))
+    }
+}
+
 /// Runs argv to completion, streaming nothing; prints stdout/stderr and
 /// returns the exit code.
 pub async fn exec(
@@ -49,8 +107,20 @@ pub async fn exec_with(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     let o = env.run(with_opts(command_of(argv), opts)).await?;
-    out.write_all(&o.stdout).ok();
-    std::io::stderr().write_all(&o.stderr).ok();
+    // The command is over: a reader that left early does not change its status.
+    // Both streams are written, even when the first one cannot be.
+    for written in [
+        write_through(out, &o.stdout),
+        write_through(&mut std::io::stderr(), &o.stderr),
+    ] {
+        if let Err(e) = written {
+            output_failed(e)?;
+        }
+    }
+    if let Some((code, why)) = failure(&o.exit) {
+        crate::errln!("cua: {why}");
+        return Ok(code);
+    }
     Ok(exit_code(&o))
 }
 
@@ -137,19 +207,43 @@ pub fn os_signals() -> SignalRx {
     rx
 }
 
-/// Shell exit status for a process ended by a signal: 128 + its number.
-fn signal_exit_code(name: &str) -> i32 {
-    let n = match name {
-        "hup" => 1,
-        "int" => 2,
-        "quit" => 3,
-        "kill" => 9,
-        "usr1" => 10,
-        "usr2" => 12,
-        "term" => 15,
-        _ => 0,
+/// Writes `data` and flushes it.
+pub(crate) fn write_through(w: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
+    w.write_all(data)?;
+    w.flush()
+}
+
+/// How a command ends whose output could not be written here. A reader that
+/// went away (`| head`) is the quiet end a shell command has (128 + SIGPIPE);
+/// anything else (a full disk) is an error: what was saved is not all of it.
+pub(crate) fn output_failed(e: std::io::Error) -> Result<i32, CuaError> {
+    const SIGPIPE: i32 = 13;
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        return Ok(128 + SIGPIPE);
+    }
+    Err(CuaError::Internal(format!(
+        "the command's output could not be written, so it is incomplete: {e}"
+    )))
+}
+
+/// Shell exit status of a finished process: its own code, or 128 + n when
+/// signal n ended it. The first names have one number on every OS. For the
+/// rest, and for a crash `signal` has no name for (SIGSEGV, SIGABRT), it is
+/// the guest's own number, or Linux's when the guest sends none. 1 when the
+/// guest says neither.
+fn exit_status(exit: &cua_sdk::ExitInfo) -> i32 {
+    let number = exit.signal_number.filter(|n| (1..128).contains(n));
+    let signal = match exit.signal.as_deref() {
+        Some("hup") => Some(1),
+        Some("int") => Some(2),
+        Some("quit") => Some(3),
+        Some("kill") => Some(9),
+        Some("term") => Some(15),
+        Some("usr1") => number.or(Some(10)),
+        Some("usr2") => number.or(Some(12)),
+        _ => number,
     };
-    128 + n
+    exit.code.or(signal.map(|n| 128 + n)).unwrap_or(1)
 }
 
 /// Aborts its task when dropped, so a cancelled [`stream`] leaves no
@@ -226,7 +320,8 @@ where
 /// signal ended it). There is no time limit unless `opts.timeout_ms` is set.
 /// Signals received on `signals` are forwarded to the guest process group, and the
 /// guest process is killed when this client's connection ends (so a host
-/// that dies, even by SIGKILL, leaves nothing running).
+/// that dies, even by SIGKILL, leaves nothing running). When `out` or `err`
+/// cannot be written the guest process is killed ([`output_failed`]).
 pub async fn stream<R>(
     env: &SpacesdClient,
     argv: &[String],
@@ -266,38 +361,38 @@ where
                 return Ok(1);
             };
             if let Some(exit) = ev.exit {
-                if let Some(e) = &exit.error {
-                    let _ = writeln!(err, "cua: {e}");
-                    return Ok(127);
+                if let Some((code, why)) = failure(&exit) {
+                    let _ = writeln!(err, "cua: {why}");
+                    return Ok(code);
                 }
-                if exit.timed_out {
-                    let _ = writeln!(err, "cua: timed out");
-                    return Ok(124);
-                }
-                return Ok(match (exit.code, &exit.signal) {
-                    (Some(c), _) => c,
-                    (None, Some(sig)) => signal_exit_code(sig),
-                    (None, None) => 1,
-                });
+                return Ok(exit_status(&exit));
             }
-            match ev.kind {
-                cua_sdk::ProcessEventKind::Stderr => {
-                    let _ = err.write_all(&ev.data);
-                    let _ = err.flush();
-                }
-                _ => {
-                    let _ = out.write_all(&ev.data);
-                    let _ = out.flush();
-                }
+            let written = match ev.kind {
+                cua_sdk::ProcessEventKind::Stderr => write_through(err, &ev.data),
+                _ => write_through(out, &ev.data),
+            };
+            if let Err(e) = written {
+                // Nobody gets the rest, so the command does not go on.
+                let _ = p.signal("kill".into(), true).await;
+                return output_failed(e);
             }
         }
     }
     .await
 }
 
-/// Exit code of a finished process.
+/// Exit code and reason of a command that did not run to its own end: 127
+/// when the guest could not start it, 124 when its time limit stopped it.
+pub fn failure(exit: &cua_sdk::ExitInfo) -> Option<(i32, String)> {
+    if let Some(e) = &exit.error {
+        return Some((127, e.clone()));
+    }
+    exit.timed_out.then(|| (124, "timed out".into()))
+}
+
+/// Exit code of a finished process (128 + n when signal n ended it).
 pub fn exit_code(o: &cua_sdk::ProcessOutput) -> i32 {
-    o.exit.code.unwrap_or(if o.exit.success { 0 } else { 1 })
+    exit_status(&o.exit)
 }
 
 fn terminal_size() -> (u32, u32) {
@@ -359,7 +454,7 @@ impl Drop for RawMode {
 
 /// An interactive PTY session: raw local terminal, window-size tracking,
 /// stdin forwarded byte for byte. Runs `command` (default: the login
-/// shell, `/bin/sh -i` fallback).
+/// shell, `/bin/sh -i` fallback; `cmd.exe` on a Windows guest).
 pub async fn interactive(
     env: &SpacesdClient,
     command: Option<Vec<String>>,
@@ -367,13 +462,11 @@ pub async fn interactive(
     rows: Option<u32>,
 ) -> Result<i32, CuaError> {
     let (c, r) = terminal_size();
-    let argv = command.filter(|c| !c.is_empty()).unwrap_or_else(|| {
-        vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "exec ${SHELL:-/bin/sh} -i".into(),
-        ]
-    });
+    let argv = match command.filter(|c| !c.is_empty()) {
+        Some(c) => c,
+        None if is_windows(env).await => vec!["cmd.exe".into()],
+        None => sh_argv("exec ${SHELL:-/bin/sh} -i"),
+    };
     let mut cmd = command_of(&argv);
     cmd.stdin = true;
     cmd.pty = Some(PtySize {
@@ -423,10 +516,12 @@ pub async fn interactive(
         })
     };
     let mut code = 0;
+    let mut failed = None;
     let result = async {
         while let Some(ev) = p.next_event().await? {
             if let Some(exit) = ev.exit {
-                code = exit.code.unwrap_or(1);
+                code = exit_status(&exit);
+                failed = failure(&exit);
                 break;
             }
             let mut o = std::io::stdout();
@@ -441,6 +536,10 @@ pub async fn interactive(
     resize.abort();
     drop(raw);
     result?;
+    if let Some((code, why)) = failed {
+        crate::errln!("cua: {why}");
+        return Ok(code);
+    }
     Ok(code)
 }
 
@@ -449,6 +548,7 @@ mod tests {
     use super::*;
     use cua_daemon::fixtures;
     use cua_sdk::{Cua, CuaConfig};
+    use cua_spacesd_client::pb;
     use std::{sync::Arc, time::Duration};
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -593,6 +693,195 @@ mod tests {
         let (code, _, err) = run(&env, &["nope"], StreamOpts::default(), b"").await;
         assert_eq!(code, 127, "{err}");
         assert!(err.contains("executable not found"), "{err}");
+    }
+
+    /// Local output that fails: a full disk, or a pipe whose reader left.
+    struct Unwritable(std::io::ErrorKind);
+
+    impl Write for Unwritable {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `exec -i vm -- tar c / > backup.tar` on a full disk is not a backup,
+    /// and `exec -i vm -- yes | head` ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_whose_output_cannot_be_written_stops_and_says_so() {
+        use std::io::ErrorKind::{BrokenPipe, StorageFull};
+        use tokio::io::AsyncWriteExt;
+        for kind in [StorageFull, BrokenPipe] {
+            let fx = fixtures::start_env(Some("t"), None).await;
+            let env = client(&fx.url).await;
+            // The command would go on for ever: its stdin stays open.
+            let (mut input, held) = tokio::io::duplex(64);
+            input.write_all(b"data").await.unwrap();
+            let cat = argv(&["cat"]);
+            let (mut out, mut err) = (Unwritable(kind), Vec::new());
+            let opts = StreamOpts::default();
+            let run = stream(&env, &cat, opts, held, no_signals(), &mut out, &mut err);
+            let ended = tokio::time::timeout(Duration::from_secs(10), run).await;
+            let ended = ended.expect("the command is stopped");
+            if kind == BrokenPipe {
+                assert_eq!(ended.unwrap(), 128 + 13);
+            } else {
+                let e = ended.unwrap_err().to_string();
+                assert!(e.contains("incomplete"), "{e}");
+            }
+            let signals = fx.mock.state.signals();
+            assert_eq!(signals.len(), 1);
+            assert_eq!(signals[0].1, cua_spacesd_client::pb::Signal::Kill as i32);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_whose_output_cannot_be_written_does_not_succeed() {
+        let fx = fixtures::start_env(Some("t"), None).await;
+        let env = client(&fx.url).await;
+        let mut full = Unwritable(std::io::ErrorKind::StorageFull);
+        let ended = exec(&env, &argv(&["echo", "hi"]), &mut full).await;
+        assert!(ended.is_err(), "{ended:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_that_cannot_be_written_is_not_a_success() {
+        use std::io::ErrorKind;
+        let fx = fixtures::start_env(Some("t"), None).await;
+        let env = client(&fx.url).await;
+        // Stdin that stays open, so only the lost output can end `cat`.
+        for (kind, want) in [
+            (ErrorKind::BrokenPipe, Some(141)),
+            (ErrorKind::StorageFull, None),
+        ] {
+            let (mut keep, held) = tokio::io::duplex(64);
+            tokio::io::AsyncWriteExt::write_all(&mut keep, b"data\n")
+                .await
+                .unwrap();
+            let r = tokio::time::timeout(
+                Duration::from_secs(10),
+                stream(
+                    &env,
+                    &argv(&["cat"]),
+                    StreamOpts::default(),
+                    held,
+                    no_signals(),
+                    &mut Unwritable(kind),
+                    &mut Vec::new(),
+                ),
+            )
+            .await
+            .expect("the command ends when its output cannot be written");
+            assert_eq!(r.ok(), want, "{kind:?}");
+        }
+        let echo = argv(&["echo", "hi"]);
+        let mut full = Unwritable(ErrorKind::StorageFull);
+        assert!(exec(&env, &echo, &mut full).await.is_err());
+        let mut gone = Unwritable(ErrorKind::BrokenPipe);
+        assert_eq!(exec(&env, &echo, &mut gone).await.unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shell_line_runs_in_the_guests_own_shell() {
+        for (family, want) in [
+            (pb::OsFamily::Linux, &["/bin/sh", "-c", "echo hi"][..]),
+            (
+                pb::OsFamily::Windows,
+                &["cmd.exe", "/d", "/s", "/c", "echo hi"][..],
+            ),
+        ] {
+            let fx = fixtures::start_env(Some("t"), None).await;
+            *fx.mock.state.os.lock().unwrap() = Some(Some(pb::OperatingSystem {
+                family: family as i32,
+                ..Default::default()
+            }));
+            let computer = crate::computer::Computer::new(client(&fx.url).await);
+            computer.shell("echo hi", Some(5_000)).await.unwrap();
+            let started = fx.mock.state.started_processes();
+            let cfg = started.last().unwrap().config.clone().unwrap();
+            assert_eq!([vec![cfg.command], cfg.args].concat(), want, "{family:?}");
+            assert!(cfg.timeout.is_some(), "the time limit is kept");
+        }
+    }
+
+    /// An older cua-spacesd turns `"` into `\"`: PowerShell then prints its
+    /// script instead of running it, and exits 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quotes_for_cmd_are_sent_only_to_a_guest_that_keeps_them() {
+        let fx = fixtures::start_env(Some("t"), None).await;
+        *fx.mock.state.os.lock().unwrap() = Some(Some(pb::OperatingSystem {
+            family: pb::OsFamily::Windows as i32,
+            ..Default::default()
+        }));
+        fx.mock.state.set_version("0.28.11");
+        let line = r#"powershell -Command "exit 7""#;
+        let old = crate::computer::Computer::new(client(&fx.url).await);
+        let e = old.shell(line, Some(5_000)).await.unwrap_err().to_string();
+        assert!(e.contains("cua-spacesd (0.28.11) is too old"), "{e}");
+        assert!(fx.mock.state.started_processes().is_empty());
+        // Without quotes there is nothing to change.
+        old.shell("echo hi", Some(5_000)).await.unwrap();
+
+        fx.mock.state.advertise(&[CMD_LINE_FEATURE]);
+        let new = crate::computer::Computer::new(client(&fx.url).await);
+        new.shell(line, Some(5_000)).await.unwrap();
+        let started = fx.mock.state.started_processes();
+        let cfg = started.last().unwrap().config.clone().unwrap();
+        assert_eq!(cfg.args, ["/d", "/s", "/c", line]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_that_did_not_start_or_ran_out_of_time_says_why() {
+        let fx = fixtures::start_env(Some("t"), None).await;
+        let computer = crate::computer::Computer::new(client(&fx.url).await);
+        let o = computer.shell("nope", Some(5_000)).await.unwrap();
+        assert_eq!(
+            failure(&o.exit),
+            Some((127, "executable not found: nope".into()))
+        );
+        let o = computer.shell("sleep 5000", Some(50)).await.unwrap();
+        assert_eq!(failure(&o.exit), Some((124, "timed out".into())));
+        let o = computer.shell("fail 7", Some(5_000)).await.unwrap();
+        assert_eq!((failure(&o.exit), exit_code(&o)), (None, 7));
+    }
+
+    #[test]
+    fn a_command_a_signal_ended_exits_with_128_plus_its_number() {
+        let ended = |signal: Option<&str>, signal_number| {
+            let exit = cua_sdk::ExitInfo {
+                code: None,
+                signal: signal.map(Into::into),
+                signal_number,
+                signal_name: None,
+                timed_out: false,
+                error: None,
+                success: false,
+            };
+            exit_code(&cua_sdk::ProcessOutput {
+                exit,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                pty: Vec::new(),
+            })
+        };
+        // Crashes `signal` has no name for: SIGSEGV, SIGABRT, SIGPIPE.
+        for n in [11, 6, 13] {
+            assert_eq!(ended(None, Some(n)), 128 + n);
+        }
+        assert_eq!(ended(Some("term"), Some(15)), 143);
+        // SIGUSR1 is 30 on a macOS guest and 10 on Linux.
+        assert_eq!(ended(Some("usr1"), Some(30)), 158);
+        // A guest that sends only the name.
+        assert_eq!(ended(Some("term"), None), 143);
+        assert_eq!(ended(Some("kill"), None), 137);
+        assert_eq!(ended(Some("usr1"), None), 138);
+        // Neither, or not a signal: a plain failure.
+        assert_eq!(ended(None, None), 1);
+        assert_eq!(ended(Some("winch"), None), 1);
+        assert_eq!(ended(None, Some(0)), 1);
+        assert_eq!(ended(None, Some(i32::MAX)), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

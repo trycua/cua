@@ -14,42 +14,86 @@ import Foundation
 /// atomically-replaced files on the next boot even when their contents look correct.
 @MainActor
 final class MacOSOfflineSetupPatcher {
-    private let fileManager: FileManager
+    struct GuestOSVersion: Equatable, Sendable {
+        let buildVersion: String
+        let productVersion: String
 
-    init(fileManager: FileManager = .default) {
-        self.fileManager = fileManager
+        static let fallback = GuestOSVersion(
+            buildVersion: "25F84",
+            productVersion: "26.5.2"
+        )
+    }
+
+    nonisolated static let setupAssistantBoolKeys: [String] = [
+        "DidSeeAccessibility",
+        "DidSeeAppearanceSetup",
+        "DidSeeCloudSetup",
+        "DidSeePrivacy",
+        "DidSeeScreenTime",
+        "DidSeeSiriSetup",
+        "DidSeeTouchIDSetup",
+        "DidSeeTrueToneSetup",
+        "DidSeeiCloudLoginForStorageServices"
+    ]
+
+    nonisolated static let setupAssistantStringDefaults: [(key: String, value: String)] = [
+        ("GestureMovieSeen", "none"),
+        ("selectedFDEEscrowType", "DeclinedFDE")
+    ]
+
+    nonisolated static let setupAssistantProductVersionKeys: [String] = [
+        "LastSeenAgeRangeSelectionProductVersion",
+        "LastSeenCloudProductVersion",
+        "LastSeenDiagnosticsProductVersion"
+    ]
+
+    nonisolated static let setupAssistantBuildVersionKey = "LastSeenBuddyBuildVersion"
+
+    nonisolated static func setupAssistantPreferences(for osVersion: GuestOSVersion) -> [String: Any] {
+        var preferences: [String: Any] = [:]
+        for key in setupAssistantBoolKeys {
+            preferences[key] = true
+        }
+        for entry in setupAssistantStringDefaults {
+            preferences[entry.key] = entry.value
+        }
+        for key in setupAssistantProductVersionKeys {
+            preferences[key] = osVersion.productVersion
+        }
+        preferences[setupAssistantBuildVersionKey] = osVersion.buildVersion
+        return preferences
+    }
+
+    private let makeSession: (_ diskPath: String) -> DiskImageSession
+
+    init(makeSession: @escaping (_ diskPath: String) -> DiskImageSession = { DiskImageSession(diskPath: $0) }) {
+        self.makeSession = makeSession
     }
 
     func patch(vm: VM) throws {
         let diskPath = vm.vmDirContext.diskPath.path
-        try ensureStopped(vm: vm)
 
         Logger.info("Starting offline macOS unattended setup", metadata: [
             "name": vm.name,
             "diskPath": diskPath
         ])
 
-        let mount = try attachDataVolume(diskPath: diskPath)
-        defer {
-            cleanup(mount: mount)
+        // Held until the disk is detached, so the VM cannot start, or its disk
+        // change, while the disk is mounted here.
+        try vm.vmDirContext.dir.withExclusiveUse(running: VMError.alreadyRunning(vm.name)) {
+            try patchDisk(at: diskPath)
         }
 
-        try patchMountedDataVolume(at: mount.mountPoint)
-
-        Logger.info("Offline macOS unattended setup completed", metadata: [
-            "name": vm.name,
-            "mountPoint": mount.mountPoint.path
-        ])
+        Logger.info("Offline macOS unattended setup completed", metadata: ["name": vm.name])
     }
 
-    private func ensureStopped(vm: VM) throws {
-        let handle = try FileHandle(forReadingFrom: vm.vmDirContext.dir.configPath.url)
-        defer { try? handle.close() }
-
-        guard flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
-            throw VMError.alreadyRunning(vm.name)
+    /// Returns only once the host has detached the disk, so the VM can boot from it.
+    func patchDisk(at diskPath: String) throws {
+        let mount = try attachDataVolume(diskPath: diskPath)
+        try mount.session.detachAfter {
+            defer { unmount(mount) }
+            try patchMountedDataVolume(at: mount.mountPoint, systemMountPoint: mount.systemMountPoint)
         }
-        flock(handle.fileDescriptor, LOCK_UN)
     }
 
     // MARK: - Disk Attach/Mount
@@ -57,42 +101,83 @@ final class MacOSOfflineSetupPatcher {
     private struct MountedDataVolume {
         let session: DiskImageSession
         let mountPoint: URL
+        let systemMountPoint: URL?
     }
 
     private func attachDataVolume(diskPath: String) throws -> MountedDataVolume {
-        let session = DiskImageSession(diskPath: diskPath)
+        let session = makeSession(diskPath)
         let wholeDisk = try session.attach(readWrite: true)
 
         do {
             let container = try session.apfsContainer(forMainPartitionOf: wholeDisk)
-            let dataDevice = try dataVolumeDevice(inContainer: container, session: session)
-            _ = try session.run("/usr/sbin/diskutil", ["mount", dataDevice])
-            let mountPoint = try mountPoint(forDevice: dataDevice, session: session)
-            return MountedDataVolume(session: session, mountPoint: mountPoint)
+            let volumes = try volumeDevices(inContainer: container, session: session)
+            _ = try session.run("/usr/sbin/diskutil", ["mount", volumes.data])
+            let mountPoint = try mountPoint(forDevice: volumes.data, session: session)
+            let systemMountPoint = volumes.system.flatMap {
+                mountSystemVolumeReadOnly(device: $0, session: session)
+            }
+            return MountedDataVolume(
+                session: session,
+                mountPoint: mountPoint,
+                systemMountPoint: systemMountPoint
+            )
         } catch {
-            session.unmountDiskIfMounted()
-            session.detach()
-            throw error
+            return try session.detachAfter {
+                session.unmountDiskIfMounted()
+                throw error
+            }
         }
     }
 
-    private func dataVolumeDevice(inContainer container: String, session: DiskImageSession) throws -> String {
-        let plist = try session.runPlist("/usr/sbin/diskutil", ["apfs", "list", "-plist", container])
-        guard let containers = plist["Containers"] as? [[String: Any]] else {
-            throw UnattendedError.commandExecutionFailed("Could not parse APFS container list for \(container)")
+    private func mountSystemVolumeReadOnly(device: String, session: DiskImageSession) -> URL? {
+        if let existing = try? mountPoint(forDevice: device, session: session) {
+            return existing
         }
+
+        do {
+            _ = try session.run("/usr/sbin/diskutil", ["mount", "readOnly", device])
+            return try mountPoint(forDevice: device, session: session)
+        } catch {
+            Logger.info("Could not mount guest System volume read-only; will check Data volume or fallback version", metadata: [
+                "device": device,
+                "error": error.localizedDescription
+            ])
+            return nil
+        }
+    }
+
+    private func volumeDevices(inContainer container: String, session: DiskImageSession) throws -> (data: String, system: String?) {
+        let plist = try session.runPlist("/usr/sbin/diskutil", ["apfs", "list", "-plist", container])
+        guard let devices = Self.apfsVolumeDevices(from: plist) else {
+            throw UnattendedError.commandExecutionFailed("Could not find APFS Data volume in \(container)")
+        }
+        return devices
+    }
+
+    nonisolated static func apfsVolumeDevices(from plist: [String: Any]) -> (data: String, system: String?)? {
+        guard let containers = plist["Containers"] as? [[String: Any]] else {
+            return nil
+        }
+
+        var dataDevice: String?
+        var systemDevice: String?
 
         for container in containers {
             guard let volumes = container["Volumes"] as? [[String: Any]] else { continue }
             for volume in volumes {
                 let roles = volume["Roles"] as? [String] ?? []
-                if roles.contains("Data"), let device = volume["DeviceIdentifier"] as? String {
-                    return device
+                guard let device = volume["DeviceIdentifier"] as? String else { continue }
+                if dataDevice == nil, roles.contains("Data") {
+                    dataDevice = device
+                }
+                if systemDevice == nil, roles.contains("System") {
+                    systemDevice = device
                 }
             }
         }
 
-        throw UnattendedError.commandExecutionFailed("Could not find APFS Data volume in \(container)")
+        guard let dataDevice else { return nil }
+        return (data: dataDevice, system: systemDevice)
     }
 
     private func mountPoint(forDevice device: String, session: DiskImageSession) throws -> URL {
@@ -103,50 +188,99 @@ final class MacOSOfflineSetupPatcher {
         return URL(fileURLWithPath: mountPoint, isDirectory: true)
     }
 
-    private func cleanup(mount: MountedDataVolume) {
+    private func unmount(_ mount: MountedDataVolume) {
+        if let systemMountPoint = mount.systemMountPoint, systemMountPoint != mount.mountPoint {
+            _ = try? mount.session.run("/usr/sbin/diskutil", ["unmount", systemMountPoint.path])
+        }
         _ = try? mount.session.run("/usr/sbin/diskutil", ["unmount", mount.mountPoint.path])
-        mount.session.detach()
     }
 
     // MARK: - Guest Patching
 
-    private func patchMountedDataVolume(at mountPoint: URL) throws {
-        let user = GuestUser(username: "lume", realName: "lume", password: "lume", uid: "501", gid: "20")
+    func patchMountedDataVolume(at mountPoint: URL, systemMountPoint: URL? = nil) throws {
+        var user = GuestUser(username: "lume", realName: "lume", password: "lume", uid: "501", gid: "20")
+        let osVersion = readGuestOSVersion(dataMountPoint: mountPoint, systemMountPoint: systemMountPoint)
 
-        try ensureDirectoryExecutable(mountPoint.appendingPath("private/var/db/dslocal/nodes/Default"))
-        try ensureDirectoryExecutable(mountPoint.appendingPath("private/var/db/dslocal/nodes/Default/users"))
+        Logger.info("Resolved guest macOS version for offline setup patch", metadata: [
+            "buildVersion": osVersion.buildVersion,
+            "productVersion": osVersion.productVersion
+        ])
 
-        let userUUID = try createOrUpdateUser(user, mountPoint: mountPoint)
-        try addUserToGroups(user, uuid: userUUID, mountPoint: mountPoint)
-        try createHomeAndUserPreferences(user, mountPoint: mountPoint)
-        try markSetupAssistantComplete(user, mountPoint: mountPoint)
-        try configureAutologin(user, mountPoint: mountPoint)
-        try enableSSH(mountPoint: mountPoint)
-        try configurePowerAndLockSettings(mountPoint: mountPoint)
+        let volume = try GuestVolume(at: mountPoint)
+        try ensureDirectoryExecutable("private/var/db/dslocal/nodes/Default", on: volume)
+        try ensureDirectoryExecutable("private/var/db/dslocal/nodes/Default/users", on: volume)
+
+        let userUUID = try createOrUpdateUser(&user, on: volume)
+        try addUserToGroups(user, uuid: userUUID, on: volume)
+        try createHomeAndUserPreferences(user, on: volume)
+        try markSetupAssistantComplete(user, on: volume, osVersion: osVersion)
+        try configureAutologin(user, on: volume)
+        try enableSSH(on: volume)
+        try configurePowerAndLockSettings(on: volume)
+    }
+
+    /// Reads the guest's `ProductBuildVersion` and `ProductVersion` from the mounted
+    /// System volume (canonical on SSV macOS) or Data volume, falling back when neither
+    /// contains a valid `System/Library/CoreServices/SystemVersion.plist`.
+    func readGuestOSVersion(dataMountPoint: URL, systemMountPoint: URL? = nil) -> GuestOSVersion {
+        let candidates = [systemMountPoint, dataMountPoint].compactMap { $0 }
+        let relativePath = "System/Library/CoreServices/SystemVersion.plist"
+
+        for root in candidates {
+            guard let volume = try? GuestVolume(at: root),
+                  let plist = try? readPlist(relativePath, on: volume) else {
+                continue
+            }
+
+            let build = (plist["ProductBuildVersion"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let product = (plist["ProductVersion"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if let build, !build.isEmpty, let product, !product.isEmpty {
+                return GuestOSVersion(buildVersion: build, productVersion: product)
+            }
+        }
+
+        Logger.info("Guest SystemVersion.plist unavailable; using fallback macOS version for offline patch", metadata: [
+            "checkedRoots": candidates.map(\.path).joined(separator: ", "),
+            "fallbackBuild": GuestOSVersion.fallback.buildVersion,
+            "fallbackProduct": GuestOSVersion.fallback.productVersion
+        ])
+        return .fallback
     }
 
     private struct GuestUser {
         let username: String
         let realName: String
         let password: String
-        let uid: String
+        var uid: String
         let gid: String
 
         var homeDirectory: String { "/Users/\(username)" }
+        /// Relative to the root of the Data volume.
+        var homePath: String { "Users/\(username)" }
     }
 
-    private func createOrUpdateUser(_ user: GuestUser, mountPoint: URL) throws -> String {
-        let usersDir = mountPoint.appendingPath("private/var/db/dslocal/nodes/Default/users")
-        let userPlist = usersDir.appendingPathComponent("\(user.username).plist")
+    /// Returns the user's UUID. A user the guest already has keeps its UID, which
+    /// owns the user's files, and `user` gets it.
+    private func createOrUpdateUser(_ user: inout GuestUser, on volume: GuestVolume) throws -> String {
+        let usersDir = "private/var/db/dslocal/nodes/Default/users"
+        let userPlist = "\(usersDir)/\(user.username).plist"
 
         var record: [String: Any]
         let userUUID: String
 
-        if fileManager.fileExists(atPath: userPlist.path) {
-            record = try readPlist(userPlist)
+        if try volume.exists(userPlist) {
+            record = try readPlist(userPlist, on: volume)
             userUUID = (record["generateduid"] as? [String])?.first ?? UUID().uuidString.uppercased()
+            if let uid = (record["uid"] as? [String])?.first {
+                user.uid = uid
+            } else {
+                try ensureUIDAvailable(user.uid, usersDir: usersDir, on: volume)
+            }
         } else {
-            try ensureUIDAvailable(user.uid, usersDir: usersDir)
+            try ensureUIDAvailable(user.uid, usersDir: usersDir, on: volume)
             userUUID = UUID().uuidString.uppercased()
             record = [
                 "_writers_UserCertificate": [user.username],
@@ -171,32 +305,34 @@ final class MacOSOfflineSetupPatcher {
         record["shell"] = ["/bin/zsh"]
         record["uid"] = [user.uid]
 
-        try writePlist(record, to: userPlist, mode: 0o600, preserveExisting: fileManager.fileExists(atPath: userPlist.path))
+        try writePlist(record, to: userPlist, on: volume, mode: 0o600)
         return userUUID
     }
 
-    private func ensureUIDAvailable(_ uid: String, usersDir: URL) throws {
-        guard let enumerator = fileManager.enumerator(at: usersDir, includingPropertiesForKeys: nil) else {
-            throw UnattendedError.commandExecutionFailed("Could not enumerate \(usersDir.path)")
+    private func ensureUIDAvailable(_ uid: String, usersDir: String, on volume: GuestVolume) throws {
+        guard try volume.exists(usersDir) else {
+            throw UnattendedError.commandExecutionFailed("Could not enumerate \(usersDir)")
         }
 
-        for case let url as URL in enumerator where url.pathExtension == "plist" {
-            guard let record = try? readPlist(url),
+        for name in try volume.list(usersDir) where name.hasSuffix(".plist") {
+            let path = "\(usersDir)/\(name)"
+            guard try volume.exists(path),
+                  let record = try? readPlist(path, on: volume),
                   let existingUID = (record["uid"] as? [String])?.first,
                   existingUID == uid else {
                 continue
             }
-            throw UnattendedError.commandExecutionFailed("UID \(uid) already exists in \(url.lastPathComponent)")
+            throw UnattendedError.commandExecutionFailed("UID \(uid) already exists in \(name)")
         }
     }
 
-    private func addUserToGroups(_ user: GuestUser, uuid: String, mountPoint: URL) throws {
-        let groupsDir = mountPoint.appendingPath("private/var/db/dslocal/nodes/Default/groups")
+    private func addUserToGroups(_ user: GuestUser, uuid: String, on volume: GuestVolume) throws {
+        let groupsDir = "private/var/db/dslocal/nodes/Default/groups"
         for groupName in ["admin", "staff"] {
-            let groupPlist = groupsDir.appendingPathComponent("\(groupName).plist")
-            guard fileManager.fileExists(atPath: groupPlist.path) else { continue }
+            let groupPlist = "\(groupsDir)/\(groupName).plist"
+            guard let mode = try volume.permissions(groupPlist) else { continue }
 
-            var group = try readPlist(groupPlist)
+            var group = try readPlist(groupPlist, on: volume)
             var users = group["users"] as? [String] ?? []
             if !users.contains(user.username) {
                 users.append(user.username)
@@ -209,12 +345,12 @@ final class MacOSOfflineSetupPatcher {
             }
             group["groupmembers"] = members
 
-            try writePlist(group, to: groupPlist, mode: permissions(of: groupPlist) ?? 0o644, preserveExisting: true)
+            try writePlist(group, to: groupPlist, on: volume, mode: mode)
         }
     }
 
-    private func createHomeAndUserPreferences(_ user: GuestUser, mountPoint: URL) throws {
-        let home = mountPoint.appendingPath(user.homeDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+    private func createHomeAndUserPreferences(_ user: GuestUser, on volume: GuestVolume) throws {
+        let home = user.homePath
         for relativePath in [
             "Library/Preferences",
             "Library/Preferences/ByHost",
@@ -222,63 +358,79 @@ final class MacOSOfflineSetupPatcher {
             "Documents",
             "Downloads"
         ] {
-            try createDirectory(home.appendingPath(relativePath), mode: 0o755)
+            try volume.createDirectory("\(home)/\(relativePath)", mode: 0o755)
         }
-        try setPermissions(home, 0o755)
 
         let textEncoding = String(format: "0x%X:0x0:0x0\n", Int(user.uid) ?? 501)
-        try writeData(Data(textEncoding.utf8), to: home.appendingPath(".CFUserTextEncoding"), mode: 0o644)
+        try writeData(Data(textEncoding.utf8), to: "\(home)/.CFUserTextEncoding", on: volume, mode: 0o644)
 
-        var globalPreferences = try readPlistIfPresent(home.appendingPath("Library/Preferences/.GlobalPreferences.plist"))
+        var globalPreferences = try readPlistIfPresent("\(home)/Library/Preferences/.GlobalPreferences.plist", on: volume)
         globalPreferences["AppleKeyboardUIMode"] = 3
-        try writePlist(globalPreferences, to: home.appendingPath("Library/Preferences/.GlobalPreferences.plist"))
+        try writePlist(globalPreferences, to: "\(home)/Library/Preferences/.GlobalPreferences.plist", on: volume)
 
-        var screensaver = try readPlistIfPresent(home.appendingPath("Library/Preferences/com.apple.screensaver.plist"))
+        var screensaver = try readPlistIfPresent("\(home)/Library/Preferences/com.apple.screensaver.plist", on: volume)
         screensaver["askForPassword"] = 0
         screensaver["askForPasswordDelay"] = 0
         screensaver["idleTime"] = 0
-        try writePlist(screensaver, to: home.appendingPath("Library/Preferences/com.apple.screensaver.plist"))
+        try writePlist(screensaver, to: "\(home)/Library/Preferences/com.apple.screensaver.plist", on: volume)
 
-        for uuid in byHostUUIDs(in: home.appendingPath("Library/Preferences/ByHost")) {
+        for uuid in try byHostUUIDs(in: "\(home)/Library/Preferences/ByHost", on: volume) {
             try writePlist(
                 ["idleTime": 0],
-                to: home.appendingPath("Library/Preferences/ByHost/com.apple.screensaver.\(uuid).plist")
+                to: "\(home)/Library/Preferences/ByHost/com.apple.screensaver.\(uuid).plist",
+                on: volume
             )
         }
     }
 
-    private func markSetupAssistantComplete(_ user: GuestUser, mountPoint: URL) throws {
-        let marker = mountPoint.appendingPath("private/var/db/.AppleSetupDone")
-        try createDirectory(marker.deletingLastPathComponent(), mode: 0o755)
-        if !fileManager.fileExists(atPath: marker.path) {
-            fileManager.createFile(atPath: marker.path, contents: Data())
+    func markSetupAssistantComplete(
+        username: String = "lume",
+        mountPoint: URL,
+        systemMountPoint: URL? = nil
+    ) throws {
+        let user = GuestUser(username: username, realName: username, password: "", uid: "501", gid: "20")
+        let osVersion = readGuestOSVersion(dataMountPoint: mountPoint, systemMountPoint: systemMountPoint)
+        try markSetupAssistantComplete(user, on: GuestVolume(at: mountPoint), osVersion: osVersion)
+    }
+
+    private func markSetupAssistantComplete(
+        _ user: GuestUser,
+        on volume: GuestVolume,
+        osVersion: GuestOSVersion
+    ) throws {
+        let varDb = "private/var/db"
+        try volume.createDirectory(varDb, mode: 0o755)
+        for markerName in [".AppleSetupDone", ".AppleDiagnosticsSetupDone"] {
+            try createMarker("\(varDb)/\(markerName)", on: volume)
         }
-        try setPermissions(marker, 0o644)
 
-        let setupPreferences: [String: Any] = [
-            "DidSeeCloudSetup": true,
-            "DidSeePrivacy": true,
-            "DidSeeSiriSetup": true,
-            "DidSeeTouchIDSetup": true,
-            "DidSeeTrueToneSetup": true,
-            "GestureMovieSeen": "none",
-            "LastSeenBuddyBuildVersion": "25F84",
-            "LastSeenCloudProductVersion": "26.5.2"
-        ]
+        let setupPreferences = Self.setupAssistantPreferences(for: osVersion)
 
-        let home = mountPoint.appendingPath(user.homeDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
-        try writePlist(setupPreferences, to: home.appendingPath("Library/Preferences/com.apple.SetupAssistant.plist"))
-        let systemSetupAssistant = mountPoint.appendingPath("Library/Preferences/com.apple.SetupAssistant.plist")
+        let home = user.homePath
+        try writePlist(setupPreferences, to: "\(home)/Library/Preferences/com.apple.SetupAssistant.plist", on: volume)
+        let systemSetupAssistant = "Library/Preferences/com.apple.SetupAssistant.plist"
         try writePlist(
             setupPreferences,
             to: systemSetupAssistant,
-            preserveExisting: fileManager.fileExists(atPath: systemSetupAssistant.path)
+            on: volume
         )
+
+        let byHostDir = "\(home)/Library/Preferences/ByHost"
+        for uuid in try byHostUUIDs(in: byHostDir, on: volume) {
+            let loginwindowByHost = "\(byHostDir)/com.apple.loginwindow.\(uuid).plist"
+            var preferences = try readPlistIfPresent(loginwindowByHost, on: volume)
+            preferences["MiniBuddyLaunch"] = false
+            try writePlist(
+                preferences,
+                to: loginwindowByHost,
+                on: volume
+            )
+        }
     }
 
-    private func configureAutologin(_ user: GuestUser, mountPoint: URL) throws {
-        let loginwindowPath = mountPoint.appendingPath("Library/Preferences/com.apple.loginwindow.plist")
-        var loginwindow = try readPlistIfPresent(loginwindowPath)
+    private func configureAutologin(_ user: GuestUser, on volume: GuestVolume) throws {
+        let loginwindowPath = "Library/Preferences/com.apple.loginwindow.plist"
+        var loginwindow = try readPlistIfPresent(loginwindowPath, on: volume)
 
         var accountInfo = loginwindow["AccountInfo"] as? [String: Any] ?? [:]
         // A FirstLogins entry causes macOS to launch Setup Assistant on the
@@ -298,40 +450,34 @@ final class MacOSOfflineSetupPatcher {
         try writePlist(
             loginwindow,
             to: loginwindowPath,
-            preserveExisting: fileManager.fileExists(atPath: loginwindowPath.path)
+            on: volume
         )
 
-        let kcpassword = mountPoint.appendingPath("private/etc/kcpassword")
-        try createDirectory(kcpassword.deletingLastPathComponent(), mode: 0o755)
-        try writeData(kcpasswordData(for: user.password), to: kcpassword, mode: 0o600, preserveExisting: fileManager.fileExists(atPath: kcpassword.path))
+        let kcpassword = "private/etc/kcpassword"
+        try writeData(kcpasswordData(for: user.password), to: kcpassword, on: volume, mode: 0o600)
     }
 
-    private func enableSSH(mountPoint: URL) throws {
-        let disabledPlist = mountPoint.appendingPath("private/var/db/com.apple.xpc.launchd/disabled.plist")
-        let launchdStateDir = disabledPlist.deletingLastPathComponent()
-        try createDirectory(launchdStateDir, mode: 0o755)
+    private func enableSSH(on volume: GuestVolume) throws {
+        let launchdStateDir = "private/var/db/com.apple.xpc.launchd"
+        let disabledPlist = "\(launchdStateDir)/disabled.plist"
+        try volume.createDirectory(launchdStateDir, mode: 0o755)
+        try createMarker("\(launchdStateDir)/disabled.migrated", on: volume)
 
-        let migratedMarker = launchdStateDir.appendingPathComponent("disabled.migrated")
-        if !fileManager.fileExists(atPath: migratedMarker.path) {
-            fileManager.createFile(atPath: migratedMarker.path, contents: Data())
-        }
-        try setPermissions(migratedMarker, 0o644)
-
-        var disabled = try readPlistIfPresent(disabledPlist)
+        var disabled = try readPlistIfPresent(disabledPlist, on: volume)
         disabled["com.openssh.sshd"] = false
         try writePlist(
             disabled,
             to: disabledPlist,
-            preserveExisting: fileManager.fileExists(atPath: disabledPlist.path),
+            on: volume,
             format: .xml
         )
     }
 
-    private func configurePowerAndLockSettings(mountPoint: URL) throws {
-        let systemGlobal = mountPoint.appendingPath("Library/Preferences/.GlobalPreferences.plist")
-        var global = try readPlistIfPresent(systemGlobal)
+    private func configurePowerAndLockSettings(on volume: GuestVolume) throws {
+        let systemGlobal = "Library/Preferences/.GlobalPreferences.plist"
+        var global = try readPlistIfPresent(systemGlobal, on: volume)
         global["com.apple.autologout.AutoLogOutDelay"] = 0
-        try writePlist(global, to: systemGlobal, preserveExisting: fileManager.fileExists(atPath: systemGlobal.path))
+        try writePlist(global, to: systemGlobal, on: volume)
 
         let powerManagement: [String: Any] = [
             "AC Power": [
@@ -346,11 +492,11 @@ final class MacOSOfflineSetupPatcher {
                 "Update DarkWakeBG Setting": true
             ]
         ]
-        let powerPath = mountPoint.appendingPath("Library/Preferences/com.apple.PowerManagement.plist")
-        try writePlist(powerManagement, to: powerPath, preserveExisting: fileManager.fileExists(atPath: powerPath.path))
+        let powerPath = "Library/Preferences/com.apple.PowerManagement.plist"
+        try writePlist(powerManagement, to: powerPath, on: volume)
 
-        let byHostDir = mountPoint.appendingPath("Users/lume/Library/Preferences/ByHost")
-        for uuid in byHostUUIDs(in: byHostDir) {
+        let byHostDir = "Users/lume/Library/Preferences/ByHost"
+        for uuid in try byHostUUIDs(in: byHostDir, on: volume) {
             let perHostPower: [String: Any] = [
                 "AC Power": [
                     "PrioritizeNetworkReachabilityOverSleep": 0,
@@ -362,8 +508,8 @@ final class MacOSOfflineSetupPatcher {
                     "TTYSPreventSleep": 1
                 ]
             ]
-            let perHostPath = mountPoint.appendingPath("Library/Preferences/com.apple.PowerManagement.\(uuid).plist")
-            try writePlist(perHostPower, to: perHostPath, preserveExisting: fileManager.fileExists(atPath: perHostPath.path))
+            let perHostPath = "Library/Preferences/com.apple.PowerManagement.\(uuid).plist"
+            try writePlist(perHostPower, to: perHostPath, on: volume)
         }
     }
 
@@ -456,87 +602,53 @@ final class MacOSOfflineSetupPatcher {
 
     // MARK: - Plist and File Helpers
 
-    private func readPlistIfPresent(_ url: URL) throws -> [String: Any] {
-        guard fileManager.fileExists(atPath: url.path) else { return [:] }
-        return try readPlist(url)
+    private func readPlistIfPresent(_ path: String, on volume: GuestVolume) throws -> [String: Any] {
+        guard try volume.exists(path) else { return [:] }
+        return try readPlist(path, on: volume)
     }
 
-    private func readPlist(_ url: URL) throws -> [String: Any] {
-        let data = try Data(contentsOf: url)
+    private func readPlist(_ path: String, on volume: GuestVolume) throws -> [String: Any] {
+        let data = try volume.read(path)
         guard let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-            throw UnattendedError.commandExecutionFailed("Invalid plist at \(url.path)")
+            throw UnattendedError.commandExecutionFailed("Invalid plist at \(path)")
         }
         return plist
     }
 
     private func writePlist(
         _ plist: [String: Any],
-        to url: URL,
-        mode: Int = 0o644,
-        preserveExisting: Bool = false,
+        to path: String,
+        on volume: GuestVolume,
+        mode: mode_t = 0o644,
         format: PropertyListSerialization.PropertyListFormat = .binary
     ) throws {
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: format, options: 0)
-        try writeData(data, to: url, mode: mode, preserveExisting: preserveExisting)
+        try writeData(data, to: path, on: volume, mode: mode)
     }
 
-    private func writeData(
-        _ data: Data,
-        to url: URL,
-        mode: Int,
-        preserveExisting: Bool = false
-    ) throws {
-        try createDirectory(url.deletingLastPathComponent(), mode: 0o755)
-        let exists = fileManager.fileExists(atPath: url.path)
-        if exists {
-            try setPermissions(url, mode | 0o200)
-        }
+    private func writeData(_ data: Data, to path: String, on volume: GuestVolume, mode: mode_t) throws {
+        try volume.createDirectory((path as NSString).deletingLastPathComponent, mode: 0o755)
+        try volume.write(data, to: path, mode: mode)
+    }
 
-        if preserveExisting && exists {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.truncate(atOffset: 0)
-            try handle.write(contentsOf: data)
+    private func createMarker(_ path: String, on volume: GuestVolume) throws {
+        if try volume.exists(path) {
+            try volume.setPermissions(path, 0o644)
         } else {
-            try data.write(to: url)
+            try volume.write(Data(), to: path, mode: 0o644)
         }
-
-        try setPermissions(url, mode)
     }
 
-    private func createDirectory(_ url: URL, mode: Int) throws {
-        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
-        try setPermissions(url, mode)
+    private func ensureDirectoryExecutable(_ path: String, on volume: GuestVolume) throws {
+        guard let current = try volume.permissions(path) else { return }
+        try volume.setPermissions(path, current | 0o100)
     }
 
-    private func ensureDirectoryExecutable(_ url: URL) throws {
-        guard fileManager.fileExists(atPath: url.path) else { return }
-        let current = permissions(of: url) ?? 0o700
-        try setPermissions(url, current | 0o100)
-    }
-
-    private func setPermissions(_ url: URL, _ mode: Int) throws {
-        try fileManager.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: url.path)
-    }
-
-    private func permissions(of url: URL) -> Int? {
-        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-              let permissions = attrs[.posixPermissions] as? NSNumber else {
-            return nil
-        }
-        return permissions.intValue
-    }
-
-    private func byHostUUIDs(in directory: URL) -> [String] {
-        guard let urls = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
-            return []
-        }
-
+    private func byHostUUIDs(in directory: String, on volume: GuestVolume) throws -> [String] {
         let pattern = #"([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12})\.plist$"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
 
-        return Array(Swift.Set(urls.compactMap { url in
-            let name = url.lastPathComponent
+        return Array(Swift.Set(try volume.list(directory).compactMap { name in
             let range = NSRange(name.startIndex..<name.endIndex, in: name)
             guard let match = regex.firstMatch(in: name, range: range),
                   let uuidRange = Range(match.range(at: 1), in: name) else {
@@ -546,14 +658,4 @@ final class MacOSOfflineSetupPatcher {
         })).sorted()
     }
 
-}
-
-private extension URL {
-    func appendingPath(_ path: String) -> URL {
-        var result = self
-        for component in path.split(separator: "/") where !component.isEmpty {
-            result.appendPathComponent(String(component))
-        }
-        return result
-    }
 }

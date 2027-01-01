@@ -7,8 +7,11 @@ import { firstMessage, newPendingId, useAgents, useBridge, useFeatureRecorder, u
 import type { SpaceCreateConfig } from "@/bridge/contracts/host";
 import { useChildren } from "@/components/children/use-children";
 import { useSummonIn } from "@/components/ask-first/use-summon-in";
-import { dropQueue, enqueue, flushQueue, resolveQueue } from "@/components/space-thread/queued";
+import { dropJob, dropQueue, enqueue, flushQueue, requeue, resolveQueue, takeTyped } from "@/components/space-thread/queued";
+import { toast } from "@/components/ui/toast";
 import { useConnectors } from "@/hooks/use-connectors";
+import { t } from "@/i18n";
+import { accountWatch } from "@/lib/account-storage";
 import { containerHome } from "@/lib/agent-home/container";
 import { grantsFor, homeGrantsArg, homeMentionsArg } from "@/lib/agent-home/grants";
 import { homeForRequest, rememberHome } from "@/lib/agent-home/home-space";
@@ -24,6 +27,7 @@ import {
   HOST_NOT_SHARED,
   hostSpaceId,
   isUnreachableError,
+  madeOn,
   onAnotherComputer,
   postToSpaceThread,
   retryTarget,
@@ -36,6 +40,8 @@ import {
   type TaskTarget,
   type TaskWhere,
 } from "@/lib/ask-first";
+
+import { agentName } from "./ask-box";
 
 /** The job as the agent is told it: the repo the person picked is a line of it, said once in plain words. */
 export const withRepo = (prompt: string, repo?: { url: string } | null) => (repo ? `${prompt.trim()}\n\nRepo: ${repo.url}` : prompt);
@@ -147,8 +153,47 @@ export function useStartTask(): {
     return "needs-run";
   };
 
+  /**
+   * Sends what the person typed while the Space was being made, in order, now that its job is in: this start's queue,
+   * after what an earlier failed start kept. A message that can't be sent doesn't fail the job (Try again on the job
+   * would start it twice): it stays in the thread and its toast sends it again.
+   */
+  const sendTyped = async (id: string, spaceId: string, pendingId: string | null, left: () => boolean): Promise<void> => {
+    const queue = pendingId ?? spaceId;
+    const kept = askTask(id)?.typed;
+    if (kept?.length) {
+      requeue(queue, kept);
+      updateAskTask(id, { typed: undefined });
+    }
+    resolveQueue(queue, spaceId);
+    try {
+      await flushQueue(queue, async (text) => {
+        const input = await summonInput(spaceId);
+        // Never sent as the next person.
+        if (!left()) await send(spaceId, input)(text);
+      });
+    } catch (e) {
+      if (left()) return dropQueue(queue);
+      toast(t("home.task.send_failed", { name: agentName(askTask(id)?.agent ?? "") }), {
+        description: e instanceof Error ? e.message : String(e),
+        type: "error",
+        group: `typed:${queue}`,
+        action: { label: t("home.task.try_again"), onClick: () => void sendTyped(id, spaceId, pendingId, left) },
+      });
+    }
+  };
+
   const run = (id: string, target: TaskTarget, place?: { pendingId?: string; queued?: boolean; reuse?: string; onCreated?: (spaceId: string) => void }) =>
     void (async () => {
+      // The person who asked may sign out, or switch account, while this waits: the job stops there, so it neither
+      // runs nor is remembered under someone else.
+      const left = accountWatch();
+      // The row the Space is made under: its page takes messages until the Space is ready.
+      let pendingId = place?.pendingId ?? null;
+      const stop = () => {
+        if (pendingId) dropQueue(pendingId);
+        movers.delete(id);
+      };
       try {
         let spaceId = target.kind === "space" ? target.spaceId : null;
         const task0 = askTask(id);
@@ -158,6 +203,7 @@ export function useStartTask(): {
           const status = await hostStatusWhenOnline(
             async () => ((await host?.call("host.status", {} as never).catch(() => null)) ?? null) as HostStatus | null,
           );
+          if (left()) return stop();
           spaceId = hostSpaceId(status);
           if (!spaceId) throw new Error(HOST_NOT_SHARED);
           updateAskTask(id, { spaceId, onHost: true });
@@ -170,9 +216,10 @@ export function useStartTask(): {
         // A Space that already exists, with an agent in it or not: its computer may have gone since it was picked.
         // Asked before anything is handed to it (a Space made below has just answered).
         if (spaceId && target.kind !== "host") await reachOrThrow(spaceId);
+        if (left()) return stop();
         if (!spaceId) {
           const os = target.kind === "create" ? target.os : "linux";
-          const pendingId = place?.pendingId ?? newPendingId();
+          pendingId ??= newPendingId();
           updateAskTask(id, { pendingId });
           let space;
           if (isHome && children) {
@@ -183,6 +230,7 @@ export function useStartTask(): {
               petName((n) => (spaces ?? []).some((x) => x.name === n)),
             );
             space = await createSpace({ ...config, os: "linux" }, pendingId);
+            if (left()) return stop();
             // The spawn capability, whatever the host did with `children` in the config.
             children.setChildrenOn(space.id, true);
             rememberHome(agent, space.id);
@@ -192,14 +240,14 @@ export function useStartTask(): {
             const on = target.kind === "create" && target.on ? { on: target.on } : {};
             space = await createSpace(offer ? { ...offer.args, os, ...on } : { os, ...on }, pendingId);
           }
+          if (left()) return stop();
           spaceId = space.id;
           updateAskTask(id, { spaceId, pendingId: null });
           place?.onCreated?.(spaceId);
-          // A home's message was shown while it was made; it is posted below with its briefing.
-          if (isHome) resolveQueue(pendingId, spaceId);
+          // What waited in its thread shows there until it is sent (a home's job is posted below with its briefing).
+          resolveQueue(pendingId, spaceId);
           if (place?.queued) {
-            // The job (and anything typed meanwhile) waited in the Space's thread: send it now.
-            resolveQueue(pendingId, spaceId);
+            // The job waited in the Space's thread: send it now, then anything typed meanwhile.
             // The picked model goes with the agent when it joins (adding it before the first message names it).
             const t = askTask(id);
             if (t?.model && host && canSummon()) {
@@ -215,8 +263,11 @@ export function useStartTask(): {
                   })
                   .catch(() => null);
             }
-            await flushQueue(pendingId, send(spaceId, await summonInput(spaceId)));
+            const input = await summonInput(spaceId);
+            if (left()) return stop();
+            await flushQueue(pendingId, send(spaceId, input), { jobOnly: true });
             updateAskTask(id, { inSpace: true });
+            await sendTyped(id, spaceId, pendingId, left);
             return;
           }
         }
@@ -229,15 +280,17 @@ export function useStartTask(): {
           // A home takes the job through its member (a new one too): the chosen repo is a line of the message.
           const brief = homeBrief(setupFor(agent, task?.prompt ?? ""), containerHome.abilities());
           const outcome = await reuseHome(spaceId, agent, prompt, task?.model, brief, task?.effort);
-          // Posted for real now (or not at all): the pending copy does not stay.
-          if (place?.pendingId) dropQueue(place.pendingId);
+          // Posted for real now (or not at all): the job's pending copy does not stay.
+          if (pendingId) dropJob(pendingId);
           if (outcome === "posted") {
             updateAskTask(id, { inSpace: true });
+            await sendTyped(id, spaceId, pendingId, left);
             return;
           }
         }
         if (!isHome && place && (await summonIn(spaceId, agent, prompt, task?.model, false, undefined, task?.effort))) {
           updateAskTask(id, { inSpace: true });
+          await sendTyped(id, spaceId, pendingId, left);
           return;
         }
         // The job is the first line of the Space's thread, so the conversation lives with the Space
@@ -246,6 +299,7 @@ export function useStartTask(): {
           posted.add(`${id}\u0000${spaceId}`);
           await postToSpaceThread(host, spaceId, prompt);
         }
+        if (left()) return stop();
         const started = await startRun({
           spaceId,
           agent,
@@ -254,8 +308,12 @@ export function useStartTask(): {
           ...(task?.effort ? { effort: task.effort } : {}),
         });
         updateAskTask(id, { runId: started.run_id, inSpace: true });
+        await sendTyped(id, spaceId, pendingId, left);
       } catch (e) {
-        if (place?.pendingId) dropQueue(place.pendingId);
+        if (left()) return stop();
+        // The job is the task's own; what was typed after it is kept with the task until a try works.
+        const typed = pendingId ? takeTyped(pendingId) : [];
+        if (typed.length) updateAskTask(id, (now) => ({ typed: [...(now.typed ?? []), ...typed] }));
         const raw = e instanceof Error ? e.message : String(e);
         // Its computer couldn't be reached: the job moves to the next one the pool picks, and the task says from where.
         const mover = movers.get(id);
@@ -272,6 +330,7 @@ export function useStartTask(): {
               os: whereOs(next.where),
               spaceId: to.kind === "space" ? to.spaceId : null,
               onHost: to.kind === "host",
+              on: madeOn(to),
               computer: next.computer,
               movedFrom: from,
             });
@@ -318,6 +377,7 @@ export function useStartTask(): {
         os: whereOs(where),
         spaceId: target.kind === "space" ? target.spaceId : null,
         onHost: target.kind === "host",
+        on: madeOn(target),
         ...(home ? { home, named: [...mentions.spaces.map((s) => s.name), ...mentions.machines.map((m) => m.name)] } : {}),
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
@@ -351,11 +411,11 @@ export function useStartTask(): {
         };
         // The job shows in the Space's thread at once, queued until the Space is ready (a home gets it with its briefing instead).
         const first = !home && canSummon() ? firstMessage(core, { members: [], people: [], canAdd: true, connectors }, agent, withRepo(prompt, repo)) : null;
-        if (first?.handle) enqueue(pendingId, first.text);
+        if (first?.handle) enqueue(pendingId, first.text, { job: true });
         // A new home is made first: the message shows in its thread right away, pending until the home can take it.
         else if (home && canSummon()) {
           const shown = firstMessage(core, { members: [], people: [], canAdd: true, connectors }, agent, withRepo(prompt, repo));
-          if (shown?.handle) enqueue(pendingId, shown.text);
+          if (shown?.handle) enqueue(pendingId, shown.text, { job: true });
         }
         run(task.id, target, { pendingId, onCreated, queued: Boolean(first?.handle) });
         go(pendingId);
@@ -373,7 +433,7 @@ export function useStartTask(): {
       const target = where ? taskTarget(where) : retryTarget(task);
       const os = where ? whereOs(where) : task.os;
       const spaceId = target.kind === "space" ? target.spaceId : target.kind === "create" && !where ? task.spaceId : null;
-      updateAskTask(task.id, { error: null, runId: null, pendingId: null, os, spaceId, onHost: target.kind === "host" });
+      updateAskTask(task.id, { error: null, runId: null, pendingId: null, os, spaceId, onHost: target.kind === "host", on: madeOn(target) });
       record("ask_first_task_retried");
       run(task.id, target);
     },

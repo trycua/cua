@@ -214,6 +214,7 @@ public final class SparkleUpdater: NSObject, UpdaterDriving, SPUUpdaterDelegate 
         let code = (error as NSError).code
         if code == Int(SUError.noUpdateError.rawValue) { return }
         tell("failed")
+        MainActor.assumeIsolated { driver.restartAborted() }
         // A check refused because this copy was replaced has asked already.
         guard code != Int(SUError.installationCanceledError.rawValue),
               (error as NSError).domain != Self.errorDomain else { return }
@@ -237,7 +238,11 @@ public final class SparkleUpdater: NSObject, UpdaterDriving, SPUUpdaterDelegate 
 
     /// "Relaunch Cua Spaces to update": the copy on disk is not the one
     /// running. Relaunching runs it, and it updates normally.
-    private static func askToRelaunch(_ replaced: LaunchedBundle.Replacement, launched: LaunchedBundle) {
+    /// A copy that was moved or deleted cannot be opened again from here, so
+    /// that alert only says what to do.
+    static func askToRelaunch(_ replaced: LaunchedBundle.Replacement, launched: LaunchedBundle,
+                              present: (NSAlert) -> NSApplication.ModalResponse = SparkleUpdater.run,
+                              relaunch: (URL) -> Void = SparkleUpdater.relaunch) {
         let alert = NSAlert()
         alert.messageText = "Relaunch Cua Spaces to update"
         if let version = replaced.version {
@@ -250,9 +255,14 @@ public final class SparkleUpdater: NSObject, UpdaterDriving, SPUUpdaterDelegate 
                 + "Quit it and open it again from Applications to update."
         }
         alert.addButton(withTitle: replaced.version == nil ? "OK" : "Later")
-        NSApp.activate()
-        guard replaced.version != nil, alert.runModal() == .alertFirstButtonReturn else { return }
+        let answer = present(alert)
+        guard replaced.version != nil, answer == .alertFirstButtonReturn else { return }
         relaunch(launched.url)
+    }
+
+    private static func run(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        NSApp.activate()
+        return alert.runModal()
     }
 
     /// "Download the update": the disk image, to drag over this copy.

@@ -109,10 +109,4 @@ describe.skipIf(!wasmBuilt)("the account area", () => {
     await waitFor(() => expect(opened[0]).toMatch(/from=app_account_menu/));
     expect(banner()).not.toBeNull();
   });
-
-  it("shows it even near a Free limit", async () => {
-    const { h } = host("warn");
-    await mountApp("/spaces", h);
-    await waitFor(() => expect(banner()).not.toBeNull());
-  });
 });

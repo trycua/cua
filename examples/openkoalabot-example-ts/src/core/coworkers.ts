@@ -5,27 +5,20 @@
  * semantics as the Swift sample's `BotStoreRoutineRunner` and
  * `BotStoreGroupMessenger`:
  *
- * - a routine for a Bot mid-turn is refused (the slot is skipped), never
- *   interrupted; a Bot with a thread that takes a message gets a new turn on
+ * - a routine for a Bot mid-turn, or one whose status cannot be read, is
+ *   refused (the slot is skipped), never interrupted or hired twice; a Bot with a thread that takes a message gets a new turn on
  *   it; otherwise the Bot is hired with the routine's text;
  * - a group member without a thread is hired for the group; one with a
  *   thread gets the framed message (or refuses, and the group shows it).
  */
 import type { GroupDelivery, GroupMessenger } from "@trycua/cua/spaces/groups"
 import { memoryStorage, routineTurnText, type Routine, type RoutineFiring, type RoutineRunner, type RoutineStorage } from "@trycua/cua/spaces/routines"
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { routineFileStorage } from "@trycua/cua/spaces/routines-file"
 import { SETTLED, type BotStore, type BotThread } from "./app.js"
 
-/** A JSON file (written whole, then renamed), or memory when `path` is unset. */
+/** A JSON file (the SDK's: replaced whole, private), or memory when `path` is unset. */
 export function jsonStorage(path: string | undefined): RoutineStorage {
-  if (!path) return memoryStorage()
-  return {
-    load: () => (existsSync(path) ? readFileSync(path, "utf8") : undefined),
-    save: (text) => {
-      writeFileSync(`${path}.tmp`, text)
-      renameSync(`${path}.tmp`, path)
-    },
-  }
+  return path ? routineFileStorage(path) : memoryStorage()
 }
 
 /**
@@ -51,6 +44,11 @@ export class BotStoreRoutineRunner implements RoutineRunner {
       return { kind: "refused", reason: `${bot.name} is mid-turn; the slot was skipped` }
     }
     try {
+      // A failed probe says nothing about the run. Only a run the Space no
+      // longer lists is gone; any other may still be working.
+      if (t && t.state === "unknown" && (await this.store.space.agentList()).some((r) => r.runId === t.runId)) {
+        return { kind: "refused", reason: `${bot.name}'s status could not be read; the slot was skipped` }
+      }
       if (t && t.acceptsMessage) {
         const d = await t.send(text)
         return d.accepted ? { kind: "started", runId: t.runId } : { kind: "refused", reason: d.reason }

@@ -16,10 +16,10 @@ libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time", "macros"] }
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }

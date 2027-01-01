@@ -40,10 +40,6 @@ describe("Reply on an agent's message", () => {
       // Only agents' rows have one.
       expect(b.closest("[data-entry]")?.querySelector("[data-person-name]")).toBeNull();
     }
-    // Hidden until hover or focus, but there for keyboards and touch.
-    expect(buttons[0]!.className).toContain("group-focus-within/msg:opacity-100");
-    expect(buttons[0]!.className).toContain("max-md:opacity-100");
-
     // Clicking a message's text does not reply, fill the box or take focus.
     const row = buttons[0]!.closest<HTMLElement>("[data-entry]")!;
     await act(async () => {
@@ -202,6 +198,20 @@ describe("the composer's chip", () => {
     expect(opt.textContent).toContain("Only people who can give tasks can message everyone");
     fireEvent.keyDown(box, { key: "Enter" });
     expect(box.value).toBe("@ev");
+  });
+
+  it("keeps what is typed while a message is being sent", async () => {
+    let sent!: () => void;
+    const { container } = render(<Composer {...props} onSend={() => new Promise<void>((r) => (sent = r))} />);
+    const box = container.querySelector<HTMLTextAreaElement>("[data-composer]")!;
+    fireEvent.change(box, { target: { value: "first", selectionStart: 5 } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.change(box, { target: { value: "first and second", selectionStart: 16 } });
+    await act(async () => sent());
+    expect(box.value).toBe("and second");
+    fireEvent.keyDown(box, { key: "Enter" });
+    await act(async () => sent());
+    expect(box.value).toBe("");
   });
 
   it("fills the box and focuses it from its handle, once", () => {

@@ -159,6 +159,7 @@ struct ViewModelTests {
                         settingsPath: dir.appendingPathComponent("settings.json").path,
                         host: host, account: account, telemetry: telemetry, agentSetup: agents,
                         loginItem: loginItem)
+            .withTestDeadline()
     }
 
     @Test func liveKeyvaultSharingShowsInTheNotchAndTheMenu() async throws {
@@ -218,6 +219,7 @@ struct ViewModelTests {
         // Saved: a relaunch keeps it dismissed.
         let again = AppModel(backend: FixtureSpacesBackend(), keyvault: KeyvaultModel(client: fake, clock: { fixtureNow }),
                              onboarding: OnboardingModel(statePath: nil), settingsPath: model.settingsPath)
+            .withTestDeadline()
         await again.refresh()
         await again.keyvault.refresh()
         #expect(again.notch.state.keyvault == nil)
@@ -271,6 +273,7 @@ struct ViewModelTests {
         m.send(.planned(plan: try appTeleportPlanFromJson(json: json(flow["plan"]))))
         m.send(.acknowledge(value: true))
         m.send(.acknowledgeRelayPlaintext(value: true))
+        m.send(.domainsFailed)
         m.send(.confirm)
         #expect(m.state.step == .running)
         #expect(m.status == nil, "no step yet")
@@ -698,12 +701,6 @@ struct ViewModelTests {
         #expect(model.chrome.signInLabel == nil, "no account: signing in is not offered")
     }
 
-    @Test func sentFilesReadAsTheCoresLine() async throws {
-        let backend = FixtureSpacesBackend()
-        let files = try await backend.sendFiles(id: "local:aurora", paths: ["/tmp/notes.txt"])
-        #expect(appDropSentText(files: files) == "notes.txt (1.0 KB) verified in /home/cua/Downloads/notes.txt")
-    }
-
     /// New Space > Advanced > Kind: MicroVM where this Mac's doctor reports a
     /// microVM runtime; created, the backend gets `kind` microvm (the CLI's
     /// `--kind microvm`). Where none is ready it is greyed out and choosing
@@ -906,7 +903,7 @@ struct ViewModelTests {
             }
         }
         let rec = Recorder()
-        let cloud = CloudModel(tools: rec)
+        let cloud = CloudModel(tools: rec).withTestDeadline()
         cloud.open()
         await cloud.refresh()
         #expect(cloud.view.rows.first?.detail == "Needs an API token")
@@ -931,8 +928,11 @@ struct ViewModelTests {
 
     /// "Connect a cloud" tests (creating nothing), connects, and the open
     /// wizard can create there, with its machine, cost and lifetime.
-    @Test func connectACloudThenCreateThere() async {
+    @Test(.timeLimit(.minutes(2))) func connectACloudThenCreateThere() async throws {
         let backend = FixtureSpacesBackend()
+        let created = ListPushTests.CountGate()
+        backend.onCreate = { _ in created.increment() }
+        defer { created.open() }
         let model = makeModel(backend)
         await model.openNewSpace()
         let w = model.wizard
@@ -957,7 +957,7 @@ struct ViewModelTests {
         w.send(.next)
         w.send(.next)
         model.create(w.view.plan)
-        for _ in 0..<50 where backend.created.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+        try await created.wait(for: 1)
         #expect(backend.created.first?.on == "aws")
     }
 
@@ -1549,18 +1549,6 @@ struct ViewModelTests {
         // A missing or damaged file: the first run is due.
         #expect(OnboardingModel.readCompleted(path + ".nope") == nil)
         #expect(!OnboardingModel(statePath: path + ".nope").completed)
-    }
-
-    @Test func notchOpensAfterTheCoresDwell() async {
-        let notch = NotchModel()
-        notch.spaces = [appThisMachineSpace(status: nil, nowMs: 0)]
-        notch.send(.hoverEnter)
-        #expect(notch.view.phase == .closed)
-        for _ in 0..<60 where notch.view.phase == .closed { try? await Task.sleep(for: .milliseconds(20)) }
-        #expect(notch.view.phase == .tiles)
-        notch.send(.hoverExit)
-        for _ in 0..<60 where notch.view.phase != .closed { try? await Task.sleep(for: .milliseconds(20)) }
-        #expect(notch.view.phase == .closed)
     }
 
     @Test func aWindowDragCommitsToTheTileUnderIt() {

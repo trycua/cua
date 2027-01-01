@@ -174,6 +174,7 @@ function Test-Prerequisites {
 
     if (-not $SkipRustBuild) {
         if (-not (Test-Tool 'cmake')) { Add-Missing 'CMake (the audio codec build needs it): winget install Kitware.CMake' }
+        if (-not (Test-Tool 'go')) { Add-Missing 'Go (the VM network gateway, cua-netgw.exe): winget install GoLang.Go' }
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         $hasMsvc = $false
         if (Test-Path $vswhere) {
@@ -223,14 +224,14 @@ if ($Missing.Count -gt 0) {
 }
 
 if ($SkipRustBuild) {
-    foreach ($f in @('cua_spaces_ffi.dll', 'cua_node_runtime.node', 'cua.exe')) {
+    foreach ($f in @('cua_spaces_ffi.dll', 'cua_node_runtime.node', 'cua.exe', 'cua-netgw.exe')) {
         if (-not (Test-Path (Join-Path $NativeDir $f))) {
             Stop-Install "-SkipRustBuild: there is no $f in $NativeDir. Build it (node scripts\build-native.mjs) or leave out -SkipRustBuild."
         }
     }
 }
 if (-not $BuildWeb -and -not (Test-Path (Join-Path $WebDist 'index.html'))) {
-    Stop-Install "there is no web UI build at ${WebDist}\index.html, and without it Cua Spaces Local shows ""The new UI is not in this build"". Build it ((cd apps\cua-spaces-web; pnpm install --ignore-workspace --frozen-lockfile; pnpm build)) or leave out -SkipWebBuild."
+    Stop-Install "there is no web UI build at ${WebDist}\index.html, and without it Cua Spaces Local shows ""The new UI is not in this build"". Build it ((cd apps\cua-spaces-web; pnpm install --frozen-lockfile; pnpm build)) or leave out -SkipWebBuild."
 }
 
 Write-Host 'Cua Spaces Local installer' -ForegroundColor Cyan
@@ -251,7 +252,7 @@ $webProc = $null
 $webLog = Join-Path ([System.IO.Path]::GetTempPath()) "cua-local-webui-$PID.log"
 if ($BuildWeb) {
     Write-Step 'building the web UI (apps\cua-spaces-web: pnpm install, pnpm build) in the background'
-    $cmd = "pnpm install --ignore-workspace --frozen-lockfile > ""$webLog"" 2>&1 && pnpm build >> ""$webLog"" 2>&1"
+    $cmd = "pnpm install --frozen-lockfile > ""$webLog"" 2>&1 && pnpm build >> ""$webLog"" 2>&1"
     $webProc = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d', '/c', $cmd -WorkingDirectory $WebApp -PassThru -WindowStyle Hidden
     $null = $webProc.Handle
 }
@@ -307,12 +308,14 @@ try {
     # (CuaChannel::path_is_local). A copy, not a link: no privilege, and PATH never names cua.exe.
     $nativeCli = Join-Path $StageDir 'resources\native\cua.exe'
     Copy-Item -LiteralPath $nativeCli -Destination (Join-Path $stageBin $Local.CliExeName)
-    # The guest init of Windows microVMs sits next to the CLI too (the daemon looks beside its own executable).
+    # The VM network gateway and the guest init of Windows microVMs sit next to the CLI too (the daemon looks beside its own executable).
+    $nativeNetgw = Join-Path $StageDir 'resources\native\cua-netgw.exe'
+    if (Test-Path $nativeNetgw) { Copy-Item -LiteralPath $nativeNetgw -Destination (Join-Path $stageBin 'cua-netgw.exe') }
     $nativeInit = Join-Path $StageDir 'resources\native\cua-microvm-init'
     if (Test-Path $nativeInit) { Copy-Item -LiteralPath $nativeInit -Destination (Join-Path $stageBin 'cua-microvm-init') }
 
     $problems = @()
-    foreach ($f in @($Local.ExeName, 'resources\app.asar', 'resources\native\cua_spaces_ffi.dll', 'resources\native\cua_node_runtime.node', 'resources\web\index.html', "bin\$($Local.CliExeName)")) {
+    foreach ($f in @($Local.ExeName, 'resources\app.asar', 'resources\native\cua_spaces_ffi.dll', 'resources\native\cua_node_runtime.node', 'resources\native\cua-netgw.exe', 'resources\web\index.html', "bin\$($Local.CliExeName)", 'bin\cua-netgw.exe')) {
         if (-not (Test-Path (Join-Path $StageDir $f))) { $problems += "missing $f" }
     }
     if (Test-Path (Join-Path $StageDir 'resources\app-update.yml')) { $problems += 'it has an update feed (resources\app-update.yml)' }

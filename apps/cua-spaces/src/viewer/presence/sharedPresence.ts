@@ -93,7 +93,13 @@ export function acquirePresence(
       .join(spaceId)
       .then(async (info) => {
         const s = new SharedPresence(bridge, info, now);
-        await s.start();
+        try {
+          await s.start();
+        } catch {
+          // Joined all the same: leave, or the others keep seeing this participant.
+          s.stop();
+          return null;
+        }
         return s;
       })
       .catch(() => null);

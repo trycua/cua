@@ -38,9 +38,9 @@
  *
  * Settings are the driver's own `get_config` JSON as-is (`driver.config`);
  * `driver.setConfig` takes `set_config` keys (`cursor.float`,
- * `cursor.marks`, `cursor.rotate`, `cursor.motion.style`, `cursor.badges`).
+ * `cursor.rotate`, `cursor.motion.style`, `cursor.badges`).
  * `agent_cursor.enabled` is the one key that isn't `set_config`'s: the host
- * turns it into `set_agent_cursor_enabled`.
+ * turns it into `set_agent_cursor`.
  */
 
 import { HostError } from "../adapter";

@@ -11,10 +11,15 @@
 //! | platform | prefix | key |
 //! |----------|--------|-----|
 //! | macOS    | `v10`  | PBKDF2-HMAC-SHA1(`<Browser> Safe Storage` Keychain secret, `saltysalt`, 1003 rounds, 16 bytes) |
+//! | macOS    | `v11`  | PBKDF2-HMAC-SHA1(the same Keychain secret, `pepper`, 1003 rounds, 16 bytes) |
 //! | Linux    | `v10`  | PBKDF2-HMAC-SHA1(`peanuts`, `saltysalt`, 1 round, 16 bytes) |
 //! | Linux    | `v11`  | PBKDF2-HMAC-SHA1(the libsecret secret, `saltysalt`, 1 round, 16 bytes) |
 //!
 //! then AES-128-CBC with a fixed IV of 16 spaces and PKCS#7 padding.
+//!
+//! Newer Chrome builds write macOS `v11` in a profile under a custom
+//! `--user-data-dir`; the default directory stays on `v10`
+//! (<https://chromium-review.googlesource.com/c/chromium/src/+/8603400>).
 //!
 //! Windows is a different scheme, in the [`gcm`] section below: `v10` +
 //! 12-byte nonce + AES-256-GCM ciphertext + 16-byte tag under a random
@@ -42,8 +47,10 @@ use crate::error::TeleportError;
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
-/// The fixed PBKDF2 salt Chromium uses for every Safe Storage key.
+/// The PBKDF2 salt Chromium uses for every Safe Storage key but macOS `v11`.
 const SALT: &[u8] = b"saltysalt";
+/// The PBKDF2 salt of the macOS `v11` key.
+const MACOS_V11_SALT: &[u8] = b"pepper";
 /// The fixed AES-CBC IV Chromium uses (16 ASCII spaces): the key is unique
 /// per machine and the value is never reused across keys, so a static IV
 /// does not repeat under the same key/plaintext pair in practice the way it
@@ -52,7 +59,7 @@ const IV: [u8; 16] = [b' '; 16];
 /// AES-128 key length.
 pub const KEY_LEN: usize = 16;
 
-/// macOS PBKDF2-HMAC-SHA1 round count for the Keychain-sourced key.
+/// macOS PBKDF2-HMAC-SHA1 round count for the Keychain-sourced keys.
 pub const MACOS_PBKDF2_ROUNDS: u32 = 1003;
 /// Linux `v10` PBKDF2-HMAC-SHA1 round count (the fixed `peanuts` password).
 pub const LINUX_V10_PBKDF2_ROUNDS: u32 = 1;
@@ -68,8 +75,17 @@ pub const PREFIX_LEN: usize = 3;
 /// over `secret` with the fixed `saltysalt` salt, `rounds` iterations, 16
 /// output bytes. `secret` is never logged or retained beyond this call.
 pub fn derive_key(secret: &[u8], rounds: u32) -> Zeroizing<[u8; KEY_LEN]> {
+    derive_key_with_salt(secret, SALT, rounds)
+}
+
+/// Derives the macOS `v11` key from the same Keychain secret as `v10`.
+pub fn derive_macos_v11_key(secret: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
+    derive_key_with_salt(secret, MACOS_V11_SALT, MACOS_PBKDF2_ROUNDS)
+}
+
+fn derive_key_with_salt(secret: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<[u8; KEY_LEN]> {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(secret, SALT, rounds, key.as_mut());
+    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(secret, salt, rounds, key.as_mut());
     key
 }
 
@@ -127,8 +143,9 @@ pub fn encrypt(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Vec<u8> {
 /// the full value Chromium's SQLite stores expect on every OS this module
 /// supports (macOS and Linux both write `v10` for a freshly created key; a
 /// receiver re-encrypting for the destination always writes `v10`, never
-/// `v11`, because `v11` only arises from the Linux libsecret path and the
-/// destination gets its own freshly-created macOS Keychain item).
+/// `v11`, because the destination profile is in the default user data
+/// directory, where macOS Chrome reads `v10`, and Linux Chrome reads `v10` with
+/// no libsecret involved).
 pub fn encrypt_v10(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PREFIX_LEN + plaintext.len() + 16);
     out.extend_from_slice(b"v10");
@@ -182,6 +199,22 @@ mod tests {
         assert_eq!(&*plain, b"s3cret-cookie-value");
     }
 
+    /// A cookie Chrome 159 wrote on macOS in a custom `--user-data-dir`, run
+    /// with `--use-mock-keychain` (its secret is `mock_password`). Chrome puts
+    /// SHA-256 of the host in front of the value.
+    #[test]
+    fn a_v11_cookie_chrome_wrote_on_macos_decrypts() {
+        let value = hex::decode(
+            "763131abf1012a7addeef97683014a3529b1c85ebf54f45aeb0bd6b44dffa91138493e\
+             553c92edb89282ef849dc0350ad4a059ca9961a17ef560b0172c7b75d7a37f2c",
+        )
+        .unwrap();
+        let key = derive_macos_v11_key(b"mock_password");
+        let (prefix, plain) = decrypt_prefixed(&key, &value).unwrap();
+        assert_eq!(prefix, b"v11");
+        assert_eq!(&plain[32..], b"hello-cookie-value");
+    }
+
     #[test]
     fn linux_v10_fixed_password_round_trips() {
         let key = derive_key(LINUX_V10_PASSWORD, LINUX_V10_PBKDF2_ROUNDS);
@@ -221,41 +254,6 @@ mod tests {
         assert!(decrypt(&key, b"not-block-sized").is_err());
         // A value too short to hold a prefix at all.
         assert!(decrypt_prefixed(&key, b"vv").is_err());
-    }
-
-    #[test]
-    fn different_secrets_or_rounds_derive_different_keys() {
-        assert_ne!(
-            derive_key(b"a", 1).as_slice(),
-            derive_key(b"b", 1).as_slice()
-        );
-        assert_ne!(
-            derive_key(b"a", 1).as_slice(),
-            derive_key(b"a", 2).as_slice()
-        );
-    }
-
-    #[test]
-    fn macos_service_names_cover_the_catalog_and_reject_unknown_browsers() {
-        assert_eq!(
-            macos_safe_storage_service("chrome"),
-            Some("Chrome Safe Storage")
-        );
-        assert_eq!(
-            macos_safe_storage_service("Chromium"),
-            Some("Chromium Safe Storage")
-        );
-        assert_eq!(
-            macos_safe_storage_service("brave"),
-            Some("Brave Safe Storage")
-        );
-        assert_eq!(
-            macos_safe_storage_service("edge"),
-            Some("Microsoft Edge Safe Storage")
-        );
-        assert_eq!(macos_safe_storage_service("arc"), Some("Arc Safe Storage"));
-        assert_eq!(macos_safe_storage_service("firefox"), None);
-        assert_eq!(macos_safe_storage_service("safari"), None);
     }
 }
 

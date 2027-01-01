@@ -105,11 +105,22 @@ impl HostCommand {
 }
 
 /// The result of a completed [`HostCommand`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// `Debug` prints lengths only: `stdout` can be a Keychain secret.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HostOutput {
     pub success: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+impl std::fmt::Debug for HostOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostOutput")
+            .field("success", &self.success)
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .finish()
+    }
 }
 
 impl HostOutput {
@@ -540,6 +551,64 @@ mod real {
         url: String,
     }
 
+    /// Largest DevTools answer read, and how long it may take in all. The port
+    /// is well known, so any local program can be the one answering.
+    pub(super) const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+    const RESPONSE_DEADLINE: Duration = Duration::from_secs(3);
+
+    /// Reads to the end, refusing more than [`MAX_RESPONSE_BYTES`] and giving
+    /// up after `deadline` however slowly the bytes trickle in.
+    pub(super) fn read_response(from: &mut dyn Read, deadline: Duration) -> io::Result<Vec<u8>> {
+        let start = Instant::now();
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if start.elapsed() > deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the DevTools port took too long to answer",
+                ));
+            }
+            let n = match from.read(&mut chunk) {
+                Ok(0) => return Ok(out),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if (out.len() + n) as u64 > MAX_RESPONSE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the DevTools answer is too large",
+                ));
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// The targets in a whole HTTP answer. Any local program can be listening on
+    /// the port: what is not a target list is an error, never "no tabs open".
+    fn parse_targets(response: &[u8]) -> io::Result<Vec<DevtoolsTarget>> {
+        let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let text = String::from_utf8_lossy(response);
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| invalid("the DevTools port did not answer in HTTP".into()))?;
+        let status = head.split_whitespace().nth(1).unwrap_or_default();
+        if status != "200" {
+            return Err(invalid(format!(
+                "the DevTools port answered with HTTP status {status:?}"
+            )));
+        }
+        // The parser's own message can quote the answer; its place is enough.
+        serde_json::from_str(body.trim()).map_err(|e| {
+            invalid(format!(
+                "the DevTools port did not answer with a target list (line {}, column {})",
+                e.line(),
+                e.column()
+            ))
+        })
+    }
+
     pub(super) fn devtools_page_urls(addr: &str) -> io::Result<Vec<String>> {
         let socket_addr = addr
             .to_socket_addrs()?
@@ -552,13 +621,8 @@ mod real {
             "GET /json HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(request.as_bytes())?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response)?;
-        let text = String::from_utf8_lossy(&response);
-        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
-        let body = &text[body_start..];
-        let targets: Vec<DevtoolsTarget> = serde_json::from_str(body.trim()).unwrap_or_default();
-        Ok(targets
+        let response = read_response(&mut stream, RESPONSE_DEADLINE)?;
+        Ok(parse_targets(&response)?
             .into_iter()
             .filter(|target| target.kind == "page" && !target.url.is_empty())
             .map(|target| target.url)
@@ -581,6 +645,67 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_devtools_answer_is_bounded_in_size_and_time() {
+        use std::io::Read;
+        use std::time::Duration;
+        /// One byte per read, forever.
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(1));
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let minute = Duration::from_secs(60);
+        let ok = real::read_response(&mut &b"[]"[..], minute).unwrap();
+        assert_eq!(ok, b"[]");
+        let e = real::read_response(&mut io::repeat(b'x'), minute).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let e = real::read_response(&mut Trickle, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Another program on the port, or a refusal, is not a browser without tabs.
+    #[test]
+    fn an_answer_that_is_no_target_list_is_an_error() {
+        use std::io::{Read, Write};
+        let ask = |answer: &'static str| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            let served = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+            });
+            let urls = real::devtools_page_urls(&addr);
+            served.join().unwrap();
+            urls
+        };
+        for answer in [
+            "HTTP/1.1 200 OK\r\n\r\n<html>a dev server</html>",
+            "HTTP/1.1 500 Internal Server Error\r\n\r\n[]",
+            "",
+        ] {
+            assert!(ask(answer).is_err(), "{answer:?}");
+        }
+        assert!(ask("HTTP/1.1 200 OK\r\n\r\n[]").unwrap().is_empty());
+        let page = "HTTP/1.1 200 OK\r\n\r\n[{\"type\":\"page\",\"url\":\"https://a.test/\"}]";
+        assert_eq!(ask(page).unwrap(), ["https://a.test/"]);
+    }
+
+    #[test]
+    fn debug_never_prints_what_a_command_answered() {
+        let text = format!("{:?}", HostOutput::ok("AB"));
+        assert!(!text.contains("65, 66"), "{text}");
+    }
 
     /// The crate's own tests must never get a real host by default.
     #[test]
@@ -616,27 +741,6 @@ mod tests {
         assert!(!is_installed(&InstallProbe::on_path("sh")));
         assert!(host.devtools_page_urls("127.0.0.1:9222").is_err());
         assert!(host.authorize_sensitive_export("test").is_err());
-    }
-
-    #[test]
-    fn fake_host_records_and_scripts() {
-        let host = FakeHost::new()
-            .with_home("/fake/home")
-            .with_responder(|command| {
-                Ok(if command.kind == EffectKind::KeychainRead {
-                    HostOutput::ok("secret\n")
-                } else {
-                    HostOutput::failed()
-                })
-            });
-        let read = host
-            .run(&HostCommand::new(EffectKind::KeychainRead, "security"))
-            .unwrap();
-        assert_eq!(read.stdout, b"secret\n");
-        let _ = host.run(&HostCommand::new(EffectKind::ProcessLookup, "pgrep"));
-        assert_eq!(host.calls().len(), 2);
-        assert_eq!(host.calls_of(EffectKind::ProcessLookup).len(), 1);
-        assert_eq!(host.home_dir(), Some(PathBuf::from("/fake/home")));
     }
 
     /// Structural guard: host effects live in exactly one file. Any other

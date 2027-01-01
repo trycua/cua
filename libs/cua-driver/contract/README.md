@@ -24,22 +24,20 @@ The typed slice covers the cross-platform session lifecycle tools:
 
 Ordinary calls do not need `start_session`. The runtime creates one implicit
 session for the authenticated transport lease and reuses it until transport
-close, explicit end, or five minutes of inactivity. The deprecated
-`escalate_session` and `get_session_state` tools were removed in 0.48.0; select
-window or desktop modality on each action and use `get_session` for session
-state.
+close, explicit end, or five minutes of inactivity. Select the window or
+desktop on each action and use `get_session` to inspect session state.
 
 It also covers the portable whole-desktop loop:
 
-- `get_desktop_state`
-- `get_screen_size`
-- `get_cursor_position`
-- `move_cursor` with an exact per-call window or desktop `target`
+- `get_desktop_state` for a screenshot, or just display geometry or pointer
+  position with `metadata_only` set to `display` or `pointer`
 - `set_window_frame` for exact, read-back-verified top-level window geometry
 - `invoke_menu` for an exact native application-menu path resolved live at each hop
-- `click` with an exact per-call window or desktop `target`
+- `click` with an exact per-call window or desktop `target`, `count` and `button`
+- `hover` to move the pointer over a point without clicking
 - `drag` and `scroll` in native desktop coordinates
-- `type_text`, `press_key`, and `hotkey` against the foreground application
+- `type_text` and `press_key` against the foreground application, including
+  shortcuts with `modifiers`
 - `clipboard_read` for available types and opt-in plain-text readback
 - `clipboard_write` for text, image, and file-URL clipboard content
 
@@ -51,6 +49,38 @@ explicit `ActionTarget`, and an explicit `InputDeliveryMode`, and returns
 `ActionResult` directly. Native refusals become `DriverError.Tool`.
 See the [0.8 SDK contract migration](../docs/native-window-sdk-migration.md)
 for the intentional SDK break and unchanged CLI/MCP wire forms.
+
+The optional `default_apps` field in a `list_apps` reply maps each available
+category to `{name, identifier, source}`. The identifier is a macOS bundle ID,
+a Linux desktop file ID without `.desktop`, or a Windows app ID or executable
+basename. The source is `os_default`, `running`, or `installed`. A category
+with no permitted choice is omitted. Send `{"defaults_only":true}` to read
+just this summary with empty `apps` and `processes` arrays. The existing typed
+`list_apps` method still returns the inventory. Use the SDK's `default_apps`
+method for the typed summary.
+
+The canonical `browser_window_tabs` tool takes `{"pid":42,"window_id":123}`.
+`BrowserWindowTabs` includes `is_browser`, optional `product`, `family`
+(`chromium`, `gecko`, `webkit` or `unknown`), `status`, nullable `is_private`,
+`tabs`, optional `active_tab_ref` and optional `page`. Only `available` with
+`is_private:false` permits tab or page data. Private windows return
+`private` and `is_private:true`. Unverified providers return `unknown`, and
+other apps return `not_browser`. These last two statuses leave privacy
+unknown. A tab contains `tab_ref`, nullable `active` and optional `title`.
+The active page may have a sanitized `title`, `host` and HTTP(S) origin
+in `url`. A bare address without a scheme can identify a host only.
+
+`select_browser_tab` adds the returned `tab_ref` to the same window target
+and returns `BrowserTabSelection` with those three fields on confirmed
+selection. References are scoped to a session, process lifetime and
+window. Both operations enforce exclusions and the caller's desktop
+permissions independently of browser debugging grants.
+
+The native `launch_app` tool accepts `{"urls":["https://example.org/"]}`
+without an app. It resolves the OS handler using the same evidence as
+`default_apps`. A preference inferred from running or installed apps does
+not authorize opening a URL. Excluding the OS browser refuses this launch.
+The original launch arguments still pass through policy and confirmation.
 
 On macOS, an element's application-defined actions are published in the optional
 `custom_actions` output field as `{name, raw}` records. `name` is the readable
@@ -67,39 +97,17 @@ nodes do not acquire an additional AX round trip.
 The canonical session-owned cursor slice is shared exactly by MCP and both
 generated SDKs:
 
-- `set_agent_cursor_enabled`
-- `set_agent_cursor_motion`
-- `set_agent_cursor_theme`
-- `set_agent_cursor_badge`
+- `set_agent_cursor` to update `enabled` or `badge` on a session
 - `get_agent_cursor_state`
-
-Cursor artwork is selected by installed theme ID. Theme installation and
-dotLottie compilation are intentionally local CLI operations, not SDK or MCP
-tool calls.
-
-The checked-observation slice is also shared by MCP and both generated SDKs:
-
-- `verify_state` evaluates one to eight ANDed predicates against one exact
-  `(pid, window_id)`.
-- Window existence/bounds and semantic accessibility element
-  existence/value/enabled/selected predicates return `satisfied`,
-  `unsatisfied`, or `unknown`.
-- A bounded poll can require consecutive stable samples. `unknown` never
-  implies success.
-- `include_screenshot=true` adds final image content for a multimodal agent
-  harness to interpret. Cua Driver does not OCR or assign task meaning to it.
 
 Session contracts are marked `canonical_runtime`: the same typed Rust input,
 output, and metadata declaration builds the live MCP tool. The preferred action
 target is a tagged union: `{kind:"window", pid, window_id}` or
-`{kind:"desktop", display_id:"primary"}`. Legacy flat `scope`, `pid`, and
-`window_id` fields remain accepted during the compatibility window but cannot
-be mixed with `target`. Desktop contracts
-are marked `portable_subset`: their typed Rust inputs are a deliberately
-narrower projection of the richer macOS, Linux, and Windows runtime schemas.
-Platform handlers retain their existing wire parsers, including the legacy
-desktop-coordinate click projection. The SDK serializes its stricter click
-addressing to those same native fields. Successful
+`{kind:"desktop", display_id:"primary"}`. The SDK uses `target`. Native MCP
+calls may also address a window with `pid` and `window_id` or the desktop
+with `scope: "desktop"`. Do not mix those fields with `target`. Desktop
+contracts are marked `portable_subset` because their typed Rust inputs
+project a subset of the richer platform schemas. Successful
 SDK-path structured payloads are validated against the shared Rust output
 types in the live registry.
 
@@ -116,14 +124,14 @@ schemas as `outputSchema`; all action tools share the closed `ActionResult`
 schema even when their richer runtime input is not part of the portable SDK
 manifest.
 
-See [Action results and postcondition verification](../docs/action-result-contract.md)
+See [Action results](../docs/action-result-contract.md)
 for the wire shape and 0.14 migration guidance.
 
 Compatibility is tracked separately at each boundary:
 
 | Field | Current | Meaning |
 | --- | --- | --- |
-| `contract_version` | `0.9.0` | Generated manifest and typed SDK shape |
+| `contract_version` | `0.12.0` | Generated manifest and typed SDK shape |
 | `tools_list_schema_version` | `1` | cua-driver `tools/list` extension shape |
 | `capability_version` | `1` | Additive capability-token vocabulary |
 | `mcp_protocol_version` | `2025-06-18` | Legacy `initialize.params.protocolVersion` and loopback HTTP compatibility version; modern stdio negotiation is endpoint-owned |

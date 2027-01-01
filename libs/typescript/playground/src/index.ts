@@ -40,7 +40,7 @@ export {
   useRequestStartTime,
   useFindDefaultModel,
 } from './hooks/usePlayground';
-export { useAgentRequest } from './hooks/useAgentRequest';
+export { useAgentRequest, DEFAULT_MAX_AGENT_STEPS } from './hooks/useAgentRequest';
 export { useComputerMapping } from './hooks/useComputerMapping';
 export { useSelectedComputer } from './hooks/useSelectedComputer';
 export { useDarkMode } from './hooks/useDarkMode';

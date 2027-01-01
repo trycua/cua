@@ -519,42 +519,10 @@ $('ghost').addEventListener('change', () => {});
 
 // ── Export ───────────────────────────────────────────────────────────────
 
-let tab = 'ts';
 function renderExport() {
-  let text;
-  if (tab === 'ts') {
-    text = state.mode === 'custom' ? M.specSnippet(state.spec) : M.paramsSnippet(state.params);
-  } else if (state.mode === 'custom') {
-    text =
-      '# Custom motions play in your own renderer (Rust: cua-cursor-motion plan_spec,\n' +
-      '# TypeScript: planSpec). Cua Driver takes one of the six styles and its\n' +
-      '# knobs: pick a style to get its cua-driver config.';
-  } else {
-    const d = M.driverSnippets(state.params, 'demo');
-    text = [
-      '# Default for new sessions',
-      ...d.configSet,
-      '',
-      '# One running session',
-      d.cursorMotion,
-      '',
-      d.callOnly.length
-        ? `# set_agent_cursor_motion (${d.callOnly.join(', ')} only travel this way)`
-        : '# set_agent_cursor_motion',
-      `cua-driver set_agent_cursor_motion '${JSON.stringify(d.setAgentCursorMotion)}'`,
-    ].join('\n');
-  }
-  $('snippet').textContent = text;
+  $('snippet').textContent =
+    state.mode === 'custom' ? M.specSnippet(state.spec) : M.paramsSnippet(state.params);
 }
-document.querySelectorAll('[data-tab]').forEach((b) =>
-  b.addEventListener('click', () => {
-    tab = b.dataset.tab;
-    document
-      .querySelectorAll('[data-tab]')
-      .forEach((x) => x.setAttribute('aria-selected', String(x === b)));
-    renderExport();
-  })
-);
 $('copy').addEventListener('click', async () => {
   await navigator.clipboard.writeText($('snippet').textContent);
   $('copy').textContent = 'Copied';

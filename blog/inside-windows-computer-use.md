@@ -67,7 +67,7 @@ For actions, Cua Driver tries the highest-level route first. If an element has a
 
 Pixel clicks use a layered path. The driver first does a UIA hit-test at the pixel. If the deepest control at that point has an invoke action, it calls that action through accessibility. If the point lands on a canvas, video, WebGL surface, or custom-rendered area, the driver falls through to Win32 input.
 
-The default dispatch mode is `background`. That means Cua Driver will use UIA and `PostMessage`, and it will refuse to steal the user's foreground silently. If the target is a known case where `PostMessage` gets dropped, the tool returns `background_unavailable`. The caller can then choose `dispatch:"foreground"` for that one action.
+The default delivery mode is `background`. That means Cua Driver will use UIA and `PostMessage`, and it will refuse to steal the user's foreground silently. If the target is a known case where `PostMessage` gets dropped, the tool returns `background_unavailable`. The caller can then choose `delivery_mode:"foreground"` for that one action.
 
 That honesty is important on Windows. Some targets really do need the system input queue. Chromium coordinate clicks, GTK buttons, VCL accelerator keys, and WPF drags are examples. When the model needs one of those paths, it should know it is paying a foreground cost instead of accidentally taking over the user's desktop.
 
@@ -119,7 +119,7 @@ Some of that software will get APIs. A lot of it will not. For those apps, the U
 
 Windows background computer-use is background-first, not background-at-any-cost.
 
-Minimized windows have no pixels for WGC to capture, so the right fallback is `capture_mode:"ax"` when the tree is enough. Some app stacks need `SendInput` for specific actions, which means the caller must opt into `dispatch:"foreground"`. Some accessibility providers still lie, hang, or expose less tree than the app visually shows. Session 0 still has no desktop unless the interactive-session daemon is running.
+Minimized windows have no pixels for WGC to capture, so the right fallback is `include_screenshot:false` when the tree is enough. Some app stacks need `SendInput` for specific actions, which means the caller must opt into `delivery_mode:"foreground"`. Some accessibility providers still lie, hang, or expose less tree than the app visually shows. Session 0 still has no desktop unless the interactive-session daemon is running.
 
 Cua Driver returns those cases as explicit errors instead of hiding them. That gives agents something concrete to recover from.
 

@@ -4,7 +4,7 @@
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeftIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, LaptopIcon, Loader2Icon, MonitorIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
   folderLabel,
@@ -23,6 +23,7 @@ import { Timeline } from "@/components/agents/timeline";
 import { Button } from "@/components/ui/button";
 import { toastError } from "@/components/ui/toast";
 import { HOST_NOT_SHARED, hostSpaceId, updateAskTask, type AskTask } from "@/lib/ask-first";
+import { isImeKey } from "@/lib/ime";
 import { chatComputers } from "@/lib/machines";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -30,6 +31,7 @@ import { cn } from "@/lib/utils";
 import { agentName, AppMark } from "./ask-box";
 import { agoLabel } from "./pick-up";
 import { StartFailed } from "./task-view";
+import { useReply } from "./use-reply";
 import { thisComputerLabel, thisComputerText } from "@/lib/host-labels";
 
 /** The earlier messages as the run's timeline rows, before the run's own. */
@@ -84,18 +86,17 @@ export function ImportedTaskView({ task }: { task: AskTask & { imported: NonNull
   const ref = task.runId && task.spaceId ? { spaceId: task.spaceId, runId: task.runId } : null;
   const live = useAgentTimeline(ref);
   const timeline = useMemo<AgentTimeline>(() => ({ ...live, items: [...earlierItems(history), ...live.items] }), [live, history]);
-  const [reply, setReply] = useState("");
   const [starting, setStarting] = useState(false);
-  const lastSent = useRef("");
 
-  const start = async (text: string) => {
+  const start = async (text: string): Promise<boolean> => {
     setStarting(true);
-    lastSent.current = text;
+    // Kept with the task first: Try again still has it after the page was left.
+    updateAskTask(task.id, { prompt: text });
     try {
       const status = (await data?.call("host.status", {} as never).catch(() => null)) as HostStatus | null;
       const spaceId = hostSpaceId(status);
       if (!spaceId) throw new Error(HOST_NOT_SHARED);
-      updateAskTask(task.id, { spaceId, onHost: true, prompt: text, error: null });
+      updateAskTask(task.id, { spaceId, onHost: true, error: null });
       const started = await startRun({
         spaceId,
         agent: task.agent,
@@ -105,23 +106,37 @@ export function ImportedTaskView({ task }: { task: AskTask & { imported: NonNull
         ...(history?.messages.length ? { resumeContext: resumeContext(history.messages) } : {}),
       });
       updateAskTask(task.id, { runId: started.run_id });
+      return true;
     } catch (e) {
       updateAskTask(task.id, { error: e instanceof Error ? e.message : String(e) });
+      return false;
     } finally {
       setStarting(false);
     }
   };
-  const send = async (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || starting) return;
-    setReply("");
-    if (!ref) return start(trimmed);
-    await sendMessage(ref, trimmed).catch(toastError(t("home.task.imported_send_failed", { name })));
+  const send = async (text: string): Promise<boolean> => {
+    if (starting) return false;
+    if (!ref) return start(text);
+    try {
+      await sendMessage(ref, text);
+      return true;
+    } catch (e) {
+      toastError(t("home.task.imported_send_failed", { name }))(e);
+      return false;
+    }
   };
+  const { reply, setReply, sending, submit } = useReply(send);
+  const busy = starting || sending;
 
   const folder = folderLabel(chat.cwd);
   const loading = !history && !historyError;
   const waiting = !ref && !task.error;
+  const startFailed =
+    task.error && !ref ? (
+      <div className="pb-4">
+        <StartFailed error={task.error} name={name} agent={task.agent} host onRetry={() => void (reply.trim() ? submit() : start(task.prompt))} />
+      </div>
+    ) : undefined;
   return (
     <div className="flex h-full flex-col" data-ask-first-task={task.id} data-imported-chat={task.agent}>
       <header /* design-ok: page-wide header rule, as the task view's */ className="flex h-16 shrink-0 items-center gap-3 border-b px-8">
@@ -163,21 +178,14 @@ export function ImportedTaskView({ task }: { task: AskTask & { imported: NonNull
             <Loader2Icon className="size-5 animate-spin" />
           </div>
         ) : historyError && !timeline.items.length ? (
-          <div className="mx-auto w-full max-w-[720px] flex-1 px-8 pt-4 text-[14px] text-muted-foreground" data-earlier-error="">
-            {t("home.task.earlier_error", { name })}
+          <div className="mx-auto flex min-h-0 w-full max-w-[720px] flex-1 flex-col justify-between gap-6 overflow-y-auto px-8 pt-4">
+            <p className="text-[14px] text-muted-foreground" data-earlier-error="">
+              {t("home.task.earlier_error", { name })}
+            </p>
+            {startFailed}
           </div>
         ) : (
-          <Timeline
-            className="flex-1"
-            timeline={timeline}
-            footer={
-              task.error && !ref ? (
-                <div className="pb-4">
-                  <StartFailed error={task.error} name={name} agent={task.agent} host onRetry={() => void start(lastSent.current || task.prompt)} />
-                </div>
-              ) : undefined
-            }
-          />
+          <Timeline className="flex-1" timeline={timeline} footer={startFailed} />
         )}
         <div className="shrink-0 px-8 pb-6">
           <div className="mx-auto flex max-w-[720px] flex-col gap-2">
@@ -191,9 +199,9 @@ export function ImportedTaskView({ task }: { task: AskTask & { imported: NonNull
                 disabled={starting}
                 onChange={(e) => setReply(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (e.key === "Enter" && !e.shiftKey && !isImeKey(e.nativeEvent)) {
                     e.preventDefault();
-                    void send(reply);
+                    void submit();
                   }
                 }}
                 aria-label={t("home.task.next_message", { name })}
@@ -205,14 +213,14 @@ export function ImportedTaskView({ task }: { task: AskTask & { imported: NonNull
               <button
                 type="button"
                 aria-label={t("home.task.send")}
-                disabled={starting || !reply.trim()}
-                onClick={() => void send(reply)}
+                disabled={busy || !reply.trim()}
+                onClick={() => void submit()}
                 className={cn(
                   "flex size-11 shrink-0 items-center justify-center rounded-full",
-                  reply.trim() && !starting ? "bg-primary text-primary-foreground" : "bg-foreground/10 text-muted-foreground",
+                  reply.trim() && !busy ? "bg-primary text-primary-foreground" : "bg-foreground/10 text-muted-foreground",
                 )}
               >
-                {starting ? <Loader2Icon className="size-5 animate-spin" /> : <ArrowUpIcon className="size-5" />}
+                {busy ? <Loader2Icon className="size-5 animate-spin" /> : <ArrowUpIcon className="size-5" />}
               </button>
             </div>
             {waiting ? (

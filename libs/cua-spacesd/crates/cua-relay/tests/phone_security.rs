@@ -95,6 +95,12 @@ async fn start_full(phone_support: bool, phones: bool, grace: Duration) -> Env {
         },
         push: phone_support.then(|| PushConfig::new(hub).with_phones(phones)),
         reconnect_grace: grace,
+        tcp_shares: Some(cua_relay::tcp_shares::TcpShareConfig {
+            ports: (0, 0),
+            listen: std::net::IpAddr::from([127, 0, 0, 1]),
+            public_host: "tcp.relay.test".into(),
+            ..cua_relay::tcp_shares::TcpShareConfig::default()
+        }),
         ..RelayConfig::default()
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1046,6 +1052,7 @@ async fn approving_or_revoking_from_a_phone_needs_a_sign_in_made_just_now() {
     };
     let (status, body) = approve(false).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains(r#""code":"reauth_required""#), "{body}");
     assert!(
         body.contains(
             "approving a phone or computer from a phone needs you to sign in again just now"
@@ -1066,9 +1073,12 @@ async fn approving_or_revoking_from_a_phone_needs_a_sign_in_made_just_now() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    assert!(r.text().await.unwrap().contains(
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "reauth_required");
+    assert_eq!(
+        body["error"],
         "removing another phone or computer from a phone needs you to sign in again just now"
-    ));
+    );
 }
 
 /// Junk registrations made with a stolen token cannot pile up and lock the
@@ -1312,13 +1322,20 @@ async fn an_enrollment_states_what_it_can_host_and_that_is_kept_checked_and_fixe
     );
 }
 
-/// With phone support on, a client that never finishes its headers is dropped
-/// after the header timeout, and headers past the bound are refused before they
-/// cost memory. Without it the relay serves as it always did.
+/// A client that never finishes its headers is dropped after the header
+/// timeout, and headers past the bound are refused before they cost memory,
+/// with phone support or without.
 #[tokio::test]
-async fn with_phone_support_a_slow_or_oversized_header_costs_the_relay_nothing_for_long() {
+async fn a_slow_or_oversized_header_costs_the_relay_nothing_for_long() {
+    tokio::join!(
+        slow_or_oversized_header(true),
+        slow_or_oversized_header(false)
+    );
+}
+
+async fn slow_or_oversized_header(phone_support: bool) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let env = start(true).await;
+    let env = start(phone_support).await;
     let addr = env.base.trim_start_matches("http://").to_string();
 
     // Headers that never finish: closed by the relay within the timeout (and a little).
@@ -1370,6 +1387,41 @@ async fn with_phone_support_a_slow_or_oversized_header_costs_the_relay_nothing_f
         .await
         .unwrap();
     assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+}
+
+/// A connection nothing is asked on is closed, whatever it sent first and
+/// whatever the relay's mode: anyone can open one.
+#[tokio::test]
+async fn a_connection_that_asks_for_nothing_is_closed() {
+    let (on, off) = (start(true).await, start(false).await);
+    // An HTTP/2 preface with empty SETTINGS, and no request.
+    let h2 = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    let sent: [&[u8]; 5] = [
+        b"",
+        b"P",
+        b"PRI * HTTP/2.0\r\n",
+        h2,
+        b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+    ];
+    let mut clients = tokio::task::JoinSet::new();
+    for env in [&on, &off] {
+        for first in sent {
+            let addr = env.base.trim_start_matches("http://").to_string();
+            clients.spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                tcp.write_all(first).await.unwrap();
+                // HTTP/2 is told first, then closed.
+                let limit = cua_relay::server::HEADER_READ_TIMEOUT * 2 + Duration::from_secs(5);
+                let mut got = Vec::new();
+                let closed = tokio::time::timeout(limit, tcp.read_to_end(&mut got)).await;
+                assert!(closed.is_ok(), "held open after {first:?}");
+            });
+        }
+    }
+    while let Some(done) = clients.join_next().await {
+        done.unwrap();
+    }
 }
 
 /// A computer that does not say it serves phones (Cua Spaces from before phones)
@@ -1543,6 +1595,21 @@ async fn a_phone_changes_the_accounts_computers_only_on_a_recent_sign_in() {
             ("POST", format!("/v1/machines/{id}/confirm"), json!({})),
             ("POST", format!("/v1/machines/{id}/leave"), json!({})),
             ("DELETE", format!("/v1/machines/{id}"), json!({})),
+            (
+                "POST",
+                format!("/v1/machines/{id}/tcp-shares"),
+                json!({"token": "a".repeat(40), "target_port": 7777}),
+            ),
+            (
+                "POST",
+                format!("/v1/machines/{id}/tcp-shares/26000/keepalive"),
+                json!({}),
+            ),
+            (
+                "DELETE",
+                format!("/v1/machines/{id}/tcp-shares/26000"),
+                json!({}),
+            ),
         ]
     };
     // The phone's sign-in is an hour old (a refreshed token).
@@ -1592,6 +1659,13 @@ async fn a_phone_changes_the_accounts_computers_only_on_a_recent_sign_in() {
     )
     .await;
     assert!(status.is_success(), "{status} {v}");
+    let (status, v) = calls(
+        "POST",
+        format!("/v1/machines/{id}/tcp-shares"),
+        json!({"token": "a".repeat(40), "target_port": 7777}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
     for age in [3600i64, 0] {
         env.issuer
             .set_auth_time("ada", cua_relay::assertion::now_secs() as i64 - age);

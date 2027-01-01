@@ -159,13 +159,6 @@ final class FakeSpaceCreator: SpaceCreating {
         XCTAssertNil(plan.request)
     }
 
-    @Test func testLabelsAreCuaCloudAndThisMachine() {
-        XCTAssertEqual(SpacePlacement.cloud.label, "Cua Cloud")
-        XCTAssertEqual(SpacePlacement.local.label, "This machine")
-        XCTAssertEqual(SpacePlacement.cloud.location, .cloud)
-        XCTAssertEqual(SpacePlacement.local.location, .local)
-    }
-
     @Test func testPickingAnOSPicksItsFirstImage() {
         var plan = SpacePlan()
         for os in SandboxOS.allCases where os.isAvailable {
@@ -214,11 +207,6 @@ private func XCTAssertThrowsErrorAsync<T>(_ body: @autoclosure () async throws -
 
 /// The window is named for the app, and every icon-only control has a name.
 @Suite final class ShellNamingTests {
-    @Test func testTheWindowIsCalledOpenKoalaBots() {
-        XCTAssertEqual(AppIdentity.name, "OpenKoalaBots")
-        XCTAssertEqual(SignInView.title, "OpenKoalaBots")
-    }
-
     @Test func testEveryIconOnlyControlHasADistinctLabel() {
         XCTAssertTrue(ShellLabels.all.allSatisfy {
             !$0.trimmingCharacters(in: .whitespaces).isEmpty

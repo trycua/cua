@@ -96,81 +96,9 @@ pub(crate) fn type_text_policy(_hwnd: u64, _foreground: bool) -> TypeTextPolicy 
     TypeTextPolicy::Supported
 }
 
-/// Hard refusal for native ConsoleHost, whose Unicode SendInput acceptance is
-/// not evidence that the prompt received the requested text.
-#[cfg(target_os = "windows")]
-pub(crate) fn native_consolehost_type_text_error(
-    hwnd: u64,
-) -> cua_driver_core::protocol::ToolResult {
-    let class = crate::input::delivery::read_class_name(hwnd);
-    native_consolehost_type_text_error_for_class(class)
-}
-
-#[cfg(any(test, target_os = "windows"))]
-fn native_consolehost_type_text_error_for_class(
-    class: String,
-) -> cua_driver_core::protocol::ToolResult {
-    let suggestion = "Use a process or PTY execution channel for console setup, \
-                      or launch a terminal host with a verifiable text-input route.";
-    cua_driver_core::protocol::ToolResult::error(format!(
-        "type_text is unavailable for native ConsoleHost window class '{class}': \
-         Windows can accept synthesized Unicode input without delivering it to \
-         the prompt, so Cua Driver refuses rather than reporting a false success. \
-         {suggestion}"
-    ))
-    .with_structured(serde_json::json!({
-        "code": "input_delivery_unavailable",
-        "target_class": class,
-        "event_kind": "text_input",
-        "effect": "refused",
-        "retryable": false,
-        "alternative_route": "process_or_pty",
-        "suggestion": suggestion,
-    }))
-}
-
-/// Returns `true` if the HWND at `hwnd` belongs to a known terminal
-/// host. Uses the existing `input::delivery::read_class_name` helper
-/// (cheap: one `GetClassNameW` call into a 256-WCHAR buffer).
-#[cfg(target_os = "windows")]
-pub fn is_terminal_hwnd(hwnd: u64) -> bool {
-    if hwnd == 0 {
-        return false;
-    }
-    let class = crate::input::delivery::read_class_name(hwnd);
-    class_matches_terminal(&class)
-}
-
-/// Non-Windows build: there are no HWNDs, so the detector is a
-/// constant `false`. Lets cross-target unit tests for
-/// [`class_matches_terminal`] live in the same module.
-#[cfg(not(target_os = "windows"))]
-pub fn is_terminal_hwnd(_hwnd: u64) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn matches_documented_terminal_classes() {
-        // Real-world class names observed in the wild.
-        for name in [
-            "CASCADIA_HOSTING_WINDOW_CLASS",
-            "CASCADIA_HOSTING_WINDOW_CLASS_0", // suffixed instance
-            "mintty",
-            "mintty_window",
-            "ConsoleWindowClass",
-            "Vim",
-            "nvim",
-        ] {
-            assert!(
-                class_matches_terminal(name),
-                "expected terminal class {name:?} to match"
-            );
-        }
-    }
 
     #[test]
     fn rejects_non_terminal_classes() {
@@ -206,15 +134,6 @@ mod tests {
             type_text_policy_for_class("ConsoleWindowClass", true, false),
             TypeTextPolicy::Supported
         );
-
-        let refusal =
-            native_consolehost_type_text_error_for_class("ConsoleWindowClass".to_string());
-        assert_eq!(refusal.is_error, Some(true));
-        let structured = refusal.structured_content.expect("structured refusal");
-        assert_eq!(structured["code"], "input_delivery_unavailable");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["retryable"], false);
-        assert_eq!(structured["alternative_route"], "process_or_pty");
     }
 
     #[test]

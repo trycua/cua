@@ -121,6 +121,7 @@ npm run typecheck # server and page
 | `computer.test.mjs` | under happy-dom: the window list (one line per window, a PiP button each) and the one drop zone |
 | `plan.test.mjs` | plan to `spaces.create` options (location, kind, engine), refusals, defaults |
 | `server.test.mjs` | loopback + bearer, the whole API against a fake Space, `spaces/create`, window list and per-window stream tickets, the event socket |
+| `malformed-request.test.mjs` | malformed URLs and upgrade requests get a 400, and the server keeps serving |
 | `app.test.mjs` | thread lifecycle, refusal, degraded probes, the one-call roster, verified attachments, teleport consent |
 | `teleport.test.mjs` | the app teleport routes answer that it ships with Cua Spaces; the embedded runtime's session teleport refusal (`HostCapabilityMissing`) reaches the page as that message |
 | `wire.test.mjs`, `webmedia.test.mjs` | framing, codec string, `OpenMedia`, ticket subprotocol |

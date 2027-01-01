@@ -56,8 +56,7 @@ resolve lazily from optional extras:
 
 ```bash
 pip install "cua[sandbox]"   # cua-sandbox: Sandbox, Image, QEMURuntime, ...
-pip install "cua[agent]"     # cua-agent: ComputerAgent, cua.callbacks, cua.tools
-pip install "cua[all]"       # both (the `cua` command is the Rust CLI in libs/cua)
+pip install "cua[all]"       # all optional extras (the `cua` command is the Rust CLI in libs/cua)
 pip install --no-deps cua    # the SDK alone, without the `cua` command (`cua-cli`)
 ```
 
@@ -81,7 +80,9 @@ returns) is always `cua.SandboxHandle`.
 - On PyPI, `cua-cli` is one thin `py3-none-any` wheel of a few KB
   (`cli/build_thin_wheel.py`). The first `cua` run downloads the signed CLI
   archive of the same GitHub release for its machine, checks the SHA-256 the
-  wheel carries, and caches it. Offline or pinned installs: set
+  wheel carries, and caches it. `import cua` never downloads it; the first
+  SDK call that has to start the daemon (`public_url`, `share`) does.
+  Offline or pinned installs: set
   `CUA_CLI_BINARY` to a `cua` binary, or `CUA_CLI_DOWNLOAD_BASE` to a mirror
   of the release archives; `python -m cua_cli fetch` downloads ahead of time
   (Docker images, CI). Local builds (`build_wheel.py --cli`) still put the

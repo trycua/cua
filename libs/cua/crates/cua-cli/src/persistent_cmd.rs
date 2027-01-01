@@ -13,7 +13,7 @@
 //! cua agent notifications --unread
 //! ```
 
-use crate::util::{hint_line, json_line, line};
+use crate::util::{boxed, hint_line, json_line, line};
 use clap::Subcommand;
 use cua_sdk::{Cua, CuaError, PersistentAgentOptions};
 use std::io::Write;
@@ -207,8 +207,8 @@ pub async fn run(
             base_url,
             env_from_host,
         } => {
-            let a = spaces
-                .persistent_agent_create(
+            let a = boxed(|| {
+                spaces.persistent_agent_create(
                     name,
                     harness,
                     space,
@@ -219,7 +219,8 @@ pub async fn run(
                         env: Default::default(),
                     }),
                 )
-                .await?;
+            })
+            .await?;
             if json {
                 show(
                     out,
@@ -236,7 +237,7 @@ pub async fn run(
             }
         }
         PersistentCmd::Persistent => {
-            let all = spaces.persistent_agents().await?;
+            let all = boxed(|| spaces.persistent_agents()).await?;
             if json {
                 let rows: Vec<_> = all
                     .iter()
@@ -275,7 +276,7 @@ pub async fn run(
             }
         }
         PersistentCmd::Tell { name, text } => {
-            let d = spaces.persistent_agent_send(name.clone(), text).await?;
+            let d = boxed(|| spaces.persistent_agent_send(name.clone(), text)).await?;
             if json {
                 show(
                     out,
@@ -295,7 +296,7 @@ pub async fn run(
             }
         }
         PersistentCmd::Save { name } => {
-            let t = spaces.persistent_agent_save(name.clone()).await?;
+            let t = boxed(|| spaces.persistent_agent_save(name.clone())).await?;
             if json {
                 show(
                     out,
@@ -316,7 +317,7 @@ pub async fn run(
             }
         }
         PersistentCmd::Pause { name } => {
-            let r = spaces.agent_pause(name.clone()).await?;
+            let r = boxed(|| spaces.agent_pause(name.clone())).await?;
             if json {
                 show(
                     out,
@@ -332,7 +333,7 @@ pub async fn run(
             }
         }
         PersistentCmd::Resume { name, prompt } => {
-            let r = spaces.agent_resume(name.clone(), prompt).await?;
+            let r = boxed(|| spaces.agent_resume(name.clone(), prompt)).await?;
             if json {
                 show(
                     out,
@@ -352,7 +353,7 @@ pub async fn run(
             }
         }
         PersistentCmd::Forget { name } => {
-            spaces.persistent_agent_remove(name.clone()).await?;
+            boxed(|| spaces.persistent_agent_remove(name.clone())).await?;
             if json {
                 show(out, serde_json::json!({"removed": name}));
             } else {
@@ -375,9 +376,9 @@ pub async fn run(
                     daily,
                     weekly,
                 } => {
-                    let r = spaces
-                        .routine_add(agent, title, prompt, every, daily, weekly)
-                        .await?;
+                    let r =
+                        boxed(|| spaces.routine_add(agent, title, prompt, every, daily, weekly))
+                            .await?;
                     if json {
                         show(
                             out,
@@ -388,7 +389,7 @@ pub async fn run(
                     }
                 }
                 RoutineCmd::Ls { agent } => {
-                    let all = spaces.routines(agent).await?;
+                    let all = boxed(|| spaces.routines(agent)).await?;
                     if json {
                         let rows: Vec<_> = all
                             .iter()
@@ -418,7 +419,7 @@ pub async fn run(
                     }
                 }
                 RoutineCmd::Rm { id } => {
-                    spaces.routine_remove(id.clone()).await?;
+                    boxed(|| spaces.routine_remove(id.clone())).await?;
                     line(
                         out,
                         if json {
@@ -429,7 +430,7 @@ pub async fn run(
                     );
                 }
                 RoutineCmd::Enable { id } | RoutineCmd::Disable { id } => {
-                    let r = spaces.routine_set_enabled(id, on).await?;
+                    let r = boxed(|| spaces.routine_set_enabled(id, on)).await?;
                     line(
                         out,
                         if json {
@@ -446,9 +447,7 @@ pub async fn run(
             machine,
             for_secs,
         } => {
-            let g = spaces
-                .computer_access_grant(name, machine, for_secs)
-                .await?;
+            let g = boxed(|| spaces.computer_access_grant(name, machine, for_secs)).await?;
             if json {
                 show(
                     out,
@@ -459,7 +458,7 @@ pub async fn run(
             }
         }
         PersistentCmd::RevokeComputer { name, machine } => {
-            let n = spaces.computer_access_revoke(name.clone(), machine).await?;
+            let n = boxed(|| spaces.computer_access_revoke(name.clone(), machine)).await?;
             line(
                 out,
                 if json {
@@ -470,12 +469,13 @@ pub async fn run(
             );
         }
         PersistentCmd::ComputerAccess { name, audit } => {
-            let v = spaces
-                .call_tool_json(
+            let v = boxed(|| {
+                spaces.call_tool_json(
                     "computer_access_list".into(),
                     Some(serde_json::json!({"agent": name, "audit": audit}).to_string()),
                 )
-                .await?;
+            })
+            .await?;
             if v.is_error {
                 return Err(CuaError::InvalidArgument(v.text));
             }
@@ -517,12 +517,12 @@ pub async fn run(
             mark_read,
             delete_all,
         } => {
-            let all = spaces.notifications(unread, None).await?;
+            let all = boxed(|| spaces.notifications(unread, None)).await?;
             if mark_read {
-                spaces.notifications_ack(vec![]).await?;
+                boxed(|| spaces.notifications_ack(vec![])).await?;
             }
             if delete_all {
-                spaces.notifications_delete(vec![], true).await?;
+                boxed(|| spaces.notifications_delete(vec![], true)).await?;
             }
             if json {
                 let rows: Vec<_> = all.iter().map(|n| serde_json::json!({"id": n.id, "at_ms": n.at_ms,

@@ -188,12 +188,16 @@ fn install_signals() -> io::Result<libc::c_int> {
     Ok(fds[0])
 }
 
+fn poll_timeout_ms(timeout: Option<Duration>) -> libc::c_int {
+    match timeout {
+        None => -1,
+        Some(d) => d.as_millis().saturating_add(1).min(i32::MAX as u128) as libc::c_int,
+    }
+}
+
 /// Waits up to `timeout` for the pipe and returns the signals in it.
 fn wait_signals(fd: libc::c_int, timeout: Option<Duration>) -> Vec<libc::c_int> {
-    let ms = match timeout {
-        None => -1,
-        Some(d) => d.as_millis().min(i32::MAX as u128) as libc::c_int + 1,
-    };
+    let ms = poll_timeout_ms(timeout);
     let mut p = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -214,8 +218,26 @@ fn wait_signals(fd: libc::c_int, timeout: Option<Duration>) -> Vec<libc::c_int> 
     out
 }
 
+/// Logs to standard error, or not at all. PID 1 must outlive its log: whoever
+/// reads it may be gone (a write fails, and `eprintln!` would panic) or have
+/// stopped reading (a write blocks, and no signal would be forwarded and no
+/// child reaped until it goes on).
 fn say(msg: impl std::fmt::Display) {
-    eprintln!("cua-spacesd supervise: {msg}");
+    let mut line = format!("cua-spacesd supervise: {msg}").into_bytes();
+    // A pipe that polls writable takes this much without blocking.
+    line.truncate(libc::PIPE_BUF - 1);
+    line.push(b'\n');
+    let mut stderr = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and a buffer that outlives the write.
+    unsafe {
+        if libc::poll(&mut stderr, 1, 0) > 0 {
+            let _ = libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+        }
+    }
 }
 
 /// The exit code a wait status stands for (`128 + n` for a signal).
@@ -229,16 +251,34 @@ pub fn decode_status(status: libc::c_int) -> i32 {
     }
 }
 
+/// Whether a standard stream of this kind is given to the command's user: a
+/// pipe, socket, file or terminal belongs to the command, while any other
+/// device is the whole Space's. Whoever owns `/dev/null` can close it to
+/// everybody else, root's services included.
+fn is_handed_over(mode: libc::mode_t, terminal: bool) -> bool {
+    match mode & libc::S_IFMT {
+        libc::S_IFCHR => terminal,
+        libc::S_IFBLK => false,
+        _ => true,
+    }
+}
+
 /// Drops to `id` between fork and exec: supplementary groups, gid, uid.
 ///
 /// The standard streams are handed to the user first, as a container
 /// runtime does for a command that runs as a user: images log to
 /// `/dev/stdout` and `/dev/stderr` (nginx, for one), which the user could
-/// not open while the pipes behind them belong to root.
+/// not open while the pipes behind them belong to root. A device such as
+/// `/dev/null` is not theirs alone (see [`is_handed_over`]).
 fn drop_to(id: &user::Identity, name: Option<&CString>) -> io::Result<()> {
     unsafe {
         for fd in 0..3 {
-            libc::fchown(fd, id.uid as _, id.gid as _);
+            let mut stat: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut stat) == 0
+                && is_handed_over(stat.st_mode, libc::isatty(fd) == 1)
+            {
+                libc::fchown(fd, id.uid as _, id.gid as _);
+            }
         }
         let ok = match name {
             Some(n) => libc::initgroups(n.as_ptr(), id.gid as _) == 0,
@@ -251,6 +291,17 @@ fn drop_to(id: &user::Identity, name: Option<&CString>) -> io::Result<()> {
     Ok(())
 }
 
+/// The text of an account file, empty when the image has none. One entry may
+/// hold bytes that are not UTF-8 (a full name in Latin-1): it must not hide
+/// the others.
+fn read_accounts(path: &str) -> io::Result<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{path}: {e}"))),
+    }
+}
+
 fn spawn_workload(w: &Workload) -> io::Result<u32> {
     let mut cmd = Command::new(&w.argv[0]);
     cmd.args(&w.argv[1..]);
@@ -261,8 +312,8 @@ fn spawn_workload(w: &Workload) -> io::Result<u32> {
         cmd.current_dir(d);
     }
     if let Some(spec) = w.user.as_deref().filter(|u| !u.trim().is_empty()) {
-        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-        let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
+        let passwd = read_accounts("/etc/passwd")?;
+        let group = read_accounts("/etc/group")?;
         let id = user::resolve(spec, &passwd, &group)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let (uid, gid) = unsafe { (libc::geteuid() as u32, libc::getegid() as u32) };
@@ -270,7 +321,10 @@ fn spawn_workload(w: &Workload) -> io::Result<u32> {
             if let Some(h) = &id.home {
                 cmd.env("HOME", h);
             }
-            let name = id.name.as_ref().and_then(|n| CString::new(n.as_str()).ok());
+            let name = id
+                .groups_of
+                .as_ref()
+                .and_then(|n| CString::new(n.as_str()).ok());
             unsafe {
                 cmd.pre_exec(move || drop_to(&id, name.as_ref()));
             }
@@ -492,10 +546,55 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_is_not_utf8_does_not_hide_the_other_accounts() {
+        let name = format!("cua-supervise-passwd-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let passwd = b"jos:x:1000:1000:Jos\xe9:/home/jos:/bin/sh\n\
+            app:x:1001:1002::/srv/app:/bin/sh\n";
+        std::fs::write(&path, passwd).unwrap();
+        let read = read_accounts(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let id = user::resolve("app", &read.unwrap(), "").unwrap();
+        assert_eq!((id.uid, id.gid), (1001, 1002));
+        assert_eq!(id.home.as_deref(), Some("/srv/app"));
+        assert_eq!(read_accounts("/nonexistent/passwd").unwrap(), "");
+        assert!(read_accounts("/").is_err());
+    }
+
+    #[test]
+    fn shared_devices_are_not_handed_to_the_commands_user() {
+        use std::os::unix::fs::MetadataExt;
+        let null = std::fs::metadata("/dev/null").unwrap().mode() as libc::mode_t;
+        assert!(!is_handed_over(null, false));
+        assert!(!is_handed_over(libc::S_IFBLK | 0o600, false));
+        assert!(is_handed_over(libc::S_IFCHR | 0o620, true), "a terminal");
+        for kind in [libc::S_IFIFO, libc::S_IFSOCK, libc::S_IFREG] {
+            assert!(is_handed_over(kind | 0o600, false));
+        }
+    }
+
+    #[test]
     fn wait_statuses_decode_like_a_shell() {
         // exit(7) is 7 << 8; killed by SIGKILL is 9.
         assert_eq!(decode_status(7 << 8), 7);
         assert_eq!(decode_status(libc::SIGKILL), 128 + 9);
         assert_eq!(decode_status(0), 0);
+    }
+
+    #[test]
+    fn poll_timeout_does_not_overflow_on_large_durations() {
+        assert_eq!(poll_timeout_ms(None), -1);
+        assert_eq!(poll_timeout_ms(Some(Duration::ZERO)), 1);
+        assert_eq!(poll_timeout_ms(Some(Duration::from_millis(100))), 101);
+        assert_eq!(
+            poll_timeout_ms(Some(Duration::from_millis(i32::MAX as u64))),
+            i32::MAX,
+            "clamped, never overflows"
+        );
+        assert_eq!(
+            poll_timeout_ms(Some(Duration::from_millis(i32::MAX as u64 + 1000))),
+            i32::MAX
+        );
+        assert_eq!(poll_timeout_ms(Some(Duration::MAX)), i32::MAX);
     }
 }

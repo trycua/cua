@@ -92,29 +92,10 @@ enum JoinWithCode {
     /// Runs `cua <args>` off the main thread; throws the failure message on
     /// a non-zero exit, and after `timeout` seconds (the process is stopped).
     static func run(cua: String, args: [String], timeout: TimeInterval = JoinWithCode.timeout) async throws {
-        let (status, err) = await Task.detached { () -> (Int32, String) in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: cua)
-            process.arguments = args
-            process.environment = ProcessInfo.processInfo.environment
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            let pipe = Pipe()
-            process.standardError = pipe
-            do { try process.run() } catch { return (-1, "Could not start cua: \(error.localizedDescription)") }
-            let timer = DispatchSource.makeTimerSource(queue: .global())
-            nonisolated(unsafe) var timedOut = false
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler { timedOut = true; process.terminate() }
-            timer.resume()
-            // Reads to EOF, so a chatty child never blocks on a full pipe.
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            timer.cancel()
-            if timedOut { return (-1, "Joining timed out after \(Int(timeout)) seconds") }
-            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
-        }.value
-        if status != 0 { throw FailedRun(message: failureMessage(stderr: err, status: status)) }
+        let r = await BoundedProcess.result(cua, args, timeout: timeout)
+        if let why = r.launchFailure { throw FailedRun(message: "Could not start cua: \(why)") }
+        if r.timedOut { throw FailedRun(message: "Joining timed out after \(Int(timeout)) seconds") }
+        if r.status != 0 { throw FailedRun(message: failureMessage(stderr: r.stderr, status: r.status)) }
     }
 
     struct FailedRun: Error { let message: String }

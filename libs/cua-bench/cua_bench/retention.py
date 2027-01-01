@@ -13,11 +13,12 @@ the runs directory grows with every benchmark.
   ``CUA_BENCH_MAX_RESULTS_SIZE`` environment variables, or ``cb prune --runs
   --keep N`` / ``--older-than DAYS``. Retention removes whole runs, oldest
   first, and never the run that just finished or a run that is still going
-  (its ``run.pid`` names a live process).
+  (see :mod:`cua_bench.sessions.process`).
 """
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
+
+from cua_bench.sessions import process
 
 #: Default size above which cua-bench warns about the results directory.
 DEFAULT_WARN_BYTES = 10 * 1024**3
@@ -42,7 +45,8 @@ def parse_size(text: str) -> int:
 
 def format_size(size: float) -> str:
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if size < 1024 or unit == "TiB":
+        limit = 1023.5 if unit == "B" else 1023.95
+        if size < limit or unit == "TiB":
             return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} TiB"
@@ -109,6 +113,13 @@ class Retention:
     max_age_days: Optional[float] = None
     max_bytes: Optional[int] = None
 
+    def __post_init__(self) -> None:
+        # Every run is past a negative limit, so it would delete them all.
+        for name in ("keep_runs", "max_age_days", "max_bytes"):
+            value = getattr(self, name)
+            if value is not None and not (math.isfinite(value) and value >= 0):
+                raise ValueError(f"{name} must be zero or more, got {value}")
+
     @property
     def enabled(self) -> bool:
         return any(v is not None for v in (self.keep_runs, self.max_age_days, self.max_bytes))
@@ -141,33 +152,41 @@ class Retention:
         )
 
 
-def _pid_alive(pid: int) -> bool:
+def active_runs(sessions: Iterable[dict]) -> set[Path]:
+    """Directories of the runs in ``runs.json`` that are still going, wherever
+    ``--output-dir`` put them."""
+    dirs = {Path(s["output_dir"]).parent for s in sessions if s.get("output_dir")}
+    return {d.resolve() for d in dirs if process.active(d)}
+
+
+def must_keep(run_dir: Path, protected: Iterable[Path] = ()) -> bool:
+    """Whether ``run_dir`` is, or contains, a ``protected`` (resolved) run, or
+    its own process is still going."""
+    resolved = run_dir.resolve()
+    return any(p.is_relative_to(resolved) for p in protected) or process.active(run_dir)
+
+
+def _runs_by_age(runs_dir: Path) -> dict[Path, float]:
+    """Run directories, newest first, with their modification times.
+
+    Another run may be pruning too, so a directory can go at any moment.
+    """
+    ages: dict[Path, float] = {}
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+        for path in Path(runs_dir).iterdir():
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    ages[path] = path.stat().st_mtime
+            except FileNotFoundError:
+                continue
     except OSError:
-        return False
-    return True
-
-
-def _running(run_dir: Path) -> bool:
-    try:
-        pid = int((run_dir / "run.pid").read_text().strip())
-    except (OSError, ValueError):
-        return False
-    return _pid_alive(pid)
+        return {}
+    return dict(sorted(ages.items(), key=lambda item: item[1], reverse=True))
 
 
 def run_dirs(runs_dir: Path) -> list[Path]:
     """Run directories, newest first (by modification time)."""
-    try:
-        dirs = [p for p in Path(runs_dir).iterdir() if p.is_dir() and not p.is_symlink()]
-    except OSError:
-        return []
-    return sorted(dirs, key=lambda p: p.stat().st_mtime, reverse=True)
+    return list(_runs_by_age(runs_dir))
 
 
 def plan(
@@ -182,16 +201,14 @@ def plan(
         return []
     now = time.time() if now is None else now
     protected = {Path(p).resolve() for p in protect}
-    runs = run_dirs(runs_dir)
+    ages = _runs_by_age(runs_dir)
+    runs = list(ages)
     doomed: list[Path] = []
     for index, run in enumerate(runs):
-        if run.resolve() in protected or _running(run):
+        if must_keep(run, protected):
             continue
         too_many = policy.keep_runs is not None and index >= policy.keep_runs
-        too_old = (
-            policy.max_age_days is not None
-            and now - run.stat().st_mtime > policy.max_age_days * 86_400
-        )
+        too_old = policy.max_age_days is not None and now - ages[run] > policy.max_age_days * 86_400
         if too_many or too_old:
             doomed.append(run)
     if policy.max_bytes is not None:
@@ -200,11 +217,24 @@ def plan(
         for run in reversed(runs):  # oldest first
             if total <= policy.max_bytes:
                 break
-            if run in doomed or run.resolve() in protected or _running(run):
+            if run in doomed or must_keep(run, protected):
                 continue
             doomed.append(run)
             total -= sizes[run]
-    return sorted(doomed, key=lambda p: p.stat().st_mtime)
+    return sorted(doomed, key=ages.__getitem__)
+
+
+def remove_tree(path: Path) -> Optional[OSError]:
+    """Deletes as much of the directory ``path`` as it can; returns why it is
+    still there, or None when it is gone. Another run may be deleting it too."""
+    errors: list[OSError] = []
+
+    def on_error(_function, _path, error: OSError) -> None:
+        if not isinstance(error, FileNotFoundError):
+            errors.append(error)
+
+    shutil.rmtree(path, onexc=on_error)
+    return errors[0] if errors and os.path.lexists(path) else None
 
 
 def apply(
@@ -213,12 +243,12 @@ def apply(
     protect: Iterable[Path] = (),
     dry_run: bool = False,
 ) -> list[Path]:
-    """Deletes what :func:`plan` returns (unless ``dry_run``); returns it."""
+    """Deletes what :func:`plan` returns. Returns the runs that are gone, or
+    with ``dry_run`` the ones that would be."""
     doomed = plan(runs_dir, policy, protect)
-    if not dry_run:
-        for run in doomed:
-            shutil.rmtree(run, ignore_errors=True)
-    return doomed
+    if dry_run:
+        return doomed
+    return [run for run in doomed if remove_tree(run) is None]
 
 
 #: ``cb interact --view`` traces kept (newest first) when no --trace-out is given.

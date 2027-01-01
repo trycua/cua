@@ -85,35 +85,67 @@ pub fn display_pairing_code(code: &str) -> String {
 /// [`DEFAULT_RELAY_URL`] (a staging relay is always named, since the
 /// machine being added has no `CUA_ENV`).
 pub fn add_machine_url(code: &str, relay: &str) -> String {
+    add_machine_url_at(&add_machine_base_url(), code, relay)
+}
+
+/// [`add_machine_url`] under `base`, which is a setting and may not be a URL.
+fn add_machine_url_at(base: &str, code: &str, relay: &str) -> String {
     let code = display_pairing_code(code);
     let relay = relay.trim().trim_end_matches('/');
-    let base = add_machine_base_url();
     if relay.is_empty() || relay == DEFAULT_RELAY_URL {
         format!("{base}/{code}")
     } else {
-        let mut url = url::Url::parse(&format!("{base}/{code}")).expect("static add-machine URL");
-        url.query_pairs_mut().append_pair("relay", relay);
-        url.to_string()
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("relay", relay)
+            .finish();
+        format!("{base}/{code}?{query}")
     }
 }
 
+/// `word` quoted for PowerShell when it needs it.
+fn powershell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/%+=".contains(c))
+    {
+        return word.to_string();
+    }
+    let mut quoted = String::from("'");
+    for c in word.chars() {
+        // PowerShell also ends a quoted string at a typographic quote.
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// The one-line command that installs `cua` and adds the machine:
-/// `os` is `windows` for PowerShell, anything else for sh.
+/// `os` is `windows` for PowerShell, anything else for sh. The code and the
+/// relay are quoted: a person pastes the line into a shell.
 pub fn install_command(code: &str, relay: &str, os: &str) -> String {
     let code = display_pairing_code(code);
     let relay = relay.trim().trim_end_matches('/');
     let custom = !relay.is_empty() && relay != DEFAULT_RELAY_URL;
     if os.eq_ignore_ascii_case("windows") {
-        let mut cmd =
-            format!("& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair {code}");
+        let mut cmd = format!(
+            "& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair {}",
+            powershell_quote(&code)
+        );
         if custom {
-            cmd.push_str(&format!(" -Relay {relay}"));
+            cmd.push_str(&format!(" -Relay {}", powershell_quote(relay)));
         }
         cmd
     } else {
-        let mut cmd = format!("curl -fsSL https://cua.ai/install.sh | sh -s -- --pair {code}");
+        let mut cmd = format!(
+            "curl -fsSL https://cua.ai/install.sh | sh -s -- --pair {}",
+            crate::direct::shell_quote(&code)
+        );
         if custom {
-            cmd.push_str(&format!(" --relay {relay}"));
+            cmd.push_str(&format!(" --relay {}", crate::direct::shell_quote(relay)));
         }
         cmd
     }
@@ -127,10 +159,11 @@ impl PairingCodeToken {
     /// From what the person typed (see [`normalize_pairing_code`]).
     pub fn parse(input: &str) -> Result<Self> {
         normalize_pairing_code(input).map(Self).ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "{:?} is not a pairing code (12 letters and digits, like K7QM-4XPB-2RHD)",
-                input.trim()
-            ))
+            // Not what was typed: it is a working code but for a slip, and
+            // errors end up in logs and reports.
+            Error::InvalidArgument(
+                "that is not a pairing code (12 letters and digits, like K7QM-4XPB-2RHD)".into(),
+            )
         })
     }
 
@@ -164,7 +197,7 @@ pub struct PairingCodeRequest {
 }
 
 /// A pairing code of the account.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairingCode {
     /// `pc_…`.
     pub id: String,
@@ -192,6 +225,22 @@ pub struct PairingCode {
     /// The machine it added.
     #[serde(default)]
     pub machine: Option<String>,
+}
+
+impl std::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingCode")
+            .field("id", &self.id)
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field("state", &self.state)
+            .field("name", &self.name)
+            .field("team", &self.team)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("used_at", &self.used_at)
+            .field("machine", &self.machine)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -291,7 +340,16 @@ impl RelayClient {
                 .unwrap_or(0)
         };
         let (machine, name) = loop {
-            let codes = self.pairing_codes(token).await?;
+            let codes = match self.pairing_codes(token).await {
+                // The relay is away for a moment (a deploy): the code may
+                // still be used, so the wait goes on.
+                Err(e) if e.is_transient() && now() < until => {
+                    tracing::debug!("pairing codes not read; asked again: {e}");
+                    tokio::time::sleep(poll).await;
+                    continue;
+                }
+                codes => codes?,
+            };
             let c = codes.into_iter().find(|c| c.id == code_id);
             match c {
                 Some(c) if c.state == "used" && c.machine.is_some() => {
@@ -400,6 +458,38 @@ mod tests {
         assert_eq!(
             install_command("K7QM4XPB2RHD", "https://r.example", "windows"),
             "& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair K7QM-4XPB-2RHD -Relay https://r.example"
+        );
+    }
+
+    #[test]
+    fn install_commands_quote_what_a_shell_would_act_on() {
+        let relay = "https://r.example/?a=1&b=$(id);x";
+        assert_eq!(
+            install_command("K7QM4XPB2RHD", relay, "linux"),
+            "curl -fsSL https://cua.ai/install.sh | sh -s -- --pair K7QM-4XPB-2RHD --relay 'https://r.example/?a=1&b=$(id);x'"
+        );
+        assert_eq!(
+            install_command("K7QM4XPB2RHD", relay, "windows"),
+            "& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair K7QM-4XPB-2RHD -Relay 'https://r.example/?a=1&b=$(id);x'"
+        );
+        // A quote does not end the quoting, a typographic one included.
+        assert!(
+            install_command("x", "https://r/';id;'", "linux")
+                .ends_with(r"'https://r/'\'';id;'\'''")
+        );
+        assert!(
+            install_command("x", "https://r/';id;\u{2019}", "windows")
+                .ends_with("'https://r/'';id;\u{2019}\u{2019}'")
+        );
+        // A code that is not one is shown as it came, and quoted too.
+        assert!(install_command("a;id", "", "linux").ends_with("--pair 'a;id'"));
+    }
+
+    #[test]
+    fn a_site_setting_that_is_not_a_url_still_makes_a_link() {
+        assert_eq!(
+            add_machine_url_at("cua.test/add", "K7QM4XPB2RHD", "https://r.example"),
+            "cua.test/add/K7QM-4XPB-2RHD?relay=https%3A%2F%2Fr.example"
         );
     }
 

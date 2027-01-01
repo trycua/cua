@@ -159,3 +159,84 @@ async fn times_out() {
     assert!(matches!(err, Error::Timeout(_)), "{err:?}");
     hold.abort();
 }
+
+/// A client whose gateway credentials never come.
+async fn client_with_stalled_credentials() -> SpacesdClient {
+    let options = ConnectOptions::parse("http://127.0.0.1:9")
+        .unwrap()
+        .probe(false)
+        .gateway(std::sync::Arc::new(|_refresh: bool| std::future::pending()));
+    SpacesdClient::connect(options).await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_timeout_covers_fetching_the_credentials() {
+    let env = client_with_stalled_credentials().await;
+    let call = env.http(HttpCall {
+        method: "GET".into(),
+        path: "/mcp".into(),
+        timeout: Some(Duration::from_millis(200)),
+        ..Default::default()
+    });
+    let err = tokio::time::timeout(Duration::from_secs(60), call)
+        .await
+        .expect("the call's own timeout ends it")
+        .unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_websocket_deadline_covers_fetching_the_credentials() {
+    let env = client_with_stalled_credentials().await;
+    let opened = tokio::time::timeout(Duration::from_secs(60), env.open_websocket("/media"))
+        .await
+        .expect("the setup deadline ends it");
+    let err = opened.map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&err, Error::Transport(m) if m.contains("timed out")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_response_that_breaks_off_is_a_transport_error_not_a_size_limit() {
+    let (url, server) =
+        one_shot(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\ncut".to_vec()).await;
+    let env = client(&url, None).await;
+    let err = env
+        .http(HttpCall {
+            method: "GET".into(),
+            path: "/status".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Transport(_)), "{err:?}");
+    assert!(!err.to_string().contains("size limit"), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unannounced_oversized_response_is_still_a_size_limit() {
+    let (url, server) = one_shot(
+        format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{}",
+            "s".repeat(64)
+        )
+        .into_bytes(),
+    )
+    .await;
+    let env = client(&url, None).await;
+    let err = env
+        .http(HttpCall {
+            method: "GET".into(),
+            path: "/status".into(),
+            max_response_bytes: Some(8),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    assert!(err.to_string().contains("size limit"), "{err}");
+    server.await.unwrap();
+}

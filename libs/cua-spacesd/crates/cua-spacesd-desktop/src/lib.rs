@@ -43,8 +43,12 @@ mod driver_input;
 #[cfg(target_os = "linux")]
 mod encoded_capture;
 pub mod encoder_probe;
+#[cfg(any(target_os = "linux", test))]
+mod file_uri;
 pub mod grpc;
 mod h264_limits;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod helper_process;
 #[cfg(target_os = "linux")]
 mod linux_capture;
 #[cfg(target_os = "linux")]
@@ -58,7 +62,7 @@ pub(crate) mod linux_x11;
 mod tool_input;
 
 use cua_driver_core::protocol::{Content, ToolResult};
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 use cua_media_protocol::{
     AccessibilitySnapshotId, ActionCapability, ActionDeliveryGuarantee, SessionPolicy,
     SurfaceGeometry, TargetEpoch, TargetGrant, TargetHandle, WindowDescriptor,
@@ -105,37 +109,12 @@ pub(crate) fn human_input_session(principal_id: &str) -> String {
     format!("rcdp-human:{principal_id}")
 }
 
-/// Trusted-adapter arguments for a tool call in the human-input `session`:
-/// the private session id and `_input_origin: human` (both reserved, so no
-/// public caller can supply them).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn human_input_arguments(
-    session: &str,
-    mut arguments: serde_json::Map<String, serde_json::Value>,
-) -> serde_json::Value {
-    arguments.insert("_session_id".into(), session.to_owned().into());
-    arguments.insert(
-        cua_driver_core::agent_cursor::INPUT_ORIGIN_ARG.into(),
-        cua_driver_core::agent_cursor::InputOrigin::Human
-            .as_str()
-            .into(),
-    );
-    serde_json::Value::Object(arguments)
-}
 /// Actions the Linux X11/XTest input backend can inject. Advertised as the
 /// target's action capabilities so cua-spacesd accepts these tools over the action
 /// channel; each is a background-safe guarantee (see `action_guarantee`).
 #[cfg(target_os = "linux")]
-const LINUX_INPUT_ACTIONS: &[&str] = &[
-    "click",
-    "double_click",
-    "right_click",
-    "scroll",
-    "drag",
-    "press_key",
-    "hotkey",
-    "type_text",
-];
+const LINUX_INPUT_ACTIONS: &[&str] =
+    &["click", "hover", "scroll", "drag", "press_key", "type_text"];
 #[cfg(target_os = "macos")]
 const MAX_NATIVE_APP_ICON_BYTES: u64 = 8 * 1024 * 1024;
 type NativeGeometryCallback = Arc<dyn Fn(u32, u32) + Send + Sync>;
@@ -145,27 +124,60 @@ struct CatalogEntry {
     target: ProviderTarget,
     native: NativeTarget,
     active: bool,
+    /// The refresh that last saw the window.
+    seen: u64,
 }
 
 #[derive(Default)]
 struct TargetCatalog {
     by_native: HashMap<NativeTarget, CatalogEntry>,
     by_handle: HashMap<TargetHandle, NativeTarget>,
-    by_provider_id: HashMap<ProviderTargetId, NativeTarget>,
+    by_key: HashMap<BackendTargetKey, NativeTarget>,
     by_grant: HashMap<TargetGrant, NativeTarget>,
+    /// Refreshes so far, to tell which closed window went first.
+    refreshes: u64,
 }
 
+/// Closed windows remembered, so that their handles are reported stale rather
+/// than unknown and a returning window keeps its handle.
+const MAX_CLOSED_TARGETS: usize = 1024;
+
 impl TargetCatalog {
+    /// Every window there is: the ones missing from `windows` have closed.
     fn refresh(&mut self, windows: Vec<NativeWindow>) -> Vec<ProviderTarget> {
+        self.refresh_shown(windows, &HashSet::new())
+    }
+
+    /// Whether a refresh with only `windows` would drop a target.
+    fn misses_open_targets(&self, windows: &[NativeWindow]) -> bool {
+        let shown = windows.iter().map(|w| w.native).collect::<HashSet<_>>();
+        self.by_native
+            .iter()
+            .any(|(native, entry)| entry.active && !shown.contains(native))
+    }
+
+    /// The windows on screen, while those in `open` exist too: a window that
+    /// is minimized or on another desktop has not closed.
+    fn refresh_shown(
+        &mut self,
+        windows: Vec<NativeWindow>,
+        open: &HashSet<NativeTarget>,
+    ) -> Vec<ProviderTarget> {
+        self.refreshes += 1;
         let seen = windows
             .iter()
             .map(|window| window.native)
             .collect::<HashSet<_>>();
         for (native, entry) in &mut self.by_native {
             if !seen.contains(native) {
-                entry.active = false;
+                entry.active &= open.contains(native);
+                entry.target.descriptor.visible = false;
+            }
+            if entry.active {
+                entry.seen = self.refreshes;
             }
         }
+        self.forget_closed();
 
         let mut targets = Vec::with_capacity(windows.len());
         for window in windows {
@@ -175,12 +187,11 @@ impl TargetCatalog {
                     entry.target.descriptor.target_epoch = entry.target.id.epoch;
                 }
                 entry.active = true;
+                entry.seen = self.refreshes;
                 entry.target.descriptor.app_name = window.app_name;
                 entry.target.descriptor.title = window.title;
                 entry.target.descriptor.geometry = window.geometry;
                 entry.target.descriptor.visible = window.visible;
-                self.by_provider_id
-                    .insert(entry.target.id.clone(), window.native);
                 targets.push(entry.target.clone());
                 continue;
             }
@@ -209,7 +220,7 @@ impl TargetCatalog {
                 grant: Some(grant.clone()),
             };
             self.by_handle.insert(handle, window.native);
-            self.by_provider_id.insert(id, window.native);
+            self.by_key.insert(id.key, window.native);
             self.by_grant.insert(grant, window.native);
             self.by_native.insert(
                 window.native,
@@ -217,11 +228,35 @@ impl TargetCatalog {
                     target: target.clone(),
                     native: window.native,
                     active: true,
+                    seen: self.refreshes,
                 },
             );
             targets.push(target);
         }
         targets
+    }
+
+    /// Drops the windows that closed longest ago once there are more than
+    /// [`MAX_CLOSED_TARGETS`], down to half of that.
+    fn forget_closed(&mut self) {
+        let mut closed = self
+            .by_native
+            .iter()
+            .filter(|(_, entry)| !entry.active)
+            .map(|(native, entry)| (entry.seen, *native))
+            .collect::<Vec<_>>();
+        if closed.len() <= MAX_CLOSED_TARGETS {
+            return;
+        }
+        closed.sort_unstable_by_key(|(seen, _)| *seen);
+        for (_, native) in &closed[..closed.len() - MAX_CLOSED_TARGETS / 2] {
+            self.by_native.remove(native);
+        }
+        let known = &self.by_native;
+        self.by_handle
+            .retain(|_, native| known.contains_key(native));
+        self.by_key.retain(|_, native| known.contains_key(native));
+        self.by_grant.retain(|_, native| known.contains_key(native));
     }
 
     fn resolve(
@@ -282,7 +317,7 @@ impl TargetCatalog {
     }
 
     fn native(&self, target: &ProviderTargetId) -> Result<NativeTarget, ProviderError> {
-        let native = self.by_provider_id.get(target).copied().ok_or_else(|| {
+        let native = self.by_key.get(&target.key).copied().ok_or_else(|| {
             ProviderError::new(
                 ProviderErrorCode::TargetUnavailable,
                 "provider target is unknown",
@@ -372,17 +407,11 @@ impl tool_input::GestureTools for RegistryGestureTools {
                 return Ok::<_, ProviderError>(
                     inner
                         .registry
-                        .invoke_from_trusted_adapter_with_native_window_pixels(
-                            &name,
-                            human_input_arguments(&session, arguments),
-                        )
+                        .invoke_human(&name, &session, serde_json::Value::Object(arguments))
                         .await,
                 );
             }
-            arguments.insert(
-                "_session_id".into(),
-                CUA_PROVIDER_SESSION_ID.to_owned().into(),
-            );
+            arguments.insert("session".into(), CUA_PROVIDER_SESSION_ID.to_owned().into());
             inner.ensure_coordinate_session().await?;
             Ok::<_, ProviderError>(
                 inner
@@ -401,7 +430,7 @@ impl tool_input::GestureTools for RegistryGestureTools {
 
 struct CuaProviderInner {
     catalog: Mutex<TargetCatalog>,
-    registry: Arc<ToolRegistry>,
+    registry: Arc<Wire>,
     next_snapshot: AtomicU32,
     coordinate_session_configured: AtomicBool,
     /// Human-input driver sessions (see [`human_input_session`]) whose
@@ -423,7 +452,43 @@ struct CuaProviderInner {
 
 impl CuaProviderInner {
     fn refresh(&self, on_screen_only: bool) -> Result<Vec<ProviderTarget>, ProviderError> {
-        let windows = native_windows(on_screen_only)?
+        let lock = || {
+            self.catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let windows = self.application_windows(on_screen_only)?;
+        if !on_screen_only {
+            let mut catalog = lock();
+            let targets = catalog.refresh(windows);
+            // Closed windows have no geometry; displays are not catalogued.
+            self.native_pixel_geometries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|native, _| {
+                    catalog
+                        .by_native
+                        .get(native)
+                        .is_some_and(|entry| entry.active)
+                });
+            return Ok(targets);
+        }
+        let open = if lock().misses_open_targets(&windows) {
+            self.application_windows(false)?
+                .into_iter()
+                .map(|window| window.native)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        Ok(lock().refresh_shown(windows, &open))
+    }
+
+    fn application_windows(
+        &self,
+        on_screen_only: bool,
+    ) -> Result<Vec<NativeWindow>, ProviderError> {
+        Ok(native_windows(on_screen_only)?
             .into_iter()
             .filter(|window| match &self.application {
                 None => true,
@@ -432,12 +497,7 @@ impl CuaProviderInner {
                 }
                 Some(ApplicationSelector::Name(expected)) => &window.app_name == expected,
             })
-            .collect();
-        Ok(self
-            .catalog
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .refresh(windows))
+            .collect())
     }
 
     fn native(&self, target: &ProviderTargetId) -> Result<NativeTarget, ProviderError> {
@@ -477,7 +537,7 @@ impl CuaProviderInner {
             .invoke(
                 "set_config",
                 serde_json::json!({
-                    "_session_id": CUA_PROVIDER_SESSION_ID,
+                    "session": CUA_PROVIDER_SESSION_ID,
                     "max_image_dimension": 0,
                 }),
             )
@@ -491,10 +551,10 @@ impl CuaProviderInner {
         let cursor_result = self
             .registry
             .invoke(
-                "set_agent_cursor_enabled",
+                "set_agent_cursor",
                 serde_json::json!({
                     "enabled": false,
-                    "_session_id": CUA_PROVIDER_SESSION_ID,
+                    "session": CUA_PROVIDER_SESSION_ID,
                 }),
             )
             .await;
@@ -523,15 +583,10 @@ impl CuaProviderInner {
         }
         let result = self
             .registry
-            .invoke_from_trusted_adapter(
+            .invoke_human(
                 "set_config",
-                human_input_arguments(
-                    session,
-                    serde_json::Map::from_iter([(
-                        "max_image_dimension".to_owned(),
-                        serde_json::Value::from(0),
-                    )]),
-                ),
+                session,
+                serde_json::json!({"max_image_dimension":0}),
             )
             .await;
         if result.is_error == Some(true) {
@@ -709,7 +764,7 @@ pub fn host_cursor_shape() -> cua_media_protocol::CursorShape {
 /// agents indistinguishable. Keying presence by the driver's own cursor id is
 /// what makes N simultaneous agents render as N distinct cursors.
 ///
-/// The color is `cursor_overlay::session_fill_hex`, the exact function the
+/// The color is `cursor_overlay::session_fill`, the exact function the
 /// driver's own desktop overlay uses to tint that session's cursor, so one
 /// agent is the same color on the origin desktop and in the window stream.
 /// It is derived from the id rather than agent-supplied, so an agent cannot
@@ -726,8 +781,13 @@ fn agent_cursor_identity(cursor_id: &str) -> (String, String, String) {
     (
         format!("{AGENT_CURSOR_USER_ID}:{cursor_id}"),
         format!("{AGENT_CURSOR_NAME} {cursor_id}"),
-        cursor_overlay::session_fill_hex(cursor_id),
+        session_fill_hex(cursor_id),
     )
+}
+
+fn session_fill_hex(session: &str) -> String {
+    let [r, g, b] = cursor_overlay::session_fill(session);
+    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 #[cfg(test)]
@@ -766,7 +826,7 @@ mod agent_cursor_identity_tests {
     fn color_matches_the_driver_desktop_overlay_fill() {
         assert_eq!(
             agent_cursor_identity("crimson").2,
-            cursor_overlay::session_fill_hex("crimson")
+            super::session_fill_hex("crimson")
         );
     }
 }
@@ -795,8 +855,8 @@ pub struct CuaDisplayProvider(#[allow(dead_code)] Arc<CuaProviderInner>);
 
 const DISPLAY_KEY_PREFIX: &str = "display:";
 
-/// Whether the desktop is a Hyprland (Wayland) session, which the X11
-/// backends cannot see into (see [`linux_wayland`]).
+/// Whether the desktop is a supported Wayland session (Hyprland or niri),
+/// which the X11 backends cannot see into (see [`linux_wayland`]).
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_session() -> bool {
     linux_wayland::active()
@@ -908,10 +968,10 @@ pub struct CuaProviderBundle {
     pub presence: Arc<CuaPresenceOverlay>,
     pub displays: Arc<CuaDisplayProvider>,
     pub launcher: Arc<CuaAppLauncher>,
-    /// The embedded cua-driver tool registry, so an embedder (cua-spacesd) can serve
+    /// The embedded cua-driver, so an embedder (cua-spacesd) can serve
     /// cua-driver's own MCP over it — driving THIS process's cua-driver, whose
-    /// cursor moves fire the cursor hook.
-    pub registry: Arc<cua_driver_core::tool::ToolRegistry>,
+    /// cursor moves fire the cursor hook. It ends driver sessions left idle.
+    pub driver: Arc<Wire>,
 }
 
 /// Stable, server-side application selection. The `Id` value maps to a
@@ -977,25 +1037,10 @@ impl CuaProviderBundle {
                 "application selector must not be empty",
             ));
         }
-        // Build under the runtime scope the registry's own invocations run in
-        // (the process authorization's legacy context), as cua-driver-sdk
-        // does: element caches remember the scope they were created in, and
-        // a mismatch refuses every element token they hand out.
-        let scope = cua_driver_core::session_authorization::configured_registry()
-            .and_then(|registry| registry.legacy_context())
-            .map(|context| context.runtime_scope_key());
-        let registry = match scope {
-            Ok(scope) => cua_driver_core::tool::with_runtime_scope(scope, platform_registry)?,
-            Err(error) => {
-                tracing::warn!(%error, "no driver authorization context; element tokens use the legacy scope");
-                platform_registry()?
-            }
-        };
-        let registry = Arc::new(registry);
-        registry.init_self_weak();
+        let driver = Wire::for_process(platform_registry)?;
         let inner = Arc::new(CuaProviderInner {
             catalog: Mutex::new(TargetCatalog::default()),
-            registry,
+            registry: driver.clone(),
             next_snapshot: AtomicU32::new(1),
             coordinate_session_configured: AtomicBool::new(false),
             human_sessions_configured: Mutex::new(std::collections::HashSet::new()),
@@ -1014,7 +1059,6 @@ impl CuaProviderBundle {
                 hook_inner.on_cursor_event(ev)
             });
         }
-        let registry = inner.registry.clone();
         Ok(Self {
             targets: Arc::new(CuaTargetProvider(inner.clone())),
             captures: Arc::new(CuaCaptureProvider(inner.clone())),
@@ -1025,7 +1069,7 @@ impl CuaProviderBundle {
             presence: Arc::new(CuaPresenceOverlay(inner.clone())),
             displays: Arc::new(CuaDisplayProvider(inner.clone())),
             launcher: Arc::new(CuaAppLauncher(inner)),
-            registry,
+            driver,
         })
     }
 }
@@ -1204,7 +1248,7 @@ impl InteractiveInputProvider for CuaInteractiveInputProvider {
                     ?delivery_mode,
                     "opened cua-driver interactive input session on a display"
                 );
-                return Ok(Some(Arc::new(driver_input::MacosLease(session))));
+                return Ok(Some(Arc::new(driver_input::HoldingLease::new(session))));
             }
             let native = self.0.native(target)?;
             let pid = i32::try_from(native.pid).map_err(|_| {
@@ -1237,7 +1281,7 @@ impl InteractiveInputProvider for CuaInteractiveInputProvider {
                 queue_capacity = 32,
                 "opened cua-driver interactive input session"
             );
-            Ok(Some(Arc::new(driver_input::MacosLease(session))))
+            Ok(Some(Arc::new(driver_input::HoldingLease::new(session))))
         }
 
         #[cfg(target_os = "windows")]
@@ -1318,13 +1362,6 @@ impl WindowGeometryProvider for CuaWindowGeometryProvider {
 }
 
 /// Publish the origin-desktop overlay's per-platform status exactly once.
-///
-/// The cross-platform contract in AGENTS.md requires that a platform which
-/// cannot meet the contract *publish that limitation* rather than substitute
-/// misleading behaviour. Before this, `update_cursor` ended in a bare
-/// `let _ = (..)` on every non-Windows platform: presence cursors were
-/// accepted, acknowledged, and silently dropped, so an operator had no way to
-/// tell a working overlay from an absent one.
 fn announce_desktop_overlay_support() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1434,10 +1471,11 @@ impl CuaPresenceOverlay {
     pub fn cursor_screen_position(&self, user_key: &str) -> Option<(f64, f64)> {
         #[cfg(target_os = "windows")]
         {
-            if platform_windows::overlay::is_enabled(user_key) {
-                return platform_windows::overlay::current_position(user_key);
-            }
-            None
+            use cursor_overlay::OVERLAY;
+            OVERLAY
+                .is_enabled(user_key)
+                .then(|| OVERLAY.position(user_key))
+                .flatten()
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1551,8 +1589,8 @@ impl CuaAppLauncher {
             .into_iter()
             .find(|target| {
                 catalog
-                    .by_provider_id
-                    .get(&target.id)
+                    .by_key
+                    .get(&target.id.key)
                     .is_some_and(|native| native.window_id == launched_hwnd)
             })
             .map(|target| target.descriptor))
@@ -2000,10 +2038,7 @@ impl ActionProvider for CuaActionProvider {
                 // hook (see on_cursor_event / cursor_hook), not synthesized here.
                 arguments.insert("pid".into(), native.pid.into());
                 arguments.insert("window_id".into(), native.window_id.into());
-                arguments.insert(
-                    "_session_id".into(),
-                    CUA_PROVIDER_SESSION_ID.to_owned().into(),
-                );
+                arguments.insert("session".into(), CUA_PROVIDER_SESSION_ID.to_owned().into());
                 // The pixels were just scaled into the capture's native
                 // window geometry, not into a driver screenshot this session
                 // read, so they take the in-process native-pixel entry.
@@ -2097,7 +2132,7 @@ impl AccessibilityProvider for CuaAccessibilityProvider {
                     serde_json::json!({
                         "pid": native.pid,
                         "window_id": native.window_id,
-                        "_session_id": CUA_PROVIDER_SESSION_ID,
+                        "session": CUA_PROVIDER_SESSION_ID,
                     }),
                 )
                 .await;
@@ -2129,8 +2164,9 @@ impl AccessibilityProvider for CuaAccessibilityProvider {
 
 fn action_guarantee(action: &str) -> ActionDeliveryGuarantee {
     match action {
-        "click" | "double_click" | "right_click" | "scroll" | "type_text" | "press_key"
-        | "hotkey" | "set_value" => ActionDeliveryGuarantee::Background,
+        "click" | "hover" | "scroll" | "type_text" | "press_key" | "set_value" => {
+            ActionDeliveryGuarantee::Background
+        }
         "drag" if cfg!(target_os = "macos") => ActionDeliveryGuarantee::MayActivate,
         "drag" => ActionDeliveryGuarantee::Background,
         // The Windows launch path never activates the launched window
@@ -2149,7 +2185,7 @@ fn action_guarantee_for_native(action: &str, native: NativeTarget) -> ActionDeli
     if action == "scroll"
         && i32::try_from(native.pid)
             .ok()
-            .is_some_and(platform_macos::browser::ElectronJs::is_electron)
+            .is_some_and(platform_macos::browser::is_electron)
     {
         return ActionDeliveryGuarantee::MayActivate;
     }
@@ -2193,19 +2229,12 @@ fn apply_interactive_action_hints(
 fn action_supports_delivery_mode(action: &str) -> bool {
     matches!(
         action,
-        "click"
-            | "double_click"
-            | "right_click"
-            | "scroll"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "drag"
+        "click" | "hover" | "scroll" | "type_text" | "press_key" | "drag"
     )
 }
 
 async fn persist_foreground_for_input(
-    registry: &ToolRegistry,
+    registry: &Wire,
     native: NativeTarget,
     action: &str,
     policy: SessionPolicy,
@@ -2250,8 +2279,7 @@ fn requires_persistent_foreground(action: &str, policy: SessionPolicy) -> bool {
 
 fn pixel_coordinate_pairs(action: &str) -> &'static [(&'static str, &'static str)] {
     match action {
-        "click" | "double_click" | "right_click" | "scroll" | "type_text" | "press_key"
-        | "hotkey" => &[("x", "y")],
+        "click" | "hover" | "scroll" | "type_text" | "press_key" => &[("x", "y")],
         "drag" => &[("from_x", "from_y"), ("to_x", "to_y")],
         _ => &[],
     }
@@ -2328,14 +2356,14 @@ pub(crate) fn tool_result_json(result: &ToolResult) -> Option<serde_json::Value>
 }
 
 /// Signalled once the platform tool registry — and with it the cursor
-/// overlay's command channel — has been constructed.
+/// overlay's setup — has been constructed.
 ///
 /// A host that must hand its OS main thread to a UI loop has to know when that
-/// is safe: `cursor::overlay::run_on_main_thread()` takes the command receiver
-/// once, and if it runs first it finds nothing and parks forever without ever
-/// rendering. Publishing readiness from the same function that calls
-/// `overlay::init` makes the ordering correct by construction, rather than
-/// depending on every caller in every daemon mode remembering to signal.
+/// is safe: `cursor::overlay::run_on_main_thread()` starts the overlay only if
+/// it was set up before, and otherwise never renders. Publishing readiness from
+/// the same function that calls `overlay::init` makes the ordering correct by
+/// construction, rather than depending on every caller in every daemon mode
+/// remembering to signal.
 static OVERLAY_READY: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
@@ -2364,35 +2392,28 @@ pub fn wait_for_overlay_ready() {
 
 /// The cursor-overlay configuration the host daemon registers its driver with.
 ///
-/// Shared by every platform so the overlay's identity, theme and motion are one
-/// decision rather than a per-adapter one. `cursor_id` stays at the crate
-/// default (`"default"`), which is the anonymous cursor: per-session cursors are
-/// created lazily by key as driver sessions act.
+/// Shared by every platform so the overlay's settings are one decision rather
+/// than a per-adapter one. Per-session cursors are created lazily by key as
+/// driver sessions act.
 pub fn host_cursor_config() -> cursor_overlay::CursorConfig {
-    cursor_overlay::CursorConfig {
-        enabled: true,
-        ..cursor_overlay::CursorConfig::default()
-    }
+    cursor_overlay::CursorConfig::default()
 }
 
 /// macOS registers the tool set *with* the cursor overlay.
 ///
 /// `register_tools()` (the previous call) is the no-overlay constructor: it
-/// never calls `cursor::overlay::init`, so the overlay command channel was
-/// never created and nothing could render on the origin desktop. The cursor
-/// hook still fired -- it is pushed from `CursorRegistry::update_position`,
-/// independent of the overlay window -- which is why agent cursors appeared in
-/// the *window streams* while the Space's own desktop stayed bare.
+/// never calls `cursor::overlay::init`, so nothing could render on the origin
+/// desktop. The cursor hook still fired -- it is pushed from
+/// `CursorRegistry::update_position`, independent of the overlay window --
+/// which is why agent cursors appeared in the *window streams* while the
+/// Space's own desktop stayed bare.
 ///
 /// The contract of this constructor (see its doc comment in platform-macos) is
 /// that `main()` must then call `cursor::overlay::run_on_main_thread()` on the
-/// OS main thread. `cua_spacesd::main` does. Initializing the channel without ever
-/// draining it is the documented trap: tools report the cursor facility as
-/// available while nothing renders.
+/// OS main thread, or nothing renders. `cua_spacesd::main` does.
 #[cfg(target_os = "macos")]
-fn platform_registry() -> Result<ToolRegistry, ProviderError> {
-    let registry =
-        platform_macos::register_tools_with_cursor(host_cursor_config(), false, false, None);
+fn platform_registry() -> Result<Wire, ProviderError> {
+    let registry = platform_macos::register_tools_with_cursor(host_cursor_config(), false, None);
     // System cursor shape reporting is independent of the agent-cursor
     // overlay: a remote viewer wants the I-beam even when Cua draws no cursor
     // of its own. It needs only a Window Server session, so it is gated on
@@ -2405,12 +2426,10 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
 }
 
 /// Windows needs no cooperation from `main()`: `register_tools_with_cursor`
-/// calls `overlay::run_on_thread()` internally, which spawns its own STA
-/// message-loop thread and returns (Win32 requires the window's creating
-/// thread to pump it).
+/// starts the overlay on its own threads.
 #[cfg(target_os = "windows")]
-fn platform_registry() -> Result<ToolRegistry, ProviderError> {
-    let registry = platform_windows::register_tools_with_cursor(host_cursor_config(), false);
+fn platform_registry() -> Result<Wire, ProviderError> {
+    let registry = platform_windows::register_tools_with_cursor(host_cursor_config());
     mark_overlay_ready();
     Ok(registry)
 }
@@ -2419,7 +2438,7 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
 // tool registry, so an empty registry keeps the shared catalog/epoch machinery
 // working while exposing no automation actions (ViewOnly is sufficient for v1).
 #[cfg(target_os = "linux")]
-fn platform_registry() -> Result<ToolRegistry, ProviderError> {
+fn platform_registry() -> Result<Wire, ProviderError> {
     // The full cua-driver Linux registry: AT-SPI accessibility, launch_app,
     // background (XSendEvent/AT-SPI) input and the agent-cursor overlay on
     // the origin desktop. Without a display (headless CI) the overlay stays
@@ -2428,13 +2447,13 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         config.enabled = false;
     }
-    let registry = platform_linux::register_tools_with_cursor(config, false);
+    let registry = platform_linux::register_tools_with_cursor(config);
     mark_overlay_ready();
     Ok(registry)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn platform_registry() -> Result<ToolRegistry, ProviderError> {
+fn platform_registry() -> Result<Wire, ProviderError> {
     Err(ProviderError::new(
         ProviderErrorCode::Unsupported,
         "the CUA provider currently supports macOS, Windows, and Linux",
@@ -2484,9 +2503,9 @@ fn native_windows(on_screen_only: bool) -> Result<Vec<NativeWindow>, ProviderErr
     // Phantom windows (input-only, degenerate, our own overlay) never become
     // targets. System windows (dock, desktop) are catalogued but filtered by
     // the services unless asked for.
-    let Ok((conn, root)) = linux_x11::connect() else {
-        return Ok(Vec::new());
-    };
+    // A display that does not answer is an error, not a desktop on which
+    // every window has closed.
+    let (conn, root) = linux_x11::connect()?;
     Ok(linux_x11::list_windows(&conn, root)
         .into_iter()
         .filter(|window| {
@@ -2529,12 +2548,20 @@ fn without_own_windows(
     windows
 }
 
+/// Bounds on `ps` and `plutil`, which answer at once with one short line.
+#[cfg(target_os = "macos")]
+const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "macos")]
+const MAX_HELPER_OUTPUT: usize = 64 * 1024;
+
 #[cfg(target_os = "macos")]
 fn macos_application_bundle(pid: i64) -> Option<PathBuf> {
-    let output = Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()?;
+    let output = helper_process::output(
+        Command::new("/bin/ps").args(["-p", &pid.to_string(), "-o", "comm="]),
+        HELPER_TIMEOUT,
+        MAX_HELPER_OUTPUT,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2547,11 +2574,14 @@ fn macos_application_bundle(pid: i64) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn plist_string(info_plist: &Path, key: &str) -> Option<String> {
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-extract", key, "raw", "-o", "-"])
-        .arg(info_plist)
-        .output()
-        .ok()?;
+    let output = helper_process::output(
+        Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(info_plist),
+        HELPER_TIMEOUT,
+        MAX_HELPER_OUTPUT,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2650,33 +2680,38 @@ async fn resize_native_window(
             "target window identifier is invalid",
         )
     })?;
-    platform_macos::focus_guard::with_focus_suppressed_now(
-        Some(pid),
-        "rcdp.window_geometry",
-        || async move {
-            tokio::task::spawn_blocking(move || {
-                macos_geometry::resize_window_by_id(
-                    pid,
-                    window_id,
-                    f64::from(width_points),
-                    f64::from(height_points),
-                )
-            })
-            .await
-        },
-    )
-    .await
-    .map_err(|error| {
-        ProviderError::new(
-            ProviderErrorCode::DeliveryFailed,
-            format!("host window resize task failed: {error}"),
+    let guard = platform_macos::key_focus_guard::KEY_FOCUS;
+    let resized = guard
+        .suppressed(
+            Some(pid),
+            guard.prior(),
+            "rcdp.window_geometry",
+            None,
+            || async move {
+                tokio::task::spawn_blocking(move || {
+                    macos_geometry::resize_window_by_id(
+                        pid,
+                        window_id,
+                        f64::from(width_points),
+                        f64::from(height_points),
+                    )
+                })
+                .await
+            },
         )
-    })?
-    .map(|bounds| AppliedWindowGeometry {
-        width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-        height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-    })
-    .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
+        .await;
+    resized
+        .map_err(|error| {
+            ProviderError::new(
+                ProviderErrorCode::DeliveryFailed,
+                format!("host window resize task failed: {error}"),
+            )
+        })?
+        .map(|bounds| AppliedWindowGeometry {
+            width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+            height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+        })
+        .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
 }
 
 #[cfg(target_os = "windows")]
@@ -2751,11 +2786,8 @@ fn start_platform_capture(
     sink: Arc<dyn CaptureSink>,
     native_geometry: NativeGeometryCallback,
 ) -> Result<Arc<dyn CaptureLease>, ProviderError> {
-    if linux_wayland::active() {
-        linux_wayland::start(native, config, sink, native_geometry)
-    } else {
-        linux_capture::start(native, config, sink, native_geometry)
-    }
+    // X11 targets are streamed by `linux_stream` before this is reached.
+    linux_wayland::start(native, config, sink, native_geometry)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -2793,6 +2825,7 @@ mod own_window_tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 
@@ -2846,6 +2879,54 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Listing the windows on screen must not make a minimized window's
+    /// handle stale.
+    #[test]
+    fn a_window_off_screen_keeps_its_target() {
+        let mut catalog = TargetCatalog::default();
+        let target = catalog.refresh(vec![window(true)]).remove(0);
+        assert!(catalog.misses_open_targets(&[]));
+        let open = HashSet::from([window(false).native]);
+        assert!(catalog.refresh_shown(Vec::new(), &open).is_empty());
+        let resolved = catalog.resolve(&target.descriptor.window, target.id.epoch);
+        assert!(!resolved.unwrap().descriptor.visible);
+        assert_eq!(catalog.refresh(vec![window(true)])[0].id, target.id);
+
+        // Closed: gone from both lists.
+        catalog.refresh_shown(Vec::new(), &HashSet::new());
+        assert!(catalog.native(&target.id).is_err());
+        assert!(!catalog.misses_open_targets(&[]));
+    }
+
+    #[test]
+    fn closed_windows_are_forgotten_eventually() {
+        let mut catalog = TargetCatalog::default();
+        let numbered = |id| {
+            let mut window = window(true);
+            window.native.window_id = id;
+            window
+        };
+        let kept = catalog.refresh(vec![numbered(0)]).remove(0);
+        let mut last = kept.clone();
+        for id in 1..5_000 {
+            last = catalog.refresh(vec![numbered(0), numbered(id)]).remove(1);
+        }
+        catalog.refresh(vec![numbered(0)]);
+        for size in [
+            catalog.by_native.len(),
+            catalog.by_handle.len(),
+            catalog.by_grant.len(),
+            catalog.by_key.len(),
+        ] {
+            assert!(size <= MAX_CLOSED_TARGETS + 2, "{size}");
+        }
+        assert!(catalog.native(&kept.id).is_ok());
+        assert_eq!(
+            catalog.native(&last.id).unwrap_err().code,
+            ProviderErrorCode::StaleTarget
+        );
     }
 
     #[test]

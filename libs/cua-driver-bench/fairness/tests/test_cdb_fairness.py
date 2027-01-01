@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -35,6 +34,7 @@ FAKE_MCP = textwrap.dedent(
             continue
         if msg["method"] == "initialize":
             print("a log line, not JSON", flush=True)
+            print("5", flush=True)
             out = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fake", "version": "1"}}
         elif msg["method"] == "tools/list":
             out = {"tools": [] if mode == "notools" else [{"name": "check_permissions", "inputSchema": {}}]}
@@ -147,7 +147,7 @@ class SessionInitTests(unittest.TestCase):
             "subtype": "init",
             "mcp_servers": [{"name": "cu", "status": "connected"}],
         }
-        self.assertTrue(fx.session_init_from_stream(["noise", json.dumps(event)]).ok)
+        self.assertTrue(fx.session_init_from_stream(["noise", "5", json.dumps(event)]).ok)
 
     def test_failed_server(self) -> None:
         event = {
@@ -293,6 +293,14 @@ class WatchdogTests(unittest.TestCase):
         threading.Event().wait(0.1)
         self.assertTrue(healthy.stop().ok)
 
+    def test_probe_that_never_returns_is_a_lost_environment(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        dog = fx.EnvWatchdog(release.wait, interval=0.01).start()
+        with mock.patch.object(dog._thread, "join"):  # do not wait out the grace period
+            threading.Event().wait(0.1)
+            self.assertFalse(dog.stop().ok)
+
 
 class OutcomeTests(unittest.TestCase):
     def row(self, task: str, run_index: int, **kw: object) -> dict:
@@ -351,7 +359,6 @@ class LoopbackSocketSanity(unittest.TestCase):
     def test_primary_ipv4_never_raises(self) -> None:
         with mock.patch.object(fx.socket, "socket", side_effect=OSError):
             self.assertIsNone(fx.primary_ipv4())
-        self.assertIsInstance(socket.AF_INET, int)
 
 
 if __name__ == "__main__":

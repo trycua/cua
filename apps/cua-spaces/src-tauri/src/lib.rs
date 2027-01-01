@@ -17,6 +17,8 @@
 pub mod agent_config;
 pub mod agent_setup;
 pub mod agents;
+#[cfg(test)]
+mod app_commands;
 pub mod app_core;
 pub mod auth;
 pub mod biometric;
@@ -28,9 +30,11 @@ pub mod devices;
 pub mod geometry;
 pub mod host;
 pub mod host_backend;
+pub mod hotspot;
 pub mod installer;
 pub mod keyvault;
 pub mod login_item;
+mod media_csp;
 pub mod persistent;
 pub mod presence;
 pub mod sf_symbol;
@@ -40,6 +44,8 @@ pub mod telemetry;
 pub mod tray;
 pub mod viewer_windows;
 pub mod webview_data;
+#[cfg(test)]
+mod window_access;
 pub mod window_drag;
 
 use std::sync::Mutex;
@@ -334,7 +340,18 @@ fn open_with_os(url: &str) -> std::io::Result<()> {
         c.arg(url);
         c
     };
-    command.spawn().map(|_| ())
+    spawn_and_reap(&mut command)
+}
+
+/// Starts `command` without waiting for it here. A thread collects its exit
+/// status, or each one that ends would stay a zombie until this app quits.
+pub(crate) fn spawn_and_reap(command: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    // The program has started: no thread for it is not a failure to open.
+    let _ = std::thread::Builder::new()
+        .name("opener".into())
+        .spawn(move || child.wait());
+    Ok(())
 }
 
 /// The first character of `url` that a real URL percent-encodes: anything but
@@ -395,10 +412,15 @@ fn host_backend(core: &std::sync::Arc<core::AppCore>) -> std::sync::Arc<dyn host
     ))
 }
 
+/// The app's compiled configuration, assets and window permissions.
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let config = core::CoreConfig::from_env();
-    telemetry::init(&config.home);
+    let mut config = core::CoreConfig::from_env();
+    config.usage = Some(telemetry::init(&config.home));
     let core = core::AppCore::new(config);
 
     tauri::Builder::default()
@@ -472,6 +494,8 @@ pub fn run() {
             commands::launch_agent_terminal,
             commands::open_space_stream,
             commands::close_space_stream,
+            commands::space_clipboard_setting,
+            commands::set_space_clipboard,
             commands::teleport_manifest,
             commands::teleport_push,
             commands::teleport_catalog,
@@ -494,6 +518,8 @@ pub fn run() {
             viewer_windows::set_window_stream,
             viewer_windows::stream_remote_windows,
             viewer_windows::resize_stream_window,
+            viewer_windows::close_own_stream_window,
+            viewer_windows::set_own_stream_window_title,
             viewer_windows::open_teleport_picker,
             viewer_windows::close_teleport_picker,
             viewer_windows::teleport_picker_config,
@@ -669,7 +695,10 @@ pub fn run() {
 
             // Loopback control server: `cua daemon mcp` asks the app to pin,
             // open or window-stream a Space through it.
-            control::spawn(app.handle().clone(), core.clone());
+            app.manage(control::spawn(app.handle().clone(), core.clone()));
+
+            // `hotspot:changed`, also when the tunnel drops on its own.
+            commands::forward_hotspot(app.handle().clone(), core.clone());
 
             // Connect to (or start) `cua daemon` in the background, so CLI and
             // MCP clients share Spaces with the app. A failure is only logged.
@@ -774,7 +803,7 @@ pub fn run() {
                             files,
                         };
                         let state = handle.state::<viewer_windows::TeleportPickerState>();
-                        let _ = viewer_windows::open_teleport_picker(handle.clone(), state, request);
+                        let _ = viewer_windows::open_teleport_picker(handle.clone(), state, request).await;
                     });
                 }
                 // Captures: `switcher` expands the notch panel without the
@@ -866,10 +895,13 @@ pub fn run() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building Cua Spaces")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(server) = app.try_state::<control::ControlServer>() {
+                    server.shutdown();
+                }
                 // Flush queued usage events briefly; the rest are spooled.
                 telemetry::shutdown();
             }
@@ -888,7 +920,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod open_web_url_tests {
-    use super::{checked_support_mailto, checked_web_url};
+    use super::checked_web_url;
 
     #[test]
     fn only_plain_web_urls_reach_the_opener() {
@@ -917,6 +949,66 @@ mod open_web_url_tests {
             "https://a.test/\u{e9}",
         ] {
             assert!(checked_web_url(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod opener_tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// Names the folder of the stand-in openers in the process that runs them.
+    const OPENERS: &str = "CUA_SPACES_TEST_OPENERS";
+
+    /// Every link, settings pane and folder opened starts a process that ends
+    /// at once. Checked in a process of its own, whose `PATH` has stand-ins
+    /// for `open` and `xdg-open`: nothing opens on this machine.
+    #[test]
+    fn a_finished_opener_leaves_no_zombie() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(dir) = std::env::var_os(OPENERS) else {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["open", "xdg-open"] {
+                let file = dir.path().join(name);
+                let script = format!("#!/bin/sh\necho $$ >> \"${OPENERS}/pids\"\n");
+                std::fs::write(&file, script).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&file, mode).unwrap();
+            }
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "opener_tests::a_finished_opener_leaves_no_zombie",
+                ])
+                .env(OPENERS, dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}");
+            assert!(dir.path().join("pids").exists(), "nothing ran: {said}");
+            return;
+        };
+        super::open_web_url("https://example.com/").unwrap();
+        crate::host::open_settings_url("ms-settings:privacy").unwrap();
+        let pids = std::path::Path::new(&dir).join("pids");
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let started = std::fs::read_to_string(&pids).unwrap_or_default();
+            let left: Vec<String> = started
+                .lines()
+                .filter_map(|pid| {
+                    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+                    let state = String::from_utf8(ps.unwrap().stdout).unwrap();
+                    (!state.trim().is_empty()).then(|| format!("{pid}: {}", state.trim()))
+                })
+                .collect();
+            if started.lines().count() == 2 && left.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < until, "{started:?} left {left:?}");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

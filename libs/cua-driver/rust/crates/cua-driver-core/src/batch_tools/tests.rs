@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::{io::Write, time::Duration};
 
 use crate::{
-    authorization::PermissionMode,
     protocol::ToolResult,
-    session_authorization::{
-        EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
-    },
-    tool::{Tool, ToolDef, ToolRegistry},
+    restrictions::PermissionMode,
+    wire::{ToolDef, Wire},
 };
 
 /// A stand-in platform tool that records every call it receives and fails
@@ -23,21 +17,16 @@ use crate::{
 struct Probe {
     def: ToolDef,
     calls: Arc<Mutex<Vec<Value>>>,
-    pacings: Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>>,
+    pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>,
 }
 
-#[async_trait]
-impl Tool for Probe {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
+impl Probe {
     async fn invoke(&self, args: Value) -> ToolResult {
         self.calls.lock().unwrap().push(args.clone());
         self.pacings
             .lock()
             .unwrap()
-            .push((self.def.name.clone(), crate::step_pacing::current()));
+            .push((self.def.name.clone(), crate::pacing::current()));
         if let Some(message) = args["fail_message"].as_str() {
             let result = ToolResult::error(message.to_owned());
             return match args.get("fail_structured") {
@@ -47,14 +36,17 @@ impl Tool for Probe {
         }
         if args["fail"] == true {
             ToolResult::error(format!("{} refused: probe asked to fail", self.def.name))
-        } else if self.def.name == "move_cursor" {
+        } else if self.def.name == "set_value" {
+            ToolResult::text("set_value done").with_structured(json!({
+                "effect":"unverifiable", "committed":"unproven", "value":"private text"
+            }))
+        } else if self.def.name == "hover" {
             // Its producers attach their own record; nothing guesses one.
-            ToolResult::text("move_cursor done").with_action_record(
-                crate::action_record::ActionExecutionRecord::cursor_move(
-                    crate::action_record::ActionTransport::AgentCursorOverlay,
-                    &args,
-                ),
+            let record = crate::os::DeliveryOutcome::untargeted(
+                crate::action_record::ActionTransport::AgentCursorOverlay,
             )
+            .record;
+            ToolResult::text("hover done").with_action_record(record)
         } else {
             ToolResult::text(format!("{} done", self.def.name))
         }
@@ -62,24 +54,24 @@ impl Tool for Probe {
 }
 
 struct Harness {
-    registry: Arc<ToolRegistry>,
+    registry: Arc<Wire>,
     calls: std::collections::HashMap<&'static str, Arc<Mutex<Vec<Value>>>>,
-    pacings: Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>>,
+    pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>,
 }
 
 impl Harness {
     fn new() -> Self {
-        let mut registry = ToolRegistry::new();
+        let mut registry = Wire::for_batch_probes();
         let mut calls = std::collections::HashMap::new();
-        let pacings: Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>> = Arc::default();
-        for name in super::BATCHABLE_TOOLS.iter().copied().chain([
-            "get_window_state",
-            "zoom",
-            "invoke_menu",
-        ]) {
+        let pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>> = Arc::default();
+        for name in super::BATCHABLE_TOOLS
+            .iter()
+            .copied()
+            .chain(["get_window_state"])
+        {
             let log = Arc::new(Mutex::new(Vec::new()));
             calls.insert(name, log.clone());
-            registry.register(Box::new(Probe {
+            let probe = Arc::new(Probe {
                 def: ToolDef {
                     name: name.into(),
                     description: "probe".into(),
@@ -109,33 +101,30 @@ impl Harness {
                             "amount": {"type": "integer", "minimum": 1, "maximum": 50},
                             "x": {"type": "number"},
                             "y": {"type": "number"},
-                            "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                            "button": crate::tool_schema::button_schema(),
+                            "scope": crate::tool_schema::scope_schema(),
                             "target": {"type": "object"},
                             "full_output": {"type": "boolean"},
                             "max_elements": {"type": "integer", "minimum": 1}
                         },
                         "additionalProperties": false
                     }),
-                    read_only: matches!(name, "get_window_state" | "zoom"),
+                    read_only: name == "get_window_state",
                     destructive: false,
                     idempotent: false,
                     open_world: false,
                 },
                 calls: log,
                 pacings: pacings.clone(),
-            }));
+            });
+            registry.register_handler(probe.def.clone(), move |args| {
+                let p = probe.clone();
+                async move { p.invoke(args).await }
+            });
         }
-        // Snapshot 1 is live and was taken of window 9 of pid 42; any other
-        // token is stale.
-        registry.set_token_window_resolver(Arc::new(|args| {
-            args["element_token"]
-                .as_str()
-                .filter(|token| token.starts_with("s00000001:"))
-                .map(|_| (42, 9))
-        }));
+        registry.mode = PermissionMode::Unrestricted;
         registry.register_session_tools();
         let registry = Arc::new(registry);
-        registry.init_self_weak();
         Self {
             registry,
             calls,
@@ -157,35 +146,28 @@ impl Harness {
     }
 
     async fn run(&self, args: Value) -> ToolResult {
-        self.registry
-            .invoke_with_context(super::RUN_STEPS_TOOL, args, context(None))
-            .await
+        self.registry.invoke(super::RUN_STEPS_TOOL, args).await
     }
 }
 
-fn context(manifest: Option<&str>) -> Arc<EffectiveAuthorizationContext> {
-    let mode = if manifest.is_some() {
-        PermissionMode::Bounded
-    } else {
-        PermissionMode::Unrestricted
-    };
-    let ceiling = SessionModeCeiling::for_trusted_sessions(
-        [mode],
-        mode == PermissionMode::Unrestricted,
-        Duration::from_secs(60),
-        Duration::from_secs(30),
-    )
-    .unwrap();
-    let manifest = manifest.map(|source| {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(source.as_bytes()).unwrap();
-        Arc::new(crate::session_manifest::load_manifest(file.path()).expect("manifest loads"))
-    });
-    SessionAuthorizationRegistry::with_ceiling(ceiling)
-        .compatibility_context(mode, manifest)
-        .unwrap()
+async fn restricted(harness: &Harness, tool: &str, args: Value, source: &str) -> ToolResult {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(source.as_bytes()).unwrap();
+    let manifest = crate::restrictions::load_manifest(file.path()).unwrap();
+    let mut wire = Wire::new();
+    wire.mode = PermissionMode::Bounded;
+    wire.narrow(&manifest);
+    wire.register_session_tools();
+    for (name, log) in &harness.calls {
+        let def = harness.registry.get_def(name).unwrap().clone();
+        let log = log.clone();
+        wire.register_handler(def, move |args| {
+            log.lock().unwrap().push(args);
+            async { ToolResult::text("done") }
+        });
+    }
+    wire.invoke(tool, args).await
 }
-
 fn text(result: &ToolResult) -> String {
     result
         .content
@@ -200,7 +182,7 @@ fn text(result: &ToolResult) -> String {
 
 #[tokio::test]
 async fn every_step_but_the_last_is_paced_as_a_batched_step() {
-    use crate::step_pacing::StepPacing::{Batched, Single};
+    use crate::pacing::StepPacing::{Batched, Single};
     // Each batch that types uses its own pid: text input admission is a
     // process-wide per-pid lock, so parallel tests sharing one pid refuse
     // each other with `input_busy`.
@@ -231,17 +213,78 @@ async fn every_step_but_the_last_is_paced_as_a_batched_step() {
 }
 
 #[tokio::test]
-async fn a_one_step_batch_keeps_the_full_waits() {
-    use crate::step_pacing::StepPacing::Single;
+async fn live_receipts_survive_dispatch_without_changing_the_step_report() {
+    let harness = Harness::new();
+    let args = json!({"steps":[{"set_value":{"pid":43,"window_id":7,"value":"new"}}]});
+    let plain = harness.run(args.clone()).await;
+    let (observed, receipt) = super::with_step_result(async {
+        let dispatch = crate::desktop_state::Dispatch::current();
+        tokio::spawn(dispatch.scope(async move { harness.run(args).await }))
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(text(&observed), text(&plain));
+    assert_eq!(observed.structured_content, plain.structured_content);
+    let receipt = receipt.unwrap();
+    assert_eq!(
+        receipt.effect,
+        cua_driver_contract::ActionEffect::Unverifiable
+    );
+    assert_eq!(
+        receipt.committed,
+        Some(cua_driver_contract::ActionCommit::Unproven)
+    );
+    assert!(receipt.summary.is_none());
+    assert!(crate::desktop_state::Dispatch::current()
+        .step_result
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_observer_survives_one_step_batches_without_changing_the_wire_call() {
+    use crate::pacing::StepPacing::{Batched, Single};
+    let harness = Harness::new();
+    let args = json!({"steps":[{"press_key":{"pid":43,"window_id":7}}]});
+    crate::window_observation::with_observer(async {
+        for _ in 0..4 {
+            let result = harness.run(args.clone()).await;
+            assert_ne!(result.is_error, Some(true), "{}", text(&result));
+            assert!(harness.last("press_key").get("post_action_wait").is_none());
+        }
+    })
+    .await;
+    let result = harness.run(args).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let actual: Vec<_> = harness
+        .pacings
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, pacing)| *pacing)
+        .collect();
+    assert_eq!(actual, [Batched, Batched, Batched, Batched, Single]);
+}
+
+/// #5617: a step names a window id above 2^53 - 1 by the decimal string the
+/// MCP boundary emitted for it; the step and the end observation of that
+/// window both run against the exact `u64`.
+#[tokio::test]
+async fn a_decimal_string_window_id_in_a_step_addresses_the_exact_window() {
+    const ID: u64 = 8_150_598_731_930_175_945;
     let harness = Harness::new();
     let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
-        ]}))
+        .run(json!({
+            "steps": [{"tool": "click", "args": {"pid": 46, "window_id": ID.to_string()}}],
+            "observe": {},
+        }))
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    let pacings = harness.pacings.lock().unwrap().clone();
-    assert_eq!(pacings, vec![("click".to_owned(), Single)]);
+    assert_eq!(harness.last("click")["window_id"].as_u64(), Some(ID));
+    assert_eq!(
+        harness.last("get_window_state")["window_id"].as_u64(),
+        Some(ID)
+    );
 }
 
 #[tokio::test]
@@ -265,6 +308,9 @@ async fn runs_steps_in_order_and_reports_each() {
         .map(|step| step["tool"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(tools, ["set_value", "type_text", "press_key"]);
+    assert_eq!(structured["steps"][0]["committed"], "unproven");
+    assert!(structured["steps"][0].get("value").is_none());
+    assert!(structured["steps"][1].get("committed").is_none());
     assert_eq!(structured.get("observation"), None);
     assert_eq!(harness.hits("get_window_state"), 0, "no observe, no read");
 }
@@ -315,7 +361,7 @@ async fn validates_every_step_before_running_any() {
         ),
         (
             json!({"tool": "click", "args": {"bogus": 1}}),
-            "invalid arguments",
+            "unknown argument bogus",
         ),
         (
             json!({"tool": "click", "args": {"_session_id": "x"}}),
@@ -325,7 +371,12 @@ async fn validates_every_step_before_running_any() {
             json!({"tool": "click", "args": {"session": "other"}}),
             "differs from the batch",
         ),
-        (json!({"tool": "click", "extra": 1}), "invalid arguments"),
+        (
+            json!({"tool": "click", "extra": 1}),
+            "unknown argument extra",
+        ),
+        (json!({}), "names no tool"),
+        (json!({"click": {}, "press_key": {}}), "one action per step"),
         (json!({"tool": "click", "args": 5}), "must be an object"),
     ];
     for (bad, expected) in cases {
@@ -411,21 +462,35 @@ async fn observation_inherits_the_window_and_stays_bounded() {
     );
 }
 
-// The paused clock moves only when the batch sleeps, so a slow runner cannot
-// push the elapsed time past the upper bound.
 #[tokio::test(start_paused = true)]
 async fn pauses_between_steps_but_not_after_the_last() {
     let harness = Harness::new();
-    let started = tokio::time::Instant::now();
-    harness
-        .run(json!({"delay_ms": 120, "steps": [
-            {"tool": "click", "args": {"pid": 42}},
-            {"tool": "click", "args": {"pid": 42}},
-        ]}))
-        .await;
-    let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(120), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(240), "{elapsed:?}");
+    // Make contention deterministic. These exact-window probes must keep
+    // their schedule even while another call owns the physical desktop.
+    let _other_input = crate::lanes::DesktopCall::acquire().await.unwrap();
+    let batch = harness.run(json!({"delay_ms": 120, "steps": [
+        {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+        {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+        {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+    ]}));
+    tokio::pin!(batch);
+
+    // Poll without letting the runtime auto-advance to unrelated timers.
+    // The first action is immediate; each following action needs a full pause.
+    for completed in 1..3 {
+        assert!(futures_util::poll!(batch.as_mut()).is_pending());
+        assert_eq!(harness.hits("click"), completed);
+        tokio::time::advance(Duration::from_millis(119)).await;
+        assert!(futures_util::poll!(batch.as_mut()).is_pending());
+        assert_eq!(harness.hits("click"), completed);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+
+    let std::task::Poll::Ready(result) = futures_util::poll!(batch.as_mut()) else {
+        panic!("the batch must return without a pause after the last action");
+    };
+    assert_eq!(harness.hits("click"), 3);
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
 }
 
 #[tokio::test]
@@ -449,18 +514,17 @@ async fn every_step_runs_in_the_batch_session() {
 async fn each_step_is_held_to_the_capability_manifest() {
     let harness = Harness::new();
     let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
-    let result = harness
-        .registry
-        .invoke_with_context(
-            super::RUN_STEPS_TOOL,
-            json!({"steps": [
-                {"tool": "click", "args": {"pid": 42}},
-                {"tool": "set_value", "args": {"pid": 42, "text": "secret"}},
-                {"tool": "click", "args": {"pid": 42}},
-            ]}),
-            context(Some(manifest)),
-        )
-        .await;
+    let result = restricted(
+        &harness,
+        super::RUN_STEPS_TOOL,
+        json!({"steps": [
+            {"tool": "click", "args": {"pid": 42}},
+            {"tool": "set_value", "args": {"pid": 42, "text": "secret"}},
+            {"tool": "click", "args": {"pid": 42}},
+        ]}),
+        manifest,
+    )
+    .await;
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
     let structured = result.structured_content.unwrap();
@@ -478,84 +542,29 @@ async fn each_step_is_held_to_the_capability_manifest() {
 async fn the_batch_itself_needs_the_manifest_to_allow_it() {
     let harness = Harness::new();
     let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [click]\n";
-    let result = harness
-        .registry
-        .invoke_with_context(
-            super::RUN_STEPS_TOOL,
-            json!({"steps": [{"tool": "click", "args": {"pid": 42}}]}),
-            context(Some(manifest)),
-        )
-        .await;
+    let result = restricted(
+        &harness,
+        super::RUN_STEPS_TOOL,
+        json!({"steps": [{"tool": "click", "args": {"pid": 42}}]}),
+        manifest,
+    )
+    .await;
     assert_eq!(result.is_error, Some(true));
     assert_eq!(harness.hits("click"), 0);
 }
 
-#[tokio::test]
-async fn the_batch_is_advertised_with_its_schema() {
-    let harness = Harness::new();
-    let def = harness
-        .registry
-        .get_def(super::RUN_STEPS_TOOL)
-        .expect("registered");
-    assert_eq!(def.input_schema["required"], json!(["steps"]));
-    let listed: Vec<_> = def.input_schema["properties"]["steps"]["items"]["properties"]["tool"]
-        ["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap())
-        .collect();
-    assert_eq!(listed, super::BATCHABLE_TOOLS);
-}
-
-#[tokio::test]
-async fn the_old_name_run_actions_still_runs_but_is_not_listed() {
-    let harness = Harness::new();
-    assert!(harness.registry.get_def("run_actions").is_none());
-    assert!(!harness
-        .registry
-        .tool_names()
-        .any(|name| name == "run_actions"));
-
-    let result = harness
-        .registry
-        .invoke_with_context(
-            "run_actions",
-            json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
-            context(None),
-        )
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.hits("click"), 1);
-    let crate::protocol::Content::Text { text: note, .. } = result.content.last().unwrap() else {
-        panic!("last content block is not text");
-    };
-    assert!(
-        note.contains("`run_actions` is deprecated") && note.contains("`run_steps`"),
-        "{note}"
-    );
-    assert_eq!(note.lines().count(), 1);
-
-    // The new name carries no note.
-    let current = harness
-        .run(json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}))
-        .await;
-    assert!(!text(&current).contains("deprecated"), "{}", text(&current));
-}
-
 #[cfg(feature = "yaml")]
 #[tokio::test]
-async fn a_manifest_that_allows_run_actions_allows_run_steps() {
+async fn a_manifest_that_allows_a_batch_still_checks_each_step() {
     let harness = Harness::new();
-    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_actions, click]\n";
-    let result = harness
-        .registry
-        .invoke_with_context(
-            super::RUN_STEPS_TOOL,
-            json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
-            context(Some(manifest)),
-        )
-        .await;
+    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
+    let result = restricted(
+        &harness,
+        super::RUN_STEPS_TOOL,
+        json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
+        manifest,
+    )
+    .await;
     // The batch itself is allowed: the refusal comes from its first step,
     // whose pid the manifest does not declare.
     let message = text(&result);
@@ -601,25 +610,6 @@ async fn observe_true_reads_a_diff_and_since_null_reads_in_full() {
 }
 
 #[tokio::test]
-async fn common_tool_name_slips_map_to_the_batchable_tool() {
-    let harness = Harness::new();
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "press", "args": {"pid": 1}},
-            {"tool": "type", "args": {"pid": 1, "text": "x"}},
-        ]}))
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.hits("press_key"), 1);
-    assert_eq!(harness.hits("type_text"), 1);
-
-    let refused = harness
-        .run(json!({"steps": [{"tool": "get_window_state", "args": {"pid": 1}}]}))
-        .await;
-    assert_eq!(refused.is_error, Some(true));
-}
-
-#[tokio::test]
 async fn scroll_steps_accept_dx_dy_like_a_direct_call() {
     let harness = Harness::new();
     // The live-check shape: {"dy": 500} in a batch step.
@@ -657,16 +647,14 @@ async fn scroll_steps_accept_dx_dy_like_a_direct_call() {
 }
 
 #[tokio::test]
-async fn a_trailing_read_becomes_the_observation_and_a_middle_one_points_to_observe() {
+async fn a_trailing_read_becomes_the_observation_and_any_other_read_is_refused() {
     let harness = Harness::new();
-    // The v035 / live-check shape: act, act, then get_window_state as a step.
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "click", "args": {"pid": 7, "window_id": 3, "text": "x"}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "max_elements": 70}},
-        ]}))
-        .await;
+    let act = json!({"tool": "click", "args": {"pid": 7, "window_id": 3}});
+    let read = |max: u64| {
+        json!({"tool": "get_window_state",
+            "args": {"pid": 7, "window_id": 3, "max_elements": max}})
+    };
+    let result = harness.run(json!({"steps": [act, act, read(70)]})).await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
     let structured = result.structured_content.unwrap();
     assert_eq!(structured["total"], 2, "the read is not counted as a step");
@@ -674,60 +662,82 @@ async fn a_trailing_read_becomes_the_observation_and_a_middle_one_points_to_obse
     let observed = harness.last("get_window_state");
     assert_eq!(observed["max_elements"], 70);
     assert_eq!(observed["since"], "latest");
-    assert_eq!(harness.hits("click"), 2);
 
-    // v036: a read between actions (act, read, act, read) is skipped with a
-    // note instead of rejecting the whole batch; the last read is `observe`.
-    let skipped = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "query": "AXTextField"}},
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "max_elements": 90}},
-        ]}))
-        .await;
-    assert_ne!(skipped.is_error, Some(true), "{}", text(&skipped));
-    let message = text(&skipped);
-    assert!(message.contains("2. get_window_state skipped"), "{message}");
-    assert_eq!(harness.hits("click"), 4);
-    assert_eq!(harness.hits("get_window_state"), 2, "only the end read ran");
-    assert_eq!(harness.last("get_window_state")["max_elements"], 90);
-
-    // With no read at the end, the last skipped read is the end read.
-    let looked = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "query": "Wiki"}},
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-        ]}))
-        .await;
-    assert_ne!(looked.is_error, Some(true), "{}", text(&looked));
-    assert_eq!(harness.hits("get_window_state"), 3);
-    assert_eq!(harness.last("get_window_state")["query"], "Wiki");
-
-    // v036: a trailing read plus an explicit observe merge; observe wins.
+    // An explicit `observe` wins over the arguments of the read it merges with.
     let both = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "max_elements": 40}},
-        ], "observe": {"include_screenshot": true, "max_elements": 60}}))
+        .run(json!({"steps": [act, read(40)],
+            "observe": {"include_screenshot": true, "max_elements": 60}}))
         .await;
     assert_ne!(both.is_error, Some(true), "{}", text(&both));
-    assert_eq!(harness.hits("get_window_state"), 4);
     let observed = harness.last("get_window_state");
     assert_eq!(observed["max_elements"], 60);
     assert_eq!(observed["include_screenshot"], true);
 
-    // A batch of reads only still points at the direct call.
-    let refused = harness
-        .run(json!({"steps": [{"tool": "get_window_state", "args": {"pid": 7, "window_id": 3}}]}))
+    let (clicks, reads) = (harness.hits("click"), harness.hits("get_window_state"));
+    for steps in [json!([act, read(40), act]), json!([read(40)])] {
+        let refused = harness.run(json!({"steps": steps})).await;
+        assert_eq!(refused.is_error, Some(true), "{steps}");
+        assert!(
+            text(&refused).contains("`get_window_state` cannot run in a batch"),
+            "{}",
+            text(&refused)
+        );
+        assert!(text(&refused).contains("pass `observe`"));
+    }
+    assert_eq!(harness.hits("click"), clicks);
+    assert_eq!(harness.hits("get_window_state"), reads);
+}
+
+/// The batch neither finds targets nor polls for state, and says what to do
+/// instead before it runs anything.
+#[tokio::test]
+async fn target_lookup_and_state_checks_are_refused_before_anything_runs() {
+    let harness = Harness::new();
+    let act = json!({"tool": "click", "args": {"pid": 7, "window_id": 3}});
+    for (step, expected) in [
+        (
+            json!({"click": {"pid": 7, "role": "button", "name": "Save"}}),
+            "pass the row's element_token",
+        ),
+        (
+            json!({"tool": "click", "args": {"app": "Notes", "x": 1, "y": 1}}),
+            "unknown argument app",
+        ),
+        (
+            json!({"wait_for": {"text": "Ready"}}),
+            "`wait_for` is not supported",
+        ),
+        (
+            json!({"tool": "click", "args": {"pid": 7}, "expect": [{"text": "Saved"}]}),
+            "`expect` is not supported",
+        ),
+    ] {
+        let result = harness.run(json!({"steps": [act, step]})).await;
+        assert_eq!(result.is_error, Some(true), "{step}");
+        let message = text(&result);
+        assert!(message.contains("step 2"), "{step}: {message}");
+        assert!(message.contains(expected), "{step}: {message}");
+    }
+    assert_eq!(harness.hits("click"), 0);
+    let result = harness.run(json!({"app": "Notes", "steps": [act]})).await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.hits("click"), 0);
+}
+
+#[tokio::test]
+async fn a_token_names_the_window_when_the_batch_gives_only_a_pid() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"pid": 42, "steps": [
+            {"tool": "click", "args": {"element_token": "s00000001:3"}},
+            {"tool": "press_key", "args": {"key": "return"}},
+        ], "observe": {}}))
         .await;
-    assert_eq!(refused.is_error, Some(true));
-    assert!(
-        text(&refused).contains("reads state and a batch only acts"),
-        "{}",
-        text(&refused)
-    );
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    for tool in ["click", "press_key", "get_window_state"] {
+        let call = harness.last(tool);
+        assert_eq!((&call["pid"], &call["window_id"]), (&json!(42), &json!(9)));
+    }
 }
 
 #[tokio::test]
@@ -743,6 +753,76 @@ async fn click_step_refuses_null_target_and_button_five() {
         .await;
     assert_eq!(refused.is_error, Some(true));
     assert!(text(&refused).contains("/button"), "{}", text(&refused));
+}
+
+#[tokio::test]
+async fn a_desktop_click_skips_inheritance_without_forgetting_the_tokens_window() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"element_token": "s00000001:3", "button": "right"}},
+            {"click": {"scope": "desktop", "x": 1150, "y": 242}},
+            {"press_key": {"key": "return"}},
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let click = harness.last("click");
+    assert_eq!(click["scope"], "desktop");
+    assert_eq!(click["x"], 1150);
+    assert_eq!(click["y"], 242);
+    assert!(click.get("pid").is_none());
+    assert!(click.get("window_id").is_none());
+    let key = harness.last("press_key");
+    assert_eq!(key["pid"], 42);
+    assert_eq!(key["window_id"], 9);
+}
+
+// #8090: a step's own typed window target names its window; the batch's
+// window and an earlier step's window must not be added beside it.
+#[tokio::test]
+async fn a_typed_window_target_step_ignores_the_batch_window() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "pid": 4090,
+            "window_id": 7,
+            "steps": [{"tool": "press_key", "args": {
+                "target": {"kind": "window", "pid": 4090, "window_id": 7},
+                "key": "s", "modifiers": ["ctrl"],
+            }}],
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let call = harness.last("press_key");
+    assert_eq!(call["pid"], 4090);
+    assert_eq!(call["window_id"], 7);
+    assert_eq!(call["scope"], "window");
+}
+
+#[tokio::test]
+async fn a_typed_window_target_step_after_a_token_step_runs() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "steps": [
+                {"tool": "click", "args": {"element_token": "s00000001:3"}},
+                {"tool": "press_key", "args": {
+                    "target": {"kind": "window", "pid": 4091, "window_id": 8},
+                    "key": "s", "modifiers": ["ctrl"],
+                }},
+            ],
+            "observe": {},
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.hits("click"), 1);
+    let call = harness.last("press_key");
+    assert_eq!(call["pid"], 4091);
+    assert_eq!(call["window_id"], 8);
+    // The end read looks at the window the last step targeted.
+    let observed = harness.last("get_window_state");
+    assert_eq!(observed["pid"], 4091);
+    assert_eq!(observed["window_id"], 8);
 }
 
 #[cfg(test)]
@@ -764,11 +844,7 @@ async fn numeric_set_value_matches_direct_and_batched_string_arguments() {
         let harness = Harness::new();
         harness
             .registry
-            .invoke_with_context(
-                "set_value",
-                json!({"pid": 42, "value": value}),
-                context(None),
-            )
+            .invoke("set_value", json!({"pid": 42, "value": value}))
             .await;
         assert_eq!(harness.last("set_value")["value"], expected);
         let result = harness
@@ -784,7 +860,7 @@ async fn numeric_set_value_matches_direct_and_batched_string_arguments() {
     let unrelated = Harness::new();
     unrelated
         .registry
-        .invoke_with_context("type_text", json!({"value": 4.5}), context(None))
+        .invoke("type_text", json!({"value": 4.5}))
         .await;
     assert_eq!(unrelated.last("type_text")["value"], json!(4.5));
     // Text must remain byte-for-byte unchanged, even when it looks numeric.
@@ -867,14 +943,14 @@ async fn a_flat_step_means_the_same_as_the_nested_form() {
     let flat = Harness::new();
     let nested_result = nested
         .run(json!({"steps": [
-            {"tool": "hotkey", "args": {"pid": 42, "keys": ["cmd", "s"]}},
-            {"tool": "press_key", "args": {"pid": 42, "key": "return"}, "timeout_ms": 500},
+            {"tool": "press_key", "args": {"pid": 42, "key": "s", "modifiers": ["cmd"]}},
+            {"tool": "press_key", "args": {"pid": 42, "key": "return"}},
         ]}))
         .await;
     let flat_result = flat
         .run(json!({"steps": [
-            {"tool": "hotkey", "pid": 42, "keys": ["cmd", "s"]},
-            {"tool": "press_key", "pid": 42, "key": "return", "timeout_ms": 500},
+            {"tool": "press_key", "pid": 42, "key": "s", "modifiers": ["cmd"]},
+            {"tool": "press_key", "pid": 42, "key": "return"},
         ]}))
         .await;
     assert_ne!(
@@ -890,7 +966,7 @@ async fn a_flat_step_means_the_same_as_the_nested_form() {
         object.retain(|key, _| !key.starts_with('_'));
         args
     };
-    assert_eq!(args_of(&flat, "hotkey"), args_of(&nested, "hotkey"));
+    assert_eq!(args_of(&flat, "press_key"), args_of(&nested, "press_key"));
     assert_eq!(args_of(&flat, "press_key"), args_of(&nested, "press_key"));
 }
 

@@ -4,3 +4,17 @@
 self-hosted-runner:
   labels:
     - lume
+
+# actionlint 1.7.12 predates concurrency.queue (rhysd/actionlint#746).
+# Only these three jobs queue for the same PR executable. Validate max in
+# test_windows_fast_driver.py until the pinned linter recognizes the key.
+paths:
+  .github/workflows/ci-check-docs.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
+  .github/workflows/smoke-cua-driver-live.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
+  .github/workflows/e2e-rust-windows.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

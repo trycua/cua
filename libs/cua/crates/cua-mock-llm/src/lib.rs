@@ -347,6 +347,48 @@ impl Sse {
     }
 }
 
+/// `uri` without the values of query parameters that carry a credential
+/// (Gemini's `?key=`), however their names are escaped.
+fn redact_uri(uri: &str) -> String {
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let shown: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value))
+                if ["key", "api_key", "access_token"]
+                    .iter()
+                    .any(|k| unescape(name).eq_ignore_ascii_case(k.as_bytes())) =>
+            {
+                format!("{name}=<redacted, {} bytes>", value.len())
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{path}?{}", shown.join("&"))
+}
+
+/// The bytes of a percent-encoded query name.
+fn unescape(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let (Some(hi), Some(lo)) = (hex(b.get(i + 1)), hex(b.get(i + 2)))
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 async fn capture(mock: &Mock, api: Api, method: &Method, uri: String, h: &HeaderMap, body: &Bytes) {
     let Some(dir) = mock.config.capture_dir.as_ref() else {
         return;
@@ -359,7 +401,7 @@ async fn capture(mock: &Mock, api: Api, method: &Method, uri: String, h: &Header
             let value = v.to_str().unwrap_or("<binary>");
             let shown = if matches!(
                 name.as_str(),
-                "authorization" | "x-api-key" | "x-goog-api-key" | "cookie"
+                "authorization" | "proxy-authorization" | "x-api-key" | "x-goog-api-key" | "cookie"
             ) {
                 format!("<redacted, {} bytes>", value.len())
             } else {
@@ -375,7 +417,7 @@ async fn capture(mock: &Mock, api: Api, method: &Method, uri: String, h: &Header
         "note": "request recorded by cua-mock-llm (mock provider, scripted); auth values redacted",
         "api": format!("{api:?}"),
         "method": method.as_str(),
-        "uri": uri,
+        "uri": redact_uri(&uri),
         "headers": headers,
         "body": body,
     });

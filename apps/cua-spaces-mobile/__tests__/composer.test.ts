@@ -3,10 +3,10 @@
 
 import { mentionAt, rankMentions, type Mentionable } from "../src/features/thread/Composer";
 import { buildRows } from "../src/features/thread/timeline";
-import { toolGroup } from "../src/core/phone";
 import { foldThread } from "../src/data/thread/fold";
 import { entry, ME, CLAUDE, CHECKOUT_TOOL_ROWS_WIRE } from "../src/data/demo/data";
 import { toolRowsFromTool } from "../src/data/thread/phone-protocol";
+import type { AgentMember } from "../src/data/thread/protocol";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
 
 beforeAll(installFixtureCore);
@@ -34,15 +34,6 @@ describe("the mention picker", () => {
   });
 });
 
-describe("tool calls read as one muted phrase for the group", () => {
-  it("uses the app core's words (the table of cua-agents' tool_row, checked in Rust)", () => {
-    expect(toolGroup(CHECKOUT_GROUPS[0]!.calls)?.phrase).toBe("Read 2 files, edited 2 files, ran 1 command");
-    const act = { cat: "computer", line: "Clicked" };
-    expect(toolGroup([act, act, act])?.phrase).toBe("Used 3 machine actions");
-    expect(toolGroup([{ cat: "searched", line: "Searched" }])?.phrase).toBe("Searched once");
-  });
-});
-
 describe("the timeline", () => {
   const now = 1_800_000_000_000;
   const items = foldThread([entry(1, now - 90 * 60_000, CLAUDE, "a"), entry(2, now - 89 * 60_000, CLAUDE, "b"), entry(3, now - 60_000, ME, "c")], {
@@ -52,6 +43,13 @@ describe("the timeline", () => {
     const rows = buildRows({ items, me: ME.id, live: [], pending: [], tools: [{ ...CHECKOUT_GROUPS[0]!, afterSeq: 2 }], now, agentName: (h) => h });
     expect(rows.map((r) => r.type)).toEqual(["day", "message", "message", "tools", "day", "message"]);
     expect(rows.filter((r) => r.type === "message").map((r) => (r as { showAuthor: boolean }).showAuthor)).toEqual([true, false, false]);
+  });
+  it("names the author again after five quiet minutes, and not before", () => {
+    const now = Date.now();
+    const at = (seq: number, min: number) => entry(seq, now - 60 * 60_000 + min * 60_000, CLAUDE, `m${seq}`);
+    const items = foldThread([at(1, 0), at(2, 4), at(3, 10)], { me: ME.id });
+    const rows = buildRows({ items, me: ME.id, live: [], pending: [], tools: [], now, agentName: (h) => h });
+    expect(rows.flatMap((r) => (r.type === "message" ? [r.showAuthor] : []))).toEqual([true, false, true]);
   });
   it("adds the live agent's words and the messages the machine has not taken at the end, and an answer shows on its card instead", () => {
     const pending = (id: string, kind: string, state: "waiting" | "sending" | "failed") => ({
@@ -89,8 +87,48 @@ describe("the timeline", () => {
     const tools = rows.find((r) => r.type === "tools") as { calls: { line: string }[] };
     expect(tools.calls.map((c) => c.line)).toEqual(["Ran a", "Ran b"]);
   });
+
+  describe("a message that names several agents (the daemon tasks the others on copies of it)", () => {
+    const text = "@claude @codex @reviewer review this";
+    const CODEX = { ...CLAUDE, id: "agent:codex", name: "codex" };
+    const at = now - 60_000;
+    const asks = [
+      entry(1, at, ME, text, { task: { to: "claude", session: null } }),
+      entry(2, at + 1, ME, text, { task: { to: "codex", session: null }, fanoutOf: 1 }),
+      entry(3, at + 2, ME, text, { task: { to: "reviewer", session: null }, fanoutOf: 1 }),
+    ];
+    const ran = (agent: string, afterSeq: number, atMs: number) => ({
+      afterSeq,
+      agent,
+      calls: [{ id: agent, cat: "ran", line: `Ran ${agent}`, detail: "", state: "done" as const, atMs }],
+    });
+    const build = (entries: typeof asks, tools: ReturnType<typeof ran>[] = []) =>
+      buildRows({ items: foldThread(entries, { me: ME.id }), me: ME.id, live: [], pending: [], tools, now, agentName: (h) => h });
+
+    it("shows the calls of every agent it tasked under the one message", () => {
+      const rows = build(asks, [ran("claude", 1, 30), ran("codex", 2, 10), ran("reviewer", 3, 20)]);
+      expect(rows.map((r) => r.type)).toEqual(["day", "message", "tools"]);
+      expect(rows.flatMap((r) => (r.type === "tools" ? r.calls.map((c) => c.line) : []))).toEqual(["Ran codex", "Ran reviewer", "Ran claude"]);
+    });
+
+    it("shows them when the message is itself a reply", () => {
+      const rows = build([entry(0, at - 1, CLAUDE, "Done."), { ...asks[0]!, replyTo: 0 }, asks[1]!], [ran("codex", 2, 10)]);
+      expect(rows.map((r) => r.type)).toEqual(["day", "message", "message", "tools"]);
+    });
+
+    it("quotes the message in a reply to a copy only when it is not right above", () => {
+      const rows = build([...asks, entry(4, at + 3, CODEX, "Looks good.", { replyTo: 2 }), entry(5, at + 4, CLAUDE, "One nit.", { replyTo: 1 })]);
+      expect(rows.flatMap((r) => (r.type === "message" ? [r.quote] : []))).toEqual([null, null, { author: ME.name, text }]);
+    });
+
+    it("still quotes it when only the copy is on the page read so far", () => {
+      const rows = build([asks[1]!, entry(4, at + 3, CODEX, "Looks good.", { replyTo: 2 })]);
+      expect(rows.flatMap((r) => (r.type === "message" ? [r.quote] : []))).toEqual([{ author: ME.name, text }]);
+    });
+  });
 });
 
+import { firstMention, mentionRuns, runningAgentFor } from "../src/data/thread/mentions";
 import { parseBlocks, parseInline } from "../src/features/thread/markdown";
 
 describe("markdown in an agent's message (safe while it streams)", () => {
@@ -112,5 +150,55 @@ describe("markdown in an agent's message (safe while it streams)", () => {
       { t: "code", v: "npm test\n149 pa" },
     ]);
     expect(parseInline("a **bol")).toEqual([{ t: "text", v: "a **bol" }]);
+  });
+});
+
+describe("what counts as a mention", () => {
+  it("is the daemon's rule: never inside a word, and the sentence's full stop is not the name's", () => {
+    expect(firstMention("mail me@example.com")).toBeNull();
+    expect(firstMention("お願い@claude")).toBeNull();
+    expect(firstMention("snake_@claude")).toBeNull();
+    expect(firstMention("\u{20000}@claude")).toBeNull();
+    expect(firstMention("@ and @-")).toBeNull();
+    expect(firstMention("ask @claude.")).toBe("claude");
+    expect(firstMention("**@codex** please")).toBe("codex");
+    expect(mentionRuns("cc a@b.com, @sam-2. ok")).toEqual([
+      { text: "cc a@b.com, ", mention: false },
+      { text: "@sam-2", mention: true },
+      { text: ". ok", mention: false },
+    ]);
+  });
+
+  it("leaves an email address in an agent's message as text", () => {
+    expect(parseInline("mail me@example.com or @sam.")).toEqual([
+      { t: "text", v: "mail me@example.com or " },
+      { t: "mention", v: "@sam" },
+      { t: "text", v: "." },
+    ]);
+  });
+});
+
+describe("the running agent a queued or steered message goes to", () => {
+  const agent = (name: string, status: string, handle?: string) => ({ name, status, ...(handle ? { handle } : {}) }) as AgentMember;
+  const room = [agent("claude-2", "working", "claude"), agent("codex", "working"), agent("hermes", "idle")];
+  const live = [{ agent: "claude", stage: "thinking" }];
+
+  it("is the one the text names, by its handle or its key, in any case", () => {
+    expect(runningAgentFor("@Claude go on", room, live)).toBe("claude-2");
+    expect(runningAgentFor("@claude and @claude-2, go on", room, live)).toBe("claude-2");
+    expect(runningAgentFor("go on, @codex.", room, live)).toBe("codex");
+    expect(runningAgentFor("mail me@codex the notes", room, live)).toBe("claude-2");
+  });
+
+  it("is the one the message replies to when the text names none", () => {
+    expect(runningAgentFor("go on", room, live, "agent:codex")).toBe("codex");
+    expect(runningAgentFor("go on", room, live, "agent:hermes")).toBeNull();
+    expect(runningAgentFor("@claude go on", room, live, "agent:codex")).toBe("claude-2");
+    expect(runningAgentFor("go on", room, live, "acct:sam")).toBe("claude-2");
+  });
+
+  it("is nobody while the names cannot be told yet", () => {
+    expect(runningAgentFor("@codex go on", [], live)).toBeNull();
+    expect(runningAgentFor("go on", [], live)).toBe("claude");
   });
 });

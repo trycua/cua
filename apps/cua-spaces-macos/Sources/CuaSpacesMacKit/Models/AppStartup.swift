@@ -58,6 +58,9 @@ public final class BundledCuaKeychain: KeychainAccessChecking, @unchecked Sendab
     let killAfter: TimeInterval
     private let lock = NSLock()
     private var running: Process?
+    /// Bumped by every run and by `cancel`: a run that finds a later one
+    /// never starts its process.
+    private var turn = 0
 
     public init(cua: String, quietTimeout: TimeInterval = 15, killAfter: TimeInterval = 2) {
         self.cua = cua
@@ -76,8 +79,13 @@ public final class BundledCuaKeychain: KeychainAccessChecking, @unchecked Sendab
 
     /// Stops the check still running: SIGTERM, then SIGKILL after
     /// `killAfter` (a read waiting on SecurityAgent may not end on SIGTERM).
+    /// One still waiting for the check before it never starts.
     public func cancel() {
-        guard let p = lock.withLock({ running }), p.isRunning else { return }
+        let previous = lock.withLock {
+            turn += 1
+            return running
+        }
+        guard let p = previous, p.isRunning else { return }
         Self.stop(p, killAfter: killAfter)
     }
 
@@ -102,6 +110,10 @@ public final class BundledCuaKeychain: KeychainAccessChecking, @unchecked Sendab
     }
 
     private func run(_ args: [String], timeout: TimeInterval?, interactive: Bool) async -> KeychainCheckResult {
+        let mine = lock.withLock {
+            turn += 1
+            return turn
+        }
         await stopPrevious()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cua)
@@ -117,26 +129,37 @@ public final class BundledCuaKeychain: KeychainAccessChecking, @unchecked Sendab
         }
         process.environment = env
         process.standardInput = FileHandle.nullDevice
-        let out = Pipe()
-        process.standardOutput = out
+        let out = PipeDrain()
+        process.standardOutput = out.pipe
         process.standardError = FileHandle.nullDevice
         let killAfter = self.killAfter
         return await withCheckedContinuation { (done: CheckedContinuation<KeychainCheckResult, Never>) in
             process.terminationHandler = { [weak self] p in
                 self?.lock.withLock { if self?.running === p { self?.running = nil } }
-                let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                out.drain()
+                let text = out.text
                 // Stopped or killed: never an answer (least of all access).
                 done.resume(returning: p.terminationReason == .uncaughtSignal
                     ? .failed("stopped") : Self.parse(text))
             }
             do {
-                try process.run()
+                // One step with the turn, so `cancel` finds the process or stops it from starting.
+                let started = try lock.withLock {
+                    guard turn == mine else { return false }
+                    try process.run()
+                    running = process
+                    return true
+                }
+                guard started else {
+                    process.terminationHandler = nil
+                    done.resume(returning: .failed("stopped"))
+                    return
+                }
             } catch {
                 process.terminationHandler = nil
                 done.resume(returning: .failed("could not run \(cua): \(error.localizedDescription)"))
                 return
             }
-            lock.withLock { running = process }
             if let timeout {
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak process] in
                     if let process, process.isRunning { Self.stop(process, killAfter: killAfter) }
@@ -617,7 +640,7 @@ public final class PendingSpacesBackend: SpacesBackend, AgentsToolRunning, Cloud
     }
     public func cancelCreate(createId: String) async throws { try await b().cancelCreate(createId: createId) }
     public func gpuChoices() async -> [AppGpuChoice]? { await b().gpuChoices() }
-    public func hosts() async -> [AppSpaceHost] { await b().hosts() }
+    public func hosts() async throws -> [AppSpaceHost] { try await b().hosts() }
     public func reportedHostname(id: String) -> String? { current?.reportedHostname(id: id) }
     public func add(url: String, token: String?, name: String?) async throws {
         try await b().add(url: url, token: token, name: name)

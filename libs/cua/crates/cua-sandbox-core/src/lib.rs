@@ -20,6 +20,8 @@ pub mod external;
 pub mod http;
 pub mod mcp;
 pub mod placement;
+/// Outcome of deleting a local instance only when a create attempt owns it.
+pub use cua_vmm::DeleteOwned;
 /// A new shape for a sandbox ([`Sandboxes::resize`]).
 pub use cua_vmm::Resize;
 /// Clean-up a dropped (cancelled) create hands off ([`cleanup::settle`]).
@@ -72,13 +74,14 @@ pub use refs::{Location, SandboxRef};
 pub use runtime::{
     GuestDisplay, GuestOutput, GuestScreenshot, ImageInfo, InstanceStatus, LocalEndpoints,
     LocalInstance, LocalProbe, LocalRuntime, LocalStartSpec, LocalSummary, Reclaimed, RuntimeError,
-    RuntimeResult, Shortfall, WarmHeld,
+    RuntimeResult, Shortfall, WarmHeld, files_word, parse_files,
 };
 pub use sandbox::{
     BuildFile, BuildSpec, CHECKPOINT_DIR, CheckpointRecord, ConnectOptionsOverride, CreateOptions,
-    ENV_PORT, Forward, ForwardVia, ImageLayer, LocalExpiry, MISSING, NetworkMode, PortTarget,
-    Probe, ProviderKind, RegistryCredentials, SPACESD_READY_TIMEOUT, Sandbox, SandboxInfo,
-    Sandboxes, SandboxesBuilder, Service, Sidecar, Status, Tunnel, placement_of_backend,
+    ENV_PORT, Forward, ForwardGate, ForwardVia, ImageLayer, LocalExpiry, MISSING, NetworkMode,
+    PortTarget, Probe, ProviderKind, RegistryCredentials, SPACESD_READY_TIMEOUT, Sandbox,
+    SandboxInfo, Sandboxes, SandboxesBuilder, Service, Sidecar, Status, Tunnel,
+    placement_of_backend, strip_backend_prefix,
 };
 /// The one "Cua Cloud has ended" message: every Cua Cloud (`on="cloud"`,
 /// `cloud:` refs, `pool:<name>` images) entry point in the SDKs, the CLI, the

@@ -26,7 +26,7 @@ use clap::Subcommand;
 use cua_agents::connections as reg;
 use cua_sdk::{Cua, CuaError};
 
-use crate::util::{hint, line};
+use crate::util::{boxed, hint, line};
 
 /// How long `cua connections test` waits for the providers in all.
 const TEST_WAIT: Duration = Duration::from_secs(20);
@@ -215,6 +215,9 @@ pub struct Row {
     pub detail: Option<String>,
 }
 
+/// The longest key read from stdin.
+const MAX_KEY: u64 = 16 * 1024;
+
 /// The key from stdin: piped, never typed (a terminal would echo it).
 pub fn read_key(
     stdin: &mut dyn Read,
@@ -233,9 +236,14 @@ pub fn read_key(
     }
     let mut s = String::new();
     stdin
-        .take(16 * 1024)
+        .take(MAX_KEY + 1)
         .read_to_string(&mut s)
         .map_err(|e| CuaError::InvalidArgument(format!("reading the key from stdin: {e}")))?;
+    if s.len() as u64 > MAX_KEY {
+        return Err(CuaError::InvalidArgument(format!(
+            "what is on stdin is longer than {MAX_KEY} bytes: that is no key"
+        )));
+    }
     let s = s.trim().to_string();
     if s.is_empty() && required {
         return Err(CuaError::InvalidArgument("no key on stdin".into()));
@@ -514,7 +522,7 @@ pub async fn run(
     })?;
     match cmd {
         ConnectionsCmd::List { all } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             let rows = rows(&report, all);
             if json {
                 line(
@@ -530,7 +538,7 @@ pub async fn run(
             Ok(0)
         }
         ConnectionsCmd::Add { ref provider, .. } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             let row = rows(&report, true).into_iter().find(|r| &r.id == provider);
             if json {
                 line(out, serde_json::json!({ "connection": row }).to_string());
@@ -553,7 +561,7 @@ pub async fn run(
         }
         ConnectionsCmd::Test { provider } => {
             // The daemon asks each provider (six seconds at most each); the whole is bounded here.
-            let report = tokio::time::timeout(TEST_WAIT, call(cua, &method, args))
+            let report = boxed(|| tokio::time::timeout(TEST_WAIT, call(cua, &method, args)))
                 .await
                 .map_err(|_| {
                     CuaError::InvalidArgument(
@@ -579,7 +587,7 @@ pub async fn run(
             Ok(if bad { 1 } else { 0 })
         }
         ConnectionsCmd::Github { .. } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             if json {
                 line(out, report.to_string());
             } else {
@@ -590,7 +598,7 @@ pub async fn run(
             Ok(0)
         }
         ConnectionsCmd::Remove { provider } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             let def = reg::provider(&provider).expect("checked by plan");
             let saved: BTreeSet<String> = report["keys"]
                 .as_array()
@@ -604,7 +612,7 @@ pub async fn run(
                 return Ok(0);
             }
             for env in mine {
-                call(cua, "agent_keys.remove", serde_json::json!({ "env": env })).await?;
+                boxed(|| call(cua, "agent_keys.remove", serde_json::json!({ "env": env }))).await?;
             }
             if json {
                 line(out, serde_json::json!({ "removed": def.id }).to_string());
@@ -820,5 +828,13 @@ mod tests {
         assert!(l.iter().any(|x| x.contains("* ada (gh's own)")));
         assert!(l.iter().any(|x| x.contains("  bob")));
         assert!(l.iter().all(|x| !x.contains('\u{b7}')));
+    }
+
+    #[test]
+    fn a_key_too_long_to_read_is_refused_and_not_cut() {
+        let longest = "k".repeat(MAX_KEY as usize);
+        let read = |s: &str| read_key(&mut s.as_bytes(), false, true);
+        assert_eq!(read(&longest).unwrap(), longest);
+        assert!(read(&format!("{longest}k")).is_err());
     }
 }

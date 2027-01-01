@@ -92,6 +92,7 @@ export {
   type ConnectionRow,
   type ConnectionRowView,
   type ConnectResult,
+  type DisconnectResult,
 } from "./connections";
 export {
   DEFAULT_SETTINGS,
@@ -183,7 +184,7 @@ export { useLinkNotice, TURN_OFF_FAILED, type LinkNoticeHook } from "./link-noti
 export type { TelemetryLinkNotice } from "./ops/telemetry";
 export { defaultTeam, eligibleTeams, teamName, useTeamChoices, type TeamChoices } from "./teams";
 export { joinFailureText, useJoinWithCode, type JoinHook, type JoinPhase } from "./join";
-export { displayPairingCode, normalizePairingCode, pairingLinkRelay } from "./pairing-code";
+export { DEFAULT_RELAY_URL, displayPairingCode, joinTarget, type JoinTarget } from "./pairing-code";
 export {
   BUY_PRO_URL,
   BUY_TEAMS_URL,

@@ -95,18 +95,10 @@ export function experimentsPage(model: AppModel) {
   return model.native.appExperimentsPage(model.settings.experiments);
 }
 
-/** The experiments the daemon enforces (CI runners, Public TCP shares, Phone app) as the cua home keeps them: what `cua experiments enable` set shows the next time Settings is read. */
-export function refreshDaemonExperiments(model: AppModel): void {
-  const kept = model.native.appSettingsLoad(model.settingsPath).experiments;
-  const now = model.settings.experiments;
-  if (kept.ciRunners === now.ciRunners && kept.tcpShares === now.tcpShares && kept.mobile === now.mobile) return;
-  model.settings = { ...model.settings, experiments: { ...now, ciRunners: kept.ciRunners, tcpShares: kept.tcpShares, mobile: kept.mobile } };
-}
-
 /** `settings.get`'s answer: General, Experiments, the update channel (null:
  * no updater), the global shortcut (null: none here) and the account app. */
 export function settingsState(model: AppModel, parts: HostParts) {
-  refreshDaemonExperiments(model);
+  model.refreshDaemonExperiments();
   return {
     page: encode(settingsPage(model, parts)),
     experiments: encode(experimentsPage(model)),
@@ -162,22 +154,20 @@ export function settingsUpdate(args: Record<string, unknown>): Partial<AppModel[
 
 /** A switch in Settings, Experiments: saved and recorded. Off hides; nothing is undone. */
 export function chooseExperiment(model: AppModel, row: string, option: string): void {
+  // The switches beside this one are saved with it: as they are now.
+  model.refreshDaemonExperiments();
   const before = model.settings.experiments;
   const after = model.native.appExperimentsChoose(before, row, option);
   const signals = model.native.appTelemetryExperimentsChanged(before, after);
   if (!signals.length) return;
-  model.settings = { ...model.settings, experiments: after };
-  model.saveSettings();
+  model.changeSettings((now) => ({ ...now, experiments: after }));
   model.telemetry?.record(signals);
 }
 
 export function settingsMethods(ctx: BridgeContext): Handlers {
   const { model } = ctx;
   const parts = () => hostParts(ctx);
-  const save = (patch: Partial<AppModel["settings"]>) => {
-    model.settings = { ...model.settings, ...patch };
-    model.saveSettings();
-  };
+  const save = (patch: Partial<AppModel["settings"]>) => model.changeSettings((now) => ({ ...now, ...patch }));
 
   /** What Settings shows that the host reads (the Swift app's `loadSettings`): the runtimes, the login item. */
   const load = async () => {
@@ -255,24 +245,25 @@ export function settingsMethods(ctx: BridgeContext): Handlers {
         if (login.error) throw Failure.failed(login.error);
         return;
       }
-      case "keyvault-auto-wipe":
+      case "keyvault-auto-wipe": {
         // Off asks for presence in the daemon.
-        await model.keyvault.setAutoWipe(option === "on");
-        if (model.keyvault.error) throw Failure.failed(model.keyvault.error);
+        const { error } = await model.keyvault.setAutoWipe(option === "on");
+        if (error) throw Failure.failed(error);
         return;
-      case "keyvault-unlock-prompt":
+      }
+      case "keyvault-unlock-prompt": {
         // On shows the prompt; off is the stored "Never ask again".
-        await model.keyvault.setSkipUnlockPrompt(option !== "on");
-        if (model.keyvault.error) throw Failure.failed(model.keyvault.error);
+        const { error } = await model.keyvault.setSkipUnlockPrompt(option !== "on");
+        if (error) throw Failure.failed(error);
         return;
+      }
       case "keyvault-site-icons":
         save({ keyvaultSiteIcons: option === "on" });
         return;
       // General's Show tips and Reset tips: the core's (`settings::choose`).
       case "tips":
       case "reset-tips":
-        model.settings = model.native.appSettingsChoose(model.settings, row, option);
-        model.saveSettings();
+        model.changeSettings((now) => model.native.appSettingsChoose(now, row, option));
         return;
       case "telemetry":
         model.telemetry?.setEnabled(option === "on");

@@ -1,15 +1,12 @@
 # @trycua/cursor-motion
 
-The agent cursor motions of [Cua Driver](https://cua.ai/docs/cua-driver) for
-the web: six motion styles, Fitts timing, the comet trail and the other
-effects, an API for designing your own motions, and a small canvas player
-that draws the real Cua cursor.
+Agent cursor motions for the web: six motion styles, Fitts timing, the comet
+trail and the other effects, an API for designing your own motions, and a small
+canvas player that draws the Cua cursor. No runtime dependencies; about 14 KB
+gzipped.
 
-It is a TypeScript port of the Rust crate
-[`cua-cursor-motion`](https://github.com/trycua/cua/tree/main/libs/cua-driver/rust/crates/cua-cursor-motion),
-which Cua Driver uses for every move. Both are tested against the same golden
-trajectories, so a motion you design here plays the same in the driver. No
-runtime dependencies; about 14 KB gzipped.
+[Cua Driver](https://cua.ai/docs/cua-driver) does not use these motions: its own
+cursor always glides straight to the target.
 
 ## Use it
 
@@ -82,8 +79,7 @@ Timing is `steady` by default, `native`, `fitts` (`150 + 120 log2(D / W + 1)` ms
 or `fixed` (`glideDurationMs`, 1430 ms when 0). `relaxed`, `steady` and `calm`
 keep the style's timing with a 450, 600 or 750 ms floor and a sine ease;
 `deliberate` is `400 + 120 log2(D / W + 1)` ms, 450 to 1300 ms. The other knobs (`arcSize`,
-`arcFlow`, `startHandle`, `endHandle`, `spring`, `turnRadius`) match Cua
-Driver's `set_agent_cursor_motion`.
+`arcFlow`, `startHandle`, `endHandle`, `spring`, `turnRadius`) shape the path.
 
 ## Design your own motion
 
@@ -119,15 +115,13 @@ const trajectory = planSpec(spec, { from: { x: 100, y: 500 }, to: { x: 900, y: 2
 | `duration` | `fixed`, `fitts`, `distance`                                                                     |
 | `heading`  | `tangent` (the tip leads), `fixed` (rest pose)                                                   |
 
-Custom specs play in your renderer. Cua Driver takes one of the six styles;
-`driverSnippets(params)` returns the matching `cua-driver config set` and
-`cua-driver cursor motion` commands and the `set_agent_cursor_motion`
-arguments.
+`paramsSnippet(params)` and `specSnippet(spec)` return the TypeScript that plays
+a motion.
 
 ## Playground
 
 Pick a style, drag the start and end points, tune the curve and copy the
-config:
+code:
 
 ```bash
 cd libs/typescript
@@ -141,10 +135,9 @@ pnpm --filter @trycua/cursor-motion playground   # http://127.0.0.1:4173/playgro
 pnpm --filter @trycua/cursor-motion test
 ```
 
-`tests/golden.test.ts` replays every case in
-`libs/cua-driver/rust/crates/cua-cursor-motion/fixtures/golden.json` (all styles,
-timings and custom specs, with effect frames) and must match the Rust crate
-within 1e-6 pt. Today the worst deviation is 5e-10 pt.
+`tests/golden.test.ts` replays every case in `tests/fixtures/golden.json` (all
+styles, timings and custom specs, with effect frames) and must match it within
+1e-6 pt.
 
 ## License
 

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,6 +29,10 @@ use cua_proto::env::v1::{
     UpdateCursorRequest, WindowFilter, WindowRef,
 };
 use cua_spacesd_provider_api::*;
+use cua_spacesd_session::media::audio::{
+    AudioFrameSink, AudioProvider, AudioSourceInfo, AudioSourceKind, AudioTrackConfig,
+    AudioTrackLease,
+};
 use cua_spacesd_session::media::MediaProviders;
 use futures_util::StreamExt as _;
 use prost::Message as _;
@@ -41,6 +45,10 @@ use cua_spacesd_server::{ServerConfig, ServerContext};
 // ---------------------------------------------------------------- fakes
 
 type PointerCall = (Option<String>, DeliveryRequest, (f64, f64), PointerAction);
+type DesktopReadHook = Arc<dyn Fn() -> Result<(), ProviderError> + Send + Sync>;
+type ClipboardGetHook = Arc<dyn Fn() + Send + Sync>;
+type ClipboardSetHook =
+    Arc<dyn Fn(ClipboardData) -> Result<ClipboardData, ProviderError> + Send + Sync>;
 
 #[derive(Default)]
 struct Calls {
@@ -49,12 +57,19 @@ struct Calls {
     window_actions: Vec<(String, WindowAction)>,
     a11y_acts: Vec<(String, A11yActionKind)>,
     clipboard: ClipboardData,
+    clipboard_on_get: Option<ClipboardGetHook>,
+    clipboard_on_set: Option<ClipboardSetHook>,
+    /// Runs on every read of the desktop (displays, windows, readiness).
+    desktop_on_read: Option<DesktopReadHook>,
+    /// How far the windows were moved.
+    windows_moved_by: f64,
 }
 
 struct FakeBackend {
     calls: Arc<Mutex<Calls>>,
     capture: Arc<FakeCapture>,
     a11y_generation: Mutex<u64>,
+    audio: Option<Arc<dyn AudioProvider>>,
 }
 
 fn window(id: &str, title: &str, kind: WindowKind, x: f64) -> WindowRecord {
@@ -88,15 +103,29 @@ fn display() -> ProviderDisplay {
     }
 }
 
+impl FakeBackend {
+    fn read(&self) -> Result<(), ProviderError> {
+        let hook = self.calls.lock().unwrap().desktop_on_read.clone();
+        hook.map_or(Ok(()), |hook| hook())
+    }
+}
+
 impl DesktopBackend for FakeBackend {
+    fn desktop_ready(&self) -> Result<(), String> {
+        self.read().map_err(|error| error.message)
+    }
+
     fn displays(&self) -> Result<Vec<ProviderDisplay>, ProviderError> {
+        self.read()?;
         Ok(vec![display()])
     }
 
     fn windows(&self) -> Result<Vec<WindowRecord>, ProviderError> {
+        self.read()?;
+        let moved = self.calls.lock().unwrap().windows_moved_by;
         Ok(vec![
-            window("w1", "One", WindowKind::Standard, 10.0),
-            window("w2", "Two", WindowKind::Standard, 300.0),
+            window("w1", "One", WindowKind::Standard, 10.0 + moved),
+            window("w2", "Two", WindowKind::Standard, 300.0 + moved),
             window("phantom", "", WindowKind::Phantom, 0.0),
             window("dock", "Dock", WindowKind::System, 0.0),
         ])
@@ -171,12 +200,21 @@ impl DesktopBackend for FakeBackend {
     }
 
     fn clipboard_get(&self) -> Result<ClipboardData, ProviderError> {
+        let hook = self.calls.lock().unwrap().clipboard_on_get.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(self.calls.lock().unwrap().clipboard.clone())
     }
 
-    fn clipboard_set(&self, data: ClipboardData) -> Result<(), ProviderError> {
-        self.calls.lock().unwrap().clipboard = data;
-        Ok(())
+    fn clipboard_set(&self, data: ClipboardData) -> Result<ClipboardData, ProviderError> {
+        let hook = self.calls.lock().unwrap().clipboard_on_set.clone();
+        let canonical = match hook {
+            Some(hook) => hook(data)?,
+            None => data,
+        };
+        self.calls.lock().unwrap().clipboard = canonical.clone();
+        Ok(canonical)
     }
 
     fn window_action(
@@ -254,10 +292,13 @@ impl DesktopBackend for FakeBackend {
     }
 
     fn media_providers(&self) -> MediaProviders {
-        media_over(Arc::new(FakeProviders {
-            capture: self.capture.clone(),
-            scale: 1.0,
-        }))
+        MediaProviders {
+            audio: self.audio.clone(),
+            ..media_over(Arc::new(FakeProviders {
+                capture: self.capture.clone(),
+                scale: 1.0,
+            }))
+        }
     }
 
     fn features(&self) -> Vec<FeatureStatus> {
@@ -464,12 +505,17 @@ struct Server {
 }
 
 async fn server() -> Server {
+    server_with_audio(None).await
+}
+
+async fn server_with_audio(audio: Option<Arc<dyn AudioProvider>>) -> Server {
     let calls = Arc::new(Mutex::new(Calls::default()));
     let capture = Arc::new(FakeCapture::default());
     let backend = Arc::new(FakeBackend {
         calls: calls.clone(),
         capture: capture.clone(),
         a11y_generation: Mutex::new(0),
+        audio,
     });
     let ctx = ServerContext::new(ServerConfig::default(), None);
     let provider = DesktopServiceProvider::new(backend, ctx.clone());
@@ -630,6 +676,69 @@ async fn open_media_ticket_attaches_the_websocket_with_server_first_hello_and_a_
         Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 410),
         other => panic!("expected 410, got {other:?}"),
     }
+}
+
+/// A click by a screenshot of window `w2` (or of `region` in it), at image
+/// point (5, 5).
+async fn click_by_screenshot(
+    computer: &mut ComputerServiceClient<tonic::transport::Channel>,
+    region: Option<cua_proto::env::v1::Rect>,
+) -> PointerRequest {
+    let w2 = WindowRef {
+        id: "w2".into(),
+        epoch: 1,
+    };
+    let source = cua_proto::env::v1::screenshot_request::Source::Window(w2.clone());
+    let shot = computer
+        .screenshot(ScreenshotRequest {
+            source: Some(source),
+            format: ImageFormat::Png as i32,
+            region,
+            ..ScreenshotRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    PointerRequest {
+        target: Some(InputTarget {
+            window: Some(w2),
+            space: CoordinateSpace::Screenshot as i32,
+            screenshot_id: shot.screenshot_id,
+            ..InputTarget::default()
+        }),
+        action: Some(pointer_request::Action::Click(PointerClick {
+            position: Some(Point { x: 5.0, y: 5.0 }),
+            count: 1,
+            ..PointerClick::default()
+        })),
+    }
+}
+
+#[tokio::test]
+async fn a_click_by_a_screenshot_of_a_region_lands_in_it() {
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let region = cua_proto::env::v1::Rect {
+        x: 100.0,
+        y: 40.0,
+        width: 50.0,
+        height: 20.0,
+    };
+    let click = click_by_screenshot(&mut computer, Some(region)).await;
+    computer.pointer(click).await.unwrap();
+    assert_eq!(server.calls.lock().unwrap().pointer[0].2, (405.0, 95.0));
+}
+
+/// The click would land where the window was.
+#[tokio::test]
+async fn a_click_by_a_screenshot_of_a_window_that_moved_is_refused() {
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let click = click_by_screenshot(&mut computer, None).await;
+    server.calls.lock().unwrap().windows_moved_by = 40.0;
+    let refused = computer.pointer(click).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(server.calls.lock().unwrap().pointer.is_empty());
 }
 
 #[tokio::test]
@@ -1835,4 +1944,1197 @@ fn an_authenticated_caller_cannot_borrow_another_participant() {
         resolve(Some(&principal("alice", PrincipalKind::Human))),
         "alice"
     );
+}
+
+#[tokio::test]
+async fn clipboard_generation_tracks_a_guest_copy_before_the_first_read() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    for flavor in ["text", "image", "files"] {
+        let data = |value: &str| match flavor {
+            "text" => ClipboardData {
+                text: Some(value.into()),
+                ..Default::default()
+            },
+            "image" => ClipboardData {
+                image_png: Some(value.as_bytes().into()),
+                ..Default::default()
+            },
+            _ => ClipboardData {
+                files: vec![std::env::temp_dir()
+                    .join(value)
+                    .to_string_lossy()
+                    .into_owned()],
+                ..Default::default()
+            },
+        };
+        let a = data("A");
+        let set = computer
+            .set_clipboard(SetClipboardRequest {
+                content: Some(ClipboardContent {
+                    text: a.text,
+                    file_paths: a.files,
+                    image_png: a.image_png,
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        // Change the backend directly, before any GetClipboard has sampled A.
+        let b = data("B");
+        server.calls.lock().unwrap().clipboard = b.clone();
+        let first = computer
+            .get_clipboard(GetClipboardRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let second = computer
+            .get_clipboard(GetClipboardRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(first.generation > set.generation, "{flavor}");
+        assert_eq!(second.generation, first.generation, "{flavor}");
+        let content = first.content.unwrap();
+        assert_eq!(content.text, b.text);
+        assert_eq!(content.file_paths, b.files);
+        assert_eq!(content.image_png, b.image_png);
+    }
+}
+
+#[tokio::test]
+async fn clipboard_generation_is_stable_after_a_write_and_isolated_per_backend() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+
+    let first = server().await;
+    let second = server().await;
+    let mut one = ComputerServiceClient::new(first.channel.clone());
+    let mut two = ComputerServiceClient::new(second.channel.clone());
+    let set = one
+        .set_clipboard(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some("A".into()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let read = one
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read.generation, set.generation);
+    second.calls.lock().unwrap().clipboard.text = Some("unrelated".into());
+    two.get_clipboard(GetClipboardRequest {}).await.unwrap();
+    let again = one
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.generation, set.generation);
+    assert_eq!(again.content.unwrap().text.as_deref(), Some("A"));
+}
+
+#[tokio::test]
+async fn clipboard_parallel_writes_keep_content_and_generation_together() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+
+    let server = server().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let mut computer = ComputerServiceClient::new(server.channel.clone());
+        tasks.spawn(async move {
+            let text = format!("write-{i}");
+            let response = computer
+                .set_clipboard(SetClipboardRequest {
+                    content: Some(ClipboardContent {
+                        text: Some(text.clone()),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            (response.generation, text)
+        });
+    }
+    let mut writes = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        writes.push(result.unwrap());
+    }
+    writes.sort();
+    for pair in writes.windows(2) {
+        assert_eq!(pair[0].0 + 1, pair[1].0);
+    }
+    let last = writes.last().unwrap();
+    let response = ComputerServiceClient::new(server.channel.clone())
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.generation, last.0);
+    assert_eq!(response.content.unwrap().text.as_ref(), Some(&last.1));
+}
+
+#[tokio::test]
+async fn clipboard_failed_set_preserves_generation_and_hash() {
+    use super::computer::Computer;
+    use cua_proto::env::v1::{
+        computer_service_server::ComputerService, ClipboardContent, GetClipboardRequest,
+        SetClipboardRequest,
+    };
+    use cua_spacesd_server::{CallerIdentity, ViewerGrant};
+    use tonic::{Code, Request};
+
+    let server = server().await;
+    let service = Computer(server.provider.state.clone());
+
+    let set_text = |text: &str| {
+        Request::new(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some(text.into()),
+                ..Default::default()
+            }),
+        })
+    };
+    let denied_viewer = || CallerIdentity {
+        viewer: Some(Arc::new(ViewerGrant {
+            clipboard: false,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    // Baseline write "A" without a subsequent GetClipboard so clearing `hash`
+    // would suppress the later guest-copy bump.
+    let initial = service
+        .set_clipboard(set_text("A"))
+        .await
+        .unwrap()
+        .into_inner();
+
+    server.calls.lock().unwrap().clipboard_on_set = Some(Arc::new(|_| {
+        Err(ProviderError::new(
+            ProviderErrorCode::DeliveryFailed,
+            "backend write failed",
+        ))
+    }));
+    let err = service.set_clipboard(set_text("B")).await.unwrap_err();
+    assert_eq!(err.code(), Code::Internal);
+    server.calls.lock().unwrap().clipboard_on_set = None;
+
+    let too_long = "x".repeat(1024 * 1024 + 1);
+    assert_eq!(
+        service
+            .set_clipboard(set_text(&too_long))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    assert_eq!(
+        service
+            .set_clipboard(Request::new(SetClipboardRequest {
+                content: Some(ClipboardContent {
+                    image_png: Some(vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES + 1]),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    assert_eq!(
+        service
+            .set_clipboard(Request::new(SetClipboardRequest {
+                content: Some(ClipboardContent {
+                    file_paths: vec!["relative/path.txt".into()],
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
+    let mut denied_set = set_text("B");
+    denied_set.extensions_mut().insert(denied_viewer());
+    assert_eq!(
+        service.set_clipboard(denied_set).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    let mut denied_get = Request::new(GetClipboardRequest {});
+    denied_get.extensions_mut().insert(denied_viewer());
+    assert_eq!(
+        service.get_clipboard(denied_get).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    // A guest copy to "B" must advance the generation from `initial`, proving
+    // none of the failed writes cleared the tracked hash to `None` or replaced
+    // it with "B".
+    server.calls.lock().unwrap().clipboard.text = Some("B".into());
+    let after_guest = service
+        .get_clipboard(Request::new(GetClipboardRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_guest.generation, initial.generation + 1);
+    assert_eq!(after_guest.content.unwrap().text.as_deref(), Some("B"));
+
+    // Also verify a failed write neither bumps generation nor overwrites hash
+    // when the backend content stays unchanged.
+    let second = service
+        .set_clipboard(set_text("C"))
+        .await
+        .unwrap()
+        .into_inner();
+    server.calls.lock().unwrap().clipboard_on_set = Some(Arc::new(|_| {
+        Err(ProviderError::new(
+            ProviderErrorCode::DeliveryFailed,
+            "still failing",
+        ))
+    }));
+    assert_eq!(
+        service
+            .set_clipboard(set_text("D"))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Internal
+    );
+    server.calls.lock().unwrap().clipboard_on_set = None;
+    let unchanged = service
+        .get_clipboard(Request::new(GetClipboardRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(unchanged.generation, second.generation);
+    assert_eq!(unchanged.content.unwrap().text.as_deref(), Some("C"));
+}
+
+#[tokio::test]
+async fn clipboard_clear_and_repeat_identical_writes_track_generation() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+
+    let set_text = |text: Option<&str>| SetClipboardRequest {
+        content: text.map(|value| ClipboardContent {
+            text: Some(value.into()),
+            ..Default::default()
+        }),
+    };
+
+    let first = computer
+        .set_clipboard(set_text(Some("A")))
+        .await
+        .unwrap()
+        .into_inner();
+    // Repeat identical write without an intervening guest copy.
+    let repeat_same = computer
+        .set_clipboard(set_text(Some("A")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(repeat_same.generation, first.generation + 1);
+    let read = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read.generation, repeat_same.generation);
+    assert_eq!(read.content.unwrap().text.as_deref(), Some("A"));
+
+    // Repeat identical write after an unobserved guest copy to "B".
+    server.calls.lock().unwrap().clipboard.text = Some("B".into());
+    let repeat_after_guest = computer
+        .set_clipboard(set_text(Some("A")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(repeat_after_guest.generation, repeat_same.generation + 1);
+    let read_after = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read_after.generation, repeat_after_guest.generation);
+    assert_eq!(read_after.content.unwrap().text.as_deref(), Some("A"));
+
+    // Clear with `None` content.
+    let cleared = computer
+        .set_clipboard(set_text(None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(cleared.generation, repeat_after_guest.generation + 1);
+    let empty = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty.generation, cleared.generation);
+    let empty_content = empty.content.unwrap();
+    assert_eq!(empty_content.text, None);
+    assert!(empty_content.file_paths.is_empty());
+    assert_eq!(empty_content.image_png, None);
+
+    // Copying the prior value "A" back after clearing must bump generation.
+    server.calls.lock().unwrap().clipboard.text = Some("A".into());
+    let restored = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(restored.generation, cleared.generation + 1);
+
+    // Set explicit empty string `Some("")`.
+    let blank = computer
+        .set_clipboard(set_text(Some("")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(blank.generation, restored.generation + 1);
+    let blank_read = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(blank_read.generation, blank.generation);
+    assert_eq!(blank_read.content.unwrap().text.as_deref(), Some(""));
+
+    // Copying "A" back after `Some("")` must bump generation.
+    server.calls.lock().unwrap().clipboard.text = Some("A".into());
+    let restored_again = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(restored_again.generation, blank.generation + 1);
+}
+
+#[tokio::test]
+async fn clipboard_tool_backend_canonicalizes_cleared_empty_text() {
+    use super::computer::Computer;
+    use super::tool_backend::{
+        DriverTools, NativeCatalog, NativeWindow, TextClipboard, ToolBackend,
+    };
+    use cua_proto::env::v1::{
+        computer_service_server::ComputerService, ClipboardContent, GetClipboardRequest,
+        SetClipboardRequest,
+    };
+    use serde_json::Value;
+    use tonic::{Code, Request};
+
+    struct NoTools;
+    impl DriverTools for NoTools {
+        fn invoke(&self, _: &str, _: Value) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn has(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    struct EmptyCatalog;
+    impl NativeCatalog for EmptyCatalog {
+        fn windows(&self) -> Result<Vec<NativeWindow>, ProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    // Mirrors `WlClipboard`: `set_text("")` runs `wl-copy --clear`, so `get_text()`
+    // subsequently returns `None`.
+    struct ClearingClipboard(Arc<Mutex<Option<String>>>);
+    impl TextClipboard for ClearingClipboard {
+        fn get_text(&self) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set_text(&self, text: &str) -> Result<Option<String>, String> {
+            let stored = (!text.is_empty()).then(|| text.to_owned());
+            *self.0.lock().unwrap() = stored.clone();
+            Ok(stored)
+        }
+    }
+
+    let backing = Arc::new(Mutex::new(None));
+    let backend = ToolBackend::new(
+        Arc::new(NoTools),
+        Arc::new(EmptyCatalog),
+        fake_media_providers(1.0),
+        None,
+        "Linux Wayland",
+    )
+    .with_text_clipboard(Arc::new(ClearingClipboard(backing.clone())));
+    let ctx = ServerContext::new(ServerConfig::default(), None);
+    let provider = DesktopServiceProvider::new(Arc::new(backend), ctx);
+    let service = Computer(provider.state);
+
+    let set_a = service
+        .set_clipboard(Request::new(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some("A".into()),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let clear_empty = service
+        .set_clipboard(Request::new(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some(String::new()),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(clear_empty.generation, set_a.generation + 1);
+    let read = service
+        .get_clipboard(Request::new(GetClipboardRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read.generation, clear_empty.generation);
+    assert_eq!(read.content.unwrap().text, None);
+
+    let clear_none = service
+        .set_clipboard(Request::new(SetClipboardRequest { content: None }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(clear_none.generation, clear_empty.generation + 1);
+    let read_none = service
+        .get_clipboard(Request::new(GetClipboardRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read_none.generation, clear_none.generation);
+    assert_eq!(read_none.content.unwrap().text, None);
+
+    // Non-text write is rejected without bumping or losing state.
+    assert_eq!(
+        service
+            .set_clipboard(Request::new(SetClipboardRequest {
+                content: Some(ClipboardContent {
+                    image_png: Some(vec![1, 2, 3]),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    *backing.lock().unwrap() = Some("B".into());
+    let after_guest = service
+        .get_clipboard(Request::new(GetClipboardRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_guest.generation, clear_none.generation + 1);
+    assert_eq!(after_guest.content.unwrap().text.as_deref(), Some("B"));
+}
+
+#[tokio::test]
+async fn clipboard_canonicalized_png_write_keeps_generation_stable() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+    use std::io::Cursor;
+
+    let encode_rgb_png = |pixel: [u8; 3]| {
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb(pixel));
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    };
+    let canonicalize_png = |bytes: &[u8]| {
+        let decoded = image::load_from_memory(bytes).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        decoded
+            .to_rgba8()
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+
+    let raw_png = encode_rgb_png([255, 0, 0]);
+    let canonical_png = canonicalize_png(&raw_png);
+    assert_ne!(raw_png, canonical_png);
+    assert_eq!(canonicalize_png(&canonical_png), canonical_png);
+
+    let server = server().await;
+    server.calls.lock().unwrap().clipboard_on_set = Some(Arc::new(move |mut data| {
+        if let Some(png) = data.image_png {
+            let encoded = canonicalize_png(&png);
+            data.image_png = (encoded.len() <= MAX_CLIPBOARD_IMAGE_BYTES).then_some(encoded);
+        }
+        Ok(data)
+    }));
+
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let set = computer
+        .set_clipboard(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                image_png: Some(raw_png),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let first = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.generation, set.generation);
+    assert_eq!(first.content.unwrap().image_png, Some(canonical_png));
+
+    let other_png = canonicalize_png(&encode_rgb_png([0, 255, 0]));
+    server.calls.lock().unwrap().clipboard.image_png = Some(other_png.clone());
+    let changed = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(changed.generation, set.generation + 1);
+    assert_eq!(changed.content.unwrap().image_png, Some(other_png));
+}
+
+#[tokio::test]
+async fn clipboard_concurrent_get_cannot_overwrite_newer_set_hash() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+    use std::sync::mpsc;
+
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let initial = computer
+        .set_clipboard(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some("initial".into()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Guest changes the clipboard before the slow GetClipboard starts.
+    server.calls.lock().unwrap().clipboard.text = Some("stale".into());
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let gate = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    server.calls.lock().unwrap().clipboard_on_get = Some(Arc::new(move || {
+        let Some((entered_tx, release_rx)) = gate.lock().unwrap().take() else {
+            return;
+        };
+        let _ = entered_tx.send(());
+        release_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release slow clipboard_get");
+    }));
+
+    let set_entered = Arc::new(AtomicBool::new(false));
+    let set_entered_hook = set_entered.clone();
+    server.calls.lock().unwrap().clipboard_on_set = Some(Arc::new(move |data| {
+        set_entered_hook.store(true, Ordering::SeqCst);
+        Ok(data)
+    }));
+
+    let mut get_client = ComputerServiceClient::new(server.channel.clone());
+    let get_task = tokio::spawn(async move {
+        get_client
+            .get_clipboard(GetClipboardRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("clipboard_get started")
+        .expect("entered channel open");
+
+    let mut set_client = ComputerServiceClient::new(server.channel.clone());
+    let set_task = tokio::spawn(async move {
+        set_client
+            .set_clipboard(SetClipboardRequest {
+                content: Some(ClipboardContent {
+                    text: Some("newer".into()),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !set_entered.load(Ordering::SeqCst),
+        "SetClipboard must serialize behind the in-flight GetClipboard"
+    );
+
+    release_tx.send(()).unwrap();
+    let get_response = get_task.await.unwrap();
+    let set_response = set_task.await.unwrap();
+
+    assert!(set_entered.load(Ordering::SeqCst));
+    assert_eq!(get_response.content.unwrap().text.as_deref(), Some("stale"));
+    assert_eq!(get_response.generation, initial.generation + 1);
+    assert_eq!(set_response.generation, get_response.generation + 1);
+
+    let after = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after.generation, set_response.generation);
+    assert_eq!(after.content.unwrap().text.as_deref(), Some("newer"));
+
+    // If the slow GetClipboard had overwritten the hash with "stale", copying
+    // "stale" back would fail to advance the generation.
+    server.calls.lock().unwrap().clipboard.text = Some("stale".into());
+    let reverted = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reverted.generation, set_response.generation + 1);
+    assert_eq!(reverted.content.unwrap().text.as_deref(), Some("stale"));
+}
+
+#[tokio::test]
+async fn clipboard_recovers_after_backend_panic_poisons_mutex() {
+    use cua_proto::env::v1::{ClipboardContent, GetClipboardRequest, SetClipboardRequest};
+    use tonic::Code;
+
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let set = computer
+        .set_clipboard(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some("A".into()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    server.calls.lock().unwrap().clipboard_on_set = Some(Arc::new(|_| {
+        panic!("simulated clipboard backend panic");
+    }));
+    let err = computer
+        .set_clipboard(SetClipboardRequest {
+            content: Some(ClipboardContent {
+                text: Some("B".into()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Internal);
+    assert!(server.provider.state.clipboard.is_poisoned());
+
+    server.calls.lock().unwrap().clipboard_on_set = None;
+    server.calls.lock().unwrap().clipboard.text = Some("C".into());
+    // Recovery clears the cached hash, so the first read re-baselines cleanly.
+    let rebased = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rebased.generation, set.generation);
+    assert_eq!(rebased.content.unwrap().text.as_deref(), Some("C"));
+    assert!(!server.provider.state.clipboard.is_poisoned());
+
+    server.calls.lock().unwrap().clipboard.text = Some("D".into());
+    let next = computer
+        .get_clipboard(GetClipboardRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(next.generation, set.generation + 1);
+    assert_eq!(next.content.unwrap().text.as_deref(), Some("D"));
+}
+
+// ------------------------------------------- hostile clients, hung desktops
+
+/// A display that answers only once this is dropped, or gives up after 3 s.
+struct Hang {
+    _release: std::sync::mpsc::Sender<()>,
+    reads: Arc<AtomicUsize>,
+    expired: Arc<AtomicBool>,
+}
+
+fn hang_desktop(server: &Server) -> Hang {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let hang = Hang {
+        _release: release,
+        reads: Arc::default(),
+        expired: Arc::default(),
+    };
+    let (reads, expired) = (hang.reads.clone(), hang.expired.clone());
+    server.calls.lock().unwrap().desktop_on_read = Some(Arc::new(move || {
+        reads.fetch_add(1, Ordering::SeqCst);
+        let wait = held.lock().unwrap().recv_timeout(Duration::from_secs(3));
+        if wait == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            expired.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }));
+    hang
+}
+
+/// A display that stops answering may fail the calls that need it, but the
+/// daemon's workers must stay free for everything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_hung_display_does_not_block_the_daemon() {
+    use cua_proto::env::v1::{screenshot_request, GetWindowRequest};
+    let server = server().await;
+    let w1 = || WindowRef {
+        id: "w1".into(),
+        epoch: 0,
+    };
+    let target = move || {
+        Some(InputTarget {
+            window: Some(w1()),
+            ..InputTarget::default()
+        })
+    };
+    for call in 0..6 {
+        let hang = hang_desktop(&server);
+        let channel = server.channel.clone();
+        let running = tokio::spawn(async move {
+            let mut computer = ComputerServiceClient::new(channel.clone());
+            let mut windows = WindowsServiceClient::new(channel.clone());
+            let mut stream = StreamServiceClient::new(channel);
+            match call {
+                0 => windows
+                    .get_window(GetWindowRequest { window: Some(w1()) })
+                    .await
+                    .map(drop),
+                1 => computer
+                    .screenshot(ScreenshotRequest::default())
+                    .await
+                    .map(drop),
+                2 => computer
+                    .screenshot(ScreenshotRequest {
+                        source: Some(screenshot_request::Source::Window(w1())),
+                        ..ScreenshotRequest::default()
+                    })
+                    .await
+                    .map(drop),
+                3 => computer
+                    .pointer(PointerRequest {
+                        target: target(),
+                        action: Some(pointer_request::Action::Click(PointerClick::default())),
+                    })
+                    .await
+                    .map(drop),
+                4 => computer
+                    .keyboard(KeyboardRequest {
+                        target: target(),
+                        action: Some(keyboard_request::Action::Type(
+                            cua_proto::env::v1::KeyboardType {
+                                text: "x".into(),
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                    .await
+                    .map(drop),
+                _ => stream
+                    .open_media(OpenMediaRequest {
+                        target: Some(MediaTarget {
+                            target: Some(media_target::Target::Window(w1())),
+                        }),
+                        codecs: vec![MediaCodec::Bgra as i32],
+                        ..OpenMediaRequest::default()
+                    })
+                    .await
+                    .map(drop),
+            }
+        });
+        for _ in 0..500 {
+            if hang.reads.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(hang.reads.load(Ordering::SeqCst) > 0, "call {call} reads");
+        // Another task runs while the display still hangs.
+        tokio::spawn(async {}).await.unwrap();
+        let blocked = hang.expired.load(Ordering::SeqCst);
+        drop(hang);
+        assert!(!blocked, "call {call} blocked the daemon");
+        running.await.unwrap().unwrap();
+    }
+}
+
+/// A sound server that notes the threads it is asked on.
+struct ThreadNotingAudio(Arc<Mutex<Vec<std::thread::ThreadId>>>);
+
+impl AudioProvider for ThreadNotingAudio {
+    fn sources(&self) -> Vec<AudioSourceInfo> {
+        self.0.lock().unwrap().push(std::thread::current().id());
+        vec![AudioSourceInfo {
+            source_id: "fixture".into(),
+            kind: AudioSourceKind::Application,
+            name: "Fixture".into(),
+            pid: Some(100),
+            available: true,
+            limitation: None,
+            desktop_fallback: false,
+        }]
+    }
+
+    fn codecs(&self) -> Vec<cua_media_protocol::v2::AudioCodecName> {
+        Vec::new()
+    }
+
+    fn start(
+        &self,
+        _: &AudioTrackConfig,
+        _: Arc<dyn AudioFrameSink>,
+    ) -> Result<Arc<dyn AudioTrackLease>, ProviderError> {
+        Err(ProviderError::new(ProviderErrorCode::Unsupported, "fake"))
+    }
+}
+
+/// The display and the sound server can hang, so what opens a stream with
+/// sound asks them on a thread that may block, never on the daemon's worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn opening_a_stream_with_sound_reads_the_desktop_off_the_workers() {
+    let worker = tokio::spawn(async { std::thread::current().id() })
+        .await
+        .unwrap();
+    let (audio_reads, desktop_reads) = (Arc::default(), Arc::<Mutex<Vec<_>>>::default());
+    let audio = ThreadNotingAudio(Arc::clone(&audio_reads));
+    let server = server_with_audio(Some(Arc::new(audio))).await;
+    let noted = desktop_reads.clone();
+    server.calls.lock().unwrap().desktop_on_read = Some(Arc::new(move || {
+        noted.lock().unwrap().push(std::thread::current().id());
+        Ok(())
+    }));
+    let mut stream = StreamServiceClient::new(server.channel.clone());
+    stream
+        .list_targets(ListTargetsRequest {
+            include_windows: true,
+            ..ListTargetsRequest::default()
+        })
+        .await
+        .unwrap();
+    let listed = audio_reads.lock().unwrap().len();
+    assert!(listed > 0);
+    assert!(!audio_reads.lock().unwrap().contains(&worker), "listing");
+    let before = desktop_reads.lock().unwrap().len();
+    // Whether the fake sound can be streamed does not matter here.
+    let _ = stream
+        .open_media(OpenMediaRequest {
+            target: Some(MediaTarget {
+                target: Some(media_target::Target::Window(WindowRef {
+                    id: "w1".into(),
+                    epoch: 0,
+                })),
+            }),
+            codecs: vec![MediaCodec::Bgra as i32],
+            audio: Some(cua_proto::env::v1::AudioOptions {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..OpenMediaRequest::default()
+        })
+        .await;
+    assert!(audio_reads.lock().unwrap().len() > listed);
+    // One read finds the window, one its process.
+    assert!(desktop_reads.lock().unwrap().len() >= before + 2);
+    assert!(!audio_reads.lock().unwrap().contains(&worker), "opening");
+    assert!(!desktop_reads.lock().unwrap().contains(&worker), "opening");
+}
+
+/// Polling `Health` while the display hangs must not pile up threads.
+#[tokio::test]
+async fn health_checks_a_hung_display_once() {
+    use cua_proto::env::v1::HealthStatus;
+    use cua_spacesd_server::ServiceProvider as _;
+    let server = server().await;
+    let hang = hang_desktop(&server);
+    std::thread::scope(|scope| {
+        let polls: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| server.provider.health()))
+            .collect();
+        for poll in polls {
+            let desktop = poll.join().unwrap().remove(0);
+            assert_eq!(desktop.status, HealthStatus::NotServing as i32);
+        }
+    });
+    assert_eq!(hang.reads.load(Ordering::SeqCst), 1);
+    drop(hang);
+    for _ in 0..100 {
+        if server.provider.health()[0].status == HealthStatus::Serving as i32 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("health did not recover");
+}
+
+/// A desktop that cannot be read for a moment has not closed its windows.
+#[tokio::test]
+async fn a_failed_read_does_not_report_windows_closed() {
+    use cua_proto::env::v1::{watch_windows_response, WatchWindowsRequest};
+    let server = server().await;
+    let fail = |failing: bool| {
+        server.calls.lock().unwrap().desktop_on_read = failing.then(|| {
+            Arc::new(|| Err(ProviderError::new(ProviderErrorCode::Internal, "gone")))
+                as DesktopReadHook
+        });
+    };
+    let mut client = WindowsServiceClient::new(server.channel.clone());
+    let mut events = client
+        .watch_windows(WatchWindowsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let first = events.next().await.unwrap().unwrap();
+    assert!(matches!(
+        first.event,
+        Some(watch_windows_response::Event::Snapshot(snapshot)) if snapshot.windows.len() == 2
+    ));
+    fail(true);
+    let event = tokio::time::timeout(Duration::from_millis(800), events.next()).await;
+    assert!(event.is_err(), "{event:?}");
+    fail(false);
+    let event = tokio::time::timeout(Duration::from_millis(800), events.next()).await;
+    assert!(event.is_err(), "{event:?}");
+
+    fail(true);
+    let first = match client.watch_windows(WatchWindowsRequest::default()).await {
+        Ok(events) => events.into_inner().next().await.unwrap().map(drop),
+        Err(status) => Err(status),
+    };
+    assert!(first.is_err(), "an unreadable desktop has no snapshot");
+}
+
+/// Coordinates that are not numbers, and endless drags, never reach the
+/// pointer or the window manager.
+#[tokio::test]
+async fn impossible_input_is_refused() {
+    use cua_proto::env::v1::{PointerDrag, SetWindowBoundsRequest};
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let mut actions = Vec::new();
+    for bad in [f64::NAN, f64::INFINITY] {
+        actions.push(pointer_request::Action::Click(PointerClick {
+            position: Some(Point { x: bad, y: 1.0 }),
+            ..PointerClick::default()
+        }));
+    }
+    actions.push(pointer_request::Action::Drag(PointerDrag {
+        from: Some(Point { x: 1.0, y: 1.0 }),
+        to: Some(Point { x: 2.0, y: 2.0 }),
+        path: vec![Point { x: 1.0, y: 1.0 }; 100_000],
+        ..PointerDrag::default()
+    }));
+    for action in actions {
+        let status = computer
+            .pointer(PointerRequest {
+                target: None,
+                action: Some(action),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+    assert!(server.calls.lock().unwrap().pointer.is_empty());
+
+    let mut windows = WindowsServiceClient::new(server.channel.clone());
+    let bounds = |x: f64, width: f64| SetWindowBoundsRequest {
+        window: Some(WindowRef {
+            id: "w1".into(),
+            epoch: 0,
+        }),
+        position: Some(Point { x, y: 0.0 }),
+        width: Some(width),
+        height: None,
+    };
+    for bad in [bounds(f64::NAN, 10.0), bounds(0.0, f64::NAN)] {
+        let status = windows.set_window_bounds(bad).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+    windows.set_window_bounds(bounds(0.0, 10.0)).await.unwrap();
+}
+
+/// One participant's odd intervals must not take presence down for all.
+#[tokio::test]
+async fn extreme_presence_intervals_are_bounded() {
+    let server = server().await;
+    let mut client = PresenceServiceClient::new(server.channel.clone());
+    let every = |seconds, nanos| Some(cua_proto::wkt::Duration { seconds, nanos });
+    for (roster_interval, keepalive_interval) in [
+        (every(i64::MAX, 0), None),
+        (None, every(i64::MAX, 0)),
+        (None, None),
+    ] {
+        let mut events = client
+            .join(JoinRequest {
+                roster_interval,
+                keepalive_interval,
+                ..JoinRequest::default()
+            })
+            .await
+            .expect("joined")
+            .into_inner();
+        assert!(events.next().await.unwrap().is_ok());
+    }
+
+    let mut events = client
+        .join(JoinRequest {
+            keepalive_interval: every(0, 1),
+            ..JoinRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut keepalives = 0;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Some(Ok(event)) = events.next().await {
+            keepalives += usize::from(matches!(
+                event.event,
+                Some(join_response::Event::Keepalive(_))
+            ));
+        }
+    })
+    .await;
+    assert!(keepalives <= 2, "{keepalives} keepalives in 1.5 s");
+}
+
+/// Everyone's participant id is in the roster; it is not a permission.
+#[tokio::test]
+async fn an_authenticated_caller_cannot_move_or_remove_another_participant() {
+    use cua_proto::env::v1::presence_service_server::PresenceService as _;
+    use cua_proto::env::v1::LeaveRequest;
+    let server = server().await;
+    let presence = super::presence::Presence(server.provider.state.clone());
+    let (alice, _, _receiver) = server
+        .provider
+        .presence()
+        .join(principal("alice", PrincipalKind::Human));
+    fn by<T>(message: T, id: &str) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request
+            .extensions_mut()
+            .insert(cua_spacesd_server::CallerIdentity {
+                principal: Some(principal(id, PrincipalKind::Human)),
+                asserted: true,
+                ..Default::default()
+            });
+        request
+    }
+    let update = || UpdateCursorRequest {
+        participant_id: alice.participant_id.clone(),
+        cursor: Some(CursorPosition::default()),
+    };
+    let leave = || LeaveRequest {
+        participant_id: alice.participant_id.clone(),
+    };
+    let denied = |status: tonic::Status| status.code() == tonic::Code::PermissionDenied;
+    let moved = presence.update_cursor(by(update(), "bob")).await;
+    assert!(moved.is_err_and(denied));
+    let left = presence.leave(by(leave(), "bob")).await;
+    assert!(left.is_err_and(denied));
+    presence.update_cursor(by(update(), "alice")).await.unwrap();
+    presence.leave(by(leave(), "alice")).await.unwrap();
+}
+
+/// A viewer that stops reading must give its place in the session back.
+#[tokio::test]
+async fn a_media_viewer_that_stops_reading_is_dropped() {
+    let server = server().await;
+    let opened = StreamServiceClient::new(server.channel.clone())
+        .open_media(OpenMediaRequest {
+            target: Some(MediaTarget {
+                target: Some(media_target::Target::DisplayId("primary".into())),
+            }),
+            codecs: vec![MediaCodec::Bgra as i32],
+            ..OpenMediaRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let url = format!(
+        "ws://{}{}?ticket={}",
+        server.address,
+        cua_proto::metadata::MEDIA_WS_PATH,
+        opened.ticket
+    );
+    let (_unread, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let session = server
+        .provider
+        .media_runtime()
+        .session(&opened.media_session_id)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut attached = false;
+    while std::time::Instant::now() < deadline {
+        attached |= session.viewer_count() == 1;
+        if attached && session.viewer_count() == 0 {
+            return;
+        }
+        server.capture.emit();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the viewer still holds its place (attached: {attached})");
+}
+
+/// A client that ends its stream but keeps the connection open is let go.
+#[tokio::test]
+async fn a_finished_quic_media_session_ends_its_connection() {
+    let server = server().await;
+    let quic = server
+        .provider
+        .start_quic("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let opened = StreamServiceClient::new(server.channel.clone())
+        .open_media(OpenMediaRequest {
+            target: Some(MediaTarget {
+                target: Some(media_target::Target::DisplayId("primary".into())),
+            }),
+            codecs: vec![MediaCodec::Bgra as i32],
+            prefer_quic: true,
+            ..OpenMediaRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let connection = quic_connect(quic.port, &quic.certificate_sha256)
+        .await
+        .unwrap();
+    let (mut send, mut receive) = connection.open_bi().await.unwrap();
+    let ticket = opened.ticket;
+    quic_send(
+        &mut send,
+        &cua_media_protocol::v2::ClientMessage::Ticket { ticket },
+    )
+    .await;
+    quic_read_control(&mut receive).await;
+    send.finish().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), connection.closed())
+        .await
+        .expect("the connection outlived its session");
 }

@@ -19,8 +19,8 @@
 //! - a test runner marks it: `cargo nextest` (`NEXTEST`), pytest
 //!   (`PYTEST_CURRENT_TEST`, the Python binding) or `node --test`
 //!   (`NODE_TEST_CONTEXT`, the TypeScript binding), or
-//! - its executable is a cargo test binary (`target/<profile>/deps/<name>-<hash>`,
-//!   every `cargo test` unit and integration test) or a Swift test bundle
+//! - its executable is a cargo test binary (every `cargo test` unit and
+//!   integration test, see [`is_cargo_test_binary`]) or a Swift test bundle
 //!   (`*.xctest`, `swift test`).
 //!
 //! Release binaries and `cargo run` are never test processes.
@@ -32,7 +32,9 @@ pub mod channel;
 pub mod env;
 pub mod experimental;
 pub mod filetable;
+pub mod memory;
 pub mod plan_limit;
+pub mod site;
 pub mod version;
 
 /// Environment variable that marks a test process.
@@ -199,55 +201,96 @@ pub fn is_swift_test_binary(exe: &Path) -> bool {
             .is_some_and(|n| n == "xctest" || n == "swiftpm-testing-helper")
 }
 
-/// `target/<profile>/deps/<name>-<16 hex>` (with `.exe` on Windows).
+/// `<profile>/deps/<name>-<16 hex>`, or since Cargo 1.100
+/// `<profile>/build/<package>/<16 hex>/out/<name>-<16 hex>` (with `.exe` on
+/// Windows). There, only a test has a hash in its name: a build script and
+/// an ordinary binary have none.
 pub fn is_cargo_test_binary(exe: &Path) -> bool {
-    let in_deps = exe
-        .parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == "deps");
-    let stem = exe
+    let is_hash = |h: &str| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
+    let hashed = exe
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let hashed = stem
-        .rsplit_once('-')
-        .is_some_and(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    in_deps && hashed
+        .and_then(|s| s.to_str()?.rsplit_once('-'))
+        .is_some_and(|(_, h)| is_hash(h));
+    // The folders around it, innermost first.
+    let mut dirs = exe
+        .ancestors()
+        .skip(1)
+        .map(|d| d.file_name().and_then(|n| n.to_str()).unwrap_or_default());
+    let mut dir = || dirs.next().unwrap_or_default();
+    hashed
+        && match dir() {
+            "deps" => true,
+            "out" => is_hash(dir()) && !dir().is_empty() && dir() == "build",
+            _ => false,
+        }
 }
 
-/// `path` with its nearest existing ancestor canonicalized (symlinks such
-/// as macOS `/var` -> `/private/var` resolved), the rest appended.
+/// Where a write at `path` would land: made absolute, with every `..` and
+/// symlink resolved (a dangling one too), and its nearest existing ancestor
+/// canonicalized (its case, and macOS `/var` -> `/private/var`).
 fn normalize(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(c) = cur.canonicalize() {
-            let mut out = c;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
+    let path = resolve(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    let existing = path
+        .ancestors()
+        .find_map(|a| Some((a.canonicalize().ok()?, path.strip_prefix(a).ok()?)));
+    match existing {
+        Some((dir, rest)) if rest.as_os_str().is_empty() => dir,
+        Some((dir, rest)) => dir.join(rest),
+        None => path,
     }
 }
 
-/// Whether `path` is the real `~/.cua` or inside it.
+/// `path` with `.`, `..` and symlinks resolved one component at a time, as
+/// the file system does it, whether or not the components exist.
+fn resolve(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let parts = |p: &Path| -> Vec<PathBuf> {
+        p.components()
+            .rev()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect()
+    };
+    let mut todo = parts(path);
+    let mut out = PathBuf::new();
+    // The kernel gives up on a longer chain of links too.
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        match part.components().next() {
+            None | Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                out.pop();
+            }
+            Some(Component::Prefix(_) | Component::RootDir) => out.push(&part),
+            Some(Component::Normal(name)) => {
+                out.push(name);
+                if links < 40
+                    && let Ok(target) = std::fs::read_link(&out)
+                {
+                    links += 1;
+                    out.pop();
+                    todo.extend(parts(&target));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `path` is one of the user's real cua homes (`~/.cua`, and the
+/// Local channel's `~/.cua-local`) or inside it.
 pub fn is_under_real_home(path: &Path) -> bool {
-    let Some(real) = real_cua_home() else {
+    let Some(home) = real_home() else {
         return false;
     };
-    path.starts_with(&real) || normalize(path).starts_with(normalize(&real))
+    let normal = normalize(path);
+    channel::CuaChannel::ALL.iter().any(|c| {
+        let real = home.join(c.home_dir_name());
+        path.starts_with(&real) || normal.starts_with(normalize(&real))
+    })
 }
 
 /// Refuses (`PermissionDenied`) a write at `path` when this is a test
-/// process and `path` is under the user's real `~/.cua`. Call it before any
+/// process and `path` is under one of the user's real cua homes. Call it before any
 /// file system change to host state (registry, sandbox state, tokens,
 /// credentials). The refusal is also printed to stderr so a swallowed error
 /// still shows in the test output.
@@ -261,7 +304,7 @@ pub fn guard_write_for(path: &Path, test_process: bool) -> io::Result<()> {
         return Ok(());
     }
     let msg = format!(
-        "refusing to write {} from a test: it is the user's real ~/.cua. \
+        "refusing to write {} from a test: it is the user's real cua home. \
          Isolate the test with a temporary CUA_HOME (and HOME).",
         path.display()
     );
@@ -272,8 +315,9 @@ pub fn guard_write_for(path: &Path, test_process: bool) -> io::Result<()> {
 /// Writes `data` to `path` so it is readable by the owner only from the
 /// moment it exists: a fresh, uniquely named temp file beside `path` is
 /// created exclusively (never reusing or following an existing file or
-/// symlink) with mode 0600 on Unix, synced, then renamed over `path`. Use it
-/// for anything holding a token or a credential.
+/// symlink) with mode 0600 on Unix, synced, then renamed over `path`, and the
+/// rename synced too. Missing parent directories are created 0700. Use it for
+/// anything holding a token or a credential.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -282,7 +326,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    std::fs::create_dir_all(dir)?;
+    create_private_dirs(dir)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -314,18 +358,189 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         };
         let written = f.write_all(data).and_then(|()| f.sync_all());
         drop(f);
-        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        if let Err(e) = written.and_then(|()| rename_replacing(&tmp, path)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        // `path` is already replaced, so a file system that cannot sync a
+        // directory is not a failed write.
+        #[cfg(unix)]
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
         return Ok(());
     }
     Err(last.unwrap_or_else(|| io::Error::other("no free temp name")))
 }
 
+/// Creates `dir` and its missing parents, each 0700 on Unix from the moment
+/// it exists. Directories already there keep their mode.
+pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Creates `dir` itself, 0700 on Unix; an error when something is already
+/// there (`AlreadyExists`) or its parent is not.
+pub fn create_new_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Whether the Unix socket at `path`, which refused a connection with `err`,
+/// is a leftover nobody serves: only then may a new server remove it. Any
+/// other failure (no permission, a full backlog, no free descriptor) says
+/// nothing about the server, which may well be alive. macOS reports a full
+/// backlog as a refused connection too, so a refusal alone is not enough: no
+/// process may hold the socket either.
+#[cfg(unix)]
+pub fn is_stale_socket(path: &Path, err: &io::Error) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    match err.kind() {
+        io::ErrorKind::NotFound => true,
+        io::ErrorKind::ConnectionRefused if is_unheld_socket(path) => true,
+        _ => std::fs::metadata(path).is_ok_and(|m| !m.file_type().is_socket()),
+    }
+}
+
+/// Whether no process holds the stream socket at `path`. A datagram socket
+/// can never connect to it: the kernel answers `EPROTOTYPE` while a process
+/// holds it, however full its backlog, and refuses only when none does. The
+/// attempt does not wait and is never seen by the server.
+#[cfg(unix)]
+fn is_unheld_socket(path: &Path) -> bool {
+    std::os::unix::net::UnixDatagram::unbound()
+        .and_then(|probe| probe.connect(path))
+        .is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            )
+        })
+}
+
+/// Opens `path` with `opts` without following a symlink at its last
+/// component. What was opened is what the returned handle's metadata says, so
+/// a caller that checks it there leaves no gap between check and use. On Unix
+/// a symlink is an error; on Windows the link itself is opened and its handle
+/// reports one. Opening a FIFO does not wait for its other end.
+pub fn open_no_follow(path: &Path, opts: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT, and FILE_FLAG_BACKUP_SEMANTICS so a
+        // directory opens (and is then seen to be one).
+        opts.custom_flags(0x0020_0000 | 0x0200_0000);
+    }
+    opts.open(path)
+}
+
+/// Opens `path` to write with `opts` (which say whether to create, truncate
+/// or append), as a file only its owner reads: created 0600 on Unix, and an
+/// existing one that others can read is made so. A symlink, or anything that
+/// is not a regular file, is an error.
+pub fn open_private(path: &Path, opts: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let f = open_no_follow(path, opts)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(f)
+}
+
+/// Creates `dir` and its missing parents for their owner only (0700 on Unix).
+/// A folder that exists keeps its mode.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
+/// Renames `from` over `to`, briefly retrying transient Windows sharing /
+/// access violations (e.g., an antivirus scan or concurrent reader).
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..5u64 {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < 4 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_is_owner_only_and_refuses_what_is_not_a_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let open = |p: &Path| {
+            open_private(p, std::fs::OpenOptions::new().create(true).append(true)).map(drop)
+        };
+        let dir = d.path().join("a/b");
+        create_private_dir(&dir).unwrap();
+        assert_eq!((mode(&d.path().join("a")), mode(&dir)), (0o700, 0o700));
+        let f = dir.join("log");
+        open(&f).unwrap();
+        assert_eq!(mode(&f), 0o600);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open(&f).unwrap();
+        assert_eq!(mode(&f), 0o600, "an older, looser file is tightened");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(d.path().join("elsewhere"), &link).unwrap();
+        assert!(open(&link).is_err());
+        assert!(!d.path().join("elsewhere").exists());
+        assert!(open(&dir).is_err());
+    }
 
     #[cfg(unix)]
     #[test]
@@ -366,6 +581,65 @@ mod tests {
         assert!(leftovers.is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_no_follow_refuses_a_symlink_and_opens_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let (file, link) = (d.path().join("file"), d.path().join("link"));
+        std::fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let read = || {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            opts
+        };
+        let f = open_no_follow(&file, &mut read()).unwrap();
+        assert!(f.metadata().unwrap().is_file());
+        let e = open_no_follow(&link, &mut read()).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_socket_is_stale_only_when_no_process_holds_it() {
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s");
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let server = UnixListener::bind(&path).unwrap();
+        assert!(!is_stale_socket(&path, &refused), "a server holds it");
+        drop(server);
+        assert!(is_stale_socket(&path, &refused), "its server is gone");
+        std::fs::remove_file(&path).unwrap();
+        assert!(is_stale_socket(&path, &refused), "removed meanwhile");
+        std::fs::write(&path, b"").unwrap();
+        assert!(is_stale_socket(&path, &refused), "not a socket");
+    }
+
+    /// macOS refuses a connection to a server that is behind with accepting,
+    /// exactly as it does for a socket nobody serves.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_server_with_a_full_backlog_is_not_stale() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s");
+        let server = UnixListener::bind(&path).unwrap();
+        let mut waiting = Vec::new();
+        let err = loop {
+            assert!(waiting.len() < 4096, "the backlog never filled");
+            match UnixStream::connect(&path) {
+                Ok(s) => waiting.push(s),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(!is_stale_socket(&path, &err), "{} waiting", waiting.len());
+        // It is still the server: the first in line is served.
+        server.accept().unwrap();
+        UnixStream::connect(&path).unwrap();
+    }
+
     #[test]
     fn this_unit_test_is_a_test_process() {
         assert!(is_test_process(), "cargo test binaries are detected");
@@ -379,6 +653,21 @@ mod tests {
         assert!(is_cargo_test_binary(Path::new(
             "C:/w/target/debug/deps/cua_sdk-0123456789abcdef.exe"
         )));
+        // Cargo 1.100 and later.
+        assert!(is_cargo_test_binary(Path::new(
+            "/w/target/debug/build/cua-home/fedcba9876543210/out/cua_home-0123456789abcdef"
+        )));
+        assert!(is_cargo_test_binary(Path::new(
+            "C:/w/target/x86_64-pc-windows-msvc/debug/build/cua-sdk/fedcba9876543210/out/fail_closed-0123456789abcdef.exe"
+        )));
+        for other in [
+            "/w/target/debug/build/cua-cli/fedcba9876543210/out/cua",
+            "/w/target/debug/build/cua-cli/fedcba9876543210/out/build-script-build",
+            "/w/target/debug/build/cua-cli-fedcba9876543210/out/tool-0123456789abcdef",
+            "/srv/out/cua-0123456789abcdef",
+        ] {
+            assert!(!is_cargo_test_binary(Path::new(other)), "{other}");
+        }
         assert!(!is_cargo_test_binary(Path::new("/w/target/debug/cua")));
         assert!(!is_cargo_test_binary(Path::new("/usr/local/bin/cua")));
         assert!(!is_cargo_test_binary(Path::new(
@@ -422,5 +711,71 @@ mod tests {
         // A sibling that merely shares the prefix is not inside it.
         let sibling = real.with_file_name(".cua-other").join("x");
         guard_write_for(&sibling, true).unwrap();
+    }
+
+    /// Paths that reach the real home by another name.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_sees_through_links_dots_and_relative_paths() {
+        let Some(real) = real_cua_home() else { return };
+        let home = real.parent().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let refused = |p: &Path| {
+            assert!(guard_write_for(p, true).is_err(), "{}", p.display());
+        };
+        // Through a directory that does not exist yet.
+        refused(&home.join("cua-home-test-missing/../.cua/spaces.json"));
+        // A dangling symlink: the write would create its target.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(real.join("cua-home-test-missing"), &link).unwrap();
+        refused(&link);
+        refused(&link.join("x"));
+        // Relative to the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        refused(&up.join(real.strip_prefix("/").unwrap()).join("x"));
+        // The Local channel's home is as real.
+        refused(&home.join(".cua-local/spaces.json"));
+        guard_write_for(Path::new("cua-home-test-missing/x"), true).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_creates_private_parents() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        write_private(&d.path().join("a/b/token"), b"t").unwrap();
+        for dir in ["a", "a/b"] {
+            let mode = std::fs::metadata(d.path().join(dir)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o700, "{dir}");
+        }
+    }
+
+    /// Without a usable `HOME` the cua home is the account's, never a folder
+    /// relative to wherever the process runs.
+    #[test]
+    fn without_home_the_account_decides() {
+        const CHILD: &str = "CUA_HOME_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let home = cua_home();
+            assert!(home.is_absolute(), "{}", home.display());
+            return;
+        }
+        if real_home().is_none() {
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::without_home_the_account_decides"])
+            .env(CHILD, "1")
+            .env_remove("CUA_HOME")
+            .env("HOME", "")
+            .env("USERPROFILE", "")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 }

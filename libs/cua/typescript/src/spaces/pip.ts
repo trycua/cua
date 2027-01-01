@@ -177,6 +177,8 @@ export class PictureInPicture {
   #win: PipHostWindow | undefined
   #fps: number
   #current: PipHandle | null = null
+  /** The PiPs not closed yet. */
+  #live = new Set<PipHandle>()
   #listeners = new Set<(source: PipSource | null) => void>()
 
   constructor(options: PictureInPictureOptions = {}) {
@@ -222,11 +224,23 @@ export class PictureInPicture {
       // Document PiP first, before any other await: it needs the gesture.
       if (mode === "document") pipWindow = await win.documentPictureInPicture!.requestWindow(size)
     } catch (e) {
-      this.#current = previous
+      // The refused PiP leaves the one it was to replace, unless that was closed
+      // (or another PiP opened) while the browser decided.
+      if (this.#current === null && previous) {
+        if (this.#live.has(previous)) this.#current = previous
+        else this.#emit(null)
+      }
       throw e
     }
     previous?.close()
-    const stream = canvas.captureStream(this.#fps)
+    let stream: MediaStream
+    try {
+      stream = canvas.captureStream(this.#fps)
+    } catch (e) {
+      pipWindow?.close()
+      if (previous) this.#emit(null)
+      throw e
+    }
     const doc = pipWindow?.document ?? win.document
     const video = doc.createElement("video")
     video.muted = true
@@ -239,6 +253,7 @@ export class PictureInPicture {
     const finish = () => {
       if (done) return
       done = true
+      this.#live.delete(handle)
       for (const t of stream.getTracks()) t.stop()
       video.srcObject = null
       if (this.#current === handle) {
@@ -260,6 +275,7 @@ export class PictureInPicture {
         finish()
       },
     }
+    this.#live.add(handle)
     if (pipWindow) {
       pipWindow.document.title = options.title ?? pipLabel(source)
       const style = pipWindow.document.createElement("style")
@@ -279,6 +295,11 @@ export class PictureInPicture {
         if (previous) this.#emit(null)
         throw e
       }
+    }
+    // The user can close the PiP before its video starts.
+    if (done) {
+      if (previous) this.#emit(null)
+      return handle
     }
     this.#current = handle
     this.#emit(source)

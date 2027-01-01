@@ -37,11 +37,12 @@ class AgUVisStage1Processor(BaseProcessor):
             # snapshot_html is already a string from _find_task_pairs
             # setup_config contains os_type, resolution, etc. (not used in aguvis-stage-1)
 
-            # Extract all data sources
-            action_items = self._extract_actions(snapshot_html)
-            instr_items = self._extract_instructions_with_bbox(snapshot_html)
-            aria_items = self._extract_aria_with_bbox(snapshot_html)
-            text_items = self._extract_text_with_bbox(snapshot_html)
+            # Extract all data sources from one tree: parsing takes most of a task's time
+            soup = BeautifulSoup(snapshot_html, "html5lib")
+            action_items = self._extract_actions(soup)
+            instr_items = self._extract_instructions_with_bbox(soup)
+            aria_items = self._extract_aria_with_bbox(soup)
+            text_items = self._extract_text_with_bbox(soup)
 
             # Build augmented text pairs
             texts = self._build_augmented_texts(
@@ -49,13 +50,10 @@ class AgUVisStage1Processor(BaseProcessor):
             )
 
             # Create annotated image
-            annotated_path = self._annotate_image(shot, snapshot_html)
+            annotated_path = self._annotate_image(shot, instr_items)
 
-            # Load images as PIL objects for HuggingFace datasets
-            from PIL import Image
-
-            screenshot_img = Image.open(shot)
-            annotated_img = Image.open(annotated_path)
+            screenshot_img = self._image_reference(shot)
+            annotated_img = self._image_reference(annotated_path)
 
             row = {
                 "images": [screenshot_img],
@@ -68,10 +66,9 @@ class AgUVisStage1Processor(BaseProcessor):
         return rows
 
     def _extract_instructions_with_bbox(
-        self, snapshot_html: str
+        self, soup: BeautifulSoup
     ) -> List[Tuple[str, Dict[str, float]]]:
         """Return list of (instruction_text, bbox) with bbox from data-bbox-* on the element."""
-        soup = BeautifulSoup(snapshot_html, "html5lib")
         items: List[Tuple[str, Dict[str, float]]] = []
         seen = set()
         for tag in soup.find_all(attrs={"data-instruction": True}):
@@ -85,23 +82,16 @@ class AgUVisStage1Processor(BaseProcessor):
             if tag.get("data-bbox-center-hit") != "true":
                 continue
             # Extract bbox from this tag if present
-            try:
-                x = float(tag.get("data-bbox-x"))
-                y = float(tag.get("data-bbox-y"))
-                w = float(tag.get("data-bbox-width"))
-                h = float(tag.get("data-bbox-height"))
-                bbox = {"x": x, "y": y, "width": w, "height": h}
-            except (TypeError, ValueError):
-                # Skip items without bbox
+            bbox = self._bbox_of(tag)
+            if bbox is None:
                 continue
             if text not in seen:
                 items.append((text, bbox))
                 seen.add(text)
         return items
 
-    def _extract_aria_with_bbox(self, snapshot_html: str) -> List[Tuple[str, Dict[str, float]]]:
+    def _extract_aria_with_bbox(self, soup: BeautifulSoup) -> List[Tuple[str, Dict[str, float]]]:
         """Return list of (aria-label, bbox) for elements that have aria-label and bbox."""
-        soup = BeautifulSoup(snapshot_html, "html5lib")
         out: List[Tuple[str, Dict[str, float]]] = []
         seen = set()
         for tag in soup.find_all(attrs={"aria-label": True}):
@@ -113,24 +103,18 @@ class AgUVisStage1Processor(BaseProcessor):
                 continue
             if tag.get("data-bbox-center-hit") != "true":
                 continue
-            try:
-                x = float(tag.get("data-bbox-x"))
-                y = float(tag.get("data-bbox-y"))
-                w = float(tag.get("data-bbox-width"))
-                h = float(tag.get("data-bbox-height"))
-                bbox = {"x": x, "y": y, "width": w, "height": h}
-            except (TypeError, ValueError):
+            bbox = self._bbox_of(tag)
+            if bbox is None:
                 continue
-            key = (label, x, y, w, h)
+            key = (label, *bbox.values())
             if key in seen:
                 continue
             out.append((label, bbox))
             seen.add(key)
         return out
 
-    def _extract_actions(self, snapshot_html: str) -> List[Dict[str, str]]:
+    def _extract_actions(self, soup: BeautifulSoup) -> List[Dict[str, str]]:
         """Extract pre-defined action pairs from any element's data-actions JSON."""
-        soup = BeautifulSoup(snapshot_html, "html5lib")
         out: List[Dict[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for el in soup.find_all(attrs={"data-actions": True}):
@@ -157,10 +141,9 @@ class AgUVisStage1Processor(BaseProcessor):
         return out
 
     def _extract_text_with_bbox(
-        self, snapshot_html: str, min_len: int = 3, max_len: int = 80
+        self, soup: BeautifulSoup, min_len: int = 3, max_len: int = 80
     ) -> List[Tuple[str, Dict[str, float]]]:
         """Return list of (text_content, bbox) for elements with textual content and bbox."""
-        soup = BeautifulSoup(snapshot_html, "html5lib")
         out: List[Tuple[str, Dict[str, float]]] = []
         seen = set()
         # Iterate elements (not raw NavigableStrings) to access attributes
@@ -179,18 +162,13 @@ class AgUVisStage1Processor(BaseProcessor):
             cur = el
             bbox = None
             while cur is not None:
-                try:
-                    x = float(cur.get("data-bbox-x"))
-                    y = float(cur.get("data-bbox-y"))
-                    w = float(cur.get("data-bbox-width"))
-                    h = float(cur.get("data-bbox-height"))
-                    bbox = {"x": x, "y": y, "width": w, "height": h}
+                bbox = self._bbox_of(cur)
+                if bbox is not None:
                     # Require that the center hits the element bearing the bbox
                     if cur.get("data-bbox-center-hit") != "true":
                         bbox = None
                     break
-                except (TypeError, ValueError):
-                    cur = cur.parent if hasattr(cur, "parent") else None
+                cur = cur.parent
             if not bbox:
                 continue
             key = (txt, bbox["x"], bbox["y"], bbox["width"], bbox["height"])
@@ -203,7 +181,9 @@ class AgUVisStage1Processor(BaseProcessor):
     def _center_from_bbox(self, bbox: Dict[str, float]) -> Tuple[float, float]:
         return bbox["x"] + bbox["width"] / 2.0, bbox["y"] + bbox["height"] / 2.0
 
-    def _annotate_image(self, shot_path: Path, snapshot_html: str) -> Path:
+    def _annotate_image(
+        self, shot_path: Path, instr_items: List[Tuple[str, Dict[str, float]]]
+    ) -> Path:
         """Create an annotated copy of the screenshot with instruction bboxes and labels."""
         try:
             from PIL import Image as _PIL_Image  # type: ignore
@@ -213,7 +193,6 @@ class AgUVisStage1Processor(BaseProcessor):
             # If PIL not available, return original image as a fallback
             return shot_path
 
-        items = self._extract_instructions_with_bbox(snapshot_html)
         try:
             im = _PIL_Image.open(shot_path).convert("RGB")
         except Exception:
@@ -225,7 +204,7 @@ class AgUVisStage1Processor(BaseProcessor):
             font = None
 
         # Draw each bbox and label
-        for text, b in items:
+        for text, b in instr_items:
             try:
                 x = int(round(b.get("x", 0)))
                 y = int(round(b.get("y", 0)))
@@ -394,6 +373,12 @@ class AgUVisStage1Processor(BaseProcessor):
                 r"drag\(.*?from_coord=\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]\s*,\s*to_coord=\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\].*?\)"
             )
 
+            def _floats(match: _re.Match) -> List[float] | None:
+                try:
+                    return [float(group) for group in match.groups()]
+                except ValueError:  # the page's author wrote something like 1..5
+                    return None
+
             def _norm_val(v: float, denom: float) -> float:
                 # If v > 1, treat as pixels; else assume already normalized
                 if v > 1.0:
@@ -408,8 +393,10 @@ class AgUVisStage1Processor(BaseProcessor):
                 # Normalize click x=, y=
                 m = click_xy.search(a)
                 if m:
-                    x = float(m.group(1))
-                    y = float(m.group(2))
+                    coords = _floats(m)
+                    if coords is None:
+                        continue
+                    x, y = coords
                     nx = _norm_val(x, W)
                     ny = _norm_val(y, H)
                     if not (0.0 < nx < 1.0 and 0.0 < ny < 1.0):
@@ -420,10 +407,10 @@ class AgUVisStage1Processor(BaseProcessor):
                 # Normalize drag from/to coords
                 m = drag_xy.search(a)
                 if m:
-                    fx = float(m.group(1))
-                    fy = float(m.group(2))
-                    tx = float(m.group(3))
-                    ty = float(m.group(4))
+                    coords = _floats(m)
+                    if coords is None:
+                        continue
+                    fx, fy, tx, ty = coords
                     nfx = _norm_val(fx, W)
                     nfy = _norm_val(fy, H)
                     ntx = _norm_val(tx, W)

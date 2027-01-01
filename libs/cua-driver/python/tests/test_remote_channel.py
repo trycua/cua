@@ -1,13 +1,17 @@
 """Exercise foreign callbacks through the generated native library."""
 
+import array
 import asyncio
+import base64
 import json
 import sys
 import unittest
-from pathlib import Path
 
+from cua_driver import _native, _native_contract
 from cua_driver import (
     CuaDriver,
+    CursorBadgeSelection,
+    DesktopMetadata,
     DriverError,
     DriverExecutionMode,
     ForeignDriverChannelCapabilities,
@@ -16,8 +20,9 @@ from cua_driver import (
     ForeignDriverChannelIdentity,
     ForeignDriverEnvelopeChannel,
     ForeignDriverResponseEnvelope,
-    GetScreenSizeInput,
+    GetDesktopStateInput,
     SessionPermissionMode,
+    SetAgentCursorInput,
     TrustedSessionOptions,
     connect_remote_channel,
     create_remote_trusted_session,
@@ -100,7 +105,6 @@ def session_options():
         ttl_seconds=60,
         idle_ttl_seconds=30,
         capability_manifest_path=None,
-        bounded_manifest_path=None,
     )
 
 
@@ -119,13 +123,6 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
         sys.unraisablehook = self.original_unraisablehook
         self.assertEqual(self.unraisable_errors, [], "native callback raised an unhandled exception")
 
-    async def test_generated_foreign_future_drop_uses_threadsafe_scheduler(self):
-        from cua_driver import _native
-
-        source = Path(_native.__file__).read_text()
-        self.assertIn("eventloop.call_soon_threadsafe(_uniffi_cancel_task, task)", source)
-        self.assertNotIn("eventloop.call_soon(_uniffi_cancel_task, task)", source)
-
     async def test_canonical_driver_projection_and_bound_lifecycle(self):
         self.assertIsInstance(self.driver, CuaDriver)
         self.assertEqual(self.driver.execution_mode(), DriverExecutionMode.REMOTE)
@@ -136,11 +133,15 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.name, "health_report")
         self.assertEqual(json.loads(request.arguments_json), {"sample": None})
         self.assertGreater(request.deadline_unix_ms, 0)
-        self.assertEqual(
-            (await self.driver.get_screen_size(GetScreenSizeInput(session=None))).text,
-            "carrier response",
+        result = await self.driver.get_desktop_state(
+            GetDesktopStateInput(
+                session=None, screenshot_out_file=None, metadata_only=DesktopMetadata.DISPLAY
+            )
         )
-        self.assertEqual(self.carrier.requests[-1].name, "get_screen_size")
+        self.assertEqual(result.text, "carrier response")
+        request = self.carrier.requests[-1]
+        self.assertEqual(request.name, "get_desktop_state")
+        self.assertEqual(json.loads(request.arguments_json), {"metadata_only": "display"})
         session = await create_remote_trusted_session(self.driver, session_options())
         self.assertEqual((await session.call_tool("health_report", "{}")).text, "carrier response")
         session.close()
@@ -149,6 +150,19 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
             await session.call_tool("health_report", "{}")
         await self.driver.shutdown()
         self.assertTrue(self.carrier.closed.is_set())
+
+    async def test_cursor_update_sends_only_the_selected_settings(self):
+        await self.driver.set_agent_cursor(
+            SetAgentCursorInput(
+                session="preview", enabled=False, badge=CursorBadgeSelection(show_session_label=False)
+            )
+        )
+        request = self.carrier.requests[-1]
+        self.assertEqual(request.name, "set_agent_cursor")
+        self.assertEqual(
+            json.loads(request.arguments_json),
+            {"session": "preview", "enabled": False, "badge": {"show_session_label": False}},
+        )
 
     async def test_identity_is_snapshotted_and_bound_identity_must_match(self):
         self.carrier.principal = "changed-after-connect"
@@ -323,7 +337,6 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
                     screenshot_out_file=None,
                     max_elements=10,
                     max_depth=3,
-                    max_dimension=800,
                     max_image_dimension=1600,
                     timeout_ms=None,
                 )
@@ -344,7 +357,6 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
                     "include_accessibility_tree": True,
                     "max_elements": 10,
                     "max_depth": 3,
-                    "max_dimension": 800,
                     "max_image_dimension": 1600,
                     # The typed SDK keeps the full response unless told otherwise.
                     "full_output": True,
@@ -394,6 +406,88 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
                 request = json.loads(carrier.requests[-1].arguments_json)
                 self.assertEqual(request["element_token"], token)
                 self.assertEqual(request["target"]["window_id"], window_id)
+        finally:
+            await driver.shutdown()
+
+
+class BufferWriteTests(unittest.IsolatedAsyncioTestCase):
+    """Values Python hands to Rust, such as a remote driver's screenshots."""
+
+    def written(self, bindings, write):
+        with bindings._UniffiRustBuffer.alloc_with_builder() as builder:
+            write(builder)
+            buffer = builder.finalize()
+        try:
+            return buffer.data[: buffer.len]
+        finally:
+            buffer.free()
+
+    def test_writes_keep_their_wire_format(self):
+        payload = bytes(range(256)) * 17
+        cases = [
+            (lambda b: b.write(b""), b""),
+            (lambda b: b.write(payload), payload),
+            (lambda b: b.write(bytearray(payload)), payload),
+            (lambda b: b.write(memoryview(payload)[1::2]), payload[1::2]),
+            # The length prefix counts items, so each item is one byte.
+            (lambda b: b.write(memoryview(array.array("I", [1, 2, 255]))), b"\x01\x02\xff"),
+            (lambda b: b.write_i8(-2), b"\xfe"),
+            (lambda b: b.write_u16(0x0102), b"\x01\x02"),
+            (lambda b: b.write_i32(-2), b"\xff\xff\xff\xfe"),
+            (lambda b: b.write_u64(0x0102030405060708), bytes(range(1, 9))),
+            (lambda b: b.write_double(1.0), b"\x3f\xf0" + bytes(6)),
+        ]
+        for bindings in (_native, _native_contract):
+            for index, (write, expected) in enumerate(cases):
+                with self.subTest(bindings=bindings.__name__, case=index):
+                    self.assertEqual(self.written(bindings, write), expected)
+
+            def mixed(builder):
+                # Crosses the initial 16-byte capacity and several later ones.
+                for size in range(64):
+                    builder.write_i32(size)
+                    builder.write(payload[:size])
+
+            self.assertEqual(
+                self.written(bindings, mixed),
+                b"".join(size.to_bytes(4, "big") + payload[:size] for size in range(64)),
+            )
+
+    def test_large_write_does_not_run_python_per_byte(self):
+        payload = bytes(1 << 20)
+        for bindings in (_native, _native_contract):
+            lines = 0
+
+            def trace(frame, event, argument):
+                nonlocal lines
+                lines += event == "line"
+                return trace
+
+            previous = sys.gettrace()
+            sys.settrace(trace)
+            try:
+                buffer = bindings._UniffiFfiConverterString.lower(payload.decode())
+            finally:
+                sys.settrace(previous)
+            self.assertEqual(buffer.len, len(payload))
+            buffer.free()
+            self.assertLess(lines, 200)
+
+    async def test_large_screenshot_result_crosses_ffi_unchanged(self):
+        data = base64.b64encode(bytes(range(256)) * 8192).decode()
+        carrier = Carrier()
+        carrier.result = {
+            "content": [
+                {"type": "text", "text": "caf\u00e9 \U0001f5a5"},
+                {"type": "image", "mimeType": "image/png", "data": data},
+            ],
+            "isError": False,
+        }
+        driver = connect_remote_channel(carrier)
+        try:
+            result = await driver.call_tool("health_report", "{}")
+            self.assertEqual(result.text, "caf\u00e9 \U0001f5a5")
+            self.assertEqual(result.images[0].data_base64, data)
         finally:
             await driver.shutdown()
 

@@ -51,6 +51,7 @@ fn qemu_state(h: &Home, name: &str, disk: &Path, created_at: u64) {
         qmp_socket: None,
         vnc_password: None,
         pid: None,
+        process_id: None,
         accel: String::new(),
         ssh: None,
         restrict_network: false,
@@ -75,6 +76,7 @@ fn qemu_state(h: &Home, name: &str, disk: &Path, created_at: u64) {
         pinned: false,
         bulk: false,
         tpm: false,
+        create_id: None,
     };
     std::fs::write(dir.join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
 }

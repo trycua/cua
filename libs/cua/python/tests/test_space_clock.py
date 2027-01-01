@@ -35,8 +35,6 @@ async def exercise(c, fx):
     await spaces.set_lifetime(info.id, 300, None)
     assert (await spaces.list())[0].on_expire == "suspend"
 
-    # The types: SpaceInfo carries three integers and a string.
-    assert isinstance(row.created_at_unix, int) and isinstance(row.on_expire, str)
     with pytest.raises(cua.CuaError.InvalidArgument):
         await spaces.set_lifetime(info.id, 1, "explode")
     await spaces.delete(info.id)

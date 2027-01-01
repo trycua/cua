@@ -51,8 +51,10 @@ with open(blender_spec, "w") as fh:
         "ready_timeout_sec": 120,
         "lock_timeout_sec": 180,
         "state_dir": lazy_dir,
-        "upstream": {"command": os.path.join(home, ".local/bin/uvx"),
-                     "args": ["blender-mcp"]},
+        # The pinned server blender-setup.sh installed: nothing is resolved or
+        # downloaded when a Space starts the MCP.
+        "upstream": {"command": os.path.join(home, ".local/share/blender-mcp/venv/bin/blender-mcp"),
+                     "args": []},
         "hint": ("This Space starts Blender on demand: the first call to a "
                  "Blender tool launches the application and waits for its MCP "
                  "socket, which can take up to a minute. That is expected, not "

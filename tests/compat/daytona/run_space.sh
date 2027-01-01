@@ -32,7 +32,10 @@ cleanup() { kill "$GW" 2>/dev/null || true; wait "$GW" 2>/dev/null || true; }
 trap cleanup EXIT
 for _ in $(seq 3000); do grep -q "Clients export" "$OUT/gateway.out" 2>/dev/null && break; sleep 0.2; done
 grep -q "Clients export" "$OUT/gateway.out" || { cat "$OUT/gateway.log"; exit 1; }
-eval "$("$CUA" compat env --provider daytona)"
+# A plain assignment, so a failure stops the run: `eval "$(...)"` hides it, and the
+# SDK would then use the caller's own provider settings.
+gw_env="$("$CUA" compat env --provider daytona)"
+eval "$gw_env"
 python3 - >"$WORK/env.json" <<'PY'
 import json, os
 print(json.dumps({k: os.environ[k] for k in ("DAYTONA_API_URL", "DAYTONA_API_KEY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS") if k in os.environ}))

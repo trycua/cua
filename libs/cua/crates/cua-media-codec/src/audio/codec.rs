@@ -46,7 +46,7 @@ pub enum OpusApplication {
     Voip,
 }
 
-/// Opus frame durations in microseconds.
+/// Frame durations in microseconds: Opus's, and the ones PCM is cut into.
 pub const OPUS_FRAME_US: [u64; 6] = [2_500, 5_000, 10_000, 20_000, 40_000, 60_000];
 
 /// Encoding parameters with defaults applied.
@@ -129,18 +129,20 @@ impl AudioEncodingConfig {
                 "channels must be 1 or 2".into(),
             ));
         }
+        // Both codecs: a peer picks the duration, and it sizes the buffers a
+        // frame is collected in (and the 16-bit sample count on the wire).
+        if !OPUS_FRAME_US.contains(&self.frame_us) {
+            return Err(CodecError::InvalidArgument(format!(
+                "audio frame duration {} us not in 2.5/5/10/20/40/60 ms",
+                self.frame_us
+            )));
+        }
         match self.codec {
             AudioCodecKind::Opus => {
                 if ![8_000, 12_000, 16_000, 24_000, 48_000].contains(&self.format.sample_rate) {
                     return Err(CodecError::InvalidArgument(format!(
                         "Opus sample rate {} not in 8/12/16/24/48 kHz",
                         self.format.sample_rate
-                    )));
-                }
-                if !OPUS_FRAME_US.contains(&self.frame_us) {
-                    return Err(CodecError::InvalidArgument(format!(
-                        "Opus frame duration {} us not in 2.5/5/10/20/40/60 ms",
-                        self.frame_us
                     )));
                 }
                 if !(6..=510).contains(&self.bitrate_kbps) {
@@ -150,8 +152,7 @@ impl AudioEncodingConfig {
                 }
             }
             AudioCodecKind::PcmS16le => {
-                if !(8_000..=48_000).contains(&self.format.sample_rate) || self.frame_samples() == 0
-                {
+                if !(8_000..=48_000).contains(&self.format.sample_rate) {
                     return Err(CodecError::InvalidArgument(
                         "PCM rate must be 8..=48 kHz".into(),
                     ));
@@ -516,12 +517,28 @@ pub mod opus {
             frame_samples: usize,
             fec: bool,
         ) -> Result<Vec<i16>> {
+            // libopus writes up to `max` samples per channel into `buf`, and
+            // `frame_samples` comes from the packet header.
+            let capacity = self.buf.len() / usize::from(self.format.channels);
             let max = if fec || data.is_none() {
                 frame_samples
             } else {
-                self.buf.len() / usize::from(self.format.channels)
+                capacity
             };
-            let (ptr, len) = data.map_or((std::ptr::null(), 0), |d| (d.as_ptr(), d.len() as i32));
+            if max > capacity {
+                return Err(CodecError::InvalidArgument(format!(
+                    "an Opus frame has at most {capacity} samples per channel, not {max}"
+                )));
+            }
+            let (ptr, len) = match data {
+                Some(d) => (
+                    d.as_ptr(),
+                    i32::try_from(d.len()).map_err(|_| {
+                        CodecError::InvalidArgument("the Opus packet is too large".into())
+                    })?,
+                ),
+                None => (std::ptr::null(), 0),
+            };
             let n = unsafe {
                 sys::opus_decode(
                     self.st.as_ptr(),
@@ -550,6 +567,11 @@ pub mod opus {
             self.format
         }
         fn decode(&mut self, packet: &[u8]) -> Result<Vec<i16>> {
+            // libopus takes an empty packet for a lost one, and would make up
+            // the longest frame there is.
+            if packet.is_empty() {
+                return Err(CodecError::InvalidArgument("empty Opus packet".into()));
+            }
             self.run(Some(packet), 0, false)
         }
         fn decode_fec(&mut self, next_packet: &[u8], frame_samples: usize) -> Result<Vec<i16>> {
@@ -600,6 +622,23 @@ mod tests {
         c.frame_us = 15_000;
         assert!(c.validate().is_err());
         for us in [5_000, 10_000, 20_000, 40_000, 60_000] {
+            c.frame_us = us;
+            c.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn pcm_frames_are_bounded_like_opus_ones() {
+        let mut c = AudioEncodingConfig {
+            codec: AudioCodecKind::PcmS16le,
+            ..AudioEncodingConfig::downlink()
+        };
+        for us in [0, 15_000, 2_000_000, u64::from(u32::MAX) * 1000] {
+            c.frame_us = us;
+            assert!(open_audio_encoder(&c).is_err(), "{us}");
+            assert!(open_audio_decoder(&c).is_err(), "{us}");
+        }
+        for us in OPUS_FRAME_US {
             c.frame_us = us;
             c.validate().unwrap();
         }

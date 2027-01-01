@@ -41,6 +41,7 @@ pub mod helper_migration;
 #[cfg(test)]
 mod helper_migration_tests;
 mod host;
+mod http;
 pub mod machine;
 pub mod pairing;
 pub mod ports;

@@ -39,14 +39,6 @@ pub enum WindowScope {
     },
 }
 
-impl WindowScope {
-    /// True only when the requested window's own AX surface was found.
-    /// Element caches and element-token snapshots may be written only then.
-    pub fn is_matched(&self) -> bool {
-        matches!(self, WindowScope::Matched)
-    }
-}
-
 /// A top-level child of the application AX element, reduced to the two facts
 /// the scoping decision needs.
 #[derive(Debug, Clone)]
@@ -65,25 +57,6 @@ pub struct TopLevelCandidate {
 }
 
 impl TopLevelCandidate {
-    pub fn new(role: impl Into<String>, ax_window_id: Option<u32>) -> Self {
-        Self {
-            role: role.into(),
-            subrole: None,
-            identifier: None,
-            ax_window_id,
-        }
-    }
-
-    pub fn with_subrole(mut self, subrole: impl Into<String>) -> Self {
-        self.subrole = Some(subrole.into());
-        self
-    }
-
-    pub fn with_identifier(mut self, identifier: impl Into<String>) -> Self {
-        self.identifier = Some(identifier.into());
-        self
-    }
-
     fn is_dialog_like(&self) -> bool {
         self.role == "AXSheet"
             || self
@@ -167,9 +140,8 @@ where
     // two-snapshot menu flow whose first step reads `AXMenuBarItem` rows
     // straight out of this window-scoped tree, and `get_window_state` is the
     // only tool that returns a subtree — dropping AXMenuBar here would remove
-    // menu navigation with no replacement path. Keeping other non-window
-    // children is also what `browser/consent_ui.rs` relies on to reach a
-    // top-level `AXSheet` consent prompt.
+    // menu navigation with no replacement path. Other non-window children stay
+    // too: a browser prompt can be a top-level `AXSheet`.
     // A sheet's own id walks the sheet alone: it hangs off its parent window,
     // and nothing else at the top level belongs to it.
     if matched.iter().any(|&i| candidates[i].role == "AXSheet") {
@@ -197,6 +169,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl TopLevelCandidate {
+        pub(crate) fn new(role: impl Into<String>, ax_window_id: Option<u32>) -> Self {
+            Self {
+                role: role.into(),
+                subrole: None,
+                identifier: None,
+                ax_window_id,
+            }
+        }
+
+        fn with_subrole(mut self, subrole: impl Into<String>) -> Self {
+            self.subrole = Some(subrole.into());
+            self
+        }
+
+        fn with_identifier(mut self, identifier: impl Into<String>) -> Self {
+            self.identifier = Some(identifier.into());
+            self
+        }
+    }
 
     fn panel_service_owner() -> WindowOwner {
         WindowOwner::ForeignPid {
@@ -336,9 +329,8 @@ mod tests {
         assert!(d.walk.is_empty());
     }
 
-    /// A resolved window still carries its sibling sheets — `consent_ui.rs`
-    /// walks Chrome's other window ids expecting the consent `AXSheet` as a
-    /// top-level non-window child.
+    /// A resolved window still carries its sibling sheets: a browser prompt
+    /// can be a top-level `AXSheet`.
     #[test]
     fn matched_window_keeps_sibling_sheets() {
         let candidates = [
@@ -398,7 +390,7 @@ mod tests {
         ] {
             let d = decide_window_scope(&[], 11, None, || owner.clone());
             assert!(d.walk.is_empty());
-            assert!(!d.scope.is_matched());
+            assert!(d.scope != WindowScope::Matched);
         }
     }
 
@@ -421,7 +413,7 @@ mod tests {
         ] {
             let d = decide_window_scope(&candidates, 67340, None, || owner.clone());
             assert!(
-                !d.scope.is_matched(),
+                d.scope != WindowScope::Matched,
                 "id 67340 is claimed by nothing; scope was {:?}",
                 d.scope
             );

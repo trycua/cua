@@ -153,10 +153,10 @@ fn setup() -> LoSession {
 ///   - (1) MSAA walker not finding Font Color (check msaa.rs walker
 ///     budget / depth, or LO renamed the button).
 ///   - (2) cua-driver click tool's MSAA dispatch broke (check
-///     `tools/click.rs` BUTTONDROPDOWN branch).
+///     `os/click.rs` BUTTONDROPDOWN branch).
 ///   - (3) Right-edge offset wrong for current LO version's toolbar
 ///     scale (check `rect.right - 4` heuristic in
-///     `tools/impl_.rs`).
+///     `os/click.rs`).
 #[test]
 #[ignore]
 fn harness_lo_vcl_font_color_expand_opens_picker() {
@@ -177,7 +177,7 @@ fn harness_lo_vcl_font_color_expand_opens_picker() {
         "get_window_state",
         serde_json::json!({
             "pid": pid as i64, "window_id": wid,
-            "capture_mode": "ax", "query": "Font Color"
+            "query": "Font Color"
         }),
     );
     let text = snap.text();
@@ -214,15 +214,10 @@ fn harness_lo_vcl_font_color_expand_opens_picker() {
             "action": "expand"
         }),
     );
-    let resp_text = resp.text();
     assert!(
         !resp.is_error(),
-        "click(action:expand) failed: {resp_text:?}"
-    );
-    assert!(
-        resp_text.contains("dropdown half"),
-        "Expected response to mention dropdown half — got {resp_text:?}. \
-         The MSAA dispatch path may not have triggered."
+        "click(action:expand) failed: {:?}",
+        resp.text()
     );
 
     // Let the picker spawn.

@@ -6,7 +6,7 @@
 //! - **Hit-test ("ax")**: the frontmost layer-0 window containing the point
 //!   (CGWindowList) names the owning process; `AXUIElementCopyElementAtPosition`
 //!   on that application's element finds the element, and
-//!   [`crate::pointer_shape_map`] maps its role (walking up to three generic
+//!   [`cua_driver_core::pointer_shape_map`] maps its role (walking up to three generic
 //!   parents). Window edges come from the same window's frame. The query goes
 //!   through the application element rather than the system-wide one so its
 //!   50 ms messaging timeout stays per element: setting a timeout on the
@@ -35,7 +35,6 @@ use std::ffi::c_void;
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::pointer_shape::{
     edge_resize_shape, BackendNames, HitTest, PointerShapeBackend, ScreenRect,
@@ -43,10 +42,9 @@ use cua_driver_core::pointer_shape::{
 
 use crate::ax::bindings::{
     copy_bool_attr, copy_element_attr, copy_number_attr, copy_string_attr, element_screen_rect,
-    is_attribute_settable, kAXErrorSuccess, AXIsProcessTrusted, AXUIElementCopyElementAtPosition,
-    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    is_attribute_settable, AXIsProcessTrusted, Ax,
 };
-use crate::pointer_shape_map::{is_generic_role, resolve_ax_chain, AxNode};
+use cua_driver_core::pointer_shape_map::{is_generic_role, resolve_ax_chain, AxNode};
 
 /// Per-element AX messaging timeout for the hit-test, in seconds.
 const AX_TIMEOUT_S: f32 = 0.05;
@@ -64,31 +62,25 @@ extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
 }
 
-/// Owned AX element, released on drop.
-struct Element(AXUIElementRef);
-
-impl Drop for Element {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CFRelease(self.0 as CFTypeRef) };
-        }
-    }
-}
+/// One element of the hit-test, read under [`AX_TIMEOUT_S`].
+struct Element(Ax);
 
 impl Element {
+    fn new(element: Ax) -> Self {
+        element.set_timeout(AX_TIMEOUT_S);
+        Self(element)
+    }
+
     fn attr(&self, name: &str) -> Option<Element> {
-        unsafe { copy_element_attr(self.0, name) }.map(|e| {
-            unsafe { AXUIElementSetMessagingTimeout(e, AX_TIMEOUT_S) };
-            Element(e)
-        })
+        unsafe { copy_element_attr(*self.0, name) }.map(Self::new)
     }
 
     fn string(&self, name: &str) -> String {
-        unsafe { copy_string_attr(self.0, name) }.unwrap_or_default()
+        unsafe { copy_string_attr(*self.0, name) }.unwrap_or_default()
     }
 
     fn rect(&self) -> Option<ScreenRect> {
-        unsafe { element_screen_rect(self.0) }.map(|[x, y, w, h]| ScreenRect::new(x, y, w, h))
+        unsafe { element_screen_rect(*self.0) }.map(|[x, y, w, h]| ScreenRect::new(x, y, w, h))
     }
 
     fn node(&self) -> AxNode {
@@ -96,8 +88,8 @@ impl Element {
         let busy = match role.as_str() {
             "AXBusyIndicator" => true,
             "AXProgressIndicator" => {
-                let value = unsafe { copy_number_attr(self.0, "AXValue") };
-                let max = unsafe { copy_number_attr(self.0, "AXMaxValue") };
+                let value = unsafe { copy_number_attr(*self.0, "AXValue") };
+                let max = unsafe { copy_number_attr(*self.0, "AXMaxValue") };
                 match (value, max) {
                     (Some(v), Some(m)) => v < m,
                     // Indeterminate progress reports no value.
@@ -107,10 +99,10 @@ impl Element {
             }
             _ => false,
         };
-        let editable = role == "AXComboBox" && unsafe { is_attribute_settable(self.0, "AXValue") };
+        let editable = role == "AXComboBox" && unsafe { is_attribute_settable(*self.0, "AXValue") };
         AxNode {
             subrole: self.string("AXSubrole"),
-            enabled: unsafe { copy_bool_attr(self.0, "AXEnabled") },
+            enabled: unsafe { copy_bool_attr(*self.0, "AXEnabled") },
             editable,
             orientation: if role == "AXSplitter" {
                 self.string("AXOrientation")
@@ -131,10 +123,8 @@ impl MacPointerShapes {
     /// The frontmost normal window whose frame (grown by the edge band)
     /// contains the point: `(pid, frame)`.
     fn window_at(x: f64, y: f64) -> Option<(i32, ScreenRect)> {
-        let mut windows = crate::windows::visible_windows();
-        windows.sort_by_key(|w| std::cmp::Reverse(w.z_index));
         let own = std::process::id() as i32;
-        windows
+        crate::windows::on_screen_descriptions()
             .into_iter()
             .filter(|w| w.pid != own && w.layer == 0)
             .map(|w| {
@@ -154,25 +144,15 @@ impl MacPointerShapes {
             // Desktop background.
             return Some(HitTest::nothing());
         };
-        let app = unsafe { AXUIElementCreateApplication(pid) };
-        if app.is_null() {
-            return None;
-        }
-        let app = Element(app);
-        unsafe { AXUIElementSetMessagingTimeout(app.0, AX_TIMEOUT_S) };
-
-        let mut raw: AXUIElementRef = std::ptr::null_mut();
-        let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut raw) };
-        let hit = (err == kAXErrorSuccess && !raw.is_null()).then(|| {
-            unsafe { AXUIElementSetMessagingTimeout(raw, AX_TIMEOUT_S) };
-            Element(raw)
-        });
+        let hit = Ax::app_within(pid, AX_TIMEOUT_S)?
+            .at(x, y)
+            .map(Element::new);
 
         // Window edges first: they win over whatever control is under them.
         let resizable = hit
             .as_ref()
             .and_then(|h| h.attr("AXWindow"))
-            .map(|w| unsafe { is_attribute_settable(w.0, "AXSize") })
+            .map(|w| unsafe { is_attribute_settable(*w.0, "AXSize") })
             .unwrap_or(true);
         if resizable {
             if let Some(shape) =
@@ -260,7 +240,7 @@ impl PointerShapeBackend for MacPointerShapes {
     }
 
     fn warp_pointer(&self, x: f64, y: f64) -> bool {
-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        let Ok(source) = crate::input::source::agent_event_source() else {
             return false;
         };
         let Ok(event) = CGEvent::new_mouse_event(

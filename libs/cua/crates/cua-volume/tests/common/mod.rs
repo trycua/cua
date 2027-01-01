@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use cua_volume::backend::{Backend, Condition};
 use cua_volume::fs::FsBackend;
 use cua_volume::replica::simnet::{Impair, SimNet};
-use cua_volume::replica::{Config, Facts, Member, ReplicaNode, ReplicatedBackend};
+use cua_volume::replica::{Config, Facts, Member, ReplicaNode, ReplicatedBackend, Role};
 
 pub struct M {
     #[allow(dead_code)]
@@ -165,6 +165,26 @@ where
     }
 }
 
+/// Like `eventually`, but `f` explains each miss and the timeout panic
+/// reports the last explanation.
+pub async fn eventually_explained<F, Fut>(what: &str, secs: u64, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let last = match f().await {
+            Ok(()) => return,
+            Err(last) => last,
+        };
+        if Instant::now() > end {
+            panic!("timed out waiting for: {what}; last observed: {last}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A machine that needs an ordered write (a lease, a fence) keeps asking
 /// until it can have one; that is what makes it take over from a dead owner.
 pub async fn needs_authority(m: &M, key: &str) {
@@ -241,15 +261,35 @@ pub async fn group_ready(sim: &Sim, owner: &str) {
         true
     })
     .await;
-    // Everyone is connected to everyone.
-    eventually("the machines are connected", 15, || async {
+    // Everyone agrees on the owner, is connected, believes the others are up,
+    // and the machines that keep a copy have all of it.
+    eventually_explained("the machines are connected and up", 15, || async {
+        let mut issues = vec![];
         for m in sim.m.values() {
             let s = m.node.status().await;
-            if s.peers.iter().any(|p| !p.connected) {
-                return false;
+            if s.owner != owner {
+                issues.push(format!("{}: owner={}", m.id, s.owner));
+            }
+            if s.role == Role::Replica && !(s.copy_complete && s.pending.is_empty()) {
+                issues.push(format!("{}: still copying", m.id));
+            }
+            for p in &s.peers {
+                if p.role == Role::Replica && !p.copy_complete {
+                    issues.push(format!("{}->{}: still copying", m.id, p.id));
+                }
+                if !p.connected || p.health != "up" {
+                    issues.push(format!(
+                        "{}->{}: connected={} health={}",
+                        m.id, p.id, p.connected, p.health
+                    ));
+                }
             }
         }
-        true
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues.join(", "))
+        }
     })
     .await;
 }

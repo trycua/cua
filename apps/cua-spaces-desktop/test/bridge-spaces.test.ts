@@ -12,8 +12,8 @@ import * as path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createBridge, type Bridge } from "../src/bridge";
 import { dropOnSpace, feedNotch, notchThumbnail, openSpaceFromNotch, teleportFromNotch, type NotchFeedUi } from "../src/notch-feed";
-import { spaceStreams } from "../src/bridge/space-detail";
 import { AppModel } from "../src/model/app-model";
+import type { SpacesBackend } from "../src/model/backend";
 import { CloudModel } from "../src/model/cloud";
 import { DevicesModel } from "../src/model/devices";
 import { HostModel } from "../src/model/host";
@@ -151,7 +151,6 @@ describe.skipIf(!built)("a Space's detail, files, sharing and clouds on the app 
       backend.windowsError = new Error("guest gone");
       const again = (await call("spaces.windows", { spaceId: aurora })) as { windows: unknown[] };
       expect(again.windows).toHaveLength(2);
-      expect(spaceStreams).toBeTypeOf("function");
       const saved = StreamRows.windowsTimeout;
       StreamRows.windowsTimeout = 0.01;
       try {
@@ -395,6 +394,23 @@ describe.skipIf(!built)("a Space's detail, files, sharing and clouds on the app 
         ["host:m1", "on-studio", native.AppSpaceKind.Vm],
       ]);
     });
+
+    it("surfaces hostsError in spaces.createOptions and retains prior hosts", async () => {
+      const directHost = { id: "lab-box", name: "Lab Box", via: "direct", online: true, os: "linux", limits: [], load: undefined };
+      backend.fixtureHosts = [directHost];
+      const ok = (await call("spaces.createOptions")) as { hostsError?: string; env: { hosts: { id: string }[] } };
+      expect(ok.hostsError).toBeUndefined();
+      expect(ok.env.hosts.map((h) => h.id)).toEqual(["lab-box"]);
+
+      backend.fixtureHostsError = new Error("direct-host registry unreadable");
+      const err = (await call("spaces.createOptions")) as { hostsError?: string; env: { hosts: { id: string }[] } };
+      expect(err.hostsError).toContain("direct-host registry unreadable");
+      expect(err.env.hosts.map((h) => h.id)).toEqual(["lab-box"]);
+
+      backend.fixtureHostsError = null;
+      const recovered = (await call("spaces.createOptions")) as { hostsError?: string };
+      expect(recovered.hostsError).toBeUndefined();
+    });
   });
 
   describe("the notch", () => {
@@ -415,6 +431,7 @@ describe.skipIf(!built)("a Space's detail, files, sharing and clouds on the app 
           setKeyvault: (label, signedIn) => calls.push(`keyvault:${label ?? "none"}:${signedIn?.length ?? 0}`),
           setPinned: (ids) => calls.push(`pinned:${ids.join(",")}`),
           setActivity: (hotspot, transfer) => calls.push(`activity:${hotspot}:${transfer ? "transfer" : "none"}`),
+          dropThumbnail: (id) => calls.push(`drop:${id}`),
         },
         model,
       );
@@ -435,7 +452,7 @@ describe.skipIf(!built)("a Space's detail, files, sharing and clouds on the app 
     });
 
     it("lights the hotspot for Spaces that exit through this computer", async () => {
-      const feed = { setSpaces: () => {}, setShown: () => {}, setKeyvault: () => {}, setPinned: () => {}, setActivity: () => {} };
+      const feed = { setSpaces: () => {}, setShown: () => {}, setKeyvault: () => {}, setPinned: () => {}, setActivity: () => {}, dropThumbnail: () => {} };
       const settle = () => new Promise((r) => setTimeout(r, 0));
       backend.exitsNow = ["local:aurora"];
       const asked = backend.exitsThroughThisMachine.bind(backend);
@@ -453,6 +470,27 @@ describe.skipIf(!built)("a Space's detail, files, sharing and clouds on the app 
       expect(await notchThumbnail(model)(aurora)).toEqual(Uint8Array.of(7));
       expect(backend.thumbnailCalls.at(-1)).toEqual([aurora, Number(native.appThumbnailPolicy().openIntervalMs)]);
       expect(await notchThumbnail(model)("local:nope")).toBeNull();
+    });
+
+    it("forgets the image of a Space that left the list, once the list is whole", async () => {
+      const dropped: string[] = [];
+      const feed = { setSpaces: () => {}, setShown: () => {}, setKeyvault: () => {}, setPinned: () => {}, setActivity: () => {} };
+      const stop = feedNotch({ ...feed, dropThumbnail: (id) => dropped.push(id) }, model);
+      const image = { image: Uint8Array.of(7), format: "png" as const, width: 1, height: 1, capturedAtMs: 5 };
+      model.thumbnails.set(aurora, image);
+      model.thumbnails.set("local:gone", image);
+      let partial = {};
+      const listed: SpacesBackend = backend;
+      listed.listRead = async () => ({ rows: await backend.rows(), incomplete: false, reaching: 0, stale: false, notice: "", ...partial });
+      for (partial of [{ incomplete: true }, { stale: true }, { notice: "offline" }]) {
+        await model.refresh();
+        expect(model.thumbnails.has("local:gone")).toBe(true);
+      }
+      partial = {};
+      await model.refresh();
+      expect(dropped).toEqual(["local:gone"]);
+      expect(model.thumbnails.has(aurora)).toBe(true);
+      stop();
     });
 
     it("selects and shows a Space on a tile's click", () => {

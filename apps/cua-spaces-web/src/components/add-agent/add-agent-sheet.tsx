@@ -26,7 +26,9 @@ import { PromptBox } from "@/components/ui/prompt-box";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
+import { useOpenLink } from "@/hooks/use-open-link";
 import { useConnectors } from "@/hooks/use-connectors";
+import { isImeKey } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
 import { useJoinCode, type JoinSettings } from "./use-join-code";
@@ -307,7 +309,7 @@ function StartAgent({ space, taken, title, onDone }: { space: AddAgentSpace; tak
             setError(null);
             setName(e.target.value);
           }}
-          onKeyDown={(e) => e.key === "Enter" && start()}
+          onKeyDown={(e) => e.key === "Enter" && !isImeKey(e.nativeEvent) && start()}
           className="h-7 w-40 border-0 bg-muted text-[12.5px] shadow-none dark:bg-muted"
         />
       </Setting>
@@ -347,7 +349,7 @@ function ConnectAgent({
   title: ReactNode;
   onDone: () => void;
 }) {
-  const { data } = useBridge();
+  const openLink = useOpenLink();
   const own = role === null || role === "owner";
   // Your own agent in your own Space joins without asking; in someone else's, the owner lets it in.
   const [settings, setSettings] = useState<JoinSettings>({ ttlS: 3600, canTask: "members", askBeforeJoin: !own });
@@ -385,7 +387,7 @@ function ConnectAgent({
           <button
             type="button"
             data-join-doc={code.url}
-            onClick={() => void data?.call("session.openExternal", { url: code.url })}
+            onClick={() => openLink(code.url)}
             className="cursor-default text-brand-strong outline-none hover:underline focus-visible:underline"
           >
             What the agent reads

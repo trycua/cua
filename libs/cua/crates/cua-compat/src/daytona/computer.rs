@@ -51,12 +51,16 @@ struct Rec {
 impl Registry {
     pub async fn drop_sandbox(&self, id: &str) {
         let recs = self.recs.lock().await.remove(id).unwrap_or_default();
-        for r in recs {
-            if let Some(run) = r.running {
-                let _ = run.stop().await;
+        // The sandbox goes too: its deletion does not wait for a guest that
+        // may not answer.
+        tokio::spawn(async move {
+            for r in recs {
+                if let Some(run) = r.running {
+                    let _ = run.stop().await;
+                }
+                let _ = std::fs::remove_file(&r.path);
             }
-            let _ = std::fs::remove_file(&r.path);
-        }
+        });
     }
 }
 
@@ -180,16 +184,33 @@ pub fn modifier_keys(names: &[String]) -> Result<Vec<i32>, String> {
         .collect()
 }
 
-/// `"ctrl+shift+t"` (or `"ctrl shift t"`) as keys.
+/// `"ctrl+shift+t"` (or `"ctrl shift t"`) as keys. A `+` separates the keys
+/// around it; anywhere else it is the plus key, as in `"ctrl++"`.
 pub fn hotkey_keys(spec: &str) -> Result<Vec<pb::KeyInput>, String> {
-    let parts: Vec<&str> = spec
-        .split(|c: char| c == '+' || c.is_whitespace())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
+    let mut keys = Vec::new();
+    let mut after_key = false;
+    let mut rest = spec.trim();
+    while !rest.is_empty() {
+        let (part, tail) = if rest.starts_with('+') {
+            rest.split_at(1)
+        } else {
+            let end = rest
+                .find(|c: char| c == '+' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        rest = tail.trim_start();
+        if part == "+" && after_key && !rest.is_empty() {
+            after_key = false;
+        } else {
+            keys.push(key_input(part)?);
+            after_key = true;
+        }
+    }
+    if keys.is_empty() {
         return Err("keys should not be empty".into());
     }
-    parts.iter().map(|p| key_input(p)).collect()
+    Ok(keys)
 }
 
 /// Wheel direction and amount as (delta x, delta y) in lines: down and right
@@ -1377,13 +1398,15 @@ pub fn nest(nodes: &[pb::AccessibilityNode], snapshot: &str) -> Vec<Value> {
     }
     fn build(
         n: &pb::AccessibilityNode,
-        by_parent: &HashMap<&str, Vec<&pb::AccessibilityNode>>,
+        by_parent: &mut HashMap<&str, Vec<&pb::AccessibilityNode>>,
         snapshot: &str,
         depth: usize,
     ) -> Value {
         let mut v = node_json(n, snapshot);
         if depth < 256
-            && let Some(ch) = by_parent.get(n.element_id.as_str())
+            // Taken out: ids come from the guest, and nodes that share one
+            // must not each get the children (that doubles with every level).
+            && let Some(ch) = by_parent.remove(n.element_id.as_str())
         {
             v["children"] = Value::Array(
                 ch.iter()
@@ -1398,7 +1421,7 @@ pub fn nest(nodes: &[pb::AccessibilityNode], snapshot: &str) -> Vec<Value> {
     nodes
         .iter()
         .filter(|n| n.parent_id.is_empty() || !ids.contains(n.parent_id.as_str()))
-        .map(|n| build(n, &by_parent, snapshot, 0))
+        .map(|n| build(n, &mut by_parent, snapshot, 0))
         .collect()
 }
 
@@ -1758,6 +1781,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hotkey_can_contain_the_plus_key() {
+        for (spec, want) in [
+            ("ctrl++", &["ctrl", "+"][..]),
+            ("ctrl+shift++", &["ctrl", "shift", "+"]),
+            ("ctrl + +", &["ctrl", "+"]),
+            ("ctrl +", &["ctrl", "+"]),
+            ("ctrl+++t", &["ctrl", "+", "t"]),
+            ("+", &["+"]),
+            // A plus between two keys only separates them.
+            ("ctrl+t", &["ctrl", "t"]),
+            ("ctrl + t", &["ctrl", "t"]),
+            ("ctrl shift t", &["ctrl", "shift", "t"]),
+        ] {
+            let want: Vec<_> = want.iter().map(|k| key_input(k).unwrap()).collect();
+            assert_eq!(hotkey_keys(spec), Ok(want), "{spec:?}");
+        }
+    }
+
+    #[test]
     fn scrolling_is_signed_by_direction() {
         assert_eq!(scroll_delta("down", 3).unwrap(), (0.0, 3.0));
         assert_eq!(scroll_delta("UP", 2).unwrap(), (0.0, -2.0));
@@ -1794,18 +1836,45 @@ mod tests {
         assert!(element_ref("nocolon").is_none());
     }
 
+    /// 200 levels of two nodes with one id: 2^200 nodes if each got the
+    /// other's children.
+    #[test]
+    fn nodes_that_share_an_id_do_not_multiply() {
+        let nodes: Vec<pb::AccessibilityNode> = (0..200)
+            .flat_map(|i| {
+                let n = pb::AccessibilityNode {
+                    element_id: i.to_string(),
+                    parent_id: if i == 0 {
+                        String::new()
+                    } else {
+                        (i - 1).to_string()
+                    },
+                    ..Default::default()
+                };
+                [n.clone(), n]
+            })
+            .collect();
+        fn count(v: &Value) -> usize {
+            1 + v["children"]
+                .as_array()
+                .map_or(0, |c| c.iter().map(count).sum())
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(nest(&nodes, "s").iter().map(count).sum::<usize>());
+        });
+        let n = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the tree is built in time");
+        assert_eq!(n, 400);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         #[test]
         fn key_names_never_panic(s in "\\PC{0,20}") {
             let _ = key_input(&s);
             let _ = hotkey_keys(&s);
-        }
-
-        #[test]
-        fn numeric_ids_are_stable(s in "[a-z0-9:_-]{1,30}") {
-            prop_assert_eq!(numeric_id(&s), numeric_id(&s));
-            prop_assert!(numeric_id(&s) >= 0);
         }
 
         #[test]

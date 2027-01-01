@@ -4,6 +4,7 @@
 import { SendHorizontalIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
+import { isImeKey } from "@/lib/ime";
 import { activeMention, insertMention, matchMentions, mentionedHandles, mentionSegments, startsWithMention, type MentionCandidate } from "@/lib/mentions";
 import { cn } from "@/lib/utils";
 
@@ -135,8 +136,14 @@ export function Composer({
     setError(null);
     onSend(t).then(
       () => {
-        setText("");
-        setCaret(0);
+        // What was typed while it was sent is the next message: only what was sent leaves the box.
+        const now = area.current?.value ?? text;
+        const rest = now.startsWith(text) ? now.slice(text.length).trimStart() : now;
+        if (rest !== now) {
+          nextCaret.current = rest.length;
+          setText(rest);
+          setCaret(rest.length);
+        }
         setSending(false);
       },
       (e: unknown) => {
@@ -147,7 +154,7 @@ export function Composer({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (isImeKey(e.nativeEvent)) return;
     if (open) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();

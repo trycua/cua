@@ -65,11 +65,13 @@ fn strip_escapes(line: &str) -> String {
 }
 
 /// The last [`KEEP_LINES`] lines of `raw` without any line that mentions a
-/// secret word or one of the `secrets` values themselves.
+/// secret word or one of the `secrets` values themselves. A value of several
+/// lines (a private key) is matched line by line, as a log prints it.
 pub fn filter(raw: &str, secrets: &[&str]) -> Vec<String> {
     let secrets: Vec<&str> = secrets
         .iter()
-        .copied()
+        .flat_map(|s| s.lines())
+        .map(str::trim)
         .filter(|s| s.len() >= MIN_SECRET_LEN)
         .collect();
     let mut lines: Vec<String> = raw
@@ -169,6 +171,16 @@ mod tests {
             && !l.contains("hunter2")
             && !l.contains('\u{1b}')));
         assert!(out.contains(&"line 299".to_string()));
+    }
+
+    #[test]
+    fn a_secret_of_several_lines_is_dropped_however_it_is_printed() {
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\nhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n";
+        let raw = format!(
+            "booting\n{}[   12.3] app: MIIEvQIBADANBgkq hkiG9w0BAQEFAASC\nentrypoint failed\n",
+            key.replace('\n', "\r\n")
+        );
+        assert_eq!(filter(&raw, &[key]), ["booting", "entrypoint failed"]);
     }
 
     #[test]

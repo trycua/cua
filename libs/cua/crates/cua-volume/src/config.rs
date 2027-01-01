@@ -159,11 +159,11 @@ impl DriveConfig {
     /// Writes the file.
     pub fn save(&self, cua_home: &Path) -> Result<()> {
         let p = Self::path(cua_home);
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
-        }
         cua_home::guard_write(&p)?;
-        std::fs::write(p, serde_json::to_vec_pretty(self)?)?;
+        if let Some(d) = p.parent() {
+            crate::create_private_dir(d)?;
+        }
+        cua_home::write_private(&p, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 }
@@ -171,6 +171,23 @@ impl DriveConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crash while the settings are saved must leave the old ones or the
+    /// new ones: the file is replaced, never emptied and written again.
+    #[test]
+    fn saving_replaces_the_file_whole() {
+        let home = tempfile::tempdir().unwrap();
+        let mut c = DriveConfig::default();
+        c.save(home.path()).unwrap();
+        let p = DriveConfig::path(home.path());
+        let before = std::fs::read(&p).unwrap();
+        let old = home.path().join("old");
+        std::fs::hard_link(&p, &old).unwrap();
+        c.s3 = Some(S3Settings::default());
+        c.save(home.path()).unwrap();
+        assert_ne!(std::fs::read(&p).unwrap(), before);
+        assert_eq!(std::fs::read(&old).unwrap(), before);
+    }
 
     #[test]
     fn defaults_file_and_env() {

@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The network guard every cloud machine that runs Spaces installs on its
-//! first boot, before any container starts.
+//! first boot, before any container starts. Firewall rules do not outlive a
+//! reboot and Docker starts the containers it ran before as it comes up, so
+//! the guard also runs before every start of Docker ([`DROP_IN`]), and Docker
+//! does not start without it.
 //!
 //! A Space is untrusted code. On a computer in your cloud account it must not
 //! reach the cloud's metadata service (the computer's credentials and user
@@ -15,9 +18,9 @@
 //! (`docker0`, `br-*`), first match wins:
 //!
 //! 1. DNS (port 53) to the resolver the computer itself uses, so names work;
-//! 2. the **platform denies**: the metadata services of AWS, Google Cloud,
-//!    Azure, Alibaba and ECS (`169.254.169.254`, `169.254.170.2`,
-//!    `fd00:ec2::254`, `168.63.129.16`, `100.100.100.200`);
+//! 2. the **platform denies**: the metadata and credentials services of AWS
+//!    (ECS and EKS too), Google Cloud, Azure and Alibaba
+//!    ([`METADATA_V4`], [`METADATA_V6`]);
 //! 3. the computer's **own network**: the VPC or VNet and the subnet the
 //!    machine sits in, read at boot;
 //! 4. the **default denies**: private, shared, link-local, loopback,
@@ -36,20 +39,9 @@
 //! a VM Space runs behind its own network namespace, where the per-Space
 //! rules apply.
 
+use cua_vmm::network::{METADATA_V4, METADATA_V6};
+
 use crate::bootstrap::sh_quote;
-
-/// Addresses of cloud services a Space never reaches, whatever its settings:
-/// AWS and Google Cloud and most clouds' metadata (`169.254.169.254`), the ECS
-/// task credentials endpoint, Azure's wire server, Alibaba's metadata.
-pub const PLATFORM_DENY_V4: &[&str] = &[
-    "169.254.169.254/32",
-    "169.254.170.2/32",
-    "168.63.129.16/32",
-    "100.100.100.200/32",
-];
-
-/// The IPv6 form of the AWS metadata service.
-pub const PLATFORM_DENY_V6: &[&str] = &["fd00:ec2::254/128"];
 
 /// Ranges blocked unless a Space's network settings lift them where the
 /// machine allows it: this host layer never lifts them.
@@ -92,6 +84,9 @@ pub const SCRIPT_PATH: &str = "/usr/local/sbin/cua-host-net";
 /// The systemd unit that runs the guard after every Docker start.
 pub const UNIT: &str = "cua-host-net.service";
 
+/// The Docker drop-in that runs the guard before every Docker start.
+pub const DROP_IN: &str = "/etc/systemd/system/docker.service.d/cua-host-net.conf";
+
 /// Where the guard remembers the computer's own networks (the cloud's
 /// metadata service may be off by the time of a later run).
 pub const STATE_FILE: &str = "/etc/cua/host-net.cidrs";
@@ -128,7 +123,7 @@ fn list(items: &[&str]) -> String {
 pub fn script(net: &HostNet<'_>) -> String {
     let extra = net.extra_cidrs.join(" ");
     let local_dns = if net.local_dns() { "1" } else { "0" };
-    format!(
+    let source = format!(
         r#"#!/bin/sh
 # Cua: keep Spaces off the cloud's metadata service, its private network and
 # this computer. Traffic from container bridges only; rebuilt on every run.
@@ -148,8 +143,11 @@ GUARD=CUA-SPACE-GUARD
 INPUT_GUARD=CUA-SPACE-INPUT
 BRIDGES="docker0 br-+"
 
+# One firewall command. It waits for the firewall's lock (Docker uses it too).
 run() {{
-  if [ "${{CUA_NET_DRY:-0}}" = 1 ]; then echo "$*"; else "$@"; fi
+  if [ "${{CUA_NET_DRY:-0}}" = 1 ]; then echo "$*"; return; fi
+  fw=$1; shift
+  "$fw" -w "$@"
 }}
 
 # The resolvers the computer uses (never its own stub or the wire server).
@@ -190,19 +188,26 @@ own_cidrs() {{
   echo $all
 }}
 
+# Empties our chain to fill it again. Containers may be running: until it is
+# hooked again, what they send is dropped.
 fresh() {{
-  tool=$1; chain=$2
+  tool=$1; parent=$2; chain=$3
+  run $tool -N "$parent" 2>/dev/null || true
+  for br in $BRIDGES; do run $tool -I "$parent" 1 -i "$br" -j DROP; done
   run $tool -N "$chain" 2>/dev/null || true
   run $tool -F "$chain"
 }}
 
 hook() {{
   tool=$1; parent=$2; chain=$3
-  run $tool -N "$parent" 2>/dev/null || true
   for br in $BRIDGES; do
-    if [ "${{CUA_NET_DRY:-0}}" = 1 ] || ! $tool -C "$parent" -i "$br" -j "$chain" 2>/dev/null; then
+    if [ "${{CUA_NET_DRY:-0}}" = 1 ] || ! $tool -w -C "$parent" -i "$br" -j "$chain" 2>/dev/null; then
       run $tool -I "$parent" 1 -i "$br" -j "$chain"
     fi
+    # Those of a run that was cut off too.
+    while run $tool -D "$parent" -i "$br" -j DROP 2>/dev/null; do
+      [ "${{CUA_NET_DRY:-0}}" = 1 ] && break
+    done
   done
 }}
 
@@ -210,7 +215,7 @@ RES=$(resolvers)
 CIDRS=$(own_cidrs)
 
 # IPv4, forwarded traffic of containers (DOCKER-USER runs before Docker's rules).
-fresh iptables $GUARD
+fresh iptables DOCKER-USER $GUARD
 for r in $RES; do
   run iptables -A $GUARD -d "$r" -p udp --dport 53 -j RETURN
   run iptables -A $GUARD -d "$r" -p tcp --dport 53 -j RETURN
@@ -222,7 +227,7 @@ run iptables -A $GUARD -j RETURN
 hook iptables DOCKER-USER $GUARD
 
 # IPv4, traffic to the computer itself: replies, and the local resolver.
-fresh iptables $INPUT_GUARD
+fresh iptables INPUT $INPUT_GUARD
 run iptables -A $INPUT_GUARD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 if [ "$LOCAL_DNS" = 1 ]; then
   run iptables -A $INPUT_GUARD -d "$LOCAL_DNS_ADDR" -p udp --dport 53 -j RETURN
@@ -234,12 +239,12 @@ hook iptables INPUT $INPUT_GUARD
 # IPv6 (Docker does not give containers IPv6 unless asked; if it does, the
 # same floor applies).
 if [ "${{CUA_NET_DRY:-0}}" = 1 ] || command -v ip6tables >/dev/null 2>&1; then
-  fresh ip6tables $GUARD
+  fresh ip6tables DOCKER-USER $GUARD
   for n in $PLATFORM_V6; do run ip6tables -A $GUARD -d "$n" -j DROP; done
   for n in $DEFAULT_V6; do run ip6tables -A $GUARD -d "$n" -j DROP; done
   run ip6tables -A $GUARD -j RETURN
   hook ip6tables DOCKER-USER $GUARD
-  fresh ip6tables $INPUT_GUARD
+  fresh ip6tables INPUT $INPUT_GUARD
   run ip6tables -A $INPUT_GUARD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   run ip6tables -A $INPUT_GUARD -p ipv6-icmp -j RETURN
   run ip6tables -A $INPUT_GUARD -j DROP
@@ -247,14 +252,35 @@ if [ "${{CUA_NET_DRY:-0}}" = 1 ] || command -v ip6tables >/dev/null 2>&1; then
 fi
 "#,
         provider = sh_quote(net.provider),
-        platform_v4 = list(PLATFORM_DENY_V4),
-        platform_v6 = list(PLATFORM_DENY_V6),
+        platform_v4 = list(&METADATA_V4),
+        platform_v6 = list(&METADATA_V6),
         default_v4 = list(DEFAULT_DENY_V4),
         default_v6 = list(DEFAULT_DENY_V6),
-    )
+    );
+    compact(&source)
 }
 
-/// The unit that runs the guard once Docker is up, and again whenever Docker
+/// A shell script without its comment lines and indentation: it travels in
+/// the computer's user data, of which EC2 takes 16 KiB. (Not for a script
+/// with a here-document.)
+fn compact(source: &str) -> String {
+    source
+        .lines()
+        .enumerate()
+        .map(|(n, l)| (n, l.trim_start()))
+        .filter(|(n, l)| *n == 0 || !(l.is_empty() || l.starts_with('#')))
+        .map(|(_, l)| format!("{l}\n"))
+        .collect()
+}
+
+/// The drop-in that runs the guard before Docker starts, and with it the
+/// containers that were running when the computer went down. Docker keeps the
+/// `DOCKER-USER` chain it finds. A guard that fails keeps Docker down.
+pub fn drop_in() -> String {
+    format!("[Service]\nExecStartPre={SCRIPT_PATH}\n")
+}
+
+/// The unit that runs the guard again once Docker is up, and whenever Docker
 /// restarts (a restart can recreate the chains the guard hooks into).
 pub fn unit() -> &'static str {
     "[Unit]\n\
@@ -307,6 +333,11 @@ pub fn install_snippet(net: &HostNet<'_>) -> String {
     s.push_str(&format!(
         "cat > /etc/systemd/system/{UNIT} <<'CUA_HOST_NET_UNIT'\n{}CUA_HOST_NET_UNIT\n",
         unit()
+    ));
+    s.push_str(&format!(
+        "mkdir -p /etc/systemd/system/docker.service.d\n\
+         cat > {DROP_IN} <<'CUA_HOST_NET_CONF'\n{}CUA_HOST_NET_CONF\n",
+        drop_in()
     ));
     if net.local_dns() {
         s.push_str(&format!(
@@ -463,6 +494,7 @@ mod tests {
         for ip_s in [
             "169.254.169.254",
             "169.254.170.2",
+            "169.254.170.23",
             "168.63.129.16",
             "100.100.100.200",
         ] {
@@ -478,6 +510,26 @@ mod tests {
         assert!(!forwarded(&r, ip("169.254.1.1"), "tcp", 80));
         assert!(!forwarded(&r, ip("224.0.0.251"), "udp", 5353));
         assert!(!forwarded(&r, ip("255.255.255.255"), "udp", 67));
+    }
+
+    /// Each endpoint has a rule of its own, not only the default denies'.
+    #[test]
+    fn every_metadata_endpoint_is_a_platform_deny() {
+        let lines = run_dry(&aws(), "", "");
+        let alibaba_v4 = format!("{}/32", Ipv4Addr::new(100, 100, 100, 200));
+        for (tool, net) in [
+            ("iptables", "169.254.169.254/32"),
+            ("iptables", "169.254.170.2/32"),
+            ("iptables", "169.254.170.23/32"),
+            ("iptables", "168.63.129.16/32"),
+            ("iptables", alibaba_v4.as_str()),
+            ("ip6tables", "fd00:ec2::23/128"),
+            ("ip6tables", "fd00:ec2::254/128"),
+            ("ip6tables", "fd20:ce::254/128"),
+        ] {
+            let want = format!("{tool} -A CUA-SPACE-GUARD -d {net} -j DROP");
+            assert!(lines.contains(&want), "missing {want}");
+        }
     }
 
     #[test]
@@ -615,6 +667,58 @@ mod tests {
         let default = s.find("for n in $DEFAULT_V4").unwrap();
         let dns = s.find("--dport 53 -j RETURN").unwrap();
         assert!(dns < platform && platform < own && own < default);
+    }
+
+    /// After a reboot the firewall is empty, and Docker starts the Space's
+    /// container as it comes up: a guard that only runs once Docker is up
+    /// leaves the metadata service open to it until then.
+    #[test]
+    fn docker_never_starts_before_the_guard() {
+        for provider in ["aws", "gcp", "azure", "hetzner"] {
+            let s = install_snippet(&HostNet {
+                provider,
+                extra_cidrs: &[],
+            });
+            let at = s
+                .find("cat > /etc/systemd/system/docker.service.d/cua-host-net.conf <<'")
+                .expect("the Docker drop-in");
+            // Not `ExecStartPre=-`: Docker stays down when the guard fails.
+            assert!(s[at..].contains("[Service]\nExecStartPre=/usr/local/sbin/cua-host-net\n"));
+            // systemd reads it, and the script it names is there by then.
+            assert!(at < s.rfind("systemctl daemon-reload").unwrap());
+            assert!(s.find("chmod 755 /usr/local/sbin/cua-host-net").unwrap() < at);
+        }
+    }
+
+    /// The guard runs again while containers run: nothing passes between the
+    /// moment its chain is emptied and the moment it is whole again.
+    #[test]
+    fn containers_are_cut_off_while_the_guard_is_rebuilt() {
+        let lines = run_dry(&aws(), "10.0.0.2", "10.0.0.0/16");
+        let at = |want: &str| {
+            let hits: Vec<usize> = (0..lines.len()).filter(|&i| lines[i] == want).collect();
+            assert_eq!(hits.len(), 1, "{want}: {hits:?}");
+            hits[0]
+        };
+        for tool in ["iptables", "ip6tables"] {
+            for (parent, chain) in [
+                ("DOCKER-USER", "CUA-SPACE-GUARD"),
+                ("INPUT", "CUA-SPACE-INPUT"),
+            ] {
+                let emptied = at(&format!("{tool} -F {chain}"));
+                let last = lines
+                    .iter()
+                    .rposition(|l| l.starts_with(&format!("{tool} -A {chain} ")))
+                    .unwrap();
+                for br in ["docker0", "br-+"] {
+                    let held = at(&format!("{tool} -I {parent} 1 -i {br} -j DROP"));
+                    let hooked = at(&format!("{tool} -I {parent} 1 -i {br} -j {chain}"));
+                    let freed = at(&format!("{tool} -D {parent} -i {br} -j DROP"));
+                    assert!(held < emptied && emptied < last, "{tool} {parent} {br}");
+                    assert!(last < hooked && hooked < freed, "{tool} {parent} {br}");
+                }
+            }
+        }
     }
 
     #[test]

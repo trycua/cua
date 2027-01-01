@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional
 
+from ._download import run_install
+from ._shell import posix_path, windows_start_newest
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
@@ -40,7 +44,8 @@ def _stdout(result) -> str:
 def _parse_spice_components(netlist: str) -> List[dict]:
     """Parse SPICE netlist text into a list of component dicts."""
     components = []
-    for line in netlist.splitlines():
+    # A line that starts with "+" continues the one before it.
+    for line in re.sub(r"\r?\n[ \t]*\+", " ", netlist).splitlines():
         line = line.strip()
         if not line or line.startswith(("*", ".", "#")):
             continue
@@ -49,202 +54,6 @@ def _parse_spice_components(netlist: str) -> List[dict]:
         ctype = _SPICE_TYPE_MAP.get(ref[0].upper(), "unknown")
         components.append({"ref": ref, "type": ctype, "value": parts[-1], "nodes": parts[1:-1]})
     return components
-
-
-def _tokenize_sexpr(text: str) -> List[str]:
-    """Tokenize s-expression: '(', ')', quoted strings, symbols."""
-    tokens: List[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        if text[i].isspace():
-            i += 1
-            continue
-        if text[i] == "(":
-            tokens.append("(")
-            i += 1
-            continue
-        if text[i] == ")":
-            tokens.append(")")
-            i += 1
-            continue
-        if text[i] == '"':
-            j = i + 1
-            while j < n and text[j] != '"':
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                j += 1
-            tokens.append(text[i : j + 1])
-            i = j + 1
-            continue
-        j = i
-        while j < n and not text[j].isspace() and text[j] not in "()":
-            j += 1
-        tokens.append(text[i:j])
-        i = j
-    return tokens
-
-
-def _parse_sexpr(tokens: List[str], pos: int) -> tuple[Any, int]:
-    """Parse tokens into nested lists. Returns (tree, next_pos)."""
-    if pos >= len(tokens):
-        return [], pos
-    if tokens[pos] != "(":
-        return tokens[pos], pos + 1
-    pos += 1
-    result: List[Any] = []
-    while pos < len(tokens) and tokens[pos] != ")":
-        elem, pos = _parse_sexpr(tokens, pos)
-        result.append(elem)
-    return result, (pos + 1) if pos < len(tokens) else pos
-
-
-def _find_in_tree(tree: Any, name: str) -> Optional[List[Any]]:
-    """Find (name ...) in tree."""
-    if not isinstance(tree, list) or not tree:
-        return None
-    if tree[0] == name:
-        return tree
-    for child in tree:
-        found = _find_in_tree(child, name)
-        if found is not None:
-            return found
-    return None
-
-
-def _get_field(node: List[Any], key: str) -> Optional[str]:
-    """From (comp (ref "X") (value "Y") ...) get value for key."""
-    for item in node[1:]:
-        if isinstance(item, list) and len(item) >= 2 and item[0] == key:
-            v = item[1]
-            if isinstance(v, str) and v.startswith('"') and v.endswith('"'):
-                return v[1:-1].replace('\\"', '"')
-            return str(v) if v is not None else None
-    return None
-
-
-def _get_libsource(node: List[Any]) -> Tuple[Optional[str], Optional[str]]:
-    """From (comp ... (libsource (lib "L") (part "P")) ...) return (lib, part)."""
-    for item in node[1:]:
-        if isinstance(item, list) and item and item[0] == "libsource":
-            return (_get_field(item, "lib"), _get_field(item, "part"))
-    return (None, None)
-
-
-def _collect_comp_refs(node: Any, out: List[dict]) -> None:
-    """Recursively find (comp ...) nodes and append structured dicts to out."""
-    if not isinstance(node, list):
-        return
-    if node and node[0] == "comp":
-        ref = _get_field(node, "ref")
-        value = _get_field(node, "value")
-        lib, part = _get_libsource(node)
-        if ref is not None:
-            prefix = ref[0].upper() if ref else ""
-            out.append(
-                {
-                    "ref": ref,
-                    "type": _SPICE_TYPE_MAP.get(prefix, "unknown"),
-                    "value": value or "",
-                    "lib": lib or "",
-                    "part": part or "",
-                    "nodes": [],
-                }
-            )
-        return
-    for child in node:
-        _collect_comp_refs(child, out)
-
-
-def _parse_kicad_netlist(content: str) -> Dict[str, Any]:
-    """Parse KiCad .net (s-expression) into components and nets.
-
-    Returns:
-        {
-            "components": [{"ref": "R1", "value": "100", "lib": "Device",
-                            "part": "R_US", "type": "resistor", "nodes": []}, ...],
-            "nets": [((ref, pin), ...), ...]   # each net is a sorted tuple of (ref, pin)
-        }
-    """
-    content = content.strip()
-    if not content:
-        return {"components": [], "nets": []}
-
-    tokens = _tokenize_sexpr(content)
-    if not tokens or tokens[0] != "(":
-        return {"components": [], "nets": []}
-    tree, _ = _parse_sexpr(tokens, 0)
-
-    components: List[dict] = []
-    comps_section = _find_in_tree(tree, "components")
-    if comps_section is not None:
-        _collect_comp_refs(comps_section, components)
-
-    nets: List[tuple] = []
-    nets_section = _find_in_tree(tree, "nets")
-    if nets_section is not None:
-        for child in nets_section[1:]:
-            if isinstance(child, list) and child and child[0] == "net":
-                nodes: List[Tuple[str, str]] = []
-                for sub in child[1:]:
-                    if isinstance(sub, list) and sub and sub[0] == "node":
-                        r = _get_field(sub, "ref")
-                        p = _get_field(sub, "pin")
-                        if r is not None and p is not None:
-                            nodes.append((r, p))
-                if nodes:
-                    nets.append(tuple(sorted(nodes)))
-
-    return {"components": components, "nets": nets}
-
-
-def _normalize_value(value: str) -> str:
-    """Normalize component value for loose comparison (e.g. '100' vs '100Ω')."""
-    from cua_bench.netlist_compare import _normalize_value as normalize
-
-    return normalize(value)
-
-
-def _component_key(c: dict) -> Tuple[str, str, str]:
-    """Stable sort key: (ref_prefix, normalized_value, part)."""
-    ref = c.get("ref", "")
-    prefix = (ref.rstrip("0123456789") or ref).upper()
-    value = _normalize_value(c.get("value", ""))
-    part = (c.get("part") or c.get("value") or "").strip()
-    return (prefix, value, part)
-
-
-def _compare_kicad_netlists(
-    candidate_content: str,
-    reference_content: str,
-    *,
-    require_same_components: bool = True,
-    require_same_nets: bool = True,
-) -> float:
-    """Compare candidate KiCad netlist to reference. Returns score in [0.0, 1.0].
-
-    Components are matched by (ref_prefix, normalized_value, part) — ref numbers
-    (R1 vs R2) and order may differ. Nets are matched by their set of (ref, pin)
-    connections — net names/codes are ignored.
-    """
-    ref = _parse_kicad_netlist(reference_content)
-    cand = _parse_kicad_netlist(candidate_content)
-
-    if not ref["components"] and not ref["nets"]:
-        return 0.0 if (cand["components"] or cand["nets"]) else 1.0
-
-    scores: List[float] = []
-    if require_same_components:
-        scores.append(
-            1.0
-            if sorted(_component_key(c) for c in ref["components"])
-            == sorted(_component_key(c) for c in cand["components"])
-            else 0.0
-        )
-    if require_same_nets:
-        scores.append(1.0 if set(ref["nets"]) == set(cand["nets"]) else 0.0)
-
-    return sum(scores) / len(scores) if scores else 1.0
 
 
 class KiCad(App):
@@ -323,20 +132,20 @@ class KiCad(App):
         project_path: Optional[str] = None,
     ) -> None:
         """Launch KiCad on Linux."""
-        kicad_args = ["/usr/bin/kicad"]
+        kicad_args = "'/usr/bin/kicad'"
         if project_path:
-            kicad_args.append(project_path)
-        kicad_args_repr = repr(kicad_args)
+            # No shell sees this argument, so "~" is expanded here.
+            kicad_args += f", os.path.expanduser({project_path!r})"
         launch_script = (
             "import subprocess, os; "
-            f"subprocess.Popen({kicad_args_repr}, "
+            f"subprocess.Popen([{kicad_args}], "
             "env={**os.environ, 'DISPLAY': ':1'}, "
             "close_fds=True, start_new_session=True, "
             "stdin=open('/dev/null'), "
             "stdout=open('/dev/null', 'w'), "
             "stderr=open('/dev/null', 'w'))"
         )
-        await self.session.run_command(f'python3 -c "{launch_script}"', check=False)
+        await self.session.run_command(f"python3 -c {shlex.quote(launch_script)}", check=False)
         await asyncio.sleep(15)
 
     @uninstall("linux")
@@ -360,9 +169,12 @@ class KiCad(App):
         with_shortcut: bool = True,
     ) -> None:
         """Install KiCad on Windows via winget."""
-        await self.session.run_command(
-            "winget install -e --id KiCad.KiCad --accept-package-agreements --accept-source-agreements",
-            check=False,
+        # winget also fails when there is nothing to upgrade; `list` then finds it.
+        await run_install(
+            self.session,
+            "winget install -e --id KiCad.KiCad --accept-package-agreements "
+            "--accept-source-agreements || winget list -e --id KiCad.KiCad",
+            "KiCad",
         )
         await asyncio.sleep(30)  # Installer may take a while
 
@@ -373,17 +185,11 @@ class KiCad(App):
         project_path: Optional[str] = None,
     ) -> None:
         """Launch KiCad on Windows."""
-        if project_path:
-            # Launch KiCad with project path (opens project)
-            await self.session.run_command(
-                f'start "" "C:\\Program Files\\KiCad\\8.0\\bin\\kicad.exe" "{project_path}"',
-                check=False,
-            )
-        else:
-            await self.session.run_command(
-                'start "" "C:\\Program Files\\KiCad\\8.0\\bin\\kicad.exe"',
-                check=False,
-            )
+        # The directory is named after the version, and winget installs the latest.
+        await self.session.run_command(
+            windows_start_newest("KiCad\\*\\bin\\kicad.exe", project_path or None),
+            check=False,
+        )
         await asyncio.sleep(5)
 
     @uninstall("windows")
@@ -405,10 +211,7 @@ class KiCad(App):
         with_shortcut: bool = True,
     ) -> None:
         """Install KiCad on macOS via Homebrew."""
-        await self.session.run_command(
-            "brew install --cask kicad",
-            check=False,
-        )
+        await run_install(self.session, "brew install --cask kicad", "KiCad")
 
     @launch("macos")
     async def launch_macos(
@@ -419,7 +222,7 @@ class KiCad(App):
         """Launch KiCad on macOS."""
         cmd = 'open -a "KiCad"'
         if project_path:
-            cmd += f' --args "{project_path}"'
+            cmd += f" --args {posix_path(project_path)}"
         await self.session.run_command(cmd, check=False)
         await asyncio.sleep(3)
 
@@ -448,18 +251,17 @@ class KiCad(App):
             The output_path on success.
 
         Raises:
-            RuntimeError: If the output file was not created.
+            RuntimeError: If the export failed or wrote no file.
         """
+        output = posix_path(output_path)
+        # A file that was already there does not show that this export worked.
         result = await self.session.run_command(
-            f'kicad-cli sch export spice -o "{output_path}" "{schematic_path}"',
+            f"kicad-cli sch export netlist --format spice -o {output} "
+            f"{posix_path(schematic_path)} && test -f {output} && echo EXPORTED",
             check=False,
         )
-        verify = await self.session.run_command(
-            f'test -f "{output_path}" && echo FOUND || echo NOT_FOUND',
-            check=False,
-        )
-        if _stdout(verify) != "FOUND":
-            raise RuntimeError(f"Netlist export failed: {_stdout(result)}")
+        if not _stdout(result).endswith("EXPORTED"):
+            raise RuntimeError(f"Netlist export failed: {_output_tail(result)}")
         return output_path
 
     async def read_netlist(self: "BoundApp", *, netlist_path: str) -> str:
@@ -472,7 +274,7 @@ class KiCad(App):
             Raw text content of the netlist.
         """
         result = await self.session.run_command(
-            f'cat "{netlist_path}"',
+            f"cat {posix_path(netlist_path)}",
             check=False,
         )
         return _stdout(result)

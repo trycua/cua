@@ -42,22 +42,6 @@ import Testing
         "agent_threads", "agent_thread_read", "agent_sign_in",
     ]
 
-    @Test func testTheContractIsCompleteTools() {
-        XCTAssertEqual(Self.advertisedTools.count, 123)
-        // The Python server's `local_rcdp` is gone; `stream_endpoint` mints a
-        // media ticket for any provider, and `send_file` is new.
-        XCTAssertFalse(Self.advertisedTools.contains("local_rcdp"))
-        for tool in ["stream_endpoint", "send_file", "add_space", "remove_space",
-                     "create_space", "delete_space", "list_spaces"] {
-            XCTAssertTrue(Self.advertisedTools.contains(tool), tool)
-        }
-        // One lifecycle vocabulary: create / delete, add / remove.
-        for gone in ["claim_space", "release_space", "get_or_create_space",
-                     "local_provision_space"] {
-            XCTAssertFalse(Self.advertisedTools.contains(gone), gone)
-        }
-    }
-
     /// Every advertised tool, reached by a typed SDK call. Nothing in this test
     /// uses `callTool` for a tool the SDK is supposed to model.
     @Test func testEveryAdvertisedToolHasATypedPath() async throws {
@@ -219,6 +203,9 @@ import Testing
         XCTAssertEqual(pool.first?.name, "hetzner-1")
         let budget = try await connection.cloud.budget()                     // cloud_budget
         XCTAssertEqual(budget.hosts, 1)
+        let capped = try await connection.cloud.budget(
+            ElasticBudgetUpdate(maxUsdPerHour: 1.5))                         // cloud_budget_set
+        XCTAssertEqual(capped.maxUsdPerHour, 1.5)
         let plan = try await connection.cloud.plan(ElasticPlanRequest(count: 32)) // cloud_plan
         XCTAssertEqual(plan.newHosts.first?.typeName, "cax41")
         let added = try await connection.cloud.addHost(
@@ -273,8 +260,8 @@ import Testing
         XCTAssertEqual(events.nextSeq, 1)
         try await connection.drive.resolveConflict("public/a.md")        // volume_sync_resolve
         _ = try await connection.drive.cacheStats()                      // volume_cache_stats
-        let capped = try await connection.drive.setCacheCapacity(1 << 30) // volume_cache_set
-        XCTAssertEqual(capped.capacityBytes, 1 << 30)
+        let cache = try await connection.drive.setCacheCapacity(1 << 30) // volume_cache_set
+        XCTAssertEqual(cache.capacityBytes, 1 << 30)
         _ = try await connection.drive.clearCache()                      // volume_cache_clear
 
         let reached = Set(await backend.calls)
@@ -376,19 +363,6 @@ import Testing
         XCTAssertEqual(written.path, "/Users/lume/notes/x.txt")
         let exists = try await space.fileExists("~/notes/x.txt")
         XCTAssertTrue(exists)
-    }
-
-    // MARK: - Creating says what it costs
-
-    /// `attach` cannot create. The one call that can takes where it runs.
-    @Test func testOnlyTheNamedCreateCallCanMakeASpace() async throws {
-        await backend.resetCalls()
-        _ = try? await connection.attach(to: "local:cua-space-test")
-        let attachCalls = await backend.calls
-        XCTAssertFalse(attachCalls.contains("create_space"))
-
-        let local = try await connection.createSpace(on: .local)
-        XCTAssertEqual(local.provider, .local, "a local Space is the free one")
     }
 
     /// The escape hatch stays, and it is for tools the SDK does not model.

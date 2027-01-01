@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from cua_bench.computers import remote
+from cua_bench.targets import TargetError
 from cua_bench.types import ClickAction, DragAction, HotkeyAction, ScrollAction
 
 
@@ -115,7 +116,7 @@ async def test_actions_map_to_sandbox_interfaces(fake_sdk):
     await session.execute_action(HotkeyAction(keys=["ctrl", "c"]))
     sb.keyboard.keypress.assert_awaited_once_with(["ctrl", "c"])
     await session.execute_action(ScrollAction(direction="up", amount=300))
-    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=-3)
+    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=3)
 
 
 @pytest.mark.asyncio
@@ -163,10 +164,18 @@ async def test_python_command_raises_on_missing_result(fake_sdk):
         await _noop()
 
 
-def test_parse_memory_mb():
-    assert remote._parse_memory_mb("8GB") == 8192
-    assert remote._parse_memory_mb("512MB") == 512
-    assert remote._parse_memory_mb("") is None
+@pytest.mark.parametrize(
+    ("memory", "mb"),
+    [("8GB", 8192), ("8GiB", 8192), ("1TB", 1024 * 1024), ("512MB", 512), ("", None)],
+)
+def test_memory_sizes(memory, mb):
+    target, _ = remote.RemoteDesktopSession(memory=memory)._lifecycle_target()
+    assert target.memory_mb == mb
+
+
+def test_an_invalid_memory_size_is_an_error():
+    with pytest.raises(TargetError, match="invalid memory size"):
+        remote.RemoteDesktopSession(memory="lots")._lifecycle_target()
 
 
 @pytest.mark.asyncio
@@ -174,7 +183,7 @@ async def test_scroll_convenience_method(fake_sdk):
     _, sb = fake_sdk
     session = remote.RemoteDesktopSession(api_url="http://h:3211")
     await session.scroll("down", 200)
-    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=2)
+    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=-2)
 
 
 @pytest.mark.asyncio

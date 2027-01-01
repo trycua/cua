@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +15,7 @@ import {
   environmentFor,
   onConsentMayHaveChanged,
   parseCrashConfig,
+  readIfPresent,
   releaseFor,
   scrubEvent,
   scrubString,
@@ -66,7 +69,47 @@ describe("config.toml", () => {
     expect(configTelemetryEnabled("telemetry.enabled = 'no'")).toBe(false);
     expect(configTelemetryEnabled('[other]\nenabled = "off"\n[telemetry]\nx = 1')).toBeNull();
     expect(configTelemetryEnabled("")).toBeNull();
-    expect(configTelemetryEnabled('[telemetry]\nenabled = "maybe"')).toBeNull();
+  });
+
+  it("reads every way TOML can write the switch", () => {
+    expect(configTelemetryEnabled('telemetry = "off"')).toBe(false);
+    expect(configTelemetryEnabled("telemetry = true")).toBe(true);
+    expect(configTelemetryEnabled('telemetry = { enabled = "off" }')).toBe(false);
+    expect(configTelemetryEnabled("telemetry = { x = 1 }")).toBeNull();
+    expect(configTelemetryEnabled('[telemetry]# usage data\nenabled = "off"')).toBe(false);
+    expect(configTelemetryEnabled('["telemetry"]\n"enabled" = "off"')).toBe(false);
+    expect(configTelemetryEnabled('[telemetry]\nenabled = "off"# mine')).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = 0x0")).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = 1\n[other]\nbig = 9223372036854775807")).toBe(true);
+    // Only text that looks like the switch.
+    expect(configTelemetryEnabled('[other]\nnote = """\n[telemetry]\nenabled = "on"\n"""\n')).toBeNull();
+  });
+
+  // The file may hold an opt-out (config.rs `config_value`).
+  it("is off when in doubt", () => {
+    expect(configTelemetryEnabled('[telemetry]\nenabled = "maybe"')).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = 0.5")).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = []")).toBe(false);
+    expect(configTelemetryEnabled("[[telemetry]]\nenabled = true")).toBe(false);
+    expect(configTelemetryEnabled("telemetry = 2026-01-01")).toBe(false);
+    expect(configTelemetryEnabled("[telemetry\nenabled = true")).toBe(false);
+    expect(configTelemetryEnabled("<<<<<<< mine")).toBe(false);
+  });
+
+  it("tells a file that is not there from one that cannot be read", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "crash-"));
+    try {
+      const file = path.join(dir, "config.toml");
+      expect(readIfPresent(file)).toBeNull();
+      writeFileSync(file, "\ufeff[telemetry]\n");
+      expect(readIfPresent(file)).toBe("[telemetry]\n");
+      writeFileSync(file, Uint8Array.of(0x23, 0xff, 0xfe));
+      expect(() => readIfPresent(file)).toThrow();
+      mkdirSync(path.join(dir, "folder"));
+      expect(() => readIfPresent(path.join(dir, "folder"))).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -98,13 +141,32 @@ describe("consent", () => {
     expect(crashConsent(machine(NOTICE, { CUA_TELEMETRY_ENABLED: "false" })).reason).toBe("legacy_env");
   });
 
+  // As config.rs `decide`: a switch somebody set is an opt-out unless it plainly says otherwise.
+  it("takes a switch set to a word it does not know as off", () => {
+    const on = { ...NOTICE, "/Users/jane/.cua/config.toml": '[telemetry]\nenabled = "on"\n' };
+    for (const word of ["never", "none", "n", "2", "nope"]) {
+      expect(crashConsent(machine(on, { CUA_TELEMETRY: word })), word).toEqual({ allowed: false, reason: "env" });
+      expect(crashConsent(machine(on, { CUA_TELEMETRY_ENABLED: word })), word).toEqual({ allowed: false, reason: "legacy_env" });
+      expect(crashConsent(machine(on, { CUA_TELEMETRY_DISABLED: word })), word).toEqual({ allowed: false, reason: "legacy_env" });
+    }
+  });
+
+  it("passes over a blank switch and a legacy one that leaves usage data on", () => {
+    for (const blank of ["", "  "]) {
+      const env = { CUA_TELEMETRY: blank, CUA_TELEMETRY_ENABLED: blank, CUA_TELEMETRY_DISABLED: blank };
+      expect(crashConsent(machine(NOTICE, env))).toEqual({ allowed: true, reason: "default" });
+    }
+    expect(crashConsent(machine(NOTICE, { CUA_TELEMETRY_ENABLED: " Yes ", CUA_TELEMETRY_DISABLED: "0" }))).toEqual({ allowed: true, reason: "default" });
+    expect(crashConsent(machine(NOTICE, { CUA_TELEMETRY: "1", CUA_TELEMETRY_DISABLED: "never" }))).toEqual({ allowed: true, reason: "env" });
+  });
+
   it("is off in CI unless the file or CUA_TELEMETRY says on", () => {
     expect(crashConsent(machine(NOTICE, { GITHUB_ACTIONS: "true" }))).toEqual({ allowed: false, reason: "ci" });
     expect(crashConsent(machine(NOTICE, { CI: "false" })).allowed).toBe(true);
     expect(crashConsent(machine(NOTICE, { CI: "1", CUA_TELEMETRY: "1" })).allowed).toBe(true);
   });
 
-  it("reads $CUA_HOME, and an unreadable file is not consent to turn off", () => {
+  it("reads $CUA_HOME, and is off when the file cannot be read", () => {
     const m = machine({ "/tmp/cua/telemetry/notice_shown": "", "/tmp/cua/config.toml": '[telemetry]\nenabled = "off"' }, { CUA_HOME: "/tmp/cua" });
     expect(crashConsent(m).allowed).toBe(false);
     const broken: ConsentSource = {
@@ -113,7 +175,7 @@ describe("consent", () => {
         throw new Error("EACCES");
       },
     };
-    expect(crashConsent(broken).allowed).toBe(true);
+    expect(crashConsent(broken)).toEqual({ allowed: false, reason: "config" });
   });
 });
 
@@ -181,6 +243,36 @@ describe("scrubbing", () => {
     expect(scrubString("mail jane.doe+x@example.co.uk now")).toBe("mail [email] now");
     expect(scrubString("/opt/jane/x", "/opt/jane")).toBe("~/x");
     expect(scrubString("/Volumes/data/me/x", "/Volumes/data/me/")).toBe("~/x");
+  });
+
+  it("does not match the drive-letter pattern inside a file:// URL scheme", () => {
+    expect(scrubString("file:///Users/jane/app.asar/main.cjs")).toBe("file://~/app.asar/main.cjs");
+    expect(scrubString("file:///C:/Users/Jane/app/main.cjs")).toBe("file:///~/app/main.cjs");
+  });
+
+  it("leaves no part of a name that starts like this user's", () => {
+    expect(scrubString(`${HOME}t/x`, HOME)).toBe("~/x");
+    expect(scrubString("/srv/al-old/x and /srv/al", "/srv/al")).toBe("~/x and ~");
+  });
+
+  it("scrubs an exception's type, module and mechanism", () => {
+    const e = {
+      exception: { values: [{ type: "Error at /home/bob/x", module: "/home/bob/m", mechanism: { type: "generic", data: { file: "/home/bob/y" } } }] },
+    };
+    expect(scrubEvent(e, HOME).exception!.values![0]).toEqual({
+      type: "Error at ~/x",
+      module: "~/m",
+      value: "",
+      mechanism: { type: "generic", data: { file: "~/y" } },
+    });
+  });
+
+  it("sends nothing it did not scrub, however deep", () => {
+    let deep: unknown = "/home/bob/taxes for a@b.co";
+    for (let i = 0; i < 20; i++) deep = { deep };
+    const text = JSON.stringify(scrubEvent({ extra: { deep } }, HOME));
+    expect(text).not.toContain("bob");
+    expect(text).not.toContain("@");
   });
 
   const event = () => ({

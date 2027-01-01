@@ -19,9 +19,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import React, { useState } from 'react';
-import Markdown from 'react-markdown';
+import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ThinkingCompleteAnimation } from './ThinkingCompleteAnimation';
+import { copyText } from '../../utils/clipboard';
 import { cn } from '../../utils/cn';
 import type {
   AgentMessage,
@@ -37,6 +38,33 @@ import type {
   UserMessage,
 } from '../../types';
 
+// What the agent writes can be steered by the pages it looks at. An image would load without a click,
+// and its URL could carry data from the chat to another server, so show images as links.
+const MARKDOWN_COMPONENTS: Components = {
+  a: ({ href, title, children }) => (
+    <a href={href} title={title} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ),
+  img: ({ src, alt }) =>
+    src ? (
+      <a href={src} target="_blank" rel="noopener noreferrer">
+        {alt || src}
+      </a>
+    ) : (
+      <>{alt}</>
+    ),
+};
+
+/** Indent JSON tool arguments. A model can produce arguments that are not valid JSON. */
+function formatArguments(args: string): string {
+  try {
+    return JSON.stringify(JSON.parse(args), null, 2);
+  } catch {
+    return args;
+  }
+}
+
 interface MessageChatProps {
   message: AgentMessage;
   screenshot?: ComputerCallOutputMessage;
@@ -50,6 +78,415 @@ interface MessageChatProps {
   durationSeconds?: number; // Duration of the request in seconds (in-memory only)
 }
 
+const renderContent = (content: string | InputContent[] | OutputContent[]): string => {
+  if (typeof content === 'string') {
+    return content;
+  }
+
+  return content
+    .map((item) => {
+      if ('text' in item && item.text) {
+        return item.text;
+      }
+      if (item.type === 'input_image') {
+        //todo: image input
+        return '[Image]';
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join(' ');
+};
+
+// These keep state, so they are declared once: a type made during a render would lose it at the next.
+const UserMessageComponent = ({
+  message,
+  showCopyButton,
+}: {
+  message: UserMessage;
+  showCopyButton?: boolean;
+}) => {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    if (!(await copyText(renderContent(message.content)))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="group flex flex-col items-end gap-2">
+      <div className="max-w-2xl rounded-3xl bg-neutral-100 px-5 py-3 text-left dark:bg-neutral-800">
+        <p className="text-neutral-900 dark:text-white">{renderContent(message.content)}</p>
+      </div>
+      {/* Copy button - only visible on hover and only on last consecutive user message */}
+      {showCopyButton && (
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="rounded-lg p-1.5 opacity-0 transition-all hover:bg-neutral-100 group-hover:opacity-100 dark:hover:bg-neutral-800"
+          title="Copy message"
+        >
+          {copied ? (
+            <Check className="h-4 w-4 text-green-600 dark:text-green-400" />
+          ) : (
+            <Copy className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
+          )}
+        </button>
+      )}
+    </div>
+  );
+};
+
+const BaseAssistantMessage = ({
+  children,
+  className,
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) => {
+  return (
+    <div className="flex justify-start">
+      <div
+        className={cn(
+          'flex max-w-4xl gap-2 rounded-xl border border-neutral-200 bg-white px-3 py-2 text-left shadow-sm dark:border-neutral-700 dark:bg-neutral-900',
+          className
+        )}
+      >
+        {children}
+      </div>
+    </div>
+  );
+};
+
+const AssistantMessageComponent = ({
+  message,
+  toolCalls: messageToolCalls,
+  isLastInGroup,
+  durationSeconds: msgDurationSeconds,
+}: {
+  message: AssistantMessage;
+  toolCalls?: {
+    message: AgentMessage;
+    screenshot?: ComputerCallOutputMessage;
+    output?: AgentMessage;
+  }[];
+  isLastInGroup?: boolean;
+  durationSeconds?: number;
+}) => {
+  const [copied, setCopied] = useState(false);
+
+  const [expandedCallIndex, setExpandedCallIndex] = useState<number | null>(null);
+  // The calls can become fewer, e.g. when a run is retried
+  const expandedCall =
+    expandedCallIndex === null ? undefined : messageToolCalls?.[expandedCallIndex];
+
+  const handleCopy = async () => {
+    // Copy all consecutive agent messages
+    let textToCopy = renderContent(message.content);
+
+    // If there are tool calls, include them in the copy
+    if (messageToolCalls && messageToolCalls.length > 0) {
+      const toolCallsText = messageToolCalls
+        .map(({ message: toolMessage }) => {
+          if (toolMessage.type === 'computer_call') {
+            const action = (toolMessage as ComputerCallMessage).action;
+            return `[Action: ${action.type}]`;
+          }
+          if (toolMessage.type === 'reasoning') {
+            const reasoning = toolMessage as ReasoningMessage;
+            return `[Reasoning: ${reasoning.summary.map((s) => s.text).join(' ')}]`;
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('\n');
+
+      if (toolCallsText) {
+        textToCopy += `\n\n${toolCallsText}`;
+      }
+    }
+
+    if (!(await copyText(textToCopy))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const toggleCallExpanded = (index: number) => {
+    // Only allow one expanded at a time
+    setExpandedCallIndex(expandedCallIndex === index ? null : index);
+  };
+
+  const getCallIcon = (toolMessage: AgentMessage) => {
+    if (toolMessage.type === 'computer_call') {
+      const action = (toolMessage as ComputerCallMessage).action;
+      switch (action.type) {
+        case 'click':
+          return <Mouse className="h-4 w-4" />;
+        case 'type':
+          return <Keyboard className="h-4 w-4" />;
+        case 'screenshot':
+          return <Camera className="h-4 w-4" />;
+        default:
+          return <Mouse className="h-4 w-4" />;
+      }
+    }
+    if (toolMessage.type === 'reasoning') {
+      return <Brain className="h-4 w-4" />;
+    }
+    return <Wrench className="h-4 w-4" />;
+  };
+
+  const getCallLabel = (toolMessage: AgentMessage): string => {
+    if (toolMessage.type === 'computer_call') {
+      const action = (toolMessage as ComputerCallMessage).action;
+      switch (action.type) {
+        case 'click':
+          return `Clicked ${action.button}`;
+        case 'type':
+          return 'Typed';
+        case 'screenshot':
+          return 'Took screenshot';
+        case 'scroll':
+          return 'Scrolled';
+        case 'keypress':
+          return 'Pressed keys';
+        default:
+          return `Used ${action.type}`;
+      }
+    }
+    if (toolMessage.type === 'reasoning') {
+      return 'Reasoning';
+    }
+    if (toolMessage.type === 'function_call') {
+      const functionCall = toolMessage as FunctionCallMessage;
+      const toolName = functionCall.name;
+
+      // Try to parse arguments and check for action property
+      try {
+        const args = JSON.parse(functionCall.arguments);
+        if (args.action) {
+          return `Used ${toolName}::${args.action}`;
+        }
+      } catch {
+        // If parsing fails, just use the tool name
+      }
+
+      return `Used ${toolName}`;
+    }
+    return 'Tool call';
+  };
+
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <div className="prose prose-neutral dark:prose-invert prose-headings:my-3 prose-li:my-1 prose-p:my-2 prose-ul:my-2 max-w-4xl text-left">
+        <Markdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+          {renderContent(message.content)}
+        </Markdown>
+      </div>
+
+      {/* Tool calls section - 2-row layout */}
+      {messageToolCalls && messageToolCalls.length > 0 && (
+        <div className="my-3 w-full max-w-[1400px] rounded-lg border border-neutral-200/50 dark:border-neutral-700/50">
+          {/* Row 1: Dropdown buttons */}
+          <div className="flex max-h-48 flex-col overflow-y-auto">
+            {messageToolCalls.map(({ message: toolMessage }, toolIndex) => {
+              const isExpanded = expandedCallIndex === toolIndex;
+              const isReasoning = toolMessage.type === 'reasoning';
+
+              return (
+                <button
+                  key={`call-${toolIndex}`}
+                  type="button"
+                  onClick={() => toggleCallExpanded(toolIndex)}
+                  className={`flex w-full items-center justify-between border-neutral-200/50 border-b px-3 py-1.5 text-sm transition-colors last:border-b-0 dark:border-neutral-700/50 ${
+                    isExpanded
+                      ? 'bg-neutral-100 text-neutral-900 dark:bg-neutral-800 dark:text-white'
+                      : 'text-neutral-600 hover:bg-neutral-50 dark:text-neutral-400 dark:hover:bg-neutral-800/50'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    {getCallIcon(toolMessage)}
+                    <span>{getCallLabel(toolMessage)}</span>
+                  </div>
+                  {!isReasoning && (
+                    <ChevronDown
+                      className={`h-4 w-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Row 2: Content area - show action details when expanded */}
+          {expandedCall && (
+            <div className="w-full bg-neutral-50 dark:bg-neutral-900">
+              <div className="space-y-4 p-4">
+                {(() => {
+                  const { message: toolMessage, screenshot, output } = expandedCall;
+
+                  if (toolMessage.type === 'reasoning') {
+                    const reasoningCall = toolMessage as ReasoningMessage;
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2 font-medium text-sm">
+                          <Brain className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                          <span>Reasoning</span>
+                        </div>
+                        <p className="rounded-md border bg-white p-3 text-neutral-700 text-sm dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
+                          {reasoningCall.summary.map((s) => s.text).join(' ')}
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  if (toolMessage.type === 'function_call') {
+                    const functionCall = toolMessage as FunctionCallMessage;
+                    const functionOutput = output as FunctionCallOutputMessage | undefined;
+
+                    return (
+                      <div className="space-y-2">
+                        {/* Arguments as JSON */}
+                        <pre className="overflow-x-auto rounded-md border bg-neutral-100 p-3 font-mono text-neutral-700 text-xs dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
+                          {formatArguments(functionCall.arguments)}
+                        </pre>
+
+                        {/* Function output/result */}
+                        {functionOutput && (
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2 font-medium text-neutral-600 text-xs dark:text-neutral-400">
+                              Result
+                            </div>
+                            <pre className="overflow-x-auto whitespace-pre-wrap rounded-md border bg-white p-3 text-neutral-700 text-xs dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
+                              {functionOutput.output}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  // For computer actions, show the action details as JSON
+                  const action = (toolMessage as ComputerCallMessage).action;
+
+                  return (
+                    <div className="space-y-2">
+                      {/* Action details as JSON */}
+                      <pre className="overflow-x-auto rounded-md border bg-neutral-100 p-3 font-mono text-neutral-700 text-xs dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
+                        {JSON.stringify(action, null, 2)}
+                      </pre>
+
+                      {/* Screenshot */}
+                      {screenshot?.output?.image_url ? (
+                        <img
+                          src={screenshot.output.image_url}
+                          alt="Screenshot"
+                          className="w-full rounded border dark:border-neutral-700"
+                        />
+                      ) : (
+                        <div className="flex items-center justify-center rounded border bg-white p-8 text-neutral-500 text-sm dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-400">
+                          No screenshot available
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Copy button - show ONLY if this is the last message in a group of consecutive non-user messages */}
+      {isLastInGroup && (
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="rounded-lg p-1.5 transition-all hover:bg-neutral-100 dark:hover:bg-neutral-800"
+          title="Copy all messages"
+        >
+          {copied ? (
+            <Check className="h-4 w-4 text-green-600 dark:text-green-400" />
+          ) : (
+            <Copy className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
+          )}
+        </button>
+      )}
+
+      {/* Duration subtext with animation */}
+      {msgDurationSeconds !== undefined && (
+        <div className="mt-1 flex items-center gap-2">
+          <ThinkingCompleteAnimation />
+          <p className="font-mono text-neutral-400 text-xs dark:text-neutral-500">
+            cuala thought for {msgDurationSeconds.toFixed(1)} seconds.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const FunctionCallComponent = ({ message }: { message: FunctionCallMessage }) => {
+  const [isExpanded, setIsExpanded] = useState(false);
+
+  return (
+    <BaseAssistantMessage>
+      <div className="my-1 flex w-full flex-col gap-2">
+        <button
+          onClick={() => setIsExpanded(!isExpanded)}
+          type="button"
+          className="flex w-full items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <Wrench size={16} className="text-blue-600 dark:text-blue-400" />
+            <span className="font-medium text-sm dark:text-white">Used tool {message.name}</span>
+            <span
+              className={`flex items-center gap-1 rounded-md px-1 py-1 text-xs ${
+                message.status === 'completed'
+                  ? 'bg-green-100 text-green-800 dark:bg-green-800 dark:text-green-100'
+                  : message.status === 'failed'
+                    ? 'bg-red-100 text-red-800 dark:bg-red-800 dark:text-red-100'
+                    : 'bg-yellow-100 text-yellow-800 dark:bg-yellow-800 dark:text-yellow-100'
+              }`}
+            >
+              {message.status === 'completed' && <CheckCircle size={12} />}
+              {message.status === 'failed' && <XCircle size={12} />}
+              {message.status === 'pending' && <Clock size={12} />}
+            </span>
+          </div>
+          <motion.div
+            animate={{ rotate: isExpanded ? 90 : 0 }}
+            transition={{ duration: 0.2, ease: 'easeInOut' }}
+          >
+            <ChevronRight size={16} className="text-neutral-600 dark:text-neutral-400" />
+          </motion.div>
+        </button>
+
+        <AnimatePresence>
+          {isExpanded && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{
+                duration: 0.2,
+                ease: 'easeInOut',
+                opacity: { duration: 0.2 },
+              }}
+              className="overflow-hidden"
+            >
+              <pre className="overflow-x-auto rounded-md border bg-neutral-50 p-3 text-neutral-700 text-xs dark:bg-neutral-900 dark:text-neutral-300">
+                {formatArguments(message.arguments)}
+              </pre>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </BaseAssistantMessage>
+  );
+};
+
 export const ChatMessage: React.FC<MessageChatProps> = React.memo(
   ({
     message,
@@ -61,374 +498,16 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
   }) => {
     const [isReasoningExpanded, setIsReasoningExpanded] = useState<boolean>(false);
 
-    const renderContent = (content: string | InputContent[] | OutputContent[]): string => {
-      if (typeof content === 'string') {
-        return content;
-      }
-
-      return content
-        .map((item) => {
-          if ('text' in item && item.text) {
-            return item.text;
-          }
-          if (item.type === 'input_image') {
-            //todo: image input
-            return '[Image]';
-          }
-          return '';
-        })
-        .filter(Boolean)
-        .join(' ');
-    };
-
-    const UserMessageComponent = ({
-      message,
-      index,
-      showCopyButton,
-    }: {
-      message: UserMessage;
-      index: string;
-      showCopyButton?: boolean;
-    }) => {
-      const [copied, setCopied] = useState(false);
-
-      const handleCopy = () => {
-        navigator.clipboard.writeText(renderContent(message.content));
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      };
-
+    const renderUserMessage = (message: UserMessage) => {
       return (
-        <div key={index} className="group flex flex-col items-end gap-2">
-          <div className="max-w-2xl rounded-3xl bg-neutral-100 px-5 py-3 text-left dark:bg-neutral-800">
-            <p className="text-neutral-900 dark:text-white">{renderContent(message.content)}</p>
-          </div>
-          {/* Copy button - only visible on hover and only on last consecutive user message */}
-          {showCopyButton && (
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="rounded-lg p-1.5 opacity-0 transition-all hover:bg-neutral-100 group-hover:opacity-100 dark:hover:bg-neutral-800"
-              title="Copy message"
-            >
-              {copied ? (
-                <Check className="h-4 w-4 text-green-600 dark:text-green-400" />
-              ) : (
-                <Copy className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
-              )}
-            </button>
-          )}
-        </div>
+        <UserMessageComponent message={message} showCopyButton={isLastConsecutiveUserMessage} />
       );
     };
 
-    const renderUserMessage = (message: UserMessage, index: string) => {
-      return (
-        <UserMessageComponent
-          message={message}
-          index={index}
-          showCopyButton={isLastConsecutiveUserMessage}
-        />
-      );
-    };
-
-    const BaseAssistantMessage = ({
-      children,
-      index,
-      className,
-    }: {
-      children: React.ReactNode;
-      index: string;
-      className?: string;
-    }) => {
-      return (
-        <div key={index} className="flex justify-start">
-          <div
-            className={cn(
-              'flex max-w-4xl gap-2 rounded-xl border border-neutral-200 bg-white px-3 py-2 text-left shadow-sm dark:border-neutral-700 dark:bg-neutral-900',
-              className
-            )}
-          >
-            {children}
-          </div>
-        </div>
-      );
-    };
-
-    const AssistantMessageComponent = ({
-      message,
-      index,
-      toolCalls: messageToolCalls,
-      isLastInGroup,
-      durationSeconds: msgDurationSeconds,
-    }: {
-      message: AssistantMessage;
-      index: string;
-      toolCalls?: {
-        message: AgentMessage;
-        screenshot?: ComputerCallOutputMessage;
-        output?: AgentMessage;
-      }[];
-      isLastInGroup?: boolean;
-      durationSeconds?: number;
-    }) => {
-      const [copied, setCopied] = useState(false);
-
-      const [expandedCallIndex, setExpandedCallIndex] = useState<number | null>(null);
-
-      const handleCopy = () => {
-        // Copy all consecutive agent messages
-        let textToCopy = renderContent(message.content);
-
-        // If there are tool calls, include them in the copy
-        if (messageToolCalls && messageToolCalls.length > 0) {
-          const toolCallsText = messageToolCalls
-            .map(({ message: toolMessage }) => {
-              if (toolMessage.type === 'computer_call') {
-                const action = (toolMessage as ComputerCallMessage).action;
-                return `[Action: ${action.type}]`;
-              }
-              if (toolMessage.type === 'reasoning') {
-                const reasoning = toolMessage as ReasoningMessage;
-                return `[Reasoning: ${reasoning.summary.map((s) => s.text).join(' ')}]`;
-              }
-              return '';
-            })
-            .filter(Boolean)
-            .join('\n');
-
-          if (toolCallsText) {
-            textToCopy += `\n\n${toolCallsText}`;
-          }
-        }
-
-        navigator.clipboard.writeText(textToCopy);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      };
-
-      const toggleCallExpanded = (index: number) => {
-        // Only allow one expanded at a time
-        setExpandedCallIndex(expandedCallIndex === index ? null : index);
-      };
-
-      const getCallIcon = (toolMessage: AgentMessage) => {
-        if (toolMessage.type === 'computer_call') {
-          const action = (toolMessage as ComputerCallMessage).action;
-          switch (action.type) {
-            case 'click':
-              return <Mouse className="h-4 w-4" />;
-            case 'type':
-              return <Keyboard className="h-4 w-4" />;
-            case 'screenshot':
-              return <Camera className="h-4 w-4" />;
-            default:
-              return <Mouse className="h-4 w-4" />;
-          }
-        }
-        if (toolMessage.type === 'reasoning') {
-          return <Brain className="h-4 w-4" />;
-        }
-        return <Wrench className="h-4 w-4" />;
-      };
-
-      const getCallLabel = (toolMessage: AgentMessage): string => {
-        if (toolMessage.type === 'computer_call') {
-          const action = (toolMessage as ComputerCallMessage).action;
-          switch (action.type) {
-            case 'click':
-              return `Clicked ${action.button}`;
-            case 'type':
-              return 'Typed';
-            case 'screenshot':
-              return 'Took screenshot';
-            case 'scroll':
-              return 'Scrolled';
-            case 'keypress':
-              return 'Pressed keys';
-            default:
-              return `Used ${action.type}`;
-          }
-        }
-        if (toolMessage.type === 'reasoning') {
-          return 'Reasoning';
-        }
-        if (toolMessage.type === 'function_call') {
-          const functionCall = toolMessage as FunctionCallMessage;
-          const toolName = functionCall.name;
-
-          // Try to parse arguments and check for action property
-          try {
-            const args = JSON.parse(functionCall.arguments);
-            if (args.action) {
-              return `Used ${toolName}::${args.action}`;
-            }
-          } catch {
-            // If parsing fails, just use the tool name
-          }
-
-          return `Used ${toolName}`;
-        }
-        return 'Tool call';
-      };
-
-      return (
-        <div key={index} className="flex flex-col items-start gap-2">
-          <div className="prose prose-neutral dark:prose-invert prose-headings:my-3 prose-li:my-1 prose-p:my-2 prose-ul:my-2 max-w-4xl text-left">
-            <Markdown remarkPlugins={[remarkGfm]}>{renderContent(message.content)}</Markdown>
-          </div>
-
-          {/* Tool calls section - 2-row layout */}
-          {messageToolCalls && messageToolCalls.length > 0 && (
-            <div className="my-3 w-full max-w-[1400px] rounded-lg border border-neutral-200/50 dark:border-neutral-700/50">
-              {/* Row 1: Dropdown buttons */}
-              <div className="flex max-h-48 flex-col overflow-y-auto">
-                {messageToolCalls.map(({ message: toolMessage }, toolIndex) => {
-                  const isExpanded = expandedCallIndex === toolIndex;
-                  const isReasoning = toolMessage.type === 'reasoning';
-
-                  return (
-                    <button
-                      key={`call-${toolIndex}`}
-                      type="button"
-                      onClick={() => toggleCallExpanded(toolIndex)}
-                      className={`flex w-full items-center justify-between border-neutral-200/50 border-b px-3 py-1.5 text-sm transition-colors last:border-b-0 dark:border-neutral-700/50 ${
-                        isExpanded
-                          ? 'bg-neutral-100 text-neutral-900 dark:bg-neutral-800 dark:text-white'
-                          : 'text-neutral-600 hover:bg-neutral-50 dark:text-neutral-400 dark:hover:bg-neutral-800/50'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2">
-                        {getCallIcon(toolMessage)}
-                        <span>{getCallLabel(toolMessage)}</span>
-                      </div>
-                      {!isReasoning && (
-                        <ChevronDown
-                          className={`h-4 w-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
-                        />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Row 2: Content area - show action details when expanded */}
-              {expandedCallIndex !== null && (
-                <div className="w-full bg-neutral-50 dark:bg-neutral-900">
-                  <div className="space-y-4 p-4">
-                    {(() => {
-                      const {
-                        message: toolMessage,
-                        screenshot,
-                        output,
-                      } = messageToolCalls[expandedCallIndex];
-
-                      if (toolMessage.type === 'reasoning') {
-                        const reasoningCall = toolMessage as ReasoningMessage;
-                        return (
-                          <div className="space-y-2">
-                            <div className="flex items-center gap-2 font-medium text-sm">
-                              <Brain className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                              <span>Reasoning</span>
-                            </div>
-                            <p className="rounded-md border bg-white p-3 text-neutral-700 text-sm dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
-                              {reasoningCall.summary.map((s) => s.text).join(' ')}
-                            </p>
-                          </div>
-                        );
-                      }
-
-                      if (toolMessage.type === 'function_call') {
-                        const functionCall = toolMessage as FunctionCallMessage;
-                        const functionOutput = output as FunctionCallOutputMessage | undefined;
-
-                        return (
-                          <div className="space-y-2">
-                            {/* Arguments as JSON */}
-                            <pre className="overflow-x-auto rounded-md border bg-neutral-100 p-3 font-mono text-neutral-700 text-xs dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
-                              {JSON.stringify(JSON.parse(functionCall.arguments), null, 2)}
-                            </pre>
-
-                            {/* Function output/result */}
-                            {functionOutput && (
-                              <div className="space-y-1">
-                                <div className="flex items-center gap-2 font-medium text-neutral-600 text-xs dark:text-neutral-400">
-                                  Result
-                                </div>
-                                <pre className="overflow-x-auto whitespace-pre-wrap rounded-md border bg-white p-3 text-neutral-700 text-xs dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
-                                  {functionOutput.output}
-                                </pre>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      }
-
-                      // For computer actions, show the action details as JSON
-                      const action = (toolMessage as ComputerCallMessage).action;
-
-                      return (
-                        <div className="space-y-2">
-                          {/* Action details as JSON */}
-                          <pre className="overflow-x-auto rounded-md border bg-neutral-100 p-3 font-mono text-neutral-700 text-xs dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
-                            {JSON.stringify(action, null, 2)}
-                          </pre>
-
-                          {/* Screenshot */}
-                          {screenshot?.output?.image_url ? (
-                            <img
-                              src={screenshot.output.image_url}
-                              alt="Screenshot"
-                              className="w-full rounded border dark:border-neutral-700"
-                            />
-                          ) : (
-                            <div className="flex items-center justify-center rounded border bg-white p-8 text-neutral-500 text-sm dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-400">
-                              No screenshot available
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Copy button - show ONLY if this is the last message in a group of consecutive non-user messages */}
-          {isLastInGroup && (
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="rounded-lg p-1.5 transition-all hover:bg-neutral-100 dark:hover:bg-neutral-800"
-              title="Copy all messages"
-            >
-              {copied ? (
-                <Check className="h-4 w-4 text-green-600 dark:text-green-400" />
-              ) : (
-                <Copy className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
-              )}
-            </button>
-          )}
-
-          {/* Duration subtext with animation */}
-          {msgDurationSeconds !== undefined && (
-            <div className="mt-1 flex items-center gap-2">
-              <ThinkingCompleteAnimation />
-              <p className="font-mono text-neutral-400 text-xs dark:text-neutral-500">
-                cuala thought for {msgDurationSeconds.toFixed(1)} seconds.
-              </p>
-            </div>
-          )}
-        </div>
-      );
-    };
-
-    const renderAssistantMessage = (message: AssistantMessage, index: string) => {
+    const renderAssistantMessage = (message: AssistantMessage) => {
       return (
         <AssistantMessageComponent
           message={message}
-          index={index}
           toolCalls={toolCalls}
           isLastInGroup={isLastInGroup}
           durationSeconds={durationSeconds}
@@ -436,9 +515,9 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
       );
     };
 
-    const renderReasoningMessage = (message: ReasoningMessage, index: string) => {
+    const renderReasoningMessage = (message: ReasoningMessage) => {
       return (
-        <BaseAssistantMessage className="w-full" index={index}>
+        <BaseAssistantMessage className="w-full">
           <div className="flex w-full flex-col">
             <button
               onClick={() => setIsReasoningExpanded(!isReasoningExpanded)}
@@ -480,80 +559,12 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
       );
     };
 
-    const FunctionCallComponent = ({
-      message,
-      index,
-    }: {
-      message: FunctionCallMessage;
-      index: string;
-    }) => {
-      const [isExpanded, setIsExpanded] = useState(false);
-
-      return (
-        <BaseAssistantMessage index={index}>
-          <div className="my-1 flex w-full flex-col gap-2">
-            <button
-              onClick={() => setIsExpanded(!isExpanded)}
-              type="button"
-              className="flex w-full items-center justify-between gap-2"
-            >
-              <div className="flex items-center gap-2">
-                <Wrench size={16} className="text-blue-600 dark:text-blue-400" />
-                <span className="font-medium text-sm dark:text-white">
-                  Used tool {message.name}
-                </span>
-                <span
-                  className={`flex items-center gap-1 rounded-md px-1 py-1 text-xs ${
-                    message.status === 'completed'
-                      ? 'bg-green-100 text-green-800 dark:bg-green-800 dark:text-green-100'
-                      : message.status === 'failed'
-                        ? 'bg-red-100 text-red-800 dark:bg-red-800 dark:text-red-100'
-                        : 'bg-yellow-100 text-yellow-800 dark:bg-yellow-800 dark:text-yellow-100'
-                  }`}
-                >
-                  {message.status === 'completed' && <CheckCircle size={12} />}
-                  {message.status === 'failed' && <XCircle size={12} />}
-                  {message.status === 'pending' && <Clock size={12} />}
-                </span>
-              </div>
-              <motion.div
-                animate={{ rotate: isExpanded ? 90 : 0 }}
-                transition={{ duration: 0.2, ease: 'easeInOut' }}
-              >
-                <ChevronRight size={16} className="text-neutral-600 dark:text-neutral-400" />
-              </motion.div>
-            </button>
-
-            <AnimatePresence>
-              {isExpanded && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: 'auto', opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={{
-                    duration: 0.2,
-                    ease: 'easeInOut',
-                    opacity: { duration: 0.2 },
-                  }}
-                  className="overflow-hidden"
-                >
-                  <pre className="overflow-x-auto rounded-md border bg-neutral-50 p-3 text-neutral-700 text-xs dark:bg-neutral-900 dark:text-neutral-300">
-                    {JSON.stringify(JSON.parse(message.arguments), null, 2)}
-                  </pre>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        </BaseAssistantMessage>
-      );
-    };
-
-    const renderFunctionCall = (message: FunctionCallMessage, index: string) => (
-      <FunctionCallComponent message={message} index={index} />
+    const renderFunctionCall = (message: FunctionCallMessage) => (
+      <FunctionCallComponent message={message} />
     );
 
-    const renderFunctionOutput = (message: FunctionCallOutputMessage, index: string) => (
-      <BaseAssistantMessage index={index}>
+    const renderFunctionOutput = (message: FunctionCallOutputMessage) => (
+      <BaseAssistantMessage>
         <div className="my-1 flex flex-col gap-2">
           <div className="flex items-center gap-2">
             <Wrench size={16} className="text-blue-600 dark:text-blue-400" />
@@ -566,16 +577,16 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
       </BaseAssistantMessage>
     );
 
-    const renderMessage = (message: AgentMessage, index: string) => {
+    const renderMessage = (message: AgentMessage) => {
       switch (message.type) {
         case 'message':
           return message.role === 'user' ||
             message.role === 'system' ||
             message.role === 'developer'
-            ? renderUserMessage(message as UserMessage, index)
-            : renderAssistantMessage(message as AssistantMessage, index);
+            ? renderUserMessage(message as UserMessage)
+            : renderAssistantMessage(message as AssistantMessage);
         case 'reasoning':
-          return renderReasoningMessage(message, index);
+          return renderReasoningMessage(message);
         case 'computer_call':
           // Computer calls are now rendered via ToolCallsGroup, not individually
           return null;
@@ -583,15 +594,15 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
           // Don't render computer_call_output messages independently anymore
           return null;
         case 'function_call':
-          return renderFunctionCall(message, index);
+          return renderFunctionCall(message);
         case 'function_call_output':
-          return renderFunctionOutput(message, index);
+          return renderFunctionOutput(message);
         default:
           return null;
       }
     };
 
-    return <div>{renderMessage(message, `${message.type}-${Math.random()}`)}</div>;
+    return <div>{renderMessage(message)}</div>;
   },
   // Custom comparison function - only re-render if props actually change
   (prevProps, nextProps) => {

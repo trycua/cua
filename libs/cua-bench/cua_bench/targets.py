@@ -174,6 +174,19 @@ def parse_memory_mb(value: Any) -> Optional[int]:
     return mb
 
 
+def parse_cpu(value: Any, name: str) -> Optional[int]:
+    """A vCPU count (``"4"`` or an int); ``name`` is the setting errors blame."""
+    if value is None or value == "":
+        return None
+    try:
+        cpu = int(value)
+    except (TypeError, ValueError):
+        raise TargetError(f"{name} must be an integer (got {value!r})") from None
+    if cpu < 1:
+        raise TargetError(f"{name} must be at least 1")
+    return cpu
+
+
 @dataclass(frozen=True)
 class Target:
     """Where tasks run. Built with :func:`resolve_target`."""
@@ -185,8 +198,8 @@ class Target:
     #: the SDK picks.
     runtime: Optional[str] = None
     image: Optional[str] = None  # overrides every task's image
-    cpu: Optional[int] = None
-    memory_mb: Optional[int] = None
+    cpu: Optional[int] = None  # overrides every task's cpu
+    memory_mb: Optional[int] = None  # overrides every task's memory
     concurrency: int = 4
     #: Where ``on`` came from: ``cli``, ``env``, ``config`` or ``default``.
     on_source: str = "cli"
@@ -369,15 +382,6 @@ def resolve_target(
         if value is not None:
             runtime, runtime_source = value, source
 
-    cpu_n: Optional[int] = None
-    if cpu not in (None, ""):
-        try:
-            cpu_n = int(cpu)
-        except (TypeError, ValueError):
-            raise TargetError(f"--cpu must be an integer (got {cpu!r})") from None
-        if cpu_n < 1:
-            raise TargetError("--cpu must be at least 1")
-
     n = 4 if concurrency in (None, "") else concurrency
     try:
         n = int(n)
@@ -391,7 +395,7 @@ def resolve_target(
         kind=kind,
         runtime=runtime,
         image=image,
-        cpu=cpu_n,
+        cpu=parse_cpu(cpu, "--cpu"),
         memory_mb=parse_memory_mb(memory),
         concurrency=n,
         on_source=on_source,
@@ -427,6 +431,10 @@ class EnvSpec:
     #: More guest ports the task reaches (``setup_config.ports``): exposed
     #: like ``server_port`` (``sb.exposed_ports``), without readiness probing.
     ports: tuple = ()
+    #: vCPUs and memory (MiB) the task asks for (``setup_config.cpu``,
+    #: ``setup_config.memory``). The target's win; None: the engine's default.
+    cpu: Optional[int] = None
+    memory_mb: Optional[int] = None
 
     #: The task declared the retired simulated provider (mapped to native).
     simulated: bool = False
@@ -506,6 +514,12 @@ def _computer_dict(computer: Any) -> dict:
     }
 
 
+def _reject_pool(image: Any) -> None:
+    """``pool:<name>`` named a Cua Cloud pool; Cua Cloud has ended."""
+    if isinstance(image, str) and image.startswith("pool:") and "/" not in image:
+        raise CloudEnded()
+
+
 def _simulated_to_native(
     setup: Mapping[str, Any],
     target: Target,
@@ -523,7 +537,14 @@ def _simulated_to_native(
 
     global _warned_simulated
     env = os.environ if environ is None else environ
-    image = target.image or setup.get("image") or default_image or _bench_ui_image()
+    image = target.image or setup.get("image") or default_image
+    _reject_pool(image)
+    alias = parse_image_alias(image)
+    if alias is not None and alias[0] != "linux":
+        raise TargetError(f"a simulated task needs a Linux desktop with bench-ui, not {image!r}")
+    if not image or (alias is not None and alias[1] is None):
+        # The Linux desktop of these tasks is the one that ships bench-ui.
+        image, alias = _bench_ui_image(), None
     message = SIMULATED_REMOVED.format(image=image)
     if str(env.get("CUA_BENCH_STRICT", "")).strip().lower() in ("1", "true", "yes", "on"):
         raise TargetError(message)
@@ -535,9 +556,13 @@ def _simulated_to_native(
         provider="native",
         os_type="linux",
         kind=kind,
-        image=image,
+        image=None if alias else image,
+        os_version=alias[1] if alias else None,
         width=setup.get("width"),
         height=setup.get("height"),
+        requires=_task_requires(setup),
+        cpu=parse_cpu(setup.get("cpu"), "setup_config.cpu"),
+        memory_mb=parse_memory_mb(setup.get("memory")),
         simulated=True,
         runtime=_engine_for(target, kind),
     )
@@ -561,6 +586,7 @@ def resolve_env_spec(
     alias), ``kind`` (container|vm, a preference), ``kinds`` (the kinds the
     task supports, a requirement: ``["vm"]`` for tasks that need a kernel),
     ``server_port`` (a port the image serves itself, used for readiness),
+    ``cpu`` and ``memory`` (the sandbox's size; ``--cpu`` and ``--memory`` win),
     ``width`` and ``height``.
 
     Kind (``--kind auto`` or no flag): the task's requirement, then its
@@ -608,9 +634,7 @@ def resolve_env_spec(
         raise TargetError(f"unsupported os_type {setup.get('os_type')!r}")
 
     image = target.image or setup.get("image") or default_image or None
-    if isinstance(image, str) and image.startswith("pool:") and "/" not in image:
-        # `pool:<name>` named a Cua Cloud pool; Cua Cloud has ended.
-        raise CloudEnded()
+    _reject_pool(image)
     os_version = None
     alias = parse_image_alias(image)
     if alias is not None:
@@ -644,6 +668,8 @@ def resolve_env_spec(
         kind_source=source,
         requires=_task_requires(setup),
         ports=_task_ports(setup, server_port),
+        cpu=parse_cpu(setup.get("cpu"), "setup_config.cpu"),
+        memory_mb=parse_memory_mb(setup.get("memory")),
         runtime=_engine_for(target, kind),
     )
 

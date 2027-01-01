@@ -154,11 +154,18 @@ fn accept_loop(listener: OwnedFd) {
             if e.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            tracing::warn!(error = %e, "vsock accept failed; the agent stops");
-            return;
+            // Out of file descriptors, for example: the host must be able to
+            // reach this VM again once that passes.
+            tracing::warn!(error = %e, "vsock accept failed; retrying");
+            std::thread::sleep(crate::conn::ACCEPT_RETRY);
+            continue;
         }
         // SAFETY: `fd` is a fresh connected socket nothing else owns.
-        let conn = unsafe { File::from_raw_fd(fd) };
+        let conn = unsafe {
+            // A command the daemon starts must not hold the connection open.
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            File::from_raw_fd(fd)
+        };
         let _ = std::thread::Builder::new()
             .name("vsock-conn".into())
             .spawn(move || handle(conn));
@@ -318,5 +325,30 @@ mod tests {
             .unwrap();
         assert!(reply(&host).starts_with("{\"ok\":false"));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn the_listener_outlives_running_out_of_descriptors() {
+        use crate::test_support;
+        if !test_support::in_own_process(
+            "vsock_agent::tests::the_listener_outlives_running_out_of_descriptors",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || accept_loop(OwnedFd::from(listener)));
+        let mut taken = test_support::take_all_descriptors();
+        taken.pop();
+        let refused = UnixStream::connect(&path);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(taken);
+        drop(refused);
+        let mut host = UnixStream::connect(&path).unwrap();
+        host.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        host.write_all(b"{\"op\":\"ping\"}\n").unwrap();
+        assert_eq!(reply(&host), "{\"ok\":true}\n");
     }
 }

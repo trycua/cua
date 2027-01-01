@@ -1,5 +1,8 @@
 """The relay's plan-limit refusal reads back as a typed `PlanLimitError`."""
 
+import copy
+import pickle
+
 import cua
 
 SENTENCE = "You have 5 of 5 computers in use at once on Pro. Close one or upgrade to Teams."
@@ -38,3 +41,11 @@ def test_remote_hours_on_the_free_plan_without_a_link():
 def test_any_other_error_is_not_a_plan_limit():
     assert cua.CuaError.Http("http 500").plan_limit is None
     assert cua.PlanLimitError.from_error(cua.CuaError.NotFound("x")) is None
+
+
+def test_a_refusal_survives_copy_and_pickle():
+    refusal = cua.CuaError.Http(f"{SENTENCE} Upgrade: https://app.cua.ai/buy/teams").plan_limit
+    for again in (copy.copy(refusal), pickle.loads(pickle.dumps(refusal))):
+        assert isinstance(again, cua.PlanLimitError)
+        assert str(again) == SENTENCE
+        assert vars(again) == vars(refusal)

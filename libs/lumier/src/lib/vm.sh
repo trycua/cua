@@ -3,6 +3,111 @@
 # Initialize global flags
 export PULL_IN_PROGRESS=0
 
+# curl for the Lume API. The server accepts loopback Host names only, and
+# requires its API token: LUME_API_TOKEN, or (for loopback hosts and
+# host.docker.internal) the host's server.token mounted at LUME_API_TOKEN_FILE.
+lume_curl() {
+    local api_host="${LUME_API_HOST:-host.docker.internal}"
+    local api_host_lc
+    api_host_lc="$(printf '%s' "$api_host" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    local token="${LUME_API_TOKEN:-}"
+    local token_file="${LUME_API_TOKEN_FILE:-/run/lume/server.token}"
+    token="${token#"${token%%[![:space:]]*}"}"
+    token="${token%"${token##*[![:space:]]}"}"
+    if [ -z "$token" ] && [ -r "$token_file" ] && [ ! -d "$token_file" ]; then
+        case "$api_host_lc" in
+            localhost|127.0.0.1|::1|"[::1]"|host.docker.internal)
+                token="$(< "$token_file")"
+                token="${token#"${token%%[![:space:]]*}"}"
+                token="${token%"${token##*[![:space:]]}"}"
+                ;;
+        esac
+    fi
+    if [ -z "$token" ]; then
+        echo "Warning: no Lume API token. Mount ~/.lume/server.token at $token_file or set LUME_API_TOKEN." >&2
+        curl -H "Host: localhost:${LUME_API_PORT:-7777}" "$@"
+        return
+    fi
+    case "$token" in
+        *\"*|*\\*|*[[:cntrl:]]*)
+            echo "Error: Lume API token contains unsupported characters." >&2
+            return 1
+            ;;
+    esac
+    # Passed as a config file, so the token is not in the process arguments.
+    curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+      -H "Host: localhost:${LUME_API_PORT:-7777}" "$@"
+}
+
+# A JSON object from key=string and key:=json arguments.
+lume_json() {
+    python3 -c '
+import json, sys
+out = {}
+for arg in sys.argv[1:]:
+    key, _, value = arg.partition("=")
+    raw = key.endswith(":")
+    out[key[:-1] if raw else key] = json.loads(value) if raw else value
+print(json.dumps(out))
+' "$@"
+}
+
+# A string as one URL path segment or query value.
+url_encode() {
+    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
+}
+
+lume_api_url() {
+    printf 'http://%s:%s/lume/%s' "${LUME_API_HOST:-host.docker.internal}" "${LUME_API_PORT:-7777}" "$1"
+}
+
+# Debug output goes to stderr: callers capture stdout. VNC URLs hold a password.
+lume_debug() {
+    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
+        printf '[DEBUG] %s\n' "$*" | sed -E 's|(vnc:[^"]*:)[^"@]*@|\1***@|g' >&2
+    fi
+}
+
+# Send a change to the Lume API: lume_send METHOD PATH [JSON]. A failure is
+# reported with the server's answer.
+lume_send() {
+    local method="$1" path="$2" response
+    local args=(-sS --fail-with-body --connect-timeout 10 -X "$method")
+    if [ "$path" != pull ]; then
+        args+=(--max-time 5000)  # an image pull takes as long as it takes
+    fi
+    if [ $# -gt 2 ]; then
+        args+=(-H "Content-Type: application/json" -d "$3")
+    fi
+    lume_debug "$method /lume/$path ${3:-}"
+    if ! response=$(lume_curl "${args[@]}" "$(lume_api_url "$path")"); then
+        echo "Error: Lume API $method /lume/$path failed: $response" >&2
+        return 1
+    fi
+    lume_debug "$response"
+}
+
+# Split [registry/][organization/]image[:tag] into REGISTRY, ORGANIZATION and
+# IMAGE_NAME. An organization can have several parts. As in Docker, the first
+# part is a registry only if it looks like a host.
+parse_image_reference() {
+    local repository=""
+    IMAGE_NAME="${1##*/}"
+    REGISTRY="ghcr.io"
+    ORGANIZATION="trycua"
+    if [[ "$1" == */* ]]; then
+        repository="${1%/*}"
+    fi
+    case "${repository%%/*}" in
+        *.*|*:*|localhost)
+            REGISTRY="${repository%%/*}"
+            repository="${repository#"$REGISTRY"}"
+            repository="${repository#/}"
+            ;;
+    esac
+    ORGANIZATION="${repository:-$ORGANIZATION}"
+}
+
 start_vm() {
     # Determine storage path for VM
     STORAGE_PATH="$HOST_STORAGE_PATH"
@@ -11,22 +116,20 @@ start_vm() {
     fi
 
     # Check if VM exists and its status using JSON format - quietly
-    VM_INFO=$(lume_get "$VM_NAME" "$STORAGE_PATH" "json" "${LUMIER_DEBUG:-0}")
+    VM_INFO=$(lume_get "$VM_NAME" "$STORAGE_PATH")
+    vm_status=$(extract_json_field "status" "$VM_INFO")
 
     # Check if VM not found error
     if [[ $VM_INFO == *"Virtual machine not found"* ]]; then
-        IMAGE_NAME="${VERSION##*/}"
-        # Parse registry and organization from VERSION
-        REGISTRY=$(echo $VERSION | cut -d'/' -f1)
-        ORGANIZATION=$(echo $VERSION | cut -d'/' -f2)
-        
+        parse_image_reference "$VERSION"
         echo "Pulling VM image $IMAGE_NAME..."
-        lume_pull "$IMAGE_NAME" "$VM_NAME" "$STORAGE_PATH" "$REGISTRY" "$ORGANIZATION"
-    else
-        # Parse the JSON status - check if it contains "status" : "running"
-        if [[ $VM_INFO == *'"status" : "running"'* ]]; then
-            lume_stop "$VM_NAME" "$STORAGE_PATH"
-        fi
+        lume_pull "$IMAGE_NAME" "$VM_NAME" "$STORAGE_PATH" "$REGISTRY" "$ORGANIZATION" || return 1
+    elif [ -z "$vm_status" ]; then
+        echo "Error: could not get VM '$VM_NAME' from the Lume API: ${VM_INFO:-no answer}" >&2
+        return 1
+    elif [ "$vm_status" = "running" ]; then
+        # Settings and shared directories only apply to a VM that starts anew
+        lume_stop "$VM_NAME" "$STORAGE_PATH" || return 1
     fi
 
     # Format memory size for display purposes
@@ -39,26 +142,20 @@ start_vm() {
     if [[ "$LUMIER_DEBUG" == "1" ]]; then
         echo "Updating VM settings: cpu=$CPU_CORES memory=$MEMORY_DISPLAY display=$DISPLAY"
     fi
-    lume_set "$VM_NAME" "$STORAGE_PATH" "$CPU_CORES" "$RAM_SIZE" "$DISPLAY"
+    lume_set "$VM_NAME" "$STORAGE_PATH" "$CPU_CORES" "$RAM_SIZE" "$DISPLAY" || return 1
 
-    # Fetch VM configuration - quietly (don't display to console)
-    CONFIG_JSON=$(lume_get "$VM_NAME" "$STORAGE_PATH" "json" "${LUMIER_DEBUG:-0}")
-    
-    # Setup shared directory args if necessary
-    SHARED_DIR_ARGS=""
+    # Share the host directory if there is one
+    local run_args=(--storage "$STORAGE_PATH")
     if [ -d "/shared" ]; then
         if [ -n "$HOST_SHARED_PATH" ]; then
-            SHARED_DIR_ARGS="--shared-dir=$HOST_SHARED_PATH"
+            run_args+=("--shared-dir=$HOST_SHARED_PATH")
         else
             echo "Warning: /shared volume exists but HOST_SHARED_PATH is not set. Cannot mount volume."
         fi
     fi
 
-    # Run VM with VNC and shared directory using curl
-    lume_run $SHARED_DIR_ARGS --storage "$STORAGE_PATH" "$VM_NAME" &
-    # lume run "$VM_NAME" --storage "$STORAGE_PATH" --no-display
-
-    # sleep 10000000
+    # The API answers once it accepted the request; the VM boots after that
+    lume_run "${run_args[@]}" "$VM_NAME" || return 1
 
     # Wait for VM to be running and VNC URL to be available
     vm_ip=""
@@ -67,8 +164,7 @@ start_vm() {
     attempt=0
     
     while [ $attempt -lt $max_attempts ]; do
-            # Get VM info as JSON using the API function - pass debug flag
-        VM_INFO=$(lume_get "$VM_NAME" "$STORAGE_PATH" "json" "${LUMIER_DEBUG:-0}")
+        VM_INFO=$(lume_get "$VM_NAME" "$STORAGE_PATH")
         
         # Extract status, IP address, and VNC URL using the helper function
         vm_status=$(extract_json_field "status" "$VM_INFO")
@@ -84,11 +180,10 @@ start_vm() {
         attempt=$((attempt + 1))
     done
     
-    if [ -z "$vm_ip" ] || [ -z "$vnc_url" ]; then
+    if [ $attempt -ge $max_attempts ]; then
         echo "Timed out waiting for VM to start or VNC URL to become available."
         lume_stop "$VM_NAME" "$STORAGE_PATH" > /dev/null 2>&1
-        # lume stop "$VM_NAME" --storage "$STORAGE_PATH" > /dev/null 2>&1
-        exit 1
+        return 1
     fi
 
     # Parse VNC URL to extract password and port
@@ -115,100 +210,38 @@ start_vm() {
         echo "Warning: on-logon.sh hook script not found at $on_logon_script"
     else
         # Execute the remote script
-        execute_remote_script "$vm_ip" "$HOST_USER" "$HOST_PASSWORD" "$on_logon_script" "$VNC_PASSWORD" "$HOST_SHARED_PATH"
+        # The VM is up either way, so a failed hook does not stop it.
+        execute_remote_script "$vm_ip" "$HOST_USER" "$HOST_PASSWORD" "$on_logon_script" "$VNC_PASSWORD" "$HOST_SHARED_PATH" ||
+            echo "Warning: the on-logon hook did not run to completion." >&2
     fi
 }
 
-# Get VM information using curl
+# Print the VM's JSON (or the API's error) from the storage location
 lume_get() {
-    local vm_name="$1"
-    local storage="$2"
-    local format="${3:-json}"
-    local debug="${4:-false}"
-    
-    local api_host="${LUME_API_HOST:-host.docker.internal}"
-    local api_port="${LUME_API_PORT:-7777}"
-    
-    # URL encode the storage path for the query parameter
-    # Replace special characters with their URL encoded equivalents
-    local encoded_storage=$(echo "$storage" | sed 's/\//%2F/g' | sed 's/ /%20/g' | sed 's/:/%3A/g')
-    
-    # Construct API URL with encoded storage parameter
-    local api_url="http://${api_host}:${api_port}/lume/vms/${vm_name}?storage=${encoded_storage}"
-    
-    # Construct the full curl command
-    local curl_cmd="curl --connect-timeout 6000 --max-time 5000 -s '$api_url'"
-    
-    # Print debug info
-    if [[ "$debug" == "true" || "$LUMIER_DEBUG" == "1" ]]; then
-        echo "[DEBUG] Calling API: $api_url"
-        echo "[DEBUG] Full curl command: $curl_cmd"
-    fi
-    
-    # Log curl commands only when in debug mode
-    if [[ "$debug" == "true" || "$LUMIER_DEBUG" == "1" ]]; then
-        echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] DEBUG: Executing curl request: $api_url" >&2
-    fi
-    
-    # Make the API call
-    local response=$(curl --connect-timeout 6000 \
-      --max-time 5000 \
-      -s \
-      "$api_url")
-    
-    # Print the response if debugging is enabled
-    if [[ "$debug" == "true" || "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "[DEBUG] API Response:"
-        echo "$response" | jq '.' 2>/dev/null || echo "$response"
-    fi
-    
-    # Output the response so callers can capture it
+    local path response
+    path="vms/$(url_encode "$1")?storage=$(url_encode "$2")"
+    lume_debug "GET /lume/$path"
+    response=$(lume_curl --connect-timeout 10 --max-time 60 -s "$(lume_api_url "$path")")
+    lume_debug "$response"
     echo "$response"
 }
 
-# Set VM properties using curl
+# Set VM properties
 lume_set() {
     local vm_name="$1"
     local storage="$2"
     local cpu="${3:-4}"
     local memory="${4:-8192}"
     local display="${5:-1024x768}"
-    
-    local api_host="${LUME_API_HOST:-host.docker.internal}"
-    local api_port="${LUME_API_PORT:-7777}"
-    
-    # Handle memory format for the API
-    if [[ "$memory" == *"GB"* ]]; then
-        # Already in GB format, keep as is
-        :  # No-op
-    elif [[ "$memory" =~ ^[0-9]+$ ]]; then
-        # If memory is a simple number, assume MB and convert to GB
+
+    if [[ "$memory" =~ ^[0-9]+$ ]]; then
+        # A plain number is in MB
         memory="$(awk "BEGIN { printf \"%.1f\", $memory/1024 }")GB"
     fi
-    
-    # Only show memory formatting debug in debug mode
-    if [[ "$LUMIER_DEBUG" == "1" ]]; then
-        echo "[DEBUG] Formatted memory value: $memory"
-    fi
-    
-    # Store response to conditionally show based on debug mode
-    local response=$(curl --connect-timeout 6000 \
-      --max-time 5000 \
-      -s \
-      -X PATCH \
-      -H "Content-Type: application/json" \
-      -d "{
-        \"cpu\": $cpu,
-        \"memory\": \"$memory\",
-        \"display\": \"$display\",
-        \"storage\": \"$storage\"
-      }" \
-      "http://${api_host}:${api_port}/lume/vms/${vm_name}")
-      
-    # Only show response in debug mode
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        echo "$response"
-    fi
+
+    local body
+    body=$(lume_json "cpu:=$cpu" "memory=$memory" "display=$display" "storage=$storage") || return 1
+    lume_send PATCH "vms/$(url_encode "$vm_name")" "$body"
 }
 
 stop_vm() {
@@ -221,7 +254,7 @@ stop_vm() {
         echo "STORAGE_PATH: $STORAGE_PATH"
     fi
     
-    VM_INFO=$(lume_get "$VM_NAME" "$STORAGE_PATH" "json" "${LUMIER_DEBUG:-0}")
+    VM_INFO=$(lume_get "$VM_NAME" "$STORAGE_PATH")
     vm_status=$(extract_json_field "status" "$VM_INFO")
 
     if [ "$vm_status" == "running" ]; then
@@ -240,135 +273,48 @@ stop_vm() {
     fi
 }
 
-is_vm_running() {
-    # Check VM status using the API function
-    local vm_info
-    vm_info=$(lume_get "$VM_NAME" "$HOST_STORAGE_PATH")
-    if [[ $vm_info == *'"status" : "running"'* ]]; then
-        return 0 # Running
-    else
-        return 1 # Not running or doesn't exist
-    fi
-    # lume ls | grep -q "$VM_NAME" # Old CLI check
-}
-
-# Stop VM with storage location specified using curl
+# Stop a VM in a storage location
 lume_stop() {
-    local vm_name="$1"
-    local storage="$2"
-    
-    local api_host="${LUME_API_HOST:-host.docker.internal}"
-    local api_port="${LUME_API_PORT:-7777}"
-    
-    # Only log in debug mode
-    if [[ "$LUMIER_DEBUG" == "1" ]]; then
-        echo "Stopping VM $vm_name..."
-    fi
-    
-    # Execute command and capture response
-    local response
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        # Show output in debug mode
-        response=$(curl --connect-timeout 6000 \
-          --max-time 5000 \
-          -X POST \
-          -H "Content-Type: application/json" \
-          -d '{"storage":"'$storage'"}' \
-          "http://${api_host}:${api_port}/lume/vms/${vm_name}/stop")
-        echo "$response"
-    else
-        # Run silently in normal mode
-        response=$(curl --connect-timeout 6000 \
-          --max-time 5000 \
-          -s \
-          -X POST \
-          -H "Content-Type: application/json" \
-          -d '{"storage":"'$storage'"}' \
-          "http://${api_host}:${api_port}/lume/vms/${vm_name}/stop")
-    fi
+    lume_send POST "vms/$(url_encode "$1")/stop" "$(lume_json "storage=$2")"
 }
 
-# Pull a VM image using curl
+# Pull a VM image
 lume_pull() {
     local image="$1"      # Image name with tag
     local vm_name="$2"    # Name for the new VM
     local storage="$3"    # Storage location
     local registry="${4:-ghcr.io}"  # Registry, default is ghcr.io
     local organization="${5:-trycua}" # Organization, default is trycua
-    
-    local api_host="${LUME_API_HOST:-host.docker.internal}"
-    local api_port="${LUME_API_PORT:-7777}"
-    
+
     # Mark that pull is in progress for interrupt handling
     export PULL_IN_PROGRESS=1
-    
-    # Only log full details in debug mode
-    if [[ "$LUMIER_DEBUG" == "1" ]]; then
-        echo "Pulling image $image from $registry/$organization..."
-    else
-        echo "Pulling image $image..."
-    fi
-    
-    # Inform users how to check pull progress
+
+    echo "Pulling image $image from $registry/$organization..."
     echo "You can check the pull progress using: lume logs -f"
-    
-    # Pull image via API and capture response
-    local response
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        # Show full response in debug mode - no timeout limits
-        response=$(curl \
-          -X POST \
-          -H "Content-Type: application/json" \
-          -d "{
-            \"image\": \"$image\",
-            \"name\": \"$vm_name\",
-            \"registry\": \"$registry\",
-            \"organization\": \"$organization\",
-            \"storage\": \"$storage\"
-          }" \
-          "http://${api_host}:${api_port}/lume/pull")
-        echo "$response"
-    else
-        # Run silently in normal mode - no timeout limits
-        response=$(curl \
-          -s \
-          -X POST \
-          -H "Content-Type: application/json" \
-          -d "{
-            \"image\": \"$image\",
-            \"name\": \"$vm_name\",
-            \"registry\": \"$registry\",
-            \"organization\": \"$organization\",
-            \"storage\": \"$storage\"
-          }" \
-          "http://${api_host}:${api_port}/lume/pull")
-    fi
-    
-    # Unset pull in progress flag
+
+    # A pull can take an hour, and `docker stop` must not wait for it.
+    local status=0
+    interruptible lume_send POST pull "$(lume_json "image=$image" "name=$vm_name" "registry=$registry" \
+        "organization=$organization" "storage=$storage")" || status=1
+
     export PULL_IN_PROGRESS=0
+    return "$status"
 }
 
-
-# Run VM with VNC client started and shared directory using curl
+# Run a VM without a display, with an optional shared directory
 lume_run() {
     # Parse args
-    local shared_dir=""
-    local storage=""
+    local fields=("noDisplay:=true" "recoveryMode:=false")
     local vm_name="lume_vm"
-    local no_display=true
     while [[ $# -gt 0 ]]; do
         case $1 in
             --shared-dir=*)
-                shared_dir="${1#*=}"
+                fields+=("sharedDirectories:=[$(lume_json "hostPath=${1#*=}" "readOnly:=false")]")
                 shift
                 ;;
             --storage)
-                storage="$2"
+                fields+=("storage=$2")
                 shift 2
-                ;;
-            --no-display)
-                no_display=true
-                shift
                 ;;
             *)
                 # Assume last arg is VM name if not an option
@@ -377,89 +323,11 @@ lume_run() {
                 ;;
         esac
     done
-    
-    local api_host="${LUME_API_HOST:-host.docker.internal}"
-    local api_port="${LUME_API_PORT:-7777}"
 
-    # Only log in debug mode
-    if [[ "$LUMIER_DEBUG" == "1" ]]; then
-        echo "Running VM $vm_name..."
-    fi
-    
-    # Build the JSON body dynamically based on what's provided
-    local json_body="{\"noDisplay\": true"
-    
-    # Only include shared directories if shared_dir is provided
-    if [[ -n "$shared_dir" ]]; then
-        json_body+=", \"sharedDirectories\": [{\"hostPath\": \"$shared_dir\", \"readOnly\": false}]"
-    fi
-    
-    # Only include storage if it's provided
-    if [[ -n "$storage" ]]; then
-        json_body+=", \"storage\": \"$storage\""
-    fi
-    
-    # Add recovery mode (always false)
-    json_body+=", \"recoveryMode\": false}"
-
-    # Execute the command and store the response
-    local response
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        # Show response in debug mode
-        response=$(curl --connect-timeout 6000 \
-          --max-time 5000 \
-          -X POST \
-          -H 'Content-Type: application/json' \
-          -d "$json_body" \
-          http://${api_host}:${api_port}/lume/vms/$vm_name/run)
-        echo "$response"
-    else
-        # Run silently in normal mode
-        response=$(curl --connect-timeout 6000 \
-          --max-time 5000 \
-          -s \
-          -X POST \
-          -H 'Content-Type: application/json' \
-          -d "$json_body" \
-          http://${api_host}:${api_port}/lume/vms/$vm_name/run)
-    fi
+    lume_send POST "vms/$(url_encode "$vm_name")/run" "$(lume_json "${fields[@]}")"
 }
 
-# Delete a VM using curl
+# Delete a VM from a storage location
 lume_delete() {
-    local vm_name="$1"
-    local storage="$2"
-    
-    local api_host="${LUME_API_HOST:-host.docker.internal}"
-    local api_port="${LUME_API_PORT:-7777}"
-    
-    # URL encode the storage path for the query parameter
-    # Replace special characters with their URL encoded equivalents
-    local encoded_storage=$(echo "$storage" | sed 's/\//%2F/g' | sed 's/ /%20/g' | sed 's/:/%3A/g')
-    
-    # Construct API URL with encoded storage parameter
-    local api_url="http://${api_host}:${api_port}/lume/vms/${vm_name}?storage=${encoded_storage}"
-    
-    # Only log in debug mode
-    if [[ "$LUMIER_DEBUG" == "1" ]]; then
-        echo "Deleting VM $vm_name from storage $storage..."
-    fi
-    
-    # Execute command and capture response
-    local response
-    if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
-        # Show output in debug mode
-        response=$(curl --connect-timeout 6000 \
-          --max-time 5000 \
-          -X DELETE \
-          "$api_url")
-        echo "$response"
-    else
-        # Run silently in normal mode
-        response=$(curl --connect-timeout 6000 \
-          --max-time 5000 \
-          -s \
-          -X DELETE \
-          "$api_url")
-    fi
+    lume_send DELETE "vms/$(url_encode "$1")?storage=$(url_encode "$2")"
 }

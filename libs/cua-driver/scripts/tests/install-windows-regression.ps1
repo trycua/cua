@@ -161,6 +161,12 @@ fn main() {
     $beforeAction = (Get-ScheduledTask -TaskName $taskName -ErrorAction Stop).Actions | Select-Object -First 1
     Assert-True ($beforeAction.Arguments -like "*$taskVisibleExe*") `
         "Scheduled Task action did not retain the visible junction path: $($beforeAction.Arguments)"
+    # A powershell.exe wrapper flashes its own console window at logon
+    # (#3983); the task runs the daemon under a headless conhost instead.
+    Assert-True ($beforeAction.Execute -like '*\System32\conhost.exe') `
+        "Scheduled Task action does not run conhost.exe: $($beforeAction.Execute)"
+    Assert-True ($beforeAction.Arguments -like '--headless *') `
+        "Scheduled Task action does not start conhost headless: $($beforeAction.Arguments)"
 
     [System.IO.Directory]::Delete($taskCurrent, $false)
     New-Item -ItemType Junction -Path $taskCurrent -Target $taskReleaseV2 | Out-Null

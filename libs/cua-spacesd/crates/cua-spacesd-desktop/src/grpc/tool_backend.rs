@@ -50,15 +50,19 @@ pub struct NativeWindow {
 /// The window catalog shared with the media providers.
 pub trait NativeCatalog: Send + Sync + 'static {
     fn windows(&self) -> Result<Vec<NativeWindow>, ProviderError>;
+
+    fn focused_window_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// [`DriverTools`] over the in-process cua-driver registry.
-pub struct RegistryTools(pub Arc<cua_driver_core::tool::ToolRegistry>);
+pub struct RegistryTools(pub Arc<cua_driver_core::wire::Wire>);
 
 impl DriverTools for RegistryTools {
     fn invoke(&self, name: &str, mut arguments: Value) -> Result<Value, String> {
         if let Value::Object(map) = &mut arguments {
-            map.entry("_session_id")
+            map.entry("session")
                 .or_insert_with(|| crate::CUA_PROVIDER_SESSION_ID.into());
         }
         let registry = self.0.clone();
@@ -121,6 +125,14 @@ where
 pub struct BundleCatalog(pub Arc<crate::CuaProviderBundle>);
 
 impl NativeCatalog for BundleCatalog {
+    #[cfg(target_os = "macos")]
+    fn focused_window_id(&self) -> Option<u64> {
+        // Background apps also retain an AXFocusedWindow.
+        let pid = platform_macos::apps::frontmost_pid()?;
+        let window = platform_macos::ax::bindings::focused_window_id_of_pid(pid)?;
+        Some(u64::from(window.root))
+    }
+
     fn windows(&self) -> Result<Vec<NativeWindow>, ProviderError> {
         use cua_spacesd_provider_api::{TargetProvider as _, TargetQuery};
         let targets = self.0.targets.enumerate(&TargetQuery {
@@ -150,7 +162,7 @@ pub struct ToolBackend {
     tools: Arc<dyn DriverTools>,
     catalog: Arc<dyn NativeCatalog>,
     media: MediaProviders,
-    registry: Option<Arc<cua_driver_core::tool::ToolRegistry>>,
+    driver: Option<Arc<cua_driver_core::wire::Wire>>,
     platform: &'static str,
     /// Per window: the current snapshot generation and the driver's
     /// `element_token` per element (the only element target it accepts).
@@ -187,7 +199,10 @@ pub trait WindowManager: Send + Sync {
 pub trait TextClipboard: Send + Sync {
     /// The current text, or None when the clipboard holds no text.
     fn get_text(&self) -> Result<Option<String>, String>;
-    fn set_text(&self, text: &str) -> Result<(), String>;
+    /// Replaces the clipboard text and returns the canonical value that
+    /// [`Self::get_text`] will read back (for example `None` when empty text
+    /// clears the selection).
+    fn set_text(&self, text: &str) -> Result<Option<String>, String>;
 }
 
 fn unsupported(message: impl Into<String>) -> ProviderError {
@@ -207,16 +222,23 @@ fn number(value: &Value, key: &str) -> f64 {
 }
 
 /// BGRA sink that keeps the first frame.
-struct FirstFrame(Mutex<Option<mpsc::SyncSender<OwnedFrame>>>);
+struct FirstFrame(Mutex<Option<mpsc::SyncSender<Result<OwnedFrame, ProviderError>>>>);
 
 impl CaptureSink for FirstFrame {
     fn on_event(&self, event: CaptureEvent) {
-        if let CaptureEvent::Frame(frame) = event {
-            if frame.format == PixelFormat::Bgra8 {
-                if let Some(sender) = self.0.lock().unwrap().take() {
-                    let _ = sender.try_send(frame);
-                }
+        let answer = match event {
+            CaptureEvent::Frame(frame) if frame.format == PixelFormat::Bgra8 => Ok(frame),
+            // The compositor is not drawing the window, so no frame is coming.
+            CaptureEvent::Suspended(reason) if reason == "window_unavailable" => {
+                Err(ProviderError::new(
+                    ProviderErrorCode::TargetUnavailable,
+                    "the window is not on screen (it may be on another workspace)",
+                ))
             }
+            _ => return,
+        };
+        if let Some(sender) = self.0.lock().unwrap().take() {
+            let _ = sender.try_send(answer);
         }
     }
 }
@@ -249,14 +271,14 @@ impl ToolBackend {
         tools: Arc<dyn DriverTools>,
         catalog: Arc<dyn NativeCatalog>,
         media: MediaProviders,
-        registry: Option<Arc<cua_driver_core::tool::ToolRegistry>>,
+        driver: Option<Arc<cua_driver_core::wire::Wire>>,
         platform: &'static str,
     ) -> Self {
         Self {
             tools,
             catalog,
             media,
-            registry,
+            driver,
             platform,
             a11y_generation: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
@@ -265,13 +287,14 @@ impl ToolBackend {
         }
     }
 
-    /// The native id of the focused window: the window manager's answer, or
-    /// on Windows the foreground HWND (the driver's `window_id` is the HWND,
-    /// and its `list_windows` reports no focus). None when neither knows,
-    /// and the driver's per-window `focused` fact is used instead.
+    /// Prefer native keyboard focus when available. Otherwise use the
+    /// driver's per-window `focused` fact.
     fn foreground_window_id(&self) -> Option<u64> {
         if let Some(wm) = &self.window_manager {
             return wm.focused_window_id();
+        }
+        if self.platform == "macOS" {
+            return self.catalog.focused_window_id();
         }
         #[cfg(target_os = "windows")]
         if self.platform == "Windows" {
@@ -311,12 +334,12 @@ impl ToolBackend {
             inputs: bundle.inputs.clone(),
             audio,
         };
-        let registry = bundle.registry.clone();
+        let driver = bundle.driver.clone();
         Self::new(
-            Arc::new(RegistryTools(registry.clone())),
+            Arc::new(RegistryTools(driver.clone())),
             Arc::new(BundleCatalog(Arc::new(bundle))),
             media,
-            Some(registry),
+            Some(driver),
             platform,
         )
     }
@@ -407,7 +430,7 @@ impl ToolBackend {
         lease.stop();
         frame.map_err(|_| {
             ProviderError::new(ProviderErrorCode::DeliveryFailed, "no frame within 15 s")
-        })
+        })?
     }
 }
 
@@ -602,7 +625,7 @@ impl DesktopBackend for ToolBackend {
                 arguments.insert("scope".into(), "desktop".into());
                 arguments.insert("x".into(), (point.0 * scale).into());
                 arguments.insert("y".into(), (point.1 * scale).into());
-                "move_cursor"
+                "hover"
             }
             PointerAction::Drag { path, button, modifiers } => {
                 let end = *path.last().ok_or_else(|| unsupported("a drag needs at least one further point"))?;
@@ -707,8 +730,10 @@ impl DesktopBackend for ToolBackend {
                 ("press_key", (*repeat).clamp(1, 100))
             }
             KeyAction::Hotkey { keys } => {
-                arguments.insert("keys".into(), json!(keys));
-                ("hotkey", 1)
+                let (key, modifiers) = keys.split_last().ok_or_else(|| unsupported("a shortcut needs a key"))?;
+                arguments.insert("key".into(), key.as_str().into());
+                arguments.insert("modifiers".into(), json!(modifiers));
+                ("press_key", 1)
             }
             KeyAction::Down { .. } | KeyAction::Up { .. } => {
                 return Err(unsupported(format!(
@@ -727,7 +752,7 @@ impl DesktopBackend for ToolBackend {
     }
 
     fn cursor_position(&self) -> Result<(f64, f64), ProviderError> {
-        let position = self.invoke("get_cursor_position", json!({}))?;
+        let position = self.invoke("get_desktop_state", json!({"metadata_only":"pointer"}))?;
         let scale = self.scale_at((0.0, 0.0));
         Ok((
             number(&position, "x") / scale,
@@ -748,7 +773,7 @@ impl DesktopBackend for ToolBackend {
         })
     }
 
-    fn clipboard_set(&self, data: ClipboardData) -> Result<(), ProviderError> {
+    fn clipboard_set(&self, data: ClipboardData) -> Result<ClipboardData, ProviderError> {
         let Some(clipboard) = &self.clipboard else {
             return Err(unsupported(format!(
                 "the {} backend does not expose the clipboard yet",
@@ -761,9 +786,13 @@ impl DesktopBackend for ToolBackend {
                 self.platform
             )));
         }
-        clipboard
+        let text = clipboard
             .set_text(data.text.as_deref().unwrap_or_default())
-            .map_err(failed)
+            .map_err(failed)?;
+        Ok(ClipboardData {
+            text,
+            ..ClipboardData::default()
+        })
     }
 
     fn window_action(
@@ -899,10 +928,18 @@ impl DesktopBackend for ToolBackend {
                 ))
             })
             .collect();
-        self.a11y_generation
-            .lock()
-            .unwrap()
-            .insert((native.pid, native.window_id), (generation, tokens));
+        {
+            let mut generations = self.a11y_generation.lock().unwrap();
+            generations.insert((native.pid, native.window_id), (generation, tokens));
+            // Clients can act on the newest snapshots only.
+            if generations.len() > super::A11Y_HISTORY {
+                let oldest = generations
+                    .iter()
+                    .min_by_key(|(_, (generation, _))| *generation)
+                    .map(|(window, _)| *window);
+                oldest.and_then(|window| generations.remove(&window));
+            }
+        }
         let nodes: Vec<A11yNode> = elements
             .iter()
             .enumerate()
@@ -1022,8 +1059,8 @@ impl DesktopBackend for ToolBackend {
         self.media.clone()
     }
 
-    fn tool_registry(&self) -> Option<Arc<cua_driver_core::tool::ToolRegistry>> {
-        self.registry.clone()
+    fn driver(&self) -> Option<Arc<cua_driver_core::wire::Wire>> {
+        self.driver.clone()
     }
 
     fn features(&self) -> Vec<FeatureStatus> {
@@ -1148,7 +1185,7 @@ mod registry_tools_tests {
     use std::sync::Arc;
 
     fn tools() -> RegistryTools {
-        RegistryTools(Arc::new(cua_driver_core::tool::ToolRegistry::new()))
+        RegistryTools(Arc::new(cua_driver_core::wire::Wire::new()))
     }
 
     // The gRPC services (window streams, SetWindowBounds, GetTree) call the
@@ -1176,56 +1213,49 @@ mod registry_tools_tests {
             .is_err());
     }
 
-    /// Records the arguments the driver's dispatch hands the tool.
-    struct Probe(Arc<std::sync::Mutex<Option<serde_json::Value>>>);
-
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for Probe {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            static DEF: std::sync::OnceLock<cua_driver_core::tool::ToolDef> =
-                std::sync::OnceLock::new();
-            DEF.get_or_init(|| cua_driver_core::tool::ToolDef {
-                name: "click".into(),
-                description: "probe".into(),
-                input_schema: serde_json::json!({ "type": "object" }),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: false,
-            })
-        }
-
-        async fn invoke(&self, args: serde_json::Value) -> cua_driver_core::protocol::ToolResult {
-            self.0.lock().unwrap().replace(args);
-            cua_driver_core::protocol::ToolResult::text("ok")
-        }
-    }
-
     // Window pointer input carries pixels this backend computed from window
     // bounds, with no driver screenshot read; the driver must take them as
     // native window pixels instead of refusing for a missing screenshot.
     #[test]
     fn window_pixels_reach_the_driver_as_native_pixels() {
         let received = Arc::new(std::sync::Mutex::new(None));
-        let mut registry = cua_driver_core::tool::ToolRegistry::new();
-        registry.register(Box::new(Probe(received.clone())));
+        let mut registry = cua_driver_core::wire::Wire::new();
+        let seen = received.clone();
+        registry.register_call_handler(
+            cua_driver_core::wire::Operation::Click
+                .definition(cua_driver_contract::Platform::Linux),
+            move |call, _, _| {
+                seen.lock().unwrap().replace(call.pixels);
+                async { cua_driver_core::protocol::ToolResult::text("ok") }
+            },
+        );
         RegistryTools(Arc::new(registry))
             .invoke(
                 "click",
                 serde_json::json!({ "pid": 7, "window_id": 11, "x": 20.0, "y": 30.0 }),
             )
             .unwrap();
-        let received = received.lock().unwrap().clone().expect("click ran");
-        assert_eq!(
-            received[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG],
-            serde_json::json!(true)
-        );
+        let received = (*received.lock().unwrap()).expect("click ran");
+        assert_eq!(received, cua_driver_core::command::Pixels::Native);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A screenshot of a window that is not drawn fails at once, not after
+    /// waiting for a frame that never comes. Other suspensions may pass.
+    #[test]
+    fn a_grab_of_a_window_that_is_not_drawn_fails_at_once() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let sink = FirstFrame(Mutex::new(Some(sender)));
+        sink.on_event(CaptureEvent::Suspended("capture_failed".into()));
+        assert!(receiver.try_recv().is_err());
+        sink.on_event(CaptureEvent::Suspended("window_unavailable".into()));
+        let error = receiver.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ProviderErrorCode::TargetUnavailable);
+    }
 
     /// Records tool calls and answers from canned results.
     #[derive(Default)]
@@ -1250,7 +1280,9 @@ mod tests {
                     { "element_index": 1, "element_token": "s1:1", "role": "AXTextField", "label": "Name", "value": "abc", "depth": 1, "parent_index": 0 },
                     { "role": "AXStaticText", "label": "Observed only", "depth": 1 }
                 ]}),
-                "get_cursor_position" => json!({ "x": 200, "y": 100 }),
+                "get_desktop_state" if arguments["metadata_only"] == "pointer" => {
+                    json!({ "x": 200, "y": 100 })
+                }
                 _ => json!({ "summary": format!("{name} ok") }),
             })
         }
@@ -1263,6 +1295,10 @@ mod tests {
     struct FakeCatalog;
 
     impl NativeCatalog for FakeCatalog {
+        fn focused_window_id(&self) -> Option<u64> {
+            Some(11)
+        }
+
         fn windows(&self) -> Result<Vec<NativeWindow>, ProviderError> {
             Ok([(11u64, "w11"), (12, "w12")]
                 .into_iter()
@@ -1293,6 +1329,40 @@ mod tests {
 
     fn last_call(tools: &FakeTools) -> (String, Value) {
         tools.calls.lock().unwrap().last().cloned().unwrap()
+    }
+
+    #[tokio::test]
+    async fn macos_accessibility_uses_native_focus_when_list_windows_omits_it() {
+        use super::super::{accessibility::Accessibility, DesktopServiceProvider};
+        use cua_proto::env::v1::{
+            accessibility_service_server::AccessibilityService, FindRequest, GetTreeRequest,
+        };
+        use cua_spacesd_server::{ServerConfig, ServerContext};
+        use tonic::Request;
+
+        let (mut backend, tools) = backend();
+        backend.platform = "macOS";
+        let windows = backend.windows().unwrap();
+        assert!(windows[0].focused);
+        assert!(!windows[1].focused);
+
+        let ctx = ServerContext::new(ServerConfig::default(), None);
+        let provider = DesktopServiceProvider::new(Arc::new(backend), ctx);
+        let service = Accessibility(provider.state);
+        let tree = service
+            .get_tree(Request::new(GetTreeRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(tree.window.unwrap().id, "w11");
+
+        let found = service
+            .find(Request::new(FindRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(found.nodes, tree.nodes);
+        assert_eq!(last_call(&tools).1["window_id"], json!(11));
     }
 
     #[test]
@@ -1365,6 +1435,22 @@ mod tests {
             (arguments["from_x"].clone(), arguments["to_y"].clone()),
             (json!(20.0), json!(80.0))
         );
+
+        backend
+            .pointer(
+                None,
+                DeliveryRequest::Auto,
+                (20.0, 30.0),
+                &PointerAction::Move,
+            )
+            .unwrap();
+        let (name, arguments) = last_call(&tools);
+        assert_eq!(name, "hover");
+        assert!(arguments.get("button").is_none());
+        assert!(arguments.get("count").is_none());
+        assert_eq!(arguments["scope"], "desktop");
+        assert_eq!(arguments["x"], 40.0);
+        assert_eq!(backend.cursor_position().unwrap(), (100.0, 50.0));
 
         let error = backend
             .pointer(
@@ -1454,7 +1540,9 @@ mod tests {
             )
             .unwrap();
         let (name, arguments) = last_call(&tools);
-        assert_eq!(name, "hotkey");
+        assert_eq!(name, "press_key");
+        assert_eq!(arguments["key"], "w");
+        assert_eq!(arguments["modifiers"], json!(["cmd"]));
         assert_eq!(arguments["scope"], json!("desktop"));
         assert!(arguments.get("pid").is_none(), "{arguments}");
     }

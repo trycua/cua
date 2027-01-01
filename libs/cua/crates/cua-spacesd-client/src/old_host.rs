@@ -47,7 +47,8 @@ pub fn message(host: &str, old: Option<&OldHost>, what: &str) -> String {
         Some(o) if !o.version.is_empty() => {
             format!(
                 "{host} runs an older Cua (cua-spacesd {} / revision {})",
-                o.version, o.revision
+                crate::error::printable(&o.version),
+                o.revision
             )
         }
         Some(o) => format!("{host} runs an older Cua (revision {})", o.revision),
@@ -103,6 +104,11 @@ mod tests {
              checkpoints of Spaces there need Cua 0.8 or newer on that machine. Update it with \
              `curl -fsSL https://cua.ai/install.sh | sh` there."
         );
+        let evil = OldHost {
+            version: "0.6\u{1b}[2J".into(),
+            revision: 8,
+        };
+        assert!(!message("h", Some(&evil), "x").contains('\u{1b}'));
         assert!(message("h", None, "x").starts_with("h runs an older Cua; x there"));
     }
 

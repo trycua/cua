@@ -13,7 +13,8 @@
 # sidecar), Sparkle.framework (the updater, from the pinned SwiftPM
 # artifact, with its XPC services) in Contents/Frameworks and the
 # third-party notices (THIRD_PARTY_NOTICES.md in Resources), the host
-# service (the pinned cua-spacesd from scripts/fetch-spacesd.sh, or
+# service (the pinned cua-spacesd from scripts/fetch-spacesd.sh, which checks
+# its Developer ID signature and version, or
 # $CUA_SPACESD_BIN, in Contents/Helpers; the app's own executable runs it as
 # its login item, whose SMAppService plist is in
 # Contents/Library/LaunchAgents), then signs it ad hoc as
@@ -238,10 +239,8 @@ chmod 0755 "$app/Contents/Helpers/cua-spacesd"
 # build-release.sh signs it with the release identity.
 # shellcheck disable=SC2086 # one word per architecture
 driver_dir="$("$here/scripts/fetch-cua-driver.sh" ${archs:-$(uname -m)})"
-for f in cua-driver cua-cursor-theme; do
-  cp "$driver_dir/$f" "$app/Contents/Helpers/$f"
-  chmod 0755 "$app/Contents/Helpers/$f"
-done
+cp "$driver_dir/cua-driver" "$app/Contents/Helpers/cua-driver"
+chmod 0755 "$app/Contents/Helpers/cua-driver"
 helper_plist="$app/Contents/Library/LaunchAgents/$helper_label.plist"
 cp "$here/Support/Helper/com.trycua.spaces.helper.plist" "$helper_plist"
 if [ "$channel" = local ]; then
@@ -346,7 +345,7 @@ fi
 if [ -n "$archs" ]; then
   for f in "$app/Contents/MacOS/CuaSpacesMac" "$app/Contents/Frameworks/libcua_sdk.dylib" "$app/Contents/MacOS/cua" \
     "$app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" "$app/Contents/Helpers/cua-spacesd" \
-    "$app/Contents/Helpers/cua-driver" "$app/Contents/Helpers/cua-cursor-theme"; do
+    "$app/Contents/Helpers/cua-driver"; do
     [ -e "$f" ] || continue
     for arch in $archs; do
       lipo "$f" -verify_arch "$arch" || { echo "$f has no $arch slice ($(lipo -archs "$f"))" >&2; exit 1; }

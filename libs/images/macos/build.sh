@@ -215,14 +215,17 @@ python3 "$REPO/libs/images/common/tools/cua-image-manifest" generate \
 # sanitize-guest.sh removes the guest copy before the push.
 (umask 077; openssl rand -hex 32 >"$SETUP/env-token")
 
+# shellcheck source=lume-run.sh
+. "$HERE/lume-run.sh"
+CREATED=0
 cleanup() {
     rm -f "$SETUP/env-token"
     rm -rf "$SETUP/cache"
+    # A VM this run did not create (--name of an existing one) is not ours to
+    # stop or delete.
+    [ "$CREATED" = 1 ] || return 0
     lume stop "$VM" >/dev/null 2>&1 || true
-    # If `lume serve` went away, `lume stop` cannot reach the VM: end the
-    # detached `lume run` this script started (matched by its unique VM name).
-    local pid
-    for pid in $(pgrep -f "lume run $VM --display none" || true); do kill "$pid" 2>/dev/null || true; done
+    end_lume_run
     [ "$KEEP" = 1 ] || lume delete "$VM" --force >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -240,11 +243,12 @@ else
     ref="${BASE_IMAGE#ghcr.io/}"
     lume pull "${ref#*/}" "$VM" --registry ghcr.io --organization "${ref%%/*}"
 fi
+CREATED=1
 base_memory="$(lume get "$VM" --format json | python3 -c 'import json,sys;d=json.load(sys.stdin);d=d[0] if isinstance(d,list) else d;print(d["memorySize"])')"
 lume set "$VM" --memory "$MEMORY"
 
 boot() {
-    lume run "$VM" --display none --detach --shared-dir "$SETUP:ro" --log-file "$OUT/vm.log" >/dev/null
+    start_lume_run "$VM" --display none --shared-dir "$SETUP:ro" --log-file "$OUT/vm.log"
     local up=0
     for _ in $(seq 1 60); do guest 'echo up' 2>/dev/null | grep -q up && { up=1; break; }; sleep 5; done
     [ "$up" = 1 ] || { echo "$VM never answered over ssh" >&2; return 1; }

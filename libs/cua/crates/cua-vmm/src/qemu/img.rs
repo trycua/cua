@@ -7,11 +7,15 @@
 //!     └─ frozen layers (_layers/*.qcow2: checkpoints, fork points)
 //!          └─ instance disk (<state>/<name>/disk.qcow2, the only writable file)
 //! ```
+//!
+//! Every disk opened here is an [`AdmittedDisk`]: its header was read first
+//! ([`crate::disk_image`]), and its format is passed on, never probed.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::disk_image::AdmittedDisk;
 use crate::error::{Result, VmmError};
 use crate::host;
 
@@ -52,7 +56,8 @@ pub struct SnapshotInfo {
 }
 
 /// Parse `qemu-img info --backing-chain --output=json` (an array, top first).
-pub fn parse_chain(json: &str) -> Result<Vec<ImageInfo>> {
+#[cfg(test)]
+fn parse_chain(json: &str) -> Result<Vec<ImageInfo>> {
     let v: serde_json::Value = serde_json::from_str(json)?;
     let arr = if v.is_array() {
         v
@@ -64,9 +69,9 @@ pub fn parse_chain(json: &str) -> Result<Vec<ImageInfo>> {
 
 /// `qemu-img info` for one file. `force_share` (`-U`) allows inspecting a disk
 /// a running QEMU holds open.
-pub async fn info(path: &Path, force_share: bool) -> Result<ImageInfo> {
-    let p = path.display().to_string();
-    let mut args = vec!["info", "--output=json"];
+pub async fn info(disk: &AdmittedDisk, force_share: bool) -> Result<ImageInfo> {
+    let p = disk.path().display().to_string();
+    let mut args = vec!["info", "-f", disk.format().as_str(), "--output=json"];
     if force_share {
         args.push("-U");
     }
@@ -75,8 +80,10 @@ pub async fn info(path: &Path, force_share: bool) -> Result<ImageInfo> {
     Ok(serde_json::from_str(&out)?)
 }
 
-/// Full backing chain, top (the file itself) first.
-pub async fn chain(path: &Path) -> Result<Vec<ImageInfo>> {
+/// The full backing chain of a disk a test made, top (the file itself)
+/// first, as QEMU follows it.
+#[cfg(test)]
+async fn chain(path: &Path) -> Result<Vec<ImageInfo>> {
     let p = path.display().to_string();
     let out = host::run(
         qemu_img()?,
@@ -86,31 +93,25 @@ pub async fn chain(path: &Path) -> Result<Vec<ImageInfo>> {
     parse_chain(&out)
 }
 
-/// Create a qcow2 overlay on `backing`. The backing format is detected so raw
-/// cloud images and qcow2 containerDisks both work.
-pub async fn create_overlay(backing: &Path, overlay: &Path) -> Result<()> {
+/// Create a qcow2 overlay on `backing`, recording its format so raw cloud
+/// images and qcow2 containerDisks both work.
+pub async fn create_overlay(backing: &AdmittedDisk, overlay: &Path) -> Result<AdmittedDisk> {
     if let Some(parent) = overlay.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let backing = std::fs::canonicalize(backing).map_err(|e| {
-        VmmError::invalid(format!(
-            "backing disk {} is not readable: {e}",
-            backing.display()
-        ))
-    })?;
-    let fmt = info(&backing, true).await?.format;
-    let b = backing.display().to_string();
+    let fmt = backing.format().as_str();
+    let b = backing.path().display().to_string();
     let o = overlay.display().to_string();
     host::run(
         qemu_img()?,
-        &["create", "-q", "-f", "qcow2", "-b", &b, "-F", &fmt, &o],
+        &["create", "-q", "-f", "qcow2", "-b", &b, "-F", fmt, &o],
     )
     .await?;
-    Ok(())
+    AdmittedDisk::just_created(overlay)
 }
 
 /// Create an empty qcow2 of `size_gb` GiB.
-pub async fn create_blank(path: &Path, size_gb: u32) -> Result<()> {
+pub async fn create_blank(path: &Path, size_gb: u32) -> Result<AdmittedDisk> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -120,30 +121,36 @@ pub async fn create_blank(path: &Path, size_gb: u32) -> Result<()> {
         &["create", "-q", "-f", "qcow2", &p, &format!("{size_gb}G")],
     )
     .await?;
-    Ok(())
+    AdmittedDisk::just_created(path)
 }
 
 /// Grow a disk to at least `size_gb` GiB (never shrinks).
-pub async fn grow_to(path: &Path, size_gb: u32) -> Result<()> {
+pub async fn grow_to(disk: &AdmittedDisk, size_gb: u32) -> Result<()> {
     let want = u64::from(size_gb) * 1024 * 1024 * 1024;
-    if info(path, false).await?.virtual_size >= want {
+    if info(disk, false).await?.virtual_size >= want {
         return Ok(());
     }
-    let p = path.display().to_string();
-    host::run(qemu_img()?, &["resize", "-q", &p, &format!("{size_gb}G")]).await?;
+    let p = disk.path().display().to_string();
+    let (fmt, size) = (disk.format().as_str(), format!("{size_gb}G"));
+    host::run(qemu_img()?, &["resize", "-q", "-f", fmt, &p, &size]).await?;
     Ok(())
 }
 
 /// Convert (flatten) `src` into a standalone qcow2, optionally compressed and
 /// optionally from an internal snapshot.
-pub async fn convert(src: &Path, dst: &Path, compress: bool, snapshot: Option<&str>) -> Result<()> {
+pub async fn convert(
+    src: &AdmittedDisk,
+    dst: &Path,
+    compress: bool,
+    snapshot: Option<&str>,
+) -> Result<AdmittedDisk> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let s = src.display().to_string();
+    let s = src.path().display().to_string();
     let d = dst.display().to_string();
     let snap;
-    let mut args = vec!["convert", "-q", "-O", "qcow2"];
+    let mut args = vec!["convert", "-q", "-f", src.format().as_str(), "-O", "qcow2"];
     if compress {
         args.push("-c");
     }
@@ -155,6 +162,22 @@ pub async fn convert(src: &Path, dst: &Path, compress: bool, snapshot: Option<&s
     args.push(&s);
     args.push(&d);
     host::run(qemu_img()?, &args).await?;
+    AdmittedDisk::just_created(dst)
+}
+
+/// Delete internal snapshot `name` of a disk no QEMU has open.
+/// (`qemu-img snapshot` takes no `-f`: the format goes with the file.)
+pub async fn delete_snapshot(disk: &AdmittedDisk, name: &str) -> Result<()> {
+    let opts = format!(
+        "driver={},file.driver=file,file.filename={}",
+        disk.format().as_str(),
+        super::args::escape_qemu_opt(disk.path())
+    );
+    host::run(
+        qemu_img()?,
+        &["snapshot", "--image-opts", "-d", name, &opts],
+    )
+    .await?;
     Ok(())
 }
 
@@ -171,7 +194,8 @@ pub async fn raw_to_qcow2(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Every file in the backing chain of `path` (including `path`).
-pub async fn chain_files(path: &Path) -> Result<Vec<PathBuf>> {
+#[cfg(test)]
+pub(crate) async fn chain_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(chain(path)
         .await?
         .into_iter()
@@ -285,10 +309,9 @@ pub fn parse_partition_layout(head: &[u8]) -> Option<PartitionLayout> {
     Some(out)
 }
 
-/// Read a disk's partition layout (any format `qemu-img` reads; the
-/// backing chain is followed). `Ok(None)` when it cannot be read.
-pub async fn partition_layout(disk: &Path) -> Result<Option<PartitionLayout>> {
-    let fmt = info(disk, true).await?.format;
+/// Read a disk's partition layout (the backing chain is followed).
+/// `Ok(None)` when it cannot be read.
+pub async fn partition_layout(disk: &AdmittedDisk) -> Result<Option<PartitionLayout>> {
     let tmp = std::env::temp_dir().join(format!(
         "cua-gpt-{}-{}.raw",
         std::process::id(),
@@ -303,12 +326,12 @@ pub async fn partition_layout(disk: &Path) -> Result<Option<PartitionLayout>> {
             "dd",
             "-U",
             "-f",
-            &fmt,
+            disk.format().as_str(),
             "-O",
             "raw",
             "bs=512",
             &format!("count={GPT_SECTORS}"),
-            &format!("if={}", disk.display()),
+            &format!("if={}", disk.path().display()),
             &format!("of={}", tmp.display()),
         ],
     )
@@ -401,23 +424,28 @@ mod tests {
         let base = dir.path().join("base.qcow2");
         let mid = dir.path().join("mid.qcow2");
         let top = dir.path().join("top.qcow2");
-        create_blank(&base, 1).await.unwrap();
-        create_overlay(&base, &mid).await.unwrap();
-        create_overlay(&mid, &top).await.unwrap();
+        let base = create_blank(&base, 1).await.unwrap();
+        let mid = create_overlay(&base, &mid).await.unwrap();
+        let disk = create_overlay(&mid, &top).await.unwrap();
         let files = chain_files(&top).await.unwrap();
         assert_eq!(files.len(), 3);
         assert!(files[2].ends_with("base.qcow2"));
-        grow_to(&top, 2).await.unwrap();
-        assert_eq!(info(&top, false).await.unwrap().virtual_size, 2 << 30);
-        grow_to(&top, 1).await.unwrap(); // never shrinks
+        grow_to(&disk, 2).await.unwrap();
+        assert_eq!(info(&disk, false).await.unwrap().virtual_size, 2 << 30);
+        grow_to(&disk, 1).await.unwrap(); // never shrinks
         let flat = dir.path().join("flat.qcow2");
-        convert(&top, &flat, true, None).await.unwrap();
+        convert(&disk, &flat, true, None).await.unwrap();
+        // A flattened disk is self-contained: admitted as one from outside.
+        let flat = AdmittedDisk::admit(&flat).unwrap();
         assert!(info(&flat, false).await.unwrap().backing_filename.is_none());
-        // Raw backing files are detected as raw.
+        // The overlay it came from is not.
+        assert!(AdmittedDisk::admit(&top).is_err());
+        // Raw backing files are recorded as raw.
         let raw = dir.path().join("raw.img");
         std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
         let ov = dir.path().join("ov.qcow2");
-        create_overlay(&raw, &ov).await.unwrap();
+        let raw = AdmittedDisk::admit(&raw).unwrap();
+        let ov = create_overlay(&raw, &ov).await.unwrap();
         assert_eq!(
             info(&ov, false).await.unwrap().backing_format.as_deref(),
             Some("raw")

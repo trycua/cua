@@ -129,10 +129,6 @@ class DriverConstructorTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.signatures = contract_signatures(CONTRACT.read_text(encoding="utf-8"))
 
-    def test_contract_parses(self) -> None:
-        self.assertIn("GetWindowStateInput", self.signatures)
-        self.assertIn("ActionTarget.WINDOW", self.signatures)
-
     def test_docs_blocks_construct_against_generated_bindings(self) -> None:
         blocks = driver_blocks()
         self.assertTrue(

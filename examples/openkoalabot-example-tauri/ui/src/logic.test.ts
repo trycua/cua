@@ -70,7 +70,7 @@ describe("view helpers", () => {
   })
 })
 
-import { APP_TELEPORT_IN_CUA_SPACES, friendlyError } from "./logic"
+import { friendlyError } from "./logic"
 
 describe("friendlyError", () => {
   it("says a rejected token in words and keeps the detail", () => {
@@ -103,6 +103,5 @@ describe("friendlyError: teleport ships with Cua Spaces", () => {
     expect(f.message).toBe("Session teleport ships with Cua Spaces (source-available).")
     expect(f.detail).toBe(raw)
     expect(f.link).toBeUndefined()
-    expect(APP_TELEPORT_IN_CUA_SPACES).toBe("App teleport ships with Cua Spaces (source-available).")
   })
 })

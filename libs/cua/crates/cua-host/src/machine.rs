@@ -54,7 +54,7 @@ fn raw_machine_id() -> Option<String> {
 
 #[cfg(windows)]
 fn raw_machine_id() -> Option<String> {
-    let out = std::process::Command::new("reg")
+    let out = crate::service::no_window(&mut std::process::Command::new("reg"))
         .args([
             "query",
             r"HKLM\SOFTWARE\Microsoft\Cryptography",

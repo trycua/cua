@@ -27,13 +27,7 @@ pub fn write_helper(root: &Path) -> std::io::Result<()> {
     if std::fs::read_to_string(&p).is_ok_and(|t| t == HELPER) {
         return Ok(());
     }
-    store::write_atomic(&p, HELPER.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
+    store::write_atomic_mode(&p, HELPER.as_bytes(), 0o755)
 }
 
 /// The system git config a Space includes: one rewrite per verified mirror.
@@ -53,12 +47,22 @@ pub fn config_text(entries: &[Entry]) -> String {
     out
 }
 
-/// Rewrites `<root>/gitconfig` for the mirrors there now.
+/// Rewrites `<root>/gitconfig` for the mirrors there now: none while the
+/// cache is turned off ([`store::set_off`]).
 pub fn write_config(root: &Path) -> std::io::Result<()> {
-    store::write_atomic(
-        &root.join("gitconfig"),
-        config_text(&store::entries(root)).as_bytes(),
-    )
+    loop {
+        let off = store::is_off(root);
+        let entries = if off {
+            Vec::new()
+        } else {
+            store::entries(root)
+        };
+        store::write_atomic(&root.join("gitconfig"), config_text(&entries).as_bytes())?;
+        // Turned on or off meanwhile: this may have replaced what that wrote.
+        if store::is_off(root) == off {
+            return Ok(());
+        }
+    }
 }
 
 /// The script that makes a Space use the cache, run in the Space by the

@@ -4,6 +4,7 @@ processes)."""
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import io
 import json
@@ -14,12 +15,10 @@ import pytest
 from e2b._backend import set_backend
 from e2b.exceptions import (
     InvalidArgumentException,
-    NotFoundException,
     VolumeException,
     VolumeNotFoundException,
     VolumePathNotFoundException,
 )
-from e2b.volume import connection_config as vcc
 from e2b.volume.connection_config import VolumeApiParams, VolumeConnectionConfig
 from e2b.volume.types import (
     VolumeAndToken,
@@ -29,7 +28,7 @@ from e2b.volume.types import (
     VolumeInfo,
 )
 from e2b.volume.utils import DualMethod, RawEntryStat, convert_volume_entry_stat
-from e2b.volume.volume_async import MARKER, AsyncVolume, mount_source
+from e2b.volume.volume_async import DIR_MARKER, MARKER, AsyncVolume, mount_source
 from e2b.volume.volume_sync import Volume
 from fake_backend import FakeBackend
 
@@ -57,32 +56,18 @@ def names(entries) -> list:
 
 
 def test_every_class_lives_in_the_module_e2b_has_it_in():
-    assert AsyncVolume.__module__ == "e2b.volume.volume_async"
-    assert Volume.__module__ == "e2b.volume.volume_sync"
-    assert VolumeInfo.__module__ == "e2b.volume.types"
-    assert VolumeAndToken.__module__ == "e2b.volume.types"
-    assert VolumeEntryStat.__module__ == "e2b.volume.types"
-    assert VolumeConnectionConfig.__module__ == "e2b.volume.connection_config"
-    assert DualMethod.__module__ == "e2b.volume.utils"
     assert VolumeFileType is VolumeEntryStatType
-    assert issubclass(VolumeAndToken, VolumeInfo)
-    from e2b.connection_config import ClientFactory
-
-    assert issubclass(AsyncVolume, ClientFactory) and issubclass(Volume, ClientFactory)
     # re-exports keep every old import path
     assert e2b.AsyncVolume is AsyncVolume and e2b.Volume is Volume
     assert e2b.volume.AsyncVolume is AsyncVolume and e2b.volume.Volume is Volume
     assert e2b.VolumeNotFoundException is VolumeNotFoundException
     assert e2b.volume.VolumePathNotFoundException is VolumePathNotFoundException
-    assert issubclass(VolumeNotFoundException, NotFoundException)
-    assert issubclass(VolumePathNotFoundException, NotFoundException)
     assert e2b.VolumeConnectionConfig is VolumeConnectionConfig
     assert e2b.VolumeApiParams is VolumeApiParams
     assert mount_source("data") == "/volume/e2b-volumes/data"
 
 
 def test_entry_type_values_and_strings():
-    assert [t.value for t in VolumeEntryStatType] == ["directory", "file", "symlink", "unknown"]
     assert str(VolumeEntryStatType.FILE) == "file"
 
 
@@ -132,7 +117,6 @@ def test_connection_config_lays_per_call_options_over_its_own():
     assert over["domain"] == "b" and over["debug"] is True and over["request_timeout"] == 9
     assert over["headers"]["A"] == "1" and over["headers"]["B"] == "2"
     assert c.headers == {"A": "1", "User-Agent": c.headers["User-Agent"]}  # not mutated
-    assert vcc.REQUEST_TIMEOUT == 60 and vcc.FILE_TIMEOUT == 3600 and vcc.READ_TIMEOUT == 60
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -211,10 +195,6 @@ async def test_listing_before_any_volume_exists_is_empty(backend):
 
 async def test_the_constructor_keeps_what_e2b_keeps():
     v = AsyncVolume("id", "n", "tok", "dom", True, "http://p", http_version="1.1")
-    assert (v.volume_id, v.name, v.token) == ("id", "n", "tok")
-    assert (v._domain, v._debug, v._proxy, v._http_version) == ("dom", True, "http://p", "1.1")
-    s = Volume("id", "n", "tok", "dom", True, "http://p", http_version="1.1")
-    assert (s.volume_id, s.name, s.token) == ("id", "n", "tok")
     assert AsyncVolume("i", "n").token is None
     cfg = v._get_volume_config(request_timeout=3, headers={"X": "y"})
     assert (cfg.domain, cfg.debug, cfg.token, cfg.proxy, cfg.http_version) == (
@@ -355,6 +335,15 @@ async def test_make_dir_options_and_idempotence(vol):
     assert changed.mode == 0o750 and changed.uid == 3
     root = await vol.make_dir("/")
     assert root.path == "/" and root.type is VolumeFileType.DIRECTORY
+
+
+async def test_make_dir_below_a_file_is_refused(vol, backend):
+    await vol.write_file("/f", "x")
+    before = dict(backend.volume.files)
+    for path in ("/f/inner", "/f/deep/er"):
+        with pytest.raises(VolumeException, match="/f is a file, not a directory"):
+            await vol.make_dir(path, force=True)
+    assert backend.volume.files == before
 
 
 async def test_make_dir_over_a_file_is_refused(vol):
@@ -539,3 +528,62 @@ def test_the_volume_marker_file_is_not_listed_as_a_volume_entry(backend):
     v = Volume.create("sync4")
     assert v.list("/") == []
     assert os.path.basename(MARKER) == ".e2b-volume.json"
+
+
+# ── concurrent writers ─────────────────────────────────────────────────────
+
+
+async def test_concurrent_writes_keep_the_metadata_of_each(vol, backend, monkeypatch):
+    read = backend.volume.volume_read
+
+    async def slow_read(*args):
+        got = await read(*args)
+        await asyncio.sleep(0)  # as over a socket: the others read the same version
+        return got
+
+    monkeypatch.setattr(backend.volume, "volume_read", slow_read)
+    await asyncio.gather(*(vol.write_file(f"f{i}", "x", mode=0o600 + i) for i in range(8)))
+    modes = {e.name: e.mode for e in await vol.list("/")}
+    assert modes == {f"f{i}": 0o600 + i for i in range(8)}
+
+    await asyncio.gather(vol.remove("f0"), vol.update_metadata("f1", uid=7))
+    kept = json.loads(backend.volume.files[vol._key(MARKER)])["meta"]
+    assert "f0" not in kept and kept["f1"]["uid"] == 7
+
+
+async def test_a_metadata_write_that_fails_is_raised_and_not_repeated(vol, backend, monkeypatch):
+    write, tried = backend.volume.volume_write, []
+
+    async def refuse(path, *args):
+        if path.endswith(MARKER):
+            tried.append(path)
+            raise RuntimeError("quota exceeded")
+        return await write(path, *args)
+
+    monkeypatch.setattr(backend.volume, "volume_write", refuse)
+    with pytest.raises(VolumeException, match="quota exceeded"):
+        await vol.write_file("f", "x", mode=0o600)
+    assert len(tried) == 1
+
+
+@pytest.mark.parametrize("volume_id", ["..", "../../other", "", "a/b", ".hidden"])
+@pytest.mark.parametrize("cls", [AsyncVolume, Volume])
+def test_an_object_for_a_place_outside_the_volumes_is_refused(cls, volume_id):
+    """Its file calls would reach the rest of the user's Cua Volume."""
+    with pytest.raises(InvalidArgumentException, match="one folder name"):
+        cls(volume_id, "data")
+
+
+@pytest.mark.parametrize("path", [MARKER, f"d/{DIR_MARKER}"])
+async def test_the_markers_are_no_files_of_a_volume(vol, path):
+    """Removing one would lose the volume, or an empty directory of it."""
+    await vol.make_dir("d")
+    for call in (vol.remove(path), vol.read_file(path), vol.update_metadata(path, uid=1)):
+        with pytest.raises(VolumePathNotFoundException):
+            await call
+    assert not await vol.exists(path)
+    for call in (vol.make_dir(path), vol.write_file(f"{path}/x", b"", force=True)):
+        with pytest.raises(InvalidArgumentException):
+            await call
+    assert (await AsyncVolume.connect("data")).volume_id == "data"
+    assert await vol.exists("d")

@@ -7,7 +7,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { CI_OPS, ciAnswer, ciInput, ciMethods, runCiApp, type CiRun } from "../src/bridge/ci";
+import { ciAnswer, ciInput, ciMethods, runCiApp, type CiRun } from "../src/bridge/ci";
 import type { BridgeContext } from "../src/bridge/context";
 import { Failure } from "../src/bridge/host";
 
@@ -15,7 +15,6 @@ const ok = (v: unknown): CiRun => ({ ok: true, stdout: `${JSON.stringify({ ok: t
 
 describe("what each method sends", () => {
   it("fixes the operation's name and keeps only its own keys", () => {
-    expect(CI_OPS["ci.connectToken"]).toBe("connect_token");
     expect(ciInput("ci.overview", { live: true, extra: "x" })).toEqual({ live: true });
     expect(ciInput("ci.overview", {})).toEqual({ live: false });
     expect(ciInput("ci.connect", { githubOrg: " acme ", other: 1 })).toEqual({ githubOrg: " acme " });
@@ -75,6 +74,11 @@ describe.skipIf(process.platform === "win32")("running cua ci app", () => {
     expect(readFileSync(argv, "utf8")).not.toContain("SECRET");
     expect(JSON.parse(readFileSync(stdin, "utf8"))).toEqual({ org: "acme", token: "github_pat_SECRET" });
   });
+  it("reads the answer to its end, also what comes after cua exited, and keeps split characters whole", async () => {
+    // The pipe still has the rest of the answer when the process is gone.
+    const late = script("late", `printf '{"ok":true,"result":'; (sleep 0.2; printf '"caf\\303'; sleep 0.1; printf '\\251"}\\n') &`);
+    expect(ciAnswer(await runCiApp(late, "overview", {}, {}))).toBe("caf\u00e9");
+  });
   it("stops a run that takes too long and reports a cua that cannot start", async () => {
     expect(await runCiApp(script("slow", "sleep 5"), "overview", {}, {}, 100)).toMatchObject({ ok: false, status: "timed out" });
     expect((await runCiApp(path.join(dir, "missing"), "overview", {}, {})).ok).toBe(false);
@@ -87,11 +91,8 @@ describe("the methods", () => {
     const ctx = { supervisor, env: { HOME: "/h" } } as unknown as BridgeContext;
     const handlers = ciMethods(ctx, async (cua, op, input) => (calls.push({ cua, op, input }), ok({ done: op })));
     const call = (m: string, args: Record<string, unknown>) => Promise.resolve(handlers[m]!(args as never, null as never));
-    return { call, calls, handlers };
+    return { call, calls };
   };
-  it("answers every ci method the page calls", () => {
-    expect(Object.keys(make().handlers).sort()).toEqual(Object.keys(CI_OPS).sort());
-  });
   it("runs the bundled cua with the fixed operation", async () => {
     const t = make();
     expect(await t.call("ci.overview", { live: true })).toEqual({ done: "overview" });

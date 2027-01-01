@@ -3,9 +3,11 @@
 use cua_home::channel::CuaChannel;
 use cua_sdk::CuaError;
 use std::{
+    borrow::Cow,
     collections::HashSet,
-    io::{IsTerminal, Write},
+    io::{BufRead, IsTerminal, Read, Seek, SeekFrom, Write},
     path::PathBuf,
+    pin::Pin,
     sync::atomic::{AtomicU8, Ordering},
     time::Duration,
 };
@@ -23,6 +25,20 @@ pub fn cloud_ended() -> CuaError {
 pub struct EndedArgs {
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     _args: Vec<String>,
+}
+
+/// Builds a future on the heap, in a frame that is gone before the future is
+/// first polled.
+///
+/// An unoptimized build gives every `.await` its own stack slots for the
+/// future it awaits, in the one frame of the function that polls them. A
+/// command with twenty subcommands that each await a 50 KiB SDK call then takes
+/// 2 MiB of stack whichever one runs. `Box::pin(f())` alone does not help: the
+/// future is still built in the caller's frame, then moved. Command functions
+/// await `boxed(|| call(..))` instead, which leaves them one pointer.
+#[inline(never)]
+pub(crate) fn boxed<F: Future>(build: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(build())
 }
 
 /// `~/.cua` (or `$CUA_HOME`).
@@ -65,9 +81,174 @@ pub fn http_err(e: impl std::fmt::Display) -> CuaError {
     CuaError::Http(e.to_string())
 }
 
-/// Writes a line, ignoring broken pipes.
+/// Writes a line, ignoring broken pipes. Control characters in it are
+/// escaped (see [`printable`]): most lines name something a Space, a server
+/// or another person chose.
 pub fn line(out: &mut dyn Write, s: impl AsRef<str>) {
-    let _ = writeln!(out, "{}", s.as_ref());
+    let _ = writeln!(out, "{}", printable(s.as_ref()));
+}
+
+/// `s` with every control character but a tab and a line end written as
+/// `\u001b`, so text from a Space, a server or an agent cannot drive the
+/// terminal it is shown on (move the cursor, retitle the window, fill the
+/// clipboard, hide a line). JSON text keeps its value: inside a string that
+/// is the character's own escape.
+pub fn printable(s: &str) -> Cow<'_, str> {
+    escape_controls(s, false)
+}
+
+/// [`printable`] for a log: colours (`ESC [ ... m`) and carriage returns stay.
+fn printable_log(s: &str) -> Cow<'_, str> {
+    escape_controls(s, true)
+}
+
+fn escape_controls(s: &str, log: bool) -> Cow<'_, str> {
+    use std::fmt::Write as _;
+    let kept = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
+    if s.chars().all(kept) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        let len = match c {
+            _ if kept(c) => c.len_utf8(),
+            '\r' if log || after.starts_with('\n') => 1,
+            '\x1b' if log => colour_len(rest),
+            _ => 0,
+        };
+        if len == 0 {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+            rest = after;
+        } else {
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The length of the colour sequence (`ESC [ digits ; : m`) `s` starts with,
+/// or 0.
+fn colour_len(s: &str) -> usize {
+    let Some(body) = s.strip_prefix("\x1b[") else {
+        return 0;
+    };
+    let args = body
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+        .count();
+    if body.as_bytes().get(args) == Some(&b'm') {
+        2 + args + 1
+    } else {
+        0
+    }
+}
+
+/// `eprintln!` through [`printable`]: for every message, since most carry an
+/// error or a name from elsewhere.
+#[macro_export]
+macro_rules! errln {
+    ($($arg:tt)*) => {
+        eprintln!("{}", $crate::util::printable(&format!($($arg)*)))
+    };
+}
+
+/// Writes log text of a Space, a job or a service. On a terminal its control
+/// sequences other than colours are escaped; a pipe or a file gets the bytes
+/// as they are.
+pub fn write_log(out: &mut dyn Write, data: &[u8]) {
+    write_log_to(out, data, std::io::stdout().is_terminal());
+}
+
+fn write_log_to(out: &mut dyn Write, data: &[u8], terminal: bool) {
+    let _ = if terminal {
+        out.write_all(printable_log(&String::from_utf8_lossy(data)).as_bytes())
+    } else {
+        out.write_all(data)
+    };
+}
+
+/// [`write_log`] for all of `from`, one bounded piece at a time.
+pub fn copy_log(from: impl Read, out: &mut dyn Write) -> std::io::Result<()> {
+    let mut from = std::io::BufReader::new(from);
+    let mut piece = Vec::new();
+    loop {
+        piece.clear();
+        if (&mut from).take(64 * 1024).read_until(b'\n', &mut piece)? == 0 {
+            return Ok(());
+        }
+        write_log(out, &piece);
+    }
+}
+
+/// The last `lines` lines of the file at `path`, of which at most the last
+/// `max` bytes are read.
+pub fn tail_file(path: &std::path::Path, lines: usize, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(path)?;
+    let start = f.metadata()?.len().saturating_sub(max);
+    f.seek(SeekFrom::Start(start))?;
+    let mut data = Vec::new();
+    f.take(max).read_to_end(&mut data)?;
+    if start > 0 {
+        // The first line is cut: drop it.
+        let whole = data.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+        data.drain(..whole);
+    }
+    let end = data.strip_suffix(b"\n").unwrap_or(&data).len();
+    let from = match lines {
+        0 => data.len(),
+        n => data[..end]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, b)| **b == b'\n')
+            .nth(n - 1)
+            .map_or(0, |(i, _)| i + 1),
+    };
+    data.drain(..from);
+    Ok(data)
+}
+
+/// All of `from` as text; more than `max` bytes is an error, not a prefix.
+pub fn read_text(from: impl Read, max: u64) -> Result<String, CuaError> {
+    let mut data = Vec::new();
+    from.take(max.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| CuaError::InvalidArgument(format!("reading stdin: {e}")))?;
+    if data.len() as u64 > max {
+        return Err(CuaError::InvalidArgument(format!(
+            "stdin: more than {max} bytes"
+        )));
+    }
+    String::from_utf8(data)
+        .map_err(|_| CuaError::InvalidArgument("stdin: not valid UTF-8 text".into()))
+}
+
+/// The most a token or key piped to stdin may be.
+pub const MAX_SECRET_INPUT: u64 = 64 * 1024;
+
+/// The body of `r`; one over `max` bytes is an error, and no more than that
+/// of it is ever held.
+pub async fn read_body(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, CuaError> {
+    let too_large = || CuaError::Http(format!("reply too large (over {max} bytes)"));
+    if r.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(http_err)? {
+        if chunk.len() > max - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// [`read_body`] of a model API's reply, as JSON.
+pub async fn read_json(r: reqwest::Response) -> Result<serde_json::Value, CuaError> {
+    serde_json::from_slice(&read_body(r, 16 << 20).await?).map_err(http_err)
 }
 
 /// The name of this build's CLI, for a message that holds one command's name
@@ -172,11 +353,7 @@ fn inside_double_quotes(before: &str) -> bool {
 
 /// Pretty JSON line.
 pub fn json_line(out: &mut dyn Write, v: &serde_json::Value) {
-    let _ = writeln!(
-        out,
-        "{}",
-        serde_json::to_string_pretty(v).unwrap_or_default()
-    );
+    line(out, serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
 /// Whether an HTTP header carries a credential (`authorization`,
@@ -220,10 +397,19 @@ pub fn header_for_display(name: &str, value: &str, show: bool) -> String {
     }
 }
 
-/// Left-aligned table with a header row. Columns are sized to content.
+/// Left-aligned table with a header row. Columns are sized to content, and a
+/// cell is always one line.
 pub fn table(out: &mut dyn Write, headers: &[&str], rows: &[Vec<String>]) {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|c| printable(&c.replace(['\n', '\r', '\t'], " ")).into_owned())
+                .collect()
+        })
+        .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for r in rows {
+    for r in &rows {
         for (i, c) in r.iter().enumerate() {
             if i < widths.len() {
                 widths[i] = widths[i].max(c.chars().count());
@@ -246,7 +432,7 @@ pub fn table(out: &mut dyn Write, headers: &[&str], rows: &[Vec<String>]) {
     };
     line(out, fmt(headers.iter().map(|h| h.to_string()).collect()));
     for r in rows {
-        line(out, fmt(r.clone()));
+        line(out, fmt(r));
     }
 }
 
@@ -260,7 +446,7 @@ pub fn confirm(prompt: &str, default: bool) -> bool {
     if !std::io::stdin().is_terminal() {
         return default;
     }
-    eprint!("{prompt} [y/N] ");
+    eprint!("{} [y/N] ", printable(prompt));
     let _ = std::io::stderr().flush();
     let mut s = String::new();
     if std::io::stdin().read_line(&mut s).is_err() {
@@ -271,7 +457,7 @@ pub fn confirm(prompt: &str, default: bool) -> bool {
 
 /// Reads one line from stdin after a prompt on stderr.
 pub fn prompt_line(prompt: &str) -> Option<String> {
-    eprint!("{prompt}");
+    eprint!("{}", printable(prompt));
     let _ = std::io::stderr().flush();
     let mut s = String::new();
     std::io::stdin().read_line(&mut s).ok()?;
@@ -337,15 +523,25 @@ fn launch_command(url: &str) -> (&'static str, Vec<String>) {
     (program, vec![url.to_string()])
 }
 
-/// A reqwest client with sane timeouts.
-pub fn http() -> reqwest::Client {
+/// The client for requests to a model provider. It follows no redirect: one
+/// would send the provider's key (`x-api-key` is not dropped for another
+/// host) and the screenshot wherever the answer points.
+pub fn model_http() -> reqwest::Client {
     cua_spacesd_client::transport::ensure_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("cua-cli/{}", cua_sdk::VERSION))
         .build()
         .expect("http client")
+}
+
+/// The JSON object in a model's answer `text`, which may have words around
+/// it: from the first `{` to the last `}`.
+pub fn json_object_in(text: &str) -> Option<serde_json::Value> {
+    let object = text.get(text.find('{')?..=text.rfind('}')?)?;
+    serde_json::from_str(object).ok()
 }
 
 /// Current local time as `YYYYMMDD_HHMMSS`-style strings.
@@ -353,32 +549,13 @@ pub fn timestamp(fmt: &str) -> String {
     chrono::Local::now().format(fmt).to_string()
 }
 
-/// Creates the parent directory of `p`.
-pub fn ensure_parent(p: &std::path::Path) -> Result<(), CuaError> {
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).map_err(internal)?;
-    }
-    Ok(())
-}
-
-/// Writes a file readable only by the owner (0600 on Unix).
+/// Writes a file readable only by the owner (0600 on Unix), in directories
+/// that are created 0700: a new temporary file beside `p`, synced, then
+/// renamed over it. A symlink at `p` is replaced, not followed.
 pub fn write_private(p: &std::path::Path, data: &[u8]) -> Result<(), CuaError> {
     // A test must never write tokens or credentials into the real ~/.cua.
     cua_home::guard_write(p).map_err(internal)?;
-    ensure_parent(p)?;
-    let tmp = p.with_extension("tmp");
-    {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp).map_err(internal)?;
-        f.write_all(data).map_err(internal)?;
-    }
-    std::fs::rename(&tmp, p).map_err(internal)
+    cua_home::write_private(p, data).map_err(internal)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -848,7 +1025,9 @@ mod secret_tests {
 #[cfg(test)]
 pub mod test_env {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    const VARS: [&str; 5] = [
+    const VARS: [&str; 7] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
         "CUA_HOME",
         "CUA_SPACESD_BIN",
         "CUA_DEFAULT_ON",
@@ -908,6 +1087,144 @@ pub fn exit_on_ctrl_c() {
             std::process::exit(130);
         }
     });
+}
+
+#[cfg(test)]
+mod write_private_tests {
+    use super::write_private;
+
+    #[test]
+    fn concurrent_writers_leave_one_whole_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub/state.json");
+        let whole = |i: u8| vec![b'a' + i; 64 * 1024];
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let (p, data) = (&p, whole(i));
+                s.spawn(move || {
+                    // Windows can refuse a rename while another one is under
+                    // way; the file must be whole all the same.
+                    let r = write_private(p, &data);
+                    assert!(r.is_ok() || cfg!(windows), "{r:?}");
+                });
+            }
+        });
+        let got = std::fs::read(&p).unwrap();
+        assert!((0..8).any(|i| got == whole(i)));
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_followed_and_the_file_is_owner_only() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let other = d.path().join("other");
+        std::fs::write(&other, "kept").unwrap();
+        let p = d.path().join("state.json");
+        symlink(&other, &p).unwrap();
+        symlink(&other, d.path().join("state.tmp")).unwrap();
+        write_private(&p, b"new").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"kept");
+        // Directories it makes are the owner's only.
+        let nested = d.path().join("new/dir/state.json");
+        write_private(&nested, b"x").unwrap();
+        for dir in ["new", "new/dir"] {
+            let m = std::fs::metadata(d.path().join(dir)).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o700, "{dir}");
+        }
+        let m = std::fs::symlink_metadata(&p).unwrap();
+        assert!(m.is_file());
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+    }
+}
+
+#[cfg(test)]
+mod untrusted_text_tests {
+    use super::*;
+
+    fn printed(f: impl FnOnce(&mut Vec<u8>)) -> String {
+        let mut out = Vec::new();
+        f(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A window title that sets the clipboard, hides the line and retitles
+    /// the terminal, in 7-bit and 8-bit controls.
+    const TITLE: &str = "Notes\x1b]52;c;cm0gLXJm\x07\x1b[2K\r\u{9b}8m\x7f";
+
+    #[test]
+    fn a_printed_line_cannot_drive_the_terminal() {
+        assert_eq!(
+            printed(|o| line(o, TITLE)),
+            "Notes\\u001b]52;c;cm0gLXJm\\u0007\\u001b[2K\\u000d\\u009b8m\\u007f\n"
+        );
+        assert_eq!(
+            printed(|o| line(o, "a\tb\r\nc \u{e9}")),
+            "a\tb\r\nc \u{e9}\n"
+        );
+    }
+
+    #[test]
+    fn json_keeps_its_value() {
+        let v = serde_json::json!({ "title": TITLE });
+        for text in [
+            printed(|o| json_line(o, &v)),
+            printed(|o| line(o, v.to_string())),
+        ] {
+            assert!(
+                !text
+                    .trim_end()
+                    .contains(|c: char| c.is_control() && c != '\n')
+            );
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn a_table_cell_stays_in_its_row() {
+        let text = printed(|o| {
+            table(
+                o,
+                &["NAME", "ON"],
+                &[vec!["a\nb\x1b[1A".into(), "x".into()]],
+            )
+        });
+        assert_eq!(text, "NAME          ON\na b\\u001b[1A  x\n");
+    }
+
+    #[test]
+    fn a_log_keeps_its_colours_only() {
+        let log = b"\x1b[1;32mok\x1b[0m 10%\r20%\n\x1b]0;x\x07\x1b[2J\x1b[\xff";
+        assert_eq!(
+            printed(|o| write_log_to(o, log, true)),
+            "\x1b[1;32mok\x1b[0m 10%\r20%\n\\u001b]0;x\\u0007\\u001b[2J\\u001b[\u{fffd}"
+        );
+        let mut raw = Vec::new();
+        write_log_to(&mut raw, log, false);
+        assert_eq!(raw, log);
+    }
+
+    #[test]
+    fn a_tail_reads_the_end_only() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("serial.log");
+        std::fs::write(&p, b"one\ntwo\nbad \xff\nfour\n").unwrap();
+        let tail = |n, max| tail_file(&p, n, max).unwrap();
+        assert_eq!(tail(2, 1024), b"bad \xff\nfour\n");
+        assert_eq!(tail(0, 1024), b"");
+        assert_eq!(tail(99, 1024), b"one\ntwo\nbad \xff\nfour\n");
+        assert_eq!(tail(99, 8), b"four\n");
+    }
+
+    #[test]
+    fn input_over_the_limit_is_refused() {
+        assert_eq!(read_text(&b"token"[..], 5).unwrap(), "token");
+        assert!(read_text(&b"token!"[..], 5).is_err());
+        assert!(read_text(std::io::repeat(b'a'), 1024).is_err());
+        assert!(read_text(&b"\xff"[..], 5).is_err());
+    }
 }
 
 #[cfg(test)]

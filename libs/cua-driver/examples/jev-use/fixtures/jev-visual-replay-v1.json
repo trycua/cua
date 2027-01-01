@@ -1,6 +1,6 @@
 {
   "schema": "cua.jev_use_visual_replay_v1",
-  "description": "Visual-path fixture (--visual-fixture: Submit is a presentational element with no button ref). Snapshots are real get_browser_state semantic_v2 results and visual_regions is a real parse_visual_regions result, captured on Linux X11 with released Cua Driver 0.30.1 and cua-perception 0.2.1. recorded_live_runs are the step choices TypeSafe Jev made in live visual-fixture runs: *_pre_4255 before the filled-form-state change (all verified) and *_post_4255_regression after it (Jev reobserved at step 1 every time). pre_fix_step1 is the exact state and candidate criteria the runner sent Jev at step 1 in those regressed runs.",
+  "description": "Loopback form controls for the visual Submit path. Object IDs are opaque test values. Historical model observations exercise redaction and decision regressions.",
   "token": "jev-guide-live",
   "snapshots": {
     "before_typing": {
@@ -9,46 +9,16 @@
         "title": "about:blank",
         "url": "http://127.0.0.1:41605/"
       },
-      "refs": [
-        {
-          "actions": ["type", "pointer"],
-          "frame": "main",
-          "name": "verification value",
-          "ref": "p1:0",
-          "role": "textbox",
-          "states": {
-            "editable": "plaintext",
-            "focusable": true,
-            "required": true
-          },
-          "value": null,
-          "visibility": "in_viewport"
-        },
-        {
-          "actions": ["click", "pointer"],
-          "frame": "main",
-          "name": "Submit",
-          "ref": "p1:1",
-          "role": "statictext",
-          "states": {},
-          "value": null,
-          "visibility": "in_viewport"
-        },
-        {
-          "actions": ["type"],
-          "frame": "main",
-          "name": null,
-          "ref": "p1:10",
-          "role": "generic",
-          "states": {
-            "editable": "plaintext"
-          },
-          "value": null,
-          "visibility": "unknown"
-        }
-      ],
       "tab_id": "tab-11edc8ea-1185-4d45-be26-6df2f7082d7e",
-      "target_id": "bt-aeb40534-c16c-4da9-9567-aee3d2d4958a"
+      "target_id": "bt-aeb40534-c16c-4da9-9567-aee3d2d4958a",
+      "controls": [
+        {
+          "name": "verification value",
+          "objectId": "p1:0",
+          "role": "textbox",
+          "value": null
+        }
+      ]
     },
     "after_typing": {
       "outline": "- main\n  - heading \"Cua Driver + TypeSafe Jev fixture\"\n  - paragraph\n    - statictext \"Enter the verification value and submit it.\"\n  - form\n    - textbox \"verification value\": jev-guide-live [editable=\"plaintext\",focusable=true,focused=true,required=true]\n      - generic [editable=\"plaintext\"]\n    - statictext \"Submit\"\n  - status\n        - statictext \"jev-guide-live\" [editable=\"plaintext\"]\n    - statictext \"status=waiting\"",
@@ -56,59 +26,16 @@
         "title": "about:blank",
         "url": "http://127.0.0.1:41605/"
       },
-      "refs": [
-        {
-          "actions": ["type", "pointer"],
-          "frame": "main",
-          "name": "verification value",
-          "ref": "p2:1",
-          "role": "textbox",
-          "states": {
-            "editable": "plaintext",
-            "focusable": true,
-            "focused": true,
-            "required": true
-          },
-          "value": "jev-guide-live",
-          "visibility": "in_viewport"
-        },
-        {
-          "actions": ["click", "pointer"],
-          "frame": "main",
-          "name": "Submit",
-          "ref": "p2:2",
-          "role": "statictext",
-          "states": {},
-          "value": null,
-          "visibility": "in_viewport"
-        },
-        {
-          "actions": ["type"],
-          "frame": "main",
-          "name": null,
-          "ref": "p2:10",
-          "role": "generic",
-          "states": {
-            "editable": "plaintext"
-          },
-          "value": null,
-          "visibility": "unknown"
-        },
-        {
-          "actions": ["type"],
-          "frame": "main",
-          "name": "jev-guide-live",
-          "ref": "p2:11",
-          "role": "statictext",
-          "states": {
-            "editable": "plaintext"
-          },
-          "value": null,
-          "visibility": "unknown"
-        }
-      ],
       "tab_id": "tab-11edc8ea-1185-4d45-be26-6df2f7082d7e",
-      "target_id": "bt-aeb40534-c16c-4da9-9567-aee3d2d4958a"
+      "target_id": "bt-aeb40534-c16c-4da9-9567-aee3d2d4958a",
+      "controls": [
+        {
+          "name": "verification value",
+          "objectId": "p2:1",
+          "role": "textbox",
+          "value": "jev-guide-live"
+        }
+      ]
     }
   },
   "visual_regions": {

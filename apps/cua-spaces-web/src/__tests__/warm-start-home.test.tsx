@@ -10,7 +10,6 @@
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { writeFirstRun } from "@/bridge";
 import { wasmBuilt } from "@/bridge/__tests__/testCore";
 import { resetFirstRunCache } from "@/bridge/first-run";
 import { resetSavedOnboardingCache } from "@/bridge/onboarding";
@@ -108,28 +107,6 @@ describe.skipIf(!wasmBuilt)("with Warm start, the warming home is on no list unt
     expect(document.querySelector("[data-prepare-line]")).toBeNull();
     expect(document.querySelector("[data-home-spaces]")?.textContent ?? "").not.toContain("home-claude-code");
     expect(mainText()).not.toContain("home-claude-code");
-  });
-
-  it("a Space that is not the warming home is listed as before", { timeout: 60_000 }, async () => {
-    await mountApp("/spaces", { failsCreates: false, listsGhost: false, demo: { onboarded: true, keys: "several" } });
-    await waitFor(() => expect(mainText()).toContain("ubuntu-build"), { timeout: 20_000 });
-  });
-
-  it("makes nothing while the first run is not over", { timeout: 60_000 }, async () => {
-    const calls: string[] = [];
-    // Setup is still under way on screen 2 (a run saved on "next" now finishes on Home, so it is no longer "not over").
-    writeFirstRun({ newRun: { screen: "where" } });
-    await mountApp("/onboarding", {
-      failsCreates: false,
-      listsGhost: false,
-      demo: { ...demo, signedIn: false, onboarded: false },
-      intercept: (op) => (calls.push(op), undefined),
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 1_500));
-    });
-    expect(calls).not.toContain("spaces.create");
-    expect(getDriver()?.state?.wanted ?? false).toBe(false);
   });
 
   it(

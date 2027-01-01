@@ -12,7 +12,7 @@ the lane on every OS. The calling workflow's `paths:` filter bounds the rest.
 Always the full lane, on every OS:
   * any event other than pull_request (main pushes, nightly, tags, manual);
   * a release-please branch;
-  * a change to CI files, shared actions, lockfiles, manifests, toolchain pins
+  * a change to CI files, shared actions, relevant lockfiles, manifests, toolchain pins
     or this script.
 """
 
@@ -34,7 +34,7 @@ ALL_OS = (LINUX, MACOS, WINDOWS)
 # Files that can affect every lane and every OS.
 SHARED = (
     r"\.github/(workflows|actions)/",
-    r"\.github/scripts/ci_(component_scope|graph)",
+    r"\.github/scripts/ci_(component_scope|graph|reuse_pr_result)",
     r"scripts/ci/",
     r"(^|.*/)(Cargo\.lock|rust-toolchain\.toml|flake\.lock|package-lock\.json|uv\.lock)$",
     # Workspace roots; a member's own Cargo.toml is covered by its crate path.
@@ -42,7 +42,8 @@ SHARED = (
     r"(^|.*/)\.cargo/",
     r"libs/cua/proto/",
     r"libs/cua/crates/cua-proto/",
-    r"libs/cua-driver/rust/(include|tests)/",
+    # cua-driver-core embeds the skill Markdown with include_str!.
+    r"libs/cua-driver/rust/(Skills|include|tests)/",
 )
 # Never changes behaviour.
 INERT = (r".*\.md$", r".*/(CHANGELOG\.md|VERSION|LICENSE)$", r"\.release-please-manifest\.json$")
@@ -55,8 +56,7 @@ DRIVER_PLATFORM = {
 }
 # Driver crates every OS compiles.
 DRIVER_COMMON = (
-    "cua-driver-core", "cua-driver-contract", "cua-driver-sdk", "cua-cursor-motion",
-    "cursor-overlay",
+    "cua-driver-core", "cua-driver-contract", "cua-driver-sdk", "cursor-overlay",
 )
 
 LANES = {
@@ -83,11 +83,13 @@ LANES = {
         "labels": {LINUX: "ubuntu-latest", MACOS: "macos-latest", WINDOWS: "windows-latest"},
         "common": (
             r"libs/cua-driver/(contract|compat-fixtures|typescript|python|examples/agent-sdks)/",
-            r"libs/cua-driver/scripts/(generate-uniffi-bindings|stage-uniffi-library|build-npm-packages)\.mjs",
+            r"libs/cua-driver/scripts/(generate-uniffi-bindings|stage-uniffi-library|build-npm-packages|build-node-runtime)\.mjs$",
+            r"libs/cua-driver/scripts/node-runtime-(Cargo\.lock|trampoline-cache\.rs)$",
             r"libs/python/cua-sandbox/",
             r"\.github/scripts/cua-driver-mcp-compat/",
             *(DRIVER + f"crates/{c}/" for c in DRIVER_COMMON),
             DRIVER + "crates/cua-driver/",
+            DRIVER + "crates/cua-driver-live/",
             DRIVER + "crates/cua-driver-bindgen/",
             DRIVER + "crates/cua-driver-testkit/",
         ),
@@ -97,6 +99,12 @@ LANES = {
 
 def _any(patterns, path: str) -> bool:
     return any(re.match(p, path) for p in patterns)
+
+
+def _driver_only(path: str) -> bool:
+    # The daemon and Docker tests build driver crates as dependencies,
+    # with libs/cua-spacesd/Cargo.lock and without driver test targets.
+    return path == DRIVER + "Cargo.lock" or ci_graph.is_integration_test(path, DRIVER)
 
 
 def decide(lane: str, files: list[str], event: str, head_ref: str = "") -> tuple[bool, list[str], str]:
@@ -111,6 +119,8 @@ def decide(lane: str, files: list[str], event: str, head_ref: str = "") -> tuple
     oses: set[str] = set()
     why = ""
     for f in files:
+        if lane == "spacesd" and _driver_only(f):
+            continue
         if _any(SHARED, f):
             return True, full, f"shared input {f}"
         if _any(INERT, f):
@@ -155,6 +165,8 @@ def decide_relay_e2e(files: list[str], event: str, head_ref: str, graph: "ci_gra
         return True, "no changed files listed, failing closed"
     closure = relay_e2e_closure(graph)
     for f in files:
+        if _driver_only(f):
+            continue
         if _any(SHARED, f):
             return True, f"shared input {f}"
         if _any(INERT, f):

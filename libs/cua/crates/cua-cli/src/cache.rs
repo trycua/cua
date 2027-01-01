@@ -146,8 +146,8 @@ pub async fn quick_reap(state_dir: Option<&str>) {
     .await;
     for r in reaped {
         match r.error {
-            None => eprintln!("cua: removed orphaned sandbox {} ({})", r.name, r.reason),
-            Some(e) => eprintln!("cua: could not remove orphaned sandbox {}: {e}", r.name),
+            None => crate::errln!("cua: removed orphaned sandbox {} ({})", r.name, r.reason),
+            Some(e) => crate::errln!("cua: could not remove orphaned sandbox {}: {e}", r.name),
         }
     }
 }
@@ -339,6 +339,9 @@ pub async fn run(
                     None => line(out, format!("{verb} {what}")),
                     Some(e) => line(out, format!("could not remove {what}: {e}")),
                 }
+            }
+            for n in &g.notes {
+                line(out, format!("note: {n}"));
             }
             line(
                 out,

@@ -196,6 +196,15 @@ export class PrepareDriver {
     if (this.env.homeExists(s.homeSpaceId) === false) this.removeHome(s.homeSpaceId);
   }
 
+  /** The account was left: its messages go, sent or not, so the next account neither reads nor sends them. The home stays this computer's. */
+  forgetMessages(): void {
+    if (!this.s?.messages.length) return;
+    this.s = { ...this.s, messages: [] };
+    this.v = prepareView(this.core, this.s);
+    this.store.save(this.s);
+    this.emit();
+  }
+
   /** About once a second while something waits: time passes. */
   tick(): void {
     if (this.s?.wanted) this.dispatch({ type: "tick", nowMs: this.env.now() });

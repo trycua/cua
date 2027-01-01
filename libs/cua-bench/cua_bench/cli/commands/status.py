@@ -61,6 +61,7 @@ async def _execute_async(args) -> int:
         # Group by run_id
         from collections import defaultdict
 
+        processes: dict = {}
         runs = defaultdict(list)
         for session in sessions:
             run_id = session.get("run_id", "-")
@@ -78,7 +79,7 @@ async def _execute_async(args) -> int:
                 failed = 0
 
                 for session in run_sessions:
-                    status = session_status(session)["status"]
+                    status = session_status(session, processes)["status"]
                     if status in ("running", "starting"):
                         running += 1
                     elif status == "completed":

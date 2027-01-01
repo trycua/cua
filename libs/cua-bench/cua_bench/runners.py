@@ -152,12 +152,15 @@ async def run_single_task(
             values = result
         else:
             values = [result]
+        # numpy scalars as their Python values, as `cb run` reads them.
+        values = [v.item() if getattr(v, "ndim", None) == 0 else v for v in values]
         for value in values:
             if not isinstance(value, (int, float)):
                 raise ValueError("Evaluator reward must be numeric")
             if not math.isfinite(value) or not 0.0 <= value <= 1.0:
                 raise ValueError("Evaluator reward must be finite and within [0, 1]")
-        reward = float(values[0])
+        # The mean, as `cb run` scores it (runner.episode.reward_of).
+        reward = float(sum(values) / len(values))
 
         outcome = TaskResult(
             task_path=str(env_path),
@@ -168,14 +171,15 @@ async def run_single_task(
         )
         return outcome
 
-    except Exception as e:
+    # Task code runs in this process, so its sys.exit() arrives here too.
+    except (Exception, SystemExit) as e:
         outcome = TaskResult(
             task_path=str(env_path),
             variant_id=task_index,
             success=False,
             reward=0.0,
             steps=step_count,
-            error=str(e),
+            error=repr(e) if isinstance(e, SystemExit) else str(e),
         )
         return outcome
     finally:
@@ -250,7 +254,7 @@ async def run_benchmark(
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
 
-    start_time = time.time()
+    start_time = time.monotonic()
 
     # Validate dataset path
     if not dataset_path.exists():
@@ -359,7 +363,7 @@ async def run_benchmark(
     success_count = sum(1 for r in task_results if r.get("success", False))
     failed_count = len(task_results) - success_count
     avg_reward = sum(rewards) / len(rewards) if rewards else 0.0
-    duration_seconds = time.time() - start_time
+    duration_seconds = time.monotonic() - start_time
 
     return BenchmarkResult(
         run_id=run_id,
@@ -415,6 +419,11 @@ async def run_interactive(
     env.headless = headless
 
     # Reset and get initial state
-    screenshot, task_cfg = await env.reset(task_id=task_index)
+    try:
+        screenshot, task_cfg = await env.reset(task_id=task_index)
+    except BaseException:
+        # The caller never gets env, so nobody else can release its sandbox.
+        await env.close()
+        raise
 
     return env, screenshot, task_cfg

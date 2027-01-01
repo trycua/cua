@@ -329,10 +329,14 @@ impl Sandboxes {
             protect: cua_vmm::network::protects(o.network_settings.as_ref()),
         };
         let instance = provider.create(&spec).await?;
+        let instance_id = (!ephemeral).then(crate::state::new_instance_id);
         let sandbox = Sandbox {
             mgr: self.clone(),
             name: name.clone(),
             ephemeral,
+            instance_id: instance_id.clone(),
+            ephemeral_needs_new_machine: Arc::new(AtomicBool::new(ephemeral)),
+            ephemeral_init_lock: Default::default(),
             env_token: env_token.clone(),
             bootstrap_token: Default::default(),
             services: services.clone(),
@@ -350,6 +354,7 @@ impl Sandboxes {
                 &services,
                 env_token.as_deref(),
                 image_info.as_ref(),
+                instance_id.as_deref().expect("named contrib instance id"),
             )
         {
             let _ = provider.delete(&instance.id).await;
@@ -358,6 +363,7 @@ impl Sandboxes {
         Ok(sandbox)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_contrib_state(
         &self,
         word: &str,
@@ -366,8 +372,17 @@ impl Sandboxes {
         services: &BTreeMap<String, u16>,
         env_token: Option<&str>,
         image_info: Option<&ImageInfo>,
+        instance_id: &str,
     ) -> Result<()> {
         let mut extra = Map::new();
+        extra.insert(
+            crate::state::INSTANCE_ID_KEY.into(),
+            Value::String(instance_id.to_string()),
+        );
+        extra.insert(
+            crate::state::NEEDS_NEW_MACHINE_KEY.into(),
+            Value::Bool(true),
+        );
         extra.insert(CONTRIB_PROVIDER_KEY.into(), Value::String(word.into()));
         extra.insert(CONTRIB_ID_KEY.into(), Value::String(instance.id.clone()));
         extra.insert("services".into(), serde_json::to_value(services)?);
@@ -393,20 +408,22 @@ impl Sandboxes {
         if !public.is_empty() {
             extra.insert(DETAILS_KEY.into(), Value::Object(public));
         }
-        self.inner.state.save(&SandboxState::Local(LocalState {
-            name: instance_name(instance, &o.name),
-            runtime_type: word.into(),
-            image: registry_image_dict(&o.image, &o.os, Some("container")),
-            host: String::new(),
-            api_port: ENV_PORT,
-            os_type: Some(o.os.clone()),
-            memory_mb: Some(o.memory_mb),
-            cpu_count: Some(o.cpus),
-            status: "running".into(),
-            created_at: python_utc_now(),
-            extra,
-            ..Default::default()
-        }))?;
+        self.inner
+            .state
+            .save_in_place(&SandboxState::Local(LocalState {
+                name: instance_name(instance, &o.name),
+                runtime_type: word.into(),
+                image: registry_image_dict(&o.image, &o.os, Some("container")),
+                host: String::new(),
+                api_port: ENV_PORT,
+                os_type: Some(o.os.clone()),
+                memory_mb: Some(o.memory_mb),
+                cpu_count: Some(o.cpus),
+                status: "running".into(),
+                created_at: python_utc_now(),
+                extra,
+                ..Default::default()
+            }))?;
         // The file holds the spacesd token (and the environment may carry
         // secrets): owner-only.
         self.inner.state.restrict(&instance_name(instance, &o.name))
@@ -436,6 +453,9 @@ impl Sandboxes {
             mgr: self.clone(),
             name: l.name.clone(),
             ephemeral: false,
+            instance_id: state.instance_id().map(str::to_string),
+            ephemeral_needs_new_machine: Arc::new(AtomicBool::new(false)),
+            ephemeral_init_lock: Default::default(),
             env_token: l
                 .extra
                 .get("env_token")

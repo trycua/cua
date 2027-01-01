@@ -50,25 +50,24 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         }
         return;
     }
-    rec.run_effectful(
-        "volume.mount",
-        &[VOLUME],
-        Duration::from_secs(90),
-        mount_round_trip(&ctx.client, &ctx.nonce),
-    )
+    rec.run_undoing("volume.mount", &[VOLUME], Duration::from_secs(90), |work| {
+        mount_round_trip(&ctx.client, &ctx.nonce, work)
+    })
     .await;
 }
 
-/// Mounts a throwaway volume in the guest and uses it like any program.
-pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str) -> Check {
+/// Mounts a throwaway volume in the guest and uses it like any program. Works
+/// for at most `work`, then detaches it.
+pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str, work: Duration) -> Check {
     let id = "volume.mount";
+    let deadline = tokio::time::Instant::now() + work;
+    let late = || format!("timed out after {} ms", work.as_millis());
     let mut volume = client.volume();
-    let before = match volume
-        .get_volume_status(pb::GetVolumeStatusRequest {})
-        .await
-    {
-        Ok(r) => r.into_inner(),
-        Err(s) => {
+    let status = volume.get_volume_status(pb::GetVolumeStatusRequest {});
+    let before = match tokio::time::timeout_at(deadline, status).await {
+        Err(_) => return Check::new(id, Status::Fail, late()),
+        Ok(Ok(r)) => r.into_inner(),
+        Ok(Err(s)) => {
             return Check::new(
                 id,
                 Status::Fail,
@@ -88,28 +87,39 @@ pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str) -> Check {
             ),
         );
     }
-    let dir = match tempfile::Builder::new()
-        .prefix("cua-doctor-volume-")
-        .tempdir()
-    {
-        Ok(d) => d,
-        Err(e) => return Check::new(id, Status::Fail, format!("temporary directory: {e}")),
+    let temporary = || {
+        tempfile::Builder::new()
+            .prefix("cua-doctor-volume-")
+            .tempdir()
     };
-    // The doctor usually runs as root and the driver as the desktop user,
-    // which creates the mount point (as itself): the directory is sticky and
-    // world-writable, like /tmp.
+    // The volume's own files stay where only the doctor can write: it usually
+    // runs as root, and would follow what another user plants.
+    let (own, shared) = match (temporary(), temporary()) {
+        (Ok(own), Ok(shared)) => (own, shared),
+        (Err(e), _) | (_, Err(e)) => {
+            return Check::new(id, Status::Fail, format!("temporary directory: {e}"))
+        }
+    };
+    // The driver runs as the desktop user and creates the mount point (as
+    // itself): the directory for that is sticky and world-writable, like /tmp.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o1777));
+        let _ = std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o1777));
     }
-    let result = round_trip(client, dir.path(), nonce).await;
+    let mount = shared.path().join("mnt");
+    // Serves the volume until it is detached (stopped on drop): unmounting
+    // one whose server is gone can hang.
+    let mut peers = tokio::task::JoinSet::new();
+    let mut attached = None;
+    let trip = round_trip(client, own.path(), &mount, nonce, &mut peers, &mut attached);
+    let result = tokio::time::timeout_at(deadline, trip)
+        .await
+        .unwrap_or_else(|_| Err(late()));
     // Always leave nothing behind.
-    let _ = volume
-        .detach_volume(pb::DetachVolumeRequest {
-            volume_id: String::new(),
-        })
-        .await;
+    let detach = detach_own(client, attached, shared.path());
+    let _ = tokio::time::timeout(2 * crate::TIDY_TIME, detach).await;
+    drop(peers);
     match result {
         Ok((backend, ms)) => Check::new(
             id,
@@ -122,10 +132,64 @@ pub async fn mount_round_trip(client: &SpacesdClient, nonce: &str) -> Check {
     }
 }
 
+/// Detaches the volume this check attached, and no other: a client may have
+/// attached the user's meanwhile. `attached` is its id; when AttachVolume was
+/// never answered, it is known by its mount point in `dir`.
+async fn detach_own(client: &SpacesdClient, attached: Option<String>, dir: &std::path::Path) {
+    let mut volume = client.volume();
+    let volume_id = match attached {
+        Some(id) => id,
+        None => {
+            let Ok(current) = volume
+                .get_volume_status(pb::GetVolumeStatusRequest {})
+                .await
+            else {
+                return;
+            };
+            let current = current.into_inner();
+            if current.volume_id.is_empty()
+                || !std::path::Path::new(&current.mount_path).starts_with(dir)
+            {
+                return;
+            }
+            current.volume_id
+        }
+    };
+    let _ = volume
+        .detach_volume(pb::DetachVolumeRequest { volume_id })
+        .await;
+}
+
+/// Reads the file with `want` in it through the mount and writes one back. The
+/// mount point is the desktop user's, who can put anything there, and the
+/// doctor may be root: a report never quotes what it read, and the write only
+/// ever makes a new file.
+fn use_mount(mount: &std::path::Path, want: &str) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    let mut got = Vec::new();
+    crate::sys::open_regular(&mount.join("public/doctor.txt"))
+        .and_then(|file| file.take(want.len() as u64 + 1).read_to_end(&mut got))
+        .map_err(|e| format!("read through the mount: {e}"))?;
+    if got != want.as_bytes() {
+        return Err("read something else through the mount than the doctor's file".into());
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(mount.join("public/from-guest.txt"))
+        .and_then(|mut file| file.write_all(b"written in the guest"))
+        .map_err(|e| format!("write through the mount: {e}"))
+}
+
+/// Serves a volume kept in `dir` and has it mounted at `mount`. `attached_id`
+/// gets the id of the volume as soon as there is one.
 async fn round_trip(
     client: &SpacesdClient,
     dir: &std::path::Path,
+    mount: &std::path::Path,
     nonce: &str,
+    peers: &mut tokio::task::JoinSet<()>,
+    attached_id: &mut Option<String>,
 ) -> Result<(String, u128), String> {
     use cua_volume::{Condition, Context, Drive};
     let t0 = std::time::Instant::now();
@@ -147,7 +211,6 @@ async fn round_trip(
             .await
             .map_err(|e| e.to_string())?,
     );
-    let mount = dir.join("mnt");
     let attached = client
         .volume()
         .attach_volume(pb::AttachVolumeRequest {
@@ -158,6 +221,7 @@ async fn round_trip(
         .await
         .map_err(|s| format!("AttachVolume: {}", s.message()))?
         .into_inner();
+    *attached_id = Some(attached.volume_id.clone()).filter(|id| !id.is_empty());
     let ws_path = if attached.ws_path.is_empty() {
         format!(
             "{}?ticket={}",
@@ -181,7 +245,7 @@ async fn round_trip(
             _ => None,
         }
     });
-    let peer = tokio::spawn(cua_hotspot::peer::serve_egress(
+    peers.spawn(cua_hotspot::peer::serve_egress(
         Box::pin(source),
         Box::pin(sink),
         servers.dialer(),
@@ -204,19 +268,10 @@ async fn round_trip(
                 _ => tokio::time::sleep(Duration::from_millis(200)).await,
             }
         }
-        let (m, want) = (mount.clone(), probe.clone());
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let got = std::fs::read_to_string(m.join("public/doctor.txt"))
-                .map_err(|e| format!("read through the mount: {e}"))?;
-            if got != want {
-                return Err(format!("read {got:?} through the mount, expected {want:?}"));
-            }
-            std::fs::write(m.join("public/from-guest.txt"), b"written in the guest")
-                .map_err(|e| format!("write through the mount: {e}"))?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let mount = mount.to_path_buf();
+        tokio::task::spawn_blocking(move || use_mount(&mount, &probe))
+            .await
+            .map_err(|e| e.to_string())??;
         // The write lands in the doctor's volume (on close, or 1.5 s idle
         // over NFS).
         for _ in 0..50 {
@@ -240,11 +295,11 @@ async fn round_trip(
             volume_id: attached.volume_id.clone(),
         })
         .await;
-    peer.abort();
+    peers.abort_all();
     outcome?;
     // Detaching must leave no mount behind.
     for _ in 0..50 {
-        if !cua_spacesd_server::services::volume::is_mounted_async(&mount).await {
+        if !cua_spacesd_server::services::volume::is_mounted_async(mount).await {
             return Ok((attached.backend, t0.elapsed().as_millis()));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -253,4 +308,42 @@ async fn round_trip(
         "{} is still mounted after detaching",
         mount.display()
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::use_mount;
+    use std::os::unix::fs::symlink;
+
+    /// The desktop user swapped the mount for a directory of links to files
+    /// only the doctor (root) can reach.
+    #[test]
+    fn a_planted_mount_neither_leaks_nor_overwrites_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "root's secret").unwrap();
+        let public = dir.path().join("mnt/public");
+        std::fs::create_dir_all(&public).unwrap();
+        symlink(&victim, public.join("from-guest.txt")).unwrap();
+
+        symlink(&victim, public.join("doctor.txt")).unwrap();
+        let error = use_mount(&dir.path().join("mnt"), "probe").unwrap_err();
+        assert!(!error.contains("secret"), "{error}");
+
+        std::fs::remove_file(public.join("doctor.txt")).unwrap();
+        std::fs::write(public.join("doctor.txt"), "probe").unwrap();
+        assert!(use_mount(&dir.path().join("mnt"), "probe").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "root's secret");
+    }
+
+    #[test]
+    fn a_volume_is_read_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::write(public.join("doctor.txt"), "probe").unwrap();
+        use_mount(dir.path(), "probe").unwrap();
+        let written = std::fs::read(public.join("from-guest.txt")).unwrap();
+        assert_eq!(written, b"written in the guest");
+    }
 }

@@ -86,44 +86,55 @@ impl Device {
         bootstrap: bool,
         machine_id: Option<&str>,
     ) -> Value {
+        let (status, v) = self.try_register(base, token, bootstrap, machine_id).await;
+        assert!(status.is_success(), "{status}");
+        v
+    }
+
+    /// The answer to a registration, whatever it is.
+    async fn try_register(
+        &self,
+        base: &str,
+        token: &str,
+        bootstrap: bool,
+        machine_id: Option<&str>,
+    ) -> (StatusCode, Value) {
         let ts = now();
-        let r = http()
-            .post(format!("{base}/v1/devices"))
-            .bearer_auth(token)
-            .json(&json!({
-                "public_key": b64().encode(self.pair.public_key().as_ref()),
-                "name": "laptop",
-                "ts": ts,
-                "sig": self.sign(&register_message(&self.id, ts)),
-                "bootstrap": bootstrap,
-                "machine_id": machine_id,
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(r.status().is_success(), "{}", r.status());
-        r.json().await.unwrap()
+        let body = json!({
+            "public_key": b64().encode(self.pair.public_key().as_ref()),
+            "name": "laptop",
+            "ts": ts,
+            "sig": self.sign(&register_message(&self.id, ts)),
+            "bootstrap": bootstrap,
+            "machine_id": machine_id,
+        });
+        answer(http().post(format!("{base}/v1/devices")), token, &body).await
     }
 
     async fn session(&self, base: &str, token: &str) -> Result<String, StatusCode> {
-        let ts = now();
-        let r = http()
-            .post(format!("{base}/v1/devices/session"))
-            .bearer_auth(token)
-            .json(&json!({
-                "device_id": self.id,
-                "ts": ts,
-                "sig": self.sign(&session_message(&self.id, ts)),
-            }))
-            .send()
-            .await
-            .unwrap();
-        if !r.status().is_success() {
-            return Err(r.status());
+        let (status, v) = self.try_session(base, token, &self.id).await;
+        if !status.is_success() {
+            return Err(status);
         }
-        let v: Value = r.json().await.unwrap();
         Ok(v["session"].as_str().unwrap().to_owned())
     }
+
+    /// The answer to asking for a session of device `id` with this key.
+    async fn try_session(&self, base: &str, token: &str, id: &str) -> (StatusCode, Value) {
+        let ts = now();
+        let body = json!({
+            "device_id": id,
+            "ts": ts,
+            "sig": self.sign(&session_message(id, ts)),
+        });
+        let url = format!("{base}/v1/devices/session");
+        answer(http().post(url), token, &body).await
+    }
+}
+
+async fn answer(req: reqwest::RequestBuilder, token: &str, body: &Value) -> (StatusCode, Value) {
+    let r = req.bearer_auth(token).json(body).send().await.unwrap();
+    (r.status(), r.json().await.unwrap())
 }
 
 fn http() -> reqwest::Client {
@@ -795,6 +806,140 @@ async fn a_fresh_sign_in_enrolls_this_device_and_replaces_its_old_key() {
     assert_eq!(rekeyed["subject"], unsigned.id.as_str());
 }
 
+/// A refusal says in its `code` what the app does next: make a new key
+/// (`device_revoked`) or have the person sign in again (`reauth_required`).
+#[tokio::test]
+async fn revoked_keys_and_stale_sign_ins_are_refused_with_their_codes() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, 0).await;
+    let refused = |code: &str, error: &str| {
+        let body = json!({"code": code, "error": error});
+        (StatusCode::FORBIDDEN, body)
+    };
+    issuer.set_auth_time("ada", now() as i64);
+    let fresh = issuer.token("ada", None, "cua-relay", 300);
+    let first = Device::new();
+    first.register_on(&base, &fresh, true, Some("hw-1")).await;
+    let s1 = first.session(&base, &fresh).await.unwrap();
+
+    // Registered on an old sign-in: a new one enrolls it.
+    issuer.set_auth_time("ada", now() as i64 - 3600);
+    let stale = issuer.token("ada", None, "cua-relay", 300);
+    let second = Device::new();
+    let r = second.register(&base, &stale, true).await;
+    assert_eq!(r["device"]["state"], "pending");
+    assert_eq!(
+        second.try_session(&base, &stale, &second.id).await,
+        refused(
+            "reauth_required",
+            "this device is not enrolled yet: sign in again (`cua auth login`) to enroll it, or approve it from an enrolled device"
+        )
+    );
+    second.register(&base, &fresh, true).await;
+    assert!(second.session(&base, &fresh).await.is_ok());
+
+    // Revoked: no sign-in brings the key back.
+    let r = http()
+        .delete(format!("{base}/v1/devices/{}", second.id))
+        .bearer_auth(&fresh)
+        .header("x-cua-device-session", &s1)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    assert_eq!(
+        second.try_session(&base, &fresh, &second.id).await,
+        refused("device_revoked", "this device was revoked")
+    );
+    assert_eq!(
+        second.try_register(&base, &fresh, true, None).await,
+        refused(
+            "device_revoked",
+            "this device was revoked; create a new device key to enroll again"
+        )
+    );
+
+    // Replaced by a newer key of the same computer: the same code.
+    let newer = Device::new();
+    newer.register_on(&base, &fresh, true, Some("hw-1")).await;
+    let (status, v) = first.try_session(&base, &fresh, &first.id).await;
+    assert_eq!(
+        (status, &v["code"]),
+        (StatusCode::FORBIDDEN, &json!("device_revoked"))
+    );
+    let (status, v) = first.try_register(&base, &fresh, true, Some("hw-1")).await;
+    assert_eq!(
+        (status, &v["code"]),
+        (StatusCode::FORBIDDEN, &json!("device_revoked"))
+    );
+    assert!(v["error"].as_str().unwrap().contains("replaced by"), "{v}");
+}
+
+/// Another account learns nothing about a device from the codes: not that it
+/// exists, nor whether it is revoked. Neither does the account's own token
+/// without the device key.
+#[tokio::test]
+async fn refusal_codes_do_not_tell_other_accounts_about_a_device() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, 0).await;
+    for user in ["ada", "bob"] {
+        issuer.set_auth_time(user, now() as i64);
+    }
+    let ada = issuer.token("ada", None, "cua-relay", 300);
+    let bob = issuer.token("bob", None, "cua-relay", 300);
+    let (live, revoked, bobs, unknown) =
+        (Device::new(), Device::new(), Device::new(), Device::new());
+    live.register(&base, &ada, true).await;
+    revoked.register(&base, &ada, true).await;
+    bobs.register(&base, &bob, true).await;
+    let s_ada = live.session(&base, &ada).await.unwrap();
+    let s_bob = bobs.session(&base, &bob).await.unwrap();
+    let r = http()
+        .delete(format!("{base}/v1/devices/{}", revoked.id))
+        .bearer_auth(&ada)
+        .header("x-cua-device-session", &s_ada)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+
+    let not_found = (
+        StatusCode::NOT_FOUND,
+        json!({"code": "not_found", "error": "no such device"}),
+    );
+    for target in [&live, &revoked, &unknown] {
+        // Even with the device's own key.
+        for key in [&bobs, target] {
+            assert_eq!(key.try_session(&base, &bob, &target.id).await, not_found);
+        }
+        let url = format!("{base}/v1/devices/{}", target.id);
+        for (req, body) in [
+            (http().delete(&url), json!({})),
+            (http().patch(&url), json!({"name": "mine"})),
+            (
+                http().post(format!("{base}/v1/devices/approve")),
+                json!({"device_id": target.id}),
+            ),
+        ] {
+            let req = req.header("x-cua-device-session", &s_bob);
+            assert_eq!(answer(req, &bob, &body).await, not_found);
+        }
+    }
+    // A key of another account, live or revoked: one answer.
+    let taken = live.try_register(&base, &bob, true, None).await;
+    assert_eq!(taken.0, StatusCode::CONFLICT);
+    assert_eq!(taken.1["code"], "conflict");
+    assert_eq!(revoked.try_register(&base, &bob, true, None).await, taken);
+    // The account's token without the device's key: the proof is what fails.
+    for target in [&live, &revoked] {
+        let (status, v) = unknown.try_session(&base, &ada, &target.id).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::UNAUTHORIZED, &json!("device_proof"))
+        );
+    }
+}
+
 /// The dogfood case: a social login whose email the issuer does not mark
 /// verified, no `amr`. A fresh sign-in on a second machine enrolls it; a
 /// long-lived session still shows a code.
@@ -845,6 +990,12 @@ async fn strict_an_unverified_email_needs_an_approval_for_further_devices() {
     let r = second.register(&base, &unverified, true).await;
     assert_eq!(r["device"]["state"], "pending");
     assert!(r["code"].is_string());
+    // A new sign-in would not help, so it is not asked for.
+    let (status, v) = second.try_session(&base, &unverified, &second.id).await;
+    assert_eq!(
+        (status, &v["code"]),
+        (StatusCode::FORBIDDEN, &json!("device_forbidden"))
+    );
     let s1 = first.session(&base, &unverified).await.unwrap();
     // Approving by the device id works as well as by the code; an unknown
     // code says how to approve instead.

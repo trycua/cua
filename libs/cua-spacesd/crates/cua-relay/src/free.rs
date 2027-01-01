@@ -271,6 +271,10 @@ pub mod teams {
             false
         }
 
+        pub(crate) fn mesh_snapshot(&self) -> TeamsSnapshot {
+            TeamsSnapshot {}
+        }
+
         pub fn check_device_any(
             &self,
             _teams: &[String],
@@ -291,6 +295,36 @@ pub mod teams {
             _device: Option<&str>,
             _machine: &str,
         ) {
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct TeamsSnapshot {}
+
+    impl TeamsSnapshot {
+        pub(crate) fn teams_for(&self, _machine: &str, _owner: &str, _account: &str) -> Vec<&str> {
+            Vec::new()
+        }
+
+        pub(crate) fn accounts_for_machine<'a>(
+            &'a self,
+            _machine: &str,
+            _owner: &'a str,
+        ) -> impl Iterator<Item = &'a str> {
+            std::iter::empty()
+        }
+
+        pub(crate) fn machines_for_account(&self, _account: &str) -> impl Iterator<Item = &str> {
+            std::iter::empty()
+        }
+
+        pub(crate) fn device_approved_any(
+            &self,
+            _teams: &[&str],
+            _account: &str,
+            _device: &str,
+        ) -> bool {
+            false
         }
     }
 }
@@ -397,6 +431,16 @@ pub mod org_access {
             false
         }
 
+        pub(crate) fn mesh_snapshot(
+            &self,
+            _include_orgs: bool,
+            _include_shares: bool,
+            _has_machine: impl Fn(&str) -> bool,
+            _has_user: impl Fn(&str) -> bool,
+        ) -> OrgSnapshot {
+            OrgSnapshot {}
+        }
+
         pub fn shadow(
             &self,
             _what: &str,
@@ -405,6 +449,41 @@ pub mod org_access {
             _file: bool,
             _org: &OrgDecision,
         ) {
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct OrgSnapshot {}
+
+    impl OrgSnapshot {
+        pub(crate) fn org_roles(
+            &self,
+            _sub: &str,
+            _owner: &str,
+            _machine: &str,
+        ) -> Vec<(&str, bool)> {
+            Vec::new()
+        }
+
+        pub(crate) fn subs_for_machine(&self, _machine: &str) -> impl Iterator<Item = &str> {
+            std::iter::empty()
+        }
+
+        pub(crate) fn machines_for_sub(&self, _sub: &str) -> impl Iterator<Item = &str> {
+            std::iter::empty()
+        }
+
+        pub(crate) fn device_approved(
+            &self,
+            _sub: &str,
+            _orgs: &[(&str, bool)],
+            _device: &str,
+        ) -> bool {
+            false
+        }
+
+        pub(crate) fn share_allowed(&self, _owner: &str, _who_keys: &[String]) -> Option<bool> {
+            None
         }
     }
 }

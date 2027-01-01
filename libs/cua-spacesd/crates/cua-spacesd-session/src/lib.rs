@@ -4,14 +4,16 @@
 //! In-process runtime below PiP, recording, and remote transport bindings.
 //!
 //! Producers never call consumers directly. Each subscriber owns a mailbox
-//! with an ordered control queue and a single replaceable frame slot. A slow
-//! renderer therefore observes the newest frame without applying backpressure
-//! to ScreenCaptureKit or another platform capture callback.
+//! with an ordered control queue and one replaceable frame slot per target. A
+//! slow renderer therefore observes the newest frame of each target without
+//! applying backpressure to ScreenCaptureKit or another platform capture
+//! callback.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+mod held_sink;
 pub mod input_activity;
 pub mod media;
 mod service;
@@ -385,7 +387,8 @@ struct TargetState {
 #[derive(Default)]
 struct MailboxState {
     control: VecDeque<Arc<SessionEvent>>,
-    latest_frame: Option<Arc<SessionFrame>>,
+    /// The newest frame of each target that has one waiting, in arrival order.
+    latest_frames: VecDeque<Arc<SessionFrame>>,
     closed: bool,
 }
 
@@ -416,7 +419,14 @@ impl SubscriberMailbox {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.latest_frame = Some(frame);
+        match state
+            .latest_frames
+            .iter_mut()
+            .find(|waiting| waiting.target == frame.target)
+        {
+            Some(waiting) => *waiting = frame,
+            None => state.latest_frames.push_back(frame),
+        }
         self.ready.notify_one();
     }
 
@@ -928,7 +938,7 @@ fn subscriber_loop(mailbox: Arc<SubscriberMailbox>, subscriber: impl WindowSessi
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while state.control.is_empty() && state.latest_frame.is_none() && !state.closed {
+            while state.control.is_empty() && state.latest_frames.is_empty() && !state.closed {
                 state = mailbox
                     .ready
                     .wait(state)
@@ -936,7 +946,7 @@ fn subscriber_loop(mailbox: Arc<SubscriberMailbox>, subscriber: impl WindowSessi
             }
             if let Some(event) = state.control.pop_front() {
                 Delivery::Event(event)
-            } else if let Some(frame) = state.latest_frame.take() {
+            } else if let Some(frame) = state.latest_frames.pop_front() {
                 Delivery::Frame(frame)
             } else {
                 Delivery::Closed
@@ -1069,6 +1079,43 @@ mod tests {
 
         assert_eq!(received_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
         assert_eq!(received_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 3);
+    }
+
+    /// Frames of one target do not take the place of another's.
+    #[test]
+    fn slow_subscriber_gets_the_latest_frame_of_every_target() {
+        let hub = WindowSessionHub::new();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (received_tx, received_rx) = mpsc::channel();
+        hub.subscribe(
+            "blocking",
+            BlockingSink {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+                received: received_tx,
+            },
+        );
+        let other = WindowTarget {
+            key: cua_spacesd_provider_api::BackendTargetKey::new("test-target-8"),
+            epoch: cua_media_protocol::TargetEpoch(1),
+        };
+        let publish = |target: WindowTarget| {
+            hub.publish_frame(target, geometry(200), 1, FramePayload::Png(Arc::from([])));
+        };
+
+        publish(target());
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        for _ in 0..3 {
+            publish(other.clone());
+        }
+        publish(target());
+        release_tx.send(()).unwrap();
+
+        let received: Vec<_> = (0..3)
+            .map_while(|_| received_rx.recv_timeout(Duration::from_secs(1)).ok())
+            .collect();
+        assert_eq!(received, [1, 3, 2]);
     }
 
     #[derive(Debug, PartialEq, Eq)]

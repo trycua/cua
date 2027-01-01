@@ -115,7 +115,7 @@ import Testing
         // A one-minute routine created two minutes ago is due *now*, so the
         // tick fires it without the test sleeping through a schedule.
         let createdAt = Date().addingTimeInterval(-120)
-        let routine = routines.create(
+        let routine = try routines.create(
             botID: "ea", title: "OpenKoalaBots live scheduler proof",
             prompt: "Print the single word SCHEDULED and exit.",
             schedule: .everyMinutes(1), now: createdAt)
@@ -162,7 +162,7 @@ import Testing
         await bots.connect()
         recordBaseline()
         let createdAt = Date().addingTimeInterval(-120)
-        let routine = routines.create(
+        let routine = try routines.create(
             botID: "inbox", title: "OpenKoalaBots live loop proof",
             prompt: "Print the single word LOOPED and exit.",
             schedule: .everyMinutes(1), now: createdAt)

@@ -25,7 +25,6 @@ import type {
   AppAgentsView,
   AppSpaceAgentRun,
 } from "../native/generated/index";
-import { removeBackups, sweepBackupsOnce } from "./agent-backups";
 import { ToolError } from "./backend";
 import { words } from "./errors";
 import { NotStarted, type LiveGate, type LiveServices } from "./pending";
@@ -434,7 +433,11 @@ export interface AgentSetupRunning {
   setUp(agents: string[], skills: boolean, mcp: boolean): Promise<AppAgentSetupOutcomeInput[]>;
   /** Background computer use for `agents`: the cua-driver skill and its MCP server (`cua agents setup --cua-driver`). */
   setUpCuaDriver(agents: string[]): Promise<AppAgentSetupOutcomeInput[]>;
-  /** Removes what cua added for `agents`. */
+  /**
+   * Removes what cua added for `agents`. The copies setup keeps of their config
+   * files (`<file>.cua-backup-<time>`) stay: setup records each one and never
+   * makes another while the record stands, so only setup may delete them.
+   */
   remove(agents: string[]): Promise<AppAgentSetupOutcomeInput[]>;
   /** Starts `agent`'s own sign-in on this computer (`codex login`); returns once it runs. */
   signIn(agent: string): Promise<void>;
@@ -450,8 +453,6 @@ export interface AgentSetupRunning {
   deviceSignInStartJson(agent: string): Promise<string>;
   /** Waits for it and saves it in Keyvault: Connect's `sign_in`. */
   deviceSignInWaitJson(id: string): Promise<string>;
-  /** Deletes the config copies (`.cua-backup-*`) earlier versions left, once per install. */
-  sweepLeftovers?(): void;
 }
 
 /**
@@ -495,19 +496,7 @@ export class LiveAgentSetup implements AgentSetupRunning {
   }
 
   async remove(agents: string[]): Promise<AppAgentSetupOutcomeInput[]> {
-    const configs = this.configsOf(agents);
-    const out = this.outcomes(await this.inner.remove(agents, true, true));
-    // The copies setup made of each config file are no use once Cua is out of it.
-    for (const c of configs) removeBackups(c);
-    return out;
-  }
-
-  /** The config files Cua edits for `agents` (every agent: none named). */
-  configsOf(agents?: string[]): string[] {
-    return this.inner
-      .detect()
-      .filter((i) => !agents || agents.includes(i.id))
-      .flatMap((i) => (i.mcpConfig ? [i.mcpConfig] : []));
+    return this.outcomes(await this.inner.remove(agents, true, true));
   }
 
   async signIn(agent: string): Promise<void> {
@@ -537,10 +526,6 @@ export class LiveAgentSetup implements AgentSetupRunning {
 
   async disconnectJson(agents: string[], signIn: boolean): Promise<string> {
     return this.inner.disconnectJson(agents, signIn);
-  }
-
-  sweepLeftovers(): void {
-    sweepBackupsOnce(this.configsOf());
   }
 }
 
@@ -573,7 +558,6 @@ export class PendingAgentSetup implements AgentSetupRunning {
     (await this.s()).disconnectPartsJson(agents, skills, mcp, signIn);
   deviceSignInStartJson = async (agent: string) => (await this.s()).deviceSignInStartJson(agent);
   deviceSignInWaitJson = async (id: string) => (await this.s()).deviceSignInWaitJson(id);
-  sweepLeftovers = () => this.gate.current?.agentSetup?.sweepLeftovers?.();
 }
 
 /** The Settings rows for the coding agents, and the changes made to them (the SwiftUI app's `AppModel.agentRows`, `configureAllAgents`, `agentAction`). */
@@ -585,7 +569,6 @@ export class CodingAgents {
   pending: string[] = [];
   /** Why the last change failed, per agent. */
   private readonly failures = new Map<string, string>();
-  private swept = false;
   onChange: () => void = () => {};
 
   constructor(
@@ -600,15 +583,6 @@ export class CodingAgents {
       return;
     }
     const rows = this.native.appAgentSettingsRows(await this.setup.statuses(), this.setup.skillsTotal());
-    // Once per run: the copies of config files that setup left behind in earlier versions.
-    if (!this.swept) {
-      this.swept = true;
-      try {
-        this.setup.sweepLeftovers?.();
-      } catch {
-        // Clutter, not a failure.
-      }
-    }
     this.rows = rows.map((r) => {
       const why = this.failures.get(r.agent);
       return why === undefined ? r : { ...r, configured: false, detail: why };

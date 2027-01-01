@@ -1,40 +1,98 @@
 """Setup controller for WAA tasks, adapted for cua-bench.
 
-Executes config[] setup operations before a task starts.
+Executes config[] setup operations before a task starts, and postconfig[]
+before it is graded.
+
+An operation that cannot be carried out raises: the task would otherwise start
+from, or be graded in, a state that its author did not mean. As in WAA, the
+exit code of a command is not a failure (``taskkill`` finds nothing to stop).
 """
 
 import asyncio
 import logging
-import os
 import shutil
 import sqlite3
-import tempfile
-import uuid
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-import requests
+from . import run_files
+from .commands import command_line
+from .downloads import cached_reference
+from .evaluators.getters_async.base import ps_quote, run_powershell
 
 logger = logging.getLogger("winarena.setup")
 
-# Cache directory for downloaded files
-CACHE_DIR = Path(tempfile.gettempdir()) / "waa_cache"
+#: How long a command with an ``until`` condition is repeated.
+UNTIL_TIMEOUT_S = 300.0
+#: How many failed attempts in a row it gets.
+UNTIL_ATTEMPTS = 5
+
+#: Minimizing and restoring a window makes it the foreground window, which
+#: Windows refuses to a background process that asks for it directly.
+_ACTIVATE_WINDOW = """\
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Windows {
+    delegate bool Callback(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr state);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    public static IntPtr Find(string name) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((window, state) => {
+            StringBuilder title = new StringBuilder(1024);
+            GetWindowText(window, title, title.Capacity);
+            if (!IsWindowVisible(window) ||
+                title.ToString().IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)
+                return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+$window = [Windows]::Find(__NAME__)
+if ($window -eq [IntPtr]::Zero) { [Console]::Error.WriteLine('no such window'); exit 1 }
+[void][Windows]::ShowWindow($window, 6)
+Start-Sleep -Seconds 1
+[void][Windows]::ShowWindow($window, 9)
+Start-Sleep -Seconds 1
+if ([Windows]::GetForegroundWindow() -ne $window) {
+    [Console]::Error.WriteLine('the window did not come to the front'); exit 1
+}
+"""
+
+_SET_WALLPAPER = """\
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class Wallpaper {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int SystemParametersInfo(int action, int size, string path, int flags);
+}
+'@
+if (-not [Wallpaper]::SystemParametersInfo(20, 0, __PATH__, 3)) { throw 'no such wallpaper' }
+"""
 
 
 class WAASetupController:
     """Execute WAA config[] setup operations via cua-bench session."""
 
-    def __init__(self, session, cache_dir: Optional[str] = None):
+    def __init__(self, session):
         """Initialize setup controller.
 
         Args:
             session: cua-bench DesktopSession (typically RemoteDesktopSession)
-            cache_dir: Directory for caching downloaded files
         """
         self.session = session
-        self.cache_dir = Path(cache_dir) if cache_dir else CACHE_DIR
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     async def setup(self, config: List[Dict[str, Any]]):
         """Execute setup config operations.
@@ -48,17 +106,32 @@ class WAASetupController:
             config_type: str = cfg["type"]
             parameters: Dict[str, Any] = cfg.get("parameters", {})
 
-            # Map to setup method
-            setup_method = f"_{config_type}_setup"
-            if hasattr(self, setup_method):
-                method = getattr(self, setup_method)
-                # Call method (may be sync or async)
-                result = method(**parameters)
-                if asyncio.iscoroutine(result):
-                    await result
-                logger.info("SETUP: %s(%s)", setup_method, str(parameters)[:100])
-            else:
-                logger.warning("Unknown setup type: %s", config_type)
+            method = getattr(self, f"_{config_type}_setup", None)
+            if method is None:
+                raise ValueError(f"unknown setup type {config_type!r}")
+            await method(**parameters)
+            logger.info("SETUP: %s(%s)", config_type, str(parameters)[:100])
+
+    async def _run(self, command: str) -> Dict[str, Any]:
+        """Run ``command`` on the VM, whatever its exit code; raises if it could not run."""
+        result = await self.session.run_command(command, check=False)
+        if isinstance(result, dict):
+            return {
+                "output": result.get("stdout", result.get("output", "")),
+                "error": result.get("stderr", result.get("error", "")),
+                "returncode": result.get("exit_code", result.get("returncode", 0)),
+            }
+        return {
+            "output": getattr(result, "stdout", ""),
+            "error": getattr(result, "stderr", ""),
+            "returncode": getattr(result, "exit_code", 0),
+        }
+
+    async def _powershell(self, script: str) -> None:
+        """Run a PowerShell script on the VM; raises if it fails."""
+        result = await run_powershell(self.session, "$ErrorActionPreference = 'Stop'\n" + script)
+        if result["exit_code"] != 0:
+            raise RuntimeError(f"the setup script failed: {result['stderr'].strip()[-500:]}")
 
     # --- File Operations ---
 
@@ -75,38 +148,10 @@ class WAASetupController:
             if not url or not path:
                 raise Exception(f"Setup Download - Invalid URL ({url}) or path ({path}).")
 
-            # Generate cache path
-            cache_path = (
-                self.cache_dir / f"{uuid.uuid5(uuid.NAMESPACE_URL, url)}_{os.path.basename(path)}"
-            )
+            local_path = await asyncio.to_thread(cached_reference, url)
 
-            # Download if not cached
-            if not cache_path.exists():
-                max_retries = 3
-                for i in range(max_retries):
-                    try:
-                        response = requests.get(url, stream=True, timeout=60)
-                        response.raise_for_status()
-
-                        with open(cache_path, "wb") as f_out:
-                            for chunk in response.iter_content(chunk_size=8192):
-                                if chunk:
-                                    f_out.write(chunk)
-                        logger.info("Downloaded: %s", url)
-                        break
-                    except requests.RequestException as e:
-                        logger.error(f"Download failed ({max_retries - i - 1} retries left): {e}")
-                        if i == max_retries - 1:
-                            raise
-
-            # Upload to VM
-            try:
-                content = cache_path.read_bytes()
-                await self.session.write_bytes(path, content)
-                logger.info("Uploaded to VM: %s", path)
-            except Exception as e:
-                logger.error("Failed to upload file: %s", e)
-                raise
+            await self.session.write_bytes(path, local_path.read_bytes())
+            logger.info("Uploaded to VM: %s", path)
 
     async def _upload_file_setup(self, files: List[Dict[str, str]]):
         """Upload local files to VM.
@@ -118,16 +163,8 @@ class WAASetupController:
             local_path: str = f["local_path"]
             path: str = f["path"]
 
-            if not os.path.exists(local_path):
-                logger.error(f"Local path not found: {local_path}")
-                continue
-
-            try:
-                content = Path(local_path).read_bytes()
-                await self.session.write_bytes(path, content)
-                logger.info("Uploaded to VM: %s", path)
-            except Exception as e:
-                logger.error("Failed to upload file: %s", e)
+            await self.session.write_bytes(path, Path(local_path).read_bytes())
+            logger.info("Uploaded to VM: %s", path)
 
     # --- Application Launch ---
 
@@ -141,21 +178,9 @@ class WAASetupController:
         if not command:
             raise Exception("Empty command to launch.")
 
-        try:
-            if isinstance(command, list):
-                app = command[0]
-                args = command[1:] if len(command) > 1 else None
-            else:
-                parts = command.split()
-                app = parts[0]
-                args = parts[1:] if len(parts) > 1 else None
-
-            # Use shell command to launch application
-            cmd = app + (" " + " ".join(args) if args else "")
-            await self.session.launch_application(cmd)
-            logger.info("Launched: %s %s", app, args or "")
-        except Exception as e:
-            logger.error("Failed to launch application: %s", e)
+        cmd = command_line(command)
+        await self.session.launch_application(cmd)
+        logger.info("Launched: %s", cmd)
 
     async def _open_setup(self, path: str):
         """Open a file with default application.
@@ -166,13 +191,10 @@ class WAASetupController:
         if not path:
             raise Exception(f"Setup Open - Invalid path ({path}).")
 
-        try:
-            # Use shell command to open file with default app
-            await self.session.run_command(f'start "" "{path}"')
-            logger.info("Opened: %s", path)
-            await asyncio.sleep(2)  # Wait for app to open
-        except Exception as e:
-            logger.error("Failed to open file: %s", e)
+        # Use shell command to open file with default app
+        await self._run(f'start "" "{path}"')
+        logger.info("Opened: %s", path)
+        await asyncio.sleep(2)  # Wait for app to open
 
     # --- Command Execution ---
 
@@ -191,61 +213,43 @@ class WAASetupController:
             stdout: File to save stdout
             stderr: File to save stderr
             shell: Whether to use shell
-            until: Conditions to wait for
+            until: Repeat the command until one of these holds: its
+                ``returncode``, or a text in its ``stdout`` or ``stderr``
         """
         if not command:
             raise Exception("Empty command to execute.")
 
-        until = until or {}
-        terminates = False
-        nb_failings = 0
+        stdout_file = run_files.new_file(self.session, stdout) if stdout else None
+        stderr_file = run_files.new_file(self.session, stderr) if stderr else None
+        cmd = command_line(command)
+        deadline = time.monotonic() + UNTIL_TIMEOUT_S
+        failures = 0
 
-        # Build command string
-        cmd_str = " ".join(command) if isinstance(command, list) else command
-
-        while not terminates:
+        while True:
             try:
-                result = await self.session.run_command(cmd_str)
-
-                # Handle different result formats
-                if isinstance(result, dict):
-                    results = {
-                        "output": result.get("stdout", result.get("output", str(result))),
-                        "error": result.get("stderr", result.get("error", "")),
-                        "returncode": result.get("exit_code", result.get("returncode", 0)),
-                    }
-                else:
-                    results = {
-                        "output": result.stdout if hasattr(result, "stdout") else str(result),
-                        "error": result.stderr if hasattr(result, "stderr") else "",
-                        "returncode": result.exit_code if hasattr(result, "exit_code") else 0,
-                    }
-
-                if stdout:
-                    (self.cache_dir / stdout).write_text(results["output"])
-                if stderr:
-                    (self.cache_dir / stderr).write_text(results["error"])
-
-                logger.info("Executed: %s -> %s", cmd_str[:50], results["output"][:100])
-
+                results = await self._run(cmd)
             except Exception as e:
-                logger.error("Command execution error: %s", e)
-                results = None
-                nb_failings += 1
-
-            # Check termination conditions
-            if len(until) == 0:
-                terminates = True
-            elif results is not None:
-                terminates = (
-                    ("returncode" in until and results["returncode"] == until["returncode"])
+                failures += 1
+                if not until or failures >= UNTIL_ATTEMPTS:
+                    raise
+                logger.warning("Command failed, trying again: %s", e)
+            else:
+                failures = 0
+                if stdout_file:
+                    stdout_file.write_text(results["output"])
+                if stderr_file:
+                    stderr_file.write_text(results["error"])
+                logger.info("Executed: %s -> %s", cmd[:50], results["output"][:100])
+                if (
+                    not until
+                    or ("returncode" in until and results["returncode"] == until["returncode"])
                     or ("stdout" in until and until["stdout"] in results["output"])
                     or ("stderr" in until and until["stderr"] in results["error"])
-                )
-
-            terminates = terminates or nb_failings >= 5
-            if not terminates:
-                await asyncio.sleep(0.3)
+                ):
+                    return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{cmd[:200]!r} did not reach {until} in {UNTIL_TIMEOUT_S:g} s")
+            await asyncio.sleep(0.3)
 
     async def _command_setup(self, command: List[str], **kwargs):
         """Alias for _execute_setup."""
@@ -262,23 +266,33 @@ class WAASetupController:
     async def _activate_window_setup(
         self, window_name: str, strict: bool = False, by_class: bool = False
     ):
-        """Activate a window by name.
+        """Bring the first window with ``window_name`` in its title to the front.
+
+        As in WAA's server, the title only has to contain the name, whatever its
+        case and ``strict``. A window that is not there (the agent closed it) is
+        not an error: the task is graded as it was left.
 
         Args:
-            window_name: Window title or class name
-            strict: Exact match required
-            by_class: Match by class instead of title
+            window_name: Part of the window title
+            strict: Accepted for the task files; see above
+            by_class: Match by class instead of title (not supported on Windows)
         """
         if not window_name:
             raise Exception(f"Invalid window name: {window_name}")
+        if by_class:
+            raise NotImplementedError("activate_window by class is not supported on Windows")
 
-        try:
-            # Use PowerShell to activate window (Windows-specific)
-            cmd = f"powershell -Command \"(Get-Process | Where-Object {{$_.MainWindowTitle -like '*{window_name}*'}}).MainWindowHandle | ForEach-Object {{ $null = [Microsoft.VisualBasic.Interaction]::AppActivate($_) }}\""
-            await self.session.run_command(cmd)
+        result = await run_powershell(
+            self.session, _ACTIVATE_WINDOW.replace("__NAME__", ps_quote(window_name))
+        )
+        if result["exit_code"] == 0:
             logger.info("Activated window: %s", window_name)
-        except Exception as e:
-            logger.error("Failed to activate window %s: %s", window_name, e)
+        else:
+            logger.warning(
+                "Could not activate window %r: %s",
+                window_name,
+                (result["stderr"] or result["stdout"]).strip()[:500],
+            )
 
     async def _close_window_setup(
         self, window_name: str, strict: bool = False, by_class: bool = False
@@ -287,22 +301,27 @@ class WAASetupController:
         if not window_name:
             raise Exception(f"Invalid window name: {window_name}")
 
-        try:
-            # Use PowerShell to close window by title
-            cmd = f"powershell -Command \"Get-Process | Where-Object {{$_.MainWindowTitle -like '*{window_name}*'}} | Stop-Process -Force\""
-            await self.session.run_command(cmd)
-            logger.info("Closed window: %s", window_name)
-        except Exception as e:
-            logger.error("Failed to close window %s: %s", window_name, e)
+        if by_class:
+            raise NotImplementedError("close_window by class is not supported on Windows")
+
+        name = ps_quote(window_name)
+        matches = (
+            f"$_.MainWindowTitle -ceq {name}"
+            if strict
+            else f"$_.MainWindowTitle.IndexOf({name}, [StringComparison]::OrdinalIgnoreCase) -ge 0"
+        )
+        # A process that ends by itself in the meantime is closed too.
+        await self._powershell(
+            f"Get-Process | Where-Object {{ {matches} }} | "
+            "Stop-Process -Force -ErrorAction SilentlyContinue"
+        )
+        logger.info("Closed window: %s", window_name)
 
     async def _close_all_setup(self):
         """Close all user windows."""
-        try:
-            cmd = "powershell -Command \"Get-Process | Where-Object {$_.MainWindowTitle -ne ''} | Stop-Process -Force\""
-            await self.session.run_command(cmd)
-            logger.info("Closed all windows")
-        except Exception as e:
-            logger.error("Failed to close all windows: %s", e)
+        cmd = "powershell -Command \"Get-Process | Where-Object {$_.MainWindowTitle -ne ''} | Stop-Process -Force\""
+        await self._run(cmd)
+        logger.info("Closed all windows")
 
     # --- File System ---
 
@@ -311,53 +330,36 @@ class WAASetupController:
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        try:
-            await self.session.run_command(f'mkdir "{path}"')
-            logger.info("Created folder: %s", path)
-        except Exception as e:
-            logger.error("Failed to create folder: %s", e)
+        await self._run(f'mkdir "{path}"')
+        logger.info("Created folder: %s", path)
 
     async def _create_file_setup(self, path: str, content: str = ""):
         """Create a file on the VM."""
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        try:
-            await self.session.write_file(path, content)
-            logger.info("Created file: %s", path)
-        except Exception as e:
-            logger.error("Failed to create file: %s", e)
+        await self.session.write_file(path, content)
+        logger.info("Created file: %s", path)
 
     async def _recycle_file_setup(self, path: str):
         """Move a file to recycle bin."""
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        try:
-            cmd = f"powershell -Command \"$shell = New-Object -ComObject Shell.Application; $folder = $shell.NameSpace(0); $item = $folder.ParseName('{path}'); if ($item) {{ $item.InvokeVerb('delete') }}\""
-            await self.session.run_command(cmd)
-            logger.info("Recycled file: %s", path)
-        except Exception as e:
-            logger.error("Failed to recycle file: %s", e)
+        await self._powershell(
+            "$folder = (New-Object -ComObject Shell.Application).NameSpace(0)\n"
+            f"$item = $folder.ParseName({ps_quote(path)})\n"
+            "if ($item) { $item.InvokeVerb('delete') }"
+        )
+        logger.info("Recycled file: %s", path)
 
     async def _change_wallpaper_setup(self, path: str):
         """Change desktop wallpaper."""
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        try:
-            # Use PowerShell to set wallpaper
-            cmd = f'''powershell -Command "Add-Type @\\"
-using System.Runtime.InteropServices;
-public class Wallpaper {{
-    [DllImport(\\"user32.dll\\", CharSet = CharSet.Auto)]
-    public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
-}}
-\\"@; [Wallpaper]::SystemParametersInfo(0x0014, 0, '{path}', 0x0001)"'''
-            await self.session.run_command(cmd)
-            logger.info("Changed wallpaper to: %s", path)
-        except Exception as e:
-            logger.error("Failed to change wallpaper: %s", e)
+        await self._powershell(_SET_WALLPAPER.replace("__PATH__", ps_quote(path)))
+        logger.info("Changed wallpaper to: %s", path)
 
     # --- Browser Operations ---
 
@@ -367,27 +369,21 @@ public class Wallpaper {{
         Note: This requires Chrome to be launched with --remote-debugging-port
         """
         # Open tabs via shell command
-        try:
-            for url in urls_to_open:
-                await self.session.run_command(f'start chrome "{url}"')
-                await asyncio.sleep(1)
-            logger.info("Opened Chrome tabs: %s", urls_to_open)
-        except Exception as e:
-            logger.error("Failed to open Chrome tabs: %s", e)
+        for url in urls_to_open:
+            await self._run(f'start chrome "{url}"')
+            await asyncio.sleep(1)
+        logger.info("Opened Chrome tabs: %s", urls_to_open)
 
     async def _edge_open_tabs_setup(self, urls_to_open: List[str]):
         """Open Edge tabs."""
-        try:
-            for url in urls_to_open:
-                await self.session.run_command(f'start msedge "{url}"')
-                await asyncio.sleep(1)
-            logger.info("Opened Edge tabs: %s", urls_to_open)
-        except Exception as e:
-            logger.error("Failed to open Edge tabs: %s", e)
+        for url in urls_to_open:
+            await self._run(f'start msedge "{url}"')
+            await asyncio.sleep(1)
+        logger.info("Opened Edge tabs: %s", urls_to_open)
 
     async def _chrome_close_tabs_setup(self, urls_to_close: List[str]):
-        """Close Chrome tabs (not fully implemented)."""
-        logger.warning("chrome_close_tabs_setup not fully implemented")
+        """Close Chrome tabs (not implemented)."""
+        raise NotImplementedError("chrome_close_tabs_setup not implemented")
 
     # --- Browser History ---
 
@@ -395,11 +391,7 @@ public class Wallpaper {{
         """Update Chrome browsing history."""
         # Create history database
         db_template = Path(__file__).parent / "assets" / "history_empty.sqlite"
-        if not db_template.exists():
-            logger.warning("History template not found, skipping")
-            return
-
-        cache_path = self.cache_dir / "history_new.sqlite"
+        cache_path = run_files.new_file(self.session, "history_new.sqlite")
         shutil.copyfile(db_template, cache_path)
 
         for history_item in history:
@@ -431,44 +423,34 @@ public class Wallpaper {{
             conn.close()
 
         # Upload to VM
-        try:
-            result = await self.session.run_command(
-                "python -c \"import os; print(os.path.join(os.getenv('USERPROFILE'), 'AppData', 'Local', 'Google', 'Chrome', 'User Data', 'Default', 'History'))\""
-            )
-            # Handle different result formats
-            if isinstance(result, dict):
-                chrome_history_path = result.get(
-                    "stdout", result.get("output", str(result))
-                ).strip()
-            else:
-                chrome_history_path = (
-                    result.stdout.strip() if hasattr(result, "stdout") else str(result).strip()
-                )
+        result = await self._run(
+            "python -c \"import os; print(os.path.join(os.getenv('USERPROFILE'), 'AppData', 'Local', 'Google', 'Chrome', 'User Data', 'Default', 'History'))\""
+        )
+        chrome_history_path = result["output"].strip()
+        if not chrome_history_path:
+            raise RuntimeError(f"no Chrome history path from the VM: {result['error']}")
 
-            content = cache_path.read_bytes()
-            await self.session.write_bytes(chrome_history_path, content)
-            logger.info("Updated Chrome history")
-        except Exception as e:
-            logger.error("Failed to update Chrome history: %s", e)
+        content = cache_path.read_bytes()
+        await self.session.write_bytes(chrome_history_path, content)
+        logger.info("Updated Chrome history")
 
     async def _update_browse_history_edge_setup(self, history: List[Dict[str, Any]]):
         """Update Edge browsing history."""
-        # Similar to Chrome but with Edge paths
-        logger.warning("update_browse_history_edge_setup not fully implemented")
+        raise NotImplementedError("update_browse_history_edge_setup not implemented")
 
     # --- Placeholder for complex operations ---
 
     async def _set_default_browser_setup(self, browser: str):
-        """Set default browser (limited support)."""
-        logger.warning("set_default_browser_setup has limited support")
+        """Set default browser (not implemented)."""
+        raise NotImplementedError("set_default_browser_setup not implemented")
 
     async def _googledrive_setup(self, **config):
         """Google Drive operations (requires pydrive auth)."""
-        logger.warning("googledrive_setup requires manual pydrive configuration")
+        raise NotImplementedError("googledrive_setup requires manual pydrive configuration")
 
     async def _login_setup(self, **config):
         """Login to website (requires Playwright)."""
-        logger.warning("login_setup requires Playwright integration")
+        raise NotImplementedError("login_setup requires Playwright integration")
 
     async def _act_setup(self, action_seq: List[Union[Dict[str, Any], str]]):
         """Execute action sequence (not implemented)."""

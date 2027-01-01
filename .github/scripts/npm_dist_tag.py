@@ -11,14 +11,19 @@ before 0.63.0. The tag must therefore be derived from the registry state:
   - lower than the current `latest`       -> `backport-<major>.<minor>`
     (a late release of an older line never moves `latest` backwards)
 
-Usage: npm_dist_tag.py <version> [<current-latest>]
-Prints the tag. Exit 2 on an invalid version.
+Usage: npm_dist_tag.py <package> <version>
+Prints the tag. Exit 2 on an invalid version, 1 when the registry gives no
+answer: only its own "not found" means there is no `latest` yet. Taking an
+outage for that would let a late release move `latest` backwards.
 """
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import sys
+import time
 
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 
@@ -45,15 +50,40 @@ def dist_tag(version: str, current_latest: str | None) -> str:
     return f"backport-{core[0]}.{core[1]}"
 
 
+def current_latest(package: str, attempts: int = 4) -> str | None:
+    """The version `latest` names on the registry, or None for a new package."""
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(
+            ["npm", "view", package, "dist-tags.latest", "--json"], capture_output=True, text=True
+        )
+        try:
+            answer = json.loads(result.stdout) if result.stdout.strip() else None
+        except ValueError:
+            answer = None
+        if result.returncode == 0:
+            if isinstance(answer, str) and answer:
+                return answer
+        elif isinstance(answer, dict) and (answer.get("error") or {}).get("code") == "E404":
+            return None
+        if attempt < attempts:
+            time.sleep(attempt * 3)
+    raise RuntimeError(f"cannot read the latest version of {package}: {result.stderr.strip()}")
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) not in (2, 3):
+    if len(argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2
+    package, version = argv[1:]
     try:
-        print(dist_tag(argv[1], argv[2] if len(argv) == 3 else None))
+        parse(version)
+        print(dist_tag(version, current_latest(package)))
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        return 1
     return 0
 
 

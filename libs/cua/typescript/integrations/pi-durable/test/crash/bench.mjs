@@ -39,6 +39,7 @@ try {
   await spaces.ensure(name)
   const spacesd = await spaces.spacesd(name)
   const results = { iterations: N }
+  const writer = { epoch: 1 }
   const env = new SpacesExecutionEnv({ spacesd, id: `cua-space:${name}`, cwd: "/work", epoch: () => 1 })
   const ok = (r) => {
     if (!r.ok || r.value.exitCode !== 0) throw new Error(JSON.stringify(r))
@@ -58,7 +59,7 @@ try {
     ["small (10 files, 4 KiB each)", 10, 4096],
     ["medium (500 files, 16 KiB each)", 500, 16384],
   ]) {
-    await sh(spacesd, `rm -rf /work/* && mkdir -p /work/src && for i in $(seq 1 ${files}); do head -c ${size} /dev/urandom > /work/src/f$i; done`)
+    await sh(spacesd, `rm -rf /work/* && mkdir -p /work/src && for i in $(seq 1 ${files}); do head -c ${size} /dev/urandom > /work/src/f$i; done`, writer)
     const local = new WorkspaceSnapshots({ spaces, root: "/work" })
     const stored = new WorkspaceSnapshots({
       spaces,
@@ -69,17 +70,17 @@ try {
     const checkpointStored = []
     const restore = []
     for (let i = 0; i < N; i++) {
-      checkpoint.push(await time(() => local.checkpoint(name, `b-${randomUUID()}`)))
+      checkpoint.push(await time(() => local.checkpoint(name, `b-${randomUUID()}`, writer)))
       const id = `s-${randomUUID()}`
-      checkpointStored.push(await time(() => stored.checkpoint(name, id)))
-      restore.push(await time(() => local.restore(name, id)))
+      checkpointStored.push(await time(() => stored.checkpoint(name, id, writer)))
+      restore.push(await time(() => local.restore(name, id, writer)))
     }
     results[label] = {
       checkpoint: stats(checkpoint),
       checkpointWithHostCopy: stats(checkpointStored),
       restore: stats(restore),
     }
-    await sh(spacesd, "rm -rf /var/tmp/cua-checkpoints/*")
+    await sh(spacesd, "rm -rf /var/tmp/cua-checkpoints/*", writer)
   }
   await env.close()
   console.log(JSON.stringify(results, null, 1))

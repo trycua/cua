@@ -172,9 +172,11 @@ fn short_command(cmd: &str) -> String {
 fn host_of(url: &str) -> String {
     let u = url.trim();
     let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
-    rest.split(['/', '?', '#'])
-        .next()
-        .unwrap_or(rest)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // A URL can carry `user:password@` or `token@`: never on a row.
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
         .to_string()
 }
 
@@ -222,6 +224,9 @@ pub fn cat_of_line(line: &str) -> Option<Cat> {
         "Brought a window",
         "Closed",
         "Looked at the screen",
+        "Listed browser tabs",
+        "Prepared the browser",
+        "Ran a browser command",
     ];
     let starts = |ps: &[&str]| ps.iter().any(|p| line.starts_with(p));
     if starts(OTHER) {
@@ -412,7 +417,7 @@ pub fn tool_row(name: &str, kind: &str, title: &str, input: &Value, location: &s
                 },
             )
         }
-        "webfetch" | "web_fetch" | "fetch" | "browser_navigate" | "web" => {
+        "webfetch" | "web_fetch" | "fetch" | "web" => {
             let obj = str_of(input, &["url", "uri"])
                 .map(host_of)
                 .unwrap_or_default();
@@ -512,6 +517,7 @@ fn is_computer(server: Option<&str>, key: &str) -> bool {
         || matches!(
             key,
             "click"
+                | "hover"
                 | "double_click"
                 | "right_click"
                 | "type_text"
@@ -523,33 +529,42 @@ fn is_computer(server: Option<&str>, key: &str) -> bool {
                 | "move_cursor"
                 | "launch_app"
                 | "get_window_state"
-                | "get_accessibility_tree"
                 | "list_windows"
                 | "get_screen_size"
                 | "get_desktop_state"
+                | "browser"
+                | "browser_cdp"
+                | "get_browser_state"
+                | "browser_prepare"
         )
 }
 
 fn computer_row(key: &str, input: &Value) -> ToolRow {
-    let k = key.strip_prefix("computer_").unwrap_or(key);
     let c = Cat::Computer;
+    if key == "computer_get_accessibility_tree" {
+        return row(c, "Looked at the screen", "");
+    }
+    let input = input.get("arguments").unwrap_or(input);
+    let k = key.strip_prefix("computer_").unwrap_or(key);
     match k {
-        "click" | "browser_click" => row(c, "Clicked", ""),
+        "hover" => row(c, "Moved the cursor", ""),
+        "click" if input["button"] == "right" => row(c, "Right-clicked", ""),
+        "click" if input["count"] == 2 => row(c, "Double-clicked", ""),
+        "click" => row(c, "Clicked", ""),
         "double_click" => row(c, "Double-clicked", ""),
         "right_click" => row(c, "Right-clicked", ""),
-        "type" | "type_text" | "browser_type" | "set_value" => row(c, "Typed", ""),
+        "type" | "type_text" | "set_value" => row(c, "Typed", ""),
         "press_key" | "key" | "hotkey" | "key_down" | "key_up" => {
             let keys = input
                 .get("keys")
+                .or_else(|| input.get("modifiers"))
                 .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("+")
-                })
-                .or_else(|| str_of(input, &["key"]).map(String::from))
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .chain(str_of(input, &["key"]))
+                .collect::<Vec<_>>()
+                .join("+");
             row(c, "Pressed", &cut(&keys, 24))
         }
         "screenshot" | "zoom" => row(c, "Took a screenshot", ""),
@@ -567,20 +582,23 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
         "kill_app" | "window_close" => {
             row(c, "Closed", str_of(input, &["name", "app"]).unwrap_or(""))
         }
-        "get_window_state"
-        | "get_accessibility_tree"
-        | "list_windows"
-        | "get_screen_size"
-        | "get_desktop_state"
-        | "get_current_window"
-        | "window_list"
-        | "get_browser_state"
-        | "list_apps" => row(c, "Looked at the screen", ""),
-        "browser_navigate" => row(
-            c,
-            "Opened",
-            &str_of(input, &["url"]).map(host_of).unwrap_or_default(),
-        ),
+        "get_window_state" | "list_windows" | "get_screen_size" | "get_desktop_state"
+        | "get_current_window" | "window_list" | "list_apps" => row(c, "Looked at the screen", ""),
+        "browser" => row(c, "Ran a browser command", ""),
+        "browser_prepare" => row(c, "Prepared the browser", ""),
+        "get_browser_state" => row(c, "Listed browser tabs", ""),
+        "browser_cdp" => {
+            // Keep page scripts, typed values and navigation URLs out of the transcript.
+            match input["method"].as_str() {
+                Some("Page.navigate") => row(c, "Opened a page", ""),
+                Some("Page.captureScreenshot") => row(c, "Took a screenshot", ""),
+                Some("Input.insertText") => row(c, "Typed", ""),
+                Some("Input.dispatchMouseEvent") if input["params"]["type"] == "mouseWheel" => {
+                    row(c, "Scrolled", "")
+                }
+                _ => row(c, "Ran a browser command", ""),
+            }
+        }
         _ => row(c, "Used", &humanize(k)),
     }
 }
@@ -589,6 +607,56 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn direct_and_relayed_computer_rows_report_gestures_and_omit_page_data() {
+        for (name, args, line) in [
+            ("hover", json!({"x":1,"y":2}), "Moved the cursor"),
+            ("click", json!({"button":"right"}), "Right-clicked"),
+            ("click", json!({"count":2}), "Double-clicked"),
+            (
+                "press_key",
+                json!({"key":"v","modifiers":["ctrl","shift"]}),
+                "Pressed ctrl+shift+v",
+            ),
+            ("hotkey", json!({"keys":["ctrl","v"]}), "Pressed ctrl+v"),
+            ("browser_prepare", json!({}), "Prepared the browser"),
+            ("get_browser_state", json!({}), "Listed browser tabs"),
+            (
+                "browser",
+                json!({"steps":[{"eval":"private"}]}),
+                "Ran a browser command",
+            ),
+            (
+                "browser_cdp",
+                json!({"method":"Runtime.callFunctionOn","params":{"arguments":[{"value":"private"}]}}),
+                "Ran a browser command",
+            ),
+            (
+                "browser_cdp",
+                json!({"method":"Input.insertText","params":{"text":"private"}}),
+                "Typed",
+            ),
+            (
+                "browser_cdp",
+                json!({"method":"Page.navigate","params":{"url":"https://example.org/?q=private"}}),
+                "Opened a page",
+            ),
+        ] {
+            let direct = tool_row(name, "", "", &args, "");
+            let relayed = tool_row(
+                "mcp__cua__call_tool",
+                "",
+                "",
+                &json!({"tool":name,"arguments":args}),
+                "",
+            );
+            assert_eq!(direct, relayed);
+            assert_eq!(direct.line, line);
+            assert_eq!(direct.cat, Cat::Computer);
+            assert_eq!(cat_of_line(&direct.line), Some(direct.cat));
+        }
+    }
 
     /// The cases both this file and the TypeScript mirror run.
     #[test]
@@ -718,6 +786,21 @@ mod tests {
             tool_row("", "", "", &Value::Null, "").line,
         ] {
             assert!(!l.contains('\u{b7}') && !l.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn a_fetched_page_is_named_without_the_sign_in_its_url_carries() {
+        for (url, line) in [
+            ("https://me:s3cret@example.org/a", "Fetched example.org"),
+            (
+                "https://tok@en@example.org:8443?q=1",
+                "Fetched example.org:8443",
+            ),
+            ("https://example.org/@someone", "Fetched example.org"),
+        ] {
+            let r = tool_row("WebFetch", "fetch", "", &json!({"url": url}), "");
+            assert_eq!(r.line, line);
         }
     }
 

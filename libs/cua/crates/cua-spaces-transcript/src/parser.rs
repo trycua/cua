@@ -19,6 +19,7 @@
 
 use crate::cast::RenderedFrame;
 use crate::screen::TerminalColor;
+use crate::width::cell_width;
 
 /// The layout this parser was written against.
 pub const LAYOUT_PROFILE: &str = "claude-code/2.x";
@@ -529,12 +530,15 @@ const REMOVED_BACKGROUNDS: &[u8] = &[52, 88, 89, 95, 124, 131, 224, 1];
 
 // MARK: - String helpers
 //
-// Swift's `trimmingCharacters(in: .whitespaces)` is Unicode Zs plus tab, and
-// deliberately not newlines. Rows never contain newlines, so the set below is
-// the same set.
+// Swift's `trimmingCharacters(in: .whitespaces)` is Unicode Zs, tab and the
+// zero-width space.
 
 fn is_space_like(c: char) -> bool {
-    c == '\t' || (c.is_whitespace() && !matches!(c, '\n' | '\r' | '\u{0b}' | '\u{0c}'))
+    matches!(
+        c,
+        '\t' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200b}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
 }
 
 fn trimmed(text: &str) -> String {
@@ -559,6 +563,14 @@ fn drop_first(text: &str) -> String {
     chars.collect()
 }
 
+/// Drops the glyph that opens a row, with the marks that belong to it: `⚠` is
+/// often drawn as `⚠` and U+FE0F.
+fn drop_glyph(text: &str) -> &str {
+    let mut chars = text.chars();
+    chars.next();
+    chars.as_str().trim_start_matches(|c| cell_width(c) == 0)
+}
+
 fn char_count(text: &str) -> usize {
     text.chars().count()
 }
@@ -577,117 +589,69 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 // Hand-rolled rather than pulled from a regex crate: five fixed shapes are
 // cheaper to read than a dependency, and each one is exercised by the fixtures.
 
+/// Case is folded for ASCII only, which every literal below is, so the folded
+/// text has the same indices.
+fn folded(text: &str) -> (Vec<char>, Vec<char>) {
+    (
+        text.chars().collect(),
+        text.to_ascii_lowercase().chars().collect(),
+    )
+}
+
 /// `\((shift\+tab to cycle[^)]*)\)`, case-insensitive.
 fn capture_cycle_hint(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
-    let needle: Vec<char> = "shift+tab to cycle".chars().collect();
-    if lower.len() != chars.len() {
-        // A case fold that changes length cannot be index-aligned; fall back to
-        // refusing the hint rather than slicing at the wrong place.
-        return None;
-    }
-    for start in 0..chars.len() {
-        if chars[start] != '(' {
-            continue;
-        }
-        let body = start + 1;
-        if body + needle.len() > chars.len() || lower[body..body + needle.len()] != needle[..] {
-            continue;
-        }
-        let mut end = body;
-        while end < chars.len() && chars[end] != ')' {
-            end += 1;
-        }
-        if end == chars.len() {
-            continue;
-        }
-        return Some(chars[body..end].iter().collect());
-    }
-    None
+    let (chars, lower) = folded(text);
+    let needle: Vec<char> = "(shift+tab to cycle".chars().collect();
+    let start = lower.windows(needle.len()).position(|w| w == needle)? + 1;
+    let length = chars[start..].iter().position(|c| *c == ')')?;
+    Some(chars[start..start + length].iter().collect())
 }
 
-/// `for (\d+)s` / `\((\d+)s`, case-insensitive. The literal is ASCII, so the
-/// case fold is index-preserving here.
+/// `for (\d+)s` / `\((\d+)s`, case-insensitive. Only the leftmost match counts,
+/// even when its number is too large to hold.
 fn capture_digits_after(text: &str, prefix: &str, suffix: char) -> Option<i64> {
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
-    if lower.len() != chars.len() {
-        return None;
-    }
-    let needle: Vec<char> = prefix.to_lowercase().chars().collect();
+    let (chars, lower) = folded(text);
+    let needle: Vec<char> = prefix.chars().collect();
     for start in 0..chars.len() {
-        if start + needle.len() > chars.len() || lower[start..start + needle.len()] != needle[..] {
+        if !lower[start..].starts_with(&needle) {
             continue;
         }
-        let mut end = start + needle.len();
-        let digits_start = end;
-        while end < chars.len() && chars[end].is_ascii_digit() {
-            end += 1;
-        }
-        if end == digits_start || end >= chars.len() || chars[end] != suffix {
-            continue;
-        }
-        let digits: String = chars[digits_start..end].iter().collect();
-        if let Ok(value) = digits.parse::<i64>() {
-            return Some(value);
+        let rest = &lower[start + needle.len()..];
+        let length = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        if length > 0 && rest.get(length) == Some(&suffix) {
+            return rest[..length].iter().collect::<String>().parse().ok();
         }
     }
     None
 }
 
-/// `([\d,]+) tokens`, leftmost match, with the regex's own backtracking.
+/// `([\d,]+) tokens`, case-insensitive. Only the leftmost match counts, and a
+/// match starts only where a number does: a row full of digits is read once.
 fn capture_tokens(text: &str) -> Option<i64> {
-    let chars: Vec<char> = text.chars().collect();
-    let lower: String = text.to_lowercase();
-    let lower_chars: Vec<char> = lower.chars().collect();
-    if lower_chars.len() != chars.len() {
-        return None;
-    }
+    let (_, lower) = folded(text);
     let tail: Vec<char> = " tokens".chars().collect();
-    for start in 0..chars.len() {
-        if !(chars[start].is_ascii_digit() || chars[start] == ',') {
-            continue;
+    let mut start = 0;
+    while start < lower.len() {
+        let length = lower[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit() || **c == ',')
+            .count();
+        let end = start + length;
+        if length > 0 && lower[end..].starts_with(&tail) {
+            let digits: String = lower[start..end].iter().filter(|c| **c != ',').collect();
+            return digits.parse().ok();
         }
-        let mut longest = start;
-        while longest < chars.len() && (chars[longest].is_ascii_digit() || chars[longest] == ',') {
-            longest += 1;
-        }
-        let mut end = longest;
-        while end > start {
-            if end + tail.len() <= chars.len() && lower_chars[end..end + tail.len()] == tail[..] {
-                let digits: String = chars[start..end].iter().filter(|c| **c != ',').collect();
-                if let Ok(value) = digits.parse::<i64>() {
-                    return Some(value);
-                }
-            }
-            end -= 1;
-        }
+        start = end + 1;
     }
     None
 }
 
 /// `(esc to interrupt[^)]*)`, case-insensitive.
 fn capture_interrupt_hint(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let lower_chars: Vec<char> = text.to_lowercase().chars().collect();
-    if lower_chars.len() != chars.len() {
-        return None;
-    }
+    let (chars, lower) = folded(text);
     let needle: Vec<char> = "esc to interrupt".chars().collect();
-    for start in 0..chars.len() {
-        if start + needle.len() > chars.len()
-            || lower_chars[start..start + needle.len()] != needle[..]
-        {
-            continue;
-        }
-        let mut end = start + needle.len();
-        while end < chars.len() && chars[end] != ')' {
-            end += 1;
-        }
-        return Some(chars[start..end].iter().collect());
-    }
-    None
+    let start = lower.windows(needle.len()).position(|w| w == needle)?;
+    Some(chars[start..].iter().take_while(|c| **c != ')').collect())
 }
 
 // MARK: - Shape recognisers
@@ -745,7 +709,7 @@ pub fn numbered_source_line(text: &str) -> Option<(Option<i64>, Option<char>, St
         .chars()
         .skip_while(|c| *c == ' ' || *c == '\u{a0}')
         .collect();
-    let digits: String = stripped.chars().take_while(|c| c.is_numeric()).collect();
+    let digits: String = stripped.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
     }
@@ -803,7 +767,7 @@ pub fn option_pattern(text: &str) -> Option<(Option<String>, String, bool)> {
             break;
         }
     }
-    let digits: String = working.chars().take_while(|c| c.is_numeric()).collect();
+    let digits: String = working.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
     }
@@ -986,7 +950,7 @@ impl ClaudeCodeParser {
         if !BULLET_GLYPHS.contains(&first) {
             return None;
         }
-        let head = trimmed(&drop_first(trimmed_leading));
+        let head = trimmed(drop_glyph(trimmed_leading));
         if head.is_empty() {
             return None;
         }
@@ -1010,7 +974,7 @@ impl ClaudeCodeParser {
                 }
                 if CONTINUATION_GLYPHS.contains(&glyph) {
                     saw_continuation_marker = true;
-                    result_lines.push(trimmed(&drop_first(drop_spaces(candidate))));
+                    result_lines.push(trimmed(drop_glyph(drop_spaces(candidate))));
                     last_row = scan;
                     scan += 1;
                     continue;
@@ -1368,7 +1332,7 @@ impl ClaudeCodeParser {
                 if offset == 0 {
                     prompt_column = leading_spaces(raw) + 2;
                 }
-                text = trimmed(&drop_first(&text));
+                text = trimmed(drop_glyph(&text));
             }
             content.push(text);
         }
@@ -1381,12 +1345,13 @@ impl ClaudeCodeParser {
         // the difference between "the user typed nothing" and "the user typed
         // the placeholder", which a text-only parser cannot tell apart.
         let mut placeholder: Option<String> = None;
+        let first_line = content.first().map(|line| char_count(line)).unwrap_or(0);
         if !joined.is_empty() && box_.first_row + 1 < frame.screen.rows {
             let attributes = frame.screen.attributes_for_row(box_.first_row + 1);
             let body_attributes: Vec<_> = attributes
                 .into_iter()
                 .skip(prompt_column)
-                .take(char_count(&joined))
+                .take(first_line)
                 .collect();
             if !body_attributes.is_empty() && body_attributes.iter().all(|a| a.dim) {
                 placeholder = Some(joined.clone());
@@ -1461,7 +1426,7 @@ impl ClaudeCodeParser {
         if !SPINNER_GLYPHS.contains(&first) {
             return None;
         }
-        let rest = trimmed(&drop_first(&text));
+        let rest = trimmed(drop_glyph(&text));
         if rest.is_empty() {
             return None;
         }
@@ -1542,7 +1507,7 @@ impl ClaudeCodeParser {
             && ERROR_GLYPHS.contains(&first)
         {
             return Some(ErrorBanner {
-                text: trimmed(&drop_first(&text)),
+                text: trimmed(drop_glyph(&text)),
                 region: FrameRegion::row(row),
                 provenance: Provenance::Observed,
             });
@@ -1652,7 +1617,7 @@ impl ClaudeCodeParser {
             if !CONTINUATION_GLYPHS.contains(&glyph) {
                 break;
             }
-            result_lines.push(trimmed(&drop_first(drop_spaces(candidate))));
+            result_lines.push(trimmed(drop_glyph(drop_spaces(candidate))));
             last = scan;
             scan += 1;
         }
@@ -1699,11 +1664,11 @@ impl ClaudeCodeParser {
         if !PROMPT_GLYPHS.contains(&marker) {
             return None;
         }
-        let after_marker = drop_first(stripped);
+        let after_marker = drop_glyph(stripped);
         if !after_marker.starts_with(' ') {
             return None;
         }
-        let mut body = vec![trimmed(&drop_first(&after_marker))];
+        let mut body = vec![trimmed(after_marker)];
         let mut scan = row + 1;
         while scan < lines.len() {
             let candidate = &lines[scan];
@@ -1748,17 +1713,19 @@ fn status_for(result_lines: &[String]) -> ToolCallStatus {
 
 fn dominant_background(frame: &RenderedFrame, row: usize) -> Option<TerminalColor> {
     let mut counts: Vec<(TerminalColor, usize)> = Vec::new();
-    for column in 0..frame.screen.columns {
-        if let Some(background) = frame.screen.get(row, column).attributes.background {
+    for attributes in frame.screen.attributes_for_row(row) {
+        if let Some(background) = attributes.background {
             match counts.iter_mut().find(|(colour, _)| *colour == background) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((background, 1)),
             }
         }
     }
-    // Require a real run, not a stray cell.
+    // Require a real run, not a stray cell. The leftmost of equals wins, which
+    // is the last one here.
     counts
         .into_iter()
+        .rev()
         .filter(|(_, count)| *count >= 4)
         .max_by_key(|(_, count)| *count)
         .map(|(colour, _)| colour)

@@ -8,7 +8,7 @@
 //! video from authenticated, unordered datagrams.
 
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,15 +24,21 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncRead;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{channel, Receiver};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::ClientResult;
 
-const QUIC_SERVER_NAME: &str = "cua-spacesd.local";
 const QUIC_DATAGRAM_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Reliable packets read ahead of the session loop. Past this the stream is
+/// left unread, so QUIC flow control holds the sender back.
+const MAX_READ_AHEAD_PACKETS: usize = 4;
+/// Longest a small message may wait for the peer to read.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Slowest link a payload is still given time for.
+const MIN_SEND_BYTES_PER_SEC: u64 = 64 * 1024;
 
 type NativeWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WebSocketSink = SplitSink<NativeWebSocket, Message>;
@@ -64,9 +70,19 @@ enum ClientSource {
 struct QuicSource {
     _endpoint: Endpoint,
     connection: quinn::Connection,
-    reliable: UnboundedReceiver<ReliableEvent>,
+    reliable: Receiver<ReliableEvent>,
     reassembler: VideoDatagramReassembler,
     pending: VecDeque<TransportEvent>,
+    /// The connection ended. Packets read before that are still delivered.
+    datagrams_ended: bool,
+}
+
+/// The reader task holds the receive stream, which keeps the connection (and
+/// its keep-alives) running until something closes it.
+impl Drop for QuicSource {
+    fn drop(&mut self) {
+        self.connection.close(0_u32.into(), b"client closed");
+    }
 }
 
 enum ReliableEvent {
@@ -101,7 +117,9 @@ impl ClientTransport {
         if url.starts_with("quic://") {
             Self::connect_quic(url, certificate_sha256).await
         } else {
-            let (socket, _) = tokio_tungstenite::connect_async(url).await?;
+            let config = Some(crate::v2::ws_config());
+            let (socket, _) =
+                tokio_tungstenite::connect_async_with_config(url, config, false).await?;
             let (sink, source) = socket.split();
             Ok(Self {
                 sink: ClientSink::WebSocket(sink),
@@ -118,18 +136,12 @@ impl ClientTransport {
         if parsed.scheme() != "quic" || parsed.path() != "" && parsed.path() != "/" {
             return Err("QUIC URL must be quic://HOST:PORT".into());
         }
-        let host = parsed.host_str().ok_or("QUIC URL has no host")?;
+        let host = crate::v2::resolver_host(&parsed).ok_or("QUIC URL has no host")?;
         let port = parsed.port().ok_or("QUIC URL has no port")?;
-        let mut addresses = tokio::net::lookup_host((host, port)).await?;
-        let server = addresses
-            .next()
-            .ok_or("QUIC host resolved to no addresses")?;
-        let bind = match server.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let mut endpoint = Endpoint::client(bind)?;
-        let rustls = rustls::ClientConfig::builder()
+        // Named, not the process default: a build with two providers has none.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let rustls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(PinnedCertificate::new(expected))
             .with_no_client_auth();
@@ -143,8 +155,8 @@ impl ClientTransport {
             .max_concurrent_bidi_streams(1_u8.into())
             .max_concurrent_uni_streams(0_u8.into());
         config.transport_config(Arc::new(transport));
-        endpoint.set_default_client_config(config);
-        let connection = endpoint.connect(server, QUIC_SERVER_NAME)?.await?;
+        let (endpoint, connection) =
+            cua_media_transport::quic::connect_host(&host, port, config).await?;
         let (send, reliable) = connection.open_bi().await?;
         Ok(Self {
             sink: ClientSink::Quic(send),
@@ -154,6 +166,7 @@ impl ClientTransport {
                 reliable: spawn_reliable_reader(reliable),
                 reassembler: VideoDatagramReassembler::default(),
                 pending: VecDeque::new(),
+                datagrams_ended: false,
             })),
         })
     }
@@ -168,10 +181,10 @@ impl ClientTransport {
         let header = WireHeader::Client(message);
         match &mut self.sink {
             ClientSink::WebSocket(sink) => {
-                sink.send(Message::Text(serde_json::to_string(&header)?))
-                    .await?;
+                let text = Message::Text(serde_json::to_string(&header)?);
+                bounded_send(0, sink.send(text)).await?;
             }
-            ClientSink::Quic(send) => write_packet(send, &header, &[]).await?,
+            ClientSink::Quic(send) => bounded_send(0, write_packet(send, &header, &[])).await?,
             ClientSink::V2 => {}
         }
         Ok(())
@@ -185,10 +198,12 @@ impl ClientTransport {
         let header = WireHeader::Client(message);
         match &mut self.sink {
             ClientSink::WebSocket(sink) => {
-                sink.send(Message::Binary(encode_packet(&header, payload)?))
-                    .await?;
+                let packet = Message::Binary(encode_packet(&header, payload)?);
+                bounded_send(payload.len(), sink.send(packet)).await?;
             }
-            ClientSink::Quic(send) => write_packet(send, &header, payload).await?,
+            ClientSink::Quic(send) => {
+                bounded_send(payload.len(), write_packet(send, &header, payload)).await?;
+            }
             // Payload messages (file clipboard) are not offered on v2.
             ClientSink::V2 => {}
         }
@@ -197,7 +212,7 @@ impl ClientTransport {
 
     pub(super) async fn send_pong(&mut self, payload: Vec<u8>) -> ClientResult<()> {
         if let ClientSink::WebSocket(sink) = &mut self.sink {
-            sink.send(Message::Pong(payload)).await?;
+            bounded_send(0, sink.send(Message::Pong(payload))).await?;
         }
         Ok(())
     }
@@ -272,8 +287,13 @@ impl ClientTransport {
                                 Some(ReliableEvent::Error(error)) => Err(error.into()),
                             };
                         }
-                        datagram = source.connection.read_datagram() => {
-                            let datagram = datagram?;
+                        datagram = source.connection.read_datagram(), if !source.datagrams_ended => {
+                            let Ok(datagram) = datagram else {
+                                // The reader task ends with the connection,
+                                // after the packets it already read.
+                                source.datagrams_ended = true;
+                                continue;
+                            };
                             let update = source.reassembler.push(&datagram, Instant::now())?;
                             if let Some(packet) = update.packet {
                                 let (header, payload) = decode_packet(&packet)?;
@@ -296,11 +316,27 @@ impl ClientTransport {
     }
 }
 
-fn spawn_reliable_reader<R>(mut reliable: R) -> UnboundedReceiver<ReliableEvent>
+/// Ends a send the peer never reads. The session loop awaits its sends, so an
+/// unbounded one would also stop the stall watchdog and the reconnect.
+async fn bounded_send<E>(
+    payload_len: usize,
+    send: impl Future<Output = Result<(), E>>,
+) -> ClientResult<()>
+where
+    E: std::error::Error + 'static,
+{
+    let transfer = Duration::from_secs(payload_len as u64 / MIN_SEND_BYTES_PER_SEC);
+    tokio::time::timeout(SEND_TIMEOUT + transfer, send)
+        .await
+        .map_err(|_| "the server stopped reading")??;
+    Ok(())
+}
+
+fn spawn_reliable_reader<R>(mut reliable: R) -> Receiver<ReliableEvent>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let (sender, receiver) = unbounded_channel();
+    let (sender, receiver) = channel(MAX_READ_AHEAD_PACKETS);
     tokio::spawn(async move {
         loop {
             let event = match read_packet(&mut reliable).await {
@@ -309,7 +345,7 @@ where
                 Err(error) => ReliableEvent::Error(error.to_string()),
             };
             let terminal = matches!(event, ReliableEvent::Closed | ReliableEvent::Error(_));
-            if sender.send(event).is_err() || terminal {
+            if sender.send(event).await.is_err() || terminal {
                 break;
             }
         }
@@ -402,7 +438,10 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_media_protocol::ServerMessage;
+    use cua_media_protocol::{
+        CodecEpoch, FrameSequence, GeometryEpoch, ServerMessage, VideoCodec, VideoFrameDescriptor,
+        WindowSessionId,
+    };
     use cua_media_transport::encode_packet;
     use tokio::io::AsyncWriteExt as _;
 
@@ -434,5 +473,179 @@ mod tests {
         };
         assert_eq!(header, WireHeader::Server(ServerMessage::Authenticated));
         assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reliable_reader_stops_reading_when_the_consumer_falls_behind() {
+        const PACKETS: usize = 64;
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let mut receiver = spawn_reliable_reader(reader);
+        let packet = encode_packet(&WireHeader::Server(ServerMessage::Authenticated), &[]).unwrap();
+        let writer = tokio::spawn(async move {
+            for _ in 0..PACKETS {
+                writer.write_all(&packet).await.unwrap();
+            }
+            writer
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!writer.is_finished(), "unread packets were buffered");
+        for _ in 0..PACKETS {
+            assert!(matches!(
+                receiver.recv().await,
+                Some(ReliableEvent::Packet(..))
+            ));
+        }
+        writer.await.unwrap();
+    }
+
+    async fn quic_client(bind: &str) -> (quinn::Connection, ClientTransport) {
+        let identity = cua_media_transport::quic::QuicIdentity::generate().unwrap();
+        let endpoint = Endpoint::server(
+            identity.server_config_with_alpns(&[]).unwrap(),
+            bind.parse().unwrap(),
+        )
+        .unwrap();
+        let url = format!("quic://{}", endpoint.local_addr().unwrap());
+        let server = tokio::spawn(async move { endpoint.accept().await.unwrap().await.unwrap() });
+        let client = ClientTransport::connect(&url, Some(&identity.certificate_sha256()), None)
+            .await
+            .unwrap();
+        (server.await.unwrap(), client)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_quic_transport_ends_its_connection() {
+        let (connection, client) = quic_client("127.0.0.1:0").await;
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .expect("a dropped transport must not keep the connection alive");
+    }
+
+    #[tokio::test]
+    async fn packets_sent_before_a_close_are_delivered() {
+        const PACKETS: usize = MAX_READ_AHEAD_PACKETS;
+        let (connection, mut client) = quic_client("127.0.0.1:0").await;
+        client
+            .send(ClientMessage::ListWindows {
+                on_screen_only: true,
+            })
+            .await
+            .unwrap();
+        let (mut send, _receive) = connection.accept_bi().await.unwrap();
+        for _ in 0..PACKETS {
+            write_packet(
+                &mut send,
+                &WireHeader::Server(ServerMessage::Authenticated),
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        connection.close(0_u32.into(), b"closed");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for _ in 0..PACKETS {
+            assert!(matches!(
+                client.next().await,
+                Ok(TransportEvent::Packet(
+                    WireHeader::Server(ServerMessage::Authenticated),
+                    _
+                ))
+            ));
+        }
+        assert!(matches!(
+            client.next().await,
+            Ok(TransportEvent::Closed) | Err(_)
+        ));
+    }
+
+    /// `localhost` has an IPv4 and an IPv6 address; the server has only the
+    /// one that is not resolved first.
+    #[tokio::test]
+    async fn a_quic_host_is_reached_at_any_of_its_addresses() {
+        let addresses: Vec<_> = tokio::net::lookup_host(("localhost", 0))
+            .await
+            .unwrap()
+            .collect();
+        let identity = cua_media_transport::quic::QuicIdentity::generate().unwrap();
+        let endpoint = Endpoint::server(
+            identity.server_config_with_alpns(&[]).unwrap(),
+            *addresses.last().unwrap(),
+        )
+        .unwrap();
+        let url = format!("quic://localhost:{}", endpoint.local_addr().unwrap().port());
+        let server = tokio::spawn(async move { endpoint.accept().await.unwrap().await.unwrap() });
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            ClientTransport::connect(&url, Some(&identity.certificate_sha256()), None),
+        )
+        .await
+        .expect("the other address answers")
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_urls_accept_ipv6_hosts() {
+        quic_client("[::1]:0").await;
+    }
+
+    #[tokio::test]
+    async fn a_websocket_packet_over_16_mib_arrives() {
+        const PAYLOAD: usize = 2560 * 2048 * 4;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let header = WireHeader::Video(VideoFrameDescriptor {
+                session_id: WindowSessionId("large".into()),
+                sequence: FrameSequence(1),
+                geometry_epoch: GeometryEpoch(1),
+                codec_epoch: CodecEpoch(1),
+                width_px: 2560,
+                height_px: 2048,
+                capture_timestamp_us: 1,
+                encode_duration_us: None,
+                codec: VideoCodec::Bgra,
+                keyframe: true,
+            });
+            let packet = encode_packet(&header, &vec![7; PAYLOAD]).unwrap();
+            // Fails when the client refuses it; the client's side is checked.
+            let _ = socket.send(Message::Binary(packet)).await;
+            let _ = socket.next().await;
+        });
+        let mut client = ClientTransport::connect(&url, None, None).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(30), client.next())
+            .await
+            .unwrap();
+        match event {
+            Ok(TransportEvent::Packet(_, payload)) => assert_eq!(payload.len(), PAYLOAD),
+            Ok(_) => panic!("not the packet"),
+            Err(error) => panic!("{error}"),
+        }
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sending_to_a_peer_that_stopped_reading_fails() {
+        let mut transport = super::super::tests::silent_websocket().await;
+        tokio::time::pause();
+        let payload = vec![0; 32 * 1024 * 1024];
+        tokio::time::timeout(
+            Duration::from_secs(3600),
+            transport.send_payload(
+                ClientMessage::SetClipboardFiles {
+                    files: Vec::new(),
+                    byte_len: payload.len() as u64,
+                },
+                &payload,
+            ),
+        )
+        .await
+        .expect("a stalled send must end")
+        .unwrap_err();
     }
 }

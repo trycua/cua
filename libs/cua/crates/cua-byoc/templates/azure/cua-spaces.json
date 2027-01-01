@@ -16,9 +16,8 @@
     },
     "issuerHost": {
       "type": "string",
-      "defaultValue": "oidc.cua.ai",
       "metadata": {
-        "description": "Cua's token issuer (change only for a self-hosted issuer)."
+        "description": "Your self-hosted OIDC token issuer host (for example oidc.example)."
       }
     },
     "location": {

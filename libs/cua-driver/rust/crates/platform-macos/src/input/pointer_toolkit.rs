@@ -112,20 +112,172 @@ pub fn classify_image_path(path: &str) -> Option<PointerReadingToolkit> {
         .map(|_| PointerReadingToolkit::Tk)
 }
 
-/// Return the pointer-reading toolkit mapped into `pid`, if any.
+/// Combined toolkit classification for one running process.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ProcessToolkitInfo {
+    /// Toolkit whose pointer events cannot be delivered via plain background
+    /// PID routing (Tk, LibreOffice VCL, GTK 3 Quartz).
+    pub(crate) pointer_reading: Option<PointerReadingToolkit>,
+    /// macOS Java AWT/Swing (`libawt_lwawt.dylib`), which reads delivered
+    /// `NSEvent` coordinates and takes normal mouse pacing without the
+    /// off-screen primer.
+    pub(crate) java_awt: bool,
+}
+
+/// Return `true` when `path` is macOS Java AWT's Lightweight AWT library
+/// (`libawt_lwawt.dylib`), which reads delivered `NSEvent` coordinates and
+/// accepts background mouse events with normal mouse pacing.
+fn classify_java_awt_image_path(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.eq_ignore_ascii_case("libawt_lwawt.dylib")
+}
+
 #[cfg(target_os = "macos")]
-pub fn detect(pid: i32) -> Option<PointerReadingToolkit> {
-    // Prefer the vnode-only flavor, which skips anonymous regions; fall back
-    // to the full walk on kernels that reject it.
-    match walk_regions(pid, PROC_PIDREGIONPATHINFO2) {
-        Some(found) => found,
-        None => walk_regions(pid, PROC_PIDREGIONPATHINFO).flatten(),
+type StartStamp = (u64, u64);
+
+#[cfg(target_os = "macos")]
+const MAX_CACHE_ENTRIES: usize = 128;
+
+#[cfg(target_os = "macos")]
+struct CachedToolkit {
+    stamp: StartStamp,
+    toolkit: PointerReadingToolkit,
+    last_used: u64,
+}
+
+/// Positive pointer-reading toolkit classifications, keyed by `pid` and
+/// validated against the process start stamp so PID reuse cannot inherit a
+/// stale result.
+///
+/// Only a found toolkit is cached. An absent toolkit is not a stable fact: a
+/// process loads its UI libraries after it is spawned (a launcher executable
+/// `dlopen`s its framework, a Python process imports `_tkinter` on demand), so
+/// a "no toolkit" answer taken early would stay wrong for the life of the
+/// process. A match is final because the scan stops at the first one.
+#[cfg(target_os = "macos")]
+struct ToolkitCache {
+    clock: u64,
+    entries: std::collections::HashMap<i32, CachedToolkit>,
+}
+
+#[cfg(target_os = "macos")]
+impl ToolkitCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, pid: i32, stamp: StartStamp) -> Option<PointerReadingToolkit> {
+        let entry = self.entries.get_mut(&pid).filter(|e| e.stamp == stamp)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.toolkit)
+    }
+
+    /// Remember `info` for `(pid, stamp)` when it names a toolkit; a negative
+    /// classification is never stored.
+    fn remember(&mut self, pid: i32, stamp: StartStamp, info: ProcessToolkitInfo) {
+        let Some(toolkit) = info.pointer_reading else {
+            return;
+        };
+        if !self.entries.contains_key(&pid) && self.entries.len() >= MAX_CACHE_ENTRIES {
+            if let Some((&oldest_pid, _)) =
+                self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+            {
+                self.entries.remove(&oldest_pid);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            pid,
+            CachedToolkit {
+                stamp,
+                toolkit,
+                last_used: self.clock,
+            },
+        );
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn detect(_pid: i32) -> Option<PointerReadingToolkit> {
-    None
+#[cfg(target_os = "macos")]
+fn toolkit_cache() -> &'static std::sync::Mutex<ToolkitCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ToolkitCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ToolkitCache::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn scan_process_toolkit(pid: i32) -> ProcessToolkitInfo {
+    let mut java_awt = false;
+    let pointer_reading = detect_matching(pid, |path| {
+        java_awt |= classify_java_awt_image_path(path);
+        classify_image_path(path)
+    });
+    ProcessToolkitInfo {
+        pointer_reading,
+        java_awt,
+    }
+}
+
+/// Return the toolkit classification for `pid`. A pointer-reading toolkit,
+/// once found, is cached by `(pid, kernel start time)` so repeated actions do
+/// not re-walk the target's VM regions; a process with no toolkit yet is
+/// re-scanned every time (see [`ToolkitCache`]). Keeps scanning after AWT so a
+/// toolkit that requires refusal or AppKit activation takes precedence even
+/// when both libraries are loaded.
+pub(crate) fn detect_info(pid: i32) -> ProcessToolkitInfo {
+    #[cfg(target_os = "macos")]
+    {
+        let stamp = crate::ax::enablement::process_start_stamp(pid);
+        if let Some(stamp) = stamp {
+            let hit = toolkit_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup(pid, stamp);
+            if let Some(toolkit) = hit {
+                return ProcessToolkitInfo {
+                    pointer_reading: Some(toolkit),
+                    java_awt: false,
+                };
+            }
+        }
+        // Perform kernel reads outside the cache mutex.
+        let info = scan_process_toolkit(pid);
+        if let Some(stamp) = stamp {
+            toolkit_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remember(pid, stamp, info);
+        }
+        info
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        ProcessToolkitInfo::default()
+    }
+}
+
+/// Return the pointer-reading toolkit mapped into `pid`, if any.
+pub fn detect(pid: i32) -> Option<PointerReadingToolkit> {
+    detect_info(pid).pointer_reading
+}
+
+#[cfg(test)]
+pub(crate) fn detect_for_click(pid: i32) -> (Option<PointerReadingToolkit>, bool) {
+    let info = detect_info(pid);
+    (info.pointer_reading, info.java_awt)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_matching<T>(pid: i32, mut matcher: impl FnMut(&str) -> Option<T>) -> Option<T> {
+    // Prefer the vnode-only flavor, which skips anonymous regions; fall back
+    // to the full walk on kernels that reject it.
+    match walk_regions_matching(pid, PROC_PIDREGIONPATHINFO2, &mut matcher) {
+        Some(found) => found,
+        None => walk_regions_matching(pid, PROC_PIDREGIONPATHINFO, &mut matcher).flatten(),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -177,7 +329,11 @@ struct ProcRegionWithPathInfo {
 /// Walk `pid`'s regions with `flavor`. `None` means the flavor was rejected
 /// before any region was read; `Some(result)` is a completed walk.
 #[cfg(target_os = "macos")]
-fn walk_regions(pid: i32, flavor: libc::c_int) -> Option<Option<PointerReadingToolkit>> {
+fn walk_regions_matching<T>(
+    pid: i32,
+    flavor: libc::c_int,
+    matcher: &mut impl FnMut(&str) -> Option<T>,
+) -> Option<Option<T>> {
     let size = std::mem::size_of::<ProcRegionWithPathInfo>();
     let mut address: u64 = 0;
     let mut read_any = false;
@@ -201,8 +357,8 @@ fn walk_regions(pid: i32, flavor: libc::c_int) -> Option<Option<PointerReadingTo
         read_any = true;
         // SAFETY: the kernel NUL-terminates `vip_path` within MAXPATHLEN.
         let path = unsafe { std::ffi::CStr::from_ptr(info.prp_vip_path.as_ptr()) };
-        if let Some(toolkit) = classify_image_path(&path.to_string_lossy()) {
-            return Some(Some(toolkit));
+        if let Some(matched) = matcher(&path.to_string_lossy()) {
+            return Some(Some(matched));
         }
         let region = info.prp_prinfo;
         let next = region.pri_address.saturating_add(region.pri_size);
@@ -301,7 +457,101 @@ mod tests {
         // The test binary maps no Tk image. A completed negative walk proves the
         // region flavor is readable for a same-user process.
         assert_eq!(detect(std::process::id() as i32), None);
-        assert!(walk_regions(std::process::id() as i32, PROC_PIDREGIONPATHINFO).is_some());
+        assert!(walk_regions_matching(
+            std::process::id() as i32,
+            PROC_PIDREGIONPATHINFO,
+            &mut classify_image_path
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn classifies_java_awt_lwawt_and_rejects_siblings() {
+        for path in [
+            "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/lib/libawt_lwawt.dylib",
+            "/Applications/Example.app/Contents/runtime/Contents/Home/lib/libawt_lwawt.dylib",
+        ] {
+            assert!(classify_java_awt_image_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/lib/libawt.dylib",
+            "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/lib/libjawt.dylib",
+            "/Applications/Example.app/Contents/Home/lib/libawt_lwawt.dylib.bak",
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+        ] {
+            assert!(!classify_java_awt_image_path(path), "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_java_awt_is_negative_for_a_non_java_process() {
+        assert!(!detect_for_click(std::process::id() as i32).1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn toolkit_cache_stores_only_positive_classifications() {
+        let mut cache = ToolkitCache::new();
+        let native = ProcessToolkitInfo::default();
+        let java = ProcessToolkitInfo {
+            java_awt: true,
+            ..Default::default()
+        };
+        let vcl = ProcessToolkitInfo {
+            pointer_reading: Some(PointerReadingToolkit::Vcl),
+            java_awt: false,
+        };
+
+        // A process that has not loaded its toolkit yet (a launcher that
+        // `dlopen`s its framework after spawn) must be re-scanned, so neither
+        // "nothing found" nor "AWT only" is remembered.
+        cache.remember(1, (10, 1), native);
+        cache.remember(1, (10, 1), java);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.lookup(1, (10, 1)), None);
+
+        // A found toolkit is final and reused for the same (pid, stamp).
+        cache.remember(1, (10, 1), vcl);
+        assert_eq!(cache.lookup(1, (10, 1)), Some(PointerReadingToolkit::Vcl));
+
+        // A later negative scan never erases or replaces a cached positive.
+        cache.remember(1, (10, 1), native);
+        assert_eq!(cache.lookup(1, (10, 1)), Some(PointerReadingToolkit::Vcl));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn toolkit_cache_invalidates_on_pid_reuse_and_bounds_size() {
+        let mut cache = ToolkitCache::new();
+        let tk = ProcessToolkitInfo {
+            pointer_reading: Some(PointerReadingToolkit::Tk),
+            java_awt: false,
+        };
+        cache.remember(1, (10, 1), tk);
+        // Same pid with a different kernel start stamp is a reused PID.
+        assert_eq!(cache.lookup(1, (20, 2)), None);
+        assert_eq!(cache.lookup(1, (10, 1)), Some(PointerReadingToolkit::Tk));
+        cache.remember(
+            1,
+            (20, 2),
+            ProcessToolkitInfo {
+                pointer_reading: Some(PointerReadingToolkit::GdkQuartz),
+                java_awt: false,
+            },
+        );
+        assert_eq!(
+            cache.lookup(1, (20, 2)),
+            Some(PointerReadingToolkit::GdkQuartz)
+        );
+        assert_eq!(cache.lookup(1, (10, 1)), None);
+
+        // Stays bounded at MAX_CACHE_ENTRIES by evicting the oldest entry.
+        for pid in 2..=(MAX_CACHE_ENTRIES as i32 + 10) {
+            cache.remember(pid, (1, pid as u64), tk);
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHE_ENTRIES);
     }
 
     /// Loads `_tkinter` without creating any window. Skips when the host

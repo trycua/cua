@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 
 use crate::{
@@ -44,7 +44,7 @@ const RESERVED: &[&str] = &[
 pub(crate) type HttpClient = Client<hyper_rustls::HttpsConnector<ProxyConnector>, Full<Bytes>>;
 
 /// One HTTP request to the spacesd.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct HttpCall {
     /// Method, for example `POST`.
     pub method: String,
@@ -61,8 +61,27 @@ pub struct HttpCall {
     pub max_response_bytes: Option<usize>,
 }
 
+/// Without what may be a secret: header values, the query and the body.
+impl std::fmt::Debug for HttpCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path.split_once('?').map_or(&*self.path, |(p, _)| p);
+        f.debug_struct("HttpCall")
+            .field("method", &self.method)
+            .field("path", &path)
+            .field("headers", &names(&self.headers))
+            .field("body_bytes", &self.body.len())
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
+}
+
+fn names(headers: &[(String, String)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
 /// The spacesd's answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpReply {
     /// Status code.
     pub status: u16,
@@ -70,6 +89,17 @@ pub struct HttpReply {
     pub headers: Vec<(String, String)>,
     /// Response body.
     pub body: Vec<u8>,
+}
+
+/// Without what may be a secret: header values and the body.
+impl std::fmt::Debug for HttpReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpReply")
+            .field("status", &self.status)
+            .field("headers", &names(&self.headers))
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
 }
 
 pub(crate) fn build_client(connect_timeout: Duration) -> Result<HttpClient> {
@@ -131,16 +161,16 @@ impl SpacesdClient {
             request.headers_mut().append(name, value);
         }
         let injector = HeaderInjector::new(&options.channel_config())?;
-        injector
-            .apply(&mut request)
-            .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
         let client = self.http_client()?;
         let limit = call
             .max_response_bytes
             .unwrap_or(DEFAULT_HTTP_RESPONSE_LIMIT);
         let timeout = call.timeout.unwrap_or(DEFAULT_HTTP_TIMEOUT);
         let exchange = async {
+            injector
+                .apply(&mut request)
+                .await
+                .map_err(|e| Error::Transport(e.to_string()))?;
             let response = client
                 .request(request)
                 .await
@@ -165,8 +195,12 @@ impl SpacesdClient {
             let body = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
-                .map_err(|_| {
-                    Error::Protocol("HTTP response exceeds the configured size limit".into())
+                .map_err(|e| {
+                    if e.is::<LengthLimitError>() {
+                        Error::Protocol("HTTP response exceeds the configured size limit".into())
+                    } else {
+                        Error::Transport(format!("the HTTP response broke off: {e}"))
+                    }
                 })?
                 .to_bytes()
                 .to_vec();
@@ -219,6 +253,27 @@ mod tests {
             "host",
         ] {
             assert!(validate(&call("/mcp", &[(name, "x")])).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn requests_and_replies_never_show_their_secrets() {
+        let headers = vec![("mcp-session-id".to_string(), "s3cret".to_string())];
+        let call = HttpCall {
+            body: b"s3cret".to_vec(),
+            headers: headers.clone(),
+            ..call("/mcp?key=s3cret", &[])
+        };
+        let reply = HttpReply {
+            status: 200,
+            headers,
+            body: b"s3cret".to_vec(),
+        };
+        for shown in [format!("{call:?}"), format!("{reply:?}")] {
+            assert!(shown.contains("mcp-session-id"), "{shown}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+            // Bytes print as numbers.
+            assert!(!shown.contains("115, 51"), "{shown}");
         }
     }
 

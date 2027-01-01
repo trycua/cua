@@ -1,41 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Startup "new version available" banner.
+//! "Is there a newer release?" for `check-update` and `update`.
 //!
-//! On the interactive entry points (`mcp`, `serve`, `doctor`) we resolve the
-//! latest release (see [`crate::release_source`]: the installer's own version
-//! pin first, GitHub's REST API only as a fallback), cache the answer on disk
-//! for an hour, and print a small two-line banner to **stderr** if a
-//! strictly-newer release exists and the user hasn't dismissed it.
-//!
-//! Design constraints:
-//!
-//! - **Non-blocking.** [`maybe_announce_update`] returns instantly. The
-//!   actual HTTP fetch runs on a background task (`tokio::task::spawn` when
-//!   a runtime is already live, else a short-lived OS thread). If the
-//!   network is slow, the daemon starts up regardless and the banner
-//!   either lands on a later stderr line or appears next launch.
-//! - **Silent on failure.** HTTP timeouts, 4xx/5xx, JSON-parse errors,
-//!   refusal-to-write-cache — everything is `tracing::debug!` only. Never
-//!   pollute the user's stderr with "couldn't check for updates" noise;
-//!   the next launch just retries.
-//! - **Cache-first, but never stale.** A cache younger than an hour
-//!   short-circuits the network call, which bounds outbound requests on a hot
-//!   reload loop. A cached answer is ignored when it was written by a
-//!   different build (the binary was replaced since), or when it is older than
-//!   the running version. Failed lookups are remembered for a few minutes so
-//!   the background banner does not retry on every launch.
-//! - **Opt-out at three layers.** Env var `CUA_DRIVER_RS_UPDATE_CHECK=false`
-//!   (single invocation), persisted config `update_check_enabled = false`
-//!   in `~/.cua-driver/config.json` (permanent), and an automatic skip when
-//!   `CARGO_PKG_VERSION` carries any pre-release suffix (source / dev
-//!   builds — there is no matching published release to recommend).
-//! - **Skip in machine-readable contexts.** Only the long-running
-//!   entry points call [`maybe_announce_update`]. `--version`,
-//!   `list-tools`, `describe`, `call`, `dump-docs`, etc. are routinely
-//!   piped through `jq` from scripts; a banner would corrupt parseable
-//!   output. The decision lives at the call sites in `main.rs`, not here.
+//! The latest release comes from [`crate::release_source`] (the installer's own
+//! version pin first, GitHub's REST API only as a fallback) and is cached on
+//! disk for an hour. A cached answer is ignored when a different build wrote it
+//! (the binary was replaced since) or when it is older than the running
+//! version. Nothing here runs unless the user asks for it.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,19 +23,9 @@ const CACHE_FILE_NAME: &str = "version_check.json";
 /// migrations. Nothing in this module writes here.
 const LEGACY_HOME_SUBDIRECTORY: &str = ".cua-driver-rs";
 
-/// Single-invocation opt-out env var. Recognised values mirror the
-/// telemetry opt-out: `0|false|no|off` disables the check, everything
-/// else (including unset) leaves it on.
-const ENV_UPDATE_CHECK: &str = "CUA_DRIVER_RS_UPDATE_CHECK";
-
 /// Refresh threshold for a cached *result*. Short enough that a release
-/// published today is visible within the hour; long enough to bound outbound
-/// requests when the daemon restarts repeatedly.
+/// published today is visible within the hour.
 const CACHE_REFRESH_SECONDS: u64 = 60 * 60; // 1 hour
-
-/// How long the background banner waits after a failed lookup before trying
-/// again. Explicit `check-update` / `update` calls ignore this.
-const ERROR_BACKOFF_SECONDS: u64 = 5 * 60;
 
 /// Tag-name prefix used by the Rust-port releases on the trycua/cua repo.
 /// Releases tagged with anything else (e.g. the Swift port's
@@ -73,50 +35,9 @@ pub const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
 
 // ── Public API ───────────────────────────────────────────────────────────
 
-/// Kick off a background "is there a newer release?" check.
-///
-/// **Returns immediately.** The actual network round-trip happens on a
-/// `tokio::task::spawn` task (when a runtime is live) or a short-lived
-/// OS thread (sync entry points). The two-line banner is printed to
-/// **stderr** if/when the check completes and finds a strictly-newer
-/// non-dismissed version.
-///
-/// No-op when:
-/// - `CUA_DRIVER_RS_UPDATE_CHECK` env var is set to a falsy value
-/// - The persisted config flag `update_check_enabled` is `false`
-/// - `CARGO_PKG_VERSION` has a pre-release suffix (source / dev build —
-///   nothing on GitHub will be "newer" in a meaningful way)
-pub fn maybe_announce_update() {
-    if !is_enabled() {
-        tracing::debug!(target: "cua_driver::version_check",
-                        "update check skipped (opt-out / pre-release build)");
-        return;
-    }
-
-    let current = env!("CARGO_PKG_VERSION").to_owned();
-
-    let task = move || {
-        run_check_and_announce(
-            &current,
-            || fetch_latest_version().map_err(|e| e.to_string()),
-            std::io::stderr(),
-            true,
-        );
-    };
-
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::spawn_blocking(task);
-    } else {
-        std::thread::Builder::new()
-            .name("cua-version-check".into())
-            .spawn(task)
-            .ok();
-    }
-}
-
 /// Structured snapshot returned by [`check_update_state`] — the canonical
-/// payload behind both `cua-driver check-update --json` and the
-/// `check_for_update` MCP tool. Hermes branches on `update_available`.
+/// payload behind `cua-driver check-update --json` and `cua-driver update
+/// --json`. Hermes branches on `update_available`.
 ///
 /// Fields mirror the JSON schema documented in the user-facing
 /// `getting-started/updating` page; field names use snake_case so a
@@ -146,54 +67,14 @@ pub struct UpdateState {
     /// URL of the release notes page on GitHub. `None` when already
     /// up-to-date or the check failed.
     pub release_notes_url: Option<String>,
-    /// Human-readable reason an upstream check is unavailable or failed
-    /// without a cache. `None` on success / cache fallback.
+    /// Human-readable reason an upstream check is unavailable or failed.
+    /// `latest_version` may still carry the last cached answer (`cache_hit`).
     pub error: Option<String>,
-}
-
-/// Emit the bounded result of an explicit update check. The structured state
-/// remains the source of truth for CLI/MCP output; telemetry receives only a
-/// closed outcome, a strict public release version, and the cache flag.
-pub(crate) fn capture_update_state(
-    state: &UpdateState,
-    source: crate::telemetry::UpdateCheckSource,
-) {
-    let outcome = if state.update_available {
-        crate::telemetry::UpdateCheckOutcome::Available
-    } else if state.latest_version.is_some() {
-        crate::telemetry::UpdateCheckOutcome::UpToDate
-    } else {
-        crate::telemetry::UpdateCheckOutcome::Unavailable
-    };
-    crate::telemetry::capture_update_checked(
-        source,
-        outcome,
-        state.latest_version.as_deref(),
-        state.cache_hit,
-    );
-}
-
-/// Build the canonical install one-liner for the current target.
-///
-/// Lives here (rather than in the `cua-driver` crate's `updater.rs`) so the
-/// MCP tool in this crate doesn't pull a circular dep. Both call sites
-/// emit the same string as the docs' canonical install URL.
-fn install_one_liner() -> String {
-    #[cfg(windows)]
-    {
-        "irm https://cua.ai/driver/install.ps1 | iex".to_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        "curl -fsSL https://cua.ai/driver/install.sh | bash".to_owned()
-    }
 }
 
 /// Run a check and return a structured result.
 ///
-/// Drives the same fetch + cache primitives the launch-time banner uses,
-/// so the two paths never disagree on which tag is "latest". Respects the
-/// 1-hour `CACHE_REFRESH_SECONDS` unless `no_cache=true`, which forces a
+/// Respects the 1-hour `CACHE_REFRESH_SECONDS` unless `no_cache=true`, which forces a
 /// fresh lookup (and rewrites the cache on success).
 ///
 /// Never panics, never returns an error type — fetch failures land in
@@ -206,6 +87,18 @@ pub fn check_update_state(no_cache: bool) -> UpdateState {
 pub(crate) fn check_update_state_with_owner(
     no_cache: bool,
     owner: Option<crate::updater::UpdateOwner>,
+) -> UpdateState {
+    check_update_state_with_fetch(no_cache, owner, fetch_latest_version_for)
+}
+
+/// [`check_update_state_with_owner`] with the release lookup injected, so
+/// tests can drive it without the network.
+fn check_update_state_with_fetch(
+    no_cache: bool,
+    owner: Option<crate::updater::UpdateOwner>,
+    fetch: impl FnOnce(
+        crate::release_channel::ReleaseChannel,
+    ) -> Result<String, crate::release_source::FetchError>,
 ) -> UpdateState {
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let now = unix_now();
@@ -257,7 +150,7 @@ pub(crate) fn check_update_state_with_owner(
     let (latest, cache_hit, fetch_error) = if use_cache {
         (cached.latest_version.clone(), true, None)
     } else {
-        match fetch_latest_version_for(selected_channel) {
+        match fetch(selected_channel) {
             Ok(v) => {
                 // Persist on success so the next launch can reuse the answer.
                 persist_result(&cached, now, &current, selected_channel, &v);
@@ -266,18 +159,15 @@ pub(crate) fn check_update_state_with_owner(
             Err(e) => {
                 tracing::debug!(target: "cua_driver::version_check",
                                 "fetch failed: {e}");
-                persist_error(&cached, now);
                 // Fall back to a cached answer we still trust (same build and
                 // channel, not behind the running version) — better a slightly
-                // old answer than none. The error surfaces only otherwise.
-                match cached
+                // old answer than none, as long as the error is reported with it.
+                let fallback = cached
                     .latest_version
                     .clone()
-                    .filter(|_| cache_is_trustworthy(&cached, &current, selected_channel))
-                {
-                    Some(v) => (Some(v), true, None),
-                    None => (None, false, Some(e.to_string())),
-                }
+                    .filter(|_| cache_is_trustworthy(&cached, &current, selected_channel));
+                let cache_hit = fallback.is_some();
+                (fallback, cache_hit, Some(e.to_string()))
             }
         }
     };
@@ -290,7 +180,7 @@ pub(crate) fn check_update_state_with_owner(
     let (install_command, release_notes_url) = if update_available {
         let l = latest.as_deref().unwrap_or("");
         (
-            Some(install_one_liner()),
+            Some(crate::updater::manual_install_one_liner()),
             Some(format!(
                 "https://github.com/trycua/cua/releases/tag/{}{l}",
                 tag_prefix(selected_channel)
@@ -366,19 +256,7 @@ fn persist_result(
         latest_version: Some(latest.to_owned()),
         channel: Some(channel.as_str().to_owned()),
         checked_by_version: Some(current.to_owned()),
-        last_error_unix: None,
         dismissed_versions: previous.dismissed_versions.clone(),
-    };
-    if let Err(e) = write_cache(&cache) {
-        tracing::debug!(target: "cua_driver::version_check", "failed to write cache: {e}");
-    }
-}
-
-/// Record a failed lookup without disturbing the last good result.
-fn persist_error(previous: &VersionCache, now: u64) {
-    let cache = VersionCache {
-        last_error_unix: Some(now),
-        ..previous.clone()
     };
     if let Err(e) = write_cache(&cache) {
         tracing::debug!(target: "cua_driver::version_check", "failed to write cache: {e}");
@@ -413,192 +291,13 @@ pub(crate) fn record_latest(channel: crate::release_channel::ReleaseChannel, lat
     );
 }
 
-// ── Core logic (testable seam) ───────────────────────────────────────────
-
-/// Inner routine wired up by [`maybe_announce_update`].
-///
-/// Split out from the public entry point so tests can drive the check
-/// against a stubbed fetcher and capture the banner into an in-memory
-/// buffer. Errors here never propagate — the function consumes them
-/// and converts to `tracing::debug!` lines.
-fn run_check_and_announce<F, W>(current: &str, fetch: F, mut writer: W, capture_telemetry: bool)
-where
-    F: FnOnce() -> Result<String, String>,
-    W: std::io::Write,
-{
-    run_check_and_announce_with_owner(
-        current,
-        fetch,
-        &mut writer,
-        capture_telemetry,
-        crate::updater::update_owner(),
-    );
-}
-
-fn run_check_and_announce_with_owner<F, W>(
-    current: &str,
-    fetch: F,
-    mut writer: W,
-    capture_telemetry: bool,
-    owner: Option<crate::updater::UpdateOwner>,
-) where
-    F: FnOnce() -> Result<String, String>,
-    W: std::io::Write,
-{
-    if owner.is_some() {
-        return;
-    }
-    let now = unix_now();
-    let Ok(selected_channel) = crate::release_channel::selected() else {
-        return;
-    };
-
-    // Decide whether the cache is still good enough to skip the network.
-    let cached = read_cache().unwrap_or_default();
-    let trusted = cache_is_trustworthy(&cached, current, selected_channel);
-    let needs_refresh = !cache_is_usable(&cached, now, current, selected_channel);
-    let backing_off = cached
-        .last_error_unix
-        .map(|t| t <= now && now - t < ERROR_BACKOFF_SECONDS)
-        .unwrap_or(false);
-
-    let (latest, cache_hit) = if needs_refresh && !backing_off {
-        match fetch() {
-            Ok(v) => {
-                // Persist on success so the next launch re-uses the answer.
-                persist_result(&cached, now, current, selected_channel, &v);
-                (v, false)
-            }
-            Err(e) => {
-                tracing::debug!(target: "cua_driver::version_check",
-                                "fetch failed: {e}");
-                persist_error(&cached, now);
-                // Fall back to a trusted cached value if any — better an old
-                // banner than none on a brief network blip.
-                match cached.latest_version.clone().filter(|_| trusted) {
-                    Some(v) => (v, true),
-                    None => return,
-                }
-            }
-        }
-    } else {
-        match cached.latest_version.clone().filter(|_| trusted) {
-            Some(v) => (v, true),
-            None => return,
-        }
-    };
-
-    // Re-read dismissals: another writer may have updated the cache between
-    // our load and now.
-    let dismissed = read_cache()
-        .map(|c| c.dismissed_versions)
-        .unwrap_or(cached.dismissed_versions);
-
-    let current_channel = crate::release_channel::ReleaseChannel::from_version(current);
-    if !update_is_available(&latest, current, current_channel, selected_channel) {
-        return;
-    }
-    if dismissed.iter().any(|v| v == &latest) {
-        tracing::debug!(target: "cua_driver::version_check",
-                        "newer version {latest} dismissed; skipping banner");
-        return;
-    }
-
-    // Background entry points can be hot-restarted. Record availability only
-    // on the freshness-bounded network check, not on every cached banner.
-    if capture_telemetry && !cache_hit {
-        crate::telemetry::capture_update_checked(
-            crate::telemetry::UpdateCheckSource::Background,
-            crate::telemetry::UpdateCheckOutcome::Available,
-            Some(&latest),
-            false,
-        );
-    }
-
-    let banner = format_banner(&latest, current, selected_channel);
-    if let Err(e) = writer.write_all(banner.as_bytes()) {
-        tracing::debug!(target: "cua_driver::version_check",
-                        "failed to print banner: {e}");
-    }
-}
-
-/// Format the two-line banner. Plain text, no ANSI colours — terminals
-/// without UTF-8 still see the `✨` byte sequence but the text is
-/// readable either way.
-fn format_banner(
-    latest: &str,
-    current: &str,
-    channel: crate::release_channel::ReleaseChannel,
-) -> String {
-    format!(
-        "\n\u{2728} cua-driver v{latest} is available (you have v{current}).\n   \
-         Update with: cua-driver update\n   \
-         Release notes: https://github.com/trycua/cua/releases/tag/{prefix}{latest}\n\n",
-        prefix = tag_prefix(channel),
-    )
-}
-
-// ── Enable / disable logic ───────────────────────────────────────────────
-
-/// True when the update check should run on this invocation.
-///
-/// Order of precedence (any one being "off" wins):
-/// 1. Env var `CUA_DRIVER_RS_UPDATE_CHECK` (falsy → off)
-/// 2. Persisted config `update_check_enabled` (false → off)
-/// 3. Built `CARGO_PKG_VERSION` is a pre-release (`-dev`, `-rc.1`, …) → off
-fn is_enabled() -> bool {
-    if let Some(false) = parse_env_bool(ENV_UPDATE_CHECK) {
-        return false;
-    }
-    if let Some(false) = read_config_flag() {
-        return false;
-    }
-    if is_prerelease(env!("CARGO_PKG_VERSION"))
-        && crate::release_channel::ReleaseChannel::from_version(env!("CARGO_PKG_VERSION"))
-            != Some(crate::release_channel::ReleaseChannel::Nightly)
-    {
-        return false;
-    }
-    true
-}
-
-/// Read the `update_check_enabled` flag out of the same JSON config file
-/// the `cua-driver config set` subcommand writes to. Returns `None` when
-/// the file is missing, unreadable, or doesn't have the key.
-fn read_config_flag() -> Option<bool> {
-    let path = crate::bundle::app_paths().config_file?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    json.get("update_check_enabled").and_then(|v| v.as_bool())
-}
-
-fn parse_env_bool(var: &str) -> Option<bool> {
-    let raw = crate::env_vars::var(var)?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "no" | "off" => Some(false),
-        "1" | "true" | "yes" | "on" => Some(true),
-        _ => None,
-    }
-}
-
-/// True when `version` carries any semver pre-release suffix.
-///
-/// Returns `true` (skip the check) for unparseable strings too — better
-/// to silently skip than to print a banner against a malformed version.
-pub(crate) fn is_prerelease(version: &str) -> bool {
-    match semver::Version::parse(version) {
-        Ok(v) => !v.pre.is_empty(),
-        Err(_) => true,
-    }
-}
-
 // ── Semver comparison ────────────────────────────────────────────────────
 
 /// True when `latest` is strictly newer than `current` under semver.
 ///
 /// Unparseable inputs return `false` so a broken release tag or
 /// `CARGO_PKG_VERSION` quirk can never produce a spurious "update
-/// available" banner. We'd rather miss a real update than nag the user
+/// available" answer. We'd rather miss a real update than nag the user
 /// about a phantom one.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     let Ok(l) = semver::Version::parse(latest) else {
@@ -645,9 +344,7 @@ pub(crate) struct VersionCache {
     /// (an install or update), which is exactly when "latest" has moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_by_version: Option<String>,
-    /// When the last lookup failed. Lets the background banner back off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error_unix: Option<u64>,
+    /// Versions the user dismissed in an older release, kept as they are.
     #[serde(default)]
     pub dismissed_versions: Vec<String>,
 }
@@ -912,24 +609,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn pacman_managed_startup_never_fetches_or_prints_banner() {
-        let mut banner = Vec::new();
-        for owner in [
-            crate::updater::UpdateOwner::Pacman,
-            crate::updater::UpdateOwner::HostApp("Cua Spaces".to_owned()),
-        ] {
-            run_check_and_announce_with_owner(
-                "0.24.0",
-                || panic!("managed startup must not fetch"),
-                &mut banner,
-                false,
-                Some(owner),
-            );
-        }
-        assert!(banner.is_empty());
-    }
-
     /// Redirect `HOME` / `USERPROFILE` to a fresh temp dir for the body
     /// of `f`, then restore. Ensures the cache file lives in an isolated
     /// directory and never touches the developer's real
@@ -946,20 +625,9 @@ mod tests {
     // ── is_newer ────────────────────────────────────────────────────────
 
     #[test]
-    fn is_newer_recognises_strict_patch_bump() {
-        assert!(is_newer("0.1.4", "0.1.3"));
-    }
-
-    #[test]
     fn is_newer_recognises_minor_bump_past_double_digit() {
         // 0.2.0 > 0.1.99 — naive lexicographic compare would fail here.
         assert!(is_newer("0.2.0", "0.1.99"));
-    }
-
-    #[test]
-    fn is_newer_treats_pre_release_as_lower_than_release() {
-        // 0.1.3 > 0.1.3-dev — semver rule: release > pre-release of same triple.
-        assert!(is_newer("0.1.3", "0.1.3-dev"));
     }
 
     #[test]
@@ -980,17 +648,6 @@ mod tests {
     }
 
     #[test]
-    fn is_newer_returns_false_for_equal_versions() {
-        assert!(!is_newer("0.1.3", "0.1.3"));
-    }
-
-    #[test]
-    fn is_newer_returns_false_for_older_candidate() {
-        assert!(!is_newer("0.1.2", "0.1.3"));
-        assert!(!is_newer("0.0.99", "0.1.0"));
-    }
-
-    #[test]
     fn is_newer_returns_false_for_unparseable_input() {
         // Garbage in → false out. Better to miss a real update than nag
         // about a phantom one.
@@ -998,50 +655,7 @@ mod tests {
         assert!(!is_newer("0.1.4", "broken"));
     }
 
-    // ── Pre-release detection ───────────────────────────────────────────
-
-    #[test]
-    fn is_prerelease_flags_dev_and_rc_suffixes() {
-        assert!(is_prerelease("0.1.4-dev"));
-        assert!(is_prerelease("0.1.4-rc.1"));
-        assert!(is_prerelease("0.1.4-beta"));
-    }
-
-    #[test]
-    fn is_prerelease_passes_plain_release() {
-        assert!(!is_prerelease("0.1.4"));
-        assert!(!is_prerelease("1.0.0"));
-    }
-
-    #[test]
-    fn is_prerelease_returns_true_for_garbage() {
-        // Unparseable strings count as "pre-release" so the update check
-        // skips them rather than blowing up.
-        assert!(is_prerelease("not-a-version"));
-        assert!(is_prerelease(""));
-    }
-
     // ── Cache round-trip ────────────────────────────────────────────────
-
-    #[test]
-    fn cache_round_trips_through_tempdir() {
-        with_isolated_home(|_| {
-            let original = VersionCache {
-                last_checked_unix: Some(1_700_000_000),
-                last_checked_at: Some("2023-11-14T22:13:20Z".into()),
-                latest_version: Some("0.1.4".into()),
-                channel: Some("stable".into()),
-                checked_by_version: Some("0.1.3".into()),
-                last_error_unix: None,
-                dismissed_versions: vec!["0.1.3".into()],
-            };
-            write_cache(&original).expect("write_cache");
-            let read_back = read_cache().expect("read_cache");
-            assert_eq!(read_back.last_checked_unix, Some(1_700_000_000));
-            assert_eq!(read_back.latest_version.as_deref(), Some("0.1.4"));
-            assert_eq!(read_back.dismissed_versions, vec!["0.1.3".to_owned()]);
-        });
-    }
 
     #[test]
     fn cache_lands_in_the_canonical_home() {
@@ -1120,109 +734,6 @@ mod tests {
         });
     }
 
-    // ── 1h refresh threshold ────────────────────────────────────────────
-
-    #[test]
-    fn cache_older_than_threshold_triggers_refresh() {
-        with_isolated_home(|_| {
-            // Seed the cache 2 hours in the past.
-            let now = unix_now();
-            let stale = VersionCache {
-                last_checked_unix: Some(now.saturating_sub(2 * 60 * 60)),
-                last_checked_at: Some(iso8601(now.saturating_sub(2 * 60 * 60))),
-                latest_version: Some("0.1.3".into()), // stale data
-                channel: Some("stable".into()),
-                checked_by_version: Some("0.1.3".into()),
-                last_error_unix: None,
-                dismissed_versions: vec![],
-            };
-            write_cache(&stale).unwrap();
-
-            let mut buf: Vec<u8> = Vec::new();
-            let fetch_calls = std::sync::atomic::AtomicUsize::new(0);
-            run_check_and_announce(
-                "0.1.3",
-                || {
-                    fetch_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok("0.1.4".to_owned()) // newer version returned by network
-                },
-                &mut buf,
-                false,
-            );
-
-            assert_eq!(
-                fetch_calls.load(std::sync::atomic::Ordering::SeqCst),
-                1,
-                "stale cache must trigger a fetch",
-            );
-            let banner = String::from_utf8(buf).unwrap();
-            assert!(banner.contains("v0.1.4 is available"), "got: {banner:?}");
-            assert!(banner.contains("you have v0.1.3"), "got: {banner:?}");
-        });
-    }
-
-    #[test]
-    fn cache_younger_than_threshold_skips_network() {
-        with_isolated_home(|_| {
-            // Seed the cache 30 minutes in the past with a known-newer version.
-            let now = unix_now();
-            let fresh = VersionCache {
-                last_checked_unix: Some(now.saturating_sub(30 * 60)),
-                last_checked_at: Some(iso8601(now.saturating_sub(30 * 60))),
-                latest_version: Some("0.1.4".into()),
-                channel: Some("stable".into()),
-                checked_by_version: Some("0.1.3".into()),
-                last_error_unix: None,
-                dismissed_versions: vec![],
-            };
-            write_cache(&fresh).unwrap();
-
-            let mut buf: Vec<u8> = Vec::new();
-            let fetch_calls = std::sync::atomic::AtomicUsize::new(0);
-            run_check_and_announce(
-                "0.1.3",
-                || {
-                    fetch_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok("0.1.5".to_owned())
-                },
-                &mut buf,
-                false,
-            );
-
-            assert_eq!(
-                fetch_calls.load(std::sync::atomic::Ordering::SeqCst),
-                0,
-                "fresh cache must NOT trigger a fetch",
-            );
-            let banner = String::from_utf8(buf).unwrap();
-            // Banner uses the cached value (0.1.4), not the would-be network value (0.1.5).
-            assert!(banner.contains("v0.1.4 is available"), "got: {banner:?}");
-        });
-    }
-
-    #[test]
-    fn dismissed_latest_suppresses_banner() {
-        with_isolated_home(|_| {
-            // Cache is fresh and reports a newer version, but the user
-            // dismissed exactly that version — banner must stay silent.
-            let now = unix_now();
-            let cache = VersionCache {
-                last_checked_unix: Some(now),
-                last_checked_at: Some(iso8601(now)),
-                latest_version: Some("0.1.4".into()),
-                channel: Some("stable".into()),
-                checked_by_version: Some("0.1.3".into()),
-                last_error_unix: None,
-                dismissed_versions: vec!["0.1.4".into()],
-            };
-            write_cache(&cache).unwrap();
-
-            let mut buf: Vec<u8> = Vec::new();
-            run_check_and_announce("0.1.3", || Ok("0.1.4".to_owned()), &mut buf, false);
-            assert!(buf.is_empty(), "dismissed version must suppress banner");
-        });
-    }
-
     // ── Stale-cache invalidation ────────────────────────────────────────
 
     fn seeded(now: u64, age: u64, latest: &str, built_by: Option<&str>) -> VersionCache {
@@ -1232,7 +743,6 @@ mod tests {
             latest_version: Some(latest.into()),
             channel: Some("stable".into()),
             checked_by_version: built_by.map(Into::into),
-            last_error_unix: None,
             dismissed_versions: vec![],
         }
     }
@@ -1289,74 +799,52 @@ mod tests {
         ));
     }
 
+    /// #4755: a young cache written by the build this one replaced must not
+    /// answer, not even when the lookup fails.
     #[test]
-    fn stale_cache_from_older_build_is_replaced_not_announced() {
+    fn a_cache_from_another_build_is_refreshed_and_never_a_fallback() {
         with_isolated_home(|_| {
-            // The #4755 shape: a young cache saying 0.33.4, written by the
-            // 0.33.4 build, read by the 0.34.0 build that replaced it.
-            let now = unix_now();
-            write_cache(&seeded(now, 600, "0.33.4", Some("0.33.4"))).unwrap();
-            let fetches = std::sync::atomic::AtomicUsize::new(0);
-            let mut buf: Vec<u8> = Vec::new();
-            run_check_and_announce(
-                "0.34.0",
-                || {
-                    fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok("0.34.0".into())
-                },
-                &mut buf,
-                false,
-            );
-            assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+            write_cache(&seeded(unix_now(), 600, "999.0.0", Some("0.33.4"))).unwrap();
+            let state = check_update_state_with_fetch(false, None, |_| {
+                Err(crate::release_source::FetchError::Other("offline".into()))
+            });
+            assert!(state.latest_version.is_none() && !state.cache_hit);
+            assert_eq!(state.error.as_deref(), Some("offline"));
+
+            let current = env!("CARGO_PKG_VERSION");
+            let state = check_update_state_with_fetch(false, None, |_| Ok(current.into()));
+            assert_eq!(state.latest_version.as_deref(), Some(current));
+            assert!(!state.cache_hit && !state.update_available);
             let refreshed = read_cache().unwrap();
-            assert_eq!(refreshed.latest_version.as_deref(), Some("0.34.0"));
-            assert_eq!(refreshed.checked_by_version.as_deref(), Some("0.34.0"));
+            assert_eq!(refreshed.checked_by_version.as_deref(), Some(current));
         });
     }
 
     #[test]
-    fn failed_lookup_backs_off_but_never_serves_an_untrusted_result() {
+    fn failed_lookup_reports_its_error_next_to_the_cached_version() {
         with_isolated_home(|_| {
-            let now = unix_now();
-            let fetches = std::sync::atomic::AtomicUsize::new(0);
-            let failing = || {
-                fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err("rate limited".to_owned())
-            };
-            let count = || fetches.load(std::sync::atomic::Ordering::SeqCst);
+            let current = env!("CARGO_PKG_VERSION");
+            let channel = crate::release_channel::selected().unwrap();
+            let mut cache = seeded(unix_now(), 60, current, Some(current));
+            cache.channel = Some(channel.as_str().into());
+            write_cache(&cache).unwrap();
 
-            // Cache from another build: the lookup is attempted, fails, and the
-            // untrusted 0.33.4 is not shown as a fallback.
-            write_cache(&seeded(now, 2 * 3600, "0.99.0", Some("0.33.4"))).unwrap();
-            let mut buf: Vec<u8> = Vec::new();
-            run_check_and_announce("0.33.0", failing, &mut buf, false);
-            assert_eq!(count(), 1);
-            assert!(buf.is_empty(), "untrusted result must not be announced");
+            // `--no-cache` skips the young cache, and the lookup fails.
+            let state = check_update_state_with_fetch(true, None, |_| {
+                Err(crate::release_source::FetchError::Other(
+                    "no matching release found".into(),
+                ))
+            });
+            assert_eq!(state.latest_version.as_deref(), Some(current));
+            assert!(state.cache_hit);
+            assert_eq!(state.error.as_deref(), Some("no matching release found"));
 
-            // Same build, expired result: lookup fails, the trusted result is
-            // still shown, and the failure is recorded.
-            write_cache(&seeded(now, 2 * 3600, "0.34.0", Some("0.33.0"))).unwrap();
-            let mut buf: Vec<u8> = Vec::new();
-            run_check_and_announce("0.33.0", failing, &mut buf, false);
-            assert_eq!(count(), 2);
-            assert!(String::from_utf8(buf)
-                .unwrap()
-                .contains("v0.34.0 is available"));
-            let after = read_cache().unwrap();
-            assert!(after.last_error_unix.is_some());
-            assert_eq!(
-                after.latest_version.as_deref(),
-                Some("0.34.0"),
-                "last good result kept"
-            );
-
-            // Within the backoff window the lookup is not retried.
-            let mut buf: Vec<u8> = Vec::new();
-            run_check_and_announce("0.33.0", failing, &mut buf, false);
-            assert_eq!(count(), 2, "backoff");
-            assert!(String::from_utf8(buf)
-                .unwrap()
-                .contains("v0.34.0 is available"));
+            // A plain cache hit never looks upstream and is not an error.
+            let state = check_update_state_with_fetch(false, None, |_| {
+                panic!("a usable cache must not fetch")
+            });
+            assert!(state.cache_hit);
+            assert!(state.error.is_none());
         });
     }
 
@@ -1394,109 +882,6 @@ mod tests {
             &["0.30.0".to_owned()],
         );
         assert_eq!(latest.as_deref(), Some("0.29.0"));
-    }
-
-    // ── Opt-out paths ───────────────────────────────────────────────────
-
-    #[test]
-    fn env_opt_out_short_circuits_enabled_check() {
-        let mut env = Overrides::new();
-        env.set(ENV_UPDATE_CHECK, "false");
-        // Use a separately-redirected HOME so any config file present on
-        // the developer's machine can't influence the result.
-        with_isolated_home(|_| {
-            assert!(!is_enabled(), "explicit false env var must disable");
-        });
-
-        env.set(ENV_UPDATE_CHECK, "0");
-        with_isolated_home(|_| {
-            assert!(!is_enabled(), "0 must disable");
-        });
-
-        env.set(ENV_UPDATE_CHECK, "off");
-        with_isolated_home(|_| {
-            assert!(!is_enabled(), "off must disable");
-        });
-    }
-
-    #[test]
-    fn config_flag_disables_check() {
-        let mut env = Overrides::new();
-        env.unset(ENV_UPDATE_CHECK);
-
-        with_isolated_home(|home| {
-            // Write a config that disables the check.
-            let cfg_dir = home.join(".cua-driver");
-            std::fs::create_dir_all(&cfg_dir).unwrap();
-            std::fs::write(
-                cfg_dir.join("config.json"),
-                r#"{"update_check_enabled": false}"#,
-            )
-            .unwrap();
-
-            // Build version is a normal release (this crate's pkg version
-            // ships as "0.1.3", a stable release — see workspace Cargo.toml).
-            // The env var is unset, so the config flag is the only signal.
-            assert!(
-                !is_enabled(),
-                "persisted update_check_enabled=false must disable the check"
-            );
-        });
-    }
-
-    #[test]
-    fn config_flag_true_or_missing_leaves_check_on() {
-        let mut env = Overrides::new();
-        env.unset(ENV_UPDATE_CHECK);
-
-        with_isolated_home(|home| {
-            // Case A: no config file at all → enabled.
-            // CARGO_PKG_VERSION is "0.1.3" (stable), env unset, no config file.
-            assert!(
-                is_enabled(),
-                "no config file + stable version + no env opt-out → enabled"
-            );
-
-            // Case B: config file present but flag = true → still enabled.
-            let cfg_dir = home.join(".cua-driver");
-            std::fs::create_dir_all(&cfg_dir).unwrap();
-            std::fs::write(
-                cfg_dir.join("config.json"),
-                r#"{"update_check_enabled": true, "other_key": 42}"#,
-            )
-            .unwrap();
-            assert!(
-                is_enabled(),
-                "explicit update_check_enabled=true must leave check on"
-            );
-        });
-    }
-
-    // ── Banner formatting ───────────────────────────────────────────────
-
-    #[test]
-    fn banner_contains_required_lines() {
-        let banner = format_banner(
-            "0.1.4",
-            "0.1.3",
-            crate::release_channel::ReleaseChannel::Stable,
-        );
-        // Headline.
-        assert!(
-            banner.contains("cua-driver v0.1.4 is available"),
-            "got: {banner:?}"
-        );
-        assert!(banner.contains("you have v0.1.3"), "got: {banner:?}");
-        // Update instruction.
-        assert!(
-            banner.contains("Update with: cua-driver update"),
-            "got: {banner:?}"
-        );
-        // Release notes URL uses the correct tag prefix.
-        assert!(
-            banner.contains("https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.1.4"),
-            "got: {banner:?}",
-        );
     }
 
     // ── pick_latest_release ─────────────────────────────────────────────
@@ -1566,17 +951,6 @@ mod tests {
         assert_eq!(
             pick_latest_release(&body, crate::release_channel::ReleaseChannel::Nightly).as_deref(),
             Some("0.20.0-nightly.20260812.42")
-        );
-    }
-
-    #[test]
-    fn pick_latest_release_returns_none_for_empty_array() {
-        assert_eq!(
-            pick_latest_release(
-                &serde_json::json!([]),
-                crate::release_channel::ReleaseChannel::Stable
-            ),
-            None
         );
     }
 

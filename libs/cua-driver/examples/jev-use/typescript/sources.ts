@@ -10,21 +10,16 @@
  *
  * Implemented sources:
  *
- * - BrowserSemanticSource reads a get_browser_state semantic_v2 snapshot and
- *   acts through browser_type / browser_click on its refs.
+ * - FixturePageSource reads the loopback form over CDP and addresses the
+ *   controls using Chromium remote object IDs.
  * - VisualRegionSource reads a validated parse_visual_regions result and acts
  *   through a capture-bound click on a region's center.
  * - NativeAccessibilitySource (RFC #4268) reads the eligible native elements of
  *   one get_window_state observation (see native.ts), finds controls by role
  *   class and label, and acts through that snapshot's element_token.
  */
-import type {
-  BrowserSnapshot,
-  PageRef,
-  VisualDelivery,
-  VisualObservation,
-  VisualRegion,
-} from './core.js';
+import { readFileSync } from 'node:fs';
+import type { BrowserSnapshot, VisualDelivery, VisualObservation, VisualRegion } from './core.js';
 import {
   eligibleControls,
   type NativeControl,
@@ -56,15 +51,13 @@ export function immutableCandidate(candidate: Candidate): Candidate {
 }
 
 export function asciiLower(value: string): string {
-  return value.replace(/[A-Z]/g, (character) =>
-    String.fromCharCode(character.charCodeAt(0) + 32)
-  );
+  return value.replace(/[A-Z]/g, (character) => String.fromCharCode(character.charCodeAt(0) + 32));
 }
 
 /**
  * One addressable element a source found in its observation. value is the
  * element's current value when the source can read it (never sent to a model;
- * tasks summarize it). handle is source-private: a page ref for the browser
+ * tasks summarize it). handle is source-private: a CDP object ID for the browser
  * source, a VisualRegion for the visual source.
  */
 export type Control<Handle = unknown> = Readonly<{
@@ -95,52 +88,51 @@ export interface CandidateSource {
   ): Candidate | undefined;
 }
 
-/** Controls from a get_browser_state snapshot, acted on through its refs. */
-export class BrowserSemanticSource implements CandidateSource {
+export const FIXTURE_ACTION = readFileSync(
+  new URL('../fixture_action.js', import.meta.url),
+  'utf8'
+);
+
+/** The fixture's field and Submit buttons from a single CDP read. */
+export class FixturePageSource implements CandidateSource {
   readonly kind = 'page' as const;
 
   constructor(readonly snapshot: BrowserSnapshot) {}
 
-  /** The browser target every page candidate addresses. */
-  target() {
-    return { target_id: this.snapshot.target_id, tab_id: this.snapshot.tab_id };
+  find(role: string, name: string): Control<string> | undefined {
+    const item = this.snapshot.controls?.find(
+      (item) => item.role === role && item.name === name && item.objectId
+    );
+    if (!item?.objectId) return undefined;
+    return { source: 'page', role, name, value: item.value, handle: item.objectId };
   }
 
-  find(role: string, name: string): Control<PageRef> | undefined {
-    const ref = (this.snapshot.refs ?? []).find(
-      (item) => item.role === role && item.name === name && item.ref
-    );
-    if (!ref) return undefined;
-    return { source: 'page', role, name, value: ref.value, handle: ref };
+  private action(control: Control, id: string, description: string, text?: string): Candidate {
+    const { target_id, tab_id } = this.snapshot;
+    return immutableCandidate({
+      id,
+      description,
+      tool: 'browser_cdp',
+      arguments: {
+        target_id,
+        tab_id,
+        method: 'Runtime.callFunctionOn',
+        params: Object.freeze({
+          objectId: control.handle,
+          functionDeclaration: FIXTURE_ACTION,
+          arguments: Object.freeze(text === undefined ? [] : [Object.freeze({ value: text })]),
+        }),
+      },
+      source: 'page',
+    });
   }
 
   click(control: Control, candidateId: string, description: string): Candidate {
-    return immutableCandidate({
-      id: candidateId,
-      description,
-      tool: 'browser_click',
-      arguments: {
-        ...this.target(),
-        ref: (control.handle as PageRef).ref,
-        input_route: 'dom_event',
-      },
-      source: 'page',
-    });
+    return this.action(control, candidateId, description);
   }
 
   typeText(control: Control, text: string, candidateId: string, description: string): Candidate {
-    return immutableCandidate({
-      id: candidateId,
-      description,
-      tool: 'browser_type',
-      arguments: {
-        ...this.target(),
-        ref: (control.handle as PageRef).ref,
-        text,
-        replace: true,
-      },
-      source: 'page',
-    });
+    return this.action(control, candidateId, description, text);
   }
 }
 
@@ -243,7 +235,13 @@ export class NativeAccessibilitySource implements CandidateSource {
   }
 
   control(native: NativeControl): Control<NativeControl> {
-    return { source: 'ax', role: native.roleClass, name: native.label, value: native.value, handle: native };
+    return {
+      source: 'ax',
+      role: native.roleClass,
+      name: native.label,
+      value: native.value,
+      handle: native,
+    };
   }
 
   find(role: string, name: string): Control<NativeControl> | undefined {

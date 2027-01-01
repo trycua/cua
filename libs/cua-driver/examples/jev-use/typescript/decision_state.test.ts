@@ -26,7 +26,7 @@ type RecordedStep = { step: number; selected_id: string; probabilities: Record<s
 
 function withFieldValue(value: string | null): BrowserSnapshot {
   const snapshot = structuredClone(BEFORE);
-  for (const ref of snapshot.refs ?? []) {
+  for (const ref of snapshot.controls ?? []) {
     if (ref.role === 'textbox' && ref.name === 'verification value') ref.value = value;
   }
   return snapshot;
@@ -64,9 +64,12 @@ test('form state reports field status without the value', () => {
     formState(withFieldValue('something-else'), TOKEN).verification_field,
     'contains_other_value'
   );
-  const noButton = { ...AFTER, refs: (AFTER.refs ?? []).filter((ref) => ref.role !== 'button') };
+  const noButton = {
+    ...AFTER,
+    controls: (AFTER.controls ?? []).filter((ref) => ref.role !== 'button'),
+  };
   assert.equal(formState(noButton, TOKEN).submit_button, 'not_in_page_structure');
-  assert.deepEqual(formState({ target_id: 't', tab_id: 't', refs: [] }, TOKEN), {
+  assert.deepEqual(formState({ target_id: 't', tab_id: 't', controls: [] }, TOKEN), {
     verification_field: 'not_found',
     submit_button: 'not_in_page_structure',
   });

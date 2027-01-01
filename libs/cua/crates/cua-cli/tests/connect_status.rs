@@ -133,7 +133,7 @@ fn sdk_status(h: &Home, bin: &Path) -> Value {
     let s = cua_sdk::AgentSetup::with_env(env);
     let expected = cua_sdk::AgentMcpServer {
         name: String::new(),
-        command: bin.join("cua").display().to_string(),
+        command: bin.join("cua-spaces").display().to_string(),
         args: vec!["mcp".into()],
         env: Default::default(),
     };
@@ -172,7 +172,7 @@ async fn cli_mcp_and_app_report_the_same_connection_in_every_state() {
     let bin = h.dir.path().join("fakebin");
     let vault = h.dir.path().join("keychain");
     std::fs::create_dir_all(&vault).unwrap();
-    script(&bin, "cua", FAKE_CUA);
+    script(&bin, "cua-spaces", FAKE_CUA);
     script(&bin, "codex", CODEX_DEVICE);
     script(&bin, "hermes", &agent("Hermes Agent v0.22.5"));
     script(&bin, "cursor-agent", &agent("2026.10.21"));
@@ -270,7 +270,10 @@ async fn cli_mcp_and_app_report_the_same_connection_in_every_state() {
     let text = std::fs::read_to_string(&cfg).unwrap();
     std::fs::write(
         &cfg,
-        text.replace(&bin.join("cua").display().to_string(), "/nowhere/cua"),
+        text.replace(
+            &bin.join("cua-spaces").display().to_string(),
+            "/nowhere/cua",
+        ),
     )
     .unwrap();
     let r = all_three(&h, &bin).await;

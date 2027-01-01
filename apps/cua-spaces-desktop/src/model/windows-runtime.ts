@@ -9,9 +9,10 @@
  * Settings, Runtimes). The one thing a clean PC may lack is WSL 2 itself; this
  * finds out and fixes it from the app:
  *
- * - WSL 2 not set up: one Windows approval prompt (UAC) runs
- *   `wsl --install --no-distribution --web-download`, which turns on the
+ * - WSL 2 not set up: one Windows approval prompt (UAC) runs Windows' own
+ *   `wsl.exe --install --no-distribution --web-download`, which turns on the
  *   Windows parts and fetches the WSL package. No distribution and no Docker.
+ *   Nothing of ours runs as administrator, and no file is written for it.
  * - Windows waits for a restart to finish it: says so, and registers Cua
  *   Spaces to open again by itself after the restart (RunOnce), where the
  *   built-in runtime takes over.
@@ -22,9 +23,7 @@
  * the decisions are tested without Windows.
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
-import { join } from "node:path";
 
 /** What the page's fix button does (`spaces.fixRuntime {action}`). */
 export const RUNTIME_FIX_ACTIONS = ["setup-wsl", "restart-app", "open-windows-features"] as const;
@@ -132,29 +131,30 @@ function setupFix(): RuntimeFix {
 export interface WindowsSystem {
   /** PowerShell, no profile; stdout, or null when it failed. */
   powershell(script: string, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }>;
-  writeFile(path: string, text: string): Promise<void>;
-  readFile(path: string): Promise<string>;
   launch(path: string): void;
 }
 
-/**
- * Runs elevated (one UAC prompt): turns on WSL 2 and fetches its package, with
- * no distribution. Writes `<wsl exit code>|<wsl ready>` to `-Result`.
- */
-export const ELEVATED_SETUP_SCRIPT = `param([string]$Result)
-$ErrorActionPreference = 'Continue'
-& wsl.exe --install --no-distribution --web-download *> $null
-$code = $LASTEXITCODE
-& wsl.exe --version *> $null
-$ready = ($LASTEXITCODE -eq 0)
-"$code|$ready" | Set-Content -LiteralPath $Result -Encoding ascii
-`;
+/** What `wsl.exe` runs with as administrator: turns on WSL 2 and fetches its package, with no distribution. */
+export const WSL_SETUP_ARGS = ["--install", "--no-distribution", "--web-download"] as const;
 
-/** The elevated script's result line, or null when it never wrote one. */
-export function parseSetupResult(text: string): { code: number; wslReady: boolean } | null {
-  const [code, ready] = text.trim().split("|");
-  if (code === undefined || code === "" || !/^-?\d+$/.test(code)) return null;
-  return { code: Number(code), wslReady: ready?.toLowerCase() === "true" };
+/**
+ * Asks for administrator approval (one UAC prompt) and runs Windows' own
+ * `wsl.exe` with {@link WSL_SETUP_ARGS}. This script itself runs as the user,
+ * and only `wsl.exe` is elevated. A constant, so nothing is interpolated, and
+ * no script or result file: anything the user can write, any of their
+ * programs could swap while the prompt is open. The folder comes from Windows
+ * (`GetSystemDirectory`), not from `%SystemRoot%` or `%windir%`, which a user
+ * can redefine for their own programs. Prints `exit:<code>`.
+ */
+export const ELEVATE_WSL_SETUP = `$ErrorActionPreference = 'Stop'
+$system = [Environment]::SystemDirectory
+$p = Start-Process -FilePath ([IO.Path]::Combine($system, 'wsl.exe')) -ArgumentList ${WSL_SETUP_ARGS.map((a) => `'${a}'`).join(",")} -WorkingDirectory $system -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+"exit:$($p.ExitCode)"`;
+
+/** The elevated `wsl.exe`'s exit code, or null when it never ran or Windows didn't say. */
+export function parseSetupExit(stdout: string): number | null {
+  const code = /^exit:(-?\d+)\s*$/m.exec(stdout)?.[1];
+  return code === undefined ? null : Number(code);
 }
 
 /** Exit codes that mean "done, restart to finish" (Windows Installer's). */
@@ -171,7 +171,6 @@ export class WindowsRuntime {
 
   constructor(
     private readonly sys: WindowsSystem,
-    private readonly tempDir: string,
     private readonly appExe: string = process.execPath,
   ) {}
 
@@ -235,28 +234,22 @@ export class WindowsRuntime {
 
   private async setup(): Promise<void> {
     this.phase = { kind: "installing" };
-    // One UAC prompt for everything that needs an administrator.
-    const script = join(this.tempDir, "setup-wsl.ps1");
-    const result = join(this.tempDir, "setup-wsl.result");
-    await this.sys.writeFile(script, ELEVATED_SETUP_SCRIPT);
-    await this.sys.writeFile(result, "");
-    const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Result", result].map((a) => `'${psQuote(a)}'`).join(",");
-    const r = await this.sys.powershell(
-      `$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList ${args} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode`,
-      30 * 60_000,
-    );
+    const r = await this.sys.powershell(ELEVATE_WSL_SETUP, 30 * 60_000);
     if (CANCELLED.test(r.stderr) || CANCELLED.test(r.stdout)) throw new Error("cancelled");
-    const outcome = parseSetupResult(await this.sys.readFile(result).catch(() => ""));
-    if (!outcome) throw new Error(`the setup didn't finish${r.stderr.trim() ? ` (${r.stderr.trim().split(/\r?\n/)[0]})` : ""}`);
+    const code = parseSetupExit(r.stdout);
+    if (code === null) throw new Error(`the setup didn't finish${r.stderr.trim() ? ` (${r.stderr.trim().split(/\r?\n/)[0]})` : ""}`);
+    // How it went is read from Windows again, as the user.
+    const [wslReady, pending] = await Promise.all([this.readWslReady(), this.readRestartPending()]);
+    const restart = RESTART_CODES.has(code) || pending;
+    if (code !== 0 && !restart) throw new Error(`Windows reported error ${code}`);
     // A restart finishes it when Windows asks, or when WSL still isn't usable
     // because Windows has features to turn on.
-    if (RESTART_CODES.has(outcome.code) || !outcome.wslReady || (await this.readRestartPending())) {
+    if (restart || !wslReady) {
       this.restartAsked = true;
       this.phase = { kind: "idle" };
       await this.resumeAfterRestart();
       return;
     }
-    if (outcome.code !== 0) throw new Error(`Windows reported error ${outcome.code}`);
     this.phase = { kind: "idle" };
   }
 
@@ -367,11 +360,6 @@ export function nodeWindowsSystem(): WindowsSystem {
     });
   return {
     powershell: (script, timeoutMs) => exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], timeoutMs),
-    async writeFile(path, text) {
-      await mkdir(join(path, ".."), { recursive: true });
-      await writeFile(path, text, "utf8");
-    },
-    readFile: (path) => readFile(path, "utf8"),
     launch(path) {
       const child = spawn(path, [], { detached: true, stdio: "ignore", windowsHide: false });
       child.on("error", () => undefined);

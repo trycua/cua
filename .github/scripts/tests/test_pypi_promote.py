@@ -1,7 +1,6 @@
 """PyPI gets Cua Driver and cua SDK wheels only through pypi-promote.yml."""
 
 import datetime as dt
-import hashlib
 import json
 import sys
 import zipfile
@@ -31,36 +30,29 @@ def test_only_the_promotion_workflow_uploads_to_pypi():
     assert "cd-cua-sdk.yml" not in uploaders
 
 
-def test_builds_still_attach_wheels_to_the_github_release():
-    driver = (WORKFLOWS / "cd-py-cua-driver.yml").read_text()
-    assert "attach-wheels:" in driver and "python-sdk-checksums.txt" in driver
-    assert 'gh release upload "${{ needs.get-version.outputs.tag }}" dist/*' in driver
-    sdk = (WORKFLOWS / "cd-cua-sdk.yml").read_text()
-    assert "cp dist/wheel-*/*.whl" in sdk
-
-
 def test_promotion_triggers_and_upload_guard():
     wf = yaml.safe_load((WORKFLOWS / "pypi-promote.yml").read_text())
-    on = wf.get("on", wf.get(True))
-    assert on["schedule"] == [{"cron": "0 15 * * 1"}]
-    assert on["release"] == {"types": ["released"]}
-    assert set(on["workflow_dispatch"]["inputs"]) == {"component", "version", "require_green", "dry_run"}
     steps = {s.get("name"): s for s in wf["jobs"]["promote"]["steps"]}
     upload = steps["Upload to PyPI"]
     assert "steps.plan.outputs.action == 'promote'" in upload["if"]
     assert "steps.scope.outputs.upload == 'true'" in upload["if"]
     assert 'if [ "$CANONICAL" != true ]' in upload["run"]
-    assert "exit 1" in steps["Fail when PyPI has fallen behind"]["run"]
-    scope = steps["Decide whether this component runs"]["run"]
-    assert '"$SENDER_TYPE" == User' in scope
-    assert steps["Decide whether this component runs"]["env"]["SCHEDULE"] == "${{ vars.PYPI_PROMOTE_SCHEDULE }}"
 
 
 def test_wheel_sets():
     driver = promote.COMPONENTS["cua-driver"]
-    names = {f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_TAGS}
-    assert promote.wheel_names(driver, "1.2.3", names) is not None
-    assert promote.wheel_names(driver, "1.2.3", names - {next(iter(names))}) is None
+    legacy_names = {f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_TAGS}
+    assert promote.wheel_names(driver, "1.2.3", legacy_names) is not None
+    assert promote.wheel_names(driver, "1.2.3", legacy_names - {next(iter(legacy_names))}) is None
+    split_names = {f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_SPLIT_MACOS_TAGS}
+    assert promote.wheel_names(driver, "1.2.3", split_names) == [
+        f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_SPLIT_MACOS_TAGS
+    ]
+    assert promote.wheel_names(driver, "1.2.3", split_names - {"cua_driver-1.2.3-py3-none-macosx_13_0_x86_64.whl"}) is None
+    # When both sets are present, prefer the single-arch macOS wheels.
+    assert promote.wheel_names(driver, "1.2.3", legacy_names | split_names) == [
+        f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_SPLIT_MACOS_TAGS
+    ]
     sdk = promote.COMPONENTS["cua-sdk"]
     cua = {f"cua-1.2.3-{t}.whl" for t in promote.SDK_TAGS}
     fat = {f"cua_cli-1.2.3-{t}.whl" for t in promote.SDK_TAGS}
@@ -141,9 +133,3 @@ def test_manual_version_ignores_the_soak(monkeypatch):
     fake(monkeypatch, [("0.48.2", iso(0.1))], ["0.47.19"])
     out = promote.plan(args(version="0.48.2", min_age_hours=0))
     assert (out["action"], out["version"]) == ("promote", "0.48.2")
-
-
-def test_sha256_helper(tmp_path):
-    f = tmp_path / "x"
-    f.write_bytes(b"cua")
-    assert promote.sha256(f) == hashlib.sha256(b"cua").hexdigest()

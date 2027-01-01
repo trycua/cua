@@ -21,35 +21,93 @@ actor VNCClient {
     private var greenShift: UInt8 = 8
     private var blueShift: UInt8 = 0
 
-    init(host: String, port: UInt16, password: String) {
+    /// The most bytes of a text (a failure reason, the desktop's name).
+    static let maxTextBytes = 64 * 1024
+    /// The most bytes of a framebuffer, and of the rectangles of one update.
+    /// An 8K screen takes half of it.
+    static let maxFramebufferBytes = 256 << 20
+    private static let bytesPerPixel = 4
+
+    private let connectTimeout: TimeInterval
+    private let ioTimeout: TimeInterval
+
+    /// `connectTimeout` bounds opening the connection, `ioTimeout` each
+    /// message sent to or awaited from the server.
+    init(
+        host: String, port: UInt16, password: String,
+        connectTimeout: TimeInterval = 10, ioTimeout: TimeInterval = 30
+    ) {
         self.host = host
         self.port = port
         self.password = password
+        self.connectTimeout = connectTimeout
+        self.ioTimeout = ioTimeout
     }
 
     /// Connect to the VNC server
     func connect() async throws {
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
-        connection = NWConnection(to: endpoint, using: .tcp)
-
-        return try await withCheckedThrowingContinuation { continuation in
-            connection?.stateUpdateHandler = { state in
-                Task { @MainActor in
-                    switch state {
-                    case .ready:
-                        Logger.debug("VNC client connected to server")
-                        continuation.resume()
-                    case .failed(let error):
-                        Logger.error("VNC client connection failed", metadata: ["error": "\(error)"])
-                        continuation.resume(throwing: VNCClientError.connectionFailed("\(error)"))
-                    case .cancelled:
-                        Logger.debug("VNC client connection cancelled")
-                    default:
-                        break
-                    }
-                }
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            throw VNCClientError.connectionFailed("Invalid port \(port)")
+        }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: .tcp)
+        connection = conn
+        do {
+            try await Self.once(
+                on: conn, timeout: connectTimeout,
+                timeoutError: .connectionFailed("Timed out after \(connectTimeout) seconds")
+            ) { result in
+                conn.stateUpdateHandler = { Self.handle($0, result) }
+                conn.start(queue: .global())
             }
-            connection?.start(queue: .global())
+        } catch {
+            Logger.error("VNC client connection failed", metadata: ["error": "\(error)"])
+            conn.cancel()
+            if connection === conn { connection = nil }
+            throw error
+        }
+        Logger.debug("VNC client connected to server")
+    }
+
+    /// Completes `result` on the first state that settles a connect. A
+    /// connection goes on changing state after that (it is dropped, or
+    /// cancelled), which `result` ignores.
+    static func handle(_ state: NWConnection.State, _ result: OneShotResult<Void>) {
+        switch state {
+        case .ready:
+            result.complete(.success(()))
+        case .waiting(let error):
+            // Refused or unreachable. Network would wait for the path to
+            // change, which for a server on this host it does not.
+            result.complete(.failure(VNCClientError.connectionFailed("\(error)")))
+        case .failed(let error):
+            result.complete(.failure(VNCClientError.connectionFailed("\(error)")))
+        case .cancelled:
+            result.complete(.failure(VNCClientError.connectionFailed("Cancelled")))
+        default:
+            break
+        }
+    }
+
+    /// Runs `start` and waits for it to complete its result. On `timeout`, or
+    /// when the task is cancelled, fails and cancels `conn`: a reply that comes
+    /// later would be taken for the next one.
+    private static func once<Value: Sendable>(
+        on conn: NWConnection, timeout: TimeInterval, timeoutError: VNCClientError,
+        _ start: (OneShotResult<Value>) -> Void
+    ) async throws -> Value {
+        let result = OneShotResult<Value>()
+        let timer = DispatchWorkItem {
+            if result.complete(.failure(timeoutError)) { conn.cancel() }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+        defer { timer.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                result.attach(continuation)
+                start(result)
+            }
+        } onCancel: {
+            if result.complete(.failure(CancellationError())) { conn.cancel() }
         }
     }
 
@@ -74,11 +132,7 @@ actor VNCClient {
 
         if securityTypeCount == 0 {
             // Read error reason
-            let reasonLenData = try await receive(length: 4)
-            let reasonLen = UInt32(bigEndian: reasonLenData.withUnsafeBytes { $0.load(as: UInt32.self) })
-            let reasonData = try await receive(length: Int(reasonLen))
-            let reason = String(data: reasonData, encoding: .utf8) ?? "Unknown error"
-            throw VNCClientError.securityError(reason)
+            throw VNCClientError.securityError(try await receiveText())
         }
 
         let securityTypes = try await receive(length: Int(securityTypeCount))
@@ -102,12 +156,8 @@ actor VNCClient {
 
         if result != 0 {
             // Authentication failed, try to read error message
-            if let reasonLenData = try? await receive(length: 4) {
-                let reasonLen = UInt32(bigEndian: reasonLenData.withUnsafeBytes { $0.load(as: UInt32.self) })
-                if let reasonData = try? await receive(length: Int(reasonLen)) {
-                    let reason = String(data: reasonData, encoding: .utf8) ?? "Unknown error"
-                    throw VNCClientError.authenticationFailed(reason)
-                }
+            if let reason = try? await receiveText() {
+                throw VNCClientError.authenticationFailed(reason)
             }
             throw VNCClientError.authenticationFailed("Security handshake failed")
         }
@@ -140,6 +190,8 @@ actor VNCClient {
         self.greenShift = serverInit[15]
         self.blueShift = serverInit[16]
 
+        _ = try Self.framebufferBytes(width: frameBufferWidth, height: frameBufferHeight)
+
         // Name length is at offset 20 in the ServerInit message
         let nameLen = UInt32(bigEndian: serverInit.withUnsafeBytes { $0.load(fromByteOffset: 20, as: UInt32.self) })
         Logger.debug("ServerInit received", metadata: [
@@ -158,10 +210,8 @@ actor VNCClient {
             "nameLen": "\(nameLen)"
         ])
 
-        // Read server name if present
-        if nameLen > 0 && nameLen < 1024 { // Sanity check on name length
-            _ = try await receive(length: Int(nameLen)) // Read and discard server name
-        }
+        // Read and discard the server name
+        _ = try await receive(length: Int(nameLen), limit: Self.maxTextBytes)
 
         // Send SetEncodings message to request supported encodings
         // Message type 2: SetEncodings
@@ -325,24 +375,23 @@ actor VNCClient {
 
         try await send(data: request)
 
-        // Read FramebufferUpdate response
-        let header = try await receive(length: 4)
-        let messageType = header[0]
+        try await skipToFramebufferUpdate()
 
-        guard messageType == 0 else {
-            throw VNCClientError.receiveFailed("Unexpected message type: \(messageType)")
-        }
-
-        // header[1] is padding
-        let numRectangles = UInt16(bigEndian: header.withUnsafeBytes { $0.load(fromByteOffset: 2, as: UInt16.self) })
+        // The rest of the FramebufferUpdate header: padding (1) + rectangles (2)
+        let header = try await receive(length: 3)
+        let numRectangles = UInt16(header[1]) << 8 | UInt16(header[2])
 
         // Allocate pixel buffer (BGRA format, 4 bytes per pixel)
-        let bytesPerPixel = 4
-        let stride = Int(frameBufferWidth) * bytesPerPixel
-        var pixelData = [UInt8](repeating: 0, count: Int(frameBufferWidth) * Int(frameBufferHeight) * bytesPerPixel)
+        let bytesPerPixel = Self.bytesPerPixel
+        var stride = Int(frameBufferWidth) * bytesPerPixel
+        var pixelData = [UInt8](
+            repeating: 0,
+            count: try Self.framebufferBytes(width: frameBufferWidth, height: frameBufferHeight))
+        // What the rest of this update may take
+        var payloadLeft = Self.maxFramebufferBytes
 
         // Process each rectangle
-        for _ in 0..<numRectangles {
+        rectangles: for _ in 0..<numRectangles {
             // Rectangle header: x (2) + y (2) + width (2) + height (2) + encoding (4) = 12 bytes
             let rectHeader = try await receive(length: 12)
 
@@ -356,7 +405,8 @@ actor VNCClient {
             switch encoding {
             case 0:  // Raw encoding
                 let rectPixelCount = Int(width) * Int(height) * bytesPerPixel
-                let rectData = try await receive(length: rectPixelCount)
+                let rectData = try await receive(length: rectPixelCount, limit: payloadLeft)
+                payloadLeft -= rectPixelCount
 
                 // Copy rectangle data into the pixel buffer
                 for row in 0..<Int(height) {
@@ -376,19 +426,26 @@ actor VNCClient {
                 let cursorPixels = Int(width) * Int(height) * bytesPerPixel
                 let bitmaskRowBytes = (Int(width) + 7) / 8
                 let cursorBitmask = bitmaskRowBytes * Int(height)
-                _ = try await receive(length: cursorPixels + cursorBitmask)
+                _ = try await receive(length: cursorPixels + cursorBitmask, limit: payloadLeft)
+                payloadLeft -= cursorPixels + cursorBitmask
                 Logger.debug("Skipped cursor encoding", metadata: ["width": "\(width)", "height": "\(height)"])
 
             case -223:  // DesktopSize pseudo-encoding
-                // No additional data, just updates dimensions
-                frameBufferWidth = width
-                frameBufferHeight = height
+                // No additional data, just updates dimensions. The rectangles
+                // that follow are of the new size.
+                if width != frameBufferWidth || height != frameBufferHeight {
+                    let bytes = try Self.framebufferBytes(width: width, height: height)
+                    frameBufferWidth = width
+                    frameBufferHeight = height
+                    stride = Int(width) * bytesPerPixel
+                    pixelData = [UInt8](repeating: 0, count: bytes)
+                }
                 Logger.debug("Desktop size changed", metadata: ["width": "\(width)", "height": "\(height)"])
 
             case -224:  // LastRect pseudo-encoding
                 // No additional data, signals end of rectangles
                 Logger.debug("LastRect encoding received")
-                break
+                break rectangles
 
             default:
                 // For unsupported encodings, log and skip
@@ -414,8 +471,8 @@ actor VNCClient {
             if bigEndianFlag != 0 {
                 bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             } else {
-                // Little endian: bytes are [B][G][R][X] which CGImage interprets as BGRX
-                bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                // Little endian: bytes are [B][G][R][X], an XRGB word
+                bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             }
         } else if redShift == 0 && greenShift == 8 && blueShift == 16 {
             // RGBA/RGBX format
@@ -450,6 +507,34 @@ actor VNCClient {
         return cgImage
     }
 
+    /// Reads up to and including the type of the next FramebufferUpdate. The
+    /// server may send its other messages (RFC 6143, section 7.6) at any time,
+    /// also between a request and its update.
+    private func skipToFramebufferUpdate() async throws {
+        while true {
+            let messageType = try await receive(length: 1)[0]
+            switch messageType {
+            case 0:  // FramebufferUpdate
+                return
+            case 1:  // SetColorMapEntries: padding (1) + first (2) + count (2), 6 bytes each
+                let header = try await receive(length: 5)
+                let entries = Int(header[3]) << 8 | Int(header[4])
+                if entries > 0 { _ = try await receive(length: entries * 6, limit: Self.maxFramebufferBytes) }
+            case 2:  // Bell
+                break
+            case 3:  // ServerCutText: padding (3) + length (4) + text
+                let header = try await receive(length: 7)
+                let length = header[3...].reduce(0) { $0 << 8 | Int($1) }
+                if length > 0 {
+                    _ = try await receive(length: length, limit: Self.maxFramebufferBytes)
+                }
+            default:
+                throw VNCClientError.receiveFailed("Unexpected message type: \(messageType)")
+            }
+            Logger.debug("Skipped VNC server message", metadata: ["type": "\(messageType)"])
+        }
+    }
+
     /// Disconnect from the server
     func disconnect() {
         connection?.cancel()
@@ -465,33 +550,95 @@ actor VNCClient {
             throw VNCClientError.notConnected
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
+        try await Self.once(
+            on: conn, timeout: ioTimeout,
+            timeoutError: .sendFailed("Timed out after \(ioTimeout) seconds")
+        ) { (result: OneShotResult<Void>) in
             conn.send(content: data, completion: .contentProcessed { error in
                 if let error = error {
-                    continuation.resume(throwing: VNCClientError.sendFailed("\(error)"))
+                    result.complete(.failure(VNCClientError.sendFailed("\(error)")))
                 } else {
-                    continuation.resume()
+                    result.complete(.success(()))
                 }
             })
         }
     }
 
-    private func receive(length: Int) async throws -> Data {
+    /// Exactly `length` bytes. A length the server chose needs a `limit`.
+    private func receive(length: Int, limit: Int = maxTextBytes) async throws -> Data {
         guard let conn = connection else {
             throw VNCClientError.notConnected
         }
+        guard length <= limit else {
+            throw VNCClientError.receiveFailed("A message of \(length) bytes exceeds the limit of \(limit)")
+        }
+        guard length > 0 else { return Data() }
 
-        return try await withCheckedThrowingContinuation { continuation in
+        return try await Self.once(
+            on: conn, timeout: ioTimeout,
+            timeoutError: .receiveFailed("Timed out after \(ioTimeout) seconds")
+        ) { result in
             conn.receive(minimumIncompleteLength: length, maximumLength: length) { data, _, _, error in
                 if let error = error {
-                    continuation.resume(throwing: VNCClientError.receiveFailed("\(error)"))
-                } else if let data = data {
-                    continuation.resume(returning: data)
+                    result.complete(.failure(VNCClientError.receiveFailed("\(error)")))
+                } else if let data = data, data.count == length {
+                    result.complete(.success(data))
                 } else {
-                    continuation.resume(throwing: VNCClientError.receiveFailed("No data received"))
+                    // The server closed the connection within the message.
+                    result.complete(.failure(VNCClientError.receiveFailed("Connection closed")))
                 }
             }
         }
+    }
+
+    /// A text sent as its length (4 bytes) and its bytes.
+    private func receiveText() async throws -> String {
+        let lengthData = try await receive(length: 4)
+        let length = UInt32(bigEndian: lengthData.withUnsafeBytes { $0.load(as: UInt32.self) })
+        let text = try await receive(length: Int(length), limit: Self.maxTextBytes)
+        return String(data: text, encoding: .utf8) ?? "Unknown error"
+    }
+
+    /// The size of a framebuffer, which must not exceed `maxFramebufferBytes`.
+    static func framebufferBytes(width: UInt16, height: UInt16) throws -> Int {
+        let bytes = Int(width) * Int(height) * bytesPerPixel
+        guard bytes <= maxFramebufferBytes else {
+            throw VNCClientError.receiveFailed("The server's screen of \(width)x\(height) is too large")
+        }
+        return bytes
+    }
+}
+
+/// The result of one callback-based operation. Only the first completion
+/// counts, whichever of the callbacks, a timeout or a cancellation brings it.
+final class OneShotResult<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var result: Result<Value, Error>?
+
+    /// Hands the result to `continuation`, at once when there already is one.
+    func attach(_ continuation: CheckedContinuation<Value, Error>) {
+        lock.lock()
+        let result = self.result
+        if result == nil { self.continuation = continuation }
+        lock.unlock()
+        if let result { continuation.resume(with: result) }
+    }
+
+    /// Returns whether this completion was the first.
+    @discardableResult
+    func complete(_ result: Result<Value, Error>) -> Bool {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return false
+        }
+        self.result = result
+        let waiting = continuation
+        continuation = nil
+        lock.unlock()
+        waiting?.resume(with: result)
+        return true
     }
 }
 

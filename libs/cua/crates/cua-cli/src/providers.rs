@@ -156,14 +156,21 @@ pub(crate) fn read_secret(prompt: &str) -> Result<String, CuaError> {
         let _ = std::io::stderr().flush();
     }
     let _echo = tty.then(EchoOff::new);
-    let mut s = String::new();
-    stdin
-        .lock()
-        .read_line(&mut s)
-        .map_err(|e| CuaError::Internal(e.to_string()))?;
+    let s = secret_line(stdin.lock());
     if tty {
         eprintln!();
     }
+    s
+}
+
+/// The first line of `from`, trimmed. One over
+/// [`crate::util::MAX_SECRET_INPUT`] is an error, not a prefix of the secret.
+pub(crate) fn secret_line(from: impl BufRead) -> Result<String, CuaError> {
+    let mut line = Vec::new();
+    from.take(crate::util::MAX_SECRET_INPUT + 1)
+        .read_until(b'\n', &mut line)
+        .map_err(|e| CuaError::Internal(e.to_string()))?;
+    let s = crate::util::read_text(&line[..], crate::util::MAX_SECRET_INPUT)?;
     Ok(s.trim().to_string())
 }
 

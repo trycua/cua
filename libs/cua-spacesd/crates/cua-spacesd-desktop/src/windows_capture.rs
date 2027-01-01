@@ -84,10 +84,14 @@ pub(crate) fn start(
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => Ok(Arc::new(WindowsCaptureLease { stop })),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err(ProviderError::new(
-            ProviderErrorCode::CaptureFailed,
-            "Windows capture setup timed out",
-        )),
+        Err(_) => {
+            // The thread may finish setting up later; it must not stream then.
+            stop.store(true, Ordering::Release);
+            Err(ProviderError::new(
+                ProviderErrorCode::CaptureFailed,
+                "Windows capture setup timed out",
+            ))
+        }
     }
 }
 
@@ -213,7 +217,10 @@ fn capture_thread(
                 stream.pool_size.Width as u32,
                 stream.pool_size.Height as u32,
             );
-            let _ = ready.send(Ok(()));
+            if ready.send(Ok(())).is_err() {
+                // `start` gave up waiting: nobody can stop this stream.
+                return;
+            }
             stream
         }
         Err(error) => {
@@ -225,7 +232,8 @@ fn capture_thread(
     let min_frame_interval = Duration::from_millis(1000 / u64::from(max_fps.clamp(1, 60)));
     let epoch = Instant::now();
     let mut last_emit: Option<Instant> = None;
-    let mut last_monitor = Instant::now() - MONITOR_INTERVAL;
+    // When the window was last checked; `None` before the first check.
+    let mut last_monitor: Option<Instant> = None;
     let mut last_title = window_title(hwnd);
     let mut suspended = false;
 
@@ -234,8 +242,8 @@ fn capture_thread(
             return;
         }
 
-        if last_monitor.elapsed() >= MONITOR_INTERVAL {
-            last_monitor = Instant::now();
+        if last_monitor.is_none_or(|at| at.elapsed() >= MONITOR_INTERVAL) {
+            last_monitor = Some(Instant::now());
             unsafe {
                 if !IsWindow(hwnd).as_bool() {
                     sink.on_event(CaptureEvent::Closed);

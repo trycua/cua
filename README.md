@@ -7,9 +7,9 @@
     </picture>
   </a>
 
-  <p align="center"><strong>Combine your existing computers into one supercomputer.</strong><br>Cua Spaces: your computers, shared by your team and its agents. This repository also holds Cua Driver for desktop automation, Lume for local VMs, CUA-S1 decision models and Cua Bench for evaluating computer-use agents.</p>
+  <p align="center"><strong>Automate any desktop with Cua Driver. Scale to Dedicated macOS environments on Cua Cloud.</strong><br>Cua Driver gives any agent open-source GUI and browser automation over CLI and MCP. When you need parallel runs or isolated macOS desktops, Cua Cloud runs Dedicated macOS environments on dedicated Apple silicon with the same tool schema. This repository also holds Cua Spaces (the free bring-your-own-computer desktop app), the Cua SDK and CLI, Lume, and Cua Bench.</p>
 
-  <p align="center"><strong><a href="https://spaces.cua.ai">Get Cua Spaces</a></strong></p>
+  <p align="center"><strong><a href="#cua-driver">Install Cua Driver</a></strong> · <strong><a href="https://cua.ai/cloud">Explore Cua Cloud</a></strong> · <a href="https://cua.ai/spaces">Cua Spaces (free)</a></p>
 
   <p align="center">
     <a href="https://cua.ai" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/cua.ai-0ea5e9" alt="cua.ai"></a>
@@ -24,75 +24,62 @@
 
 ## Choose your path
 
+Start locally with **Cua Driver**, then scale the same MCP workflow to **Dedicated macOS environments** on **Cua Cloud** when you need parallel runs or isolated macOS desktops.
+
 <div align="center">
   <table width="100%">
     <tr>
-      <td colspan="3" align="center" valign="top">
-        <a href="#cua-spaces">
-          <img src="img/card-cua-spaces-wide.webp" alt="Cua Spaces: full desktops for your agents. macOS and Linux Spaces on computers you own." width="100%">
+      <td align="center" valign="top" width="33.33%">
+        <a href="https://cua.ai/cloud#access">
+          <img src="img/card-cua-cloud.webp" alt="Cua Cloud: dedicated macOS in the cloud, isolated Apple Silicon desktops for parallel agent runs" width="100%">
+        </a>
+      </td>
+      <td align="center" valign="top" width="33.33%">
+        <a href="#cua-live">
+          <img src="img/card-cua-live.webp" alt="Cua Live: voice and vision for your Mac, talk or type from desktop or phone while your agent works live" width="100%">
+        </a>
+      </td>
+      <td align="center" valign="top" width="33.33%">
+        <a href="#cua-driver">
+          <img src="img/card-cua-driver.webp" alt="Cua Driver: give your agent desktop tools on macOS, Windows, and Linux" width="100%">
         </a>
       </td>
     </tr>
     <tr>
-      <td align="center" valign="top" width="33.33%">
-        <a href="#cua-driver">
-          <img src="img/card-cua-driver.webp" alt="Cua Driver: inspect and operate apps on macOS, Windows, and Linux" width="100%">
-        </a>
-      </td>
       <td align="center" valign="top" width="33.33%">
         <a href="#lume">
           <img src="img/card-cua-lume.webp" alt="Lume: local macOS and Linux VMs on Apple Silicon" width="100%">
         </a>
       </td>
       <td align="center" valign="top" width="33.33%">
+        <a href="https://cua.ai/spaces">
+          <img src="img/card-cua-spaces.webp" alt="Cua Spaces: full desktops on machines you own, free bring-your-own-computer desktop app" width="100%">
+        </a>
+      </td>
+      <td align="center" valign="top" width="33.33%">
         <a href="#cua-bench">
-          <img src="img/card-cua-bench.webp" alt="Cua Bench: create tasks, evaluate agents, and export trajectories" width="100%">
+          <img src="img/card-cua-bench.webp" alt="Cua Bench: build tasks, evaluate agents, and export trajectories" width="100%">
         </a>
       </td>
     </tr>
   </table>
 </div>
 
-- **Cua Spaces:** [Install the app and run your first Space](https://cua.ai/docs/spaces/quickstart).
+- **Cua Cloud:** [Run Dedicated macOS environments on dedicated Apple silicon](https://cua.ai/cloud).
+- **Cua Live:** [Talk or type from your Mac or phone while your agent works live](#cua-live).
 - **Cua Driver:** [Operate Calculator and verify its result](https://cua.ai/docs/cua-driver/quickstart).
 - **Lume:** [Create a Tahoe VM and connect over SSH](https://cua.ai/docs/lume/quickstart).
-- **Cua SDK and CLI:** [Install `cua` and create a local sandbox](#cua-sdk-and-cli).
-- **CUA-S1:** [Explore small, specialized models for computer-use decisions](#cua-s1).
+- **Cua Spaces:** [Run the free desktop app on computers you own](https://cua.ai/spaces) ([quickstart](https://cua.ai/docs/spaces/quickstart)).
 - **Cua Bench:** [Create and verify a simulated task](https://cua.ai/docs/cua-bench/quickstart).
+- **Cua SDK and CLI:** [Install `cua` and create a local sandbox](#cua-sdk-and-cli).
 
-Bring your own agent and model, or explore CUA-S1 for specialized decisions. Cua provides the computer and automation tools. [Computer-Use 2.0](https://cua.ai/docs/cua-driver/concepts/how-cua-driver-works) describes an agent moving between code, APIs, and graphical interfaces within the same task.
-
----
-
-## Cua Spaces
-
-**Combine your existing computers into one supercomputer.** Your computers, shared by your team and its agents.
-
-Cua Spaces is a desktop app that gives your agents full desktops. Each desktop is a Space: a macOS VM built locally on your Mac, or a Linux or Omarchy image. Spaces run on your Mac, on other computers you own, and in [your own cloud account](https://cua.ai/docs/cua-sdk/guides/local-runtimes#your-own-cloud) (AWS, Google Cloud or Modal), and the app keeps them in your menu bar and notch.
-
-- **Teleport.** Move a signed-in app, such as Chrome or Slack, into a Space and it opens there still signed in. Your sessions stay in the Cua Keyvault, encrypted on your Mac, and reach a Space only after you approve.
-- **Multiplayer.** You and your agents work on the same desktop, each with your own cursor. Step in to make a choice, then hand the desktop back.
-- **Agent-ready images.** Spaces images ship with [cua-spacesd](libs/cua-spacesd/README.md), so agents get processes, files, screenshots and input as soon as a Space starts.
-
-https://github.com/user-attachments/assets/a2ccc86b-10d0-48c0-bee6-7ae652ba1c59
-
-**Install on macOS 26 or later**
-
-```sh
-curl -fsSL https://cua.ai/install.sh | sh
-```
-
-On macOS the installer selects the Cua Spaces app by default and adds the `cua` CLI. You can also [download the signed `.dmg`](https://github.com/trycua/cua/releases/download/cua-spaces-v0.9.4/cua-spaces-0.9.4-darwin-universal.dmg), or get the `.pkg` from the [Cua Spaces 0.9.4 release](https://github.com/trycua/cua/releases/tag/cua-spaces-v0.9.4).
-
-Spaces is free for individuals. Pro is $18 a month and Teams is $30 per seat a month, available now from 1 seat. See [pricing](https://cua.ai/pricing). The app is source-available under [FSL-1.1-MIT](#licensing).
-
-**[Quickstart](https://cua.ai/docs/spaces/quickstart)** | **[Teleport an app](https://cua.ai/docs/spaces/guides/teleport-an-app)** | **[Share a Space](https://cua.ai/docs/spaces/guides/share-a-space)** | **[Host Spaces on a spare Mac (relay, Tailscale or SSH)](https://cua.ai/docs/spaces/guides/add-a-computer#use-a-spare-mac-to-host-spaces)** | **[Your own cloud](https://cua.ai/docs/cua-sdk/guides/local-runtimes#your-own-cloud)** | **[App source](apps/cua-spaces-macos/README.md)**
+Bring your own agent and model. Cua provides the computer and automation tools. [Computer-Use 2.0](https://cua.ai/docs/cua-driver/concepts/how-cua-driver-works) describes an agent moving between code, APIs, and graphical interfaces within the same task.
 
 ---
 
 ## Cua Driver
 
-Give your agent tools to inspect and operate native desktop apps and browsers on macOS, Windows, and Linux. Connect through the CLI, MCP, or typed SDKs. Background delivery lets agents work without moving your pointer or taking focus when the app and platform support it; see [platform support](https://cua.ai/docs/cua-driver/concepts/platform-support) for the boundaries.
+Open-source (MIT) native GUI and browser automation for any agent. Give your agent tools to inspect and operate native desktop apps and browsers on macOS, Windows, and Linux through the CLI, MCP, or typed SDKs. Background delivery lets agents work without moving your pointer or taking focus when the app and platform support it; see [platform support](https://cua.ai/docs/cua-driver/concepts/platform-support) for the boundaries.
 
 **macOS / Linux**
 
@@ -108,15 +95,69 @@ irm https://cua.ai/driver/install.ps1 | iex
 
 **Your first result:** connect your agent, ask it to compute 6 × 7 in Calculator, and have it verify that the app displays 42. The tutorial covers platform setup, permissions, and agent connection.
 
-**[Drive your first app](https://cua.ai/docs/cua-driver/quickstart)** | **[Installation](https://cua.ai/docs/cua-driver/quickstart)** | **[CLI Reference](https://cua.ai/docs/cua-driver/reference/cli)**
+**[Drive your first app](https://cua.ai/docs/cua-driver/quickstart)** | **[Installation](https://cua.ai/docs/cua-driver/quickstart)** | **[CLI Reference](https://cua.ai/docs/cua-driver/reference/cli)** | **[Scale on Cua Cloud](https://cua.ai/cloud)**
 
-Using Claude Code, Codex, Cursor, OpenClaw, or another agent? [Find your integration](https://cua.ai/docs/cua-driver/guides/connect-your-agent). Source documentation and architecture notes live in [`libs/cua-driver/README.md`](libs/cua-driver/README.md).
+Using a coding agent, MCP client, or custom harness? [Find your integration](https://cua.ai/docs/cua-driver/guides/connect-your-agent). Cua Driver is standalone: it needs no Cua Spaces and no separate desktop environment. Ready to run many agents in parallel without tying up your own Mac? Point the same `cua-driver` MCP workflow at remote macOS desktops on [Cua Cloud](#cua-cloud). Source documentation and architecture notes live in [`libs/cua-driver/README.md`](libs/cua-driver/README.md).
 
 ### See Cua Driver in action
 
 Two Cua Driver sessions select cells in LibreOffice Calc and objects in Inkscape on an Omarchy desktop while a terminal stays in the foreground. Watch the 50-second demo.
 
 https://github.com/user-attachments/assets/b4e5517c-d2db-4758-b4cf-07131b0753b2
+
+---
+
+## Cua Cloud
+
+**Dedicated macOS environments on dedicated Apple silicon, built for scale.**
+
+Run desktop or headless macOS environments managed for you by Cua, with no other customer on your pool. Each run starts from your clean macOS image and resets before the next run.
+
+- **Same Cua Driver tool schema.** Every Cua Cloud macOS desktop runs `cua-driver` inside it and exposes the identical `cua-driver` MCP tool schema over remote MCP, alongside Terminal and SSH access. Replay the prompts, scripts, and skills you built locally without rewriting them.
+- **Built for parallel workloads.** Run coding agents, evaluation suites, reinforcement-learning rollouts, computer-use fleets, and Xcode or Swift CI jobs side by side.
+- **Dedicated pools.** Choose a Day Pass (24-hour minimum), monthly pools, or an enterprise plan on dedicated Apple silicon.
+
+When you outgrow a single Mac, the Cua Cloud preview CLI and remote MCP let you provision parallel environments (for example, `cua create --count 20`) and target each desktop with your existing `cua-driver` tools.
+
+**[Explore Cua Cloud](https://cua.ai/cloud)** | **[Request access](https://cua.ai/cloud#access)**
+
+---
+
+## Cua Live
+
+**Voice and vision for your Mac.**
+
+Cua Live is a voice-and-vision desktop assistant for macOS. Talk or type from your Mac or phone while your agent works live on your computer, so you can give instructions and follow along in real time.
+
+**[Join the waitlist](https://cua.ai/cloud#access)**
+
+---
+
+## Cua Spaces
+
+**Free bring-your-own-computer desktop app** (maintenance mode). Run full desktops on computers you already own, shared by your team and its agents.
+
+<p><a href="https://cua.ai/spaces"><img src="img/card-cua-spaces-wide.webp" alt="Cua Spaces: full desktops for your agents. macOS and Linux Spaces on computers you own." width="720"></a></p>
+
+Cua Spaces is a desktop app for giving your agents full desktops on hardware you run yourself. Each desktop is a Space: a local macOS desktop on your Mac, or a Linux or Omarchy image. Spaces run on your Mac, on other computers you own, and in [your own cloud account](https://cua.ai/docs/cua-sdk/guides/local-runtimes#your-own-cloud) (AWS, Google Cloud, or Modal), and the app keeps them in your menu bar and notch. For managed, parallel macOS environments on dedicated Apple silicon, use [Cua Cloud](#cua-cloud).
+
+- **Teleport.** Move a signed-in app, such as Chrome or Slack, into a Space and it opens there still signed in. Your sessions stay in the Cua Keyvault, encrypted on your Mac, and reach a Space only after you approve.
+- **Multiplayer.** You and your agents work on the same desktop, each with your own cursor. Step in to make a choice, then hand the desktop back.
+- **Agent-ready images.** Spaces images ship with [cua-spacesd](libs/cua-spacesd/README.md), so agents get processes, files, screenshots, and input as soon as a Space starts.
+
+https://github.com/user-attachments/assets/a2ccc86b-10d0-48c0-bee6-7ae652ba1c59
+
+**Install on macOS 26 or later**
+
+```sh
+curl -fsSL https://cua.ai/install.sh | sh
+```
+
+On macOS the installer selects the Cua Spaces app by default and adds the `cua` CLI. You can also download the signed `.dmg` or `.pkg` from the latest [Cua Spaces release](https://github.com/trycua/cua/releases?q=cua-spaces-v).
+
+Cua Spaces is free to use on your own computers and is in maintenance mode (no new feature development). See [pricing](https://cua.ai/pricing) for hosted relay limits. The app is source-available under [FSL-1.1-MIT](#licensing).
+
+**[Cua Spaces](https://cua.ai/spaces)** | **[Quickstart](https://cua.ai/docs/spaces/quickstart)** | **[Teleport an app](https://cua.ai/docs/spaces/guides/teleport-an-app)** | **[Share a Space](https://cua.ai/docs/spaces/guides/share-a-space)** | **[Host Spaces on a spare Mac (relay, Tailscale or SSH)](https://cua.ai/docs/spaces/guides/add-a-computer#use-a-spare-mac-to-host-spaces)** | **[Your own cloud](https://cua.ai/docs/cua-sdk/guides/local-runtimes#your-own-cloud)** | **[App source](apps/cua-spaces-macos/README.md)**
 
 ---
 
@@ -176,20 +217,6 @@ async with Sandbox.ephemeral(Image.linux(), local=True) as sb:
 
 ---
 
-## CUA-S1
-
-CUA-S1 is our family of small, specialized System 1 models for computer use. We use "System 1" as an engineering analogy for fast, bounded decisions, such as choosing which value belongs in a field or whether to leave an element alone. It is not a strict classification of model architectures or a replacement for a general-purpose agent's planning and reasoning.
-
-The first research profile focuses on forms: scoring decisions from structured interface elements and document values rather than generating a response token by token. Application code orders the actions, and the optional Cua Driver integration handles execution with explicit action boundaries.
-
-The project includes Python model code, synthetic-data generation, training, and evaluation. The GitHub component is an early, source-only research release; model weights are hosted separately on Hugging Face. The source is MIT-licensed. Check each model and dataset card for its scope, limitations, and artifact-specific license.
-
-**[Explore CUA-S1](libs/cua-s1)** | **[Model card](libs/cua-s1/MODEL_CARD.md)** | **[Safety and deployment guidance](libs/cua-s1/SECURITY.md)**
-
-**CUA-S1-FORMS on Hugging Face:** **[Model weights](https://huggingface.co/cua-ai/cua-s1-forms)** | **[Dataset](https://huggingface.co/datasets/cua-ai/cua-s1-forms)**
-
----
-
 ## Cua Bench
 
 Build computer-use tasks, evaluate agents, and export trajectories for training. Start with a simulated task that requires no VM, Docker, or model API key.
@@ -229,17 +256,17 @@ Cua no longer maintains these. They will not receive updates or fixes, their CI/
 
 | Package                                                  | Registry | Use instead                                                                                                                                      |
 | -------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [cuabot](libs/cuabot/README.md)                          | npm      | **Do not run it:** it has known security issues. Stop it and uninstall it ([how](libs/cuabot/README.md)), then use Cua Driver or the `cua` CLI. |
+| `cuabot`                                                 | npm, Docker Hub | **Do not run it:** it has known security issues and its source has been removed. Stop it and uninstall it ([how](https://cua.ai/docs/cua-sdk/guides/cua-cloud-ended#cuabot)), then use Cua Driver or the `cua` CLI. |
 | `cua-computer`                                           | PyPI     | The [`cua` SDK](#cua-sdk-and-cli) for sandboxes, [Cua Driver](#cua-driver) for the computer you are on                                           |
 | `cua-computer-server`                                    | PyPI     | Images that ship [cua-spacesd](libs/cua-spacesd/README.md), or [Cua Driver](#cua-driver)                                                         |
-| [cua-agent](libs/python/agent/README.md)                 | PyPI     | A coding agent with the [Cua Driver MCP](https://cua.ai/docs/cua-driver/guides/connect-your-agent), or `sandbox.agents()` in the `cua` SDK       |
+| `cua-agent`                                              | PyPI     | A coding agent with the [Cua Driver MCP](https://cua.ai/docs/cua-driver/guides/connect-your-agent), or `sandbox.agents()` in the `cua` SDK       |
 | [cua-som](libs/python/som/README.md)                     | PyPI     | [Cua Driver](#cua-driver)                                                                                                                        |
 | [cua-core](libs/python/core/README.md) | PyPI | [Cua Driver](#cua-driver) or the [`cua` SDK](#cua-sdk-and-cli); [cua-bench](libs/cua-bench/README.md) still uses the last release |
 | [cua-bench-ui](libs/python/bench-ui/README.md) | PyPI | Nothing: only [cua-bench](libs/cua-bench/README.md) uses it, at its last release |
 | [cua-sandbox-apps](libs/python/cua-sandbox-apps/README.md) | PyPI | The [`cua` SDK](#cua-sdk-and-cli) |
 | [@trycua/core](libs/typescript/core/README.md), `@trycua/playground` | npm | [`@trycua/cua`](libs/cua/typescript/README.md) |
 | [lumier](libs/lumier/README.md) | Docker Hub | [Lume](https://cua.ai/docs/lume/reference/cli), or a sandbox from the [`cua` SDK](#cua-sdk-and-cli) |
-| [xfce](libs/xfce/README.md), [xfce-cua](libs/xfce-cua/README.md), [kasm](libs/kasm/README.md), [qemu-docker](libs/qemu-docker/README.md) images | Docker Hub | The images in [libs/images](libs/images/README.md) (`ghcr.io/trycua/linux`, `windows`, `macos`) through the [`cua` SDK](#cua-sdk-and-cli) |
+| `cua-xfce`, `xfce-cua` and `cua-ubuntu` (Kasm) images (sources removed), [qemu-docker](libs/qemu-docker/README.md) images | Docker Hub | The images in [libs/images](libs/images/README.md) (`ghcr.io/trycua/linux`, `windows`, `macos`) through the [`cua` SDK](#cua-sdk-and-cli) |
 
 ---
 
@@ -281,7 +308,6 @@ Offering Spaces, or Cua Driver Bench, as a hosted or managed service? See [COMME
 
 Third-party components have their own licenses:
 
-- [Kasm](libs/kasm/LICENSE) (MIT)
 - [`cua-som`](libs/python/som) is an optional package licensed under
   AGPL-3.0-or-later. Its Ultralytics dependency retains its own license; inspect
   the resolved dependency version and its notices before redistribution.

@@ -14,6 +14,7 @@
 //! to this one through the step Set up runs. A failure for one agent never
 //! stops the others.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -393,11 +394,23 @@ impl Env {
 }
 
 fn run_cli(program: &Path, args: &[&str]) -> Result<(), String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run {}: {e}", program.display()))?;
+    // A just-written executable is briefly ETXTBSY while a concurrent fork
+    // still holds its write descriptor; that is not an answer, so retry.
+    let mut attempts = 0;
+    let output = loop {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result,
+        }
+    }
+    .map_err(|e| format!("could not run {}: {e}", program.display()))?;
     if output.status.success() {
         return Ok(());
     }
@@ -498,6 +511,26 @@ pub fn merge_mcp_json(existing: Option<&str>, bin: &str) -> Result<Option<String
     Ok(Some(out))
 }
 
+/// Replace an agent's config file in one step. These files hold the API keys
+/// of other servers, so the file keeps its permissions, a new one is readable
+/// by its owner only, and a link keeps pointing at the file it names.
+fn write_config(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        std::fs::read_link(path).map_or_else(|_| path.to_owned(), |link| dir.join(link))
+    });
+    let folder = target.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.write_all(text.as_bytes())?;
+    if let Ok(metadata) = std::fs::metadata(&target) {
+        file.as_file().set_permissions(metadata.permissions())?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(&target)?;
+    Ok(())
+}
+
 /// The result for an `mcp.json` that already lists the server.
 fn already(agent: Agent, mcp_json: Option<&str>, bin: &str) -> AgentResult {
     mcp_json
@@ -526,13 +559,7 @@ fn connect_cursor(env: &Env, bin: &str, dry_run: bool) -> AgentResult {
     if dry_run {
         return AgentResult::new(Agent::Cursor, Status::WouldConnect);
     }
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join("mcp.json.cua-driver-tmp");
-        std::fs::write(&tmp, merged)?;
-        std::fs::rename(&tmp, &path)
-    };
-    match write() {
+    match write_config(&path, &merged) {
         Ok(()) => AgentResult::new(Agent::Cursor, Status::Connected),
         Err(e) => AgentResult::failed(Agent::Cursor, format!("could not write mcp.json: {e}")),
     }
@@ -639,13 +666,7 @@ fn connect_droid(env: &Env, bin: &str, tools: &serde_json::Value, dry_run: bool)
     }
     for (name, text) in writes {
         let Some(text) = text else { continue };
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(&dir)?;
-            let tmp = dir.join(format!("{name}.cua-driver-tmp"));
-            std::fs::write(&tmp, text)?;
-            std::fs::rename(&tmp, dir.join(name))
-        };
-        if let Err(e) = write() {
+        if let Err(e) = write_config(&dir.join(name), &text) {
             return AgentResult::failed(Agent::Droid, format!("could not write {name}: {e}"));
         }
     }
@@ -698,15 +719,32 @@ pub fn exit_failed(results: &[AgentResult]) -> bool {
     found && !results.iter().any(AgentResult::ok)
 }
 
-fn stable_binary_path() -> String {
-    // Prefer the path we were started by (the `~/.local/bin` link), which
-    // survives upgrades, over the resolved per-version file.
-    let argv0 = std::env::args().next().map(PathBuf::from);
+/// The path other programs save to launch this driver, one that an update
+/// keeps valid.
+///
+/// Prefers the path we were started by (the `~/.local/bin` link). A shell that
+/// found us on `PATH` passes only a name, and Linux then reports the file
+/// behind every link: `packages/releases/<version>/cua-driver`, which updates
+/// leave behind and later delete. `packages/current` is the link they move.
+pub(crate) fn stable_binary_path() -> PathBuf {
+    let argv0 = std::env::args_os().next().map(PathBuf::from);
     let path = match argv0 {
         Some(p) if p.is_absolute() && p.is_file() => p,
         _ => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cua-driver")),
     };
-    path.to_string_lossy().replace('\\', "/")
+    through_current_release(&path).unwrap_or(path)
+}
+
+/// `packages/current/<file>` for a `packages/releases/<version>/<file>` that
+/// is the active release; `None` for any other path.
+fn through_current_release(path: &Path) -> Option<PathBuf> {
+    let releases = path.parent()?.parent()?;
+    if releases.file_name()? != "releases" {
+        return None;
+    }
+    let stable = releases.parent()?.join("current").join(path.file_name()?);
+    let same = std::fs::canonicalize(&stable).ok()? == std::fs::canonicalize(path).ok()?;
+    same.then_some(stable)
 }
 
 pub fn run_connect(
@@ -726,15 +764,15 @@ pub fn run_connect(
                     "cua-driver connect: unknown agent '{name}'. Use claude, codex, cursor or droid, \
                      or `cua-driver mcp-config --client {name}` for other agents."
                 );
-                std::process::exit(2);
+                crate::cli::exit(2);
             }
         }
     }
     let Some(env) = Env::from_process() else {
         eprintln!("cua-driver connect: could not find your home folder.");
-        std::process::exit(1);
+        crate::cli::exit(1);
     };
-    let bin = stable_binary_path();
+    let bin = stable_binary_path().to_string_lossy().replace('\\', "/");
     let results = connect_agents(&env, &agents, &bin, tools, dry_run, replace);
 
     // Skill pack, for every agent that is now connected to this driver.
@@ -745,7 +783,7 @@ pub fn run_connect(
             .filter(|r| r.ok() && r.status != Status::OtherDriver)
         {
             let note = match crate::skills::install_for_client(r.agent.id()) {
-                Ok(crate::skills::ClientSkills::Installed(_)) => "installed",
+                Ok(crate::skills::ClientSkills::Installed { .. }) => "installed",
                 Ok(crate::skills::ClientSkills::NotFound(_)) => "folder_not_found",
                 Ok(crate::skills::ClientSkills::Unsupported) => "unsupported",
                 Err(_) => "failed",
@@ -789,7 +827,7 @@ pub fn run_connect(
         }
     }
     if exit_failed(&results) {
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -884,6 +922,43 @@ mod tests {
             log.contains("codex mcp add cua-driver -- /b/cua-driver mcp"),
             "{log}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_with_keys_stays_private_and_linked() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let f = fixture();
+        let dotfiles = f.env.home.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let secret = r#"{"mcpServers":{"other":{"command":"x","env":{"API_KEY":"k"}}}}"#;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for (agent, dir) in [(Agent::Cursor, ".cursor"), (Agent::Droid, ".factory")] {
+            let real = dotfiles.join(format!("{}.json", agent.id()));
+            std::fs::write(&real, secret).unwrap();
+            std::fs::set_permissions(&real, PermissionsExt::from_mode(0o600)).unwrap();
+            let dir = f.env.home.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let link = dir.join("mcp.json");
+            symlink(&real, &link).unwrap();
+            let r = connect_agents(&f.env, &[agent], "/b/cua-driver", &no_tools(), false, false);
+            assert_eq!(by(&r, agent).status, Status::Connected);
+            assert_eq!(mode(&link), 0o600, "{agent:?}: the keys became readable");
+            assert!(link.symlink_metadata().unwrap().is_symlink(), "{agent:?}");
+            let text = std::fs::read_to_string(&real).unwrap();
+            assert!(text.contains("API_KEY") && text.contains(SERVER_NAME));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_config_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let path = f.env.home.join(".cursor/mcp.json");
+        write_config(&path, "{}\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[cfg(unix)]

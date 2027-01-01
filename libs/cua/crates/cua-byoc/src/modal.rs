@@ -41,7 +41,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::api::{CloudApi, Result, Secret, SecretSource, Target, Tested, cloud_err};
 use crate::model::{
-    self, Billing, Capabilities, Connection, HostType, ProvisionSpec, Resource, Supplies, Tier,
+    self, Auth, Billing, Capabilities, Connection, HostType, ProvisionSpec, Resource, Supplies,
+    Tier,
 };
 
 /// The helper's file name.
@@ -171,8 +172,11 @@ pub struct ModalApi {
     images: Arc<dyn cua_contrib::image_config::ImageConfigSource>,
     /// `~/.modal.toml` (tests point it elsewhere).
     config_file: Option<PathBuf>,
-    /// A token from a connect or test in flight.
+    /// The token of the connect or test in flight: only its checks use it
+    /// ([`ModalApi::signed_in_with`]).
     staged: Mutex<Option<ModalToken>>,
+    /// The token every call of this value signs in with.
+    given: Option<ModalToken>,
     /// Sealed connections' tokens.
     secrets: Mutex<Option<Arc<dyn SecretSource>>>,
 }
@@ -200,6 +204,7 @@ impl ModalApi {
             images: cua_contrib::image_config::registry(),
             config_file: std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".modal.toml")),
             staged: Mutex::new(None),
+            given: None,
             secrets: Mutex::new(None),
         }
     }
@@ -216,6 +221,23 @@ impl ModalApi {
             images,
             config_file,
             staged: Mutex::new(None),
+            given: None,
+            secrets: Mutex::new(None),
+        }
+    }
+
+    /// The same API with every call signed in with `token`. A connect's
+    /// checks run on it, so calls for the existing link meanwhile never use
+    /// a token that may be of another workspace, where every sandbox of that
+    /// link reads as gone.
+    fn signed_in_with(&self, token: ModalToken) -> ModalApi {
+        ModalApi {
+            transport: self.transport.clone(),
+            app: self.app.clone(),
+            images: self.images.clone(),
+            config_file: self.config_file.clone(),
+            staged: Mutex::new(None),
+            given: Some(token),
             secrets: Mutex::new(None),
         }
     }
@@ -238,17 +260,23 @@ impl ModalApi {
     }
 
     /// The token a call signs in with: the one a connect checks, else the
-    /// sealed one when the connection is sealed (`None`: the CLI's own
-    /// sign-in).
-    async fn token(&self) -> Result<Option<ModalToken>> {
-        if let Some(t) = self.staged.lock().unwrap().clone() {
-            return Ok(Some(t));
+    /// sealed one when the connection is sealed (`None`, for one that is not:
+    /// the CLI's own sign-in).
+    async fn token(&self, conn: &Connection) -> Result<Option<ModalToken>> {
+        if let Some(t) = &self.given {
+            return Ok(Some(t.clone()));
         }
-        let Some(src) = self.sealed_source() else {
+        if !matches!(conn.auth, Auth::Sealed { .. }) {
             return Ok(None);
+        }
+        // Never the CLI's own sign-in instead: it may be another workspace,
+        // where every sandbox of this link reads as gone.
+        let sealed = match self.sealed_source() {
+            Some(src) => src.secret("modal").await,
+            None => None,
         };
-        match src.secret("modal").await {
-            None => Ok(None),
+        match sealed {
+            None => Err(crate::api::cannot_unseal("modal")),
             Some(Err(e)) => Err(e),
             Some(Ok(s)) => ModalToken::parse(s.expose()).map(Some).ok_or_else(|| {
                 cloud_err(
@@ -268,7 +296,7 @@ impl ModalApi {
 
     async fn call(&self, conn: &Connection, req: Request<'_>) -> Result<Reply> {
         let op = req.op;
-        let token = self.token().await?;
+        let token = self.token(conn).await?;
         let deadline = Duration::from_secs(req.deadline_secs + 30);
         let req = Request {
             profile: &conn.profile,
@@ -428,14 +456,22 @@ impl ProcessHelper {
             )
         })?;
         let mut stdin = child.stdin.take().expect("piped");
-        stdin.write_all(&body).await?;
-        drop(stdin);
         let mut stdout = child.stdout.take().expect("piped").take(4 << 20);
         let mut stderr = child.stderr.take().expect("piped").take(64 << 10);
+        // Written while its output is read, and inside the budget: a helper
+        // that never reads cannot hold the call. One that exits before it
+        // read everything says why in its answer or on stderr.
+        let feed = async move {
+            let _ = stdin.write_all(&body).await;
+        };
         let run = async {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let (a, b) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+            let ((), a, b) = tokio::join!(
+                feed,
+                stdout.read_to_end(&mut out),
+                stderr.read_to_end(&mut err)
+            );
             a?;
             b?;
             let status = child.wait().await?;
@@ -670,6 +706,62 @@ fn ours(tags: &BTreeMap<String, String>, owner: &str, what: &str, id: &str) -> R
     }
 }
 
+impl ModalApi {
+    /// What [`CloudApi::test`] checks, with the token this value uses.
+    async fn checks(&self, conn: &Connection) -> Tested {
+        let mut t = Tested::default();
+        let given = self.given.is_some();
+        let sealed = !given
+            && matches!(conn.auth, Auth::Sealed { .. })
+            && self.sealed_source().is_some_and(|s| s.sealed("modal"));
+        let who = if given {
+            "the token you gave".to_string()
+        } else if sealed {
+            "the account's token, sealed to your devices".to_string()
+        } else if conn.profile.is_empty() {
+            "MODAL_TOKEN_ID".to_string()
+        } else {
+            format!("profile {}", conn.profile)
+        };
+        match self
+            .call(
+                conn,
+                Request {
+                    op: "check",
+                    tags: [(model::tag::MANAGED.to_string(), "true".to_string())].into(),
+                    deadline_secs: 60,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(r) => {
+                t.account = who.clone();
+                t.check("credentials", true, who.clone());
+                t.check(
+                    "environment",
+                    true,
+                    format!(
+                        "{} ({} Cua sandboxes running)",
+                        conn.environment,
+                        r.account.map(|a| a.sandboxes).unwrap_or(0)
+                    ),
+                );
+            }
+            Err(Error::NotFound(m)) => {
+                t.check("credentials", true, who);
+                t.check(
+                    "environment",
+                    false,
+                    format!("{m} (create it with `modal environment create`)"),
+                );
+            }
+            Err(e) => t.check("credentials", false, e.to_string()),
+        }
+        t
+    }
+}
+
 #[async_trait]
 impl CloudApi for ModalApi {
     fn takes_network_rules(&self) -> bool {
@@ -697,9 +789,7 @@ impl CloudApi for ModalApi {
     }
 
     fn detect(&self) -> CloudCredentials {
-        if self.staged.lock().unwrap().is_none()
-            && self.sealed_source().is_some_and(|s| s.sealed("modal"))
-        {
+        if self.sealed_source().is_some_and(|s| s.sealed("modal")) {
             return CloudCredentials {
                 found: true,
                 source: "the account's token, sealed to your devices".into(),
@@ -801,10 +891,6 @@ impl CloudApi for ModalApi {
         Ok(())
     }
 
-    fn forget_secret(&self) {
-        *self.staged.lock().unwrap() = None;
-    }
-
     fn seals(&self) -> bool {
         true
     }
@@ -833,54 +919,11 @@ impl CloudApi for ModalApi {
     }
 
     async fn test(&self, conn: &Connection) -> Tested {
-        let mut t = Tested::default();
-        let staged = self.staged.lock().unwrap().is_some();
-        let sealed = !staged && self.sealed_source().is_some_and(|s| s.sealed("modal"));
-        let who = if staged {
-            "the token you gave".to_string()
-        } else if sealed {
-            "the account's token, sealed to your devices".to_string()
-        } else if conn.profile.is_empty() {
-            "MODAL_TOKEN_ID".to_string()
-        } else {
-            format!("profile {}", conn.profile)
-        };
-        match self
-            .call(
-                conn,
-                Request {
-                    op: "check",
-                    tags: [(model::tag::MANAGED.to_string(), "true".to_string())].into(),
-                    deadline_secs: 60,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(r) => {
-                t.account = who.clone();
-                t.check("credentials", true, who.clone());
-                t.check(
-                    "environment",
-                    true,
-                    format!(
-                        "{} ({} Cua sandboxes running)",
-                        conn.environment,
-                        r.account.map(|a| a.sandboxes).unwrap_or(0)
-                    ),
-                );
-            }
-            Err(Error::NotFound(m)) => {
-                t.check("credentials", true, who);
-                t.check(
-                    "environment",
-                    false,
-                    format!("{m} (create it with `modal environment create`)"),
-                );
-            }
-            Err(e) => t.check("credentials", false, e.to_string()),
+        let staged = self.staged.lock().unwrap().clone();
+        match staged {
+            Some(t) => self.signed_in_with(t).checks(conn).await,
+            None => self.checks(conn).await,
         }
-        t
     }
 
     async fn provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Result<Vec<Resource>> {
@@ -1012,12 +1055,10 @@ impl CloudApi for ModalApi {
     async fn delete(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
         match self.describe(conn, r).await? {
             None => return Ok(()),
-            Some((state, tags)) => {
-                ours(&tags, owner, "delete", &r.id)?;
-                if state == "terminated" && tags.is_empty() {
-                    return Ok(());
-                }
-            }
+            // Modal shows no tags for a finished sandbox: it already ended for
+            // good, so there is nothing to delete and nothing to refuse.
+            Some((state, tags)) if state == "terminated" && tags.is_empty() => return Ok(()),
+            Some((_, tags)) => ours(&tags, owner, "delete", &r.id)?,
         }
         match self
             .call(
@@ -1080,13 +1121,10 @@ impl CloudApi for ModalApi {
     }
 
     async fn host_types(&self, conn: &Connection) -> Result<Vec<HostType>> {
-        // Modal list prices (modal.com/pricing, 2026-10-21): $0.0000131 per
-        // physical core-second (1 physical core = 2 vCPU) and $0.00000222
-        // per GiB-second. Each "type" is one Space of that size.
+        // Each "type" is one Space of that size, at the sandbox prices.
         let regions = self.capabilities(conn).regions;
         let size = |vcpus: u32, gib: u64| {
-            let usd =
-                (f64::from(vcpus) / 2.0) * 0.0000131 * 3600.0 + gib as f64 * 0.00000222 * 3600.0;
+            let usd = usd_per_hour(vcpus, gib * 1024);
             HostType {
                 name: format!("{vcpus}x{gib}"),
                 arch: "amd64".into(),
@@ -1124,6 +1162,43 @@ mod tests {
         // 1 core + 4 GiB at sandbox rates.
         let h = usd_per_hour(2, 4096);
         assert!((0.23..0.25).contains(&h), "{h}");
+    }
+
+    #[cfg(unix)]
+    fn helper(dir: &Path, script: &str) -> ProcessHelper {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("helper");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ProcessHelper { helper: Some(path) }
+    }
+
+    /// Larger than a pipe holds, so writing it waits for the helper to read.
+    #[cfg(unix)]
+    fn large() -> serde_json::Value {
+        serde_json::json!({"op": "create", "blob": "x".repeat(1 << 20)})
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_never_reads_cannot_hold_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = helper(dir.path(), "exec sleep 30");
+        let call = h.call(large(), false, Duration::from_millis(300));
+        let r = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("within its budget");
+        assert!(matches!(r, Err(Error::Timeout(_))), "{r:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_that_ends_early_still_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = helper(dir.path(), "exec 0<&-; echo 'no such app' >&2; exit 3");
+        let r = h.call(large(), false, Duration::from_secs(20)).await;
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("no such app"), "{e}");
     }
 
     #[test]

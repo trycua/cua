@@ -53,6 +53,7 @@ function view() {
     waiting: (a) => void ((seen.phase = "waiting"), (seen.url = a.url)),
     signedIn: async (who) => void ((seen.phase = "idle"), (seen.identity = who), (seen.url = null), (seen.signedIn += 1)),
     failed: (m) => void ((seen.phase = "failed"), seen.failed.push(m)),
+    signedOut: () => seen.identity === null && seen.phase === "idle",
   };
   return { seen, v };
 }

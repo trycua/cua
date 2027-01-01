@@ -51,7 +51,7 @@ jobs:
       reason: ${{ steps.plan.outputs.reason }}
       attribution_issues: ${{ steps.plan.outputs.attributionIssues }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
@@ -75,6 +75,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -o pipefail
           gh api --paginate --slurp \
             "repos/${{ github.repository }}/releases?per_page=100" \
             | jq 'add' > "$RUNNER_TEMP/releases.json"
@@ -120,7 +121,7 @@ jobs:
           cat "$RUNNER_TEMP/nightly-plan.json"
 
       - name: Preserve plan
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-plan-${{ inputs.component }}
           path: ${{ runner.temp }}/nightly-plan.json
@@ -138,7 +139,7 @@ jobs:
       # A warning only: attribution never holds a nightly or a stable release.
       # Unresolved identities go to the one rolling maintainer issue.
       - name: Check out trusted reporter
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github
           persist-credentials: false

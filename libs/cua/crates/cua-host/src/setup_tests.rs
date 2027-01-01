@@ -422,3 +422,90 @@ async fn a_failed_setup_again_keeps_the_machine_that_was_set_up() {
     assert!(status.configured);
     assert_eq!(status.machine_id.as_deref(), Some(id.as_str()));
 }
+
+#[tokio::test]
+async fn renaming_an_existing_host_requires_allow_rename() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("good", "user-1", None);
+    let token = StaticToken("good".into());
+    let f = fixture();
+    let host = f.host();
+
+    // Fresh setup with an explicit name succeeds.
+    let mut opts = f.opts(&relay.url);
+    opts.name = Some("controller-laptop".into());
+    let first = host.setup(opts, &token).await.unwrap();
+    let id = first.machine_id.clone().unwrap();
+    assert_eq!(first.name.as_deref(), Some("controller-laptop"));
+    assert_eq!(relay.machine(&id).unwrap().name, "controller-laptop");
+    assert_eq!(relay.register_calls(), 1);
+
+    // Re-running with the same name (including surrounding whitespace) succeeds.
+    let mut same = f.opts(&relay.url);
+    same.name = Some("  controller-laptop  ".into());
+    let status = host.setup(same, &token).await.unwrap();
+    assert_eq!(status.name.as_deref(), Some("controller-laptop"));
+    let calls_before = relay.register_calls();
+
+    // A different name without allow_rename is refused at preflight before
+    // token fetch or relay registration, leaving config and relay unchanged.
+    let mut rename_attempt = f.opts(&relay.url);
+    rename_attempt.name = Some("worker-bot-1".into());
+    let (stage, err) = host
+        .setup_staged(rename_attempt, &NoAccount)
+        .await
+        .unwrap_err();
+    assert_eq!(stage, SetupStage::Preflight);
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("controller-laptop"), "{msg}");
+    assert!(msg.contains("worker-bot-1"), "{msg}");
+    assert!(msg.contains("--rename"), "{msg}");
+    assert_eq!(relay.register_calls(), calls_before);
+    assert_eq!(
+        host.config().unwrap().unwrap().name,
+        "controller-laptop",
+        "local config name unchanged"
+    );
+    assert_eq!(
+        relay.machine(&id).unwrap().name,
+        "controller-laptop",
+        "relay name unchanged"
+    );
+
+    // Omitting name while updating another setting keeps the existing name.
+    let mut keep = f.opts(&relay.url);
+    keep.name = None;
+    keep.provide_spaces = Some(false);
+    let kept = host.setup(keep, &token).await.unwrap();
+    assert_eq!(kept.name.as_deref(), Some("controller-laptop"));
+    assert!(!kept.provide_spaces);
+
+    // Explicit allow_rename succeeds and updates both local config and relay.
+    let mut allowed = f.opts(&relay.url);
+    allowed.name = Some("work-laptop".into());
+    allowed.allow_rename = true;
+    let renamed = host.setup(allowed, &token).await.unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("work-laptop"));
+    assert_eq!(host.config().unwrap().unwrap().name, "work-laptop");
+    assert_eq!(relay.machine(&id).unwrap().name, "work-laptop");
+
+    // Direct mode enforces the same guardrail.
+    let d = fixture();
+    let mut direct = SetupOptions::direct("127.0.0.1:3299".parse().unwrap());
+    direct.driver_bin = Some(d.driver.clone());
+    direct.name = Some("office-box".into());
+    d.host().setup(direct.clone(), &NoAccount).await.unwrap();
+    direct.name = Some("worker-bot-2".into());
+    let (stage, err) = d
+        .host()
+        .setup_staged(direct.clone(), &NoAccount)
+        .await
+        .unwrap_err();
+    assert_eq!(stage, SetupStage::Preflight);
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    assert_eq!(d.host().config().unwrap().unwrap().name, "office-box");
+    direct.allow_rename = true;
+    let updated = d.host().setup(direct, &NoAccount).await.unwrap();
+    assert_eq!(updated.name.as_deref(), Some("worker-bot-2"));
+}

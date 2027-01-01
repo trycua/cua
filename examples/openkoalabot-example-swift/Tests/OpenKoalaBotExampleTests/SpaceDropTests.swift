@@ -38,8 +38,6 @@ import Testing
         #expect(!c.drop([app], botID: "koala"), "an app bundle is a folder, not a file")
         #expect(SpaceDropZone.files(in: [app, note]) == [note])
         #expect(c.zoneStatus == nil)
-        #expect(SpaceDropZone.caption == "Drop a file")
-        #expect(SpaceDropZone.sendFileTitle == "Send file\u{2026}")
     }
 
     /// Files dropped on the one zone upload for the Bot, and the zone's

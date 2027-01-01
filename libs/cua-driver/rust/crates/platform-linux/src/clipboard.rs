@@ -2,12 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
-use clipboard_rs::{common::RustImage, Clipboard, ClipboardContext, ContentFormat};
+use clipboard_rs::{
+    common::RustImage, Clipboard, ClipboardContent, ClipboardContext, ContentFormat,
+};
 use cua_driver_core::clipboard::ClipboardBackend;
+
+use crate::clipboard_file;
 
 pub struct LinuxClipboard {
     context: OnceLock<Result<Mutex<ClipboardContext>, String>>,
@@ -34,7 +38,7 @@ impl LinuxClipboard {
     }
 }
 
-fn absolute_existing_file(path: &str) -> Result<String, String> {
+fn absolute_existing_file(path: &str) -> Result<PathBuf, String> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err("clipboard file paths must be absolute".into());
@@ -43,7 +47,7 @@ fn absolute_existing_file(path: &str) -> Result<String, String> {
     if !canonical.is_file() {
         return Err("clipboard path must identify an existing file".into());
     }
-    Ok(canonical.to_string_lossy().into_owned())
+    Ok(canonical)
 }
 
 impl ClipboardBackend for LinuxClipboard {
@@ -68,15 +72,18 @@ impl ClipboardBackend for LinuxClipboard {
 
     fn write_image(&self, absolute_path: &str) -> Result<(), String> {
         let path = absolute_existing_file(absolute_path)?;
-        let image = clipboard_rs::RustImageData::from_path(&path).map_err(|e| e.to_string())?;
+        let image = clipboard_rs::RustImageData::from_path(&path.to_string_lossy())
+            .map_err(|e| e.to_string())?;
         self.context()?.set_image(image).map_err(|e| e.to_string())
     }
 
     fn write_file_url(&self, absolute_path: &str) -> Result<(), String> {
-        let path = absolute_existing_file(absolute_path)?;
-        self.context()?
-            .set_files(vec![path])
-            .map_err(|e| e.to_string())
+        // Not `set_files`: it writes the path into the URI without encoding it.
+        let contents = clipboard_file::formats(&absolute_existing_file(absolute_path)?)?
+            .into_iter()
+            .map(|(target, contents)| ClipboardContent::Other(target.to_owned(), contents))
+            .collect();
+        self.context()?.set(contents).map_err(|e| e.to_string())
     }
 }
 
@@ -115,5 +122,15 @@ mod tests {
             backend.read_text().unwrap().as_deref(),
             Some("cua-driver clipboard test")
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("Invoice #42.txt");
+        std::fs::write(&file, "x").unwrap();
+        let file = file.to_str().unwrap();
+        backend.write_file_url(file).unwrap();
+        let uri = url::Url::from_file_path(file).unwrap().to_string();
+        assert!(uri.ends_with("/Invoice%20%2342.txt"), "{uri}");
+        assert_eq!(backend.context().unwrap().get_files().unwrap(), [uri]);
+        assert_eq!(backend.read_text().unwrap().as_deref(), Some(file));
     }
 }

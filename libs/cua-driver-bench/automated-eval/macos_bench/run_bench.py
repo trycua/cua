@@ -319,7 +319,8 @@ def strip_stream_file(path: Path) -> int:
         return 0
     before = path.stat().st_size
     out: list[str] = []
-    for raw in path.read_text("utf-8", "replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for raw in path.read_text("utf-8", "replace").removesuffix("\n").split("\n"):
         head, sep, body = raw.partition("\t") if not raw.startswith("{") else ("", "", raw)
         try:
             obj = json.loads(body)
@@ -783,36 +784,12 @@ def evaluate_probe(
     """Call the task's evaluate.py (interface from #59 plus the optional --sentinel and diagnostics)."""
     assert task.probe_dir is not None
     result = artifacts / "evaluator-result.json"
-    command = [
-        sys.executable,
-        str(task.probe_dir / "evaluate.py"),
-        "--seed",
-        str(seed),
-        "--state",
-        str(paths["state"]),
-        "--events",
-        str(paths["events"]),
-        "--result",
-        str(result),
-        "--sentinel",
-        str(sentinel_log),
-    ]
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=120)
-    (artifacts / "evaluator.stderr").write_text(completed.stderr[-4000:], "utf-8")
-    if not result.is_file():
-        return {"passed": False, "score": None, "error": "evaluator wrote no result"}
-    data = json.loads(result.read_text("utf-8"))
-    return {
-        "passed": bool(data.get("passed")),
-        "score": data.get("score"),
-        "checks": {
-            name: bool(check.get("passed")) if isinstance(check, dict) else check
-            for name, check in (
-                data.get("checks") or (data.get("detail") or {}).get("checks") or {}
-            ).items()
-        },
-        "diagnostics": data.get("diagnostics"),
-    }
+    command = v2.probe_command(task.probe_dir, seed, paths["state"], paths["events"], result)
+    return v2.evaluation_fields(
+        v2.run_evaluator(
+            [*command, "--sentinel", str(sentinel_log)], result, timeout=120, logs=artifacts
+        )
+    )
 
 
 def _collect_linux_evidence(artifacts: Path, arm: str, failed: bool) -> None:
@@ -1005,6 +982,7 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
         else None,
         "macos": ctx.versions.get("macos"),
         "os_version": ctx.versions.get("os_version"),
+        "browser": ctx.versions.get("browser"),
         "bench_repo_commit": ctx.versions.get("bench_repo_commit"),
         "bench_src_sha256": ctx.versions.get("bench_src_sha256"),
         "system_prompt_sha256": hashlib.sha256(system_prompt.encode()).hexdigest(),
@@ -1085,10 +1063,14 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
             cdb.reset()
             brief, paths = cdb.brief(), {}
             sentinel.start()
-            cdb.start_apps(
-                windows=lambda win: place_window(ctx, win),
-                force_accessibility=ca.force_accessibility(arm),
-            )
+            try:
+                cdb.start_apps(
+                    windows=WindowPlacer(ctx),
+                    force_accessibility=ca.force_accessibility(arm),
+                )
+            finally:
+                if cdb.browser is not None:
+                    row["browser"] = cdb.browser
             row["health"] = cdb.health_check()  # raises: a harness error, re-run, never scored
             if ca.force_accessibility(arm):
                 row["force_accessibility_apps"] = [
@@ -1240,21 +1222,26 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
             if cdb is not None:
                 rc = claude.get("returncode")
                 evaluation = cdb.evaluate(124 if rc is None else int(rc))
-                snapshot_workspace(cdb.workspace, artifacts / "workspace-final.tgz")
-                peeks = evaluator_peeks(events, spec.get("peek_patterns", []))
-                if not spec.get("coding_tools"):
-                    side_door |= set(side_door_scan(events))
             else:
                 evaluation = evaluate_probe(
                     task, seed, paths, artifacts, artifacts / "sentinel.jsonl"
                 )
-        except Exception as error:  # noqa: BLE001 - an evaluator crash is a failed trial, recorded
+        except Exception as error:  # noqa: BLE001 - recorded as a harness error below
             evaluation = {
                 "passed": False,
                 "score": None,
                 "error": f"{type(error).__name__}: {error}",
+                "harness_error": "evaluator_crashed",
             }
-        if evaluation.get("harness_error") and not failure.get("kind"):
+        if cdb is not None:
+            row["snapshot_error"] = snapshot_workspace(
+                cdb.workspace, artifacts / "workspace-final.tgz"
+            )
+            peeks = evaluator_peeks(events, spec.get("peek_patterns", []))
+            if not spec.get("coding_tools"):
+                side_door |= set(side_door_scan(events))
+        stopped = bool(gui_only and gui_only["stopped_trial"])  # final whatever the evaluator did
+        if evaluation.get("harness_error") and not failure.get("kind") and not stopped:
             # no export or no evaluator result: the harness failed, not the agent; re-run, never scored
             failure = {
                 "kind": "harness_evaluator",
@@ -1266,45 +1253,48 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
         failure = {"kind": "harness_exception", "message": f"{type(error).__name__}: {error}"}
         note = failure["message"]
     finally:
-        try:
-            _collect_linux_evidence(
-                artifacts, pia.SOURCE_ARM.get(arm, arm), bool(failure.get("kind"))
-            )
-        finally:
-            if pi_root is not None:
-                pia.keep_config(pi_root, trial_dir / "pi-agent")
-            codex_home = trial_dir / "codex-home" / ".codex"
-            if arm in cxn.ARMS and codex_home.is_dir():
-                try:
-                    arms.unlink_chatgpt_auth(codex_home)
-                except RuntimeError as error:
-                    failure = {"kind": "harness_exception", "message": str(error)}
-                    note = str(error)
-        try:
-            sentinel.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        cleanup = v2.Cleanup()
+        codex_home = trial_dir / "codex-home" / ".codex"
+        if arm in cxn.ARMS and codex_home.is_dir():
+            try:
+                arms.unlink_chatgpt_auth(codex_home)
+            except (OSError, RuntimeError) as error:
+                failure = {"kind": "harness_exception", "message": str(error)}
+                note = str(error)
+        cleanup.run(
+            "linux evidence",
+            _collect_linux_evidence,
+            artifacts,
+            pia.SOURCE_ARM.get(arm, arm),
+            bool(failure.get("kind")),
+        )
+        if pi_root is not None:
+            cleanup.run("pi config", pia.keep_config, pi_root, trial_dir / "pi-agent")
+        cleanup.run("sentinel", sentinel.stop)
         if ctx.recorder and video_raw is None and row.get("recording_started"):
-            video_raw = ctx.recorder.stop()
+            video_raw = cleanup.run("recorder", ctx.recorder.stop)
         if lab is not None:
-            claude_driver.kill_group(lab.pid)
-            lab.wait(timeout=5)
+            cleanup.run("lab", claude_driver.kill_group, lab.pid)
+            cleanup.run("lab exit", lab.wait, 5)
         if watcher is not None:
-            watcher.finish()
+            cleanup.run("front watcher", watcher.finish)
         if guard is not None:
-            guard.finish()
+            cleanup.run("gui-only guard", guard.finish)
         if cdb is not None:
-            cdb.stop_apps()
-        pilot.sweep_processes(str(trial_dir))
+            cleanup.run("task apps", cdb.stop_apps)
+        cleanup.run("trial processes", pilot.sweep_processes, str(trial_dir))
         helper_arm = SOURCE_ARM.get(arm, arm)  # A23: the helper under Codex CLI uses the same build
         if helper_arm in ca.CU_HELPER_ARMS:
             # the adapter and its helper end with claude's process group; a survivor could post input later
-            row["cu_helper_leftover_killed"] = pilot.sweep_processes(
-                str(ca.CU_HELPER_BUILDS[helper_arm].helper)
-            ) + (pilot.sweep_processes(str(ca.CU_HELPER_BUILDS[helper_arm].adapter)))
-        kill_bench_apps()
-        reset_needs_apps(needs)
-        saved = strip_stream_file(stream_path)
+            build = ca.CU_HELPER_BUILDS[helper_arm]
+            row["cu_helper_leftover_killed"] = sum(
+                cleanup.run("helper processes", pilot.sweep_processes, str(path)) or 0
+                for path in (build.helper, build.adapter)
+            )
+        cleanup.run("bench apps", kill_bench_apps)
+        cleanup.run("needed apps", reset_needs_apps, needs)
+        saved = cleanup.run("stream file", strip_stream_file, stream_path)
+        row["cleanup_errors"] = cleanup.errors
     # --- bookkeeping
     quota_after = merge_quota(ctx.quota, summary.get("quota_last"))
     ctx.quota = quota_after
@@ -1420,9 +1410,11 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
             ),
             "quota_five_hour_after": (quota_after or {}).get("five_hour"),
             "quota_seven_day_after": (quota_after or {}).get("seven_day"),
+            "quota_seven_day_resets_at": (quota_after or {}).get("seven_day_resets_at"),
             "quota_status": (quota_after or {}).get("status"),
             "disturbance": {
                 "available": bool(summary_sentinel.get("available")),
+                "window_closed": summary_sentinel.get("window_closed"),
                 "front_changes": summary_sentinel.get("front_changes", 0),
                 "front_changed_to": summary_sentinel.get("front_changed_to", []),
                 "key_loss": summary_sentinel.get("key_loss", 0),
@@ -1497,26 +1489,33 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
     return row
 
 
-def snapshot_workspace(workspace: Path, dest: Path) -> None:
-    """Small tarball of the final workspace (no browser profile, no node_modules) for the audit trail."""
-    subprocess.run(
-        [
-            "tar",
-            "-czf",
-            str(dest),
-            "--exclude",
-            ".chromium-profile",
-            "--exclude",
-            "node_modules",
-            "--exclude",
-            ".runtime",
-            "-C",
-            str(workspace.parent),
-            workspace.name,
-        ],
-        capture_output=True,
-        timeout=120,
-    )
+def snapshot_workspace(workspace: Path, dest: Path) -> str | None:
+    """Small tarball of the final workspace (no browser profile, no node_modules) for the audit trail.
+    Returns why it is missing or incomplete, or None: the trial's score does not depend on it."""
+    try:
+        done = subprocess.run(
+            [
+                "tar",
+                "-czf",
+                str(dest),
+                "--exclude",
+                ".chromium-profile",
+                "--exclude",
+                "node_modules",
+                "--exclude",
+                ".runtime",
+                "-C",
+                str(workspace.parent),
+                workspace.name,
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"{type(error).__name__}: {error}"
+    if done.returncode:
+        return f"tar rc {done.returncode}: {done.stderr.decode('utf-8', 'replace')[-300:]}"
+    return None
 
 
 DEFAULT_PEEK_PATTERNS = (
@@ -1549,47 +1548,134 @@ def evaluator_peeks(events: list[dict[str, Any]], patterns: list[str]) -> list[s
     return found[:20]
 
 
-def place_window(ctx: "Ctx", win: dict[str, Any], wait_s: float = 90.0) -> bool:
+def _window_daemon(ctx: "Ctx | None") -> tuple[str, Path]:
+    if (
+        ctx is not None
+        and getattr(ctx, "rec_daemon", None) is None
+        and not Path(ca.RECORDER_SOCKET).exists()
+    ):
+        arm = getattr(ctx, "daemon_arm", None)
+        if getattr(ctx, "daemon", None) is not None and arm in ca.CUA_BUILDS:
+            build = ca.CUA_BUILDS[arm]
+            return build.socket, build.home
+    return ca.RECORDER_SOCKET, ca.RECORDER_STATE / "home"
+
+
+def _window_entries(data: Any) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    for item in _walk_dicts(data):
+        wid = item.get("window_id", item.get("id"))
+        pid = item.get("pid", item.get("owner_pid"))
+        if wid is None or pid is None:
+            continue
+        key = (pid, wid)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(
+            {
+                "pid": pid,
+                "window_id": wid,
+                "app": str(item.get("app_name") or item.get("app") or ""),
+                "title": str(item.get("title") or item.get("window_title") or ""),
+            }
+        )
+    return entries
+
+
+class WindowPlacer:
+    """Callable wrapper around `place_window` keeping the latest wait observation for diagnostics."""
+
+    def __init__(self, ctx: "Ctx | None", wait_s: float = 90.0) -> None:
+        self.ctx = ctx
+        self.wait_s = wait_s
+        self.last: dict[str, Any] = {}
+
+    def __call__(self, win: dict[str, Any]) -> bool:
+        self.last = {}
+        return place_window(self.ctx, win, wait_s=self.wait_s, observed=self.last)
+
+
+def place_window(
+    ctx: "Ctx | None",
+    win: dict[str, Any],
+    wait_s: float = 90.0,
+    *,
+    observed: dict[str, Any] | None = None,
+) -> bool:
     """Wait for a window by title, then move and size it, through the recorder daemon.
     Returns False when the window never appeared (LibreOffice needs a while on a cold start)."""
     needle = win.get("title") or win.get("title_contains")
     bounds = win.get("bounds")
     if not needle or not bounds:
         return True
-    rec_home = ca.RECORDER_STATE / "home"
+    socket, home = _window_daemon(ctx)
     deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline:
-        done = ca.cua_cli(
-            "call", "list_windows", "{}", socket=ca.RECORDER_SOCKET, home=rec_home, timeout=20
-        )
+    last_windows: list[dict[str, Any]] = []
+    last_error: str | None = None
+    while True:
         try:
-            data = json.loads(done.stdout[done.stdout.index("{") :])
-        except (ValueError, json.JSONDecodeError):
-            time.sleep(0.5)
-            continue
-        for item in _walk_dicts(data):
-            title = str(item.get("title") or item.get("window_title") or "")
-            wid = item.get("window_id", item.get("id"))
-            pid = item.get("pid", item.get("owner_pid"))
-            if needle.lower() in title.lower() and wid is not None and pid is not None:
-                args = {
-                    "pid": pid,
-                    "window_id": wid,
-                    "x": bounds["x"],
-                    "y": bounds["y"],
-                    "width": bounds["width"],
-                    "height": bounds["height"],
-                }
-                ca.cua_cli(
-                    "call",
-                    "set_window_frame",
-                    json.dumps(args),
-                    socket=ca.RECORDER_SOCKET,
-                    home=rec_home,
-                    timeout=20,
+            done = ca.cua_cli("call", "list_windows", "{}", socket=socket, home=home, timeout=20)
+        except (OSError, subprocess.SubprocessError) as error:
+            last_error = f"{type(error).__name__}: {error}"
+            done = None
+        if done is not None:
+            try:
+                data = json.loads(done.stdout[done.stdout.index("{") :])
+            except (ValueError, json.JSONDecodeError):
+                stderr = (done.stderr or "").strip()
+                last_error = f"list_windows rc={done.returncode}" + (
+                    f" stderr={stderr[:160]!r}" if stderr else ""
                 )
-                return True
+                data = None
+            if data is not None:
+                entries = _window_entries(data)
+                if entries:
+                    last_error = None
+                    last_windows = entries
+                    for entry in entries:
+                        if needle.lower() in entry["title"].lower():
+                            args = {
+                                "pid": entry["pid"],
+                                "window_id": entry["window_id"],
+                                "x": bounds["x"],
+                                "y": bounds["y"],
+                                "width": bounds["width"],
+                                "height": bounds["height"],
+                            }
+                            ca.cua_cli(
+                                "call",
+                                "set_window_frame",
+                                json.dumps(args),
+                                socket=socket,
+                                home=home,
+                                timeout=20,
+                            )
+                            if observed is not None:
+                                observed.clear()
+                                observed["needle"] = needle
+                                observed["matched"] = entry
+                                observed["windows"] = last_windows
+                            return True
+                elif done.returncode != 0 or (isinstance(data, dict) and data.get("error")):
+                    err = data.get("error") if isinstance(data, dict) else None
+                    stderr = (done.stderr or "").strip()
+                    detail = str(err or stderr)[:160]
+                    last_error = f"list_windows rc={done.returncode}" + (
+                        f" {detail!r}" if detail else ""
+                    )
+                else:
+                    last_error = None
+                    last_windows = []
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.5)
+    if observed is not None:
+        observed.clear()
+        observed["needle"] = needle
+        observed["windows"] = last_windows
+        observed["error"] = last_error
     return False
 
 
@@ -1715,7 +1801,7 @@ def park_pointer(ctx: "Ctx") -> dict[str, Any]:
             args = {"x": PARK_POINT[0], "y": PARK_POINT[1], "scope": "desktop"}
             ca.cua_cli(
                 "call",
-                "move_cursor",
+                "hover",
                 json.dumps(args),
                 socket=ca.RECORDER_SOCKET,
                 home=rec_home,
@@ -1723,14 +1809,14 @@ def park_pointer(ctx: "Ctx") -> dict[str, Any]:
             )
             done = ca.cua_cli(
                 "call",
-                "get_cursor_position",
-                "{}",
+                "get_desktop_state",
+                '{"metadata_only":"pointer"}',
                 socket=ca.RECORDER_SOCKET,
                 home=rec_home,
                 timeout=20,
             )
             read_back = _xy_of(json.loads(done.stdout[done.stdout.index("{") :]))
-            record = v2.park_record(read_back, "recorder-daemon move_cursor")
+            record = v2.park_record(read_back, "recorder-daemon hover")
         elif platform_name == "linux" and shutil.which("xdotool") and os.environ.get("DISPLAY"):
             subprocess.run(
                 ["xdotool", "mousemove", str(PARK_POINT[0]), str(PARK_POINT[1])],
@@ -1926,6 +2012,7 @@ def append_row(ctx: Ctx, row: dict[str, Any]) -> None:
         run_id=ctx.run_dir.name,
         status=row.get("status"),
         seven_day_after=row.get("quota_seven_day_after"),
+        seven_day_resets_at=row.get("quota_seven_day_resets_at"),
     )
     with ctx.lock:
         ctx.state["spend_run"] = ctx.state.get("spend_run", 0.0) + cost
@@ -2346,6 +2433,40 @@ def v2_static_checks(ctx: Ctx) -> list[tuple[str, str, str]]:
     return out
 
 
+def cdb_browser_launch_check(
+    ctx: "Ctx", tid: str, spec: dict[str, Any], *, wait_s: float = 60.0
+) -> tuple[str, str, str]:
+    """Start a CDB browser task's loopback service and browser in an isolated workspace and verify its
+    expected window title appears before a Linux lane begins."""
+    name = f"CDB {tid} browser window"
+    probe_dir = ctx.run_dir / f"preflight-browser-{tid}"
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    artifacts = probe_dir / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    probe: cdb_adapter.CdbTask | None = None
+    try:
+        probe = cdb_adapter.CdbTask(spec, artifacts, seed=0)
+        probe.workspace = probe_dir / "workspace"
+        probe.reset()
+        placer = WindowPlacer(ctx, wait_s=wait_s)
+        probe.start_apps(windows=placer, only_kinds={"service", "web-server", "browser"})
+        matched = placer.last.get("matched") or {}
+        browser = probe.browser or {}
+        parts = [f"title={matched.get('title')!r}"]
+        if browser.get("path"):
+            parts.append(f"binary={browser['path']}")
+        if browser.get("version"):
+            parts.append(f"version={browser['version']}")
+        return name, "pass", " ".join(parts)
+    except Exception as error:  # noqa: BLE001
+        return name, "fail", f"{type(error).__name__}: {error}"[:400]
+    finally:
+        if probe is not None:
+            with contextlib.suppress(Exception):
+                probe.stop_apps()
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
 def preflight(ctx: Ctx, with_models: bool = True) -> list[tuple[str, str, str]]:
     args = ctx.args
     if bu.ARM in ctx.arm_names:
@@ -2468,11 +2589,13 @@ def preflight(ctx: Ctx, with_models: bool = True) -> list[tuple[str, str, str]]:
         want = dict(ca.load_pins().get("cdb_pack", {}).get("tree_sha256", {}))
         want_heldout = cdb_adapter.heldout_pins()
         kits_checked: set[str] = set()
+        probes: dict[str, cdb_adapter.CdbTask] = {}
         for tid in cdb_ids:
             spec = task_spec(ctx.tasks[tid])
             pins_for = want_heldout if spec.get("split") == "heldout" else want
             try:
                 probe = cdb_adapter.CdbTask(spec, ctx.run_dir)
+                probes[tid] = probe
                 got = probe._digest_hidden() or cdb_adapter.tree_sha256(probe.bundle)
                 ok = got == pins_for.get(spec["pack_task"])
                 add(f"CDB pack {tid} matches its pinned digest", "pass" if ok else "fail", got[:16])
@@ -2499,23 +2622,58 @@ def preflight(ctx: Ctx, with_models: bool = True) -> list[tuple[str, str, str]]:
                 )
         else:
             for tid in cdb_ids:
-                probe = cdb_adapter.CdbTask(task_spec(ctx.tasks[tid]), ctx.run_dir)
+                probe = probes.get(tid)
+                if probe is None:
+                    continue
+                spec = task_spec(ctx.tasks[tid])
+                env = desktop.desktop_env(Path.home())
+                browser_prereqs_ok = True
                 for prerequisite in probe.descriptor.get("prerequisites", []):
+                    prereq_id = str(prerequisite["id"])
+                    is_electron = prereq_id.endswith("electron")
+                    check_cmd = [probe.sub(p) for p in prerequisite["check"]]
+                    is_browser = prerequisite.get("family") == "chromium" or prereq_id == "browser"
+                    if is_browser and check_cmd:
+                        resolved, reason = desktop.resolve_linux_browser_or_reason(
+                            check_cmd[0], path=env.get("PATH")
+                        )
+                        if resolved is None:
+                            add(f"CDB {tid} prerequisite {prereq_id}", "fail", reason)
+                            browser_prereqs_ok = False
+                            continue
+                        check_cmd = [resolved, *check_cmd[1:]]
                     try:
                         done = subprocess.run(
-                            [probe.sub(p) for p in prerequisite["check"]],
+                            check_cmd,
                             cwd=probe.sub(prerequisite.get("cwd", str(probe.bundle))),
-                            env=desktop.desktop_env(Path.home()),
+                            env=env,
                             capture_output=True,
+                            text=True,
                             timeout=30,
                         )
+                        ok = done.returncode == 0
+                        if not ok and not is_electron:
+                            browser_prereqs_ok = False
+                        output = (done.stdout or done.stderr or "").strip().splitlines()
+                        detail = f"{check_cmd} ({output[0]})" if ok and output else str(check_cmd)
                         add(
-                            f"CDB {tid} prerequisite {prerequisite['id']}",
-                            "pass" if done.returncode == 0 else "fail",
-                            str(prerequisite["check"]),
+                            f"CDB {tid} prerequisite {prereq_id}",
+                            "pass" if ok else "fail",
+                            detail,
                         )
                     except (OSError, subprocess.TimeoutExpired) as error:
-                        add(f"CDB {tid} prerequisite {prerequisite['id']}", "fail", str(error))
+                        if not is_electron:
+                            browser_prereqs_ok = False
+                        add(f"CDB {tid} prerequisite {prereq_id}", "fail", str(error))
+                if cdb_adapter.has_browser_window(probe.descriptor):
+                    if browser_prereqs_ok:
+                        add(*cdb_browser_launch_check(ctx, tid, spec))
+                    else:
+                        add(
+                            f"CDB {tid} browser window",
+                            "fail",
+                            "skipped: required prerequisite failed",
+                        )
         electron, missing = cdb_adapter.missing_electron_apps()
         add(
             "CDB Electron apps installed (npm ci + install.js)",
@@ -2827,8 +2985,8 @@ def make_ctx(args: argparse.Namespace) -> Ctx:
     if task_set not in sets:
         raise SystemExit(f"unknown --task-set {task_set!r}; known {sorted(sets)}")
     defaults = list(sets[task_set]) if bench_v2 else [t for t in tasks if default_task(tasks, t)]
-    if bench_v2 and task_set != "v2":
-        # a set other than v2 honours each task's `conditions` (taskpack/v2-taskset.json)
+    if bench_v2:
+        # every v2 set, the default one too, honours each task's `conditions` (taskpack/v2-taskset.json)
         manifest = {e["id"]: e for e in v2.load_taskset()["tasks"]}
         condition = getattr(args, "condition", "foreground")
         specs = {
@@ -2926,6 +3084,7 @@ def setup_arms(ctx: Ctx) -> None:
     ctx.versions.update(
         pins_expected=pins,
         pins_observed=observed,
+        browser=observed.get("browser"),
         macos_build=observed.get("macos_build"),
         chatgpt_app_version=observed.get("chatgpt_app_version"),
         unified_computer_use_plugin_version=observed.get("unified_computer_use_plugin_version"),

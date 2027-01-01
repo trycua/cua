@@ -53,6 +53,21 @@ import Testing
         var depth: Int { hides - unhides }
     }
 
+    /// A cursor whose position is not a number (any participant can send one)
+    /// is not drawn: a layer placed there throws and ends the app.
+    @Test(arguments: [Double.nan, .infinity, -.infinity])
+    func aCursorThatIsNowhereIsNotDrawn(_ x: Double) {
+        let g = StreamGeometry(surfaceSize: CGSize(width: 1280, height: 800), viewSize: CGSize(width: 640, height: 400))
+        let nowhere = PresenceDrawable(participantId: "p", displayName: "P", color: "#3cb44b", isMe: false,
+                                       isAgent: false, x: x, y: 0.5, shape: "arrow", shapeSource: "hit_test",
+                                       alpha: 1, displayId: "", windowId: nil)
+        #expect(PresenceOverlayLayout.place([nowhere], geometry: g, windowID: nil).isEmpty)
+        let (o, view) = Self.overlay()
+        _ = view.apply(event: Self.moved("koala", .nan, 0.5, at: 1_000), localMs: 1_000)
+        o.render(localMs: 1_100)
+        #expect(o.drawn.allSatisfy { $0.tip.x.isFinite && $0.tip.y.isFinite })
+    }
+
     static func counting(_ o: PresenceOverlayView) -> CursorCalls {
         let calls = CursorCalls()
         o.cursorHider = SystemCursorHider(hide: { calls.hides += 1 }, unhide: { calls.unhides += 1 })

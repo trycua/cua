@@ -23,6 +23,7 @@ enum DetachedVMRunner {
   static func launch(
     vmName: String,
     logPath: String?,
+    vncPassword: String? = nil,
     arguments: [String] = CommandLine.arguments
   ) throws -> DetachedRunResult {
     guard let executableURL = Bundle.main.executableURL else {
@@ -53,6 +54,7 @@ enum DetachedVMRunner {
     )
     var environment = ProcessInfo.processInfo.environment
     environment["NSUnbufferedIO"] = "YES"
+    environment[VNCPassword.environmentVariable] = vncPassword
     process.environment = environment
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = logHandle
@@ -72,17 +74,22 @@ enum DetachedVMRunner {
     )
   }
 
+  /// `--vnc-password` is dropped: `launch` passes the password in the
+  /// environment, because other local users can read process arguments.
   static func childArguments(from arguments: [String]) -> [String] {
     var childArguments: [String] = []
-    var iterator = Array(arguments.dropFirst()).makeIterator()
+    // Everything from `--` on is positional, whatever it looks like.
+    let passed = arguments.dropFirst()
+    let options = passed.prefix { $0 != "--" }
+    var iterator = options.makeIterator()
     while let argument = iterator.next() {
       switch argument {
       case "--detach":
         continue
-      case "--log-file":
+      case "--log-file", "--vnc-password":
         _ = iterator.next()
       default:
-        if !argument.hasPrefix("--log-file=") {
+        if !argument.hasPrefix("--log-file="), !argument.hasPrefix("--vnc-password=") {
           childArguments.append(argument)
         }
       }
@@ -95,7 +102,7 @@ enum DetachedVMRunner {
       childArguments += ["--display", "none"]
     }
 
-    return childArguments
+    return childArguments + passed.dropFirst(options.count)
   }
 
   /// `<vm>.log` in `~/Library/Logs/lume`, or `~/Library/Logs/lume-local` for

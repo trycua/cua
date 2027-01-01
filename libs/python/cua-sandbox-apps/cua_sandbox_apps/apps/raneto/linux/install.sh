@@ -3,10 +3,10 @@ set -e
 
 echo "=== Raneto Installation Script ==="
 
-# Check if Node.js 20+ is already installed
+# Install Node.js 20 unless 18 or later is there
 NODE_VERSION=$(node -v 2>/dev/null | sed 's/v//' | cut -d. -f1)
-if [ "$NODE_VERSION" -lt 18 ]; then
-  echo "Upgrading Node.js..."
+if [ "${NODE_VERSION:-0}" -lt 18 ]; then
+  echo "Installing Node.js..."
   curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
   sudo apt-get remove -y nodejs libnode-dev 2>/dev/null || true
   sudo apt-get autoremove -y 2>/dev/null || true

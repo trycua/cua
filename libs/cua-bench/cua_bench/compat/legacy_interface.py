@@ -28,6 +28,7 @@ import functools
 import json
 import logging
 import shlex
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,8 +38,35 @@ logger = logging.getLogger(__name__)
 #: Transfers above this go in chunks (computer-server's limit per message).
 CHUNK_SIZE = 1024 * 1024
 LARGE_FILE = 5 * 1024 * 1024
-#: Retries when a proxy cuts the SSE reply off (bounded).
+#: Attempts when a proxy cuts the SSE reply off (bounded). The command may have
+#: run by then, so only one of :func:`_repeatable` is sent again.
 EMPTY_REPLY_RETRIES = 3
+#: Commands that leave the machine as it is after one more run.
+_REPEATABLE = frozenset(
+    {
+        "copy_to_clipboard",
+        "create_dir",
+        "directory_exists",
+        "file_exists",
+        "get_accessibility_tree",
+        "get_cursor_position",
+        "get_desktop_environment",
+        "get_file_size",
+        "get_screen_size",
+        "list_dir",
+        "move_cursor",
+        "read_bytes",
+        "screenshot",
+        "set_clipboard",
+        "version",
+    }
+)
+MAX_REDIRECTS = 5
+#: What ``ComputerServerInterface`` reports when the server gave no usable answer
+#: (cua-computer's texts: harnesses match them to retry).
+REQUEST_FAILED = "Request failed"
+MALFORMED_RESPONSE = "Server returned malformed response"
+NO_ANSWER_ERRORS = (REQUEST_FAILED, MALFORMED_RESPONSE)
 
 
 @dataclass
@@ -86,6 +114,24 @@ def _unreachable(error: BaseException) -> bool:
     than an error, so these are never a "not found".
     """
     return isinstance(error, _unreachable_errors())
+
+
+def _repeatable(command: str, params: Dict[str, Any]) -> bool:
+    if command == "write_bytes":
+        return not params.get("append")
+    return command in _REPEATABLE
+
+
+def _same_server(source: Any, target: Any) -> bool:
+    """Whether a redirect between these ``yarl`` URLs stays on one server.
+
+    The upgrade from http to https on the default ports counts as staying.
+    """
+    if source.host != target.host:
+        return False
+    if source.scheme == target.scheme:
+        return source.port == target.port
+    return (source.scheme, source.port, target.scheme, target.port) == ("http", 80, "https", 443)
 
 
 class LegacyInterface:
@@ -256,12 +302,24 @@ class LegacyInterface:
 
     # files -------------------------------------------------------------------
 
+    async def _exists(self, command: str, path: str) -> bool:
+        """The server's answer; an error it reports itself reads as "no".
+
+        A server that did not answer raises: a task scoring "missing" from that
+        would record a reward of 0 for an episode nobody graded.
+        """
+        result = await self._send_command(command, {"path": path})
+        if not result.get("success", True) and result.get("error") in NO_ANSWER_ERRORS:
+            raise RuntimeError(f"{command} {path}: {result['error']}: {result.get('message')}")
+        return bool(result.get("exists", False))
+
     async def file_exists(self, path: str) -> bool:
-        return bool((await self._send_command("file_exists", {"path": path})).get("exists", False))
+        """Whether ``path`` is an existing file; raises if the server does not answer."""
+        return await self._exists("file_exists", path)
 
     async def directory_exists(self, path: str) -> bool:
-        result = await self._send_command("directory_exists", {"path": path})
-        return bool(result.get("exists", False))
+        """Whether ``path`` is an existing directory; raises like :meth:`file_exists`."""
+        return await self._exists("directory_exists", path)
 
     async def list_dir(self, path: str) -> list[str]:
         return list((await self._ok("list_dir", {"path": path}, "list directory")).get("files", []))
@@ -396,22 +454,39 @@ class ComputerServerInterface(LegacyInterface):
 
     async def _post(self, payload: Dict[str, Any], timeout: Optional[float]) -> tuple[int, str]:
         import aiohttp
+        from yarl import URL
 
         client_timeout = aiohttp.ClientTimeout(total=timeout, sock_connect=30)
+        url: Any = self.rest_uri
         async with aiohttp.ClientSession(timeout=client_timeout) as session:
-            async with session.post(self.rest_uri, json=payload, headers=self._headers()) as reply:
-                return reply.status, (await reply.text()).strip()
+            for _ in range(MAX_REDIRECTS + 1):
+                # aiohttp would send the API key and the command to any server.
+                async with session.post(
+                    url, json=payload, headers=self._headers(), allow_redirects=False
+                ) as reply:
+                    if reply.status not in (301, 302, 303, 307, 308):
+                        return reply.status, (await reply.text()).strip()
+                    target = reply.url.join(URL(reply.headers.get("Location", "")))
+                    # The other statuses turn the POST into a GET without the command.
+                    if reply.status not in (307, 308) or not _same_server(reply.url, target):
+                        where = target.origin() if target.is_absolute() and target.host else "?"
+                        raise RuntimeError(
+                            f"refused the HTTP {reply.status} redirect of the command to {where}"
+                        )
+                    url = target
+        raise RuntimeError(f"more than {MAX_REDIRECTS} redirects")
 
     async def _send_command(self, command: str, params: Optional[Dict] = None) -> Dict[str, Any]:
         timeout = self._request_timeout
         payload = {"command": command, "params": dict(params or {})}
-        for attempt in range(EMPTY_REPLY_RETRIES):
+        attempts = EMPTY_REPLY_RETRIES if _repeatable(command, payload["params"]) else 1
+        for attempt in range(attempts):
             try:
                 status, text = await self._post(payload, timeout)
             except Exception as error:  # noqa: BLE001 - reported like cua-computer
                 logger.debug("computer-server %s failed: %r", command, error)
-                return {"success": False, "error": "Request failed", "message": str(error)}
-            if not text and attempt < EMPTY_REPLY_RETRIES - 1:
+                return {"success": False, "error": REQUEST_FAILED, "message": str(error)}
+            if not text and attempt < attempts - 1:
                 await asyncio.sleep(2**attempt)
                 continue
             if text.startswith("data: "):
@@ -421,11 +496,11 @@ class ComputerServerInterface(LegacyInterface):
                     pass
             return {
                 "success": False,
-                "error": "Server returned malformed response",
-                "message": text[:500],
+                "error": MALFORMED_RESPONSE,
+                "message": text[:500] or "empty reply; the command may have run",
                 "status": status,
             }
-        return {"success": False, "error": "Server returned malformed response", "message": ""}
+        return {"success": False, "error": MALFORMED_RESPONSE, "message": ""}
 
 
 class SandboxInterface(LegacyInterface):
@@ -483,7 +558,8 @@ class SandboxInterface(LegacyInterface):
         """Whether ``path`` is an existing directory; raises like :meth:`file_exists`."""
         files = self._sb.files
         try:
-            return bool(await files.exists(path)) and bool(await files.is_dir(path))
+            # Not files.exists(): that is true for files only.
+            return bool(await files.is_dir(path))
         except Exception as error:  # noqa: BLE001
             if _unreachable(error):
                 raise
@@ -499,7 +575,9 @@ class SandboxInterface(LegacyInterface):
 
     async def write_bytes(self, path: str, content: bytes, append: bool = False) -> None:
         try:
-            if append and await self.file_exists(path):
+            # Not self.file_exists(): a failed check would read as "missing", and
+            # the write below would replace the file.
+            if append and await self._sb.files.exists(path):
                 content = await self._sb.files.read_bytes(path) + content
             await self._sb.files.write_bytes(path, content)
         except Exception as error:  # noqa: BLE001
@@ -543,8 +621,14 @@ class SandboxInterface(LegacyInterface):
         return {}
 
 
-def _xy(p: Dict) -> Tuple[Any, Any]:
-    return p.get("x"), p.get("y")
+def _xy(iface: SandboxInterface, p: Dict) -> Tuple[int, int]:
+    """Where a mouse command acts: its position, else the cursor's. Moves the cursor."""
+    x, y = p.get("x"), p.get("y")
+    iface._cursor = (
+        iface._cursor[0] if x is None else x,
+        iface._cursor[1] if y is None else y,
+    )
+    return iface._cursor
 
 
 async def _cmd_run(iface: SandboxInterface, p: Dict) -> Dict:
@@ -578,31 +662,84 @@ async def _cmd_screen_size(iface: SandboxInterface, p: Dict) -> Dict:
     return {"size": await iface.get_screen_size()}
 
 
+def _command_line(iface: SandboxInterface, argv: List[str]) -> str:
+    # cmd.exe does not know single quotes.
+    return subprocess.list2cmdline(argv) if iface.os_type == "windows" else shlex.join(argv)
+
+
 async def _cmd_launch(iface: SandboxInterface, p: Dict) -> Dict:
-    line = " ".join(shlex.quote(a) for a in [p["app"], *(p.get("args") or [])])
+    line = _command_line(iface, [p["app"], *(p.get("args") or [])])
     r = await iface._sb.shell.run(line, background=True)
     pid = (r.stdout or "").strip()
     return {"pid": int(pid) if pid.isdigit() else None}
 
 
 async def _cmd_open(iface: SandboxInterface, p: Dict) -> Dict:
-    opener = {"windows": "start", "macos": "open"}.get(iface.os_type, "xdg-open")
-    await iface._sb.shell.run(f"{opener} {shlex.quote(p['target'])}", background=True)
+    if iface.os_type == "windows":
+        # `start` takes its first quoted argument for a window title.
+        line = f'start "" "{p["target"]}"'
+    else:
+        opener = "open" if iface.os_type == "macos" else "xdg-open"
+        line = _command_line(iface, [opener, p["target"]])
+    await iface._sb.shell.run(line, background=True)
     return {}
 
 
-async def _scroll(iface: SandboxInterface, dy: int) -> Dict:
+async def _scroll(iface: SandboxInterface, dy: int, dx: int = 0) -> Dict:
+    # A positive scroll_y scrolls up (cua_sandbox.interfaces.mouse).
     width, height = await iface._sb.screen.size()
-    await iface._sb.mouse.scroll(int(width) // 2, int(height) // 2, scroll_x=0, scroll_y=dy)
+    await iface._sb.mouse.scroll(int(width) // 2, int(height) // 2, scroll_x=dx, scroll_y=dy)
     return {}
 
 
 def _mouse(method: str):
     async def run(iface: SandboxInterface, p: Dict) -> Dict:
-        await getattr(iface._sb.mouse, method)(*_xy(p))
+        await getattr(iface._sb.mouse, method)(*_xy(iface, p))
         return {}
 
     return run
+
+
+def _mouse_button(method: str):
+    async def run(iface: SandboxInterface, p: Dict) -> Dict:
+        button = p.get("button") or "left"
+        await getattr(iface._sb.mouse, method)(*_xy(iface, p), button=button)
+        return {}
+
+    return run
+
+
+async def _cmd_drag(iface: SandboxInterface, p: Dict) -> Dict:
+    """Hold the button along every point of ``path``."""
+    mouse, button = iface._sb.mouse, p.get("button") or "left"
+    points = [(int(x), int(y)) for x, y in p.get("path") or ()]
+    if not points:
+        raise ValueError("drag needs a path")
+    await mouse.mouse_down(*points[0], button=button)
+    try:
+        for point in points[1:]:
+            await mouse.move(*point)
+    finally:
+        await mouse.mouse_up(*points[-1], button=button)
+    iface._cursor = points[-1]
+    return {}
+
+
+def _key_state(method: str):
+    async def run(iface: SandboxInterface, p: Dict) -> Dict:
+        await getattr(iface._sb.keyboard, method)(p["key"])
+        return {}
+
+    return run
+
+
+async def _cmd_set_clipboard(iface: SandboxInterface, p: Dict) -> Dict:
+    await iface._sb.clipboard.set(p["text"])
+    return {}
+
+
+async def _cmd_get_clipboard(iface: SandboxInterface, p: Dict) -> Dict:
+    return {"content": await iface._sb.clipboard.get()}
 
 
 async def _cmd_move(iface: SandboxInterface, p: Dict) -> Dict:
@@ -614,7 +751,7 @@ async def _cmd_move(iface: SandboxInterface, p: Dict) -> Dict:
 async def _cmd_drag_to(iface: SandboxInterface, p: Dict) -> Dict:
     # computer-server drags from the current cursor: the last move_cursor.
     x0, y0 = iface._cursor
-    await iface._sb.mouse.drag(x0, y0, p["x"], p["y"])
+    await iface._sb.mouse.drag(x0, y0, p["x"], p["y"], button=p.get("button") or "left")
     iface._cursor = (p["x"], p["y"])
     return {}
 
@@ -680,12 +817,20 @@ _SANDBOX_COMMANDS = {
     "right_click": _mouse("right_click"),
     "double_click": _mouse("double_click"),
     "move_cursor": _cmd_move,
+    "mouse_down": _mouse_button("mouse_down"),
+    "mouse_up": _mouse_button("mouse_up"),
     "drag_to": _cmd_drag_to,
-    "scroll_down": lambda iface, p: _scroll(iface, int(p.get("clicks", 1))),
-    "scroll_up": lambda iface, p: _scroll(iface, -int(p.get("clicks", 1))),
+    "drag": _cmd_drag,
+    "scroll": lambda iface, p: _scroll(iface, int(p.get("y") or 0), int(p.get("x") or 0)),
+    "scroll_down": lambda iface, p: _scroll(iface, -int(p.get("clicks", 1))),
+    "scroll_up": lambda iface, p: _scroll(iface, int(p.get("clicks", 1))),
     "type_text": _cmd_type,
     "press_key": _cmd_key,
+    "key_down": _key_state("key_down"),
+    "key_up": _key_state("key_up"),
     "hotkey": _cmd_keys,
+    "copy_to_clipboard": _cmd_get_clipboard,
+    "set_clipboard": _cmd_set_clipboard,
     "version": _version,
 }
 

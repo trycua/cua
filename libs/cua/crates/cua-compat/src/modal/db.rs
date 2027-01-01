@@ -47,7 +47,7 @@ pub struct AppRec {
     pub deployment_version: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecretRec {
     pub id: String,
     pub key_id: String,
@@ -56,6 +56,17 @@ pub struct SecretRec {
     pub created_at: f64,
     pub app_id: Option<String>,
     pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretRec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRec")
+            .field("id", &self.id)
+            .field("key_id", &self.key_id)
+            .field("name", &self.name)
+            .field("env", &self.env.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,32 +244,41 @@ pub struct Db {
 struct Flush {
     state: Mutex<(bool, bool)>, // (dirty, stop)
     cv: std::sync::Condvar,
+    /// Held from reading the data to having written it, so an older state is
+    /// never written over a newer one.
+    saving: Mutex<()>,
 }
 
-fn save(path: &std::path::Path, data: &Mutex<Data>) {
+/// How long the saver waits to try a failed save again.
+const SAVE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the state is saved; when not, it still counts as unsaved.
+fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty: bool) -> bool {
+    let _saving = flush.saving.lock().unwrap_or_else(|e| e.into_inner());
+    // Cleared under `saving`: whoever holds that lock and finds the state
+    // clean knows that no save is still to come.
+    let dirty = std::mem::take(&mut flush.state.lock().expect("flush").0);
+    if only_if_dirty && !dirty {
+        return true;
+    }
     let body = serde_json::to_vec(&*data.lock().expect("db lock")).expect("objects");
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Err(e) = crate::tls::write_file(path, &body, 0o600) {
         tracing::warn!("compat: saving {}: {e}", path.display());
+        flush.state.lock().expect("flush").0 = true;
+        flush.cv.notify_one();
+        return false;
     }
+    true
 }
 
 impl Db {
     /// Loads `path` (missing: empty). `None`: in memory (tests).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Db> {
         let data = match &path {
-            Some(p) => match std::fs::read(p) {
-                Ok(b) => serde_json::from_slice(&b).map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("{}: {e}", p.display()),
-                    )
-                })?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
-                Err(e) => return Err(e),
-            },
+            Some(p) => crate::tls::read_json(p)?,
             None => Data::default(),
         };
         let data = std::sync::Arc::new(Mutex::new(data));
@@ -272,22 +292,19 @@ impl Db {
                         while !st.0 && !st.1 {
                             st = flush.cv.wait(st).expect("flush");
                         }
-                        let stop = st.1;
-                        if !stop {
-                            // Let a burst of writes land before saving.
-                            drop(st);
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                            st = flush.state.lock().expect("flush");
-                        }
-                        let dirty = std::mem::take(&mut st.0);
-                        drop(st);
-                        if dirty {
-                            save(&p, &data);
-                        }
-                        stop
+                        st.1
                     };
+                    if !stop {
+                        // Let a burst of writes land before saving.
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    let saved = save(&p, &data, &flush, true);
                     if stop {
                         return;
+                    }
+                    if !saved {
+                        let st = flush.state.lock().expect("flush");
+                        let _ = flush.cv.wait_timeout_while(st, SAVE_RETRY, |st| !st.1);
                     }
                 }
             })
@@ -317,8 +334,16 @@ impl Db {
     /// Saves now (what a graceful stop and the tests use).
     pub fn flush(&self) {
         if let Some(p) = &self.path {
-            self.flush.state.lock().expect("flush").0 = false;
-            save(p, &self.data);
+            save(p, &self.data, &self.flush, false);
+        }
+    }
+
+    /// Returns once every write so far is saved, and saves nothing when there
+    /// was none: no save follows until the next write.
+    #[cfg(test)]
+    pub fn settle(&self) {
+        if let Some(p) = &self.path {
+            save(p, &self.data, &self.flush, true);
         }
     }
 }
@@ -373,6 +398,53 @@ mod tests {
         let again = Db::open(Some(path)).unwrap();
         assert_eq!(again.read(|d| d.environments.len()), 201);
         assert!(again.read(|d| d.environments.contains_key("k/last")));
+    }
+
+    /// However late the saver runs, nothing is saved after `settle`.
+    #[test]
+    fn no_save_follows_once_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.json");
+        let db = Db::open(Some(path.clone())).unwrap();
+        let saving = db.flush.saving.lock().unwrap();
+        db.write(|d| {
+            d.environments.insert("k/x".into(), env("x"));
+        });
+        // The saver wakes up and waits for its turn. A write it has not saved
+        // yet must still count as unsaved.
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(db.flush.state.lock().unwrap().0, "an unsaved write is lost");
+        }
+        assert!(!path.exists());
+        drop(saving);
+        db.settle();
+        std::fs::remove_file(&path).unwrap();
+        db.settle();
+        drop(db); // the saver ends, after any save it still had to make
+        assert!(!path.exists(), "saved again without a write");
+    }
+
+    #[test]
+    fn a_failed_save_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("modal");
+        let path = sub.join("objects.json");
+        let db = Db::open(Some(path.clone())).unwrap();
+        // A file where the directory should be: nothing can be written.
+        std::fs::write(&sub, b"").unwrap();
+        db.write(|d| {
+            d.environments.insert("k/x".into(), env("x"));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_file(&sub).unwrap();
+        for _ in 0..100 {
+            if path.is_file() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the change was never saved");
     }
 
     #[test]

@@ -1,0 +1,6 @@
+# The tools that check and upload our PyPI packages. They run beside PYPI_TOKEN,
+# so every file is pinned by SHA-256. Regenerate from .github/scripts:
+#   uv pip compile --no-config --universal --python-version 3.11 --generate-hashes \
+#     requirements-pypi-publish.in -o requirements-pypi-publish.txt
+build
+twine

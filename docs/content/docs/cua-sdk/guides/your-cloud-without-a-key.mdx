@@ -3,12 +3,21 @@ title: Link a cloud without a key
 description: Link Google Cloud or Azure to Cua with no stored key, through workload identity federation. What the trust creates, the commands, and gcloud, az and Terraform equivalents.
 ---
 
-`cua cloud connect` can link AWS, Google Cloud and Azure with no key stored
-anywhere. Cua's issuer (`oidc.cua.ai`) signs a 15-minute token for your Cua
-account each time a machine needs the cloud, and your cloud trusts those
-tokens. AWS is in [Use your own cloud](/cua-sdk/guides/your-cloud#link-aws-without-a-key);
-Google Cloud and Azure are below. An agent can do all of it for you: see
-[Connect a cloud (for agents)](/spaces/guides/connect-a-cloud).
+import { Callout } from 'fumadocs-ui/components/callout';
+
+<Callout type="warn">
+  Cua's hosted OIDC issuer and synced sealed tokens have been retired. Connect
+  AWS, Google Cloud, and Modal with their local CLI sign-in, or Hetzner with a
+  local API token stored in the Cua credential store. See
+  [Use your own cloud](/cua-sdk/guides/your-cloud). Azure CLI sign-in is not
+  supported yet. If you previously created a `cua-spaces` stack, workload
+  identity pool, or managed identity for Cua's hosted issuer, you can delete it
+  in your cloud console and run `cua cloud disconnect <cloud>`.
+</Callout>
+
+The trust templates (`cua cloud trust aws|gcp|azure`) remain in the repository
+for reference and require an explicit `--issuer-host` / `IssuerHost` (no default
+hosted issuer is configured).
 
 ## Google Cloud
 
@@ -27,7 +36,7 @@ someone who can manage IAM in the project. It is safe to run again, and it
 creates:
 
 - the workload identity pool `cua` with the OIDC provider `cua`. The provider
-  trusts your Cua account's issuer (`https://oidc.cua.ai/a/<account>`), allows
+  trusts your issuer (`https://<issuer-host>/a/<account>`), allows
   only its own name as the audience, and has the condition
   `assertion.sub=='account:<account>'`. It maps `google.subject` and
   `attribute.account` to the subject, and `attribute.device` and
@@ -53,7 +62,7 @@ before each create so it can run again):
 ```bash skip="third-party-cli"
 gcloud iam workload-identity-pools create cua --location=global --project=my-project
 gcloud iam workload-identity-pools providers create-oidc cua --workload-identity-pool=cua \
-  --location=global --project=my-project --issuer-uri="https://oidc.cua.ai/a/<account>" \
+  --location=global --project=my-project --issuer-uri="https://<issuer-host>/a/<account>" \
   --allowed-audiences="//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/cua/providers/cua" \
   --attribute-mapping="google.subject=assertion.sub,attribute.account=assertion.sub,attribute.device=assertion.cua_device,attribute.purpose=assertion.cua_purpose" \
   --attribute-condition="assertion.sub=='account:<account>'"
@@ -81,7 +90,7 @@ resource "google_iam_workload_identity_pool_provider" "cua" {
     "attribute.purpose" = "assertion.cua_purpose"
   }
   oidc {
-    issuer_uri        = "https://oidc.cua.ai/a/${var.cua_account}"
+    issuer_uri        = "https://${var.issuer_host}/a/${var.cua_account}"
     allowed_audiences = ["//iam.googleapis.com/projects/${data.google_project.this.number}/locations/global/workloadIdentityPools/cua/providers/cua"]
   }
 }
@@ -124,7 +133,7 @@ enter your Cua account id, and deploy. You need Owner or User Access
 Administrator on the group, because it assigns roles. It creates:
 
 - the managed identity `cua-spaces`;
-- its federated credential: issuer `https://oidc.cua.ai/a/<account>`, subject
+- its federated credential: issuer `https://<issuer-host>/a/<account>`, subject
   `account:<account>`, audience `api://AzureADTokenExchange`;
 - the two role assignments, on that resource group only.
 
@@ -160,7 +169,7 @@ resource "azurerm_federated_identity_credential" "cua" {
   name                = "cua"
   resource_group_name = azurerm_resource_group.cua.name
   parent_id           = azurerm_user_assigned_identity.cua.id
-  issuer              = "https://oidc.cua.ai/a/${var.cua_account}"
+  issuer              = "https://${var.issuer_host}/a/${var.cua_account}"
   subject             = "account:${var.cua_account}"
   audience            = ["api://AzureADTokenExchange"]
 }

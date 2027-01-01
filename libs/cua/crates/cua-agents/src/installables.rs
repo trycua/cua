@@ -232,7 +232,7 @@ case "$(uname -m)" in aarch64|arm64) CUA_ARCH=aarch64 ;; x86_64|amd64) CUA_ARCH=
 case "$(uname -s)" in Darwin) CUA_PLATFORM="macos-$CUA_ARCH" ;; *) CUA_PLATFORM="$CUA_ARCH" ;; esac
 cua_progress() {
   # A detail can quote a tool's message: keep the JSON line valid.
-  set -- "$1" "$2" "$(printf '%s' "$3" | tr -d '"\\' | tr '\n\t' '  ')"
+  set -- "$1" "$2" "$(printf '%s' "$3" | tr '\n\t' '  ' | tr -d '"\\\000-\037')"
   printf 'CUA_PROGRESS {"id":"%s","phase":"%s","detail":"%s"}\n' "$1" "$2" "$3"
   if [ -n "${CUA_EVENTS_FILE:-}" ]; then
     cua_n=$(( $(wc -l < "$CUA_EVENTS_FILE" 2>/dev/null || echo 0) + 1 ))
@@ -241,21 +241,37 @@ cua_progress() {
   fi
 }
 cua_fail() { cua_progress "$1" error "$2"; exit 1; }
+# A transfer that stalls for a minute fails (and is retried).
 cua_fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 3 --connect-timeout 20 -o "$2" "$1"
-  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q -T 60 -O "$2" "$1"
   else return 127; fi
 }
 cua_sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
   else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
+# When process $1 started, to tell it from a later one with the same number.
+cua_started() { cut -d' ' -f22 "/proc/$1/stat" 2>/dev/null || ps -o lstart= -p "$1" 2>/dev/null; }
+# A lock is a folder that names its holder, so one left by an install that was
+# killed (or by a restart of the computer) is taken over.
 cua_lock() {
   i=0; while ! mkdir "$1.lock" 2>/dev/null; do
+    cua_lock_left "$1.lock" && continue
     i=$((i+1)); [ $i -gt 1800 ] && return 1; sleep 1
   done
+  echo "$$ $(cua_started $$)" > "$1.lock/holder"
 }
-cua_unlock() { rmdir "$1.lock" 2>/dev/null || true; }
+cua_unlock() { rm -f "$1.lock/holder"; rmdir "$1.lock" 2>/dev/null || true; }
+# Removes lock $1 when its holder is gone. One waiter at a time, and the
+# holder is read again inside, so a lock just taken is never removed.
+cua_lock_left() {
+  cua_h="$(cat "$1/holder" 2>/dev/null)"
+  [ -n "${cua_h#* }" ] && [ "${cua_h#* }" != "$(cua_started "${cua_h%% *}")" ] || return 1
+  mkdir "$1.left" 2>/dev/null || return 1
+  [ "$(cat "$1/holder" 2>/dev/null)" = "$cua_h" ] && rm -f "$1/holder" && rmdir "$1" 2>/dev/null
+  cua_l=$?; rmdir "$1.left" 2>/dev/null; return $cua_l
+}
 CUA_SYSROOT="$CUA_TOOLS/.sysroot"; CUA_INCOMING="$CUA_TOOLS/.incoming"
 # "" as root, "sudo -n" with passwordless sudo that works, else "none".
 cua_root() {
@@ -749,7 +765,7 @@ pub fn install_dir(home: &str, id: &str) -> Option<String> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1337,5 +1353,90 @@ done < "$FAKE/needs.txt"
         // The script uses a staged file before any download.
         let s = script(&["vscode"]).unwrap();
         assert!(s.contains("\"$CUA_INCOMING/$CUA_SUM.deb\""));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shell_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Runs the prelude and `body` with `home` as HOME; `None` when it is
+    /// still going after 10 seconds (then it is stopped).
+    fn sh(home: &std::path::Path, body: &str) -> Option<String> {
+        let out = home.join("out");
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{PRELUDE}\n{body}\n"))
+            .env("HOME", home)
+            .env_remove("CUA_EVENTS_FILE")
+            .stdout(std::fs::File::create(&out).unwrap())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(std::fs::read_to_string(out).unwrap())
+    }
+
+    /// An install killed half-way used to block every later one for 30
+    /// minutes, and then fail it.
+    #[test]
+    fn a_lock_left_by_a_killed_install_is_taken_over() {
+        let d = tempfile::tempdir().unwrap();
+        sh(d.path(), "cua_lock \"$CUA_TOOLS/x\"; kill -9 $$").unwrap();
+        assert!(d.path().join(".cua/tools/x.lock").is_dir());
+        let out = sh(
+            d.path(),
+            "cua_lock \"$CUA_TOOLS/x\" && echo got; cua_unlock \"$CUA_TOOLS/x\"",
+        );
+        assert_eq!(out.as_deref(), Some("got\n"));
+        assert!(!d.path().join(".cua/tools/x.lock").exists());
+    }
+
+    #[test]
+    fn a_lock_whose_holder_is_alive_is_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        // The second shell holds it for about two seconds.
+        let out = sh(
+            d.path(),
+            "cua_lock \"$CUA_TOOLS/x\"\n\
+             ( sleep 2; echo freed; cua_unlock \"$CUA_TOOLS/x\" ) &\n\
+             cua_lock \"$CUA_TOOLS/x\" && echo got",
+        );
+        assert_eq!(out.as_deref(), Some("freed\ngot\n"));
+    }
+
+    #[test]
+    fn a_download_that_stalls_is_given_up() {
+        let d = tempfile::tempdir().unwrap();
+        let out = sh(
+            d.path(),
+            "curl() { echo \"$*\"; }\ncua_fetch https://x.example/a \"$HOME/a\"",
+        )
+        .unwrap();
+        assert!(out.contains("--speed-limit 1024 --speed-time 60"), "{out}");
+    }
+
+    #[test]
+    fn a_detail_with_control_characters_is_still_a_progress_report() {
+        let d = tempfile::tempdir().unwrap();
+        let out = sh(
+            d.path(),
+            "cua_progress x error \"$(printf 'E:\\033[31m \"no\"\\r\\n\\tgo\\\\')\"",
+        )
+        .unwrap();
+        assert_eq!(
+            Progress::parse(&out).map(|p| p.detail).as_deref(),
+            Some("E:[31m no  go"),
+            "{out:?}"
+        );
     }
 }

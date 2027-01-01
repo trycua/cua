@@ -19,9 +19,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// The canonical Linux image: it carries cua-spacesd, so a create waits for it.
-const IMAGE: &str = "ghcr.io/trycua/linux:24.04-disk";
-
 fn core(home: &std::path::Path) -> Arc<AppCore> {
     AppCore::new(CoreConfig::hermetic(home))
 }
@@ -275,21 +272,7 @@ async fn an_unreachable_space_is_listed_within_the_probe_bound() {
 async fn runtime_image_pairing_errors_come_from_the_sdk() {
     let home = tempfile::tempdir().unwrap();
     let app = core(home.path());
-    // Cua Cloud has ended: a cloud create fails with the one message, before
-    // any pairing check, whatever the runtime.
-    for runtime in [Some("gvisor"), Some("firecracker"), Some("qemu"), None] {
-        let e = app
-            .create_space(SpaceCreateConfig {
-                on: Some("cloud".into()),
-                image: Some(IMAGE.into()),
-                runtime: runtime.map(Into::into),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(e, CLOUD_ENDED, "{runtime:?}: {e}");
-    }
-    // A kind that contradicts the runtime is refused locally too.
+    // A kind that contradicts the runtime is refused locally.
     let e = app
         .create_space(SpaceCreateConfig {
             on: Some("local".into()),
@@ -594,7 +577,7 @@ async fn teleport_consent_is_enforced_by_the_sdk_approval() {
 async fn hotspot_and_daemon_state_are_honest_when_idle() {
     let home = tempfile::tempdir().unwrap();
     let app = core(home.path());
-    let h = app.hotspot_status();
+    let h = app.refresh_hotspot().await;
     assert!(!h.active && h.space_id.is_none());
     let h = app.stop_hotspot().await.unwrap();
     assert!(!h.active);
@@ -812,4 +795,60 @@ async fn directory_failure_is_an_error_and_empty_recovery_succeeds() {
     assert!(!error.contains(&relay.url));
     *tokens.0.lock().unwrap() = "valid".into();
     assert!(app.list_spaces().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_clipboard_honors_space_policy_and_skips_empty_text() {
+    use cua_spaces::clipboard::ClipboardSetting;
+
+    let home = tempfile::tempdir().unwrap();
+    let app = core(home.path());
+    let srv = mock_space("s3cret", &["desktop_stream"]).await;
+    let row = app
+        .add_space(
+            &srv.addr.to_string(),
+            Some("s3cret".into()),
+            Some("Clip box".into()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(app.clipboard_setting(&row.id), "viewing");
+    assert!(!app.set_clipboard(&row.id, "").await.unwrap());
+    assert!(app.set_clipboard(&row.id, "from host").await.unwrap());
+    let guest = app
+        .spaces()
+        .space(&row.id)
+        .await
+        .unwrap()
+        .spacesd()
+        .unwrap()
+        .get_clipboard()
+        .await
+        .unwrap();
+    assert_eq!(guest.as_deref(), Some("from host"));
+
+    app.spaces()
+        .set_clipboard(&row.id, ClipboardSetting::Off)
+        .unwrap();
+    assert_eq!(app.clipboard_setting(&row.id), "off");
+    assert!(!app.set_clipboard(&row.id, "blocked").await.unwrap());
+
+    app.spaces()
+        .set_clipboard(&row.id, ClipboardSetting::Ask)
+        .unwrap();
+    assert_eq!(app.clipboard_setting(&row.id), "ask");
+    assert!(!app.set_clipboard(&row.id, "blocked").await.unwrap());
+
+    let after = app
+        .spaces()
+        .space(&row.id)
+        .await
+        .unwrap()
+        .spacesd()
+        .unwrap()
+        .get_clipboard()
+        .await
+        .unwrap();
+    assert_eq!(after.as_deref(), Some("from host"));
 }

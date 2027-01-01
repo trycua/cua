@@ -55,7 +55,10 @@ test('repeated unobservable save-note action stops', () => {
     assert.equal(guard.beforeStep({ note_saved: null }), undefined);
   }
   guard.note('performed', 'ax:text_input:note:set:note');
-  assert.deepEqual(guard.beforeStep({ note_saved: null }), { pattern: 'same_candidate', streak: 3 });
+  assert.deepEqual(guard.beforeStep({ note_saved: null }), {
+    pattern: 'same_candidate',
+    streak: 3,
+  });
 });
 
 test('unobservable candidate change starts a fresh evidence window', () => {

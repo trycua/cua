@@ -431,7 +431,10 @@ fn body_uses_runtime(
     fns: &BTreeMap<String, Vec<String>>,
     seen: &mut HashSet<String>,
 ) -> bool {
-    if body.contains("run(") || body.contains("env_call!") {
+    if ["run(", "run_renewing(", "env_call!"]
+        .iter()
+        .any(|call| body.contains(call))
+    {
         return true;
     }
     // A delegator: it awaits a method (any same-named helper) that does.

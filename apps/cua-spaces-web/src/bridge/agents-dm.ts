@@ -16,6 +16,8 @@
  *   answers approvals.
  */
 
+import { accountStore, useStorageAccount } from "../lib/account-storage";
+import { mentionedHandles } from "../lib/mentions";
 import { useHiddenSpaceIds } from "../lib/prepare/store";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -202,8 +204,6 @@ export const CHATS_SLOT_MS = 4_000;
 const MISS_TTL_MS = 60_000;
 /** The newest messages read first in each Space; older ones come on request. */
 export const DM_FIRST_PAGE = 40;
-/** The list as of the last visit, drawn at once on the next one. */
-const CACHE_KEY = "cua.agents.lastKnown.v1";
 /** Answers the page redraws on at most this often while a pass fills in. */
 const FLUSH_MS = 60;
 
@@ -227,23 +227,10 @@ export interface SpaceRead {
   me: string | null;
 }
 
-function loadLastKnown(): Record<string, SpaceRead> {
-  try {
-    const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(CACHE_KEY);
-    const v = raw ? (JSON.parse(raw) as unknown) : null;
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, SpaceRead>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveLastKnown(reads: ReadonlyMap<string, SpaceRead>): void {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(Object.fromEntries(reads)));
-  } catch {
-    // No storage (a private window, a full disk): the list just draws after its first answers.
-  }
-}
+/** The list as of the last visit, drawn at once on the next one. */
+const lastKnown = accountStore<Record<string, SpaceRead>>("cua.agents.lastKnown.v1", (stored) =>
+  stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, SpaceRead>) : {},
+);
 
 /** Every agent in every Space you can see, as the Agents tab's list. */
 export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats {
@@ -251,8 +238,14 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
   const { data: spaces } = useSpaces();
   // What each Space last said: the last visit's answers first, then each Space's own as it comes. A Space
   // that does not answer keeps its last answer (a machine that is off still lists its agents).
+  // Another account starts from its own last visit.
+  const account = useStorageAccount();
   const reads = useRef<Map<string, SpaceRead> | null>(null);
-  reads.current ??= new Map(Object.entries(loadLastKnown()));
+  const readsOf = useRef(account);
+  if (!reads.current || readsOf.current !== account) {
+    readsOf.current = account;
+    reads.current = new Map(Object.entries(lastKnown.get()));
+  }
   const [version, setVersion] = useState(0);
   const [settled, setSettled] = useState(false);
   const [pending, setPending] = useState(0);
@@ -281,7 +274,8 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
       flushTimer = setTimeout(() => {
         flushTimer = undefined;
         if (!alive) return;
-        saveLastKnown(reads.current!);
+        const known = Object.fromEntries(reads.current!);
+        if (account !== undefined) lastKnown.update(() => known);
         setVersion((v) => v + 1);
         if (settleNext) setSettled(true);
       }, FLUSH_MS);
@@ -294,6 +288,7 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
           data.call("thread.members", { spaceId: space.id, overview: true }),
           data.call("thread.read", { spaceId: space.id, limit: 1 }),
         ]);
+        if (readsOf.current !== account) return;
         reads.current!.set(space.id, { role: page.role, members, me: page.me });
       } catch (e) {
         // No thread there (an old daemon): not in the list, and not asked again for a while.
@@ -324,12 +319,16 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
     // One pass at a time, the next after the last one's slots end: slower as the
     // account grows (`chatsPollMs`), spread so pages don't ask together, and
     // paused while the page is hidden (it reads at once on coming back).
+    let passing = false;
     const loop = async () => {
+      passing = true;
       if (visible()) await pass();
+      passing = false;
       if (alive) timer = setTimeout(() => void loop(), jittered(chatsPollMs(list.length)));
     };
     const onVisible = () => {
-      if (!visible() || !alive) return;
+      // A pass on its way goes on to the next by itself: another loop beside it would never end.
+      if (!visible() || !alive || passing) return;
       clearTimeout(timer);
       void loop();
     };
@@ -343,7 +342,7 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
     };
     // `list` follows `ids`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, ids, round, spaces === undefined]);
+  }, [data, ids, round, spaces === undefined, account]);
   // One list, with this device's unfinished runs (the core's order and words), made again only when an
   // answer, the Spaces or the runs change.
   const stable = useRef<{ json: string; chats: AgentChat[] } | null>(null);
@@ -361,7 +360,7 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
     return { perSpace, chats: next };
     // `list` follows `spaces`; `reads` is read when `version` says it changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [version, spaces, attempts, core]);
+  }, [version, spaces, attempts, core, account]);
   const chats = merged.chats.length === 0 && !settled ? null : merged.chats;
   const withThread = useMemo(() => merged.perSpace.map((p) => p.space), [merged]);
   const me = useMemo(() => [...reads.current!.values()].find((r) => r.me)?.me ?? null, [merged]);
@@ -438,34 +437,56 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
     setPending(targets.length);
     if (!data || !targets.length) return;
     let alive = true;
-    let ok = 0;
-    let settled = 0;
+    /** Whether each Space's first page was read, once it answered. */
+    const answered = new Map<string, boolean>();
     // The first page of each Space shows as it comes: one Space's slow answer never holds the others'.
-    const settle = (good: boolean) => {
-      settled++;
-      if (good) ok++;
-      setPending(targets.length - settled);
-      setStatus(ok > 0 ? "ready" : settled === targets.length ? "error" : "loading");
+    const settle = (id: string, good: boolean) => {
+      answered.set(id, good);
+      const read = [...answered.values()].filter(Boolean).length;
+      setPending(targets.length - answered.size);
+      setStatus(read > 0 ? "ready" : answered.size === targets.length ? "error" : "loading");
+      if (read === targets.length) setError(null);
     };
+    /** Each Space's `markRead`, for when the page is in view again. */
+    const marks: (() => void)[] = [];
+    const onVisible = () => {
+      for (const mark of marks) mark();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     for (const t of targets) {
+      let cursor = 0;
+      // Reads the last entry again with `markRead`: the daemon moves the reader's cursor to it.
+      const markRead = () => {
+        if (!alive || !visible() || cursor <= 0) return;
+        void data.call("thread.read", { spaceId: t.spaceId, with: t.handle, after: cursor - 1, limit: 1, markRead: true }).catch(() => {});
+      };
+      marks.push(markRead);
       void (async () => {
-        let cursor = 0;
-        try {
-          const first = await data.call("thread.read", { spaceId: t.spaceId, with: t.handle, limit: DM_FIRST_PAGE, markRead: visible() });
-          if (!alive) return;
-          cursor = first.cursor;
-          merge(t.spaceId, first.entries);
-          setMe((m) => m ?? first.me);
-          setMore((m) => ({ ...m, [t.spaceId]: first.hasMoreBefore }));
-          setReadSeq((r) => ({ ...r, [t.spaceId]: first.readSeq ?? readSeqFrom(first.entries, first.unread, first.me) }));
-          settle(true);
-        } catch (e) {
-          if (!alive) return;
-          setError(e instanceof Error ? e.message : String(e));
-          settle(false);
-          return;
-        }
         let backoff = 1_000;
+        let read = false;
+        while (!read) {
+          try {
+            const first = await data.call("thread.read", { spaceId: t.spaceId, with: t.handle, limit: DM_FIRST_PAGE, markRead: visible() });
+            if (!alive) return;
+            cursor = first.cursor;
+            merge(t.spaceId, first.entries);
+            setMe((m) => m ?? first.me);
+            setMore((m) => ({ ...m, [t.spaceId]: first.hasMoreBefore }));
+            setReadSeq((r) => ({ ...r, [t.spaceId]: first.readSeq ?? readSeqFrom(first.entries, first.unread, first.me) }));
+            settle(t.spaceId, true);
+            read = true;
+          } catch (e) {
+            if (!alive) return;
+            setError(e instanceof Error ? e.message : String(e));
+            settle(t.spaceId, false);
+            // A daemon without the thread never answers this; anything else (a Space waking up, a dropped connection) can.
+            if (isMissingThreadTool(e)) return;
+            await sleep(backoff);
+            if (!alive) return;
+            backoff = Math.min(30_000, backoff * 2);
+          }
+        }
+        backoff = 1_000;
         while (alive) {
           try {
             const page = await data.call("thread.read", {
@@ -473,11 +494,12 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
               with: t.handle,
               after: cursor,
               followMs: THREAD_FOLLOW_MAX_MS,
-              markRead: visible(),
+              // Never `markRead` here: the daemon marks when it answers, and the page may have been hidden since it was asked.
             });
             if (!alive) return;
             cursor = Math.max(cursor, page.cursor);
             merge(t.spaceId, page.entries);
+            if (page.entries.length) markRead();
             backoff = 1_000;
             if (!page.entries.length) await sleep(2_000);
           } catch {
@@ -490,6 +512,7 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
     }
     return () => {
       alive = false;
+      document.removeEventListener("visibilitychange", onVisible);
     };
     // `targets` follows `sig`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -538,7 +561,7 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
       // Sending is posting: an @mention of the agent is its task in that Space.
       // It names the Space's handle (`@claude`), never the host's key for the member (`claude-8`).
       const at = t.member.handle ?? t.handle;
-      const body = new RegExp(`(^|\\s)@${at}\\b`, "i").test(text) ? text.trim() : `@${at} ${text.trim()}`;
+      const body = mentionedHandles(text).includes(at.toLowerCase()) ? text.trim() : `@${at} ${text.trim()}`;
       const entry = await data.call("thread.post", { spaceId, text: body });
       if (entry) merge(spaceId, [entry]);
       setReadSeq((r) => ({ ...r, [spaceId]: null }));

@@ -7,9 +7,7 @@ import {
   clampFraction,
   clampSplit,
   decideDock,
-  DEFAULT_H_SPLIT,
   DEFAULT_PREFS,
-  DEFAULT_V_SPLIT,
   DOCK_MIN_WIDTH,
   effectiveDock,
   EDGE_ENTER,
@@ -86,8 +84,6 @@ describe("space layout rules", () => {
       expect(sanitizePrefs(undefined)).toEqual(DEFAULT_PREFS);
       expect(sanitizePrefs("x")).toEqual(DEFAULT_PREFS);
       expect(sanitizePrefs({ dock: "bottom", vSplit: 3, hSplit: -1, folded: 7 })).toEqual(DEFAULT_PREFS);
-      expect(DEFAULT_PREFS.vSplit).toBe(DEFAULT_V_SPLIT);
-      expect(DEFAULT_PREFS.hSplit).toBe(DEFAULT_H_SPLIT);
     });
 
     it("keeps what is valid", () => {

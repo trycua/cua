@@ -92,6 +92,9 @@ enum Cmd {
         /// Cloud ids that legitimately have no Store record.
         #[arg(long)]
         ignore: Vec<String>,
+        /// Fail on collector warnings too.
+        #[arg(long)]
+        strict: bool,
     },
     /// Play seeded plans against a driver and check for leaks after each.
     Run {
@@ -178,6 +181,11 @@ fn seeds(s: &str) -> Result<Vec<u64>, String> {
             a.parse().map_err(|_| "bad range")?,
             b.parse().map_err(|_| "bad range")?,
         );
+        if a >= b {
+            return Err(format!(
+                "no seeds in '{s}': the range is from..to, without to"
+            ));
+        }
         return Ok((a..b).collect());
     }
     s.split(',')
@@ -252,6 +260,7 @@ fn go(cmd: Cmd) -> Result<i32, String> {
             store_kind,
             cloud_kind,
             ignore,
+            strict,
         } => {
             let inv = Inventory::from_json(
                 &std::fs::read_to_string(&inventory).map_err(|e| e.to_string())?,
@@ -260,7 +269,9 @@ fn go(cmd: Cmd) -> Result<i32, String> {
             let ig: BTreeSet<String> = ignore.into_iter().collect();
             let r = cross_check(&inv, &store_kind, &cloud_kind, &ig);
             print!("{r}");
-            Ok(i32::from(!r.is_clean()))
+            Ok(i32::from(
+                !r.is_clean() || (strict && !r.warnings.is_empty()),
+            ))
         }
         Cmd::Run {
             scope,
@@ -337,5 +348,18 @@ fn go(cmd: Cmd) -> Result<i32, String> {
             println!("{} seed(s), {failed} failed", all.len());
             Ok(i32::from(failed > 0))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seeds;
+
+    #[test]
+    fn a_range_without_seeds_is_an_error_not_a_pass() {
+        assert_eq!(seeds("1..4"), Ok(vec![1, 2, 3]));
+        assert_eq!(seeds("7"), Ok(vec![7]));
+        assert!(seeds("20..1").is_err());
+        assert!(seeds("5..5").is_err());
     }
 }

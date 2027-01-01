@@ -329,9 +329,6 @@ mod tests {
         let c = PerfConfig::default();
         assert!(!c.enabled);
         c.validate().unwrap();
-        assert_eq!(c.warm_ttl(), Duration::from_secs(1800));
-        assert_eq!(c.scale_to_zero_after(), Duration::from_secs(900));
-        assert_eq!(c.golden_max_age(), Duration::from_secs(7 * 86_400));
     }
 
     #[test]

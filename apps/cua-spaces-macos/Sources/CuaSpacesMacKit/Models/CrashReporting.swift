@@ -123,7 +123,11 @@ public enum CrashReporting {
     static func scrub(_ text: String, home: String = NSHomeDirectory()) -> String {
         var out = scrubSecrets(text)
         let trimmedHome = home.hasSuffix("/") ? String(home.dropLast()) : home
-        if trimmedHome.count > 1 { out = out.replacingOccurrences(of: trimmedHome, with: "~") }
+        // With the rest of that folder's name: another one can start the same.
+        if trimmedHome.count > 1 {
+            out = out.replacingOccurrences(of: NSRegularExpression.escapedPattern(for: trimmedHome) + "[^/\\s\"']*",
+                                           with: "~", options: .regularExpression)
+        }
         for re in homePatterns {
             out = re.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "~")
         }
@@ -163,6 +167,8 @@ public enum CrashReporting {
         // and frames stay, values go.
         for exception in event.exceptions ?? [] {
             exception.value = ""
+            exception.type = exception.type.map { scrub($0, home: home) }
+            exception.module = exception.module.map { scrub($0, home: home) }
             scrubFrames(exception.stacktrace, home: home)
         }
         for thread in event.threads ?? [] { scrubFrames(thread.stacktrace, home: home) }

@@ -7,6 +7,7 @@ import concurrent.futures
 import functools
 import json
 import logging
+import posixpath
 import re
 import secrets
 import shlex
@@ -63,6 +64,10 @@ logger = logging.getLogger("e2b")
 DEFAULT_SANDBOX_TIMEOUT = 300  # SandboxBase.default_sandbox_timeout
 MAX_LIFETIME = 86400  # set_timeout is capped at 24 hours (e2b's longest plan)
 
+# A lifetime as good as none (136 years, the most every runtime takes).
+NEVER = 2**32 - 1
+
+EXPIRE_RETRY_S = 30  # until an expired sandbox that could not be ended is tried again
 
 _parse_ts = parse_ts
 
@@ -160,6 +165,12 @@ _WHY_RULES = (
     "allow_out/deny_out with IP addresses and CIDR blocks (enforced inside the Space), and pass "
     "credentials the sandbox needs with `envs=`"
 )
+_WHY_INGRESS = (
+    "Cua Spaces have no E2B ingress proxy or traffic access token gate, so public-traffic gating, "
+    "host masking and HTTPS port routing cannot be enforced. `get_host(port)` opens a local "
+    "loopback TCP tunnel (`127.0.0.1:<port>`) over the Cua channel (or run `cua run --compat e2b` "
+    "when you need an HTTPS gateway)"
+)
 
 
 def _not_found(sandbox_id: str, paused: bool = False) -> SandboxNotFoundException:
@@ -208,11 +219,22 @@ def _check_on_resume(on_resume) -> None:
 
 def _effective_egress(internet: bool, network) -> Optional[dict]:
     """e2b's network options as `{"allow": [...], "deny": [...]}` IP/CIDR rules,
-    or `None` when the sandbox has no restriction. `rules` (header transforms)
-    and `egress_proxy` cannot be honoured and are refused, never dropped."""
+    or `None` when the sandbox has no restriction. `rules` (header transforms),
+    `egress_proxy` and ingress options (`allow_public_traffic=False`,
+    `mask_request_host`, `https_ports`) cannot be honoured and are refused,
+    never dropped."""
     network = network or {}
     if network.get("rules") or network.get("egress_proxy"):
         raise InvalidArgumentException(f"cua-e2b: network rules and egress_proxy {_WHY_RULES}")
+    ingress = []
+    if network.get("allow_public_traffic") is False:
+        ingress.append("allow_public_traffic=False")
+    if network.get("mask_request_host") is not None:
+        ingress.append("mask_request_host")
+    if network.get("https_ports"):
+        ingress.append("https_ports")
+    if ingress:
+        raise InvalidArgumentException(f"cua-e2b: network {', '.join(ingress)}: {_WHY_INGRESS}")
     allow = list(network.get("allow_out") or [])
     deny = list(network.get("deny_out") or [])
     if not internet or network.get("allow_internet_access") is False:
@@ -220,6 +242,15 @@ def _effective_egress(internet: bool, network) -> Optional[dict]:
     if not allow and not deny:
         return None
     return {"allow": allow, "deny": deny}
+
+
+def _check_network_switches(schema: str, pointer: str, network) -> None:
+    """The on/off options of a network are booleans, as e2b's API requires:
+    `0` or `"false"` must not leave on what it was to turn off."""
+    for key in ("allow_internet_access", "allow_public_traffic"):
+        value = (network or {}).get(key)
+        if value is not None:
+            _wire.check_bool(schema, f"{pointer}/{key}", value)
 
 
 def _check_network_body(schema: str, pointer: str, body, domains: bool = True) -> None:
@@ -313,6 +344,7 @@ class AsyncSandbox(SandboxApi):
         self._filesystem = Filesystem(target, self._home_of)
         self._hosts: Dict[int, str] = {}
         self._killed = False
+        self._kill_lock = asyncio.Lock()
         self._timer: Optional[asyncio.Task] = None
 
     # ── properties ────────────────────────────────────────────────────────
@@ -373,7 +405,7 @@ class AsyncSandbox(SandboxApi):
             if self._killed:
                 raise _not_found(self.sandbox_id)
             try:
-                abs_path = await self._filesystem._abs(path, user)
+                abs_path = await self._filesystem._abs(path, user, 0)
                 return await self._m.signed_url(abs_path, method, int(ttl), guest_user(user))
             except Exception as e:  # noqa: BLE001
                 if self._killed or await self._unreachable(e):
@@ -438,9 +470,12 @@ class AsyncSandbox(SandboxApi):
         cua daemon: it deletes the sandbox then (or suspends it, with
         `lifecycle={"on_timeout": "pause"}`) even if this process is gone.
         `allow_internet_access=False` gives the VM no network (published
-        ports and the Cua channel still reach it). `request_timeout` does
-        not bound the create (a VM boot can take longer than an e2b API
-        call).
+        ports and the Cua channel still reach it). It and `network` rules
+        need a new VM: a fork keeps the network of its checkpoint, and a
+        `CUA_E2B_ON=direct:` machine has its own, so with either the create
+        raises `InvalidArgumentException` and starts nothing.
+        `request_timeout` does not bound the create (a VM boot can take
+        longer than an e2b API call).
         """
         params = cls._resolve_api_params(**opts)
         config = ConnectionConfig(logger=logger, **params)
@@ -461,13 +496,16 @@ class AsyncSandbox(SandboxApi):
             _wire.check_bool("NewSandbox", "/allow_internet_access", allow_internet_access)
         if mcp is not None and not isinstance(mcp, dict):
             raise _wire.invalid("NewSandbox", "/mcp", "value must be an object")
+        _check_network_switches("NewSandbox", "/network", network)
         _check_network_body("NewSandbox", "/network", net_body)
         _wire.template_ref(template)
         if iam_body:
             raise InvalidArgumentException(f"cua-e2b: create(iam=...) {_WHY_IAM}")
         # None is e2b 2.56's "the platform default": internet on (2.42's True).
         internet = True if allow_internet_access is None else allow_internet_access
-        egress = _effective_egress(internet, network)
+        if network is not None and network.get("allow_internet_access") is False:
+            internet = False
+        egress = _effective_egress(internet, net_body)
         net = "none" if _no_network(egress) else None
         try:
             machine = await get_backend().create(
@@ -483,8 +521,13 @@ class AsyncSandbox(SandboxApi):
             lifecycle=lifecycle,
             connection_config=config,
         )
-        # `None`, as e2b reports it, unless the caller chose
-        if allow_internet_access is not None or egress is not None:
+        # `None`, as e2b reports it, unless the caller chose. A restriction is
+        # in force here (the backend raises when it cannot enforce one); a fork
+        # or `direct:` machine has its own network, whatever
+        # `allow_internet_access=True` says.
+        if (allow_internet_access is not None or egress is not None) and not getattr(
+            machine, "network_inherited", False
+        ):
             sb._allow_internet = egress is None or (
                 not _no_network(egress) and ALL_TRAFFIC not in egress["deny"]
             )
@@ -505,22 +548,37 @@ class AsyncSandbox(SandboxApi):
             if mcp is not None:
                 await sb._start_mcp_gateway(mcp)
         except BaseException:
-            await sb.kill()
+            try:
+                await sb.kill()
+            except Exception as e:  # noqa: BLE001 - keep the first error
+                # `logger` is the caller's here.
+                logging.getLogger("e2b").warning(
+                    "could not delete %s after a failed create: %s", sb.sandbox_id, e
+                )
             raise
         return sb
 
     async def _start_mcp_gateway(self, mcp) -> None:
-        """Starts the MCP gateway the way e2b does: `mcp-gateway --config <json>` as
-        root with a fresh access token. The template must provide the
-        `mcp-gateway` program (e2b's `mcp-gateway` template does; build one
-        with the Template builder for Cua)."""
+        """Starts the MCP gateway the way e2b does: `mcp-gateway --config
+        <json>` as root, with a fresh access token in `GATEWAY_ACCESS_TOKEN`.
+        The template must provide the `mcp-gateway` program (build one with
+        the Template builder for Cua).
+
+        The shell reads the token and the settings from stdin, so neither is
+        in the command or environment handed to `commands.run`, which can be
+        logged or end up on the command line of `sudo`. The token is only
+        ever in the program's environment. The settings are on the program's
+        own command line, because that is what its `--config` takes: other
+        processes in the sandbox can read them there, as with e2b."""
         token = str(uuid.uuid4())
         self._mcp_token = token
         try:
-            await self.commands.run(
-                f"mcp-gateway --config {shlex.quote(json.dumps(mcp))}",
+            await self.commands._run_with_input(
+                "IFS= read -r GATEWAY_ACCESS_TOKEN && IFS= read -r config || exit 1\n"
+                "export GATEWAY_ACCESS_TOKEN\n"
+                'exec mcp-gateway --config "$config" </dev/null',
+                f"{token}\n{json.dumps(mcp)}\n",
                 user="root",
-                envs={"GATEWAY_ACCESS_TOKEN": token},
             )
         except CommandExitException as e:
             raise SandboxException(f"Failed to start MCP gateway: {e.stderr}") from e
@@ -557,7 +615,9 @@ class AsyncSandbox(SandboxApi):
 
     @class_method_variant("_cls_connect")
     async def connect(self, timeout: Optional[int] = None, *, on_resume: str = "restore", **opts):
-        """Connects to the sandbox again, resuming it if it was paused.
+        """Connects to the sandbox again, resuming it if it was paused. A
+        sandbox that runs already ends `timeout` seconds from now only if that
+        is later than its current end (`set_timeout` can also shorten it).
         `on_resume="reboot"` cold-boots a paused sandbox from its disk
         instead of restoring its memory (as does a filesystem-only pause)."""
         _check_on_resume(on_resume)
@@ -566,10 +626,21 @@ class AsyncSandbox(SandboxApi):
         except Exception as e:  # noqa: BLE001
             if self._paused:
                 raise map_error(e)
-            # already running
+            # Only an error about a sandbox that runs already is none. `_paused` is
+            # what this handle last saw: it may have been paused, or ended, since.
+            state = await _state_of(self.sandbox_id)
+            if state is None:
+                raise _not_found(self.sandbox_id) from e
+            if state != "running":
+                raise map_error(e)
         self._paused = False
+        self._hosts.clear()  # a cold boot ended the forwards
+        if timeout is None and self._ended():
+            timeout = self.default_sandbox_timeout  # the pause ended the last lifetime
         if timeout is not None:
-            await self._set_lifetime(timeout)
+            # As in e2b: another user of a running sandbox may count on the time it has
+            # left. A pause ended the lifetime, so a resumed one gets `timeout`.
+            await self._set_lifetime(max(timeout, self._time_left() or 0))
         return self
 
     async def __aenter__(self):
@@ -584,28 +655,35 @@ class AsyncSandbox(SandboxApi):
         if not sandbox_id:
             return False
         try:
-            return await get_backend().kill(sandbox_id)
+            deleted = await get_backend().kill(sandbox_id)
         except Exception as e:  # noqa: BLE001
             raise map_error(e)
-        finally:
-            get_backend().forget(sandbox_id)
+        get_backend().forget(sandbox_id)
+        return deleted
 
     @class_method_variant("_cls_kill")
     async def kill(self, **opts) -> bool:
-        """Deletes the Space. `False` if it was already gone."""
-        self._cancel_timer()
-        if self._killed:
-            return False
-        self._killed = True
-        gone = _Gone(self.sandbox_id)
-        self._commands._m = gone
-        self._pty._m = gone
-        self._filesystem._m = gone
-        get_backend().forget(self.sandbox_id)
-        try:
-            return await _bounded(self._m.delete(), opts.get("request_timeout") or 0)
-        except Exception as e:  # noqa: BLE001
-            raise map_error(e)
+        """Deletes the Space. `False` if it was already gone. When the delete
+        fails the sandbox is still there: the handle, its record and its
+        lifetime stay as they were, and `kill()` can be called again."""
+        async with self._kill_lock:
+            if self._killed:
+                return False
+            try:
+                deleted = await _bounded(self._m.delete(), opts.get("request_timeout") or 0)
+            except Exception as e:  # noqa: BLE001
+                mapped = map_error(e)
+                if not isinstance(mapped, SandboxNotFoundException):
+                    raise mapped
+                deleted = False
+            self._killed = True
+            self._cancel_timer()
+            gone = _Gone(self.sandbox_id)
+            self._commands._m = gone
+            self._pty._m = gone
+            self._filesystem._m = gone
+            get_backend().forget(self.sandbox_id)
+            return deleted
 
     async def _unreachable(self, e: BaseException) -> bool:
         """Whether `e`, from a call on this sandbox, is because the sandbox is
@@ -697,7 +775,8 @@ class AsyncSandbox(SandboxApi):
     ):
         """Suspends the VM. `connect()` resumes it. `mode="filesystem"` (or
         `keep_memory=False`) keeps only the disk: the resume cold-boots, so
-        processes and memory do not survive; the default keeps both."""
+        processes and memory do not survive; the default keeps both. A paused
+        sandbox has no lifetime: it is kept until it is resumed or killed."""
         mode = _snapshot_mode("mode", mode, keep_memory)
         state = await _state_of(self.sandbox_id)
         if state is None or self._killed:
@@ -710,6 +789,12 @@ class AsyncSandbox(SandboxApi):
         except Exception as e:  # noqa: BLE001
             raise map_error(e)
         self._paused = True
+        self._cancel_timer()
+        try:
+            await self._m.set_lifetime(NEVER, "suspend")
+        except Exception as e:  # noqa: BLE001
+            raise map_error(e)
+        self._record_end(datetime.now(timezone.utc))
         return True
 
     beta_pause = pause
@@ -798,18 +883,25 @@ class AsyncSandbox(SandboxApi):
             )
             sb._allow_internet = self._allow_internet
             sb._egress = self._egress
-            get_backend().annotate(
-                sb.sandbox_id,
-                template=self._template,
-                started_at=datetime.now(timezone.utc).isoformat(),
-                metadata=dict(self._metadata),
-            )
-            if self._lifecycle.get("mode") == "filesystem":
-                get_backend().annotate(sb.sandbox_id, resume="cold")
             try:
+                get_backend().annotate(
+                    sb.sandbox_id,
+                    template=self._template,
+                    started_at=datetime.now(timezone.utc).isoformat(),
+                    metadata=dict(self._metadata),
+                    allow_internet_access=self._allow_internet,
+                    egress=self._egress,
+                )
+                if self._lifecycle.get("mode") == "filesystem":
+                    get_backend().annotate(sb.sandbox_id, resume="cold")
                 await sb._set_lifetime(timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT)
             except BaseException:
-                await sb.kill()
+                try:
+                    await sb.kill()
+                except Exception as e:  # noqa: BLE001 - keep the first error
+                    logging.getLogger("e2b").warning(
+                        "could not delete %s after a failed fork: %s", sb.sandbox_id, e
+                    )
                 raise
             return sb
 
@@ -884,6 +976,7 @@ class AsyncSandbox(SandboxApi):
     @classmethod
     async def _cls_update_network(cls, sandbox_id: str, network, **opts) -> None:
         body = build_network_update_body(network)
+        _check_network_switches("SandboxNetworkUpdateConfig", "", body)
         _check_network_body("SandboxNetworkUpdateConfig", "", body, domains=False)
         sb, running = await cls._cls_peek(sandbox_id)
         if not running:
@@ -897,6 +990,7 @@ class AsyncSandbox(SandboxApi):
         `allow_internet_access` are enforced inside the Space by the core;
         `rules` and `egress_proxy` are refused (see `create`)."""
         body = build_network_update_body(network)
+        _check_network_switches("SandboxNetworkUpdateConfig", "", body)
         _check_network_body("SandboxNetworkUpdateConfig", "", body, domains=False)
         internet = body.get("allow_internet_access", True)
         egress = _effective_egress(
@@ -937,7 +1031,7 @@ class AsyncSandbox(SandboxApi):
         _wire.metrics_window(start, end)
         if self._killed or (self._paused and not await self._refresh_paused()):
             return []
-        if end is not None and _aware(end) < self._started_at:
+        if end is not None and end.astimezone() < self._started_at:
             return []
         try:
             return [await self._sample()]
@@ -994,9 +1088,16 @@ class AsyncSandbox(SandboxApi):
             )
         for path, vol in mounts.items():
             name = getattr(vol, "name", vol)
-            src, dest = mount_source(name), shlex.quote(str(path))
+            target = posixpath.normpath(str(path))
+            src, dest = shlex.quote(mount_source(name)), shlex.quote(target)
+            parent = shlex.quote(posixpath.dirname(target) or ".")
+            # With a directory at `dest`, ln would put the link inside it and succeed,
+            # and what is written to `dest` would not be in the volume. An empty
+            # directory makes way; rmdir refuses one with files.
             await self.commands.run(
-                f"mkdir -p {shlex.quote(src)} $(dirname {dest}) && ln -sfn {shlex.quote(src)} {dest}",
+                f"mkdir -p {src} {parent} && "
+                f"{{ [ -L {dest} ] || [ ! -d {dest} ] || rmdir {dest}; }} && "
+                f"ln -sfn {src} {dest}",
                 user="root",
                 timeout=60,
             )
@@ -1007,26 +1108,39 @@ class AsyncSandbox(SandboxApi):
             enforced = await self._m.set_lifetime(seconds, on_expire)
         except Exception as e:  # noqa: BLE001
             raise map_error(e)
-        self._end_at = datetime.now(timezone.utc) + timedelta(seconds=seconds)
-        get_backend().annotate(
-            self.sandbox_id,
-            end_at=self._end_at.isoformat(),
-            lifecycle=dict(self._lifecycle) or None,
-        )
+        self._record_end(datetime.now(timezone.utc) + timedelta(seconds=seconds))
         self._cancel_timer()
         if not enforced:
             # No cua daemon (an embedded runtime): this process keeps time.
             self._arm_timer(seconds)
 
-    def _expired(self) -> bool:
-        return (
-            self._lifecycle.get("on_timeout", "kill") == "kill"
-            and self._end_at is not None
-            and datetime.now(timezone.utc) >= self._end_at
+    def _record_end(self, end_at: datetime) -> None:
+        self._end_at = end_at
+        get_backend().annotate(
+            self.sandbox_id,
+            end_at=end_at.isoformat(),
+            lifecycle=dict(self._lifecycle) or None,
         )
 
+    def _time_left(self) -> Optional[float]:
+        """Seconds until the recorded end. Every handle on the sandbox can move
+        it, so the record counts, not what this handle last set."""
+        end_at = _parse_ts(get_backend().record(self.sandbox_id).get("end_at")) or self._end_at
+        if end_at is None:
+            return None
+        return (_aware(end_at) - datetime.now(timezone.utc)).total_seconds()
+
+    def _ended(self) -> bool:
+        left = self._time_left()
+        return left is not None and left <= 0
+
+    def _expired(self) -> bool:
+        return self._lifecycle.get("on_timeout", "kill") == "kill" and self._ended()
+
     async def _resume_if_paused(self) -> None:
-        if self._paused:
+        # The daemon pauses a sandbox whose lifetime has passed, and tells no handle.
+        over = self._end_at is not None and _aware(self._end_at) <= datetime.now(timezone.utc)
+        if (self._paused or over) and not await self._refresh_paused() and self._paused:
             await self.connect()
 
     async def _home_of(self, user: Optional[str]) -> str:
@@ -1052,14 +1166,23 @@ class AsyncSandbox(SandboxApi):
         await asyncio.sleep(seconds)
         self._timer = None
         try:
+            left = self._time_left()
+            if left is not None and left > 0:  # another handle extended it
+                self._arm_timer(left)
+                return
+            if await _state_of(self.sandbox_id) == "paused":
+                return  # kept; the connect() that resumes it sets a new lifetime
             if self._lifecycle.get("on_timeout") == "pause":
                 await self.pause(mode=self._lifecycle.get("mode"))
             else:
                 await self.kill()
+        except SandboxNotFoundException:
+            pass  # gone already
         except Exception:  # noqa: BLE001
             logger.warning(
                 "cua-e2b: could not end expired sandbox %s", self.sandbox_id, exc_info=True
             )
+            self._arm_timer(EXPIRE_RETRY_S)
 
     def __repr__(self) -> str:
         return f"AsyncSandbox(sandbox_id={self.sandbox_id!r})"

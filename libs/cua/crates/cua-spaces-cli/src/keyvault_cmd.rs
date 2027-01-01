@@ -11,8 +11,9 @@ use std::path::PathBuf;
 
 use cua_cli::keyvault_cmd::{CredentialArgs, KeyvaultCmd};
 use cua_cli::util::{self, line};
-use cua_keyvault::broker::{InitRequest, Status, UnlockRequest};
+use cua_keyvault::broker::{InitRequest, PendingView, Selector, Status, UnlockRequest};
 use cua_keyvault::client::{ConnectError, KeyvaultClient, ServerCheck};
+use cua_keyvault::confusable::{display_safe, display_site};
 use cua_keyvault::protector::{MIN_PASSPHRASE_CHARS, ProtectorKind};
 use cua_keyvault::{Error as KvError, Zeroizing};
 use cua_sdk::CuaError;
@@ -49,7 +50,8 @@ fn impostor_message(path: &std::path::Path, who: &str, linux: bool) -> String {
     }
     format!(
         "{base}. On Linux the Keyvault trusts only a daemon run from the installed Cua package \
-         (under {}, in a tree only root can change). Run the daemon from the package; a debug \
+         (under {}, in a tree only root can change), or the matching daemon bundled with a \
+         read-only FUSE-mounted AppImage. Run the daemon from the package or AppImage; a debug \
          build of cua can set CUA_KEYVAULT_ALLOW_UNVERIFIED_DAEMON=1 for this command",
         cua_keyvault::caller::LINUX_INSTALL_ROOTS.join(", ")
     )
@@ -317,7 +319,7 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
                 }
             }
             if !json {
-                eprintln!(
+                cua_cli::errln!(
                     "The Cua daemon asks for Touch ID or your login password to create the Keyvault."
                 );
             }
@@ -377,7 +379,7 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
         KeyvaultCmd::ImportPasswords(a) => {
             crate::teleport::preflight(&mut c, &a.browser, a.profile.as_deref()).await?;
             if !json {
-                eprintln!(
+                cua_cli::errln!(
                     "The Cua daemon asks for Touch ID or your login password to import saved passwords."
                 );
             }
@@ -400,7 +402,7 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
         KeyvaultCmd::ImportSession(a) => {
             crate::teleport::preflight(&mut c, &a.app, a.profile.as_deref()).await?;
             if !json {
-                eprintln!(
+                cua_cli::errln!(
                     "The Cua daemon asks for Touch ID or your login password to import a session."
                 );
             }
@@ -465,12 +467,11 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
                     let what: Vec<String> = p
                         .items
                         .iter()
-                        .map(|i| {
-                            i.domain
-                                .as_deref()
-                                .map(cua_keyvault::record::site_of)
-                                .unwrap_or_else(|| i.label())
+                        .map(|i| match i.domain.as_deref() {
+                            Some(d) => display_site(&cua_keyvault::record::site_of(d)),
+                            None => display_safe(&i.label()),
                         })
+                        .chain(p.needs_import.iter().map(|s| describe_selector(p, s)))
                         .collect::<std::collections::BTreeSet<_>>()
                         .into_iter()
                         .collect();
@@ -480,8 +481,8 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
                         "teleport"
                     };
                     let who = match &p.request.agent {
-                        Some(a) => format!("agent {a}"),
-                        None => p.caller_display.clone(),
+                        Some(a) => format!("agent {}", display_safe(a)),
+                        None => display_safe(&p.caller_display),
                     };
                     line(
                         out,
@@ -489,7 +490,7 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
                             "{}  {who}: {verb} {} in {}",
                             p.id,
                             what.join(", "),
-                            p.request.targets.join(", ")
+                            display_safe(&p.request.targets.join(", "))
                         ),
                     );
                     if let Some(note) = selection_note(p) {
@@ -505,9 +506,11 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
                 if let Ok(pending) = c.list_pending().await
                     && let Some(p) = pending.iter().find(|p| p.id == id)
                 {
-                    eprintln!("{}", describe_pending(p));
+                    cua_cli::errln!("{}", describe_pending(p));
                 }
-                eprintln!("The Cua daemon asks for Touch ID or your login password to approve.");
+                cua_cli::errln!(
+                    "The Cua daemon asks for Touch ID or your login password to approve."
+                );
             }
             let g = c.approve(&id, Default::default()).await.map_err(kv_error)?;
             if json {
@@ -533,55 +536,70 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
 
 /// The parts of an app a request is limited to, when its requester named
 /// them (`teleport_app` with a selection), or what it would import.
-fn selection_note(p: &cua_keyvault::broker::PendingView) -> Option<String> {
+fn selection_note(p: &PendingView) -> Option<String> {
     let paths = p.request.paths.as_ref()?;
     let app = p.request.selectors.iter().find_map(|s| match s {
-        cua_keyvault::broker::Selector::App { app } => Some(app.as_str()),
+        Selector::App { app } => Some(display_safe(app)),
         _ => None,
     });
     Some(format!(
         "only these parts{}: {}",
         app.map(|a| format!(" of {a}")).unwrap_or_default(),
-        paths.join(", ")
+        display_safe(&paths.join(", "))
     ))
+}
+
+/// One thing `p` asks for, in plain words.
+fn describe_selector(p: &PendingView, s: &Selector) -> String {
+    match s {
+        Selector::Site { app, site } => format!("{} ({})", display_site(site), display_safe(app)),
+        Selector::App { app } => format!("the stored session of {}", display_safe(app)),
+        Selector::Login { site } => format!("the saved password for {}", display_site(site)),
+        Selector::Item { id } => display_safe(
+            &p.items
+                .iter()
+                .find(|i| &i.id == id)
+                .map_or_else(|| id.clone(), |i| i.label()),
+        ),
+    }
 }
 
 /// What approving `p` would allow, in plain words, for the approver to read
 /// before the system prompt (which, on Linux, shows fixed text only).
-fn describe_pending(p: &cua_keyvault::broker::PendingView) -> String {
+/// Everything the requester wrote is escaped, so it cannot add lines or
+/// rewrite the ones above it.
+fn describe_pending(p: &PendingView) -> String {
+    let caller = display_safe(&p.caller_display);
     let who = match &p.request.agent {
-        Some(a) => format!("agent {a} ({})", p.caller_display),
-        None => p.caller_display.clone(),
+        Some(a) => format!("agent {} ({caller})", display_safe(a)),
+        None => caller,
+    };
+    let what = if p.request.actions.contains(&cua_keyvault::Action::Login) {
+        "sign in to a site in"
+    } else {
+        "move app data into"
     };
     let mut text = format!(
-        "Request {}: {who} asks to move app data into {}.",
+        "Request {}: {who} asks to {what} {}.",
         p.id,
-        p.request.targets.join(", ")
+        display_safe(&p.request.targets.join(", "))
     );
     match selection_note(p) {
         Some(note) => text.push_str(&format!("\n  Limited to {note}.")),
         None => {
-            let whole: Vec<String> = p
+            let covers: Vec<String> = p
                 .request
                 .selectors
                 .iter()
-                .filter_map(|s| match s {
-                    cua_keyvault::broker::Selector::App { app } => Some(app.clone()),
-                    _ => None,
-                })
+                .map(|s| describe_selector(p, s))
                 .collect();
-            if !whole.is_empty() {
-                text.push_str(&format!(
-                    "\n  Covers the stored session of {}.",
-                    whole.join(", ")
-                ));
-            }
+            text.push_str(&format!("\n  Covers {}.", covers.join(", ")));
         }
     }
     if !p.request.reason.is_empty() {
         text.push_str(&format!(
             "\n  The app says (unverified): {}",
-            p.request.reason
+            display_safe(&p.request.reason)
         ));
     }
     text
@@ -606,6 +624,7 @@ fn import_summary(r: &cua_keyvault::broker::ImportReport, noun: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_keyvault::broker::Selector;
 
     fn pending(paths: Option<Vec<String>>) -> cua_keyvault::broker::PendingView {
         cua_keyvault::broker::PendingView {
@@ -640,9 +659,56 @@ mod tests {
     }
 
     #[test]
-    fn only_the_line_ending_is_stripped() {
-        let s = strip_newline(Zeroizing::new("  two spaces  \r\n".into()));
-        assert_eq!(s.as_str(), "  two spaces  ");
+    fn approve_names_every_site_and_a_sign_in() {
+        let mut p = pending(None);
+        p.request.selectors = vec![
+            Selector::Site {
+                app: "chrome".into(),
+                site: "bank.example".into(),
+            },
+            Selector::Site {
+                app: "chrome".into(),
+                site: "mail.example".into(),
+            },
+        ];
+        let text = describe_pending(&p);
+        assert!(text.contains("bank.example"), "{text}");
+        assert!(text.contains("mail.example"), "{text}");
+        p.request.selectors = vec![Selector::Login {
+            site: "bank.example".into(),
+        }];
+        p.request.actions = vec![cua_keyvault::Action::Login];
+        let text = describe_pending(&p);
+        assert!(text.contains("sign in"), "{text}");
+        assert!(text.contains("saved password for bank.example"), "{text}");
+        assert!(!text.contains("move app data"), "{text}");
+    }
+
+    /// The requester's words stay on their own line of the consent text.
+    #[test]
+    fn approve_escapes_what_the_requester_wrote() {
+        let hostile = "x\r\n\u{1b}[2K\u{202e}y";
+        let mut p = pending(None);
+        let lines = describe_pending(&p).lines().count();
+        p.request.agent = Some(hostile.into());
+        p.request.reason = hostile.into();
+        p.caller_display = hostile.into();
+        p.request.selectors = vec![Selector::App {
+            app: hostile.into(),
+        }];
+        let text = describe_pending(&p);
+        assert_eq!(text.lines().count(), lines, "{text:?}");
+        assert!(
+            text.chars()
+                .all(|c| c == '\n' || c == ' ' || c.is_ascii_graphic()),
+            "{text:?}"
+        );
+        p.request.paths = Some(vec![hostile.into()]);
+        let note = selection_note(&p).unwrap();
+        assert!(
+            note.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+            "{note:?}"
+        );
     }
 
     #[test]
@@ -652,6 +718,7 @@ mod tests {
         let linux = impostor_message(p, who, true);
         assert!(linux.contains("refusing to talk to it"));
         assert!(linux.contains("/opt/Cua Spaces"));
+        assert!(linux.contains("AppImage"));
         assert!(linux.contains("CUA_KEYVAULT_ALLOW_UNVERIFIED_DAEMON"));
         let mac = impostor_message(p, who, false);
         assert!(!mac.contains("/opt/"));

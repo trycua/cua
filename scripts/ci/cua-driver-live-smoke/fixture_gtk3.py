@@ -26,6 +26,7 @@ def main():
     entry = named(Gtk.Entry(), "Name field")
     status = Gtk.Label(label="Status: idle")
     apply_button = Gtk.Button(label="Apply")
+    apply_button.set_tooltip_text("Apply the name")
     apply_button.connect(
         "clicked", lambda _b: status.set_text("Applied: " + entry.get_text())
     )
@@ -39,6 +40,14 @@ def main():
 
     increment_button = Gtk.Button(label="Increment")
     increment_button.connect("clicked", increment)
+    bar = Gtk.MenuBar()
+    counter = Gtk.MenuItem(label="Counter")
+    options = Gtk.Menu()
+    add = Gtk.MenuItem(label="Add one")
+    add.connect("activate", increment)
+    options.append(add)
+    counter.set_submenu(options)
+    bar.append(counter)
 
     color = Gtk.Label(label="Color: Red")
     color_combo = named(Gtk.ComboBoxText(), "Color")
@@ -67,7 +76,7 @@ def main():
     )
 
     for widget in (
-        entry, apply_button, status, increment_button, count,
+        bar, entry, apply_button, status, increment_button, count,
         color_combo, color, size_combo, size, empty_combo, empty,
     ):
         box.pack_start(widget, False, False, 0)

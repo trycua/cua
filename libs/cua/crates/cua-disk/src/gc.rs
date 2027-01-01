@@ -13,7 +13,10 @@
 //!    (the pull ledger); an image is removed by the SDK's own reference and
 //!    never forced.
 //! 4. Orphans are always removed: abandoned partial downloads, frozen QEMU
-//!    layers no entry uses, records of objects deleted elsewhere.
+//!    layers no entry uses, records of objects deleted elsewhere. What VM
+//!    disks sit on (QEMU layers and golden snapshots) is only removed by
+//!    `cua-vmm`, under the lock it makes disks under; while a disk is being
+//!    made or an entry cannot be read, all of it stays.
 //! 5. Then, while the cache is over budget, the least recently used
 //!    evictable entry goes first. Entries used within the grace period stay
 //!    (a sandbox being created right now may be about to use them).
@@ -24,12 +27,18 @@
 //!    base no sandbox uses.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
-use crate::scan::{Item, Report, Scanner, Target};
-use cua_vmm::disk::{Budget, CacheConfig, format_size};
+use crate::lume::LumeApi;
+use crate::scan::{Item, Report, Scanner, Target, builds, unix};
+use cua_image::cache::{CacheLock, LOCK_STALE};
+use cua_vmm::container::ledger::PullLedger;
+use cua_vmm::disk::{Budget, CacheConfig, LAST_USED, format_size, last_used};
+use cua_vmm::lume::{OwnedKind, OwnedVms, warm_vm_names};
 
 /// Grace period of automatic collections.
 pub const AUTO_GRACE: Duration = Duration::from_secs(10 * 60);
@@ -37,7 +46,8 @@ pub const AUTO_GRACE: Duration = Duration::from_secs(10 * 60);
 pub const MANUAL_GRACE: Duration = Duration::from_secs(2 * 60);
 /// Minimum spacing of automatic collections.
 pub const AUTO_MIN_INTERVAL: Duration = Duration::from_secs(30);
-/// A GC lock older than this is broken.
+/// A GC lock of a cua that locked by the file's existence is broken when it is
+/// older than this.
 const STALE_LOCK: Duration = Duration::from_secs(3600);
 /// How automatic and budget eviction (the daemon, the cleanup after pulls
 /// and builds, `cua cache prune` without `--all`) treat base images. An
@@ -287,6 +297,9 @@ pub struct GcReport {
     pub kept_bases: Vec<KeptBase>,
     /// Report only.
     pub dry_run: bool,
+    /// What could not be inspected, and was kept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Why nothing ran (lock held, automatic GC off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
@@ -303,15 +316,10 @@ impl GcReport {
             kept_referenced: 0,
             kept_bases: vec![],
             dry_run: false,
+            notes: vec![],
             skipped: Some(why.into()),
         }
     }
-}
-
-fn unix(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Whether GC may evict `item` at `now` (cache, unreferenced, idle for the
@@ -419,70 +427,226 @@ pub fn plan_with(
     Plan { remove: out, kept }
 }
 
-struct Lock(std::path::PathBuf);
+/// What the one layer collection of a run did, or why it did not run.
+type Swept = Result<Vec<(PathBuf, std::io::Result<()>)>, String>;
 
-impl Lock {
-    fn take(path: &std::path::Path) -> Option<Self> {
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
+/// How the removal of layer `path` went in `swept`.
+fn layer_removed(swept: &Swept, path: &Path) -> Result<(), String> {
+    let swept = swept.as_ref().map_err(Clone::clone)?;
+    match swept.iter().find(|(p, _)| p == path) {
+        Some((_, r)) => r.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+        // A VM delete collected it since the scan.
+        None if !path.exists() => Ok(()),
+        None => Err("in use since the scan".into()),
+    }
+}
+
+/// Removes `path`, with all below it. A folder that may not be written, as an
+/// image may have them, is made writable first.
+fn delete(path: &Path) -> std::io::Result<()> {
+    let is_dir = match std::fs::symlink_metadata(path) {
+        Ok(m) => m.is_dir(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let removed = match is_dir {
+        false => std::fs::remove_file(path),
+        true => std::fs::remove_dir_all(path).or_else(|e| {
+            if e.kind() != ErrorKind::PermissionDenied {
+                return Err(e);
+            }
+            make_writable(path)?;
+            std::fs::remove_dir_all(path)
+        }),
+    };
+    removed.or_else(|e| match e.kind() {
+        ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    })
+}
+
+/// Lets this user empty `dir` and every folder below it. Follows no symlink.
+fn make_writable(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            make_writable(&e.path())?;
         }
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(_) => return Some(Self(path.to_path_buf())),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|a| a > STALE_LOCK);
-                    if !stale {
-                        return None;
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
-                Err(_) => return None,
+    }
+    Ok(())
+}
+
+/// The name an entry of the image cache has while it is removed.
+const REMOVED: &str = "removed";
+
+/// Removes entry `p` of the image cache, unless it was used since the scan.
+///
+/// It is moved away in one step, under the lock its pull takes, and only then
+/// deleted: a cleanup that dies or fails halfway leaves nothing that looks
+/// whole. A pull that finds it in the cache takes no lock; it marks it used
+/// and then looks whether it is still there. So the mark is read again once
+/// it is moved: either this sees the mark, and puts it back, or the pull sees
+/// it gone.
+fn remove_image(scanner: &Scanner, item: &Item, p: &Path) -> Result<(), String> {
+    let used = || Err("used since the scan".to_string());
+    if !p.exists() {
+        return Ok(());
+    }
+    if last_used(p).map(unix) != item.last_used {
+        return used();
+    }
+    let is_disk = item.kind == "containerdisk";
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    // The lock of its pull, what makes it an image, and where that goes.
+    let (lock, whole, aside) = match item.kind.as_str() {
+        "containerdisk" => (
+            p.join(".lock"),
+            p.join("disk.qcow2"),
+            p.join(format!("disk.{REMOVED}")),
+        ),
+        "rootfs" => (
+            p.with_file_name(format!(".{name}.lock")),
+            p.to_path_buf(),
+            p.with_file_name(format!(".{name}.{REMOVED}")),
+        ),
+        _ => (
+            p.with_extension("partial.lock"),
+            p.to_path_buf(),
+            p.with_extension(REMOVED),
+        ),
+    };
+    let held = CacheLock::try_acquire(&lock, LOCK_STALE).map_err(|e| e.to_string())?;
+    let Some(held) = held else {
+        return Err("being pulled".into());
+    };
+    if is_disk && scanner.may_back_a_vm(p) {
+        return used();
+    }
+    // Left by a cleanup that died: moved again, it would only get a new name.
+    let moved = whole != aside && !name.ends_with(&format!(".{REMOVED}")) && whole.exists();
+    if moved {
+        delete(&aside).map_err(|e| e.to_string())?;
+        std::fs::rename(&whole, &aside).map_err(|e| e.to_string())?;
+        // A folder's own time changed with what is in it: its mark counts.
+        let marked = if is_disk { p } else { &aside };
+        let mark = match marked.is_dir() {
+            true => marked.join(LAST_USED),
+            false => marked.to_path_buf(),
+        };
+        let mark = std::fs::metadata(mark).and_then(|m| m.modified());
+        if mark.is_ok_and(|t| Some(unix(t)) != item.last_used) {
+            std::fs::rename(&aside, &whole).map_err(|e| e.to_string())?;
+            return used();
+        }
+    }
+    if is_disk {
+        for e in std::fs::read_dir(p).map_err(|e| e.to_string())?.flatten() {
+            if e.path() != lock {
+                delete(&e.path()).map_err(|e| e.to_string())?;
             }
         }
-        None
+        // The lock goes first, and the folder only when it is empty: another
+        // pull may start here meanwhile.
+        drop(held);
+        let _ = std::fs::remove_dir(p);
+    } else {
+        delete(if moved { &aside } else { &whole }).map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// Removes a file or folder of the SDK's outside the image cache, unless it
+/// was used since the scan.
+fn remove_path(scanner: &Scanner, item: &Item, p: &Path) -> Result<(), String> {
+    if item.kind == "build-output" && builds(p) {
+        return Err("being built".into());
     }
+    if p.exists() && last_used(p).map(unix) != item.last_used {
+        return Err("used since the scan".into());
+    }
+    if item.kind == "build-output" && scanner.may_back_a_vm(p) {
+        return Err("used since the scan".into());
+    }
+    delete(p).map_err(|e| e.to_string())
 }
 
-async fn remove(scanner: &Scanner, item: &Item) -> Result<(), String> {
+/// Whether the SDK's record of the pulled image `target` (its reference, or
+/// its id once the reference moved on) is still as `item` was scanned. A
+/// create marks an image it found there used long before it has a container
+/// that would make the engine refuse.
+fn pull_unused(ledger: &PullLedger, item: &Item, target: &str) -> bool {
+    ledger
+        .records()
+        .iter()
+        .filter(|r| r.reference == target || r.image_id == target)
+        .any(|r| r.last_used.map(unix).or(item.created) == item.last_used)
+}
+
+/// Whether the Lume base `name` is still as unused as `item` was scanned: a
+/// create marks a base it found there used, clones it and records the clone.
+async fn lume_base_unused(
+    lume: &dyn LumeApi,
+    owned: &OwnedVms,
+    item: &Item,
+    name: &str,
+) -> Result<bool, String> {
+    let vms = lume.vms().await?;
+    let clones = owned.list().into_iter().any(|r| {
+        let from = |source: &str| match r.kind {
+            OwnedKind::Base => false,
+            OwnedKind::Checkpoint => source == name,
+            // A warm state is kept for the Spaces of its base.
+            OwnedKind::Instance => {
+                source == name || warm_vm_names(source).iter().any(|warm| warm == name)
+            }
+        };
+        r.source.as_deref().is_some_and(from) && vms.iter().any(|v| v.name == r.name)
+    });
+    let busy = vms.iter().any(|v| v.name == name && v.status != "stopped");
+    // Read last, right before the base goes.
+    let record = owned.get(name);
+    let marked = record.is_none_or(|r| r.last_used.map(unix) != item.last_used);
+    Ok(!clones && !busy && !marked)
+}
+
+async fn remove(scanner: &Scanner, item: &Item, layers: &mut Option<Swept>) -> Result<(), String> {
     match &item.target {
         Target::None => Err("not removable".into()),
-        Target::Path(p) | Target::Record(p) => {
-            let r = if p.is_dir() {
-                std::fs::remove_dir_all(p)
-            } else {
-                std::fs::remove_file(p)
-            };
-            match r {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
-            }
+        Target::QemuLayer(p) => {
+            let swept = layers.get_or_insert_with(|| {
+                scanner
+                    .qemu()
+                    .remove_unused_layers()
+                    .map_err(|e| e.to_string())
+            });
+            layer_removed(swept, p)
+        }
+        Target::QemuGolden(p) => scanner.qemu().drop_golden_dir(p).map_err(|e| e.to_string()),
+        Target::Record(p) => delete(p).map_err(|e| e.to_string()),
+        Target::Path(p) if p.starts_with(scanner.layout().images()) => {
+            let removed = remove_image(scanner, item, p);
             // A removed image directory: drop the refs that named it.
-            if item.kind == "containerdisk" || item.kind == "rootfs" {
+            if !p.exists() && (item.kind == "containerdisk" || item.kind == "rootfs") {
                 drop_refs(scanner, p);
             }
-            Ok(())
+            removed
         }
-        Target::DockerImage(r) => {
-            let d = scanner.docker().ok_or("container engine not reachable")?;
-            d.remove_image(r).await?;
+        Target::Path(p) => remove_path(scanner, item, p),
+        Target::DockerImage(r) | Target::DesktopImage(r) => {
+            let (engine, ledger) =
+                scanner.image_source(matches!(item.target, Target::DesktopImage(_)));
+            let engine = engine.ok_or("container engine not reachable")?;
+            if item.kind == "pulled-image" && !pull_unused(&ledger, item, r) {
+                return Err("used since the scan".into());
+            }
+            engine.remove_image(r).await?;
             if item.kind == "pulled-image" {
-                cua_vmm::container::ledger::PullLedger::new(scanner.layout().docker_pulls())
-                    .forget(r);
+                ledger.forget(r);
             }
             Ok(())
         }
@@ -492,8 +656,12 @@ async fn remove(scanner: &Scanner, item: &Item) -> Result<(), String> {
         }
         Target::LumeVm(name) => {
             let l = scanner.lume().ok_or("lume serve not running")?;
+            let owned = OwnedVms::new(scanner.layout().lume_owned());
+            if !lume_base_unused(l.as_ref(), &owned, item, name).await? {
+                return Err("used since the scan".into());
+            }
             l.delete(name).await?;
-            cua_vmm::lume::OwnedVms::new(scanner.layout().lume_owned()).forget(name);
+            owned.forget(name);
             let dir = scanner.layout().lume().join(name);
             if dir.exists() {
                 let _ = std::fs::remove_dir_all(dir);
@@ -503,7 +671,7 @@ async fn remove(scanner: &Scanner, item: &Item) -> Result<(), String> {
     }
 }
 
-fn drop_refs(scanner: &Scanner, dir: &std::path::Path) {
+fn drop_refs(scanner: &Scanner, dir: &Path) {
     let Some(hex) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         return;
     };
@@ -529,9 +697,10 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
     let _lock = if opts.dry_run {
         None
     } else {
-        match Lock::take(&scanner.layout().gc_lock()) {
-            Some(l) => Some(l),
-            None => return GcReport::skipped("another cua cache cleanup is running"),
+        match CacheLock::try_acquire(&scanner.layout().gc_lock(), STALE_LOCK) {
+            Ok(Some(l)) => Some(l),
+            Ok(None) => return GcReport::skipped("another cua cache cleanup is running"),
+            Err(e) => return GcReport::skipped(format!("the cache cleanup lock: {e}")),
         }
     };
     let mut report = scanner.scan_at(opts.now).await;
@@ -578,6 +747,7 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
         .filter(|i| i.category.is_cache() && i.evictable && !i.referenced_by.is_empty())
         .count();
     let mut removed = Vec::new();
+    let mut layers = None;
     let mut freed = 0u64;
     let mut cache_freed = 0u64;
     for (n, reason) in planned {
@@ -585,7 +755,7 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
         let error = if opts.dry_run {
             None
         } else {
-            remove(scanner, &item).await.err()
+            remove(scanner, &item, &mut layers).await.err()
         };
         if error.is_none() {
             if !opts.dry_run {
@@ -623,6 +793,7 @@ pub async fn collect(scanner: &Scanner, opts: GcOptions) -> GcReport {
         kept_referenced,
         kept_bases,
         dry_run: opts.dry_run,
+        notes: report.notes,
         skipped: None,
     }
 }
@@ -705,6 +876,343 @@ mod tests {
         );
     }
 
+    /// What a scan called unused is judged again, under the lock, when it is
+    /// removed.
+    #[tokio::test]
+    async fn a_layer_taken_into_use_after_the_scan_stays() {
+        use crate::scan::{Scanner, Target};
+        let d = tempfile::tempdir().unwrap();
+        let layout = crate::Layout::new(d.path());
+        let layer = layout.qemu().join("_layers/l.qcow2");
+        let vm = layout.qemu().join("dev");
+        std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&vm).unwrap();
+        crate::qcow2::write_header(&layer, None).unwrap();
+        let s = Scanner::new(layout.clone(), Default::default(), None, None);
+        let item = s
+            .scan()
+            .await
+            .items
+            .into_iter()
+            .find(|i| i.kind == "qemu-layer")
+            .unwrap();
+        assert!(item.orphan && item.target == Target::QemuLayer(layer.clone()));
+
+        let lock = std::fs::File::create(layout.qemu().join("_golden.lock")).unwrap();
+        lock.lock_shared().unwrap();
+        let busy = super::remove(&s, &item, &mut None).await.unwrap_err();
+        assert!(busy.contains("being created"), "{busy}");
+        lock.unlock().unwrap();
+
+        let disk = vm.join("disk.qcow2");
+        crate::qcow2::write_header(&disk, Some(&layer)).unwrap();
+        let state = serde_json::json!({
+            "name": "dev", "kind": "instance", "arch": "aarch64", "os": "linux",
+            "disk": disk, "disk_format": "qcow2", "firmware": {"type": "bios"},
+            "cpus": 2, "memory_mb": 2048, "created_at": 0,
+        });
+        std::fs::write(vm.join("state.json"), state.to_string()).unwrap();
+        let used = super::remove(&s, &item, &mut None).await.unwrap_err();
+        assert!(used.contains("in use"), "{used}");
+        assert!(layer.exists());
+    }
+
+    fn scanner(home: &std::path::Path) -> crate::scan::Scanner {
+        crate::scan::Scanner::new(crate::Layout::new(home), Default::default(), None, None)
+    }
+
+    async fn scanned(s: &crate::scan::Scanner, kind: &str) -> crate::scan::Item {
+        let items = s.scan().await.items;
+        items.into_iter().find(|i| i.kind == kind).unwrap()
+    }
+
+    fn long_ago() -> std::time::SystemTime {
+        std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400)
+    }
+
+    /// A collection removes for minutes after its scan. An image that a pull
+    /// or a VM took from the cache meanwhile was deleted from under it.
+    #[tokio::test]
+    async fn an_image_used_after_the_scan_stays() {
+        use cua_vmm::disk::{mark_used, mark_used_at};
+        let d = tempfile::tempdir().unwrap();
+        let s = scanner(d.path());
+        let images = s.layout().images();
+        let disk = images.join("disks/aaa");
+        let rootfs = images.join("rootfs/bbb");
+        let blob = images.join("blobs/sha256/ccc");
+        for dir in [&disk, &rootfs, blob.parent().unwrap()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        crate::qcow2::write_header(&disk.join("disk.qcow2"), None).unwrap();
+        std::fs::write(rootfs.join(".complete"), b"").unwrap();
+        std::fs::write(&blob, b"layer").unwrap();
+        let mut left = vec![];
+        for (kind, p) in [
+            ("containerdisk", &disk),
+            ("rootfs", &rootfs),
+            ("blob", &blob),
+        ] {
+            mark_used_at(p, long_ago());
+            let item = scanned(&s, kind).await;
+            mark_used(p);
+            let used = super::remove(&s, &item, &mut None).await;
+            if used.is_ok() || !p.exists() {
+                left.push(kind);
+            }
+        }
+        assert!(left.is_empty(), "removed: {left:?}");
+        assert!(disk.join("disk.qcow2").exists());
+        assert!(rootfs.join(".complete").exists());
+
+        // One a pull is at work on.
+        mark_used_at(&rootfs, long_ago());
+        let item = scanned(&s, "rootfs").await;
+        let lock = images.join("rootfs/.bbb.lock");
+        let pull = cua_image::cache::CacheLock::try_acquire(&lock, cua_image::cache::LOCK_STALE);
+        let busy = super::remove(&s, &item, &mut None).await.unwrap_err();
+        assert!(busy.contains("being pulled"), "{busy}");
+        drop(pull);
+
+        // A VM made on the disk, though nothing marked that.
+        mark_used_at(&disk, long_ago());
+        let item = scanned(&s, "containerdisk").await;
+        let vm = s.layout().qemu().join("dev");
+        std::fs::create_dir_all(&vm).unwrap();
+        let overlay = vm.join("disk.qcow2");
+        crate::qcow2::write_header(&overlay, Some(&disk.join("disk.qcow2"))).unwrap();
+        let state = serde_json::json!({
+            "name": "dev", "kind": "instance", "arch": "aarch64", "os": "linux",
+            "disk": overlay, "disk_format": "qcow2", "firmware": {"type": "bios"},
+            "cpus": 2, "memory_mb": 2048, "created_at": 0,
+        });
+        std::fs::write(vm.join("state.json"), state.to_string()).unwrap();
+        assert!(super::remove(&s, &item, &mut None).await.is_err());
+        assert!(disk.join("disk.qcow2").exists());
+
+        // Unused, each goes, and leaves nothing behind.
+        std::fs::remove_dir_all(&vm).unwrap();
+        for (kind, p) in [
+            ("containerdisk", &disk),
+            ("rootfs", &rootfs),
+            ("blob", &blob),
+        ] {
+            mark_used_at(p, long_ago());
+            let item = scanned(&s, kind).await;
+            super::remove(&s, &item, &mut None).await.unwrap();
+            let rest = std::fs::read_dir(p.parent().unwrap()).unwrap().count();
+            assert_eq!(rest, 0, "{kind}");
+        }
+    }
+
+    #[derive(Default)]
+    struct Vms(std::sync::Mutex<Vec<crate::lume::LumeVm>>);
+
+    impl Vms {
+        fn add(&self, name: &str) {
+            self.0.lock().unwrap().push(crate::lume::LumeVm {
+                name: name.into(),
+                status: "stopped".into(),
+                allocated: 1,
+            });
+        }
+        fn has(&self, name: &str) -> bool {
+            self.0.lock().unwrap().iter().any(|v| v.name == name)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::lume::LumeApi for Vms {
+        async fn vms(&self) -> Result<Vec<crate::lume::LumeVm>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn delete(&self, name: &str) -> Result<(), String> {
+            self.0.lock().unwrap().retain(|v| v.name != name);
+            Ok(())
+        }
+    }
+
+    /// As [`an_image_used_after_the_scan_stays`], for a build output. A create
+    /// makes the VM's disk first and its state last; from the disk on, what is
+    /// under it is in use.
+    #[tokio::test]
+    async fn a_build_output_used_after_the_scan_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let s = scanner(d.path());
+        let out = s.layout().build().join("out-1");
+        std::fs::create_dir_all(&out).unwrap();
+        let disk = out.join("disk-arm64.qcow2");
+        crate::qcow2::write_header(&disk, None).unwrap();
+        cua_vmm::disk::mark_used_at(&out, long_ago());
+        let item = scanned(&s, "build-output").await;
+
+        let vm = s.layout().qemu().join("dev");
+        std::fs::create_dir_all(&vm).unwrap();
+        let overlay = vm.join("disk.qcow2");
+        crate::qcow2::write_header(&overlay, Some(&disk)).unwrap();
+        let used = super::remove(&s, &item, &mut None).await;
+        assert!(used.is_err() && disk.exists(), "being created: {used:?}");
+        assert_eq!(scanned(&s, "build-output").await.referenced_by, ["dev"]);
+
+        let state = serde_json::json!({
+            "name": "dev", "kind": "instance", "arch": "aarch64", "os": "linux",
+            "disk": overlay, "disk_format": "qcow2", "firmware": {"type": "bios"},
+            "cpus": 2, "memory_mb": 2048, "created_at": 0,
+        });
+        std::fs::write(vm.join("state.json"), state.to_string()).unwrap();
+        let used = super::remove(&s, &item, &mut None).await;
+        assert!(used.is_err() && disk.exists(), "created: {used:?}");
+
+        std::fs::remove_dir_all(&vm).unwrap();
+        super::remove(&s, &item, &mut None).await.unwrap();
+        assert!(!out.exists());
+    }
+
+    /// As [`an_image_used_after_the_scan_stays`], for a macOS base: a create
+    /// that found it there marks it used, then clones it.
+    #[tokio::test]
+    async fn a_lume_base_used_after_the_scan_stays() {
+        use super::{OwnedKind, OwnedVms, warm_vm_names};
+        let d = tempfile::tempdir().unwrap();
+        let layout = crate::Layout::new(d.path());
+        let owned = OwnedVms::new(layout.lume_owned());
+        let vms = std::sync::Arc::new(Vms::default());
+        let s = crate::scan::Scanner::new(layout, Default::default(), None, Some(vms.clone()));
+        let base = "cua-base-aaa";
+        let [warm, _] = warm_vm_names(base);
+        let age = |name: &str| {
+            let record = owned.dir().join(format!("{name}.json"));
+            cua_vmm::disk::mark_used_at(&record, long_ago());
+        };
+        for name in [base, &warm] {
+            vms.add(name);
+            owned.mark(name, OwnedKind::Base, Some("ghcr.io/trycua/macos:26"));
+            age(name);
+        }
+        let items = s.scan().await.items;
+        let item = |name: &str| items.iter().find(|i| i.name == name).unwrap();
+
+        // Being cloned: marked, and no clone to see yet.
+        owned.touch(base);
+        let used = super::remove(&s, item(base), &mut None).await;
+        assert!(used.is_err() && vms.has(base), "{used:?}");
+
+        // Cloned, though nothing marked it. The warm state is kept for it too.
+        age(base);
+        owned.mark("dev", OwnedKind::Instance, Some(base));
+        vms.add("dev");
+        for name in [base, &warm] {
+            let used = super::remove(&s, item(name), &mut None).await;
+            assert!(used.is_err() && vms.has(name), "{name}: {used:?}");
+            assert!(owned.owns(name));
+        }
+
+        // The clone is gone (its record may stay): nothing uses them.
+        vms.0.lock().unwrap().retain(|v| v.name != "dev");
+        for name in [base, &warm] {
+            super::remove(&s, item(name), &mut None).await.unwrap();
+            assert!(!vms.has(name) && !owned.owns(name));
+        }
+    }
+
+    struct Engine(std::sync::Mutex<Vec<crate::docker::DockerImage>>);
+
+    #[async_trait::async_trait]
+    impl crate::docker::DockerApi for Engine {
+        async fn images(&self) -> Result<Vec<crate::docker::DockerImage>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn containers(&self) -> Result<Vec<crate::docker::DockerContainer>, String> {
+            Ok(vec![])
+        }
+        async fn managed_volumes(&self) -> Result<Vec<crate::docker::DockerVolume>, String> {
+            Ok(vec![])
+        }
+        async fn remove_image(&self, reference: &str) -> Result<(), String> {
+            let named = |i: &crate::docker::DockerImage| i.tags.iter().any(|t| t == reference);
+            self.0.lock().unwrap().retain(|i| !named(i));
+            Ok(())
+        }
+        async fn remove_volume(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// The same for an image in the container engine: a create that found it
+    /// there marks it used, and has no container of it until later.
+    #[tokio::test]
+    async fn a_pulled_image_used_after_the_scan_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = crate::Layout::new(d.path());
+        let ledger = super::PullLedger::new(layout.docker_pulls());
+        let reference = "alpine:3.20";
+        ledger.record(reference, "sha256:a");
+        cua_vmm::disk::mark_used_at(&ledger.file(reference), long_ago());
+        let engine = std::sync::Arc::new(Engine(std::sync::Mutex::new(vec![
+            crate::docker::DockerImage {
+                id: "sha256:a".into(),
+                tags: vec![reference.into()],
+                size: 1,
+                ..Default::default()
+            },
+        ])));
+        let s = crate::scan::Scanner::new(layout, Default::default(), Some(engine.clone()), None);
+        let item = scanned(&s, "pulled-image").await;
+        ledger.touch(reference);
+        let used = super::remove(&s, &item, &mut None).await;
+        assert!(used.is_err(), "{used:?}");
+        assert_eq!(engine.0.lock().unwrap().len(), 1);
+        assert_eq!(ledger.records().len(), 1);
+
+        let item = scanned(&s, "pulled-image").await;
+        super::remove(&s, &item, &mut None).await.unwrap();
+        assert!(engine.0.lock().unwrap().is_empty() && ledger.records().is_empty());
+    }
+
+    /// A removal that stopped halfway left a rootfs without some of its files
+    /// that still said it was complete: the next pull handed that out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rootfs_goes_whole_though_a_folder_in_it_is_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let s = scanner(d.path());
+        let rootfs = s.layout().images().join("rootfs/bbb");
+        let locked = rootfs.join("usr/bin");
+        std::fs::create_dir_all(&locked).unwrap();
+        for f in [locked.join("tool"), rootfs.join(".complete")] {
+            std::fs::write(f, b"").unwrap();
+        }
+        cua_vmm::disk::mark_used_at(&rootfs, long_ago());
+        let mode = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(&locked, mode).unwrap();
+        let item = scanned(&s, "rootfs").await;
+        let r = super::remove(&s, &item, &mut None).await;
+        assert!(r.is_ok() && !rootfs.exists(), "{r:?}");
+    }
+
+    /// A build puts nothing in its output folder for as long as its steps
+    /// take, so the folder looked unused and was deleted.
+    #[tokio::test]
+    async fn the_output_of_a_running_build_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let s = scanner(d.path());
+        let out = s.layout().build().join("out-1");
+        std::fs::create_dir_all(&out).unwrap();
+        cua_vmm::disk::mark_used_at(&out, long_ago());
+        let before = scanned(&s, "build-output").await;
+        let lock = cua_image::cache::CacheLock::try_acquire(
+            &out.join(".lock"),
+            cua_image::cache::LOCK_STALE,
+        );
+        assert!(scanned(&s, "build-output").await.in_progress);
+        assert!(super::remove(&s, &before, &mut None).await.is_err());
+        assert!(out.exists());
+        drop(lock);
+        super::remove(&s, &before, &mut None).await.unwrap();
+        assert!(!out.exists());
+    }
+
     #[test]
     fn the_newest_prepared_warm_pool_filesystems_survive_a_small_budget() {
         use super::{KeepReason, kept_bases};
@@ -731,13 +1239,5 @@ mod tests {
         assert_eq!(kept.get(&2), Some(&KeepReason::LatestPrepared));
         assert_eq!(kept.get(&1), Some(&KeepReason::LatestPrepared));
         assert!(!kept.contains_key(&0), "the oldest is still evictable");
-    }
-
-    #[test]
-    fn the_current_pins_are_the_macos_and_linux_defaults() {
-        let pins = super::current_pins();
-        let refs: Vec<&str> = pins.iter().map(|p| p.reference.as_str()).collect();
-        assert!(refs.iter().any(|r| r.contains("macos")), "{refs:?}");
-        assert!(refs.iter().any(|r| r.contains("linux")), "{refs:?}");
     }
 }

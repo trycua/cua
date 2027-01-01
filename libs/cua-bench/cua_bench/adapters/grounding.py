@@ -17,11 +17,10 @@ from typing import Any, Iterable, Optional, Sequence
 
 from .base import BenchAdapter
 
-POINT_TYPES = ("click", "double_click", "right_click", "middle_click")
-
 
 def clicks(session: Any) -> list[tuple[float, float]]:
-    return [(a["x"], a["y"]) for a in getattr(session, "actions", []) if a.get("type") in POINT_TYPES]
+    """The session's recorded clicks; none for a session that records no points."""
+    return getattr(session, "points", [])
 
 
 def in_xyxy(point: tuple, box: Sequence[float]) -> bool:

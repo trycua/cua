@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cua_image::cache::{CacheLock, LOCK_STALE};
+use cua_vmm::container::ledger::{PullLedger, PullRecord};
 use cua_vmm::disk::{self, CacheConfig, Space};
 use serde::Serialize;
 
@@ -105,8 +107,16 @@ pub enum Target {
     None,
     /// A file or directory.
     Path(PathBuf),
+    /// A frozen QEMU layer: removed by `cua-vmm`'s own layer collection
+    /// only, which judges it again under the lock disks are made under.
+    QemuLayer(PathBuf),
+    /// A golden QEMU snapshot: removed by `cua-vmm`, under the same lock,
+    /// unless something uses it.
+    QemuGolden(PathBuf),
     /// An engine image by reference or id (never forced).
     DockerImage(String),
+    /// A cached image left in Docker Desktop after switching to the VM.
+    DesktopImage(String),
     /// An engine volume.
     DockerVolume(String),
     /// A Lume VM the SDK created.
@@ -212,10 +222,79 @@ impl Report {
     }
 }
 
-fn unix(t: SystemTime) -> u64 {
+pub(crate) fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Whether `path`, in the image cache, is a lock file. It is empty or nearly,
+/// and stays: removed while one pull holds it and another waits, a third would
+/// make it again and work on the same files as one of them.
+fn is_lock(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x == "lock")
+}
+
+/// Whether `dir` is a QEMU state root with a VM that runs, or may (the Windows
+/// install has one of its own under `build/`, for up to hours).
+fn runs_a_vm(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|e| match std::fs::read(e.path().join("state.json")) {
+            Ok(raw) => serde_json::from_slice::<cua_vmm::qemu::QemuState>(&raw)
+                .map_or(true, |st| st.process(dir) != cua_vmm::process::Found::Gone),
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        })
+}
+
+/// Whether something is being built into `dir`, an entry of `build/`.
+pub(crate) fn builds(dir: &Path) -> bool {
+    dir.is_dir() && (CacheLock::held(&dir.join(".lock"), LOCK_STALE) || runs_a_vm(dir))
+}
+
+/// Whether two spellings name one image (`alpine:3.20` is
+/// `docker.io/library/alpine:3.20`): an engine need not list a tag the way it
+/// was pulled.
+fn same_image(a: &str, b: &str) -> bool {
+    let name = |r: &str| cua_image::rootfs::image_name(r).ok();
+    a == b || name(a).is_some_and(|a| Some(a) == name(b))
+}
+
+/// What the QEMU entries use.
+#[derive(Default)]
+struct QemuUse {
+    /// Every file some entry's disk chain uses, with the entries' names.
+    files: HashMap<PathBuf, Vec<String>>,
+    /// Entries that could not be read: what they use is unknown, so nothing
+    /// a VM's disk can sit on may be called unused.
+    unread: Vec<String>,
+}
+
+impl QemuUse {
+    /// Records that entry `name` uses the files of `chain`.
+    fn add(&mut self, chain: Vec<PathBuf>, name: &str) {
+        for f in chain {
+            let f = std::fs::canonicalize(&f).unwrap_or(f);
+            self.files.entry(f).or_default().push(name.to_string());
+        }
+    }
+
+    /// The entries that use a file in `dir`.
+    fn by(&self, dir: &Path) -> Vec<String> {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut by: BTreeSet<String> = BTreeSet::new();
+        for (f, names) in &self.files {
+            if f.starts_with(&canon) || f.starts_with(dir) {
+                by.extend(names.iter().cloned());
+            }
+        }
+        by.into_iter().collect()
+    }
 }
 
 /// Collects a [`Report`].
@@ -223,6 +302,8 @@ pub struct Scanner {
     layout: Layout,
     config: CacheConfig,
     docker: Option<Arc<dyn DockerApi>>,
+    ledger: PullLedger,
+    desktop: Option<Arc<dyn DockerApi>>,
     lume: Option<Arc<dyn LumeApi>>,
     docker_note: Option<String>,
     lume_note: Option<String>,
@@ -240,12 +321,33 @@ impl Scanner {
         lume: Option<Arc<dyn LumeApi>>,
     ) -> Self {
         Self {
+            ledger: PullLedger::new(layout.docker_pulls()),
             layout,
             config,
             docker,
+            desktop: None,
             lume,
             docker_note: None,
             lume_note: None,
+        }
+    }
+
+    /// The primary engine is the built-in VM. Desktop may be offline,
+    /// in which case its pull records must survive until it returns.
+    pub fn with_builtin_runtime(mut self, desktop: Option<Arc<dyn DockerApi>>) -> Self {
+        self.ledger = PullLedger::new(self.layout.docker_pulls()).builtin();
+        self.desktop = desktop;
+        self
+    }
+
+    pub(crate) fn image_source(&self, desktop: bool) -> (Option<&dyn DockerApi>, PullLedger) {
+        if desktop {
+            (
+                self.desktop.as_deref(),
+                PullLedger::new(self.layout.docker_pulls()).desktop(),
+            )
+        } else {
+            (self.docker.as_deref(), self.ledger.clone())
         }
     }
 
@@ -253,12 +355,26 @@ impl Scanner {
     /// already answer (neither is started).
     pub async fn system(layout: Layout) -> Self {
         let config = CacheConfig::load();
-        let docker = docker::connect().await;
+        let runtime = docker::connect_runtime().await;
+        let builtin = cfg!(target_os = "macos")
+            && runtime
+                .as_ref()
+                .map_or_else(cua_vmm::managed::in_use, |rt| {
+                    cua_vmm::managed::is_endpoint(&rt.endpoint().uri)
+                });
+        let docker = runtime
+            .as_ref()
+            .map(|rt| Arc::new(docker::Engine(rt.docker().clone())) as Arc<dyn DockerApi>);
         let lume = crate::lume::connect().await;
         let mut s = Self::new(layout, config, docker, lume);
+        if builtin {
+            s = s.with_builtin_runtime(docker::desktop().await);
+        } else if let Some(rt) = runtime {
+            s.ledger = s.ledger.for_endpoint(&rt.endpoint().uri);
+        }
         if s.docker.is_none() {
             s.docker_note = Some(
-                "container engine not reachable: SDK container images and containers are not counted"
+                "active container engine not reachable: its images and containers are not counted"
                     .into(),
             );
         }
@@ -298,15 +414,24 @@ impl Scanner {
             .chain(self.lume_note.iter())
             .cloned()
             .collect();
-        let refs = self.scan_qemu(&mut items);
-        self.scan_images(&refs, now, &mut items);
-        self.scan_builds(&mut items);
+        let used = self.scan_qemu(&mut items);
+        if !used.unread.is_empty() {
+            notes.push(format!(
+                "cached VM disks are kept: cannot tell which are in use: {}",
+                used.unread.join("; ")
+            ));
+        }
+        self.scan_layers(&used, &mut items, &mut notes);
+        self.scan_images(&used, now, &mut items);
+        self.scan_builds(&used, &mut items);
         self.scan_installables(now, &mut items);
         self.scan_icons(&mut items);
-        if let Some(d) = &self.docker
-            && let Err(e) = self.scan_docker(d.as_ref(), &mut items).await
-        {
-            notes.push(format!("container engine: {e}"));
+        for (desktop, label) in [(false, "container engine"), (true, "Docker Desktop")] {
+            if let Some(d) = self.image_source(desktop).0
+                && let Err(e) = self.scan_docker(d, desktop, &mut items).await
+            {
+                notes.push(format!("{label}: {e}"));
+            }
         }
         self.scan_lume(&mut items, &mut notes).await;
         self.scan_logs(&mut items);
@@ -340,7 +465,7 @@ impl Scanner {
         let mut notes = Vec::new();
         self.scan_qemu(&mut items);
         if let Some(d) = &self.docker {
-            let _ = self.scan_docker(d.as_ref(), &mut items).await;
+            let _ = self.scan_docker(d.as_ref(), false, &mut items).await;
         }
         self.scan_lume(&mut items, &mut notes).await;
         let mut out: HashMap<String, u64> = HashMap::new();
@@ -353,23 +478,49 @@ impl Scanner {
         out
     }
 
+    /// Whether a VM's disk may sit on a file in `dir`, as things are now.
+    pub(crate) fn may_back_a_vm(&self, dir: &Path) -> bool {
+        let used = self.scan_qemu(&mut Vec::new());
+        !used.unread.is_empty() || !used.by(dir).is_empty()
+    }
+
     /// Scans everything now.
     pub async fn scan(&self) -> Report {
         self.scan_at(SystemTime::now()).await
     }
 
-    /// QEMU entries; returns every file some entry's disk chain uses, with
-    /// the entry names using it.
-    fn scan_qemu(&self, items: &mut Vec<Item>) -> HashMap<PathBuf, Vec<String>> {
+    /// The QEMU runtime over this layout's state root.
+    pub(crate) fn qemu(&self) -> cua_vmm::qemu::QemuRuntime {
+        cua_vmm::qemu::QemuRuntime::new(cua_vmm::qemu::QemuConfig {
+            root: self.layout.qemu(),
+            ..Default::default()
+        })
+    }
+
+    /// QEMU entries and golden snapshots; returns what the entries use.
+    fn scan_qemu(&self, items: &mut Vec<Item>) -> QemuUse {
         use cua_vmm::qemu::{EntryKind, QemuState};
         let root = self.layout.qemu();
-        let mut used: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            return used;
+        let mut used = QemuUse::default();
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let rd = match std::fs::read_dir(&root) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if !gone(&e) {
+                    used.unread.push(format!("{}: {e}", root.display()));
+                }
+                return used;
+            }
         };
-        let mut layer_files = Vec::new();
         let mut goldens = Vec::new();
-        for e in rd.flatten() {
+        for e in rd {
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    used.unread.push(format!("{}: {e}", root.display()));
+                    continue;
+                }
+            };
             let name = e.file_name().to_string_lossy().to_string();
             let dir = e.path();
             if name == "_golden" {
@@ -382,22 +533,43 @@ impl Scanner {
                 continue;
             }
             if name == "_layers" {
-                if let Ok(l) = std::fs::read_dir(&dir) {
-                    layer_files.extend(l.flatten().map(|f| f.path()));
+                continue;
+            }
+            match std::fs::metadata(&dir) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => continue,
+                // Deleted meanwhile.
+                Err(e) if gone(&e) && std::fs::symlink_metadata(&dir).is_err() => continue,
+                // An entry moved to a volume that is not there now, say.
+                Err(e) => {
+                    used.unread.push(format!("{}: {e}", dir.display()));
+                    continue;
                 }
-                continue;
             }
-            let Ok(raw) = std::fs::read(dir.join("state.json")) else {
-                continue;
+            let file = dir.join("state.json");
+            let st = match std::fs::read(&file) {
+                // A create that did not finish, or no entry (`_run`). What
+                // the disk of one still at work sits on is in use already.
+                Err(e) if gone(&e) => {
+                    let chain = crate::qcow2::chain(&dir.join("disk.qcow2"), &root);
+                    used.add(chain.unwrap_or_default(), &name);
+                    continue;
+                }
+                Err(e) => Err(e.to_string()),
+                Ok(raw) => serde_json::from_slice::<QemuState>(&raw).map_err(|e| e.to_string()),
             };
-            let Ok(st) = serde_json::from_slice::<QemuState>(&raw) else {
-                continue;
+            let st = match st {
+                Ok(st) => st,
+                Err(e) => {
+                    used.unread.push(format!("{}: {e}", file.display()));
+                    continue;
+                }
             };
-            for f in crate::qcow2::chain(&st.disk) {
-                let f = std::fs::canonicalize(&f).unwrap_or(f);
-                used.entry(f).or_default().push(st.name.clone());
+            match crate::qcow2::chain(&st.disk, &root) {
+                Ok(chain) => used.add(chain, &st.name),
+                Err(e) => used.unread.push(format!("the disk of {}: {e}", st.name)),
             }
-            let running = st.pid.is_some_and(cua_vmm::host::pid_alive);
+            let running = st.process(&root).running();
             let (category, kind) = match st.kind {
                 EntryKind::Instance if name.starts_with("cua-build-") => {
                     (Category::Builds, "build-vm")
@@ -425,7 +597,7 @@ impl Scanner {
             if let Ok(files) = std::fs::read_dir(&g) {
                 for f in files.flatten() {
                     let canon = std::fs::canonicalize(f.path()).unwrap_or_else(|_| f.path());
-                    for n in used.get(&canon).into_iter().flatten() {
+                    for n in used.files.get(&canon).into_iter().flatten() {
                         if !by.contains(n) {
                             by.push(n.clone());
                         }
@@ -446,14 +618,30 @@ impl Scanner {
                 bytes: disk::allocated_size(&g),
                 last_used: disk::last_used(&g).map(unix),
                 referenced_by: by,
-                evictable: true,
-                target: Target::Path(g.clone()),
+                evictable: used.unread.is_empty(),
+                target: Target::QemuGolden(g.clone()),
                 ..Default::default()
             });
         }
-        for f in layer_files {
+        used
+    }
+
+    /// The frozen QEMU layers. `cua-vmm` says which are unused; when it
+    /// cannot tell, none is an orphan.
+    fn scan_layers(&self, used: &QemuUse, items: &mut Vec<Item>, notes: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(self.layout.qemu().join("_layers")) else {
+            return;
+        };
+        let files: Vec<PathBuf> = rd.flatten().map(|f| f.path()).collect();
+        if files.is_empty() {
+            return;
+        }
+        let unused = self.qemu().unused_layers().unwrap_or_else(|e| {
+            notes.push(format!("QEMU disk layers are kept: {e}"));
+            vec![]
+        });
+        for f in files {
             let canon = std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
-            let by = used.get(&canon).cloned().unwrap_or_default();
             items.push(Item {
                 category: Category::Checkpoints,
                 kind: "qemu-layer".into(),
@@ -464,21 +652,15 @@ impl Scanner {
                 location: f.display().to_string(),
                 bytes: disk::allocated_size(&f),
                 last_used: disk::last_used(&f).map(unix),
-                orphan: by.is_empty(),
-                referenced_by: by,
-                target: Target::Path(f.clone()),
+                orphan: unused.contains(&f),
+                referenced_by: used.files.get(&canon).cloned().unwrap_or_default(),
+                target: Target::QemuLayer(f),
                 ..Default::default()
             });
         }
-        used
     }
 
-    fn scan_images(
-        &self,
-        used: &HashMap<PathBuf, Vec<String>>,
-        now: SystemTime,
-        items: &mut Vec<Item>,
-    ) {
+    fn scan_images(&self, used: &QemuUse, now: SystemTime, items: &mut Vec<Item>) {
         let root = self.layout.images();
         let refs = cua_image::ImageCache::new(&root).refs();
         let names_for = |hex: &str| -> String {
@@ -493,16 +675,6 @@ impl Scanner {
                 n.join(", ")
             }
         };
-        let users_of = |dir: &Path| -> Vec<String> {
-            let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            let mut by: BTreeSet<String> = BTreeSet::new();
-            for (f, names) in used {
-                if f.starts_with(&canon) || f.starts_with(dir) {
-                    by.extend(names.iter().cloned());
-                }
-            }
-            by.into_iter().collect()
-        };
         for (sub, kind, done) in [
             ("disks", "containerdisk", "disk.qcow2"),
             ("rootfs", "rootfs", ".complete"),
@@ -513,10 +685,15 @@ impl Scanner {
             for e in rd.flatten() {
                 let dir = e.path();
                 let hex = e.file_name().to_string_lossy().to_string();
-                let in_progress = dir.join(".lock").exists() || !dir.join(done).exists();
-                let by = users_of(&dir);
+                if is_lock(&dir) {
+                    continue;
+                }
+                // Not the lock file of a pull that was killed.
+                let locked = CacheLock::held(&dir.join(".lock"), LOCK_STALE);
+                let in_progress = locked || !dir.join(done).exists();
+                let by = used.by(&dir);
                 let stale = in_progress
-                    && !dir.join(".lock").exists()
+                    && !locked
                     && disk::last_used(&dir)
                         .and_then(|t| now.duration_since(t).ok())
                         .is_some_and(|age| age > STALE_PARTIAL);
@@ -527,7 +704,8 @@ impl Scanner {
                     location: dir.display().to_string(),
                     bytes: disk::allocated_size(&dir),
                     last_used: disk::last_used(&dir).map(unix),
-                    evictable: true,
+                    // Only VMs' disks sit on a containerDisk.
+                    evictable: kind != "containerdisk" || used.unread.is_empty(),
                     // An abandoned extraction (no lock, never completed).
                     orphan: stale && by.is_empty(),
                     in_progress: in_progress && !stale,
@@ -540,6 +718,9 @@ impl Scanner {
         if let Ok(rd) = std::fs::read_dir(root.join("blobs").join("sha256")) {
             for e in rd.flatten() {
                 let p = e.path();
+                if is_lock(&p) {
+                    continue;
+                }
                 let partial = p.extension().is_some_and(|x| x == "partial");
                 let age = disk::last_used(&p).and_then(|t| now.duration_since(t).ok());
                 let stale = partial && age.is_some_and(|a| a > STALE_PARTIAL);
@@ -560,7 +741,9 @@ impl Scanner {
         }
     }
 
-    fn scan_builds(&self, items: &mut Vec<Item>) {
+    /// What builds left under `build/`. A VM made from a built disk is backed
+    /// by it where it is.
+    fn scan_builds(&self, used: &QemuUse, items: &mut Vec<Item>) {
         let Ok(rd) = std::fs::read_dir(self.layout.build()) else {
             return;
         };
@@ -578,7 +761,9 @@ impl Scanner {
                 location: p.display().to_string(),
                 bytes: disk::allocated_size(&p),
                 last_used: disk::last_used(&p).map(unix),
-                evictable: true,
+                referenced_by: used.by(&p),
+                evictable: used.unread.is_empty(),
+                in_progress: builds(&p),
                 target: Target::Path(p),
                 ..Default::default()
             });
@@ -647,10 +832,15 @@ impl Scanner {
         }
     }
 
-    async fn scan_docker(&self, d: &dyn DockerApi, items: &mut Vec<Item>) -> Result<(), String> {
+    async fn scan_docker(
+        &self,
+        d: &dyn DockerApi,
+        desktop: bool,
+        items: &mut Vec<Item>,
+    ) -> Result<(), String> {
         let containers = d.containers().await?;
         let images = d.images().await?;
-        let ledger = cua_vmm::container::ledger::PullLedger::new(self.layout.docker_pulls());
+        let (_, ledger) = self.image_source(desktop);
         let records = ledger.records();
         // Several cua homes can share one engine: objects labelled with
         // another home belong to that home's accounting and GC. Objects
@@ -668,8 +858,9 @@ impl Scanner {
                 .or_default()
                 .push(c.name.clone());
         }
-        // Containers the SDK created.
-        for c in &containers {
+        // Only inventory cache images on the previous engine. Its
+        // containers still protect images, including stopped containers.
+        for c in containers.iter().filter(|_| !desktop) {
             let ours = docker::is_managed(&c.labels)
                 || c.labels
                     .get(docker::LABEL_SANDBOX)
@@ -706,6 +897,18 @@ impl Scanner {
                 ..Default::default()
             });
         }
+        // The reference of a recorded pull names another image now (the user
+        // pulled or built it again): that one is not the SDK's to remove.
+        let moved = |r: &PullRecord| {
+            images
+                .iter()
+                .any(|i| i.id != r.image_id && i.tags.iter().any(|t| same_image(t, &r.reference)))
+        };
+        // Whether `r` still speaks for image `i`. One whose reference moved on
+        // is left over from the SDK's pull, unless the user gave it a name.
+        let recorded = |r: &PullRecord, i: &docker::DockerImage| {
+            r.image_id == i.id && (i.tags.is_empty() || !moved(r))
+        };
         // Images the SDK wrote (labelled or in its own repositories) or
         // pulled (ledger). Nothing else is listed or touched.
         for i in &images {
@@ -714,7 +917,7 @@ impl Scanner {
                 .tags
                 .iter()
                 .any(|t| t.starts_with(docker::MANAGED_REPO_PREFIX));
-            let record = records.iter().find(|r| r.image_id == i.id);
+            let record = records.iter().find(|r| recorded(r, i));
             if (docker::is_managed(&i.labels) || ours_repo) && !this_home(&i.labels) {
                 continue;
             }
@@ -737,11 +940,20 @@ impl Scanner {
                 continue;
             };
             let checkpoint = kind == "checkpoint";
+            if desktop && checkpoint {
+                continue;
+            }
+            let image_target = if desktop {
+                Target::DesktopImage
+            } else {
+                Target::DockerImage
+            };
             // Remove by the SDK's own reference: an image the user also
             // tagged keeps its other names.
             let target = match (&kind[..], record) {
-                ("pulled-image", Some(r)) => Target::DockerImage(r.reference.clone()),
-                _ => Target::DockerImage(
+                ("pulled-image", Some(r)) if moved(r) => image_target(i.id.clone()),
+                ("pulled-image", Some(r)) => image_target(r.reference.clone()),
+                _ => image_target(
                     i.tags
                         .iter()
                         .find(|t| t.starts_with(docker::MANAGED_REPO_PREFIX))
@@ -766,7 +978,11 @@ impl Scanner {
                     .cloned()
                     .or_else(|| record.map(|r| r.reference.clone()))
                     .unwrap_or_else(|| i.id.chars().take(19).collect()),
-                location: i.id.clone(),
+                location: if desktop {
+                    format!("Docker Desktop {}", i.id)
+                } else {
+                    i.id.clone()
+                },
                 bytes: i.size,
                 last_used,
                 created: Some(i.created),
@@ -776,9 +992,10 @@ impl Scanner {
                 ..Default::default()
             });
         }
-        // Ledger records whose image is gone (removed outside the SDK).
+        // Ledger records whose image is gone (removed outside the SDK), or is
+        // the user's now.
         for r in &records {
-            if !images.iter().any(|i| i.id == r.image_id) {
+            if !images.iter().any(|i| recorded(r, i)) {
                 items.push(Item {
                     category: Category::DockerImages,
                     kind: "stale-record".into(),
@@ -789,6 +1006,9 @@ impl Scanner {
                     ..Default::default()
                 });
             }
+        }
+        if desktop {
+            return Ok(());
         }
         let volumes = d.managed_volumes().await?;
         for v in volumes.into_iter().filter(|v| this_home(&v.labels)) {
@@ -922,10 +1142,9 @@ impl Scanner {
                 .unwrap_or_default()
         };
         let mut files: Vec<PathBuf> = files_in(&self.layout.logs());
-        // The Lume installer's /tmp logs, tracked when cua installed Lume.
+        // The Lume installer's daemon logs, tracked when cua installed Lume.
         if self.layout.lume().join("installed-by-cua").exists() {
-            for p in cua_vmm::lume::LUME_DAEMON_LOGS {
-                let p = PathBuf::from(p);
+            for p in cua_vmm::lume::lume_daemon_logs() {
                 files.extend(disk::logs::rotated(&p, 9));
                 if p.exists() {
                     files.push(p);

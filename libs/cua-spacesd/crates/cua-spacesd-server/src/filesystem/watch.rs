@@ -283,6 +283,7 @@ mod deep {
 ///
 /// `namespace` is the full extended-attribute prefix whose values are
 /// attached to each event as `FsEvent.metadata` (see [`super::xattr`]).
+/// Blocking.
 pub fn arm(
     path: &Path,
     recursive: bool,
@@ -290,6 +291,19 @@ pub fn arm(
     namespace: &str,
     sink: Arc<dyn Fn(WatchMessage) + Send + Sync>,
 ) -> notify::Result<ArmedWatch> {
+    #[cfg(test)]
+    {
+        super::offworker::testing::blocks();
+        super::offworker::testing::arming(path);
+    }
+    // The folder itself may be reached through a link. Watched where it is,
+    // since a watch that follows no links would find nothing at one.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            path.canonicalize().map_err(notify::Error::io)?
+        }
+        _ => path.to_path_buf(),
+    };
     let mode = if recursive {
         RecursiveMode::Recursive
     } else {
@@ -310,6 +324,7 @@ pub fn arm(
     };
     let make_handler = |native: bool| {
         let deliver = deliver.clone();
+        let (target, asked) = (target.clone(), path.to_path_buf());
         // The poller rescans the whole tree itself and reports every new
         // entry; only a native recursive watch on Linux needs the scan of new
         // directories.
@@ -318,7 +333,15 @@ pub fn arm(
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = native;
         let handler = move |result: notify::Result<notify::Event>| match result {
-            Ok(event) => {
+            Ok(mut event) => {
+                if target != asked {
+                    // Named as the caller named the folder.
+                    for p in &mut event.paths {
+                        if let Ok(rest) = p.strip_prefix(&target) {
+                            *p = asked.join(rest);
+                        }
+                    }
+                }
                 #[allow(unused_mut)]
                 let mut messages = map_event(event);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -336,9 +359,13 @@ pub fn arm(
         };
         handler
     };
+    // Never through a link inside the folder: it may lead out of what the
+    // caller may see, or to the whole disk.
+    let config = notify::Config::default().with_follow_symlinks(false);
     if !force_poll {
-        match notify::recommended_watcher(make_handler(true)).and_then(|mut watcher| {
-            watcher.watch(path, mode)?;
+        let native = notify::RecommendedWatcher::new(make_handler(true), config);
+        match native.and_then(|mut watcher| {
+            watcher.watch(&target, mode)?;
             Ok(watcher)
         }) {
             Ok(watcher) => {
@@ -352,11 +379,11 @@ pub fn arm(
             }
         }
     }
-    let config = notify::Config::default()
+    let config = config
         .with_poll_interval(POLL_INTERVAL)
         .with_compare_contents(false);
     let mut watcher = notify::PollWatcher::new(make_handler(false), config)?;
-    watcher.watch(path, mode)?;
+    watcher.watch(&target, mode)?;
     Ok(ArmedWatch {
         _watcher: Mutex::new(Box::new(watcher)),
         backend: Backend::Poll,
@@ -499,6 +526,72 @@ mod tests {
         exercise(true).await;
     }
 
+    /// A caller confined to a folder is only checked at the folder itself.
+    #[cfg(unix)]
+    async fn stays_inside(force_poll: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (shared, outside) = (base.join("shared"), base.join("outside"));
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, shared.join("link")).unwrap();
+        let watcher = BufferedWatcher::new(
+            &shared,
+            true,
+            force_poll,
+            super::super::xattr::DEFAULT_NAMESPACE,
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        std::fs::write(outside.join("secret.txt"), b"x").unwrap();
+        // Let whatever would be reported of it come first.
+        tokio::time::sleep(POLL_INTERVAL * 3).await;
+        std::fs::write(shared.join("mine.txt"), b"x").unwrap();
+        let seen = wait_for(&watcher, |e| e.path.ends_with("mine.txt")).await;
+        assert!(
+            !seen.iter().any(|e| e.path.contains("secret")),
+            "seen through a link: {seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_polling_watch_does_not_follow_links_out_of_its_folder() {
+        stays_inside(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_native_watch_does_not_follow_links_out_of_its_folder() {
+        stays_inside(false).await;
+    }
+
+    /// The watched folder itself may be reached through a link; its events
+    /// name the path that was asked for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_folder_is_watched_under_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("real/sub")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(base.join("real"), &link).unwrap();
+        for force_poll in [false, true] {
+            let watcher = BufferedWatcher::new(
+                &link,
+                true,
+                force_poll,
+                super::super::xattr::DEFAULT_NAMESPACE,
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let name = format!("sub/f-{force_poll}.txt");
+            std::fs::write(base.join("real").join(&name), b"x").unwrap();
+            let want = link.join(&name).display().to_string();
+            wait_for(&watcher, |e| e.path == want).await;
+        }
+    }
+
     fn kind_of(kind: EventKind) -> Vec<i32> {
         let event = notify::Event::new(kind).add_path(PathBuf::from("/x/f"));
         map_event(event)
@@ -570,41 +663,6 @@ mod tests {
                 (rel.trim_start_matches('/').to_owned(), e.r#type)
             })
             .collect()
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[tokio::test]
-    async fn native_touch_is_create_then_chmod_and_write_is_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let watcher =
-            BufferedWatcher::new(&root, false, false, super::super::xattr::DEFAULT_NAMESPACE)
-                .unwrap();
-        let file = root.join("t.txt");
-        std::fs::File::create(&file).unwrap();
-        // touch: utimensat(NULL times = now) on the existing file.
-        let c_path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
-        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), std::ptr::null(), 0) };
-        assert_eq!(rc, 0);
-        let seen = collect(&watcher, Duration::from_millis(500)).await;
-        let create = FsEventType::Create as i32;
-        let chmod = FsEventType::Chmod as i32;
-        assert!(seen.contains(&("t.txt".into(), create)), "{seen:?}");
-        assert!(seen.contains(&("t.txt".into(), chmod)), "{seen:?}");
-        assert!(
-            !seen.iter().any(|(_, k)| *k == FsEventType::Write as i32),
-            "an attribute change is not a write: {seen:?}"
-        );
-        std::fs::write(&file, b"data").unwrap();
-        let seen = collect(&watcher, Duration::from_millis(500)).await;
-        assert!(
-            seen.contains(&("t.txt".into(), FsEventType::Write as i32)),
-            "{seen:?}"
-        );
-        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-        let seen = collect(&watcher, Duration::from_millis(500)).await;
-        assert_eq!(seen, vec![("t.txt".into(), chmod)]);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

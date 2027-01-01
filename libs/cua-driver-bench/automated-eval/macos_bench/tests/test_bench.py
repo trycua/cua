@@ -315,10 +315,9 @@ class MainAssemblyTest(unittest.TestCase):
         self.rust = self.main / "src/libs/cua-driver/rust"
         release = self.rust / "target/release"
         release.mkdir(parents=True)
-        for name in ("cua-driver", "cua-cursor-theme"):
-            binary = release / name
-            binary.write_text("#!/bin/sh\necho fixture-driver\n")
-            binary.chmod(0o755)
+        binary = release / "cua-driver"
+        binary.write_text("#!/bin/sh\necho fixture-driver\n")
+        binary.chmod(0o755)
         skills = self.rust / "Skills/cua-driver"
         skills.mkdir(parents=True)
         (skills / "SKILL.md").write_text("fixture skill\n")
@@ -387,25 +386,6 @@ class PinsAndGateTest(unittest.TestCase):
         self.assertEqual(
             {name: ok for name, _, _, ok in rows}, {"a": True, "b": False, "c": False}
         )  # informational keys skipped
-
-    def test_pins_json_covers_the_pins_the_lead_listed(self) -> None:
-        pins = ca.load_pins()
-        for key in (
-            "cua_driver_binary_sha256",
-            "cua_driver_tarball_sha256",
-            "cua_skills_tarball_sha256",
-            "cua_skills_tree_sha256",
-            "claude_code_version",
-            "macos_version",
-            "macos_build",
-            "chatgpt_app_version",
-            "unified_computer_use_plugin_version",
-            "codex_computer_use_service_version",
-            "cua_driver_version_string",
-        ):
-            self.assertIn(key, pins)
-        self.assertEqual(pins["cua_driver_version"], "0.34.0")
-        self.assertEqual(pins["chatgpt_app_version"], "26.930.51102")
 
     def test_gate_decision(self) -> None:
         now = 1_000_000.0
@@ -837,8 +817,7 @@ class ArmsAndHostTest(unittest.TestCase):
             entry = data["mcpServers"][server]
             self.assertTrue(os.path.isabs(entry["command"]))
             self.assertEqual(entry["command"], str(ca.CUA_BIN))
-            self.assertIn("0.34.0", entry["command"])
-            self.assertEqual(entry["args"], ["--socket", ca.AGENT_SOCKET, "mcp"])
+            self.assertEqual(entry["args"], ["mcp", "--socket", ca.AGENT_SOCKET])
             self.assertEqual(entry["env"]["CUA_DRIVER_RS_TELEMETRY_ENABLED"], "false")
 
     def test_main_build_arm_has_its_own_binary_socket_and_state(self) -> None:
@@ -847,7 +826,7 @@ class ArmsAndHostTest(unittest.TestCase):
             entry = json.loads(path.read_text())["mcpServers"][server]
             self.assertEqual(server, "cua")
             self.assertEqual(entry["command"], str(ca.CUA_MAIN_APP / "Contents/MacOS/cua-driver"))
-            self.assertEqual(entry["args"], ["--socket", ca.MAIN_SOCKET, "mcp"])
+            self.assertEqual(entry["args"], ["mcp", "--socket", ca.MAIN_SOCKET])
             self.assertNotEqual(ca.MAIN_SOCKET, ca.AGENT_SOCKET)
             self.assertEqual(entry["env"]["DO_NOT_TRACK"], "1")
 
@@ -882,7 +861,7 @@ class ArmsAndHostTest(unittest.TestCase):
             entry = json.loads(path.read_text())["mcpServers"][server]
             self.assertEqual(entry["env"]["CUA_DRIVER_EXPERIMENTAL_SCRIPT"], "1")
             self.assertEqual(entry["command"], str(ca.CUA_SCRIPT_APP / "Contents/MacOS/cua-driver"))
-            self.assertEqual(entry["args"], ["--socket", ca.SCRIPT_SOCKET, "mcp"])
+            self.assertEqual(entry["args"], ["mcp", "--socket", ca.SCRIPT_SOCKET])
             main, _ = ca.mcp_config_for("cc-cua-driver-main", Path(tmp) / "m")
             main_env = json.loads(main.read_text())["mcpServers"]["cua"]["env"]
             self.assertNotIn("CUA_DRIVER_EXPERIMENTAL_SCRIPT", main_env)

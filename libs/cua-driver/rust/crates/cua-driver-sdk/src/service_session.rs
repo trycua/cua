@@ -60,6 +60,8 @@ impl ServiceSessionClient {
             session_id: None,
             observation_origin: None,
             client_kind: Some(client_kind),
+            display_frame_path: None,
+            display_frame_info: None,
         })?;
         let resume_credential = bound
             .get("resume_credential")
@@ -87,6 +89,8 @@ impl ServiceSessionClient {
                 session_id: None,
                 observation_origin: None,
                 client_kind: None,
+                display_frame_path: None,
+                display_frame_info: None,
             })
         })
         .await
@@ -107,6 +111,8 @@ impl ServiceSessionClient {
             session_id: None,
             observation_origin: None,
             client_kind: None,
+            display_frame_path: None,
+            display_frame_info: None,
         };
         let _ = exchange(&mut connection.client, &request, REPLY_DEADLINE);
         connection.closed = true;
@@ -178,6 +184,8 @@ impl ServiceSessionClient {
                 session_id: None,
                 observation_origin: None,
                 client_kind: None,
+                display_frame_path: None,
+                display_frame_info: None,
             };
             let line =
                 exchange(&mut connection.client, &request, REPLY_DEADLINE).map_err(|error| {
@@ -326,6 +334,8 @@ mod tests {
             session_id: None,
             observation_origin: None,
             client_kind: None,
+            display_frame_path: None,
+            display_frame_info: None,
         };
         let deadline = Duration::from_millis(300);
         let error = exchange(&mut client, &request, deadline).unwrap_err();
@@ -433,7 +443,6 @@ mod tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             },
             DaemonClientKind::Unknown,
         )

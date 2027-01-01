@@ -87,6 +87,10 @@ pub struct FakeSpace {
     pub resolv: String,
     /// The runner's console log.
     pub console: String,
+    /// The bytes of the console log when it is not `console` (not UTF-8).
+    pub console_bytes: Option<Vec<u8>>,
+    /// Status checks that fail before the guest answers again.
+    pub status_failures: u32,
     /// Egress policies set after create.
     pub egress_set: Vec<EgressPolicy>,
     /// Status checks fail (the guest does not answer).
@@ -152,6 +156,8 @@ pub struct FakeSpaces {
     pub mounts: Mutex<bool>,
     /// The recipe script fails with this stderr.
     pub recipe_error: Mutex<Option<String>>,
+    /// The recipe script never ends.
+    pub recipe_hangs: Mutex<bool>,
     /// Deleting a Space fails this many more times.
     pub delete_failures: Mutex<u32>,
 }
@@ -199,6 +205,8 @@ impl FakeSpaces {
             runner_present: true,
             resolv: String::new(),
             console: String::new(),
+            console_bytes: None,
+            status_failures: 0,
             egress_set: vec![],
             unreachable: false,
             status_extra: String::new(),
@@ -306,6 +314,8 @@ impl Spaces for FakeSpaces {
                 self.linux_resolv.lock().unwrap().clone()
             },
             console: String::new(),
+            console_bytes: None,
+            status_failures: 0,
             egress_set: vec![],
             unreachable: false,
             status_extra: String::new(),
@@ -347,6 +357,10 @@ impl Spaces for FakeSpaces {
 
     async fn sh(&self, id: &str, script: &str, _t: Duration) -> Result<ShOutput, SpacesError> {
         self.call(Call::Sh(id.into(), script.into()));
+        let hangs = script.starts_with("# cua-ci:recipe") && *self.recipe_hangs.lock().unwrap();
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut spaces = self.spaces.lock().unwrap();
         let s = spaces
             .get_mut(id)
@@ -389,6 +403,10 @@ impl Spaces for FakeSpaces {
             }
             "# cua-ci:prepare" => ok(String::new()),
             "# cua-ci:status" => {
+                if s.status_failures > 0 {
+                    s.status_failures -= 1;
+                    return Err(SpacesError::Other("the connection was reset".into()));
+                }
                 if s.unreachable {
                     return Err(SpacesError::Other("the guest does not answer".into()));
                 }
@@ -453,7 +471,9 @@ impl Spaces for FakeSpaces {
             let s = spaces
                 .get(id)
                 .ok_or_else(|| SpacesError::NotFound(id.into()))?;
-            s.console.clone()
+            s.console_bytes
+                .clone()
+                .unwrap_or_else(|| s.console.clone().into_bytes())
         };
         let io = |e: std::io::Error| SpacesError::Other(e.to_string());
         if remote.ends_with("/cua-run.log") {

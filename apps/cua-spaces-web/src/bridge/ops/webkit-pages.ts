@@ -26,6 +26,7 @@ import type { CatalogEntry, KvInventory, KvReadiness, RunEvent, TeleportPlan } f
 import type { HostEvent, OpArgs, OpName, OpResult } from "../protocol";
 import type { WebkitMethod, WkHostState, WkSpace } from "../webkit-protocol";
 import { isSettingsPane } from "./host-setup";
+import type { SentFileInfo } from "./space-detail";
 import { sanitizeSignals } from "./telemetry";
 
 /** `wait`: how long to wait for the answer (ms); null for as long as it takes. */
@@ -236,7 +237,8 @@ export function webkitPageOps(request: Request, toHostStatus: (h: WkHostState) =
     // As long as the run takes (an install downloads the app); it reports
     // progress as it goes (teleport.progress) and answers when it is done.
     "teleport.run": ({ spaceId, plan, consent, runId }) => request("teleport.run", { spaceId, plan: { json: plan?.json }, consent, runId }, null),
-    "teleport.sites": async ({ providerId, profile }) => snake(await request("teleport.sites", { providerId, profile: profile ?? null })) as KvInventory,
+    // The host asks for Touch ID to read the names.
+    "teleport.sites": async ({ providerId, profile }) => snake(await request("teleport.sites", { providerId, profile: profile ?? null }, null)) as KvInventory,
     "teleport.readiness": async ({ providerId, profile }) =>
       snake(await request("teleport.readiness", { providerId, profile: profile ?? null })) as KvReadiness,
     "teleport.remembered": async ({ providerId, spaceId }) => (await request<string[] | null>("teleport.remembered", { providerId, spaceId })) ?? null,
@@ -311,13 +313,18 @@ export function webkitPageOps(request: Request, toHostStatus: (h: WkHostState) =
     "spaces.windows": call("spaces.windows"),
     "stream.pip": list("stream.pip"),
     "spaces.thumbnail": call("spaces.thumbnail"),
-    "spaces.chooseFiles": list("spaces.chooseFiles"),
+    // A person browsing files can take longer than the normal bridge timeout.
+    "spaces.chooseFiles": async (args) => arr(await request("spaces.chooseFiles", { ...args }, null)) as string[],
     "spaces.droppedFiles": list("spaces.droppedFiles"),
-    "spaces.sendFiles": list("spaces.sendFiles"),
-    "windows.chooseIso": call("windows.chooseIso"),
+    // The host answers once every file is in the Space and verified: as long
+    // as the transfer takes, or a large file reads as failed while it is
+    // still being sent.
+    "spaces.sendFiles": async (args) => arr(await request("spaces.sendFiles", { ...args }, null)) as SentFileInfo[],
+    "windows.chooseIso": (args) => request("windows.chooseIso", { ...args }, null),
 
     "host.setUp": host("host.setUp"),
-    "host.joinWithCode": ({ code, relay }) => request("host.joinWithCode", { code, relay: relay ?? null }),
+    // The host bounds the setup itself (minutes, longer than a call).
+    "host.joinWithCode": ({ code, relay }) => request("host.joinWithCode", { code, relay: relay ?? null }, null),
     "host.action": host("host.action"),
     "host.limits": host("host.limits"),
     "host.openSettings": async ({ url }) => {

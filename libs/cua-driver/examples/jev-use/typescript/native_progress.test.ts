@@ -20,7 +20,8 @@ import {
 import { NativeAccessibilitySource } from './sources.js';
 import type { HistoryEntry, TaskSources } from './tasks.js';
 
-const fixture = (path: string): any => JSON.parse(readFileSync(new URL(`../fixtures/${path}`, import.meta.url), 'utf8'));
+const fixture = (path: string): any =>
+  JSON.parse(readFileSync(new URL(`../fixtures/${path}`, import.meta.url), 'utf8'));
 const v2Request = () => fixture('jev-choice-request-v2.json');
 const v1Request = () => fixture('jev-choice-request-v1.json');
 
@@ -43,7 +44,8 @@ function requestFor(taskId: string, history: HistoryEntry[], noteText = 'jev-use
   return nativeChoiceRequest(task, taskSources, task.plan(taskSources), history) as any;
 }
 
-const performed = (task: NativeTask, step: number, id: string) => task.historyEntry(step, id, undefined, { outcome: 'done' });
+const performed = (task: NativeTask, step: number, id: string) =>
+  task.historyEntry(step, id, undefined, { outcome: 'done' });
 const byId = (request: any) => Object.fromEntries(request.candidates.map((c: any) => [c.id, c]));
 
 test('v2 accepts progress and the observation carries it', () => {
@@ -117,16 +119,28 @@ test('save is described as waiting for the note until the note is set', () => {
     byId(after)['ax:button:save-note'].description,
     'Press the button labeled "Save note". The task still requires this 1 more time(s).'
   );
-  assert.deepEqual(after.progress.map((item: any) => item.done), [1, 0]);
+  assert.deepEqual(
+    after.progress.map((item: any) => item.done),
+    [1, 0]
+  );
 });
 
 test('a completed step says so and unordered steps have no precondition', () => {
   const task = nativeTask('appkit-counter', '/tmp/none.json');
-  const done = requestFor('appkit-counter', [1, 2, 3].map((step) => performed(task, step, 'ax:button:increment')));
-  assert.match(byId(done)['ax:button:increment'].description, /already did this the 3 time\(s\) the task requires\.$/);
+  const done = requestFor(
+    'appkit-counter',
+    [1, 2, 3].map((step) => performed(task, step, 'ax:button:increment'))
+  );
+  assert.match(
+    byId(done)['ax:button:increment'].description,
+    /already did this the 3 time\(s\) the task requires\.$/
+  );
   const size = requestFor('appkit-choose-size', []);
   assert.equal(byId(size)['ax:checkbox:i-agree'].description.includes('only after'), false);
-  assert.match(byId(size)['ax:checkbox:i-agree'].description, /still requires this 1 more time\(s\)\.$/);
+  assert.match(
+    byId(size)['ax:checkbox:i-agree'].description,
+    /still requires this 1 more time\(s\)\.$/
+  );
 });
 
 test('a task without steps sends no progress', () => {

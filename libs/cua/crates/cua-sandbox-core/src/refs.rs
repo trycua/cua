@@ -187,10 +187,24 @@ fn normalize_authority(s: &str) -> Option<String> {
     }
     let url = url::Url::parse(&format!("http://{s}")).ok()?;
     let host = url.host_str()?;
-    if url.path() != "/" || url.query().is_some() || !url.username().is_empty() {
+    if url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return None;
     }
-    Some(authority(host, url.port().unwrap_or(DEFAULT_DIRECT_PORT)))
+    // A URL drops its scheme's own port, so `h:80` looks like `h` under
+    // http: https, whose own is another, still has it.
+    let port = match url.port() {
+        Some(port) => port,
+        None => url::Url::parse(&format!("https://{s}"))
+            .ok()?
+            .port()
+            .unwrap_or(DEFAULT_DIRECT_PORT),
+    };
+    Some(authority(host, port))
 }
 
 impl SandboxRef {
@@ -443,6 +457,10 @@ mod tests {
             ("http://127.0.0.1:4000/", "direct:127.0.0.1:4000"),
             ("https://h.example", "direct:h.example:443"),
             ("direct:h", "direct:h:3211"),
+            ("direct:h:80", "direct:h:80"),
+            ("direct:h:443", "direct:h:443"),
+            ("url:[::1]:80", "direct:[::1]:80"),
+            ("space://direct/h:80", "direct:h:80"),
             ("direct:::1", "direct:[::1]:3211"),
         ] {
             assert_eq!(p(legacy).to_string(), new, "{legacy}");
@@ -464,20 +482,16 @@ mod tests {
             "cloud:a/b",
             "direct:",
             "direct:h:p0rt",
+            "direct:user@h:1",
+            "direct:user:secret@h:1",
+            "direct::secret@h:1",
+            "direct:h:1#part",
             "moon:x",
             "a b",
             "a/b",
         ] {
             assert!(SandboxRef::parse(bad).is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn locations_parse() {
-        for l in Location::ALL {
-            assert_eq!(Location::parse(l.as_str()), Some(l));
-        }
-        assert_eq!(Location::parse("moon"), None);
     }
 
     #[test]

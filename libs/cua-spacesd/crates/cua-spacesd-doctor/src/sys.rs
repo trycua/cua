@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use cua_spacesd_server::services::volume::unescape_mountinfo;
+
 /// Largest file or command output the doctor reads.
 pub const MAX_READ_BYTES: usize = 1024 * 1024;
 
@@ -112,15 +114,43 @@ pub fn scratch_dir(nonce: &str) -> String {
         .into_owned()
 }
 
-/// Reads at most [`MAX_READ_BYTES`] of a file as lossy UTF-8.
-pub fn read_capped(path: &Path) -> Option<String> {
+/// Opens a regular file (through symlinks) for reading. Anything else at the
+/// path is refused: a FIFO or a device can block a read forever, and no
+/// async timeout interrupts one.
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // Opening a FIFO waits for a writer without it; regular files
+        // ignore it.
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bytes(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
-    file.take(MAX_READ_BYTES as u64)
+    open_regular(path)
+        .ok()?
+        .take(MAX_READ_BYTES as u64)
         .read_to_end(&mut buf)
         .ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    Some(buf)
+}
+
+/// Reads at most [`MAX_READ_BYTES`] of a regular file as lossy UTF-8.
+pub fn read_capped(path: &Path) -> Option<String> {
+    Some(String::from_utf8_lossy(&read_bytes(path)?).into_owned())
 }
 
 /// Owner, group and permission bits of a path (following symlinks).
@@ -221,21 +251,17 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|line| {
             let (left, right) = line.split_once(" - ")?;
-            let point = left.split_whitespace().nth(4)?.to_owned();
+            let point = left.split_whitespace().nth(4)?;
             let mut right = right.split_whitespace();
             let fstype = right.next()?.to_owned();
             let source = right.next().unwrap_or_default().to_owned();
             Some(Mount {
-                point: unescape_mount(&point),
+                point: unescape_mountinfo(point),
                 fstype,
                 source,
             })
         })
         .collect()
-}
-
-fn unescape_mount(point: &str) -> String {
-    point.replace("\\040", " ")
 }
 
 /// The visible mount at exactly `point`, if any.
@@ -272,19 +298,13 @@ pub fn pids() -> Vec<u32> {
 
 /// A process's command line with NULs as spaces.
 pub fn proc_cmdline(pid: u32) -> Option<String> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    Some(
-        String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_READ_BYTES)])
-            .replace('\0', " ")
-            .trim()
-            .to_owned(),
-    )
+    let text = read_capped(Path::new(&format!("/proc/{pid}/cmdline")))?;
+    Some(text.replace('\0', " ").trim().to_owned())
 }
 
 /// A process's environment block (`None` when unreadable).
 pub fn proc_environ(pid: u32) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    Some(bytes[..bytes.len().min(MAX_READ_BYTES)].to_vec())
+    read_bytes(Path::new(&format!("/proc/{pid}/environ")))
 }
 
 /// Owner uid of a process.
@@ -374,7 +394,8 @@ impl Local {
 /// Runs a local command with a timeout and capped output. `env` adds
 /// variables. The token variables are removed first: a probe's detached
 /// children can outlive it and would hold the token where `auth.token_leak`
-/// finds it. Errors when the program cannot start.
+/// finds it. Errors when the program cannot start or does not finish; then it
+/// and the processes it started (its process group) are killed.
 pub async fn run_local(
     program: &str,
     args: &[&str],
@@ -394,6 +415,46 @@ pub async fn run_local_keeping_token(
     run(program, args, &[], false, timeout).await
 }
 
+/// How long a finished command's output is still read when something it left
+/// running holds the pipes open.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Reads `pipe` to its end, keeping the first [`MAX_READ_BYTES`]. The rest is
+/// read too: a program whose pipe is full never exits.
+async fn drain(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    kept: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt as _;
+    // Heap buffer: an inline array lives across `.await` in every caller's
+    // future state machine (twice inside `tokio::join!` below).
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let room = MAX_READ_BYTES - kept.len();
+        kept.extend_from_slice(&chunk[..n.min(room)]);
+    }
+}
+
+/// Kills the process group a command leads when dropped before the command
+/// was waited for, so its pid cannot have been reused.
+#[cfg(unix)]
+struct KillGroup(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.filter(|pid| *pid > 1) {
+            // SAFETY: kill has no memory preconditions. The pid is our own
+            // unreaped child, started as its group's leader.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
+
 async fn run(
     program: &str,
     args: &[&str],
@@ -401,12 +462,13 @@ async fn run(
     scrub: bool,
     timeout: Duration,
 ) -> std::io::Result<Local> {
-    use tokio::io::AsyncReadExt as _;
     let mut command = tokio::process::Command::new(program);
     if scrub {
-        for var in cua_spacesd_server::process::spawn::SCRUBBED_ENV {
+        for var in cua_spacesd_server::secrets::ENV_VARS {
             command.env_remove(var);
         }
+    } else {
+        command.envs(cua_spacesd_server::secrets::held());
     }
     command
         .args(args)
@@ -415,18 +477,44 @@ async fn run(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command.spawn()?;
+    // Dropped before `child`, which reaps the process.
+    #[cfg(unix)]
+    let mut group = KillGroup(child.id().and_then(|pid| i32::try_from(pid).ok()));
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let work = async {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let mut stdout = stdout.take(MAX_READ_BYTES as u64);
-        let mut stderr = stderr.take(MAX_READ_BYTES as u64);
-        let (a, b) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-        a?;
-        b?;
-        let status = child.wait().await?;
+        let status = {
+            let drains = async {
+                let (a, b) = tokio::join!(drain(stdout, &mut out), drain(stderr, &mut err));
+                a.and(b)
+            };
+            tokio::pin!(drains);
+            let mut drained = false;
+            let status = loop {
+                tokio::select! {
+                    status = child.wait() => break status?,
+                    read = &mut drains, if !drained => {
+                        read?;
+                        drained = true;
+                    }
+                }
+            };
+            #[cfg(unix)]
+            {
+                group.0 = None;
+            }
+            if !drained {
+                if let Ok(read) = tokio::time::timeout(DRAIN_GRACE, &mut drains).await {
+                    read?;
+                }
+            }
+            status
+        };
         Ok::<_, std::io::Error>(Local {
             code: status.code(),
             stdout: String::from_utf8_lossy(&out).into_owned(),
@@ -525,6 +613,17 @@ mod tests {
         assert_eq!(visible.fstype, "tmpfs");
     }
 
+    #[test]
+    fn mountinfo_points_are_fully_unescaped() {
+        let text = "\
+40 1 0:50 / /mnt/a\\134b rw - ext4 /dev/vda1 rw
+41 1 0:51 / /mnt/a\\011b\\012c rw - ext4 /dev/vda2 rw
+42 1 0:52 / /mnt/a\\134040b rw - ext4 /dev/vda3 rw
+";
+        let points: Vec<String> = parse_mountinfo(text).into_iter().map(|m| m.point).collect();
+        assert_eq!(points, ["/mnt/a\\b", "/mnt/a\tb\nc", "/mnt/a\\040b"]);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn local_commands_are_bounded() {
@@ -547,18 +646,74 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_output_is_cut_without_blocking_the_command() {
+        let script = "head -c 3000000 /dev/zero | tr '\\0' x; echo done >&2";
+        let out = run_local("sh", &["-c", script], &[], Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert!(out.ok());
+        assert_eq!(out.stdout.len(), MAX_READ_BYTES);
+        assert_eq!(out.stderr, "done\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_child_does_not_hold_the_result() {
+        let started = std::time::Instant::now();
+        let out = run_local(
+            "sh",
+            &["-c", "sleep 8 & echo up"],
+            &[],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.stdout, "up\n");
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_takes_its_children_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("mark");
+        let script = format!("(sleep 2; echo late > '{}') & wait", mark.display());
+        let slow = run_local("sh", &["-c", &script], &[], Duration::from_millis(500)).await;
+        assert_eq!(slow.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!mark.exists(), "the command's child outlived it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_fifo_or_device_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.json");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(status.unwrap().success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = dir.path().to_owned();
+        std::thread::spawn(move || {
+            let _ = sender.send((
+                read_capped(&fifo),
+                read_capped(Path::new("/dev/zero")),
+                crate::checks::build::sha256_file(&fifo).is_err(),
+                crate::checks::build::read_records(&path).len(),
+            ));
+        });
+        let got = receiver.recv_timeout(Duration::from_secs(5));
+        assert_eq!(got.expect("no read blocks"), (None, None, true, 0));
+    }
+
     // The doctor's own token must not reach a probe (or the detached
     // children it leaves), except a cua-spacesd resolving its config.
     #[cfg(unix)]
     #[tokio::test]
     async fn probes_do_not_inherit_the_token() {
         // No other test in this crate reads these variables.
-        let vars = [
-            "CUA_ENV_TOKEN",
-            "CUA_SPACESD_TOKEN",
-            "CUA_GUESTD_TOKEN",
-            "CUA_RELAY_TOKEN",
-        ];
+        let vars = cua_spacesd_server::secrets::ENV_VARS;
         let script: String = vars
             .iter()
             .map(|v| format!("echo ${{{v}-unset}};"))
@@ -569,11 +724,15 @@ mod tests {
         }
         let probe = run_local("sh", &echo, &[], Duration::from_secs(5)).await;
         let kept = run_local_keeping_token("sh", &echo, Duration::from_secs(5)).await;
-        for var in vars {
-            std::env::remove_var(var);
-        }
+        // As in the daemon, which holds them outside its environment.
+        cua_spacesd_server::secrets::take();
+        let kept_by_daemon = run_local_keeping_token("sh", &echo, Duration::from_secs(5)).await;
         assert_eq!(probe.unwrap().stdout, "unset\n".repeat(vars.len()));
         assert_eq!(kept.unwrap().stdout, "probe-token\n".repeat(vars.len()));
+        assert_eq!(
+            kept_by_daemon.unwrap().stdout,
+            "probe-token\n".repeat(vars.len())
+        );
     }
 
     #[cfg(unix)]

@@ -4,6 +4,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyStateWithInput } from './EmptyState';
+import { PersistenceErrorNotice } from './PersistenceErrorNotice';
 import { PlaygroundLayout } from './PlaygroundLayout';
 import { ChatProvider } from '../../context/ChatProvider';
 import {
@@ -13,6 +14,8 @@ import {
   usePlayground,
 } from '../../hooks/usePlayground';
 import type { Chat, Computer } from '../../types';
+import { getErrorMessage } from '../../utils/errors';
+import { randomUuid } from '../../utils/uuid';
 import { AddSandboxModal } from '../modals/AddSandboxModal';
 
 // Re-export for convenience
@@ -114,7 +117,7 @@ export function PlaygroundContent({
   onToast,
   className,
 }: PlaygroundContentProps) {
-  const { state, dispatch, adapters } = usePlayground();
+  const { state, dispatch, adapters, agentRuns } = usePlayground();
   const activeChat = useActiveChat();
   const isActiveChatGenerating = useIsChatGenerating(activeChat?.id ?? null);
   const defaultModel = useFindDefaultModel();
@@ -173,7 +176,7 @@ export function PlaygroundContent({
 
       if (!computerInfo) {
         onToast?.('Please select a sandbox to interact with.', 'error');
-        return;
+        return false;
       }
 
       // Check if the selected computer is stopped
@@ -182,7 +185,7 @@ export function PlaygroundContent({
           'Cannot start chat: The selected sandbox is stopped. Please start it first.',
           'error'
         );
-        return;
+        return false;
       }
 
       // Convert ComputerInfo to Computer
@@ -207,7 +210,7 @@ export function PlaygroundContent({
       };
 
       const newChat: Chat = {
-        id: crypto.randomUUID(),
+        id: randomUuid(),
         name: title,
         messages: [userMessage],
         computer,
@@ -227,11 +230,18 @@ export function PlaygroundContent({
       pendingFirstMessageRef.current.add(savedChat.id);
 
       // Persist the first message
-      adapters.persistence.saveMessages(savedChat.id, [userMessage]).catch(console.error);
+      agentRuns
+        .enqueueSave(savedChat.id, () =>
+          adapters.persistence.saveMessages(savedChat.id, [userMessage])
+        )
+        .catch(console.error);
     } catch (error) {
       console.error('Failed to create chat:', error);
       onToast?.('Failed to create chat', 'error');
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
+      return false;
     }
+    return true;
   };
 
   // Create a draft chat for the empty state (not persisted until first message)
@@ -333,7 +343,14 @@ export function PlaygroundContent({
         chatsLoading={chatsLoading}
         onToast={onToast}
       >
-        {renderContent()}
+        <PersistenceErrorNotice />
+        {state.error ? (
+          <div role="alert" className="flex flex-1 items-center justify-center p-6 text-center">
+            <p className="text-red-600">{state.error}</p>
+          </div>
+        ) : (
+          renderContent()
+        )}
       </PlaygroundLayout>
 
       {settingsModal}

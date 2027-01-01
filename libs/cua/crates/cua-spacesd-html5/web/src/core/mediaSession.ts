@@ -26,17 +26,17 @@ export type { AudioConfigMessage };
 import { avcCodecFromAnnexB } from "./h264";
 import {
   closeAction,
-  coalesceText,
   CommandSides,
   decodeControl,
   encodeControl,
+  HeldButtons,
+  HeldKeys,
+  inputBatches,
   InputSequencer,
   keyEventToInput,
-  MAX_INPUT_BATCH,
   modifiersOf,
   normalizePoint,
   parseBinary,
-  pointerButton,
   surfaceContentRect,
   ticketValid,
   type InteractiveInputEvent,
@@ -114,6 +114,14 @@ export interface MediaSessionOptions {
   scrollNeedsFocus?: boolean;
   /** An input acknowledgement (`delivered`, `error`, `through_sequence`). */
   onInputAck?: (payload: Record<string, unknown>) => void;
+  /** Called before forwarding a paste shortcut (`Ctrl+V`, `Cmd+V`,
+   * `Ctrl/Cmd+Shift+V`, `Shift+Insert`) so the caller can transfer the local
+   * clipboard first. Subsequent input waits in FIFO order until it settles or
+   * `pasteWaitMs` elapses; failures never block or drop input. */
+  onBeforePaste?: () => Promise<unknown> | void;
+  /** Maximum time (ms) a paste shortcut waits for `onBeforePaste` before
+   * forwarding the keys anyway (default 2000). */
+  pasteWaitMs?: number;
 }
 
 /** One drawn frame's times, `performance.now()` ms. */
@@ -146,6 +154,12 @@ const KEYFRAME_RETRY_MS = 1000;
 /** A decoder with more than this many queued frames is overloaded. */
 const MAX_DECODE_QUEUE = 4;
 const POINTER_MOVE_INTERVAL_MS = 16;
+/** Default maximum wait (ms) for `onBeforePaste` before releasing keys anyway. */
+export const DEFAULT_PASTE_WAIT_MS = 2_000;
+
+type HeldInputEntry =
+  | { kind: "input"; event: InteractiveInputEvent; trackHeld: boolean }
+  | { kind: "paste"; events: InteractiveInputEvent[] };
 
 export class MediaSession {
   private socket: WebSocket | null = null;
@@ -166,6 +180,9 @@ export class MediaSession {
   private lastSequence: number | null = null;
   private readonly sequenceByTimestamp = new Map<number, number>();
   private imageData: ImageData | null = null;
+  /** The newest PNG frame not yet decoding; older ones are never shown. */
+  private nextPng: { d: VideoDescriptor; blob: Blob; receivedAt: number } | null = null;
+  private pngDecoding = false;
   framesDecoded = 0;
   private readonly counters: MediaCounters = {
     framesReceived: 0,
@@ -186,9 +203,22 @@ export class MediaSession {
   // input
   private readonly sequencer = new InputSequencer();
   private pending: InteractiveInputEvent[] = [];
+  /** Keys and buttons whose press was sent and whose release was not. */
+  private readonly sentDown = new Set<string>();
+  /** Releases of sent presses made while detached. The server keeps them
+   * held across a reattach, so they go out first on the next socket. */
+  private owed: InteractiveInputEvent[] = [];
   private flushScheduled = false;
   private lastMove = 0;
   private readonly detachInput: Array<() => void> = [];
+  private readonly heldKeys = new HeldKeys();
+  // Over the video itself, not the canvas box: `object-fit: contain` letterboxes it.
+  private readonly heldButtons = new HeldButtons((event) =>
+    normalizePoint(event.clientX, event.clientY, surfaceContentRect(this.options.canvas)),
+  );
+  private heldInput: HeldInputEntry[] | null = null;
+  private pasteTimer: number | null = null;
+  private pasteGeneration = 0;
   private geometryRevision = 0;
 
   // audio
@@ -265,11 +295,17 @@ export class MediaSession {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    // Drop input still waiting on an in-flight paste so it cannot reach a
+    // closing stream, flush everything already queued, and release held keys.
+    this.dropHeldInput();
+    for (const event of this.heldButtons.cancel()) this.pushPending(event, false);
+    this.flushInput();
+    this.releaseHeldKeys();
     for (const off of this.detachInput.splice(0)) off();
-    this.discardDecoder();
-    this.audioPlayer?.close();
+    this.releaseMedia();
     const socket = this.socket;
     this.socket = null;
+    this.sessionId = "";
     if (socket) {
       socket.onclose = null;
       try {
@@ -300,14 +336,7 @@ export class MediaSession {
 
   /** Queue an input event (also used by tests and programmatic typing). */
   queueInput(event: InteractiveInputEvent): void {
-    if (!this.options.interactive) return;
-    this.pending.push(event);
-    if (this.flushScheduled) return;
-    this.flushScheduled = true;
-    queueMicrotask(() => {
-      this.flushScheduled = false;
-      this.flushInput();
-    });
+    this.enqueue(event, false);
   }
 
   // ---------------------------------------------------------------- socket
@@ -326,6 +355,8 @@ export class MediaSession {
     socket.binaryType = "arraybuffer";
     this.socket = socket;
     socket.onmessage = (event: MessageEvent) => {
+      // After the end, a late packet would open the decoders again.
+      if (this.stopped || this.socket !== socket) return;
       try {
         if (typeof event.data === "string") this.handleControl(event.data);
         else this.handleBinary(event.data as ArrayBuffer);
@@ -341,6 +372,9 @@ export class MediaSession {
 
   private onClose(code: number): void {
     this.socket = null;
+    this.sessionId = "";
+    this.dropHeldInput();
+    this.flushInput();
     if (this.stopped) return;
     // A fresh attach resends a keyframe; drop decoder state tied to this socket.
     this.discardDecoder();
@@ -348,11 +382,13 @@ export class MediaSession {
     const valid = ticketValid(this.ticket.ticketExpiresAt, Date.now());
     const action = closeAction(code, valid);
     if (action === "stop") {
+      this.releaseMedia();
       this.options.onStatus?.("ended");
       return;
     }
     if (action === "gone") {
       this.stopped = true;
+      this.releaseMedia();
       this.options.onStatus?.("ended", closeReason(code));
       this.options.onGone?.(closeReason(code));
       return;
@@ -364,6 +400,7 @@ export class MediaSession {
     if (this.stopped || this.reconnectTimer !== null) return;
     this.failures += 1;
     if (this.failures > MAX_ATTACH_FAILURES) {
+      this.releaseMedia();
       this.options.onStatus?.("failed", "the stream could not be re-attached");
       return;
     }
@@ -377,6 +414,7 @@ export class MediaSession {
       }
       if (!this.options.reopen) {
         this.stopped = true;
+        this.releaseMedia();
         this.options.onStatus?.("ended", "the stream ticket expired");
         this.options.onGone?.("ticket expired");
         return;
@@ -413,6 +451,8 @@ export class MediaSession {
         this.opened = opened;
         this.sessionId = String(opened.session_id ?? "");
         this.failures = 0;
+        // One batch each: a guest stops a batch at its first failed event.
+        for (const release of this.owed.splice(0)) this.sendInput([release]);
         this.lastSequence = null;
         this.awaitingKeyframe = true;
         this.options.onStatus?.("streaming");
@@ -472,6 +512,7 @@ export class MediaSession {
       case "closed":
         // The target is gone; the server closes with 4410 next.
         this.stopped = true;
+        this.releaseMedia();
         this.options.onStatus?.("ended", "target closed");
         this.options.onGone?.("target closed");
         break;
@@ -523,7 +564,8 @@ export class MediaSession {
       canvas.height = d.height_px;
       this.imageData = null;
     }
-    if (!this.imageData) this.imageData = ctx.createImageData(d.width_px, d.height_px);
+    // The other codecs resize the canvas too.
+    if (this.imageData?.width !== d.width_px || this.imageData.height !== d.height_px) this.imageData = ctx.createImageData(d.width_px, d.height_px);
     const rgba = this.imageData.data;
     for (let i = 0; i < payload.length; i += 4) {
       rgba[i] = payload[i + 2] ?? 0;
@@ -544,19 +586,31 @@ export class MediaSession {
   }
 
   private drawPng(d: VideoDescriptor, payload: Uint8Array): void {
-    const ctx = this.context;
-    if (!ctx || typeof createImageBitmap === "undefined") return;
-    const receivedAt = performance.now();
-    const blob = new Blob([payload.slice()], { type: "image/png" });
-    void createImageBitmap(blob).then((bitmap) => {
-      const canvas = this.options.canvas;
-      canvas.width = d.width_px;
-      canvas.height = d.height_px;
-      ctx.drawImage(bitmap, 0, 0);
+    if (!this.context || typeof createImageBitmap === "undefined") return;
+    this.nextPng = { d, blob: new Blob([payload.slice()], { type: "image/png" }), receivedAt: performance.now() };
+    if (!this.pngDecoding) void this.decodePngs(this.context);
+  }
+
+  /** Decodes one PNG at a time, always the newest, so frames appear in order
+   * and a burst can't pile up decoded bitmaps. */
+  private async decodePngs(ctx: CanvasRenderingContext2D): Promise<void> {
+    this.pngDecoding = true;
+    while (this.nextPng) {
+      const { d, blob, receivedAt } = this.nextPng;
+      this.nextPng = null;
+      const bitmap = await createImageBitmap(blob).catch(() => null); // null: a damaged frame
+      if (!bitmap) continue;
+      if (!this.stopped) {
+        const canvas = this.options.canvas;
+        canvas.width = d.width_px;
+        canvas.height = d.height_px;
+        ctx.drawImage(bitmap, 0, 0);
+        this.framesDecoded += 1;
+        this.frameDrawn(d.width_px, d.height_px, receivedAt);
+      }
       bitmap.close();
-      this.framesDecoded += 1;
-      this.frameDrawn(d.width_px, d.height_px, receivedAt);
-    });
+    }
+    this.pngDecoding = false;
   }
 
   private drawH264(d: VideoDescriptor, payload: Uint8Array): void {
@@ -666,6 +720,14 @@ export class MediaSession {
     }
   }
 
+  /** The stream is over: lets go of what decodes and plays it. */
+  private releaseMedia(): void {
+    this.discardDecoder();
+    this.nextPng = null;
+    this.imageData = null;
+    this.audioPlayer?.close();
+  }
+
   private discardDecoder(): void {
     try {
       if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
@@ -687,21 +749,135 @@ export class MediaSession {
 
   // ---------------------------------------------------------------- input
 
-  private flushInput(): void {
-    if (!this.sessionId || this.opened?.policy === "view_only") {
-      this.pending = [];
+  private enqueue(event: InteractiveInputEvent, trackHeld: boolean): void {
+    if (!this.options.interactive || this.stopped) return;
+    if (this.heldInput !== null) {
+      this.heldInput.push({ kind: "input", event, trackHeld });
       return;
     }
-    const events = coalesceText(this.pending);
-    this.pending = [];
-    for (let i = 0; i < events.length; i += MAX_INPUT_BATCH) {
-      const batch = events.slice(i, i + MAX_INPUT_BATCH);
-      this.send("interactive_input", {
-        session_id: this.sessionId,
-        first_sequence: this.sequencer.take(batch.length),
-        events: batch,
-      });
+    this.pushPending(event, trackHeld);
+    this.scheduleFlush();
+  }
+
+  private pushPending(event: InteractiveInputEvent, trackHeld: boolean): void {
+    if (trackHeld) this.heldKeys.note(event);
+    this.pending.push(event);
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    queueMicrotask(() => {
+      this.flushScheduled = false;
+      this.flushInput();
+    });
+  }
+
+  private queuePaste(events: InteractiveInputEvent[]): void {
+    if (!this.options.interactive || this.stopped) return;
+    if (!this.sessionId || this.opened?.policy === "view_only" || !this.options.onBeforePaste) {
+      for (const event of events) this.enqueue(event, true);
+      return;
     }
+    if (this.heldInput !== null) {
+      this.heldInput.push({ kind: "paste", events });
+      return;
+    }
+    this.beginPaste(events);
+  }
+
+  private beginPaste(events: InteractiveInputEvent[]): HeldInputEntry[] | null {
+    // Anything already queued (such as the modifier key-down) came before this paste.
+    this.flushInput();
+    this.heldInput = events.map((event) => ({ kind: "input", event, trackHeld: true }));
+    this.pasteGeneration += 1;
+    const generation = this.pasteGeneration;
+    let result: Promise<unknown> | void;
+    try {
+      result = this.options.onBeforePaste?.();
+    } catch {
+      this.releaseHeldInput(generation);
+      return this.heldInput;
+    }
+    if (!result || typeof (result as Promise<unknown>).then !== "function") {
+      this.releaseHeldInput(generation);
+      return this.heldInput;
+    }
+    const waitMs = Math.max(0, this.options.pasteWaitMs ?? DEFAULT_PASTE_WAIT_MS);
+    this.pasteTimer = window.setTimeout(() => {
+      this.pasteTimer = null;
+      this.releaseHeldInput(generation);
+    }, waitMs);
+    Promise.resolve(result).then(
+      () => this.releaseHeldInput(generation),
+      () => this.releaseHeldInput(generation),
+    );
+    return this.heldInput;
+  }
+
+  private releaseHeldInput(generation: number): void {
+    if (generation !== this.pasteGeneration || this.stopped || this.heldInput === null) return;
+    if (this.pasteTimer !== null) {
+      window.clearTimeout(this.pasteTimer);
+      this.pasteTimer = null;
+    }
+    const held = this.heldInput;
+    this.heldInput = null;
+    for (let i = 0; i < held.length; i += 1) {
+      const entry = held[i]!;
+      if (entry.kind === "input") {
+        this.pushPending(entry.event, entry.trackHeld);
+      } else {
+        const nextHeld = this.beginPaste(entry.events);
+        if (nextHeld !== null) {
+          nextHeld.push(...held.slice(i + 1));
+          return;
+        }
+      }
+    }
+    this.flushInput();
+  }
+
+  private dropHeldInput(): void {
+    // A button let go meanwhile was pressed before: the guest must still hear of it.
+    for (const entry of this.heldInput ?? []) {
+      if (entry.kind === "input" && entry.event.kind === "pointer" && (entry.event.phase === "up" || entry.event.phase === "cancel")) {
+        this.pushPending(entry.event, false);
+      }
+    }
+    this.heldInput = null;
+    this.pasteGeneration += 1;
+    if (this.pasteTimer !== null) {
+      window.clearTimeout(this.pasteTimer);
+      this.pasteTimer = null;
+    }
+  }
+
+  private flushInput(): void {
+    const events = this.pending;
+    this.pending = [];
+    if (!this.attached) {
+      for (const event of events) {
+        const change = pressOrRelease(event);
+        if (change && !change.down && this.sentDown.delete(change.name)) this.owed.push(event);
+      }
+      return;
+    }
+    if (this.opened?.policy === "view_only") return;
+    for (const batch of inputBatches(events)) this.sendInput(batch);
+  }
+
+  private sendInput(events: InteractiveInputEvent[]): void {
+    for (const event of events) {
+      const change = pressOrRelease(event);
+      if (change?.down) this.sentDown.add(change.name);
+      else if (change) this.sentDown.delete(change.name);
+    }
+    this.send("interactive_input", {
+      session_id: this.sessionId,
+      first_sequence: this.sequencer.take(events.length),
+      events,
+    });
   }
 
   private wireInput(): void {
@@ -715,9 +891,12 @@ export class MediaSession {
       canvas.addEventListener(type, handler as EventListener, options);
       this.detachInput.push(() => canvas.removeEventListener(type, handler as EventListener, options));
     };
-    // Over the video itself, not the canvas box: `object-fit: contain` letterboxes it.
     const point = (event: MouseEvent) => normalizePoint(event.clientX, event.clientY, surfaceContentRect(canvas));
+    const queueAll = (events: InteractiveInputEvent[]) => {
+      for (const event of events) this.queueInput(event);
+    };
     on("pointermove", (event) => {
+      queueAll(this.heldButtons.move(event));
       const now = performance.now();
       if (now - this.lastMove < POINTER_MOVE_INTERVAL_MS) return;
       this.lastMove = now;
@@ -725,24 +904,13 @@ export class MediaSession {
     });
     on("pointerdown", (event) => {
       canvas.focus();
-      this.queueInput({
-        kind: "pointer",
-        phase: "down",
-        button: pointerButton(event.button),
-        ...point(event),
-        modifiers: modifiersOf(event),
-      });
+      queueAll(this.heldButtons.down(event));
       event.preventDefault();
+      // A drag that ends outside the canvas still ends here.
+      canvas.setPointerCapture?.(event.pointerId);
     });
-    on("pointerup", (event) => {
-      this.queueInput({
-        kind: "pointer",
-        phase: "up",
-        button: pointerButton(event.button),
-        ...point(event),
-        modifiers: modifiersOf(event),
-      });
-    });
+    on("pointerup", (event) => queueAll(this.heldButtons.up(event)));
+    on("pointercancel", () => queueAll(this.heldButtons.cancel()));
     on("contextmenu", (event) => event.preventDefault());
     on(
       "wheel",
@@ -762,27 +930,100 @@ export class MediaSession {
       { passive: false },
     );
     const sides = new CommandSides();
-    const send = (input: InteractiveInputEvent | null, asSuper: boolean) => {
-      if (input) this.queueInput(this.options.metaAsControl && !asSuper ? commandAsControl(input) : input);
+    /** What went down for each physical key: its release can carry another
+     * name (Ctrl+C with Ctrl let go first). */
+    const pressed = new Map<string, string>();
+    const mapSent = (input: InteractiveInputEvent | null, asSuper: boolean): InteractiveInputEvent | null => {
+      if (!input) return null;
+      return this.options.metaAsControl && !asSuper ? commandAsControl(input) : input;
     };
     on("keydown", (event) => {
       event.preventDefault();
       const asSuper = sides.rightOnly(event, "down");
-      send(keyEventToInput(event, "down"), asSuper);
-      if (this.options.wholeCommandChords && event.metaKey && !MODIFIER_KEYS.has(event.key)) {
-        send(keyEventToInput(event, "up"), asSuper);
+      const events: InteractiveInputEvent[] = [];
+      const down = mapSent(keyEventToInput(event, "down"), asSuper);
+      if (down) events.push(down);
+      const whole = this.options.wholeCommandChords && event.metaKey && !MODIFIER_KEYS.has(event.key);
+      if (down?.kind === "key" && !whole) pressed.set(event.code || event.key, down.key);
+      if (whole) {
+        const up = mapSent(keyEventToInput(event, "up"), asSuper);
+        if (up) events.push(up);
       }
+      if (events.length === 0) return;
+      if (this.options.onBeforePaste && isPasteShortcut(event, Boolean(this.options.metaAsControl && asSuper))) {
+        this.queuePaste(events);
+        return;
+      }
+      for (const sent of events) this.enqueue(sent, true);
     });
     on("keyup", (event) => {
       event.preventDefault();
-      send(keyEventToInput(event, "up"), sides.rightOnly(event, "up"));
+      const asSuper = sides.rightOnly(event, "up");
+      const code = event.code || event.key;
+      const key = pressed.get(code);
+      pressed.delete(code);
+      const sent =
+        key === undefined
+          ? mapSent(keyEventToInput(event, "up"), asSuper)
+          : mapSent({ kind: "key", key, state: "up", modifiers: modifiersOf(event), repeat: false }, asSuper);
+      if (sent) this.enqueue(sent.kind === "key" && key !== undefined ? { ...sent, key } : sent, true);
     });
-    on("blur", () => sides.reset());
+    // Focus loss (a click elsewhere, the window deactivated, a host shortcut
+    // such as Super+N that moves focus away): the key-ups go elsewhere, so
+    // the Space would keep those keys held. Release them now.
+    on("blur", () => {
+      sides.reset();
+      pressed.clear();
+      this.dropHeldInput();
+      this.releaseHeldKeys();
+    });
   }
+
+  /** Sends the key-up of every key this viewer pressed and has not released,
+   * each in a batch of its own after the input already queued: a guest stops
+   * a batch at its first failed event (a key it can't map), and that must not
+   * keep the other keys held. */
+  private releaseHeldKeys(): void {
+    const releases = this.heldKeys.releaseAll();
+    if (releases.length === 0) return;
+    this.flushInput();
+    if (!this.options.interactive) return;
+    for (const event of releases) {
+      this.pushPending(event, false);
+      this.flushInput();
+    }
+  }
+}
+
+/** The key or button `event` presses or releases, if it does. */
+function pressOrRelease(event: InteractiveInputEvent): { name: string; down: boolean } | null {
+  if (event.kind === "key") return { name: `key ${event.key}`, down: event.state === "down" };
+  if (event.kind !== "pointer" || event.phase === "move" || !event.button) return null;
+  return { name: `button ${event.button}`, down: event.phase === "down" };
 }
 
 /** Keys that only change the modifiers. */
 const MODIFIER_KEYS = new Set(["Meta", "OS", "Shift", "Alt", "Control"]);
+
+/**
+ * Whether a key-down is a paste shortcut (`Ctrl+V`, `Ctrl+Shift+V`, `Cmd+V`,
+ * `Cmd+Shift+V`, or `Shift+Insert`). `asSuper` excludes right ⌘ held alone
+ * when `metaAsControl` forwards it as Super instead of Control.
+ */
+export function isPasteShortcut(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "repeat"> & {
+    getModifierState?: (key: string) => boolean;
+  },
+  asSuper = false,
+): boolean {
+  if (event.repeat || event.altKey || event.getModifierState?.("AltGraph")) return false;
+  const key = event.key.toLowerCase();
+  if (key === "insert") return event.shiftKey && !event.ctrlKey && !event.metaKey;
+  if (key !== "v") return false;
+  if (event.ctrlKey === event.metaKey) return false;
+  if (event.metaKey && asSuper) return false;
+  return true;
+}
 
 /** A key as a Linux or Windows guest takes it from a Mac: ⌘ as Control. */
 export function commandAsControl(input: InteractiveInputEvent): InteractiveInputEvent {

@@ -68,7 +68,9 @@ fail() {
 run_with_deadline() {
   local seconds="$1"
   shift
-  "$@" &
+  # A background command reads /dev/null unless its stdin is given explicitly:
+  # without this, a script on stdin (osascript) is dropped and still "succeeds".
+  "$@" <&0 &
   local command_pid=$!
   (
     sleep "${seconds}"

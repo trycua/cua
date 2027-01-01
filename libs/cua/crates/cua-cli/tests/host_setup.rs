@@ -284,3 +284,239 @@ async fn pair_never_signs_in_and_keeps_the_code_when_the_download_fails() {
     assert_eq!(o.code, 2, "{o:?}");
     assert!(o.stderr.contains("cannot be used with"), "{o:?}");
 }
+
+#[tokio::test]
+async fn help_documents_name_scope_and_rename_requires_name() {
+    let h = Home::new();
+    let help = h.run(&["host", "setup", "--help"]).await;
+    help.ok();
+    assert!(help.stdout.contains("--rename"), "{help:?}");
+    assert!(
+        help.stdout.contains("this computer") && help.stdout.contains("not a remote computer"),
+        "{help:?}"
+    );
+    let o = h.run(&["host", "setup", "--rename"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains("--name"), "{o:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_guards_against_renaming_an_enrolled_host() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct Cleanup {
+        env: std::collections::HashMap<String, String>,
+        dir: std::path::PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(env!("CARGO_BIN_EXE_cua"))
+                .envs(&self.env)
+                .current_dir(&self.dir)
+                .args(["host", "remove", "--force"])
+                .output();
+        }
+    }
+
+    let oidc = issuer(None).await;
+    let state: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let relay_state = state.clone();
+    let relay = FakeHttp::start(move |r| {
+        let mut current = relay_state.lock().unwrap();
+        let path = r.path.split('?').next().unwrap();
+        match r.method.as_str() {
+            "POST" if path == "/v1/machines" => {
+                assert_eq!(r.headers["authorization"], "Bearer existing-account");
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                let id = body["id"].as_str().unwrap().to_string();
+                let name = body["name"].as_str().unwrap().to_string();
+                *current = Some((id.clone(), name.clone()));
+                (
+                    200,
+                    json!({
+                        "machine": {"id": id, "name": name, "owner": {"id": "user-1"}},
+                        "machine_token": "machine-token-1"
+                    }),
+                )
+            }
+            "GET"
+                if current
+                    .as_ref()
+                    .is_some_and(|(id, _)| path == format!("/v1/machines/{id}")) =>
+            {
+                let (id, name) = current.as_ref().unwrap();
+                (
+                    200,
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "owner": {"id": "user-1"},
+                        "sharing": true,
+                        "online": true,
+                        "allow": [],
+                        "clients": []
+                    }),
+                )
+            }
+            "DELETE"
+                if current
+                    .as_ref()
+                    .is_some_and(|(id, _)| path == format!("/v1/machines/{id}")) =>
+            {
+                *current = None;
+                (200, json!({}))
+            }
+            other => (404, json!({"error": format!("unexpected {other} {path}")})),
+        }
+    })
+    .await;
+
+    let mut h = home(&oidc, &relay);
+    h.set("CUA_HOST_ONLINE_WAIT_SECS", "0")
+        .set("CUA_HOST_START_WAIT_MS", "5000")
+        .set("CUA_HOST_START_SETTLE_MS", "100");
+    let _cleanup = Cleanup {
+        env: h.env.clone(),
+        dir: h.dir.path().to_path_buf(),
+    };
+
+    std::fs::create_dir_all(h.cua_home()).unwrap();
+    std::fs::write(
+        h.cua_home().join("credentials.json"),
+        json!({
+            "access_token": "existing-account",
+            "refresh_token": "existing-refresh",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+            "token_type": "Bearer"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let stub = h.dir.path().join("stub-spacesd");
+    std::fs::write(&stub, b"#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stub_str = stub.to_str().unwrap();
+
+    let posts = || {
+        relay
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/machines")
+            .count()
+    };
+
+    // 1. Fresh setup with --name succeeds.
+    let o = h
+        .run(&[
+            "host",
+            "setup",
+            "--runner",
+            "process",
+            "--driver-bin",
+            stub_str,
+            "--name",
+            "my-laptop",
+        ])
+        .await;
+    o.ok();
+    assert_eq!(posts(), 1);
+    assert_eq!(
+        read_json(&h.cua_home().join("host/config.json"))["name"],
+        "my-laptop"
+    );
+
+    // 2. Idempotent re-run with the same --name succeeds without re-registering.
+    let o = h
+        .run(&[
+            "host",
+            "setup",
+            "--runner",
+            "process",
+            "--name",
+            "my-laptop",
+        ])
+        .await;
+    o.ok();
+    assert!(o.stdout.contains("Already set up"), "{o:?}");
+    assert_eq!(posts(), 1);
+
+    // 3. Different --name without --rename is refused before any relay or OIDC call.
+    let before = relay.requests().len();
+    let o = h
+        .run(&[
+            "host",
+            "setup",
+            "--runner",
+            "process",
+            "--driver-bin",
+            stub_str,
+            "--name",
+            "worker-bot-1",
+            "--json",
+        ])
+        .await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stdout.is_empty(), "errors stay on stderr: {o:?}");
+    assert!(
+        o.stderr.contains("host setup failed at preflight:"),
+        "{o:?}"
+    );
+    assert!(
+        o.stderr.contains("my-laptop") && o.stderr.contains("worker-bot-1"),
+        "{o:?}"
+    );
+    assert!(o.stderr.contains("--rename"), "{o:?}");
+    assert_eq!(relay.requests().len(), before, "no relay call on refusal");
+    assert!(oidc.requests().is_empty());
+    assert_eq!(
+        read_json(&h.cua_home().join("host/config.json"))["name"],
+        "my-laptop"
+    );
+
+    // 4. Pairing-code invocation with a different --name is also refused before
+    //    contacting the relay (code is not spent).
+    let o = h
+        .run(&[
+            "host",
+            "setup",
+            "--runner",
+            "process",
+            "--pair",
+            "K7QM-4XPB-2RHD",
+            "--name",
+            "worker-bot-1",
+        ])
+        .await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert_eq!(relay.requests().len(), before);
+
+    // 5. Explicit --rename succeeds and updates both local config and the relay.
+    let o = h
+        .run(&[
+            "host",
+            "setup",
+            "--runner",
+            "process",
+            "--driver-bin",
+            stub_str,
+            "--name",
+            "work-laptop",
+            "--rename",
+        ])
+        .await;
+    o.ok();
+    assert_eq!(posts(), 2);
+    assert_eq!(
+        read_json(&h.cua_home().join("host/config.json"))["name"],
+        "work-laptop"
+    );
+    assert_eq!(
+        state.lock().unwrap().as_ref().map(|(_, n)| n.as_str()),
+        Some("work-laptop")
+    );
+
+    // Clean removal stops the stub process.
+    h.run(&["host", "remove", "--force"]).await.ok();
+}

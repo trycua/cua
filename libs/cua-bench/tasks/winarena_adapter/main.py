@@ -53,7 +53,7 @@ class WAAAdapter(BenchAdapter):
         self.image = os.environ.get(WAA_IMAGE_ENV) or None
 
     def load_tasks(self, split: str) -> list[cb.Task]:
-        difficulty = os.environ.get(WAA_DIFFICULTY_ENV, "normal")
+        difficulty = os.environ.get(WAA_DIFFICULTY_ENV) or "normal"
         return load_waa_tasks(difficulty=difficulty)
 
     async def setup(self, task: cb.Task, session, ep) -> None:
@@ -64,7 +64,7 @@ class WAAAdapter(BenchAdapter):
     async def evaluate(self, task: cb.Task, session, ep) -> list[float]:
         evaluator_config = (task.metadata or {}).get("evaluator") or {}
         if not evaluator_config:
-            return [0.0]
+            raise ValueError(f"task {task.task_id} has no evaluator")
         return [await WAAEvaluator(session).evaluate(evaluator_config)]
 
     # WAA ships no reference solutions: `oracle` stays None, so `cb run`

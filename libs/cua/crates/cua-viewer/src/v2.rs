@@ -16,21 +16,37 @@
 //! whole display (the display is listed as a pseudo-window).
 
 use std::collections::{HashMap, VecDeque};
-
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use cua_media_protocol::v2::{self, decode_server_text, encode_client_text};
 use cua_media_protocol::{
-    ClientMessage, Hello, ServerMessage, SessionOpened, SurfaceGeometry, TargetEpoch, TargetHandle,
-    VideoCodec, WindowDescriptor, WindowGeometryControl, WireHeader,
+    ClientMessage, Hello, ServerErrorCode, ServerMessage, SessionOpened, SurfaceGeometry,
+    TargetEpoch, TargetHandle, VideoCodec, WindowDescriptor, WindowGeometryControl, WireHeader,
 };
+use cua_media_transport::audio::{track_restarted, MAX_AUDIO_TRACKS};
 use cua_media_transport::quic::{MediaQuic, QuicItem};
 use cua_proto::env::v1 as pb;
 use futures_util::{SinkExt as _, StreamExt as _};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
+/// The largest media packet: payload, header and their two lengths.
+const MAX_PACKET_BYTES: usize =
+    cua_media_transport::MAX_PAYLOAD_BYTES + cua_media_transport::MAX_HEADER_BYTES + 8;
 /// Media packets kept while waiting for `session_opened` / `audio_config`.
 const MAX_EARLY_MEDIA: usize = 256;
+/// ... and their bytes: room for the largest frame.
+const MAX_EARLY_MEDIA_BYTES: usize = MAX_PACKET_BYTES;
+/// ... and those of audio: over a second of uncompressed stereo.
+const MAX_EARLY_AUDIO_BYTES: usize = 1024 * 1024;
+
+/// Longest a gRPC call may take to answer.
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a control message may wait for the server to read.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest each step of an orderly close may take.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type V2Result<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -56,6 +72,14 @@ pub trait AudioOutput: Send {
     fn write(&mut self, samples: &[i16], sample_rate: u32, channels: u16);
 }
 
+/// The URL's host in the form a resolver accepts: IPv6 without brackets.
+pub fn resolver_host(url: &url::Url) -> Option<String> {
+    Some(match url.host()? {
+        url::Host::Ipv6(address) => address.to_string(),
+        host => host.to_string(),
+    })
+}
+
 /// Connection options parsed from a `http(s)://host:port[/?quic=1&audio=0]` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V2Options {
@@ -74,10 +98,7 @@ impl V2Options {
             "https" => true,
             _ => return Err("v2 server URL must be http:// or https://".into()),
         };
-        let host = parsed
-            .host_str()
-            .ok_or("server URL has no host")?
-            .to_owned();
+        let host = resolver_host(&parsed).ok_or("server URL has no host")?;
         let port = parsed
             .port_or_known_default()
             .ok_or("server URL has no port")?;
@@ -143,6 +164,40 @@ enum Raw {
     Closed(Option<u16>),
 }
 
+/// Packets kept for later, up to [`MAX_EARLY_MEDIA`] and a number of bytes.
+/// Whoever sends them picks both.
+struct Held<T> {
+    items: VecDeque<(T, usize)>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl<T> Held<T> {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            items: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Keeps `item`, or returns false when there is no room for it.
+    fn push(&mut self, item: T, bytes: usize) -> bool {
+        if self.items.len() >= MAX_EARLY_MEDIA || bytes > self.max_bytes - self.bytes {
+            return false;
+        }
+        self.bytes += bytes;
+        self.items.push_back((item, bytes));
+        true
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let (item, bytes) = self.items.pop_front()?;
+        self.bytes -= bytes;
+        Some(item)
+    }
+}
+
 pub struct V2Link {
     options: V2Options,
     grpc: Grpc,
@@ -151,7 +206,7 @@ pub struct V2Link {
     pending: VecDeque<V2Event>,
     /// Media that raced ahead of `session_opened` (QUIC datagrams are not
     /// ordered with the stream); replayed after it.
-    early: VecDeque<Raw>,
+    early: Held<Raw>,
     audio: AudioPlayer,
     /// Kept so an `OpenSession` for a display maps back to its id.
     displays: HashMap<String, String>,
@@ -186,7 +241,7 @@ impl V2Link {
             media: None,
             media_session_id: None,
             pending: VecDeque::new(),
-            early: VecDeque::new(),
+            early: Held::new(MAX_EARLY_MEDIA_BYTES),
             audio: AudioPlayer::new(output),
             displays: HashMap::new(),
         })
@@ -265,7 +320,7 @@ impl V2Link {
             if let Some(event) = self.pending.pop_front() {
                 return Ok(event);
             }
-            let raw = match self.early.pop_front() {
+            let raw = match self.early.pop() {
                 Some(raw) => raw,
                 None => self.next_raw().await?,
             };
@@ -276,14 +331,11 @@ impl V2Link {
     }
 
     async fn list_targets(&mut self, on_screen_only: bool) -> V2Result<Vec<WindowDescriptor>> {
-        let response = self
-            .grpc
-            .list_targets(pb::ListTargetsRequest {
-                include_windows: true,
-                window_filter: None,
-            })
-            .await?
-            .into_inner();
+        let response = rpc(self.grpc.list_targets(pb::ListTargetsRequest {
+            include_windows: true,
+            window_filter: None,
+        }))
+        .await?;
         let mut windows = Vec::new();
         for target in response.targets {
             match target.target {
@@ -369,31 +421,28 @@ impl V2Link {
                 pb::SessionPolicy::AllowActivation
             }
         };
-        let opened = self
-            .grpc
-            .open_media(pb::OpenMediaRequest {
-                target: Some(pb::MediaTarget {
-                    target: Some(target),
-                }),
-                codecs,
-                max_fps: u32::from(open.max_fps),
-                max_dimension: open.max_dimension,
-                bitrate_kbps: open.target_bitrate_kbps.unwrap_or(0),
-                policy: policy as i32,
-                geometry_control: if open.geometry_control == WindowGeometryControl::Bidirectional {
-                    pb::GeometryControl::Bidirectional as i32
-                } else {
-                    pb::GeometryControl::ObserveOnly as i32
-                },
-                prefer_quic: self.options.prefer_quic,
-                audio: self.options.audio.then(|| pb::AudioOptions {
-                    enabled: true,
-                    ..Default::default()
-                }),
+        let opened = rpc(self.grpc.open_media(pb::OpenMediaRequest {
+            target: Some(pb::MediaTarget {
+                target: Some(target),
+            }),
+            codecs,
+            max_fps: u32::from(open.max_fps),
+            max_dimension: open.max_dimension,
+            bitrate_kbps: open.target_bitrate_kbps.unwrap_or(0),
+            policy: policy as i32,
+            geometry_control: if open.geometry_control == WindowGeometryControl::Bidirectional {
+                pb::GeometryControl::Bidirectional as i32
+            } else {
+                pb::GeometryControl::ObserveOnly as i32
+            },
+            prefer_quic: self.options.prefer_quic,
+            audio: self.options.audio.then(|| pb::AudioOptions {
+                enabled: true,
                 ..Default::default()
-            })
-            .await?
-            .into_inner();
+            }),
+            ..Default::default()
+        }))
+        .await?;
         self.media_session_id = Some(opened.media_session_id.clone());
         let media = match opened.quic.as_ref().filter(|_| self.options.prefer_quic) {
             Some(quic) => {
@@ -443,42 +492,45 @@ impl V2Link {
                 Raw::Closed(code) => {
                     return Err(format!("media socket closed during attach ({code:?})").into())
                 }
-                early @ (Raw::Binary(_) | Raw::Loss { .. }) => {
-                    if self.early.len() < MAX_EARLY_MEDIA {
-                        self.early.push_back(early);
-                    }
+                Raw::Binary(packet) => {
+                    let bytes = packet.len();
+                    self.early.push(Raw::Binary(packet), bytes);
+                }
+                loss @ Raw::Loss { .. } => {
+                    self.early.push(loss, 0);
                 }
             }
         }
     }
 
     async fn close(&mut self) {
-        self.early.clear();
+        self.early = Held::new(MAX_EARLY_MEDIA_BYTES);
         if let Some(media) = self.media.take() {
             match media {
                 Media::Ws(mut socket) => {
-                    let _ = futures_util::SinkExt::close(&mut *socket).await;
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
                 }
                 Media::Quic(quic) => quic.close(),
             }
         }
         if let Some(id) = self.media_session_id.take() {
-            let _ = self
-                .grpc
-                .close_media(pb::CloseMediaRequest {
-                    media_session_id: id,
-                })
-                .await;
+            close_media(self.grpc.clone(), id).await;
         }
     }
 
     async fn send_v2(&mut self, message: &v2::ClientMessage) -> V2Result<()> {
         let text = encode_client_text(message);
-        match self.media.as_mut().ok_or("no media session is open")? {
-            Media::Ws(socket) => socket.send(Message::Text(text)).await?,
-            Media::Quic(quic) => quic.send_text(&text).await?,
-        }
-        Ok(())
+        let media = self.media.as_mut().ok_or("no media session is open")?;
+        let send = async {
+            match media {
+                Media::Ws(socket) => socket.send(Message::Text(text)).await?,
+                Media::Quic(quic) => quic.send_text(&text).await?,
+            }
+            V2Result::Ok(())
+        };
+        tokio::time::timeout(SEND_TIMEOUT, send)
+            .await
+            .map_err(|_| "the server stopped reading")?
     }
 
     async fn next_raw(&mut self) -> V2Result<Raw> {
@@ -552,6 +604,12 @@ impl V2Link {
                         self.audio.configure(&config);
                         return None;
                     }
+                    v2::ServerMessage::AudioTrackState(track) => {
+                        if track.state == v2::AudioTrackStateKind::Ended {
+                            self.audio.tracks.remove(&track.track_id);
+                        }
+                        return None;
+                    }
                     v2::ServerMessage::KeyframeRequested { session_id } => {
                         ServerMessage::KeyframeRequested { session_id }
                     }
@@ -573,6 +631,16 @@ impl V2Link {
                     }
                     v2::ServerMessage::WindowState(state) => ServerMessage::WindowState(state),
                     v2::ServerMessage::Stats(stats) => ServerMessage::Stats(stats.stream),
+                    // Every later batch would be rejected too: restart the
+                    // session, which starts a new sequence.
+                    v2::ServerMessage::Error {
+                        code: v2::ErrorCode::InputSequenceGap,
+                        message,
+                        ..
+                    } => ServerMessage::Error {
+                        code: ServerErrorCode::Internal,
+                        message: format!("input sequence gap: {message}"),
+                    },
                     v2::ServerMessage::Error { code, message, .. } => {
                         tracing::warn!(target: "cua_spacesd_client::v2", ?code, %message, "server error");
                         return None;
@@ -585,12 +653,47 @@ impl V2Link {
     }
 }
 
+/// Closing the socket leaves the session capturing on the server until it
+/// expires, so a link dropped by an error still closes it.
+impl Drop for V2Link {
+    fn drop(&mut self) {
+        let Some(id) = self.media_session_id.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(close_media(self.grpc.clone(), id));
+        }
+    }
+}
+
+async fn close_media(mut grpc: Grpc, media_session_id: String) {
+    let request = pb::CloseMediaRequest { media_session_id };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, grpc.close_media(request)).await;
+}
+
+async fn rpc<T>(
+    call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> V2Result<T> {
+    Ok(tokio::time::timeout(RPC_TIMEOUT, call)
+        .await
+        .map_err(|_| "the server did not answer in time")??
+        .into_inner())
+}
+
+/// What the session loop calls [`v2::capability::INPUT_INTERACTIVE`]. The
+/// batches are the same; v2 only relaxes where their sequence starts.
+const V1_INPUT_INTERACTIVE: &str = "input.interactive.v1";
+
 fn v1_opened(session: v2::SessionOpened, hello: &v2::Hello) -> SessionOpened {
     let mut capabilities = session.capabilities;
     for capability in &hello.capabilities {
         if !capabilities.contains(capability) {
             capabilities.push(capability.clone());
         }
+    }
+    let has = |name: &str| capabilities.iter().any(|capability| capability == name);
+    if has(v2::capability::INPUT_INTERACTIVE) && !has(V1_INPUT_INTERACTIVE) {
+        capabilities.push(V1_INPUT_INTERACTIVE.into());
     }
     SessionOpened {
         session_id: session.session_id,
@@ -609,6 +712,16 @@ fn v1_opened(session: v2::SessionOpened, hello: &v2::Hello) -> SessionOpened {
     }
 }
 
+/// Limits of a media WebSocket. A packet is one frame, and the default frame
+/// limit (16 MiB) is less than one uncompressed picture of a large display.
+pub fn ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_PACKET_BYTES),
+        max_frame_size: Some(MAX_PACKET_BYTES),
+        ..WebSocketConfig::default()
+    }
+}
+
 async fn connect_ws(options: &V2Options, ws_path: &str, ticket: &str) -> V2Result<Socket> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     let scheme = if options.secure { "wss" } else { "ws" };
@@ -619,6 +732,11 @@ async fn connect_ws(options: &V2Options, ws_path: &str, ticket: &str) -> V2Resul
         .next()
         .filter(|path| !path.is_empty())
         .unwrap_or("/media");
+    // Anything else would extend the host (`@elsewhere/`), and the ticket
+    // would go there.
+    if !path.starts_with('/') {
+        return Err(format!("the server's media path {path:?} is not absolute").into());
+    }
     let mut request = format!("{scheme}://{authority}{path}").into_client_request()?;
     request.headers_mut().insert(
         "sec-websocket-protocol",
@@ -631,7 +749,7 @@ async fn connect_ws(options: &V2Options, ws_path: &str, ticket: &str) -> V2Resul
     );
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
+        tokio_tungstenite::connect_async_with_config(request, Some(ws_config()), false),
     )
     .await
     .map_err(|_| "media WebSocket connect timed out")??;
@@ -653,13 +771,14 @@ struct AudioTrack {
     sample_rate: u32,
     channels: u16,
     last_sequence: Option<u32>,
+    last_pts_us: u64,
 }
 
 /// Decodes RAU2 packets per track and plays them.
 pub struct AudioPlayer {
     tracks: HashMap<u16, AudioTrack>,
     /// Packets that arrived before their track's `audio_config`.
-    unconfigured: VecDeque<Vec<u8>>,
+    unconfigured: Held<Vec<u8>>,
     output: Option<Box<dyn AudioOutput>>,
     stats: AudioStats,
 }
@@ -671,7 +790,7 @@ impl AudioPlayer {
     pub fn new(output: Option<Box<dyn AudioOutput>>) -> Self {
         Self {
             tracks: HashMap::new(),
-            unconfigured: VecDeque::new(),
+            unconfigured: Held::new(MAX_EARLY_AUDIO_BYTES),
             output,
             stats: AudioStats::default(),
         }
@@ -700,6 +819,11 @@ impl AudioPlayer {
             frame_us: u64::from(config.frame_ms) * 1_000,
             ..AudioEncodingConfig::default()
         };
+        // Each track holds decoder state, and the ids are the server's to choose.
+        if self.tracks.len() >= MAX_AUDIO_TRACKS && !self.tracks.contains_key(&config.track_id) {
+            tracing::warn!(target: "cua_spacesd_client::v2", track = config.track_id, "too many audio tracks");
+            return;
+        }
         match cua_media_codec::audio::codec::open_audio_decoder(&encoding) {
             Ok(decoder) => {
                 self.tracks.insert(
@@ -710,6 +834,7 @@ impl AudioPlayer {
                         sample_rate: format.sample_rate,
                         channels: format.channels,
                         last_sequence: None,
+                        last_pts_us: 0,
                     },
                 );
             }
@@ -717,15 +842,17 @@ impl AudioPlayer {
                 tracing::warn!(target: "cua_spacesd_client::v2", %error, track = config.track_id, "cannot decode audio track")
             }
         }
-        let (ready, waiting): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.unconfigured)
-            .into_iter()
-            .partition(|packet| {
-                cua_media_transport::audio::decode_audio_packet(packet)
-                    .is_ok_and(|(header, _)| header.track_id == config.track_id)
-            });
-        self.unconfigured = waiting;
-        for packet in ready {
-            self.packet(&packet);
+        // Those of other tracks are kept again.
+        let mut held = std::mem::replace(&mut self.unconfigured, Held::new(MAX_EARLY_AUDIO_BYTES));
+        while let Some(packet) = held.pop() {
+            let ours = cua_media_transport::audio::decode_audio_packet(&packet)
+                .is_ok_and(|(header, _)| header.track_id == config.track_id);
+            if ours {
+                self.packet(&packet);
+            } else {
+                let bytes = packet.len();
+                self.unconfigured.push(packet, bytes);
+            }
         }
     }
 
@@ -735,9 +862,7 @@ impl AudioPlayer {
             return;
         };
         let Some(track) = self.tracks.get_mut(&header.track_id) else {
-            if self.output.is_some() && self.unconfigured.len() < MAX_EARLY_MEDIA {
-                self.unconfigured.push_back(bytes.to_vec());
-            } else {
+            if self.output.is_none() || !self.unconfigured.push(bytes.to_vec(), bytes.len()) {
                 self.stats.dropped += 1;
             }
             return;
@@ -751,7 +876,8 @@ impl AudioPlayer {
         }
         self.stats.packets += 1;
         let frame_samples = usize::from(header.frame_samples);
-        if let Some(last) = track.last_sequence {
+        let restarted = track_restarted(header.discontinuity, header.pts_us, track.last_pts_us);
+        if let Some(last) = track.last_sequence.filter(|_| !restarted) {
             let gap = header.sequence.wrapping_sub(last).wrapping_sub(1);
             if !header.discontinuity
                 && gap > 0
@@ -770,6 +896,7 @@ impl AudioPlayer {
             }
         }
         track.last_sequence = Some(header.sequence);
+        track.last_pts_us = header.pts_us;
         if header.dtx || payload.is_empty() {
             return;
         }
@@ -788,6 +915,7 @@ impl AudioPlayer {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod speaker {
     use std::collections::VecDeque;
+    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Arc, Mutex};
 
     use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
@@ -798,60 +926,82 @@ pub mod speaker {
     pub struct Speaker {
         queue: Arc<Mutex<VecDeque<i16>>>,
         format: Option<(u32, u16)>,
-        stop: Option<std::sync::mpsc::Sender<()>>,
+        /// Formats for the audio thread, which ends when this is dropped.
+        formats: Option<Sender<(u32, u16)>>,
     }
 
-    impl Drop for Speaker {
-        fn drop(&mut self) {
-            self.stop.take();
+    /// Plays `queue` in the newest of `formats` until their sender is gone.
+    fn play(formats: &Receiver<(u32, u16)>, queue: &Arc<Mutex<VecDeque<i16>>>) {
+        let mut next = formats.recv().ok();
+        while let Some(format) = next {
+            // Opening a device takes far longer than a packet that asks for
+            // another format.
+            let (sample_rate, channels) = formats.try_iter().last().unwrap_or(format);
+            let _stream = open(sample_rate, channels, queue.clone());
+            next = formats.recv().ok();
+        }
+    }
+
+    fn open(
+        sample_rate: u32,
+        channels: u16,
+        queue: Arc<Mutex<VecDeque<i16>>>,
+    ) -> Option<cpal::Stream> {
+        let Some(device) = cpal::default_host().default_output_device() else {
+            tracing::warn!(target: "cua_spacesd_client::v2", "no audio output device");
+            return None;
+        };
+        let config = cpal::StreamConfig {
+            channels,
+            sample_rate: cpal::SampleRate(sample_rate),
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let stream = device.build_output_stream(
+            &config,
+            move |output: &mut [f32], _| {
+                let mut queue = queue.lock().unwrap();
+                for sample in output.iter_mut() {
+                    *sample = queue
+                        .pop_front()
+                        .map(|value| f32::from(value) / 32768.0)
+                        .unwrap_or(0.0);
+                }
+            },
+            |error| tracing::warn!(target: "cua_spacesd_client::v2", %error, "audio output error"),
+            None,
+        );
+        match stream {
+            Ok(stream) => {
+                if let Err(error) = stream.play() {
+                    tracing::warn!(target: "cua_spacesd_client::v2", %error, "audio output did not start");
+                    return None;
+                }
+                Some(stream)
+            }
+            Err(error) => {
+                tracing::warn!(target: "cua_spacesd_client::v2", %error, sample_rate, channels, "cannot open audio output");
+                None
+            }
         }
     }
 
     impl Speaker {
         fn start(&mut self, sample_rate: u32, channels: u16) {
-            self.stop.take();
             self.queue.lock().unwrap().clear();
-            let queue = self.queue.clone();
-            let (stop, stopped) = std::sync::mpsc::channel::<()>();
-            std::thread::Builder::new()
-                .name("cua-viewer-audio".into())
-                .spawn(move || {
-                    let host = cpal::default_host();
-                    let Some(device) = host.default_output_device() else {
-                        tracing::warn!(target: "cua_spacesd_client::v2", "no audio output device");
-                        return;
-                    };
-                    let config = cpal::StreamConfig {
-                        channels,
-                        sample_rate: cpal::SampleRate(sample_rate),
-                        buffer_size: cpal::BufferSize::Default,
-                    };
-                    let stream = device.build_output_stream(
-                        &config,
-                        move |output: &mut [f32], _| {
-                            let mut queue = queue.lock().unwrap();
-                            for sample in output.iter_mut() {
-                                *sample = queue.pop_front().map(|value| f32::from(value) / 32768.0).unwrap_or(0.0);
-                            }
-                        },
-                        |error| tracing::warn!(target: "cua_spacesd_client::v2", %error, "audio output error"),
-                        None,
-                    );
-                    match stream {
-                        Ok(stream) => {
-                            if let Err(error) = stream.play() {
-                                tracing::warn!(target: "cua_spacesd_client::v2", %error, "audio output did not start");
-                                return;
-                            }
-                            // Park until the Speaker is dropped or restarted.
-                            let _ = stopped.recv();
-                        }
-                        Err(error) => tracing::warn!(target: "cua_spacesd_client::v2", %error, sample_rate, channels, "cannot open audio output"),
-                    }
-                })
-                .ok();
-            self.stop = Some(stop);
-            self.format = Some((sample_rate, channels));
+            let format = (sample_rate, channels);
+            self.format = Some(format);
+            // One thread for good: the server picks every packet's format.
+            let formats = self.formats.get_or_insert_with(|| {
+                let (sender, formats) = std::sync::mpsc::channel();
+                let queue = self.queue.clone();
+                std::thread::Builder::new()
+                    .name("cua-viewer-audio".into())
+                    .spawn(move || play(&formats, &queue))
+                    .ok();
+                sender
+            });
+            // Fails only when there is no thread: no audio, then.
+            let _ = formats.send(format);
         }
     }
 
@@ -865,6 +1015,23 @@ pub mod speaker {
             queue.extend(samples.iter().copied());
             let excess = queue.len().saturating_sub(limit);
             queue.drain(..excess);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::AudioOutput as _;
+        use super::*;
+
+        #[test]
+        fn changing_formats_does_not_pile_up_audio_threads() {
+            let mut speaker = Speaker::default();
+            for index in 0..200 {
+                speaker.write(&[0; 2], if index % 2 == 0 { 48_000 } else { 44_100 }, 2);
+            }
+            // Each thread and each open stream holds the queue.
+            let holders = Arc::strong_count(&speaker.queue);
+            assert!(holders <= 3, "{holders} holders of the queue");
         }
     }
 }

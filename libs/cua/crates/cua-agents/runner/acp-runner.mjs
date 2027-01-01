@@ -144,10 +144,19 @@ if (durable) {
   } catch {}
 }
 
-const secretValues = [
-  ...Object.values(secrets),
-  ...(cfg.secretEnv ?? []).map((n) => process.env[n]),
-].filter((v) => typeof v === "string" && v.length >= 8);
+// Longest first, so a secret that starts another never leaves its rest behind.
+const longestFirst = (a) => [...new Set(a)].sort((x, y) => y.length - x.length);
+const secretValues = longestFirst(
+  [...Object.values(secrets), ...(cfg.secretEnv ?? []).map((n) => process.env[n])].filter(
+    (v) => typeof v === "string" && v.length >= 8,
+  ),
+);
+// The same as they read inside a JSON line: a key file (quotes, line breaks)
+// is escaped there, and twice when an error's data was already JSON text.
+const jsonInner = (s) => JSON.stringify(s).slice(1, -1);
+const secretJson = longestFirst(secretValues.flatMap((v) => [jsonInner(v), jsonInner(jsonInner(v))]));
+// Every way a secret reads inside a text.
+const secretForms = longestFirst([...secretValues, ...secretJson]);
 
 // ---- the epoch fence -----------------------------------------------------------
 
@@ -250,7 +259,7 @@ function appendJournal(file, line, sync) {
   checkFence();
   const fd = fs.openSync(J(file), "a", 0o600);
   try {
-    fs.writeSync(fd, line + "\n");
+    fs.appendFileSync(fd, line + "\n");
     if (sync) fs.fsyncSync(fd);
     return fs.fstatSync(fd).size;
   } finally {
@@ -271,21 +280,53 @@ function readLines(file) {
   for (const l of text.split("\n")) {
     if (!l) continue;
     try {
-      out.push(JSON.parse(l));
-    } catch {} // a torn last line
+      const v = JSON.parse(l);
+      if (v && typeof v === "object") out.push(v);
+    } catch {} // a line cut by a crash
   }
   return out;
 }
 
+// A crash or a full disk can leave the last line unfinished. End it, or the
+// next record would be joined to it and lost with it (in tools.jsonl, the
+// intent that keeps a tool call from running twice).
+function endTornLine(file) {
+  let fd;
+  try {
+    fd = fs.openSync(J(file), "r");
+  } catch {
+    return;
+  }
+  const last = Buffer.alloc(1);
+  try {
+    const { size } = fs.fstatSync(fd);
+    if (size === 0 || fs.readSync(fd, last, 0, 1, size - 1) !== 1) return;
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (last[0] !== 10) appendJournal(file, "", Boolean(durable));
+}
+endTornLine("events.jsonl");
+if (durable) endTornLine("tools.jsonl");
+
 let seq = 0;
+let prev = {};
+try {
+  prev = JSON.parse(fs.readFileSync(J("state.json"), "utf8")) ?? {};
+} catch {}
 {
   const evs = readLines("events.jsonl");
   seq = evs.length ? (evs[evs.length - 1].seq ?? 0) : 0;
+  // The launcher replaces state.json when it cannot start the run again (a
+  // failed install or clone), and knows nothing of the session. The log
+  // does: without it the next start would open a new session and send the
+  // run's first prompt a second time.
+  if (!prev.sessionId) {
+    prev.sessionId = evs.findLast((e) => e.type === "session" && typeof e.sessionId === "string")?.sessionId;
+    prev.turn = evs.reduce((n, e) => Math.max(n, Number(e.turn) || 0), prev.turn ?? 0);
+    prev.modeId ??= evs.findLast((e) => e.type === "mode")?.modeId;
+  }
 }
-let prev = {};
-try {
-  prev = JSON.parse(fs.readFileSync(J("state.json"), "utf8"));
-} catch {}
 const state = {
   status: "starting",
   turn: prev.turn ?? 0,
@@ -303,11 +344,29 @@ const state = {
   ...(durable ? { epoch: durable.epoch, degraded: false, agentRestarts: 0 } : {}),
 };
 
-function redact(s) {
+function redact(s, values = secretForms) {
   let out = s;
-  for (const v of secretValues) out = out.split(v).join("[redacted]");
+  for (const v of values) out = out.split(v).join("[redacted]");
   return out;
 }
+// A value with the secrets gone from its texts. Before any cut or whitespace
+// change: afterwards a secret no longer reads as itself and part of it stays.
+function scrub(v) {
+  if (typeof v === "string") return redact(v);
+  if (Array.isArray(v)) return v.map(scrub);
+  if (v === null || typeof v !== "object") return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x)]));
+}
+// How much of the end of `s` may be the start of a secret still being written.
+function secretStart(s) {
+  let held = 0;
+  for (const v of secretForms) {
+    for (let n = Math.min(v.length - 1, s.length); n > held; n--) if (s.endsWith(v.slice(0, n))) held = n;
+  }
+  return held;
+}
+// A record's JSON line.
+const redactLine = (line) => redact(line, secretJson);
 
 // A journal line stays small. A tool that reads an image returns it as base64 (hundreds of
 // KB, twice in one event); a command can print megabytes. The transcript keeps what the
@@ -331,15 +390,18 @@ export function shrink(v, depth = 0) {
   return out;
 }
 
-const SYNC_EVENTS = new Set(["turn_started", "turn_ended", "session", "run_exited", "driver_start", "degraded"]);
+const SYNC_EVENTS = new Set(["prompt_queued", "turn_started", "turn_ended", "session", "run_exited", "driver_start", "degraded"]);
 function emit(type, fields = {}) {
   checkFence();
   seq += 1;
-  const line = redact(
-    JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...shrink(fields) }),
+  const safe = scrub(fields);
+  // A queued prompt is journaled whole: after a crash it is sent from here.
+  const kept = type === "prompt_queued" ? safe : shrink(safe);
+  const line = redactLine(
+    JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...kept }),
   );
   appendJournal("events.jsonl", line, Boolean(durable) && SYNC_EVENTS.has(type));
-  if (durable) logActivity({ turn: state.turn, epoch: durable.epoch, type, ...fields });
+  if (durable) logActivity({ turn: state.turn, epoch: durable.epoch, type, ...safe });
 }
 
 // A short readable line on stdout for what happens in a durable run, so
@@ -391,7 +453,7 @@ export function activityLine(ev, toolStatusSeen = toolSeen) {
 function logActivity(ev) {
   try {
     const line = activityLine(ev);
-    if (line) process.stdout.write(`${new Date().toISOString().slice(11, 19)} ${redact(line)}\n`);
+    if (line) process.stdout.write(`${new Date().toISOString().slice(11, 19)} ${line}\n`);
   } catch {}
 }
 
@@ -432,6 +494,8 @@ function canonical(v) {
   return JSON.stringify(v);
 }
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+// The end of a long text: where an interrupted message had got to.
+const clipStart = (s, n) => (s.length > n ? "…" + s.slice(s.length - n + 1) : s);
 
 function applyRecord(r) {
   let e = byId.get(r.toolCallId);
@@ -468,7 +532,7 @@ for (const r of readLines("tools.jsonl")) {
 function ledger(kind, toolCallId, fields = {}) {
   lseq += 1;
   const rec = { seq: lseq, ts: Date.now(), epoch: durable.epoch, turn: state.turn, kind, toolCallId, ...fields };
-  const end = appendJournal("tools.jsonl", redact(JSON.stringify(rec)), true);
+  const end = appendJournal("tools.jsonl", redactLine(JSON.stringify(rec)), true);
   applyRecord(rec);
   return { rec, end };
 }
@@ -509,10 +573,11 @@ function toolLabel(title, raw) {
 
 function noteTool(tc) {
   const old = toolInfo.get(tc.toolCallId) ?? {};
+  const input = scrub(tc.rawInput);
   const info = {
-    name: toolLabel(tc.title, tc.rawInput) ?? old.name ?? tc.kind ?? "tool",
+    name: toolLabel(scrub(tc.title), input) ?? old.name ?? tc.kind ?? "tool",
     toolKind: tc.kind ?? old.toolKind ?? "other",
-    input: tc.rawInput !== undefined ? tc.rawInput : old.input,
+    input: input !== undefined ? input : old.input,
   };
   info.digest = tc.rawInput !== undefined ? digestOf(tc.rawInput) : (old.digest ?? digestOf(info.name));
   toolInfo.set(tc.toolCallId, info);
@@ -521,10 +586,10 @@ function noteTool(tc) {
 
 function resultSummary(update) {
   let s = "";
-  const raw = update.rawOutput;
+  const raw = scrub(update.rawOutput);
   if (raw !== undefined && raw !== null) s = typeof raw === "string" ? raw : JSON.stringify(raw);
   else {
-    s = (update.content ?? [])
+    s = scrub(update.content ?? [])
       .map((c) => (c?.content?.type === "text" ? c.content.text : c?.type === "diff" ? `diff ${c.path}` : ""))
       .filter(Boolean)
       .join(" ");
@@ -606,11 +671,13 @@ export function buildRecoveryNote({ epoch, prevEpoch, interrupted, entries: es, 
       lines.push("", "Earlier requests in this run:");
       for (const p of history.prompts.slice(-8)) lines.push(`- ${userSays(p)}`);
     }
-    if (history.lastAssistant) lines.push("", "Your last message before the interruption:", `> ${clip(history.lastAssistant.replace(/\s+/g, " ").trim(), 1500)}`);
+    if (history.lastAssistant) lines.push("", "Your last message before the interruption:", `> ${clipStart(history.lastAssistant.replace(/\s+/g, " ").trim(), 1500)}`);
   }
   lines.push("", interrupted ? "Continue the request from where it stopped." : "Carry on with the next request.");
   return lines.join("\n");
 }
+
+const PROSE_ENDS = new Set(["tool_call", "agent_thought_chunk", "user_message_chunk", "turn_started", "turn_ended", "error", "run_exited", "permission"]);
 
 // What the journal says about the turns: the open (interrupted) one, the
 // prompts that were queued but never started, and a short history.
@@ -622,9 +689,16 @@ function planFromJournal() {
   const started = new Set();
   const queued = new Map();
   const prompts = [];
+  // One message is journaled in many chunks (every 250 ms); what ends it is
+  // what ends a stretch of prose for the clients (subagents.rs `ends_prose`).
   let lastAssistant = "";
+  let speaking = false;
   let sawStart = false;
   for (const e of evs) {
+    const said = e.type === "update" && e.update?.sessionUpdate === "agent_message_chunk" && !parentTool(e.update) && e.update.content?.text;
+    if (said) lastAssistant = speaking ? lastAssistant + said : said;
+    if (said) speaking = true;
+    else if (PROSE_ENDS.has(e.type === "update" ? e.update?.sessionUpdate : e.type)) speaking = false;
     lastEpoch = Math.max(lastEpoch, e.epoch ?? 0);
     if ((e.epoch ?? 0) < (durable?.epoch ?? Infinity)) prevEpoch = Math.max(prevEpoch, e.epoch ?? 0);
     if (e.type === "turn_started") {
@@ -637,18 +711,20 @@ function planFromJournal() {
       open = null;
     } else if (e.type === "prompt_queued") {
       queued.set(e.msgId, e);
-    } else if (e.type === "update" && e.update?.sessionUpdate === "agent_message_chunk" && e.update.content?.text) {
-      lastAssistant = e.update.content.text;
     }
   }
   const unstarted = [...queued.values()].filter((q) => !started.has(q.msgId));
-  return { open, unstarted, sawStart, lastEpoch, prevEpoch, history: { prompts, lastAssistant }, hadJournal: evs.length > 0 };
+  return { open, unstarted, taken: new Set(queued.keys()), sawStart, lastEpoch, prevEpoch, history: { prompts, lastAssistant }, hadJournal: evs.length > 0 };
 }
 
 // ---- update journaling ---------------------------------------------------------
 
-// Consecutive text chunks of one kind become one event, flushed on a kind
-// change, a non-chunk update, or after 250 ms.
+// The call that started the subagent an update is of (none: the agent's own).
+const parentTool = (update) => update?._meta?.claudeCode?.parentToolUseId ?? undefined;
+
+// Consecutive text chunks of one kind and speaker (the agent, or one of its
+// subagents) become one event, flushed on a change of either, a non-chunk
+// update, or after 250 ms.
 let pending = null;
 let pendingTimer = null;
 function flush() {
@@ -658,17 +734,31 @@ function flush() {
   const p = pending;
   pending = null;
   emit("update", {
-    update: { sessionUpdate: p.kind, content: { type: "text", text: p.text }, ...(p.messageId ? { messageId: p.messageId } : {}) },
+    update: { sessionUpdate: p.kind, content: { type: "text", text: p.text }, ...(p.messageId ? { messageId: p.messageId } : {}), ...(p.parent ? { _meta: { claudeCode: { parentToolUseId: p.parent } } } : {}) },
   });
+}
+// The timer's flush: an end that may be the start of a secret waits for the
+// text that follows it, or the two halves would be journaled apart.
+function flushSettled() {
+  pendingTimer = null;
+  if (!pending) return;
+  const { text: written, ...rest } = pending;
+  const text = redact(written); // a whole secret is not cut by its own last letters
+  const at = text.length - secretStart(text);
+  if (at === 0) return;
+  pending = { ...rest, text: text.slice(0, at) };
+  flush();
+  if (at < text.length) pending = { ...rest, text: text.slice(at) };
 }
 function onUpdate(update) {
   const kind = update.sessionUpdate;
   const chunk = (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk") && update.content?.type === "text";
   if (chunk) {
-    if (pending && (pending.kind !== kind || pending.messageId !== update.messageId)) flush();
-    if (!pending) pending = { kind, text: "", messageId: update.messageId };
+    const parent = parentTool(update);
+    if (pending && (pending.kind !== kind || pending.messageId !== update.messageId || pending.parent !== parent)) flush();
+    if (!pending) pending = { kind, text: "", messageId: update.messageId, parent };
     pending.text += update.content.text;
-    if (!pendingTimer) pendingTimer = setTimeout(flush, 250);
+    if (!pendingTimer) pendingTimer = setTimeout(flushSettled, 250);
     return;
   }
   flush();
@@ -736,7 +826,7 @@ async function checkKey(spec) {
 }
 const keyCheck = checkKey(cfg.keyCheck).catch(() => null);
 
-const agentLog = fs.openSync(P("agent.log"), "a");
+const agentLog = fs.openSync(P("agent.log"), "a", 0o600);
 const logStart = fs.fstatSync(agentLog).size;
 
 // Node reports a missing working folder, a missing program and a missing
@@ -774,15 +864,30 @@ function spawnProblem(error) {
   return "";
 }
 
-function diagnostic(error, phase) {
+// The last 4 KB this agent wrote to its log. It starts after a secret that
+// lies across that point: half a secret would not be redacted.
+const LOG_TAIL = 4096;
+function agentLogTail() {
+  const secrets = secretForms.map((v) => Buffer.from(v));
+  const longest = Math.max(0, ...secrets.map((b) => b.length));
   const size = fs.fstatSync(agentLog).size;
-  const tail = Buffer.alloc(Math.min(4096, size - logStart));
+  const buf = Buffer.alloc(Math.min(LOG_TAIL + longest, size - logStart));
   const fd = fs.openSync(P("agent.log"), "r");
   try {
-    fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+    fs.readSync(fd, buf, 0, buf.length, size - buf.length);
   } finally {
     fs.closeSync(fd);
   }
+  let start = Math.max(0, buf.length - LOG_TAIL);
+  for (const b of secrets) {
+    const at = start > 0 ? buf.lastIndexOf(b, start - 1) : -1;
+    if (at >= 0) start = Math.max(start, at + b.length);
+  }
+  return buf.subarray(start);
+}
+
+function diagnostic(error, phase) {
+  const tail = agentLogTail();
   // macOS reports a missing shebang interpreter as exit 127 from env, not ENOENT.
   const why = phase === "spawn" ? spawnProblem(error) : error?.exit127 ? spawnProblem({ code: "ENOENT" }) : "";
   return redact((why ? `${why}\n` : "")
@@ -885,12 +990,31 @@ function finish(code, why, message = null) {
   const failed = code !== 0;
   emit("run_exited", { code, reason: why, resumable: Boolean(state.sessionId && state.loadSession) });
   save({ status: failed ? "failed" : "exited", error: failed ? redact(message ?? why) : null, exitCode: code });
-  try {
-    child?.kill("SIGTERM");
-  } catch {}
   const exit = () => process.exit(code);
-  setTimeout(exit, 1200).unref();
-  endAgentSessions().finally(() => setTimeout(exit, 300).unref());
+  setTimeout(exit, AGENT_STOP_MS + 1200).unref();
+  Promise.allSettled([stopAgent(), endAgentSessions()]).finally(() => setTimeout(exit, 300).unref());
+}
+
+// Ends the agent process: asked to first, killed when it does not go, so a
+// finished run never leaves an agent (with its credentials) running.
+const AGENT_STOP_MS = 3000;
+function stopAgent() {
+  const c = child;
+  if (!c?.pid || c.exitCode !== null || c.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        c.kill("SIGKILL");
+      } catch {}
+    }, AGENT_STOP_MS);
+    c.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      c.kill("SIGTERM");
+    } catch {}
+  });
 }
 // A stopped durable runner is a crash to the re-driver (it never reports
 // "done" because something killed it).
@@ -985,7 +1109,8 @@ function makeClient(myGen) {
     .client({ name: "cua-agent-runner" })
     .onRequest(acp.methods.client.session.requestPermission, (ctx) => answerPermission(ctx.params))
     .onNotification(acp.methods.client.session.update, (ctx) => {
-      // History replayed by session/load is already in events.jsonl.
+      // History replayed by session/load (or Hermes's session/resume) is
+      // already in events.jsonl. Drop it before text chunks are buffered.
       if (!replaying && myGen === gen) onUpdate(ctx.params.update);
     });
 }
@@ -1002,7 +1127,7 @@ if (durable) {
   // taken just before a crash) is queued again; one that started is not.
   const first = [];
   if (cfg.prompt && !plan.sawStart) first.push({ op: "prompt", text: cfg.prompt, files: cfg.files ?? [], msgId: "initial" });
-  for (const q of plan.unstarted) first.push({ op: "prompt", text: q.text, files: q.files ?? [], msgId: q.msgId });
+  for (const q of plan.unstarted) first.push({ op: "prompt", text: q.text, files: q.files ?? [], msgId: q.msgId, model: q.model });
   queue.push(...first);
 } else if (cfg.prompt && !prev.sessionId) {
   queue.push({ op: "prompt", text: cfg.prompt, files: cfg.files ?? [], first: true });
@@ -1031,10 +1156,14 @@ function drainInbox() {
     }
     if (durable && msg.op === "prompt") {
       msg.msgId = `inbox-${n}`;
-      emit("prompt_queued", { msgId: msg.msgId, text: msg.text, files: msg.files ?? [] });
+      // Journaled by a runner that died before it moved the file away: the
+      // journal has queued it already, or its turn has started.
+      if (!plan.taken.has(msg.msgId)) {
+        emit("prompt_queued", { msgId: msg.msgId, text: msg.text, files: msg.files ?? [], ...(msg.model ? { model: msg.model } : {}) });
+      } else msg = null;
     }
     fs.renameSync(f, path.join(inbox, "done", n));
-    queue.push(msg);
+    if (msg) queue.push(msg);
   }
 }
 
@@ -1164,12 +1293,12 @@ async function drive(a) {
     };
     let degraded = false;
     if (wantSession && loadSession) {
+      replaying = true;
       try {
         let res;
         if (canResume) {
           res = await requestStartup(acp.methods.agent.session.resume, { sessionId: wantSession, ...request }, "session resume");
         } else {
-          replaying = true;
           res = await requestStartup(acp.methods.agent.session.load, { sessionId: wantSession, ...request }, "session load");
         }
         sessionId = wantSession;
@@ -1341,6 +1470,7 @@ async function drive(a) {
           const ns = await openNewSession();
           sessionId = ns.sessionId;
           modes = ns.modes ?? null;
+          configOptions = ns.configOptions ?? null;
         } catch (e) {
           if (stale()) return;
           emit("error", { message: withAuthHint(e?.message ?? String(e), e), code: e?.code ?? null, data: e?.data ?? null });
@@ -1349,6 +1479,8 @@ async function drive(a) {
         save({ sessionId, degraded: true });
         emit("session", { sessionId, resumed: false, modes });
         await applyMode();
+        await applyModel(msg.model); // the new session has the agent's default
+        if (stale()) return;
         const p = planFromJournal();
         const note = buildRecoveryNote({
           epoch: durable.epoch,
@@ -1384,8 +1516,13 @@ async function drive(a) {
       if (stale()) return;
       if (failure) throw failure;
       drainInbox();
-      while (queue.length && queue[0].op !== "prompt") {
-        const m = queue.shift();
+      for (;;) {
+        // A cancel or a stop is for now, whatever prompts wait for the turn
+        // in flight. A cancel with no turn in flight is for the turn of the
+        // prompt sent before it, so it waits for that one to start.
+        const i = queue.findIndex((q) => q.op !== "prompt");
+        if (i < 0 || (i > 0 && !running && queue[i].op !== "stop")) break;
+        const [m] = queue.splice(i, 1);
         if (m.op === "cancel") {
           if (running) {
             emit("cancel_requested", {});

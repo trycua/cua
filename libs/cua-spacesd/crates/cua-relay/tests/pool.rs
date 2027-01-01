@@ -578,6 +578,89 @@ async fn the_mailbox_carries_requests_to_the_holder_and_answers_back() {
     assert_eq!(v["epoch"], 0);
 }
 
+/// An account whose holder does not take, or takes and does not read, is
+/// refused past its bytes; what a sender that hung up had queued is free at
+/// once, and the largest request still goes through.
+#[tokio::test]
+async fn the_mailbox_holds_a_limited_number_of_bytes() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let holder = device(&issuer, &base, "ada").await;
+    keys(&base, &holder, &[&holder]).await;
+    let (_, v) = holder.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+
+    let request = |path: &str, body: Vec<u8>| {
+        reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .bearer_auth(&holder.token)
+            .header("x-cua-device-session", &holder.session)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let mut large = sealed(1);
+    large["c"] = json!("A".repeat(63 << 20));
+    let large = json!({"method": "submit", "params": {"sealed": large}}).to_string();
+    let send = || tokio::spawn(request("/v1/pool/rpc", large.clone().into_bytes()));
+    let waiting = |n: u64| {
+        let (holder, base) = (&holder, &base);
+        async move {
+            for _ in 0..600 {
+                let (_, v) = holder.get(base, "/v1/pool").await;
+                if v["waiting_requests"] == n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("never {n} requests waiting");
+        }
+    };
+
+    let first = send();
+    waiting(1).await;
+    let second = send();
+    waiting(2).await;
+    let r = send().await.unwrap().unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.headers().contains_key("retry-after"));
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "busy");
+
+    // One sender hangs up: its request goes, and there is room again.
+    first.abort();
+    waiting(1).await;
+    let third = send();
+    waiting(2).await;
+
+    // The holder takes them, one at a time, and reads neither.
+    let take = || {
+        let body = json!({"epoch": e, "wait_ms": 0}).to_string();
+        request("/v1/pool/rpc/take", body.into_bytes())
+    };
+    let unread = take().await.unwrap();
+    waiting(1).await;
+    let read = take().await.unwrap();
+    waiting(0).await;
+    let r = send().await.unwrap().unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Read, a request is whole and its bytes are free.
+    let v: Value = read.json().await.unwrap();
+    assert_eq!(v["requests"].as_array().unwrap().len(), 1);
+    let got = &v["requests"][0];
+    assert_eq!(got["method"], "submit");
+    assert_eq!(got["caller"]["account"], "ada");
+    let c = got["params"]["sealed"]["c"].as_str().unwrap();
+    assert_eq!(c.len(), 63 << 20);
+    let fourth = send();
+    waiting(1).await;
+    drop(unread);
+    for t in [second, third, fourth] {
+        t.abort();
+    }
+    waiting(0).await;
+}
+
 #[tokio::test]
 async fn an_unenrolled_caller_is_refused() {
     let issuer = FakeIssuer::new(ISSUER);
@@ -956,4 +1039,214 @@ async fn devices_still_enroll_while_the_reserve_refuses_pool_appends() {
         metrics.contains("cua_relay_pool_writes_refused_total{reason=\"disk_reserve\"} 1"),
         "{metrics}"
     );
+}
+
+/// `lease.json` names the snapshot the pool is at. When it cannot be saved,
+/// the snapshot it names must still be the one on disk: clients open a
+/// snapshot only under its own seq.
+#[tokio::test]
+async fn a_snapshot_whose_lease_was_not_saved_does_not_replace_the_old_one() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("relay.json");
+    let base = start(&issuer, Some(state.clone())).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let list = entries(1, json!([{"kind": "a"}, {"kind": "b"}, {"kind": "c"}]));
+    let (s, v) = a.append(&base, e, 0, list).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let encode = |v: &Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
+    let (first, second) = (encode(&sealed(1)), encode(&sealed(1)));
+    let put = |base: String, seq: u64, data: String| {
+        let a = &a;
+        async move {
+            let body = json!({"epoch": e, "seq": seq, "data": data});
+            a.put(&base, "/v1/pool/snapshot", body).await
+        }
+    };
+    let (s, v) = put(base.clone(), 1, first.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // A directory in its place: the lease cannot be replaced.
+    let lease = pool_dir(&state).join("lease.json");
+    let saved = std::fs::read(&lease).unwrap();
+    std::fs::remove_file(&lease).unwrap();
+    std::fs::create_dir(&lease).unwrap();
+    let (s, v) = put(base.clone(), 3, second.clone()).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["code"], "storage", "{v}");
+    assert_eq!(v["error"], "internal server error", "{v}");
+    std::fs::remove_dir(&lease).unwrap();
+    std::fs::write(&lease, saved).unwrap();
+
+    let base = start(&issuer, Some(state.clone())).await;
+    let (_, v) = a.get(&base, "/v1/pool/snapshot").await;
+    assert_eq!((&v["seq"], &v["data"]), (&json!(1), &json!(first)));
+
+    // Written again, it is the one the next start finds.
+    let (s, v) = put(base, 3, second.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let base = start(&issuer, Some(state.clone())).await;
+    let (_, v) = a.get(&base, "/v1/pool/snapshot").await;
+    assert_eq!((&v["seq"], &v["data"]), (&json!(3), &json!(second)));
+
+    // Stopped between saving the lease and settling the snapshot.
+    let pool = pool_dir(&state);
+    std::fs::rename(pool.join("snapshot.bin"), pool.join("snapshot-3.bin")).unwrap();
+    std::fs::write(pool.join("snapshot.bin"), "old").unwrap();
+    let base = start(&issuer, Some(state.clone())).await;
+    let (_, v) = a.get(&base, "/v1/pool/snapshot").await;
+    assert_eq!((&v["seq"], &v["data"]), (&json!(3), &json!(second)));
+    assert!(!pool.join("snapshot-3.bin").exists());
+}
+
+/// The keys of ended jobs are kept one per line: a key with a line break would
+/// come back as two others, and its job could end twice.
+#[tokio::test]
+async fn a_job_key_with_a_line_break_is_refused() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    for job in ["j\n1", "j1\r"] {
+        let list = entries(1, json!([{"kind": "end", "job": job, "terminal": true}]));
+        let (s, v) = a.append(&base, e, 0, list).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{job:?}: {v}");
+        assert_eq!(v["code"], "invalid");
+    }
+}
+
+#[tokio::test]
+async fn reading_after_the_last_possible_entry_finds_nothing() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let (s, _) = a
+        .append(&base, e, 0, entries(1, json!([{"kind": "a"}])))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let url = format!("{base}/v1/pool/log?after={}", u64::MAX);
+    let r = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(&a.token)
+        .header("x-cua-device-session", &a.session)
+        .send()
+        .await
+        .expect("an answer");
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn a_release_of_another_epoch_does_not_claim_to_have_released() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    let b = device(&issuer, &base, "ada").await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    for (epoch, released, next) in [
+        (e + 1, false, StatusCode::CONFLICT),
+        (e, true, StatusCode::OK),
+    ] {
+        let (_, v) = a
+            .post(&base, "/v1/pool/release", json!({"epoch": epoch}))
+            .await;
+        assert_eq!(v["released"], released, "epoch {epoch}");
+        let (s, v) = b.lease(&base, 0, 10, 60_000).await;
+        assert_eq!(s, next, "{v}");
+    }
+}
+
+/// A log is read a page of bytes at a time: following the pages gives every
+/// entry once, in order.
+#[tokio::test]
+async fn a_large_log_is_read_in_pages() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    // The third is larger than a page.
+    let sizes = [6 << 20, 6 << 20, 20 << 20, 6 << 20];
+    for (from, size) in sizes.into_iter().enumerate() {
+        let mut list = entries(1, json!([{"kind": "a"}]));
+        list[0]["data"]["c"] = json!("A".repeat(size));
+        let (s, v) = a.append(&base, e, from as u64, list).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let mut pages = Vec::new();
+    let mut at = 0;
+    loop {
+        let (s, v) = a.get(&base, &format!("/v1/pool/log?after={at}")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["head"], 4);
+        let seqs: Vec<u64> = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        let Some(last) = seqs.last() else { break };
+        at = *last;
+        pages.push(seqs);
+    }
+    assert_eq!(pages, [vec![1, 2], vec![3], vec![4]]);
+}
+
+/// Answers nobody reads are counted: past the account's limit a read is
+/// refused, and there is room again once one is given up.
+#[tokio::test]
+async fn unread_snapshots_hold_a_limited_number_of_bytes() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let mut snap = sealed(1);
+    snap["c"] = json!("A".repeat(40 << 20));
+    let data = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&snap).unwrap());
+    let body = json!({"epoch": e, "seq": 0, "data": data});
+    let (s, v) = a.put(&base, "/v1/pool/snapshot", body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let read = || async {
+        reqwest::Client::new()
+            .get(format!("{base}/v1/pool/snapshot"))
+            .bearer_auth(&a.token)
+            .header("x-cua-device-session", &a.session)
+            .send()
+            .await
+            .unwrap()
+    };
+    let first = read().await;
+    let second = read().await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let refused = read().await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.headers().contains_key("retry-after"));
+    assert_eq!(refused.json::<Value>().await.unwrap()["code"], "busy");
+
+    // One is given up, the other read whole: both make room.
+    drop(first);
+    let v: Value = second.json().await.unwrap();
+    assert!(v["data"] == data.as_str(), "the snapshot arrives whole");
+    for _ in 0..100 {
+        if read().await.status() == StatusCode::OK {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no room was made");
 }

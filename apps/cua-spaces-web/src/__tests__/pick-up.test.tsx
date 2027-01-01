@@ -157,7 +157,7 @@ describe("the new setup's Ready screen", () => {
 });
 
 describe("Continue on", () => {
-  it("lists only your other computers that could run the chat, each once, and fits the window", async () => {
+  it("lists only your other computers that could run the chat, each once", async () => {
     const demo = createDemoAdapter({ latencyMs: 1 });
     const extra = [
       { id: "browser-1", name: "Web browser", via: "relay", online: true, os: "web", current: false, device: true, limits: [] },
@@ -187,10 +187,6 @@ describe("Continue on", () => {
     expect(ids).toEqual(["mac-mini", "linux-box"]);
     expect(document.body.textContent).not.toContain("Web browser");
     expect(q("[data-continue-on-offline]")?.textContent).toBe("1 more computer is offline.");
-    // It scrolls inside the room the window has rather than running off it.
-    const menu = q("[data-continue-on-menu]")!;
-    expect(menu.className).toContain("max-h-[min(480px,var(--available-height))]");
-    expect(menu.className).toContain("overflow-y-auto");
   });
 });
 

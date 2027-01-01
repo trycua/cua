@@ -5,10 +5,6 @@
             "path": ".."
         },
         {
-            "name": "agent",
-            "path": "../libs/python/agent"
-        },
-        {
             "name": "som",
             "path": "../libs/python/som"
         },
@@ -36,7 +32,6 @@
         ],
         "python.analysis.extraPaths": [
             "${workspaceFolder:cua-root}/libs/python/core",
-            "${workspaceFolder:cua-root}/libs/python/agent",
             "${workspaceFolder:cua-root}/libs/python/som",
             "${workspaceFolder:cua-root}/.vscode/typings"
         ],
@@ -62,10 +57,6 @@
         ],
         "python.analysis.packageIndexDepths": [
             {
-                "name": "agent",
-                "depth": 2
-            },
-            {
                 "name": "som",
                 "depth": 2
             },
@@ -76,7 +67,6 @@
         ],
         "python.autoComplete.extraPaths": [
             "${workspaceFolder:cua-root}/libs/python/core",
-            "${workspaceFolder:cua-root}/libs/python/agent",
             "${workspaceFolder:cua-root}/libs/python/som"
         ],
         "python.languageServer": "None",

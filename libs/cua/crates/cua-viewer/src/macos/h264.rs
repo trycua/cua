@@ -81,6 +81,9 @@ extern "C" {
     ) -> *const c_void;
     fn CFRelease(value: *const c_void);
     fn CFRetain(value: *const c_void) -> *const c_void;
+    // Structs CoreFoundation only wants the address of.
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     static kCFBooleanTrue: *const c_void;
 }
 
@@ -133,7 +136,11 @@ impl H264Decoder {
                 self.needs_keyframe = true;
                 return Ok(None);
             };
-            self.native = Some(NativeDecoder::new(sps, pps)?);
+            // Without a decoder every later frame is skipped, so a failure
+            // here must ask for the next keyframe too.
+            self.native = Some(
+                NativeDecoder::new(sps, pps).inspect_err(|_| self.keyframe_request_sent = false)?,
+            );
             self.needs_keyframe = false;
             self.keyframe_request_sent = false;
         }
@@ -456,19 +463,15 @@ fn sample_buffer(
         .ok_or_else(|| format!("CMSampleBufferCreateReady returned {status}"))
 }
 
+/// The dictionary owns what is in it: the decoder session keeps it for longer
+/// than this.
 struct BgraAttributes {
     dictionary: NonNull<c_void>,
-    pixel_format_number: NonNull<c_void>,
-    io_surface_properties: NonNull<c_void>,
 }
 
 impl Drop for BgraAttributes {
     fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.dictionary.as_ptr());
-            CFRelease(self.pixel_format_number.as_ptr());
-            CFRelease(self.io_surface_properties.as_ptr());
-        }
+        unsafe { CFRelease(self.dictionary.as_ptr()) };
     }
 }
 
@@ -514,22 +517,17 @@ fn bgra_attributes() -> Result<BgraAttributes, String> {
             keys.as_ptr(),
             values.as_ptr(),
             keys.len() as isize,
-            std::ptr::null(),
-            std::ptr::null(),
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
         )
     };
-    let Some(dictionary) = NonNull::new(dictionary.cast_mut()) else {
-        unsafe {
-            CFRelease(io_surface_properties.as_ptr());
-            CFRelease(number.as_ptr());
-        }
-        return Err("CFDictionaryCreate returned null".into());
-    };
-    Ok(BgraAttributes {
-        dictionary,
-        pixel_format_number: number,
-        io_surface_properties,
-    })
+    unsafe {
+        CFRelease(io_surface_properties.as_ptr());
+        CFRelease(number.as_ptr());
+    }
+    let dictionary =
+        NonNull::new(dictionary.cast_mut()).ok_or("CFDictionaryCreate returned null")?;
+    Ok(BgraAttributes { dictionary })
 }
 
 fn avcc_sample(nals: &[&[u8]]) -> Result<Vec<u8>, String> {
@@ -605,10 +603,61 @@ mod tests {
     }
 
     #[test]
+    fn a_keyframe_that_opens_no_decoder_asks_for_another() {
+        let descriptor = VideoFrameDescriptor {
+            session_id: cua_media_protocol::WindowSessionId("h264-recovery".into()),
+            sequence: cua_media_protocol::FrameSequence(1),
+            geometry_epoch: cua_media_protocol::GeometryEpoch(1),
+            codec_epoch: CodecEpoch(1),
+            width_px: 64,
+            height_px: 64,
+            capture_timestamp_us: 1,
+            encode_duration_us: None,
+            codec: cua_media_protocol::VideoCodec::H264,
+            keyframe: true,
+        };
+        let mut decoder = H264Decoder::new();
+        let delta = [0, 0, 0, 1, 0x41, 1, 2];
+        assert!(decoder
+            .decode(descriptor.clone(), &delta)
+            .unwrap()
+            .is_none());
+        assert!(decoder.take_keyframe_request());
+        let bad_keyframe = [0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 1];
+        assert!(decoder.decode(descriptor, &bad_keyframe).is_err());
+        assert!(decoder.take_keyframe_request());
+    }
+
+    #[test]
     fn decoded_dimensions_allow_videotoolbox_chroma_alignment() {
         assert!(decoded_dimension_matches(750, 751));
         assert!(decoded_dimension_matches(751, 751));
         assert!(decoded_dimension_matches(752, 751));
         assert!(!decoded_dimension_matches(749, 751));
+    }
+
+    /// The decoder session holds on to the attributes it was given, so what
+    /// they name must live as long as they do.
+    #[test]
+    fn decoder_attributes_keep_what_is_in_them() {
+        extern "C" {
+            fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void)
+                -> *const c_void;
+            fn CFGetRetainCount(value: *const c_void) -> isize;
+        }
+        let attributes = bgra_attributes().unwrap();
+        let dictionary = attributes.dictionary.as_ptr();
+        unsafe {
+            let properties = CFDictionaryGetValue(dictionary, kCVPixelBufferIOSurfacePropertiesKey);
+            assert!(!properties.is_null());
+            CFRetain(properties);
+            // As the session does.
+            CFRetain(dictionary);
+            drop(attributes);
+            assert_eq!(CFGetRetainCount(properties), 2, "freed under the session");
+            CFRelease(dictionary);
+            assert_eq!(CFGetRetainCount(properties), 1);
+            CFRelease(properties);
+        }
     }
 }

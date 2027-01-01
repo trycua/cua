@@ -189,6 +189,11 @@ describe("scrubbing", () => {
     expect(stripUrl("app://x/spaces/1?token=a#h")).toBe("app://x/spaces/1");
   });
 
+  it("preserves the file:// scheme when scrubbing file URLs", () => {
+    expect(scrubString("file:///Users/jane/app.asar/main.cjs")).toBe("file://~/app.asar/main.cjs");
+    expect(scrubString("file:///C:/Users/Jane/app/main.cjs")).toBe("file:///~/app/main.cjs");
+  });
+
   const event = () => ({
     message: "Open 'Jane's Space'",
     logentry: { message: "x" },
@@ -235,6 +240,23 @@ describe("scrubbing", () => {
     expect(out).toMatchObject({ server_name: "" });
     for (const k of ["message", "logentry", "user", "breadcrumbs"]) expect(out).not.toHaveProperty(k);
     expect(JSON.stringify(out)).not.toMatch(/jane|Jane|bob|frag|token/);
+  });
+
+  it("scrubs home-directory paths in exception type and module", () => {
+    const e = {
+      exception: {
+        values: [
+          { type: "/Users/jane/app/CustomError", value: "oops", module: "/Users/jane/app/auth" },
+          { type: "NetworkError", module: "/home/bob/server/net" },
+        ],
+      },
+    };
+    const out = scrubEvent(e);
+    expect(out.exception!.values![0]!.type).toBe("~/app/CustomError");
+    expect(out.exception!.values![0]!.module).toBe("~/app/auth");
+    expect(out.exception!.values![1]!.type).toBe("NetworkError");
+    expect(out.exception!.values![1]!.module).toBe("~/server/net");
+    expect(JSON.stringify(out)).not.toMatch(/jane|bob/i);
   });
 
   it("does not change the event it was given", () => {

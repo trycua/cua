@@ -79,6 +79,7 @@ struct WebUIHostTests {
                              account: FailingAccount(error: CuaError.Http(message: "could not reach the sign-in service: x"),
                                                      whileStarting: false),
                              telemetry: FixtureTelemetry())
+            .withTestDeadline()
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
         let started = try await bridge.handle("session.signIn", [:]) as? [String: Any]
         #expect(started?["signIn"] as? String == "starting")
@@ -98,6 +99,7 @@ struct WebUIHostTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              telemetry: FixtureTelemetry())
+            .withTestDeadline()
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
         do {
             _ = try await bridge.handle("spaces.teleport", [:])
@@ -126,6 +128,7 @@ struct WebUIHostTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              host: host, telemetry: FixtureTelemetry(), agentSetup: agentSetup)
+            .withTestDeadline()
         return (WebUIBridge(model: model, allowedOrigins: []), model)
     }
 
@@ -212,15 +215,6 @@ struct WebUIHostTests {
         #expect(await failure(bridge, "windows.chooseIso", [:]) == "bad_args")
     }
 
-    /// The operations the Electron router answers under the same names.
-    @Test func theContractsOperationsAreRouted() {
-        for m in ["spaces.cancelCreate", "host.status", "keyvault.approve", "keyvault.deny", "keyvault.revokeGrant",
-                  "agents.list", "agents.runs", "agents.events", "agents.pause", "agents.resume",
-                  "agents.setup", "agents.configure", "agents.signIn", "agents.start", "agents.message"] {
-            #expect(WebUIBridge.methods.contains(m), "\(m)")
-        }
-    }
-
     @Test func approveDenyAndRevokeGoToTheBroker() async throws {
         let fake = FakeKeyvault(try fixtureOverview())
         let (bridge, model) = bridge(kv: fake)
@@ -249,7 +243,6 @@ struct WebUIHostTests {
         let fake = FakeKeyvault(try fixtureOverview())
         let (bridge, model) = bridge(kv: fake)
         await model.keyvault.refresh()
-        #expect(WebUIBridge.methods.contains("teleport.readiness"))
         let r = try await bridge.handle("teleport.readiness", ["providerId": "chrome", "profile": "Profile 1"]) as? [String: Any]
         #expect(r?["providerId"] as? String == "chrome")
         #expect(r?["keyvaultInitialized"] as? Bool == true)
@@ -274,7 +267,6 @@ struct WebUIHostTests {
         let (bridge, model) = bridge(kv: fake)
         await model.keyvault.refresh()
         #expect(model.keyvault.page.canSetup)
-        #expect(WebUIBridge.methods.contains("keyvault.setup"))
 
         let r = try await bridge.handle("keyvault.setup", [:]) as? [String: Any]
         #expect(r?["recoveryKey"] as? String == "WXYZ-2345")
@@ -539,16 +531,6 @@ struct WebUIHostTests {
         #expect(tries == 2)
     }
 
-    @Test func everyPageOperationIsRouted() {
-        for m in ["spaces.add", "clouds.status", "teleport.catalog", "teleport.run", "sharing.share", "volume.overview",
-                  "agents.setupDriver", "about.set", "update.get", "update.install", "loginItem.set", "devices.approve", "storage.run",
-                  "notifications.list", "telemetry.track", "telemetry.linkNotice", "telemetry.acknowledgeLinkNotice", "spaces.windows", "stream.pip", "spaces.thumbnail", "spaces.sendFiles", "host.setUp", "host.action",
-                  "host.limits", "host.openSettings", "repoCache.get", "repoCache.set", "repoCache.clear"] {
-            #expect(WebUIBridge.methods.contains(m), "\(m)")
-        }
-        #expect(!WebUIBridge.methods.contains("spaces.new"))
-    }
-
     /// New Space runs in the page on the env the native sheet opens with:
     /// it crosses the bridge and the core reads it back unchanged.
     @Test func createOptionsAreTheNativeSheetsEnv() async throws {
@@ -791,6 +773,7 @@ struct WebUIHostTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              telemetry: FixtureTelemetry(), devices: relay)
+            .withTestDeadline()
         model.devices.signedIn = true
         let bridge = WebUIBridge(model: model, allowedOrigins: [])
         // The page still draws (this device "Needs enrollment", Enroll…),

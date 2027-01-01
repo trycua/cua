@@ -4,8 +4,9 @@
 //! Space names, file names, emails); the user, request bodies and headers,
 //! breadcrumbs, contexts and the host name are dropped; every string that
 //! remains loses home folder prefixes (`~`), emails (`[email]`) and
-//! token-shaped secrets (`[redacted]`); URLs
-//! lose query strings and fragments.
+//! token-shaped secrets (`[redacted]`), the names of tags and extras
+//! included, and so does a value under a name such as `token` or `password`;
+//! URLs lose query strings and fragments.
 
 use std::sync::LazyLock;
 
@@ -63,6 +64,21 @@ pub fn scrub_secrets(s: &str) -> String {
         .into_owned()
 }
 
+/// `value`, stored under `name`: what a text `name=value` would have
+/// redacted goes as a whole, since here it is known where the value ends (a
+/// password may hold spaces and commas).
+fn scrub_value(name: &str, value: &str, home: Option<&str>) -> String {
+    let named = |rule: &Regex, value: &str| {
+        rule.find(&format!("{name}={value}"))
+            .is_some_and(|m| m.start() <= name.len())
+    };
+    let password = value.chars().count() >= 8 && named(&KEYED_PASSWORD, "xxxxxxxx");
+    if password || named(&KEYED_SECRET, value) {
+        return REDACTED.into();
+    }
+    scrub_text_with_home(value, home)
+}
+
 /// Marker directories whose next path segment is a user name.
 const HOME_PARENTS: [&str; 3] = ["/Users/", "/home/", "\\Users\\"];
 
@@ -74,18 +90,66 @@ pub fn scrub_text(s: &str) -> String {
 /// Replaces home folder prefixes (`/Users/<x>`, `/home/<x>`,
 /// `C:\Users\<x>`, and `home` itself) with `~` and emails with `[email]`.
 pub fn scrub_text_with_home(s: &str, home: Option<&str>) -> String {
-    let mut out = s.to_string();
-    if let Some(h) = home.map(|h| h.trim_end_matches(['/', '\\']))
-        && h.len() > 1
-        && out.contains(h)
-    {
-        out = out.replace(h, "~");
-    }
+    let out = match home.map(|h| h.trim_end_matches(['/', '\\'])) {
+        Some(h) if h.len() > 1 => replace_home(s, h),
+        _ => s.to_string(),
+    };
     scrub_emails(&scrub_home_dirs(&scrub_secrets(&out)))
+}
+
+/// `home` as `~`, only where it is a whole folder: with `/Users/al` as home,
+/// `/Users/alice/x` is someone else's (and would become `~ice/x`, which no
+/// later rule recognises).
+fn replace_home(s: &str, home: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (i, _) in s.match_indices(home) {
+        let end = i + home.len();
+        if s[end..].chars().next().is_none_or(ends_home) {
+            out.push_str(&s[last..i]);
+            out.push('~');
+            last = end;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 fn is_sep(c: char) -> bool {
     matches!(c, '/' | '\\') || c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',' | ')')
+}
+
+/// Whether `c` after a home folder ends it: a separator, or a mark that
+/// closes or follows a path in a text.
+fn ends_home(c: char) -> bool {
+    is_sep(c) || matches!(c, '<' | '>' | ']' | '{' | '}' | '|' | ';' | '?' | '#' | '`')
+}
+
+/// The length of the user name that starts `s` (the text after `/Users/`).
+/// Windows user names may hold spaces and apostrophes, so the name runs to the
+/// next path separator; it ends at the first space only where no separator
+/// follows in the same path.
+fn user_name_len(s: &str) -> usize {
+    let mut space = None;
+    let mut before = None;
+    for (i, c) in s.char_indices() {
+        let next = s[i + c.len_utf8()..].chars().next();
+        match c {
+            // A separator after a space starts another path.
+            '/' | '\\' if before.is_some_and(char::is_whitespace) => return space.unwrap_or(i),
+            '/' | '\\' => return i,
+            // Inside a name, as in `O'Brien`.
+            '\'' if before.is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric) => {}
+            c if c.is_control() || (is_sep(c) && !c.is_whitespace()) => {
+                return space.unwrap_or(i);
+            }
+            c if c.is_whitespace() => space = space.or(Some(i)),
+            _ => {}
+        }
+        before = Some(c);
+    }
+    space.unwrap_or(s.len())
 }
 
 fn scrub_home_dirs(s: &str) -> String {
@@ -100,22 +164,24 @@ fn scrub_home_dirs(s: &str) -> String {
             out.push_str(rest);
             return out;
         };
-        let after = &rest[i + mlen..];
-        let seg_len = after.find(is_sep).unwrap_or(after.len());
+        // Separators may be doubled: a Windows path in JSON or `{:?}` output.
+        let after = rest[i + mlen..].trim_start_matches(['/', '\\']);
+        let seg_len = user_name_len(after);
         if seg_len == 0 {
-            out.push_str(&rest[..i + mlen]);
+            out.push_str(&rest[..rest.len() - after.len()]);
             rest = after;
             continue;
         }
         let mut head = &rest[..i];
         // A Windows drive prefix (`C:`) belongs to the home folder.
-        let b = head.as_bytes();
+        let drive = head.trim_end_matches(['/', '\\']);
+        let b = drive.as_bytes();
         if mlen == 7
             && b.len() >= 2
             && b[b.len() - 1] == b':'
             && b[b.len() - 2].is_ascii_alphabetic()
         {
-            head = &head[..head.len() - 2];
+            head = &drive[..drive.len() - 2];
         }
         out.push_str(head);
         out.push('~');
@@ -185,11 +251,28 @@ fn scrub_opt(s: &mut Option<String>, home: Option<&str>) {
     }
 }
 
-fn scrub_json(v: &mut Value, home: Option<&str>) {
+/// Scrubs `v`, stored under `name`, and the names inside it.
+fn scrub_json(name: &str, v: &mut Value, home: Option<&str>) {
     match v {
-        Value::String(s) => *s = scrub_text_with_home(s, home),
-        Value::Array(a) => a.iter_mut().for_each(|x| scrub_json(x, home)),
-        Value::Object(m) => m.values_mut().for_each(|x| scrub_json(x, home)),
+        Value::String(s) => *s = scrub_value(name, s, home),
+        Value::Number(n) => {
+            // A password may be all digits.
+            let text = n.to_string();
+            let clean = scrub_value(name, &text, home);
+            if clean != text {
+                *v = Value::String(clean);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub_json(name, x, home)),
+        Value::Object(m) => {
+            *m = std::mem::take(m)
+                .into_iter()
+                .map(|(k, mut x)| {
+                    scrub_json(&k, &mut x, home);
+                    (scrub_text_with_home(&k, home), x)
+                })
+                .collect();
+        }
         _ => {}
     }
 }
@@ -230,9 +313,20 @@ pub fn scrub_event(mut event: Event<'static>, home: Option<&str>) -> Event<'stat
     event.logger = None;
     scrub_opt(&mut event.culprit, home);
     scrub_opt(&mut event.transaction, home);
+    event.fingerprint = event
+        .fingerprint
+        .iter()
+        .map(|v| scrub_text_with_home(v, home).into())
+        .collect();
 
     for ex in &mut event.exception.values {
         ex.value = None;
+        ex.ty = scrub_text_with_home(&ex.ty, home);
+        if let Some(m) = &mut ex.mechanism {
+            m.description = None;
+            m.help_link = None;
+            m.data.clear();
+        }
         scrub_opt(&mut ex.module, home);
         scrub_stacktrace(&mut ex.stacktrace, home);
         scrub_stacktrace(&mut ex.raw_stacktrace, home);
@@ -260,10 +354,17 @@ pub fn scrub_event(mut event: Event<'static>, home: Option<&str>) -> Event<'stat
         req.env.clear();
     }
 
-    for v in event.tags.values_mut() {
-        *v = scrub_text_with_home(v, home);
-    }
-    event.extra.values_mut().for_each(|v| scrub_json(v, home));
+    event.tags = std::mem::take(&mut event.tags)
+        .into_iter()
+        .map(|(k, v)| (scrub_text_with_home(&k, home), scrub_value(&k, &v, home)))
+        .collect();
+    event.extra = std::mem::take(&mut event.extra)
+        .into_iter()
+        .map(|(k, mut v)| {
+            scrub_json(&k, &mut v, home);
+            (scrub_text_with_home(&k, home), v)
+        })
+        .collect();
 
     let meta = event.debug_meta.to_mut();
     meta.sdk_info = None;
@@ -306,6 +407,69 @@ mod tests {
         assert_eq!(scrub_text("/Users/"), "/Users/");
         assert_eq!(scrub_text("/usr/lib/libc.dylib"), "/usr/lib/libc.dylib");
         assert_eq!(scrub_text("/Users/a/x and /Users/b/y"), "~/x and ~/y");
+    }
+
+    /// Windows user names hold spaces: no part of one is left behind.
+    #[test]
+    fn a_user_name_with_spaces_leaves_nothing_behind() {
+        for (input, want) in [
+            (r"C:\Users\Jane Q Doe\AppData\x", r"~\AppData\x"),
+            ("C:/Users/Jane Doe/x.rs:3", "~/x.rs:3"),
+            (r"C:\Users\Pat O'Brien\x", r"~\x"),
+            ("'/Users/jane' is gone", "'~' is gone"),
+            ("in /Users/jane then stopped", "in ~ then stopped"),
+            ("/Users/jane /opt/x", "~ /opt/x"),
+            ("/Users/jane: no such file /opt/x", "~: no such file /opt/x"),
+            ("/Users/jane\n/opt/x", "~\n/opt/x"),
+        ] {
+            assert_eq!(scrub_text(input), want, "{input}");
+        }
+    }
+
+    /// A path printed with `{:?}` or as JSON has its separators doubled.
+    #[test]
+    fn an_escaped_windows_path_loses_the_user_name() {
+        let path = r"C:\Users\Jane Doe\AppData\x.rs";
+        for text in [
+            format!("{path:?}"),
+            serde_json::to_string(path).unwrap(),
+            format!("{:?}", format!("{path:?}")),
+        ] {
+            let got = scrub_text(&text);
+            assert!(!got.contains("Jane") && !got.contains("Doe"), "{got}");
+            assert!(got.contains('~') && got.contains("AppData"), "{got}");
+        }
+        assert_eq!(scrub_text(r"C:\\Users\\Jane\\x"), r"~\\x");
+        assert_eq!(scrub_text("/home//jane/x"), "~/x");
+    }
+
+    /// A home folder whose name starts another user's never cuts that name in
+    /// half, which left the rest of it in the report.
+    #[test]
+    fn a_home_that_prefixes_another_user_leaks_nothing() {
+        let al = Some("/Users/al");
+        assert_eq!(scrub_text_with_home("/Users/alice/x.rs", al), "~/x.rs");
+        assert_eq!(scrub_text_with_home("/Users/al/x.rs", al), "~/x.rs");
+        assert_eq!(scrub_text_with_home("in /Users/al", al), "in ~");
+        assert_eq!(
+            scrub_text_with_home("/data/al/a /data/alice/b", Some("/data/al/")),
+            "~/a /data/alice/b"
+        );
+    }
+
+    #[test]
+    fn every_other_string_of_an_event_is_scrubbed() {
+        let mut ev = dirty();
+        ev.fingerprint = vec!["/home/alice/x".into()].into();
+        ev.exception.values[0].ty = "Bad</Users/alice/x>".into();
+        ev.exception.values[0].mechanism = Some(sentry::protocol::Mechanism {
+            ty: "panic".into(),
+            description: Some("alice".into()),
+            data: [("file".to_string(), "alice".into())].into(),
+            ..Default::default()
+        });
+        let all = format!("{:?}", scrub_event(ev, None));
+        assert!(!all.contains("alice"), "{all}");
     }
 
     #[test]
@@ -398,6 +562,76 @@ mod tests {
             "https://spaces.cua.ai/a/b"
         );
         assert_eq!(scrub_url("/Users/x/f?y=1", None), "~/f");
+    }
+
+    /// `password=...` in a text is redacted; the same pair as structured data
+    /// must be too.
+    #[test]
+    fn values_under_a_secret_name_are_redacted() {
+        let hex = "0123456789abcdef0123";
+        let mut ev = Event::default();
+        ev.tags.insert("api_key".into(), hex.into());
+        ev.extra.insert("token".into(), hex.into());
+        ev.extra.insert(
+            "config".into(),
+            serde_json::json!({
+                "accessToken": hex,
+                "password": "hunter2!hunter2",
+                "client_secrets": [hex],
+                "db_passwd": 1234567890,
+                "vnc_password": "a horse, a (long) one",
+                "key": "abc",
+                "count": 1234567890,
+                "note": "from /home/bob/x with token=0123456789abcdef0123",
+                "digest": hex,
+            }),
+        );
+        let ev = scrub_event(ev, None);
+        assert_eq!(ev.tags["api_key"], REDACTED);
+        assert_eq!(ev.extra["token"], REDACTED);
+        let config = &ev.extra["config"];
+        assert_eq!(config["accessToken"], REDACTED);
+        assert_eq!(config["password"], REDACTED);
+        assert_eq!(config["client_secrets"][0], REDACTED);
+        assert_eq!(config["db_passwd"], REDACTED);
+        assert_eq!(config["vnc_password"], REDACTED);
+        // As in a text: short values and other names stay.
+        assert_eq!(config["key"], "abc");
+        assert_eq!(config["count"], 1234567890);
+        assert_eq!(config["note"], "from ~/x with token=[redacted]");
+        assert_eq!(config["digest"], hex);
+    }
+
+    /// A map keyed by path or account names the user as much as its values.
+    #[test]
+    fn names_of_tags_and_extras_are_scrubbed() {
+        let mut ev = Event::default();
+        ev.tags.insert("/home/alice/x".into(), "1".into());
+        ev.extra.insert("alice@example.com".into(), 1.into());
+        ev.extra.insert(
+            "sizes".into(),
+            serde_json::json!([{"/home/alice/a.txt": {"alice@example.com": 3}}]),
+        );
+        let ev = scrub_event(ev, None);
+        assert_eq!(ev.tags["~/x"], "1");
+        assert_eq!(ev.extra["[email]"], 1);
+        assert_eq!(ev.extra["sizes"][0]["~/a.txt"]["[email]"], 3);
+        assert!(!format!("{ev:?}").contains("alice"));
+    }
+
+    /// A home folder outside the usual places is only known by its path, so
+    /// whatever closes it must count as its end.
+    #[test]
+    fn a_home_elsewhere_is_replaced_before_any_closing_mark() {
+        let home = Some("/data/alice");
+        for (open, close) in [("<", ">"), ("[", "]"), ("{", "}"), ("`", "`"), ("", ";")] {
+            assert_eq!(
+                scrub_text_with_home(&format!("{open}/data/alice{close}"), home),
+                format!("{open}~{close}")
+            );
+        }
+        assert_eq!(scrub_text_with_home("/data/alice2", home), "/data/alice2");
+        assert_eq!(scrub_text_with_home("/data/alice-b", home), "/data/alice-b");
     }
 
     fn dirty() -> Event<'static> {

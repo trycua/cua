@@ -66,6 +66,46 @@ pub(crate) mod imp {
         }
     }
 
+    /// Why a Space another machine runs cannot have children here.
+    fn children_elsewhere() -> tonic::Status {
+        tonic::Status::failed_precondition(
+            "child Spaces are available for Spaces this computer runs; turn them on \
+             on the machine that runs this Space",
+        )
+    }
+
+    /// Refuses a create that asks for children where they can never be
+    /// turned on, before anything is made (and paid for).
+    fn check_children_location(on: Option<&On>) -> Result<(), tonic::Status> {
+        match on {
+            Some(On::Cloud | On::Provider(_) | On::Direct(_) | On::Relay(_)) => {
+                Err(children_elsewhere())
+            }
+            // One of your machines may be this one: known once it is made.
+            None | Some(On::Local | On::Host(_) | On::Auto) => Ok(()),
+        }
+    }
+
+    /// [`turn_on_children`] for a Space this call just made: a failure says
+    /// that the Space exists, or nobody would know to use or delete it.
+    fn turn_on_children_of_new(
+        spaces: &cua_spaces::Spaces,
+        space: &mut pb::Space,
+    ) -> Result<(), tonic::Status> {
+        turn_on_children(spaces, space).map_err(|e| made_without_children(&space.id, &e))
+    }
+
+    fn made_without_children(id: &str, e: &tonic::Status) -> tonic::Status {
+        tonic::Status::new(
+            e.code(),
+            format!(
+                "{id} was created and is still there, but its child Spaces could not be turned \
+                 on: {}",
+                e.message()
+            ),
+        )
+    }
+
     /// Turns children on for `space`: only a Space this computer runs can
     /// hold a channel to it.
     fn turn_on_children(
@@ -73,10 +113,7 @@ pub(crate) mod imp {
         space: &mut pb::Space,
     ) -> Result<(), tonic::Status> {
         if !space.id.starts_with("local:") {
-            return Err(tonic::Status::failed_precondition(
-                "child Spaces are available for Spaces this computer runs; turn them on \
-                 on the machine that runs this Space",
-            ));
+            return Err(children_elsewhere());
         }
         spaces
             .set_children(&space.id, true)
@@ -91,9 +128,22 @@ pub(crate) mod imp {
             spaces.fill_records(&mut r);
             let [mut r] = r;
             r.children = spaces.children_on(&r.id);
+            // Its sharing and durable name come from the listing (the relay
+            // directory), which a stored record does not carry.
+            if let Ok(info) = spaces.find(id).await {
+                if r.sharing.is_none() {
+                    r.sharing = info.sharing.as_ref().map(Into::into);
+                }
+                if r.durable.is_empty() && !info.durable.is_empty() {
+                    r.durable = info.durable.clone();
+                    r.name = info.durable;
+                }
+            }
             return Ok(r);
         }
-        Ok(info_record(&spaces.find(id).await.map_err(Error::from)?))
+        let mut r = info_record(&spaces.find(id).await.map_err(Error::from)?);
+        r.children = spaces.children_on(&r.id);
+        Ok(r)
     }
 
     /// A relay machine (or any listed Space) as a SpaceService record.
@@ -112,7 +162,12 @@ pub(crate) mod imp {
             kind: info.kind.clone(),
             arch: info.arch.clone(),
             services: info.services.clone(),
-            added_at: None,
+            added_at: (info.added_at.is_some() && info.created_at_unix > 0).then(|| {
+                cua_proto::wkt::Timestamp {
+                    seconds: i64::try_from(info.created_at_unix).unwrap_or(0),
+                    nanos: 0,
+                }
+            }),
             host: info.host.clone(),
             host_name: info.host_name.clone(),
             power: info.power.clone(),
@@ -227,6 +282,8 @@ pub(crate) mod imp {
             mounts: Vec::new(),
             headless: r.headless,
             forkable: r.forkable,
+            keep_files: cua_sandbox_core::parse_files(&r.files)
+                .map_err(tonic::Status::invalid_argument)?,
             volumes: r.volumes.into_iter().map(Into::into).collect(),
             network: cua_sandbox_core::NetworkMode::parse(&r.network)
                 .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?,
@@ -252,6 +309,9 @@ pub(crate) mod imp {
             widen: r.widen,
             // Opting out travels as the `cua.relay=off` label.
             relay: None,
+            // Only a host create for another account sets these.
+            create_new: false,
+            public_image: false,
         })
     }
 
@@ -387,6 +447,13 @@ pub(crate) mod imp {
             .collect()
     }
 
+    #[test]
+    fn a_new_space_without_its_children_is_named() {
+        let e = made_without_children("host:mini/dev", &children_elsewhere());
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().starts_with("host:mini/dev was created"), "{e}");
+    }
+
     impl Svc {
         fn spaces(&self) -> &cua_spaces::Spaces {
             self.rt().spaces()
@@ -399,6 +466,26 @@ pub(crate) mod imp {
             match self.rt().session_broker() {
                 Some(broker) => server.with_session_broker(broker),
                 None => server,
+            }
+        }
+
+        /// The id of `space`, asked before it is deleted: nothing knows its
+        /// name afterwards. A sandbox no record names keeps its own.
+        fn id_of(&self, space: &str) -> String {
+            match self.spaces().resolve(space) {
+                Ok(id) => id.to_string(),
+                Err(_) => space.to_owned(),
+            }
+        }
+
+        /// Ends what this daemon holds for a Space that was deleted: the
+        /// connection an exec or a call cached (a new Space of the same name
+        /// must not reach the deleted one), its port forwards and its spawn
+        /// capability.
+        async fn ended(&self, id: &str) {
+            self.rt().detach(id).await;
+            if let Some(a) = self.0.spawn_authority() {
+                a.revoke(id);
             }
         }
     }
@@ -431,7 +518,6 @@ pub(crate) mod imp {
                 s.stop_reason = self.spaces().stop_reason_of(&s.id);
             }
             self.spaces().fill_records(&mut spaces);
-            mark_children(self.spaces(), &mut spaces);
             // Plus the signed-in account's relay machines: refreshed, or
             // (`known_now`) as far as they answered, never holding up this
             // machine's own Spaces.
@@ -451,10 +537,23 @@ pub(crate) mod imp {
                     // A Space this computer provides shows its name on the
                     // relay (renamed from another device).
                     s.display_name = info.display_name;
-                } else if info.provider == cua_spaces::Provider::Relay {
+                    // What only the listing knows about a stored Space: who it
+                    // is shared with, and its durable name.
+                    if s.sharing.is_none() {
+                        s.sharing = info.sharing.as_ref().map(Into::into);
+                    }
+                    if s.durable.is_empty() && !info.durable.is_empty() {
+                        s.durable = info.durable.clone();
+                        s.name = info.durable;
+                    }
+                } else if matches!(
+                    info.provider,
+                    cua_spaces::Provider::Relay | cua_spaces::Provider::Local
+                ) {
                     spaces.push(info_record(&info));
                 }
             }
+            mark_children(self.spaces(), &mut spaces);
             ok(pb::ListSpacesResponse {
                 spaces,
                 incomplete: progress.incomplete,
@@ -702,11 +801,14 @@ pub(crate) mod imp {
             &self,
             req: tonic::Request<pb::ReleaseSpaceRequest>,
         ) -> R<pb::ReleaseSpaceResponse> {
+            let space = req.into_inner().space;
+            let id = self.id_of(&space);
             let message = self
                 .spaces()
-                .delete(&req.into_inner().space)
+                .delete(&space)
                 .await
                 .map_err(|e| st(e.into()))?;
+            self.ended(&id).await;
             ok(pb::ReleaseSpaceResponse { message })
         }
 
@@ -717,6 +819,9 @@ pub(crate) mod imp {
             let r = req.into_inner();
             let children = r.children.unwrap_or(false);
             let create = create_args(r)?;
+            if children {
+                check_children_location(create.on.as_ref())?;
+            }
             let network = create.network;
             let created = self
                 .spaces()
@@ -725,7 +830,7 @@ pub(crate) mod imp {
                 .map_err(|e| st(e.into()))?;
             let mut resp = create_response(self.spaces(), created, network).await?;
             if children && let Some(s) = resp.space.as_mut() {
-                turn_on_children(self.spaces(), s)?;
+                turn_on_children_of_new(self.spaces(), s)?;
             }
             ok(resp)
         }
@@ -748,6 +853,9 @@ pub(crate) mod imp {
             r.wait = Some(true);
             let children = r.children.unwrap_or(false);
             let mut create = create_args(r)?;
+            if children {
+                check_children_location(create.on.as_ref())?;
+            }
             // Bounded: a slow reader drops progress, never the result (which
             // goes out on the same channel after every report).
             let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -764,7 +872,7 @@ pub(crate) mod imp {
                     Ok(created) => match create_response(&spaces, created, network).await {
                         Ok(mut r) => {
                             let on = match r.space.as_mut() {
-                                Some(s) if children => turn_on_children(&spaces, s),
+                                Some(s) if children => turn_on_children_of_new(&spaces, s),
                                 _ => Ok(()),
                             };
                             on.map(|()| pb::CreateSpaceStreamResponse {
@@ -1140,6 +1248,7 @@ pub(crate) mod imp {
         ) -> R<pb::DeleteSpaceResponse> {
             let req = req.into_inner();
             let space = req.space;
+            let id = self.id_of(&space);
             // Its child Spaces go first, unless it keeps them.
             let gone = if req.keep_children {
                 vec![]
@@ -1151,17 +1260,8 @@ pub(crate) mod imp {
                 .delete_tree(&space, req.keep_children)
                 .await
                 .map_err(|e| st(e.into()))?;
-            for child in &gone {
-                self.rt().detach(child).await;
-            }
-            // Drop the connection an exec or a call cached for it: a new
-            // Space of the same name must not reach the deleted one.
-            self.rt().detach(&space).await;
-            // Its capability ends with it (the channel loop also notices).
-            if let Ok(id) = self.spaces().resolve(&space)
-                && let Some(a) = self.0.spawn_authority()
-            {
-                a.revoke(&id.to_string());
+            for id in gone.iter().chain([&id]) {
+                self.ended(id).await;
             }
             ok(pb::DeleteSpaceResponse { message })
         }
@@ -1171,10 +1271,12 @@ pub(crate) mod imp {
             req: tonic::Request<pb::DeleteSpacesRequest>,
         ) -> R<pb::DeleteSpacesResponse> {
             let spaces = req.into_inner().spaces;
+            let ids: Vec<_> = spaces.iter().map(|s| self.id_of(s)).collect();
             let results = self.spaces().delete_many(&spaces).await;
-            // As one delete does: no cached connection reaches a deleted one.
-            for r in results.iter().filter(|r| r.ok) {
-                self.rt().detach(&r.id).await;
+            for (r, id) in results.iter().zip(ids) {
+                if r.ok {
+                    self.ended(&id).await;
+                }
             }
             ok(pb::DeleteSpacesResponse {
                 results: results.iter().map(Into::into).collect(),
@@ -1214,10 +1316,7 @@ pub(crate) mod imp {
                 "stream.open"
             );
             let id = space.id().to_string();
-            let (base, token) = {
-                let info = self.0.info.lock().unwrap();
-                (info.loopback_url.clone(), info.loopback_token.clone())
-            };
+            let base = self.0.info.lock().unwrap().loopback_url.clone();
             if base.is_empty() {
                 return Err(st(Error::Unsupported(
                     "the Space env passthrough needs the daemon's loopback listener".into(),
@@ -1227,22 +1326,27 @@ pub(crate) mod imp {
             let services = space
                 .declared_services()
                 .iter()
-                .map(|(name, svc)| pb::SpaceServiceEndpoint {
-                    name: name.clone(),
-                    url: format!(
-                        "{base}/v1/spaces/{key}/svc/{}",
-                        passthrough::encode_segment(name)
-                    ),
-                    mcp_path: svc.mcp_path.clone(),
+                .map(|(name, svc)| {
+                    let mount =
+                        format!("/v1/spaces/{key}/svc/{}", passthrough::encode_segment(name));
+                    pb::SpaceServiceEndpoint {
+                        name: name.clone(),
+                        url: format!("{base}{mount}"),
+                        mcp_path: svc.mcp_path.clone(),
+                        token: self.rt().grant_service(&mount, &id),
+                    }
                 })
                 .collect();
+            let (env_url, token) = if space.has_spacesd() {
+                let mount = format!("/v1/spaces/{key}/env");
+                let token = self.rt().grant_service(&mount, &id);
+                (format!("{base}{mount}"), token)
+            } else {
+                Default::default()
+            };
             ok(pb::ConnectSpaceResponse {
                 space: Some(record(self.spaces(), &id).await.map_err(st)?),
-                env_url: if space.has_spacesd() {
-                    format!("{base}/v1/spaces/{key}/env")
-                } else {
-                    String::new()
-                },
+                env_url,
                 token,
                 capabilities: space.capabilities().encode_to_vec(),
                 services,

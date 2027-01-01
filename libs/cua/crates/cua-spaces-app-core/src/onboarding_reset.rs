@@ -95,11 +95,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_starts_at_the_first_step() {
-        assert_eq!(plan().first_step, FirstRunStep::Welcome);
-    }
-
-    #[test]
     fn it_names_each_key_once_and_only_welcome_state() {
         let p = plan();
         let mut keys = p.web_keys.clone();

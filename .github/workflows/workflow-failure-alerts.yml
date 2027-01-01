@@ -27,7 +27,6 @@ on:
       - "E2E: Cua Driver release gate"
       - "CI: Cua Driver installer compatibility"
       - "Monitor branded installer endpoints"
-      - "CI: Cua Spaces"
       - "CI: Cua Spaces for macOS (SwiftUI)"
       - "Release: Pipeline guard"
       - "Security: push watch"
@@ -69,7 +68,6 @@ jobs:
         E2E: Cua Driver release gate=release
         CI: Cua Driver installer compatibility=release
         Monitor branded installer endpoints=release
-        CI: Cua Spaces=ci
         CI: Cua Spaces for macOS (SwiftUI)=ci
         Release: Pipeline guard=release
         Security: push watch=ci
@@ -86,7 +84,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       ALERTMANAGER_INTAKE_TOKEN: ${{ secrets.ALERTMANAGER_INTAKE_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/scripts/workflow_alerts.py
           persist-credentials: false

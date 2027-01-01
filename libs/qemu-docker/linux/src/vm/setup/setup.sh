@@ -2,7 +2,7 @@
 # Main Setup Script for Linux
 # Installs dependencies and sets up cua-spacesd
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="/opt/oem"
 LOG_FILE="$SCRIPT_DIR/setup.log"
@@ -28,6 +28,7 @@ if [ -f "$SCRIPT_DIR/setup-spacesd.sh" ]; then
     log "cua-spacesd setup completed."
 else
     log "ERROR: setup-spacesd.sh not found at $SCRIPT_DIR/setup-spacesd.sh"
+    exit 1
 fi
 
 log "=== Main Setup Completed ==="

@@ -13,6 +13,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 
+use crate::lines::{HISTORY_BUDGET, LINE_MAX};
 use crate::text::{injected, title};
 use crate::{Agent, Error, Message, Result, Role, ThreadSummary};
 
@@ -107,11 +108,16 @@ fn rows(c: &Connection, extra: &str, limit: usize, id: Option<&str>) -> Vec<Row>
     got.map(|rows| rows.flatten().collect()).unwrap_or_default()
 }
 
-/// The text of a message's `content`: plain, or a JSON list of parts.
+/// The text of a message's `content`: plain, or a JSON list of parts (objects
+/// with a `type` or a `text`; any other JSON is what somebody wrote).
 fn content_text(raw: &str) -> String {
     let t = raw.trim_start();
     if t.starts_with('[')
         && let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(t)
+        && !parts.is_empty()
+        && parts
+            .iter()
+            .all(|p| p["type"].is_string() || p["text"].is_string())
     {
         return parts
             .iter()
@@ -127,10 +133,16 @@ fn content_text(raw: &str) -> String {
     raw.to_string()
 }
 
+/// A message's content, left out (NULL) when it is longer than
+/// [`LINE_MAX`]: an image or a huge paste, skipped as in the other stores.
+const CONTENT: &str = "CASE WHEN length(content) <= 8388608 THEN content END";
+const _: () = assert!(LINE_MAX == 8_388_608);
+
 fn first_prompt(c: &Connection, session: &str) -> Option<String> {
-    let mut s = c
-        .prepare("SELECT content FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id LIMIT 20")
-        .ok()?;
+    let sql = format!(
+        "SELECT {CONTENT} FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id LIMIT 20"
+    );
+    let mut s = c.prepare(&sql).ok()?;
     let found = s
         .query_map(params![session], |r| r.get::<_, Option<String>>(0))
         .ok()?
@@ -166,6 +178,9 @@ pub(crate) fn recent(root: &Path, limit: usize) -> Vec<ThreadSummary> {
         .collect()
 }
 
+/// A chat's newest messages, read newest first until `cap` of them are in
+/// hand or [`HISTORY_BUDGET`] is spent. The last value is whether older rows
+/// were left unread.
 pub(crate) fn history(
     root: &Path,
     id: &str,
@@ -183,45 +198,80 @@ pub(crate) fn history(
     } else {
         ""
     };
-    let sql = format!(
-        "SELECT id, role, content, timestamp FROM messages \
-         WHERE session_id = ?1 AND role IN ('user', 'assistant'){active} ORDER BY id DESC LIMIT ?2"
-    );
     let sqlite = |e: rusqlite::Error| Error::Sqlite(e.to_string());
-    let mut s = c.prepare(&sql).map_err(sqlite)?;
-    let messages = s
-        .query_map(params![id, cap as i64 + 1], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<f64>>(3).ok().flatten(),
-            ))
-        })
-        .map_err(sqlite)?
-        .flatten()
-        .filter_map(|(key, role, content, ts)| {
-            let role = if role == "user" {
-                Role::Person
-            } else {
-                Role::Agent
-            };
-            let text = content_text(&content?);
-            if text.trim().is_empty() || (role == Role::Person && injected(&text)) {
-                return None;
-            }
-            Some(Message {
-                key: key.to_string(),
-                role,
-                text,
-                ts_ms: ts.map(|s| (s.max(0.0) * 1000.0) as u64),
-                cut: false,
+    // The ids alone first: however the rows are sorted, only the messages
+    // looked at below have their content read.
+    let mut ids = c
+        .prepare(&format!(
+            "SELECT id FROM messages \
+             WHERE session_id = ?1 AND role IN ('user', 'assistant'){active} ORDER BY id DESC"
+        ))
+        .map_err(sqlite)?;
+    let mut ids = ids
+        .query_map(params![id], |r| r.get::<_, i64>(0))
+        .map_err(sqlite)?;
+    let mut one = c
+        .prepare(&format!(
+            "SELECT role, {CONTENT}, timestamp FROM messages WHERE id = ?1"
+        ))
+        .map_err(sqlite)?;
+    let started = std::time::Instant::now();
+    let mut spent = 0u64;
+    let mut messages = vec![];
+    let more = loop {
+        let Some(key) = ids.next() else { break false };
+        if messages.len() >= cap
+            || spent >= HISTORY_BUDGET.bytes
+            || started.elapsed() >= HISTORY_BUDGET.time
+        {
+            break true;
+        }
+        let row = key.and_then(|key| {
+            one.query_row(params![key], |r| {
+                Ok((
+                    key,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<f64>>(2).ok().flatten(),
+                ))
             })
-        })
-        .collect::<Vec<_>>();
-    let more = messages.len() > cap;
-    let mut messages = messages;
-    messages.truncate(cap);
+        });
+        let Ok((key, role, Some(content), ts)) = row else {
+            continue;
+        };
+        spent += content.len() as u64;
+        let role = if role == "user" {
+            Role::Person
+        } else {
+            Role::Agent
+        };
+        let text = content_text(&content);
+        if text.trim().is_empty() || (role == Role::Person && injected(&text)) {
+            continue;
+        }
+        messages.push(Message {
+            key: key.to_string(),
+            role,
+            text,
+            ts_ms: ts.map(|s| (s.max(0.0) * 1000.0) as u64),
+            cut: false,
+        });
+    };
     messages.reverse();
     Ok(Some((thread, messages, more)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_somebody_wrote_is_a_message_and_a_list_of_parts_is_its_text() {
+        for typed in ["[1, 2, 3]", "[]", r#"["a", "b"]"#, r#"[{"id": 7}]"#] {
+            assert_eq!(content_text(typed), typed);
+        }
+        let parts = r#"[{"type":"text","text":"look"},{"type":"image_url","image_url":{}},{"text":"here"}]"#;
+        assert_eq!(content_text(parts), "look\n\nhere");
+        assert_eq!(content_text(r#"[{"type":"image_url"}]"#), "");
+    }
 }

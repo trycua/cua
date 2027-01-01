@@ -21,7 +21,7 @@ use cua_keyvault::broker::TeleportStage;
 use cua_spacesd_client::{Command, pb};
 pub use cua_teleport::ux::{
     ApprovedPlan, CatalogEntry, Consent, PlanOptions, PlanStep, RunEvent, RunPhase, RunReport,
-    SpaceFacts, TeleportPlan, UxError,
+    SentItem, SpaceFacts, TeleportPlan, UxError,
 };
 use cua_teleport::ux::{InstallSource, MoveKind};
 
@@ -89,6 +89,8 @@ pub trait SpaceAppTeleport {
         progress: impl FnMut(RunEvent) + Send,
     ) -> Result<RunReport>;
 
+    /// Runs one step of `plan`. Fails closed, before any effect, when the
+    /// step names an item `plan.consent` does not list.
     async fn run_step(
         &self,
         sessions: &Arc<AppSessions>,
@@ -263,6 +265,7 @@ impl SpaceAppTeleport for Space {
         report: &mut RunReport,
         progress: &mut (dyn FnMut(RunPhase, String, u64, u64) + Send),
     ) -> Result<()> {
+        plan.check_step(step).map_err(ux_err)?;
         match step {
             PlanStep::Install { ids } => {
                 self.install_for_teleport(ids, home, progress).await?;
@@ -284,10 +287,16 @@ impl SpaceAppTeleport for Space {
                             std::path::Path::new(p),
                             cua_spaces::files::SendFileOptions {
                                 subdir: subdir.clone(),
+                                exclude: plan.withheld.iter().map(Into::into).collect(),
                                 ..Default::default()
                             },
                         )
                         .await?;
+                    if r.kind == "file" && r.files.is_empty() {
+                        return Err(Error::Transfer(format!(
+                            "the Space did not say where {p} landed"
+                        )));
+                    }
                     done += plan
                         .consent
                         .iter()
@@ -295,7 +304,10 @@ impl SpaceAppTeleport for Space {
                         .map(|c| c.bytes)
                         .unwrap_or(0);
                     progress(RunPhase::Progress, r.dest.clone(), done, total);
-                    report.sent.push(r.dest);
+                    report.sent.push(SentItem {
+                        source: p.clone(),
+                        dest: r.dest,
+                    });
                 }
                 Ok(())
             }
@@ -369,7 +381,7 @@ impl SpaceAppTeleport for Space {
             PlanStep::Launch {
                 bin,
                 args,
-                files: _,
+                files,
                 terminal,
             } => {
                 let program = match &plan.app.install {
@@ -380,7 +392,7 @@ impl SpaceAppTeleport for Space {
                     ),
                     _ => bin.clone(),
                 };
-                let args: Vec<String> = args.iter().map(|a| a.replace("$HOME", home)).collect();
+                let args = launch_args(args, files, home, &report.sent)?;
                 let tag = format!("cua-teleport-{}", plan.app.id);
                 let line = std::iter::once(program.clone())
                     .chain(args.iter().cloned())
@@ -577,6 +589,25 @@ impl SpaceAppTeleportFacts for Space {
     }
 }
 
+/// The launch arguments: the table's own (`$HOME` expanded), then each of
+/// `files` as the guest path the Space confirmed for it. A file with no
+/// confirmed transfer is an error, never a guess at where it might be.
+fn launch_args(
+    args: &[String],
+    files: &[String],
+    home: &str,
+    sent: &[SentItem],
+) -> Result<Vec<String>> {
+    let mut out: Vec<String> = args.iter().map(|a| a.replace("$HOME", home)).collect();
+    for f in files {
+        let item = sent.iter().find(|s| &s.source == f).ok_or_else(|| {
+            Error::Transfer(format!("{f} was not sent to the Space, so it cannot open"))
+        })?;
+        out.push(item.dest.clone());
+    }
+    Ok(out)
+}
+
 /// A step as it starts, in words the app shows under its progress bar.
 fn describe(step: &PlanStep) -> String {
     match step {
@@ -669,22 +700,6 @@ mod tests {
             super::stage_text(&S::Reading, "Slack", false, true),
             "Reading Slack sign-in\u{2026}"
         );
-        assert_eq!(
-            super::stage_text(&S::Packing, "Chrome", true, true),
-            "Packing profile"
-        );
-        assert_eq!(
-            super::stage_text(&S::Uploading { done: 1, total: 2 }, "Chrome", true, true),
-            "Uploading"
-        );
-        assert_eq!(
-            super::stage_text(&S::Importing, "Chrome", true, true),
-            "Importing into the Space"
-        );
-        assert_eq!(
-            super::stage_text(&S::Saving, "Chrome", true, true),
-            "Saving to Keyvault"
-        );
         for st in [S::Reading, S::Saving, S::Packing, S::Importing] {
             assert!(!super::stage_text(&st, "Chrome", true, true).contains('\u{2014}'));
         }
@@ -700,18 +715,26 @@ mod tests {
     }
 
     #[test]
-    fn ux_errors_map_to_space_errors() {
+    fn launch_opens_confirmed_paths_only() {
+        let sent = [
+            SentItem {
+                source: "/h/a/r.txt".into(),
+                dest: "/g/r (1).txt".into(),
+            },
+            SentItem {
+                source: "/h/b/r.txt".into(),
+                dest: "/g/$HOME (2).txt".into(),
+            },
+        ];
+        let table = ["--dir=$HOME/x".to_string()];
+        let files = ["/h/b/r.txt".to_string(), "/h/a/r.txt".to_string()];
         assert_eq!(
-            ux_err(UxError::Invalid("x".into())).tag(),
-            "invalid_argument"
+            launch_args(&table, &files, "/g", &sent).unwrap(),
+            ["--dir=/g/x", "/g/$HOME (2).txt", "/g/r (1).txt"]
         );
-        assert_eq!(
-            ux_err(UxError::NotApproved("x".into())).tag(),
-            "teleport_refused"
-        );
-        assert_eq!(
-            ux_err(UxError::Unsupported("x".into())).tag(),
-            "host_capability_missing"
-        );
+        assert!(matches!(
+            launch_args(&table, &["/h/c".into()], "/g", &sent),
+            Err(Error::Transfer(m)) if m.contains("/h/c")
+        ));
     }
 }

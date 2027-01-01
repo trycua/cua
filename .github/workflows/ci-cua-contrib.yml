@@ -42,7 +42,7 @@ on:
       - "libs/cua/crates/cua-cli/**"
       - "libs/python/cua-sandbox/**"
       - "libs/cua-bench/cua_bench/**"
-      - "docs/content/docs/cua-sdk/guides/contrib-providers.mdx"
+      - "docs/content/docs/cua-sdk/guides/local-runtimes.mdx"
       - ".github/actions/cua-sandbox/**"
       - "tests/e2e/cua-sdk/python/test_docs_blocks.py"
       - ".github/workflows/ci-cua-contrib.yml"
@@ -76,16 +76,17 @@ jobs:
       run:
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cua-contrib
+          shared-key: libs-cua-contrib
       - name: Format
         run: cargo fmt -p cua-contrib -p cua-sandbox-core -- --check
       - name: Clippy
@@ -96,10 +97,14 @@ jobs:
           && cargo test --locked -p cua-sandbox-core --test contrib -- --test-threads=4
       - name: The CLI builds with and without contrib
         run: |
-          # The default CLI must not pull the AWS SDK (only --features byoc does).
-          # cargo tree exits 0 with "nothing to print" when the crate is in the
-          # lockfile but not in this tree, so test its output, not its status.
+          # The default CLI and --features byoc alone must not pull the AWS SDK
+          # (only --features aws does, keeping local builds fast while release
+          # builds pass cua-cli/aws). cargo tree exits 0 with "nothing to print"
+          # when the crate is in the lockfile but not in this tree, so test its
+          # output, not its status.
           if cargo tree --locked -p cua-cli -e normal -i aws-sdk-ec2 2>/dev/null | grep -q .; then exit 1; fi
+          if cargo tree --locked -p cua-cli --features byoc -e normal -i aws-sdk-ec2 2>/dev/null | grep -q .; then exit 1; fi
+          if ! cargo tree --locked -p cua-cli --features aws -e normal -i aws-sdk-ec2 2>/dev/null | grep -q .; then exit 1; fi
           cargo check --locked -p cua-cli
           cargo check --locked -p cua-cli --features contrib
           cargo check --locked -p cua-cli --features byoc
@@ -113,8 +118,8 @@ jobs:
       run:
         working-directory: libs/cua/crates/cua-contrib/modal-helper
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: libs/cua/crates/cua-contrib/modal-helper/go.mod
           cache-dependency-path: libs/cua/crates/cua-contrib/modal-helper/go.sum
@@ -148,7 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
       - name: Generator tests and docs drift
         working-directory: libs/cua/crates/cua-contrib/matrix
@@ -162,7 +167,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The debug builds plus uv's Python wheels (pyarrow) outgrew the runner's
       # free disk (ENOSPC unpacking into the uv cache).
       - uses: ./.github/actions/linux-rust-prep
@@ -171,11 +176,13 @@ jobs:
           free-more: "true"
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cua-contrib-e2e
+          shared-key: libs-cua-contrib
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: "3.12"

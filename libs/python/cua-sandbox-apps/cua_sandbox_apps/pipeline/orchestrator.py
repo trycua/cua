@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 
+from ..schema import app_id_of
 from .shared_memory import append_learning, init_memory, read_memory
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ async def run_orchestrator(
         limit: Max number of (app, os) pairs to process. None = all.
     """
     from .creator_agent import create_installer_from_entry
+    from .sandbox_tools import cleanup_all_sandboxes
 
     # Detect or filter OS types
     if os_filter:
@@ -140,25 +142,41 @@ async def run_orchestrator(
 
     # Build work queue: (entry, os) pairs not yet done
     skipped_webapp = 0
+    skipped_hallucinated = 0
     skipped_os = 0
     work = []
     for entry in entries:
-        app_id = entry.get("id", entry.get("name", "").lower().replace(" ", "_"))
-        if not app_id:
+        try:
+            app_id = app_id_of(entry)
+        except ValueError as e:
+            logger.warning("Skipping catalog entry: %s", e)
             continue
         # Skip webapps and libraries — nothing to install/run as end-user software
         if entry.get("app_type") in ("webapp", "library"):
             skipped_webapp += 1
             continue
-        entry_os = entry.get("os_support", [])
+        # Software nobody could find: an installer for it could only fetch what
+        # somebody else publishes under that name.
+        if entry.get("hallucinated"):
+            skipped_hallucinated += 1
+            continue
+        entry_os = entry.get("os_support") or []
         for os_type in supported_os:
             if os_type not in entry_os:
                 skipped_os += 1
                 continue
+            # Once per app: the catalog can hold two entries of one app, and
+            # their agents would write the same files at the same time.
             if f"{app_id}/{os_type}" not in already_done:
+                already_done.add(f"{app_id}/{os_type}")
                 work.append((entry, os_type))
 
-    logger.info("Skipped: %d webapps, %d OS mismatches", skipped_webapp, skipped_os)
+    logger.info(
+        "Skipped: %d webapps, %d not found to exist, %d OS mismatches",
+        skipped_webapp,
+        skipped_hallucinated,
+        skipped_os,
+    )
 
     if limit:
         work = work[:limit]
@@ -178,12 +196,14 @@ async def run_orchestrator(
         async with sem:
             app_name = entry.get("name", "unknown")
             logger.info("Creating: %s / %s", app_name, os_type)
-            ok = await create_installer_from_entry(
+            result = await create_installer_from_entry(
                 entry,
                 os_type,
                 apps_dir,
                 strict_install_verify=strict_install_verify,
             )
+            # None: it did not finish. False: recorded as not installable.
+            ok = result is not None and result.get("verification_passed") is not False
             if ok:
                 logger.info("SUCCESS: %s / %s", app_name, os_type)
             else:
@@ -191,7 +211,10 @@ async def run_orchestrator(
             return ok
 
     tasks = [_run_one(entry, os_type) for entry, os_type in work]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await cleanup_all_sandboxes()
 
     for r in results:
         if r is True:

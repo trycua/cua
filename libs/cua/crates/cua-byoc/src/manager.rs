@@ -5,6 +5,7 @@
 //! `cloud_*` tools): status, test, connect, disconnect and sweep over every
 //! [`CloudApi`] this build includes, with the state of one cua home.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,12 +39,28 @@ pub struct Clouds {
     /// Who calls, when the host knows better than this process's
     /// environment: `Some(None)` a person, `Some(Some(agent))` an agent.
     pub(crate) caller: Option<Option<String>>,
+    /// Held by provider while its link or token changes ([`Staged`]).
+    turns: Arc<BTreeMap<&'static str, tokio::sync::Mutex<()>>>,
     /// The account-wide spend of linked clouds ([`crate::spend`]).
     #[cfg(feature = "federation")]
     pub(crate) spend: Arc<crate::spend::IssuerSpend>,
     /// The tokens of sealed connections (Hetzner, Modal).
     #[cfg(feature = "federation")]
     pub(crate) sealed: Arc<crate::sealed::SealedTokens>,
+}
+
+/// The token of one connect or test, held on its provider. Dropped when the
+/// scope exits (including early returns, errors, or cancelled futures). One
+/// at a time per provider: two at once would check, and save, each other's.
+pub(crate) struct Staged<'a> {
+    api: &'a dyn CloudApi,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        self.api.unstage_secret();
+    }
 }
 
 impl Clouds {
@@ -66,6 +83,11 @@ impl Clouds {
             a.attach_secrets(sealed.clone());
         }
         Clouds {
+            turns: Arc::new(
+                apis.iter()
+                    .map(|a| (a.name(), Default::default()))
+                    .collect(),
+            ),
             hosts: Arc::new(crate::hosts::Hosts::new(apis.clone(), store.clone(), None)),
             apis,
             store,
@@ -79,6 +101,26 @@ impl Clouds {
             sealed,
             caller: None,
         }
+    }
+
+    /// This provider's turn: one connect, test or disconnect at a time.
+    async fn turn(&self, p: &dyn CloudApi) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turns
+            .get(p.name())
+            .expect("a provider of this manager")
+            .lock()
+            .await
+    }
+
+    /// Holds `target`'s token on `p` for the checks of a connect or test.
+    pub(crate) async fn stage<'a>(
+        &'a self,
+        p: &'a dyn CloudApi,
+        target: &CloudTarget,
+    ) -> Staged<'a> {
+        let _turn = self.turn(p).await;
+        p.stage_secret(target);
+        Staged { api: p, _turn }
     }
 
     /// Says who calls instead of reading this process's environment
@@ -229,7 +271,7 @@ impl Clouds {
             .into_iter()
             .filter(|r| r.provider == p.name())
         {
-            if listed.iter().any(|r| sweep::same(&rec, r)) {
+            if listed.iter().any(|r| rec.same(r)) {
                 continue;
             }
             if rec.resource_type == model::RELAY_MACHINE {
@@ -263,11 +305,7 @@ impl Clouds {
                     conn.region
                 ))
             } else {
-                let mut there = conn.clone();
-                if !rec.region.is_empty() && rec.region != conn.region {
-                    there.region = rec.region.clone();
-                    there.zone = String::new();
-                }
+                let there = conn.at(&rec);
                 match p.describe(&there, &rec).await {
                     Ok(Some((state, _))) if state != "terminated" => None,
                     Ok(_) => continue,
@@ -291,7 +329,7 @@ impl Clouds {
         &self,
         provider: Option<&str>,
         dry_run: bool,
-        all: bool,
+        scope: sweep::Scope,
         actor: &str,
     ) -> Result<Vec<CloudSweepItem>> {
         if let Some(n) = provider {
@@ -333,9 +371,8 @@ impl Clouds {
             };
             let opts = sweep::SweepOpts {
                 dry_run,
-                all,
+                scope,
                 actor,
-                forget_missing: actor != sweep::AUTO_ACTOR,
             };
             match sweep::sweep_provider(p.as_ref(), &conn, &self.store, opts).await {
                 Ok(r) => rows.extend(r),
@@ -348,10 +385,18 @@ impl Clouds {
                 Err(e) => return Err(e),
             }
         }
-        let after: Vec<Resource> = self.hosts.records().unwrap_or_default();
+        // A record that cannot be read says nothing about its host: only one
+        // seen gone loses its relay machine.
+        let after = match self.hosts.records() {
+            Ok(after) => after,
+            Err(e) => {
+                tracing::warn!("host records not read after the sweep, relay entries kept: {e}");
+                return Ok(rows);
+            }
+        };
         for r in hosts_before
             .iter()
-            .filter(|r| !after.iter().any(|x| sweep::same(x, r)))
+            .filter(|r| !after.iter().any(|x| x.same(r)))
         {
             let name = r
                 .extra
@@ -477,8 +522,8 @@ impl Clouds {
                 .count() as u32,
             approval: String::new(),
             // An AWS link through the CLI sign-in on this device could link
-            // without any key instead (it keeps working until switched).
-            suggest_auth: if cfg!(feature = "federation")
+            // without any key only when an OIDC issuer is configured.
+            suggest_auth: if crate::connect::has_issuer(self)
                 && conn.is_some_and(|c| c.auth.is_cli() && c.provider == "aws")
             {
                 "oidc".into()
@@ -575,9 +620,10 @@ impl CloudManager for Clouds {
 
     async fn test(&self, target: &CloudTarget) -> Result<CloudTestReport> {
         let p = self.api(&target.provider)?;
-        p.stage_secret(target);
+        let staged = self.stage(p.as_ref(), target).await;
         let conn = p.resolve(target)?;
         let t = p.test(&conn).await;
+        drop(staged);
         Ok(CloudTestReport {
             provider: p.name().into(),
             ok: t.ok(),
@@ -593,7 +639,7 @@ impl CloudManager for Clouds {
         ttl_hours: Option<u32>,
     ) -> Result<CloudConnected> {
         let p = self.api(&target.provider)?;
-        p.stage_secret(target);
+        let staged = self.stage(p.as_ref(), target).await;
         let mut conn = p.resolve(target)?;
         let tested = p.test(&conn).await;
         if !tested.ok() {
@@ -622,7 +668,15 @@ impl CloudManager for Clouds {
         };
         conn.connected_at = model::rfc3339(model::now());
         p.persist_secret()?;
+        // Linking again keeps the spending limits: they change only when
+        // someone sets others.
+        if let Some(prev) = self.store.connection(p.name()).map_err(Error::Io)? {
+            conn.budget_usd_month = prev.budget_usd_month;
+            conn.max_size = prev.max_size;
+        }
         self.store.connect(conn.clone()).map_err(Error::Io)?;
+        // The saved token and the link it is for changed together.
+        drop(staged);
         let mut a = audit::entry("connect", p.name(), "user");
         a.detail = format!("{} ttl {}h", conn.label(p.title()), conn.ttl_hours);
         self.store.audit(a);
@@ -649,10 +703,23 @@ impl CloudManager for Clouds {
         let p = self.api(provider)?;
         let mut deleted = Vec::new();
         if let Some(conn) = self.store.connection(p.name()).map_err(Error::Io)? {
-            if delete {
+            let retired_link = !conn.auth.is_cli() && !crate::connect::has_issuer(self);
+            if retired_link {
+                if delete {
+                    return Err(Error::Cloud(format!(
+                        "{} was NOT disconnected: Cua's hosted OIDC issuer has been retired, so \
+                         Cua cannot delete remote resources through this link. Delete any \
+                         remaining resources in {} (or reconnect with local credentials first), \
+                         then run `cua cloud disconnect {}` without `--delete`.",
+                        p.title(),
+                        p.title(),
+                        p.name()
+                    )));
+                }
+            } else if delete {
                 // 1. Delete everything Cua created there.
                 let rows = self
-                    .sweep_as(Some(p.name()), false, true, "disconnect")
+                    .sweep_as(Some(p.name()), false, sweep::Scope::All, "disconnect")
                     .await?;
                 deleted = rows
                     .iter()
@@ -708,8 +775,10 @@ impl CloudManager for Clouds {
         if let Some(conn) = self.store.connection(p.name()).map_err(Error::Io)? {
             crate::connect::revoke_on_issuer(self, &conn).await?;
         }
+        let turn = self.turn(p.as_ref()).await;
         let disconnected = self.store.disconnect(p.name()).map_err(Error::Io)?;
         p.forget_secret();
+        drop(turn);
         if disconnected {
             let mut a = audit::entry("disconnect", p.name(), "user");
             a.detail = if delete {
@@ -751,7 +820,12 @@ impl CloudManager for Clouds {
         dry_run: bool,
         all: bool,
     ) -> Result<CloudSweepReport> {
-        let rows = self.sweep_as(provider, dry_run, all, "sweep").await?;
+        let scope = if all {
+            sweep::Scope::All
+        } else {
+            sweep::Scope::Orphans
+        };
+        let rows = self.sweep_as(provider, dry_run, scope, "sweep").await?;
         Ok(sweep::report(dry_run, rows))
     }
 
@@ -784,7 +858,9 @@ impl CloudManager for Clouds {
     }
 
     async fn auto_sweep(&self) -> Result<CloudSweepReport> {
-        let rows = self.sweep_as(None, false, false, sweep::AUTO_ACTOR).await?;
+        let rows = self
+            .sweep_as(None, false, sweep::Scope::Auto, sweep::AUTO_ACTOR)
+            .await?;
         // The daemon's regular pass is also when budgets are checked.
         crate::alerts::check_all(&self.store, model::now());
         Ok(sweep::report(false, rows))

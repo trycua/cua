@@ -32,8 +32,8 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context"
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node"
 import { CodingTools } from "@earendil-works/pi-durable/tools"
 import { durableSpaces, ImageDoc, isStaleEpochError, openFencedSqlite, runDurableSession, staleEpochOf, WorkspaceSnapshots } from "../../dist/index.js"
-import { diff, scan, DEFAULT_TRANSACTIONAL_LIMITS } from "../../dist/transactional.js"
-import { sh } from "../../dist/spacesd.js"
+import { diff, filesOf, scan, DEFAULT_TRANSACTIONAL_LIMITS } from "../../dist/transactional.js"
+import { probe } from "../../dist/spacesd.js"
 import { backend, BACKEND } from "./backend.mjs"
 import { execTools } from "./exec-tools.mjs"
 import { implied, listing, nextTurn, steps } from "./plan.mjs"
@@ -158,18 +158,19 @@ const spaces = {
 // machine checkpoints live with the cua daemon, so a lost Space is rebuilt.
 const workspace = external ? chosenSnapshots(spaces) : chosen.snapshots(spaces)
 const snapshots = {
-  async checkpoint(space, label) {
+  async checkpoint(space, label, writer) {
     mark("checkpoint-begin")
-    const id = await workspace.checkpoint(space, label)
+    const id = await workspace.checkpoint(space, label, writer)
     mark("checkpoint-end")
     return id
   },
-  async restore(space, id) {
+  async restore(space, id, writer) {
     mark("restore-begin")
-    await workspace.restore(space, id)
+    await workspace.restore(space, id, writer)
     mark("restore-end")
   },
-  fork: (id, source, target) => workspace.fork(id, source, target),
+  fork: (id, source, target, writer) => workspace.fork(id, source, target, writer),
+  remove: (space, id, writer) => workspace.remove(space, id, writer),
 }
 // wholeMachine and friends are read off the provider by the durable layer.
 if ("wholeMachine" in workspace) snapshots.wholeMachine = workspace.wholeMachine
@@ -187,14 +188,14 @@ async function drive({ storage, epoch, fence, onStale, onHalt }) {
     cwd: work,
     spaceName: workspaceName,
     mode: durableMode,
+    // The local stand-in runs on this machine: each test Space keeps its markers in its own directory.
+    ...(BACKEND === "local" ? { incarnationMarker: join(process.env.CRASH_LOCAL_DIR, "incarnation") } : {}),
+    // The coordinator leases one durable Space to one session after the other.
+    ...(process.env.CUA_SESSION_SPACE ? { spaceOwnership: "leased" } : {}),
     ...(epoch !== undefined ? { epoch, fence, onStale, onHalt } : {}),
     trace: (point) => mark(point),
     onRecovery: (event) => process.stdout.write(`RECOVERY ${JSON.stringify(event)}\n`),
   })
-  // A fresh durable Space has no workspace yet; creating it again is harmless.
-  if (session && !chosen) {
-    await sh(await spaces.spacesd(workspaceName()), `mkdir -p ${work}`)
-  }
   const faux = fauxProvider()
   const models = createModels()
   models.setProvider(faux.provider)
@@ -219,6 +220,7 @@ async function drive({ storage, epoch, fence, onStale, onHalt }) {
   let settled
   return {
     durable,
+    raiseEpoch: () => durable.raiseEpoch(workspaceName(), harness, context),
     async wait() {
       const submission = await root.submit({ type: "input", content: "run the plan", requestId: "run" }, context)
       settled = await submission.wait(context)
@@ -233,7 +235,7 @@ async function drive({ storage, epoch, fence, onStale, onHalt }) {
         const logged = await harness.snapshot(ImageDoc, root.id, context)
         if (logged?.files) {
           const sp = await spaces.spacesd(workspaceName())
-          const drift = diff(logged.files, await scan(sp, work, DEFAULT_TRANSACTIONAL_LIMITS))
+          const drift = diff(filesOf(logged), await scan(sp, work, DEFAULT_TRANSACTIONAL_LIMITS))
           image = drift.upsert.length === 0 && drift.remove.length === 0 ? " image=yes" : ` image=no ${JSON.stringify(drift)}`
         }
       } catch (error) {
@@ -259,7 +261,7 @@ async function verify(root) {
   let actual
   if (chosen?.listing) actual = await chosen.listing(workspaceName(), work)
   else {
-    const result = await sh(await spaces.spacesd(workspaceName()), `cd ${work} && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`)
+    const result = await probe(await spaces.spacesd(workspaceName()), `cd ${work} && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`)
     actual = result.stdout.trim()
   }
   const ok = expected === actual && applied.length === Number(process.env.CRASH_STEPS) && failed.length === 0
@@ -281,7 +283,7 @@ if (session) {
     async start(ctx) {
       driven = await drive({ storage: ctx.log.storage, epoch: ctx.session.epoch, fence: ctx.fence, onStale: ctx.onStale, onHalt: ctx.onHalt })
       // A Space the coordinator did not attach (CRASH_EXT_SPACE_*): this driver raises its epoch itself.
-      if (!ctx.session.space) await driven.durable.raiseEpoch(workspaceName())
+      if (!ctx.session.space) await driven.raiseEpoch()
       return {
         wait: () => driven.wait(),
         ensureSpace: () => driven.ensureSpace(),
@@ -321,7 +323,7 @@ try {
       process.exit(error.permanent ? 78 : 1)
     },
   })
-  if (epoch !== undefined) await driven.durable.raiseEpoch(workspaceName())
+  if (epoch !== undefined) await driven.raiseEpoch()
   await driven.wait()
   await driven.ensureSpace()
   await driven.close()

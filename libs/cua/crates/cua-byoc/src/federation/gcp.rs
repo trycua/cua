@@ -67,6 +67,8 @@ impl Exchange {
             issuer,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                // A redirect would carry the token on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             sts_url: sts_url.into(),
@@ -148,7 +150,7 @@ impl Exchange {
                 "Google STS answered without an access token".into(),
             ));
         }
-        let exp = now_secs() + v["expires_in"].as_u64().unwrap_or(3600);
+        let exp = now_secs().saturating_add(v["expires_in"].as_u64().unwrap_or(3600));
         if self.service_account.is_empty() {
             return Ok((token, exp));
         }
@@ -193,9 +195,7 @@ impl Exchange {
         }
         let exp = v["expireTime"]
             .as_str()
-            .and_then(|t| humantime::parse_rfc3339_weak(t.get(..19).unwrap_or(t)).ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .and_then(crate::model::parse_time)
             .unwrap_or_else(|| now_secs() + 900);
         Ok((token, exp))
     }

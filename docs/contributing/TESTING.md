@@ -16,7 +16,7 @@ truth.
 | TypeScript SDKs              | Package Vitest/typecheck scripts                           | Package-owned integration tests                                                   |
 | cua-driver                   | Rust unit, schema, protocol, and compile tests             | Canonical Rust desktop harnesses on Windows, macOS, Linux X11, and Linux Wayland  |
 | Lume                         | Swift package tests                                        | VM and unattended-setup checks documented by Lume                                 |
-| Cua Spaces app               | Vitest, Tauri Rust tests                                   | **CI: Cua Spaces**                                                                |
+| Cua Spaces app               | Vitest, Swift package tests                                | **CI: Cua Spaces web UI and Electron shell**, **CI: Cua Spaces for macOS (SwiftUI)** |
 | Installers                   | `scripts/install/tests`                                    | **CI: Installers** smoke jobs on Linux, macOS, and Windows                        |
 | Public docs                  | Generator drift, hygiene, links, and production build      | Rendered Fumadocs site                                                            |
 | Images and sandboxes         | Component build and schema tests; the image-refs check in `bin/ci --quick` (`python3 scripts/images/check-image-refs.py`: every image ref comes from `libs/images/sandbox-images.json`, a bench lock or the allowlist; frozen legacy names only in their listed paths) | **CD: Image linux**, image smoke tests  |
@@ -109,7 +109,7 @@ pnpm format:check
 ```
 
 Use a package's own `package.json` scripts when working outside that workspace,
-including CuaBot and the documentation site.
+including the documentation site.
 
 ## cua-driver Unit and Protocol Tests
 
@@ -141,25 +141,27 @@ Canonical entry points:
 Linux X11/session: scripts/ci/linux/run-rust-e2e.sh
 Linux Sway:        scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux niri:        CUA_E2E_WAYLAND_SESSION=niri scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux GNOME:       CUA_E2E_WAYLAND_SESSION=gnome scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux KDE:         CUA_E2E_WAYLAND_SESSION=kde scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux nested:      scripts/ci/linux/run-rust-e2e-inject.sh
-Linux GNOME/KDE:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
+Linux own login:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
 Linux real Xorg:   scripts/ci/linux/run-rust-e2e-desktop.sh xorg
 Windows:           .\scripts\ci\windows\run-rust-e2e.ps1 -RequireGui
 macOS:             scripts/ci/macos/run-rust-e2e.sh
 ```
 
-The hosted Sway, nested niri, and nested-compositor runners create controlled
-sessions. The niri lane covers floating-window and desktop-scope input only;
-tiled windows, overlapping floating windows, an open overview and more than one
-output are refused (see `libs/cua-driver/rust/Skills/cua-driver/LINUX.md`).
+The hosted Sway, nested niri, headless GNOME and KDE, and nested-compositor
+runners create controlled sessions. The niri lane covers floating-window and
+desktop-scope input only; tiled windows, overlapping floating windows, an open
+overview and more than one output are refused (see `libs/cua-driver/rust/Skills/cua-driver/LINUX.md`).
 Unit tests for bounded input workers and late-send refusal live in
 `platform-linux/src/input/action.rs` and `input/mod.rs`; niri pointer admission
-goes through `wayland::niri::prepare_target`. Window-coordinate niri input
+goes through the gate in `wayland/niri/gate.rs`. Window-coordinate niri input
 carries the window rectangle its point was translated against
 (`wayland::AimedPoint`) from the tool body to that gate.
-GNOME, KDE, real Xorg, Windows, and macOS use an existing graphical login. The
-suites are often maintainer-triggered and retain typed case/results,
-screenshots, accessibility state, trajectories, logs, and video where the lane
+The `run-rust-e2e-desktop.sh` runner, Windows, and macOS use an existing
+graphical login. The suites are often maintainer-triggered and retain typed
+case/results, screenshots, accessibility state, trajectories, logs, and video where the lane
 supports it. The reporter rejects missing rows, false-success responses,
 undeclared outcomes, and incomplete required evidence.
 

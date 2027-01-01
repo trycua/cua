@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 struct Rt {
     shapes: Mutex<Vec<(String, Resize)>>,
     can_resize: bool,
+    /// The host port of the resized guest (0: none reported).
+    port: std::sync::atomic::AtomicU16,
 }
 
 #[async_trait]
@@ -44,7 +46,13 @@ impl LocalRuntime for Rt {
             name: name.into(),
             backend: "fake".into(),
             status: InstanceStatus::Running,
-            endpoints: LocalEndpoints::default(),
+            endpoints: LocalEndpoints {
+                ports: match self.port.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => Default::default(),
+                    port => [(3211, port)].into(),
+                },
+                ..Default::default()
+            },
         })
     }
     async fn list(&self) -> RuntimeResult<Vec<LocalSummary>> {
@@ -167,4 +175,42 @@ async fn a_sandbox_that_is_not_local_is_refused() {
         .await
         .unwrap_err();
     assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+}
+
+/// A change another process makes while a resize is being recorded stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resize_keeps_a_concurrent_change_of_the_record() {
+    let (dir, rt, sbx) = env(true);
+    rt.port.store(4321, std::sync::atomic::Ordering::SeqCst);
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dir.path().join(".lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let resize = tokio::spawn({
+        let sbx = sbx.clone();
+        async move {
+            let shape = Resize {
+                cpus: Some(4),
+                ..Default::default()
+            };
+            sbx.resize("vm", &shape).await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut raw = sbx.state().load_raw("vm").unwrap();
+    raw.insert("env_token".into(), "rotated".into());
+    std::fs::write(
+        dir.path().join("vm.json"),
+        serde_json::to_vec(&raw).unwrap(),
+    )
+    .unwrap();
+    drop(lock);
+    resize.await.unwrap().unwrap();
+    let raw = sbx.state().load_raw("vm").unwrap();
+    assert_eq!(raw["env_token"], "rotated");
+    assert_eq!(
+        (&raw["cpu_count"], &raw["api_port"]),
+        (&4.into(), &4321.into())
+    );
 }

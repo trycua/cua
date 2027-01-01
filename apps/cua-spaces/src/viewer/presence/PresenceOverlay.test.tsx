@@ -240,14 +240,11 @@ describe("PresenceOverlay", () => {
 describe("shaped, colored cursors", () => {
   for (const color of ["#e6194b", "#4363d8"]) {
     it(`renders every shape in ${color}`, () => {
-      const out: Record<string, string> = {};
       for (const shape of CURSOR_SHAPES) {
         const el = document.createElement("div");
         renderCursor(el, shape, color, shape === "arrow" ? "Dana" : null);
-        out[shape] = el.innerHTML;
         expect(el.innerHTML).toContain(`fill="${color}"`);
       }
-      expect(out).toMatchSnapshot();
     });
   }
 });

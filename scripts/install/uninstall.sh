@@ -80,6 +80,8 @@ assume_yes=0
 tmp=""
 failed=0
 cua_bin=""
+nl="
+"
 
 say() { printf '%s\n' "$*"; }
 info() { printf 'cua-uninstall: %s\n' "$*"; }
@@ -95,7 +97,8 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+# HUP (the terminal closed) too: dash runs no EXIT trap for a signal without one.
+trap 'exit 130' HUP INT TERM
 
 # ---------------------------------------------------------------- arguments
 
@@ -275,17 +278,75 @@ detect_platform() {
 
 # ---------------------------------------------------------------- what is here
 
-# is_cua_cli FILE: the file is a cua CLI that Cua put there: a link into the
-# Cua Spaces app, or a program whose `--version` says `cua X.Y.Z`. A script
-# with the same name (a pip install) is left alone.
-is_cua_cli() {
+# is_appimage FILE: succeeds when FILE carries the type-2 AppImage magic
+# bytes ("AI\x02") at offset 8.
+is_appimage() {
+    [ -f "$1" ] && [ -r "$1" ] && has od || return 1
+    case "$(od -An -N11 -tx1 "$1" 2>/dev/null | tr -d ' \t\r\n')" in
+    ????????????????414902) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# is_linux_gui_binary FILE: succeeds when FILE is a Cua Spaces Linux GUI
+# binary (an AppImage or an Electron executable), not the CLI.
+is_linux_gui_binary() {
+    [ "$os" = linux ] || return 1
+    is_appimage "$1" && return 0
     if [ -L "$1" ]; then
         case "$(readlink "$1" 2>/dev/null || true)" in
-        *"Cua Spaces.app"* | *"/Cua Spaces/"*) return 0 ;;
+        *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 0 ;;
         esac
     fi
+    return 1
+}
+
+# is_linux_app_bin FILE: on Linux, `cua-spaces-app` is always the AppImage,
+# while a legacy `cua-spaces` path is treated as an AppImage only when it
+# carries the type-2 AppImage magic bytes (so unrelated files, broken symlinks
+# and the `cua-spaces` CLI are never executed or deleted as an AppImage).
+is_linux_app_bin() {
+    case "${1##*/}" in
+    cua-spaces-app) return 0 ;;
+    cua-spaces) is_appimage "$1" ;;
+    *) return 1 ;;
+    esac
+}
+
+# is_spaces_cua_link FILE: succeeds when FILE is a symlink pointing to the
+# Cua Spaces CLI (excluding Linux Electron GUI executables). Matches dangling
+# symlinks as well so stale links are still cleaned up.
+is_spaces_cua_link() {
+    [ -L "$1" ] || return 1
+    case "$(readlink "$1" 2>/dev/null || true)" in
+    *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 1 ;;
+    *"Cua Spaces.app"* | *"/Cua Spaces/"*) return 0 ;;
+    cua-spaces | */cua-spaces) [ "${1##*/}" = cua ] ;;
+    *) return 1 ;;
+    esac
+}
+
+# is_cua_cli FILE: the file is a Cua Spaces CLI that Cua put there: a link into
+# the Cua Spaces app or to cua-spaces (excluding the Linux Electron GUI binary),
+# or a program whose `--version` says `cua X.Y.Z` (restricted to `0.x` when the
+# basename is `cua` so standalone `cua 1.0+` binaries are preserved). A script
+# with the same name (a pip install) or a Linux AppImage is left alone.
+is_cua_cli() {
+    is_spaces_cua_link "$1" && return 0
+    if [ -L "$1" ]; then
+        case "$(readlink "$1" 2>/dev/null || true)" in
+        *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 1 ;;
+        esac
+    fi
+    is_appimage "$1" && return 1
     [ -f "$1" ] && [ -x "$1" ] || return 1
     version="$(bounded 10 "$1" --version 2>/dev/null | head -n 1 || true)"
+    if [ "${1##*/}" = cua ]; then
+        case "$version" in
+        "cua "0.[0-9]*.[0-9]*) return 0 ;;
+        *) return 1 ;;
+        esac
+    fi
     case "$version" in
     "cua "[0-9]*.[0-9]*.[0-9]*) return 0 ;;
     *) return 1 ;;
@@ -307,8 +368,9 @@ is_cua_app() {
 
 cli_candidates() {
     {
-        [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua"
-        printf '%s\n' "$HOME/.local/bin/cua" "$sysroot/usr/local/bin/cua"
+        [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua" "$prefix/bin/cua-spaces"
+        printf '%s\n' "$HOME/.local/bin/cua" "$HOME/.local/bin/cua-spaces" \
+            "$sysroot/usr/local/bin/cua" "$sysroot/usr/local/bin/cua-spaces"
     } | awk '!seen[$0]++'
 }
 
@@ -322,8 +384,9 @@ app_candidates() {
         ;;
     linux)
         {
-            [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua-spaces"
-            printf '%s\n' "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces"
+            [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua-spaces-app" "$prefix/bin/cua-spaces"
+            printf '%s\n' "$HOME/.local/bin/cua-spaces-app" "$sysroot/usr/local/bin/cua-spaces-app" \
+                "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces"
         } | awk '!seen[$0]++'
         ;;
     esac
@@ -334,20 +397,40 @@ deb_installed() {
         dpkg-query -W -f='${Status}' cua-spaces 2>/dev/null | grep -q 'install ok installed'
 }
 
-# find_cua: the cua CLI to run the removal steps with.
+# find_cua: the Cua Spaces CLI to run the removal steps with. Never picks a
+# standalone `cua 1.0+` binary (outside Cua Spaces.app / cua-spaces links).
 find_cua() {
     cua_bin=""
-    for candidate in "$(command -v cua 2>/dev/null || true)" "$HOME/.local/bin/cua" "$sysroot/usr/local/bin/cua" \
+    for candidate in "$(command -v cua-spaces 2>/dev/null || true)" "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces" \
+        "$(command -v cua 2>/dev/null || true)" "$HOME/.local/bin/cua" "$sysroot/usr/local/bin/cua" \
         "$sysroot/Applications/Cua Spaces.app/Contents/MacOS/cua" "$HOME/Applications/Cua Spaces.app/Contents/MacOS/cua" \
-        "$sysroot/opt/Cua Spaces/resources/native/cua" "${prefix:+$prefix/bin/cua}" "${prefix:+$prefix/Applications/Cua Spaces.app/Contents/MacOS/cua}"; do
-        [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+        "$sysroot/opt/Cua Spaces/resources/native/cua" "${prefix:+$prefix/bin/cua-spaces}" "${prefix:+$prefix/bin/cua}" \
+        "${prefix:+$prefix/Applications/Cua Spaces.app/Contents/MacOS/cua}"; do
+        [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+        is_linux_gui_binary "$candidate" && continue
         version="$(bounded 10 "$candidate" --version 2>/dev/null | head -n 1 || true)"
-        case "$version" in
-        "cua "[0-9]*.[0-9]*.[0-9]*)
-            cua_bin="$candidate"
-            return 0
-            ;;
-        esac
+        is_standalone_cua=0
+        if [ "${candidate##*/}" = cua ]; then
+            case "$candidate" in
+            *"Cua Spaces.app"* | *"/Cua Spaces/"*) ;;
+            *) is_spaces_cua_link "$candidate" || is_standalone_cua=1 ;;
+            esac
+        fi
+        if [ "$is_standalone_cua" = 1 ]; then
+            case "$version" in
+            "cua "0.[0-9]*.[0-9]*)
+                cua_bin="$candidate"
+                return 0
+                ;;
+            esac
+        else
+            case "$version" in
+            "cua "[0-9]*.[0-9]*.[0-9]*)
+                cua_bin="$candidate"
+                return 0
+                ;;
+            esac
+        fi
     done
     return 0
 }
@@ -417,7 +500,7 @@ add_found() {
 survey() {
     while IFS= read -r app; do
         [ -n "$app" ] || continue
-        if { [ -e "$app" ] || [ -L "$app" ]; } && { [ "$os" != darwin ] || is_cua_app "$app"; }; then
+        if { [ -e "$app" ] || [ -L "$app" ]; } && { { [ "$os" = darwin ] && is_cua_app "$app"; } || { [ "$os" = linux ] && is_linux_app_bin "$app"; }; }; then
             add_found "Cua Spaces app: $app"
         fi
     done <<EOF
@@ -520,31 +603,164 @@ EOF
 
 # ---------------------------------------------------------------- the removal steps
 
-# The app's own executable only: the daemon it started is stopped, with the
-# Spaces, by the steps after it.
-app_patterns() {
+# Processes are recognised by the program file they run, as the kernel reports
+# it, never by their name or command line: those are text that any process may
+# carry (an editor or a grep with one of our folders in its arguments). What
+# cannot be recognised is left running, with a warning.
+
+# can_identify_processes: whether this computer can tell what a process runs.
+can_identify_processes() {
     case "$os" in
-    darwin) printf '%s\n' 'Cua Spaces\.app/Contents/MacOS/(CuaSpacesMac|Cua Spaces)( |$)' ;;
+    darwin) has lsof && has ps ;;
+    linux) [ -d "$sysroot/proc" ] ;;
+    *) return 1 ;;
+    esac
+}
+
+# real_path FILE: FILE with links resolved, as the kernel reports it.
+real_path() {
+    readlink -f "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+# proc_exe PID: the program file PID runs. Not `ps -o comm=` on macOS: that is
+# the name the process gave itself. The first text mapping is the program.
+proc_exe() {
+    case "$os" in
+    darwin) lsof -a -nPw -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | sed -n 1p ;;
+    linux) readlink "$sysroot/proc/$1/exe" 2>/dev/null | sed 's/ (deleted)$//' ;;
+    esac
+}
+
+# proc_started PID: when PID started. A PID that was reused has another value.
+proc_started() {
+    case "$os" in
+    darwin) ps -o lstart= -p "$1" 2>/dev/null || true ;;
+    # Field 22; the name in field 2 may contain spaces and parentheses.
+    linux) sed 's/.*) //' "$sysroot/proc/$1/stat" 2>/dev/null | cut -d ' ' -f 20 ;;
+    esac
+}
+
+# proc_runs PID PROGRAM: PID runs the installed PROGRAM. An AppImage runs its
+# program from a private mount; its runtime names the AppImage in APPIMAGE.
+proc_runs() {
+    exe="$(proc_exe "$1")"
+    case "$exe" in
+    "") return 1 ;;
+    "$2") ! is_appimage "$2" ;;
+    */.mount_*/cua-spaces | */.mount_*/cua-spaces-app)
+        [ "$os" = linux ] && [ -r "$sysroot/proc/$1/environ" ] &&
+            tr '\0' '\n' <"$sysroot/proc/$1/environ" 2>/dev/null | grep -Fqx "APPIMAGE=$2"
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+# pids_running PROGRAM: the PIDs that run PROGRAM.
+pids_running() {
+    case "$os" in
+    darwin)
+        lsof -nPw -d txt -Fpn 2>/dev/null | CUA_PROGRAM="$1" awk '
+            /^p/ { pid = substr($0, 2); first = 1; next }
+            /^n/ && first { first = 0; if (substr($0, 2) == ENVIRON["CUA_PROGRAM"]) print pid }'
+        ;;
     linux)
-        printf '%s\n' "^$sysroot/opt/Cua Spaces/cua-spaces( |\$)"
-        printf '%s\n' '^/tmp/\.mount_[^/]*/cua-spaces( |$)'
+        for proc in "$sysroot"/proc/[0-9]*; do
+            if proc_runs "${proc##*/}" "$1"; then printf '%s\n' "${proc##*/}"; fi
+        done
         ;;
     esac
 }
 
-app_running() {
-    while IFS= read -r pattern; do
-        [ -n "$pattern" ] || continue
-        if pgrep -f "$pattern" >/dev/null 2>&1; then return 0; fi
+# processes_of PROGRAMS: "PID|STARTED|PROGRAM" for each live process that runs
+# one of PROGRAMS (one path per line).
+processes_of() {
+    while IFS= read -r program; do
+        [ -n "$program" ] || continue
+        program="$(real_path "$program")"
+        for pid in $(pids_running "$program"); do
+            started="$(proc_started "$pid")"
+            if [ -n "$started" ] && kill -0 "$pid" 2>/dev/null; then
+                printf '%s|%s|%s\n' "$pid" "$started" "$program"
+            fi
+        done
     done <<EOF
-$(app_patterns)
+$1
 EOF
-    return 1
+}
+
+# signal_processes SIGNAL PROCESSES: signals each listed process on its own,
+# after checking again that it is the process that was listed.
+signal_processes() {
+    while IFS='|' read -r pid started program; do
+        case "$pid" in
+        "" | *[!0-9]*) continue ;;
+        esac
+        if [ "$pid" -gt 1 ] && [ "$pid" != "$$" ] && [ -n "$started" ] &&
+            [ "$(proc_started "$pid")" = "$started" ] && proc_runs "$pid" "$program"; then
+            kill -s "$1" "$pid" 2>/dev/null || true
+        fi
+    done <<EOF
+$2
+EOF
+}
+
+# stop_programs PROGRAMS: stops what runs one of PROGRAMS: TERM, then KILL for
+# those of the same processes that are still there two seconds later.
+stop_programs() {
+    processes="$(processes_of "$1")"
+    [ -n "$processes" ] || return 0
+    signal_processes TERM "$processes"
+    waited=0
+    while [ -n "$(processes_of "$1")" ] && [ "$waited" -lt 2 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    [ -n "$(processes_of "$1")" ] || return 0
+    signal_processes KILL "$processes"
+    sleep 1
+    left="$(processes_of "$1")"
+    [ -n "$left" ] || return 0
+    while IFS='|' read -r pid started program; do
+        warn "$program is still running (process $pid); quit it yourself"
+    done <<EOF
+$left
+EOF
+    failed=1
+}
+
+# The app's own executable only: the daemon it started is stopped, with the
+# Spaces, by the steps after it.
+app_programs() {
+    while IFS= read -r app; do
+        [ -n "$app" ] || continue
+        case "$os" in
+        darwin)
+            [ -d "$app" ] || continue
+            is_cua_app "$app" || continue
+            for program in "$app/Contents/MacOS/CuaSpacesMac" "$app/Contents/MacOS/Cua Spaces"; do
+                [ ! -f "$program" ] || printf '%s\n' "$program"
+            done
+            ;;
+        linux) if [ -f "$app" ] && is_linux_app_bin "$app"; then printf '%s\n' "$app"; fi ;;
+        esac
+    done <<EOF
+$(app_candidates)
+EOF
+    if [ "$os" = linux ]; then
+        for program in "$sysroot/opt/Cua Spaces/cua-spaces" "$sysroot/opt/Cua Spaces/cua-spaces-app"; do
+            [ ! -f "$program" ] || printf '%s\n' "$program"
+        done
+    fi
 }
 
 quit_app() {
-    has pgrep || return 0
-    app_running || return 0
+    programs="$(app_programs)"
+    [ -n "$programs" ] || return 0
+    if ! can_identify_processes; then
+        warn "cannot tell whether Cua Spaces is running; quit it yourself if it is"
+        return 0
+    fi
+    [ -n "$(processes_of "$programs")" ] || return 0
     if [ "$dry_run" = 1 ]; then
         say "[dry-run] quit Cua Spaces"
         return 0
@@ -552,27 +768,13 @@ quit_app() {
     info "quitting Cua Spaces"
     if [ "$os" = darwin ] && has osascript; then
         bounded 15 osascript -e 'tell application id "com.trycua.spaces.macos" to quit' >/dev/null 2>&1 || true
+        waited=0
+        while [ -n "$(processes_of "$programs")" ] && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
     fi
-    waited=0
-    while app_running && [ "$waited" -lt 10 ]; do
-        sleep 1
-        waited=$((waited + 1))
-    done
-    if app_running; then
-        while IFS= read -r pattern; do
-            [ -n "$pattern" ] || continue
-            pkill -TERM -f "$pattern" >/dev/null 2>&1 || true
-        done <<EOF
-$(app_patterns)
-EOF
-        sleep 2
-        while IFS= read -r pattern; do
-            [ -n "$pattern" ] || continue
-            pkill -KILL -f "$pattern" >/dev/null 2>&1 || true
-        done <<EOF
-$(app_patterns)
-EOF
-    fi
+    stop_programs "$programs"
 }
 
 # The host service: `cua host remove` unregisters this computer from the relay
@@ -673,8 +875,20 @@ EOF
         ;;
     esac
     # A host driver copy still running from the cua home.
-    if [ -d "$cua_home/host/bin" ] && [ "$dry_run" = 0 ] && has pkill; then
-        pkill -f "$cua_home/host/bin/" >/dev/null 2>&1 || true
+    if [ "$dry_run" = 0 ]; then
+        host_programs=""
+        for program in "$cua_home/host/bin"/*; do
+            [ -f "$program" ] && [ -x "$program" ] || continue
+            host_programs="$host_programs$program
+"
+        done
+        if [ -z "$host_programs" ]; then
+            :
+        elif can_identify_processes; then
+            stop_programs "$host_programs"
+        else
+            warn "cannot tell whether a program in $cua_home/host/bin is still running; quit it yourself if it is"
+        fi
     fi
 }
 
@@ -793,6 +1007,7 @@ sign_out() {
             fi
         fi
     fi
+    may_clean_home || return 0
     while IFS= read -r h; do
         [ -n "$h" ] || continue
         for name in $SESSION_FILES; do
@@ -870,7 +1085,9 @@ EOF
         fi
         while IFS= read -r app; do
             [ -n "$app" ] || continue
-            rm_path "$app"
+            if is_linux_app_bin "$app"; then
+                rm_path "$app"
+            fi
         done <<EOF
 $(app_candidates)
 EOF
@@ -902,17 +1119,34 @@ EOF
     fi
 }
 
+# The programs install.sh puts next to the CLI, which finds them there.
+CLI_HELPERS="cua-vz cua-netgw cua-microvm-init cua-spacesd-linux-aarch64 cua-spacesd-linux-x86_64"
+
 remove_cli() {
+    cli_dirs=""
+    kept_dirs="$nl"
     while IFS= read -r cli; do
         [ -n "$cli" ] || continue
         [ -e "$cli" ] || [ -L "$cli" ] || continue
         if is_cua_cli "$cli"; then
             rm_path "$cli"
+            cli_dirs="$cli_dirs${cli%/*}$nl"
         else
             info "leaving $cli (not the Cua CLI)"
+            kept_dirs="$kept_dirs${cli%/*}$nl"
         fi
     done <<EOF
 $(cli_candidates)
+EOF
+    # They go with our CLI, unless another cua stays in that folder.
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        case "$kept_dirs" in *"$nl$dir$nl"*) continue ;; esac
+        for name in $CLI_HELPERS; do
+            rm_path "$dir/$name"
+        done
+    done <<EOF
+$(printf '%s' "$cli_dirs" | awk '!seen[$0]++')
 EOF
 }
 
@@ -929,7 +1163,7 @@ shared_bin_dirs() {
 
 clean_profiles() {
     [ "$no_modify_path" = 0 ] || return 0
-    shared="$(shared_bin_dirs | tr '\n' ' ')"
+    shared="$(shared_bin_dirs)"
     seen_profiles=" "
     for profile in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile" "$config_home/fish/config.fish"; do
         [ -f "$profile" ] || continue
@@ -943,19 +1177,26 @@ clean_profiles() {
             continue
         fi
         edited="$tmp/profile.edited"
-        awk -v marker="$MARKER" -v shared="$shared" '
-            function dir_of(line, d) {
+        # The folders go through the environment: -v would read their backslashes.
+        CUA_SHARED_DIRS="$shared" awk -v marker="$MARKER" '
+            # The folder as install.sh was given it, without the escapes it wrote.
+            function dir_of(line, d, out) {
                 d = line
-                if (sub(/^export PATH="/, "", d)) { sub(/:\$PATH"$/, "", d); return d }
-                if (sub(/^fish_add_path "/, "", d)) { sub(/"$/, "", d); return d }
-                return ""
+                if (sub(/^export PATH="/, "", d)) sub(/:\$PATH"$/, "", d)
+                else if (sub(/^fish_add_path "/, "", d)) sub(/"$/, "", d)
+                out = ""
+                while (match(d, /\\[\\"$`]/)) {
+                    out = out substr(d, 1, RSTART - 1) substr(d, RSTART + 1, 1)
+                    d = substr(d, RSTART + 2)
+                }
+                return out d
             }
             function is_path_line(line) {
-                return line ~ /^export PATH="[^"]*:\$PATH"$/ || line ~ /^fish_add_path "[^"]*"$/
+                return line ~ /^export PATH="([^"\\]|\\.)*:\$PATH"$/ || line ~ /^fish_add_path "([^"\\]|\\.)*"$/
             }
             { lines[NR] = $0 }
             END {
-                n = split(shared, kept, " ")
+                n = split(ENVIRON["CUA_SHARED_DIRS"], kept, "\n")
                 for (k = 1; k <= n; k++) keep[kept[k]] = 1
                 i = 1
                 while (i <= NR) {
@@ -986,12 +1227,20 @@ clean_profiles() {
 # Spaces and their data only with --delete-spaces.
 clean_state() {
     [ -d "$cua_home" ] || return 0
+    if [ "$home_recognised" = 0 ]; then
+        warn "CUA_HOME=$cua_home has no Cua files in it; leaving it alone"
+        return 0
+    fi
+    if ! may_clean_home; then
+        warn "not touching $cua_home: CUA_HOME is a folder that others use too"
+        return 0
+    fi
     if [ "$delete_spaces" = 1 ]; then
         if [ "$volume_mounted" = 1 ]; then
             warn "not deleting $cua_home while Cua Volume is mounted"
             return 0
         fi
-        delete_home
+        rm_path "$cua_home"
         return 0
     fi
     while IFS= read -r h; do
@@ -1028,23 +1277,20 @@ EOF
     fi
 }
 
-# delete_home: the whole cua home, for --delete-spaces. A CUA_HOME that Cua did
-# not create (no Cua files inside) is left alone.
-delete_home() {
-    if [ -n "${CUA_HOME:-}" ] && [ "$home_recognised" = 0 ]; then
-        warn "CUA_HOME=$cua_home has no Cua files in it; leaving it alone"
-        return 0
-    fi
-    rm_path "$cua_home"
+# may_clean_home: whether the cua home may lose files. Names such as bin, config
+# and cache also exist in folders that are not Cua's, so a CUA_HOME that was set
+# by hand must hold Cua files and not be a folder like the user's home.
+may_clean_home() {
+    [ "$home_recognised" = 1 ] && safe_path "$cua_home"
 }
 
-# A CUA_HOME that was set by hand is only deleted when Cua files are in it,
-# checked before any step removes some of them.
+# Checked before any step removes some of the files.
 home_recognised=1
 recognise_home() {
-    [ -n "${CUA_HOME:-}" ] || return 0
+    [ "${cua_home%/}" != "$HOME/.cua" ] || return 0
     home_recognised=0
-    for name in host sandboxes vmm daemon.json config.toml credentials.json spaces.json volume keyvault.sock; do
+    for name in host sandboxes vmm daemon.json config.toml credentials.json spaces.json volume keyvault.sock \
+        cua.sock spacesd env-tokens.json fleet-gc.lock host_consented spaces-install-mode; do
         if [ -e "$cua_home/$name" ]; then home_recognised=1; fi
     done
 }
@@ -1129,6 +1375,47 @@ check_url() {
     esac
 }
 
+# wget_https URL DEST: wget alone follows a redirect from HTTPS to plain HTTP
+# (its --https-only covers recursive downloads only), so each redirect is
+# followed here, and from an https:// URL only to another one. Needs GNU wget:
+# one without --max-redirect fails instead of following on its own.
+wget_https() {
+    at="$1"
+    hops=0
+    while [ "$hops" -le 10 ]; do
+        answer="$(LC_ALL=C wget -S --max-redirect=0 --tries=3 --timeout=60 -O "$2" "$at" 2>&1)" && return 0
+        # Where the last response redirects to, if it is a redirect.
+        next="$(printf '%s\n' "$answer" | tr -d '\r' | awk '
+            $1 ~ /^HTTP\// { code = $2; to = "" }
+            tolower($1) == "location:" { to = $2 }
+            END { if (code ~ /^30[12378]$/) print to }')"
+        case "$next" in
+        //*) next="${at%%:*}:$next" ;;
+        /*)
+            host="${at#*://}"
+            next="${at%%:*}://${host%%/*}$next"
+            ;;
+        esac
+        case "$next" in
+        "") return 1 ;;
+        https://*) ;;
+        *)
+            case "$1|$next" in
+            http://*"|http://"*) ;;
+            *)
+                warn "refusing a redirect to a non-HTTPS URL: $next"
+                return 1
+                ;;
+            esac
+            ;;
+        esac
+        at="$next"
+        hops=$((hops + 1))
+    done
+    warn "too many redirects: $1"
+    return 1
+}
+
 fetch() { # URL DEST
     check_url "$1"
     if has curl; then
@@ -1138,7 +1425,7 @@ fetch() { # URL DEST
         esac
         curl --proto "$proto" --proto-redir "$proto" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
     elif has wget; then
-        wget -q -O "$2" "$1"
+        wget_https "$1" "$2"
     else
         return 1
     fi

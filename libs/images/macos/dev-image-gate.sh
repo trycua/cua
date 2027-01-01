@@ -49,9 +49,15 @@ rm -rf "$STAGE"; mkdir -p "$STAGE/fixture" "$STAGE/results"
 cp -R "$HERE/fixtures/HelloSim/." "$STAGE/fixture/"
 cp "$HERE/files/dev-image-gate-guest.sh" "$STAGE/"
 
+# shellcheck source=lume-run.sh
+. "$HERE/lume-run.sh"
+CREATED=0
 cleanup() {
+    # A VM this run did not create (--name of an existing one) is not ours to
+    # stop or delete.
+    [ "$CREATED" = 1 ] || return 0
     lume stop "$VM" >/dev/null 2>&1 || true
-    for pid in $(pgrep -f "lume run .*$VM" || true); do kill "$pid" 2>/dev/null || true; done
+    end_lume_run
     [ "$KEEP" = 1 ] || lume delete --force "$VM" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -59,10 +65,11 @@ trap cleanup EXIT
 t0=$(now)
 log "cloning $BASE_VM -> $VM"
 lume clone "$BASE_VM" "$VM"
+CREATED=1
 t_clone=$(now)
 lume set --memory 8GB "$VM"
 log "booting"
-lume run --display none --detach --shared-dir "$STAGE" --log-file "$OUT/vm.log" "$VM" >/dev/null
+start_lume_run --display none --shared-dir "$STAGE" --log-file "$OUT/vm.log" "$VM"
 up=0
 for _ in $(seq 1 120); do guest 'echo up' 10 2>/dev/null | grep -q up && { up=1; break; }; sleep 2; done
 [ "$up" = 1 ] || { echo "$VM never answered over ssh (see $OUT/vm.log)" >&2; exit 1; }

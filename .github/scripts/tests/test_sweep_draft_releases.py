@@ -70,3 +70,26 @@ def test_unclassified_and_other_components_untouched():
         rel("cua-spaces-v0.40.0-beta.1", "Cua Spaces v0.40.0-beta.1", True, prerelease=True),
     ]
     assert sweep.pick_deletions(rels, [], NOW) == []
+
+
+def test_a_run_waiting_for_approval_keeps_its_draft():
+    waiting = {"head_branch": "cua-spaces-v0.25.2", "status": "waiting", "created_at": "2026-11-09T00:00:00Z"}
+    recent = {"head_branch": "lume-v0.1.0", "status": "completed", "created_at": "2026-11-10T14:00:00Z"}
+
+    def api(*args):
+        url = args[-1]
+        assert "--paginate" in args and "event=" not in url
+        if "status=waiting" in url:
+            return [{"workflow_runs": []}, {"workflow_runs": [waiting]}]  # on the second page
+        if "status=completed" in url:
+            assert "created=%3E%3D2026-11-10T13:00:00Z" in url
+            return [{"workflow_runs": [recent]}]
+        return [{"workflow_runs": []}]
+
+    runs = sweep.fetch_runs("o/r", NOW, api)
+    assert runs == [waiting, recent]
+    rels = [
+        rel("cua-spaces-v0.31.1", "Cua Spaces v0.31.1", False, 1),
+        rel("cua-spaces-v0.25.2", "Cua Spaces v0.25.2", True),
+    ]
+    assert sweep.pick_deletions(rels, runs, NOW) == []

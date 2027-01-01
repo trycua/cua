@@ -36,6 +36,9 @@ pub struct OwnedVm {
     pub source: Option<String>,
     /// Unix seconds of creation.
     pub created_at: u64,
+    /// Create attempt id (`ai.cua.create`) that created or claimed this VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_id: Option<String>,
     /// Last use (the record's mtime); filled in on read.
     #[serde(skip)]
     pub last_used: Option<SystemTime>,
@@ -75,23 +78,48 @@ impl OwnedVms {
 
     /// Records `name` as created by the SDK.
     pub fn mark(&self, name: &str, kind: OwnedKind, source: Option<&str>) {
+        self.mark_with_create(name, kind, source, None);
+    }
+
+    /// Records `name` as created by the SDK for `create_id` (if given).
+    pub fn mark_with_create(
+        &self,
+        name: &str,
+        kind: OwnedKind,
+        source: Option<&str>,
+        create_id: Option<&str>,
+    ) {
         let rec = OwnedVm {
             name: name.into(),
             kind,
             source: source.map(str::to_string),
             created_at: crate::host::now_secs(),
+            create_id: create_id.filter(|id| !id.is_empty()).map(str::to_string),
             last_used: None,
         };
-        let res = std::fs::create_dir_all(&self.dir)
-            .and_then(|()| std::fs::write(self.file(name), serde_json::to_vec_pretty(&rec)?));
+        let res = std::fs::create_dir_all(&self.dir).and_then(|()| {
+            let data = serde_json::to_vec_pretty(&rec)?;
+            crate::host::write_atomic(&self.file(name), &data)
+        });
         if let Err(e) = res {
-            tracing::debug!(vm = name, error = %e, "could not record the lume VM");
+            // Without its record the SDK will not touch the VM again.
+            tracing::warn!(vm = name, error = %e, "could not record the lume VM");
         }
     }
 
-    /// Whether the SDK created `name`.
+    /// The create attempt id recorded for exactly `name` (as in
+    /// [`Self::owns`]), if any.
+    pub fn create_id(&self, name: &str) -> Option<String> {
+        self.get(name)
+            .filter(|r| r.name == name)?
+            .create_id
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Whether the SDK created `name`: a readable record of exactly that
+    /// name. (Names differing in case share a file on macOS.)
     pub fn owns(&self, name: &str) -> bool {
-        self.file(name).exists()
+        crate::types::validate_name(name).is_ok() && self.get(name).is_some_and(|r| r.name == name)
     }
 
     /// Marks `name` as used now (no-op when not recorded).
@@ -152,6 +180,26 @@ mod tests {
         );
         o.mark("box", OwnedKind::Instance, Some("cua-base-abc"));
         assert!(o.owns("box"));
+        assert!(!o.owns("../box"));
+        std::fs::write(d.path().join("torn.json"), b"{").unwrap();
+        assert!(!o.owns("torn"));
+        std::fs::copy(d.path().join("box.json"), d.path().join("other.json")).unwrap();
+        assert!(!o.owns("other"), "a record names its own VM only");
+        std::fs::remove_file(d.path().join("torn.json")).unwrap();
+        std::fs::remove_file(d.path().join("other.json")).unwrap();
+        // As a case-insensitive disk answers for "BOX".
+        o.mark_with_create("box", OwnedKind::Instance, None, Some("cid-0"));
+        std::fs::copy(d.path().join("box.json"), d.path().join("alias.json")).unwrap();
+        assert_eq!(o.create_id("alias"), None);
+        std::fs::remove_file(d.path().join("alias.json")).unwrap();
+        o.mark_with_create(
+            "box",
+            OwnedKind::Instance,
+            Some("cua-base-abc"),
+            Some("cid-1"),
+        );
+        assert_eq!(o.create_id("box").as_deref(), Some("cid-1"));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
         let l = o.list();
         assert_eq!(l.len(), 2);
         assert_eq!(l[1].kind, OwnedKind::Base);

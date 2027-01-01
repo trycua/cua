@@ -162,6 +162,10 @@ struct World {
 
 impl World {
     fn new(prov: Prov) -> Arc<World> {
+        // As the SDK does in a real gateway: this process also holds the
+        // sockets of every client and mock Space, more than the 256 files
+        // macOS allows by default.
+        cua_sdk::support::raise_open_file_limit();
         let daemon_rt = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

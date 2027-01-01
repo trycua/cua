@@ -20,7 +20,8 @@
 # (`cua image build libs/images/omarchy`), published as <repo>:<tag>-disk.
 #
 # Build context: libs/images. amd64 only (Omarchy and its packages are x86_64).
-#   CUA_SPACESD_SOURCE local|release|none, as in libs/images/linux.
+#   CUA_SPACESD_SOURCE local|release|none, as in libs/images/linux. A release
+#                      other than the default needs its CUA_SPACESD_SHA256.
 #   OMARCHY_PACKAGES   desktop (default: the Omarchy desktop without the
 #                      heavyweight apps) | full (omarchy-base.packages).
 ARG ARCH_BASE=archlinux:base-20260920.0.596911@sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6
@@ -29,6 +30,11 @@ FROM ${ARCH_BASE} AS rootfs
 ARG TARGETARCH
 ARG CUA_SPACESD_SOURCE=local
 ARG CUA_SPACESD_VERSION=0.1.0
+ARG CUA_SPACESD_SHA256=
+# The default release and the sha256 of its x86_64 archive (SHA256SUMS of
+# cua-spacesd-v0.1.0, whose Sigstore signature was checked).
+ARG CUA_SPACESD_DEFAULT_VERSION=0.1.0
+ARG CUA_SPACESD_DEFAULT_SHA256_AMD64=d149f36cbc8a453794700d4ba4377eacfe2e9275cdced63719de3a7818dfb820
 ARG CUA_SPACESD_RELEASE_URL=https://github.com/trycua/cua/releases/download/cua-spacesd-v{version}/cua-spacesd-linux-{arch}.tar.gz
 ARG OMARCHY_PACKAGES=desktop
 ARG OMARCHY_KEYRING=omarchy-keyring-20251027-1-any.pkg.tar.zst
@@ -38,13 +44,17 @@ ARG OMARCHY_KEYRING_SHA256=9f45936fb1e0a13c6a7b5b15bcd27673465f8c51a8f68b8e1a6d4
 # cua-hyprland-plugin (Omarchy edge) pins the exact versions it was linked
 # against (glibc, hyprland, aquamarine, libgcc, ...), and Arch moves past them:
 # glibc went from 2.44+r24 to r50 on 2026-09-27, then the plugin was rebuilt
-# against r50 on 2026-09-29. A fixed date broke both times. `auto` (the
-# default) resolves the day from the plugin itself (files/arch-snapshot.sh):
-# the newest archive day, up to two weeks before its build, that serves every
-# version it pins. A YYYY/MM/DD date pins that day; empty builds from
+# against r50 on 2026-09-29. A fixed date broke both times. Omarchy's other
+# builds are tied to Arch the same way, by soname: hyprland 0.57.2-32 needs
+# libhyprgraphics.so=8-64, which Arch only shipped that same day, 2026-12-28.
+# `auto` (the default) resolves the day from the packages this file installs
+# (files/arch-snapshot.sh): the newest archive day that satisfies every
+# dependency in their closure. A YYYY/MM/DD date pins that day; empty builds from
 # mirror.omarchy.org. The Omarchy edge repo has no snapshots and is not
 # pinned. The finished guest keeps Omarchy's own edge mirrorlist either way.
 ARG ARCH_SNAPSHOT_DATE=auto
+# Installed together with files/packages.desktop, and what `auto` resolves for.
+ARG OMARCHY_EDGE_PACKAGES="omarchy-dev omarchy-settings-dev cua-driver-bin cua-hyprland-plugin"
 # Package downloads. archive.archlinux.org is the only host that keeps old
 # package versions (there is no public mirror of it we can rely on), and it is
 # sometimes slow enough that pacman's built-in downloader gives up ("Operation
@@ -68,12 +78,13 @@ RUN [ "$TARGETARCH" = amd64 ] || { echo "Omarchy is x86_64 only (got $TARGETARCH
 COPY omarchy/files/pacman-edge.conf /etc/pacman.conf
 COPY omarchy/files/pacman-build-xfer.conf /tmp/pacman-build-xfer.conf
 COPY omarchy/files/arch-snapshot.sh /tmp/arch-snapshot.sh
+COPY omarchy/files/packages.desktop /tmp/packages.desktop
 RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharing=locked \
     sed -i -e '/^DownloadUser = alpm$/d' -e '/^\[options\]/a Include = /tmp/pacman-build-xfer.conf' /etc/pacman.conf \
  && echo 'Server = https://mirror.omarchy.org/$repo/os/$arch' >/etc/pacman.d/mirrorlist.omarchy \
  && if [ "$ARCH_SNAPSHOT_DATE" = auto ]; then \
-      ARCH_SNAPSHOT_DATE=$(sh /tmp/arch-snapshot.sh) || exit 1; \
-      echo "Arch archive day for cua-hyprland-plugin: $ARCH_SNAPSHOT_DATE"; fi \
+      ARCH_SNAPSHOT_DATE=$(sh /tmp/arch-snapshot.sh $OMARCHY_EDGE_PACKAGES $(grep -v '^#' /tmp/packages.desktop)) || exit 1; \
+      echo "Arch archive day for Omarchy edge: $ARCH_SNAPSHOT_DATE"; fi \
  && rm -f /tmp/arch-snapshot.sh \
  && if [ -n "$ARCH_SNAPSHOT_DATE" ]; then \
       echo "Server = https://archive.archlinux.org/repos/$ARCH_SNAPSHOT_DATE/\$repo/os/\$arch" >/etc/pacman.d/mirrorlist; \
@@ -96,11 +107,10 @@ RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharin
 # Omarchy edge (omarchy-dev + omarchy-settings-dev, what the edge channel
 # installs) with its cua-driver packages, and the desktop set. qemu-user builds
 # (amd64 on an arm64 host) occasionally fail a download or a hook; retry.
-COPY omarchy/files/packages.desktop /tmp/packages.desktop
 RUN --mount=type=cache,id=omarchy-pacman-pkg,target=/var/cache/pacman/pkg,sharing=locked \
     set -eu; \
     pacman -Syu --noconfirm; \
-    pkgs="omarchy-dev omarchy-settings-dev cua-driver-bin cua-hyprland-plugin $(grep -v '^#' /tmp/packages.desktop | xargs)"; \
+    pkgs="$OMARCHY_EDGE_PACKAGES $(grep -v '^#' /tmp/packages.desktop | xargs)"; \
     for attempt in 1 2 3; do pacman -S --noconfirm --needed $pkgs && break; \
       [ "$attempt" = 3 ] && exit 1; echo "pacman attempt $attempt failed; retrying" >&2; sleep 5; done; \
     if [ "$OMARCHY_PACKAGES" = full ]; then \
@@ -171,13 +181,41 @@ RUN --mount=type=bind,source=linux/dist,target=/dist \
       local) src="/dist/$TARGETARCH/cua-spacesd"; \
         [ -f "$src" ] || { echo "CUA_SPACESD_SOURCE=local but $src is missing; run linux/build-spacesd-linux.sh amd64" >&2; exit 1; }; \
         install -m 0755 "$src" "$bin" ;; \
-      release) url="$(echo "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/x86_64/g")"; \
-        echo "fetching $url"; curl -fsSL "$url" | tar -xz -C /usr/local/bin cua-spacesd; chmod 0755 "$bin" ;; \
+      release) \
+        CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#cua-spacesd-v}"; CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#v}"; \
+        if [ "$(printf '%s' "$CUA_SPACESD_VERSION" | wc -l)" -ne 0 ] \
+          || ! printf '%s' "$CUA_SPACESD_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then \
+          echo "invalid CUA_SPACESD_VERSION=$CUA_SPACESD_VERSION (want a pinned X.Y.Z, not latest)" >&2; exit 1; \
+        fi; \
+        if [ -z "$CUA_SPACESD_SHA256" ] && [ "$CUA_SPACESD_VERSION" = "$CUA_SPACESD_DEFAULT_VERSION" ]; then \
+          CUA_SPACESD_SHA256="$CUA_SPACESD_DEFAULT_SHA256_AMD64"; \
+        fi; \
+        if [ "${#CUA_SPACESD_SHA256}" -ne 64 ] || [ -n "$(printf '%s' "$CUA_SPACESD_SHA256" | tr -d '0-9a-f')" ]; then \
+          echo "cua-spacesd $CUA_SPACESD_VERSION needs CUA_SPACESD_SHA256 (64 lowercase hex digits)" >&2; exit 1; \
+        fi; \
+        url="$(printf '%s' "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/x86_64/g")"; \
+        echo "fetching $url"; \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/cua-spacesd.tar.gz "$url"; \
+        printf '%s  /tmp/cua-spacesd.tar.gz\n' "$CUA_SPACESD_SHA256" | sha256sum --strict -c -; \
+        rm -rf /tmp/cua-spacesd-extract && mkdir -p /tmp/cua-spacesd-extract; \
+        tar -xzf /tmp/cua-spacesd.tar.gz --no-same-owner --no-same-permissions -C /tmp/cua-spacesd-extract cua-spacesd; \
+        [ -f /tmp/cua-spacesd-extract/cua-spacesd ] && [ ! -L /tmp/cua-spacesd-extract/cua-spacesd ] || { echo "archive member cua-spacesd is not a regular file" >&2; exit 1; }; \
+        install -o root -g root -m 0755 /tmp/cua-spacesd-extract/cua-spacesd "$bin"; \
+        rm -rf /tmp/cua-spacesd.tar.gz /tmp/cua-spacesd-extract; \
+        echo "$CUA_SPACESD_VERSION" >/tmp/cua-spacesd-version ;; \
       none) echo "building without cua-spacesd" ;; \
       *) echo "unknown CUA_SPACESD_SOURCE=$CUA_SPACESD_SOURCE" >&2; exit 1 ;; \
     esac; \
-    if [ -x "$bin" ]; then ldd "$bin" | grep 'not found' && exit 1 || true; fi; \
-    mkdir -p /etc/cua-image; echo "$CUA_SPACESD_SOURCE" >/etc/cua-image/spacesd-source
+    if [ -x "$bin" ]; then \
+      ldd "$bin" | grep 'not found' && exit 1 || true; \
+      if [ -f /tmp/cua-spacesd-version ]; then \
+        got="$("$bin" build-info | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"; \
+        want="$(cat /tmp/cua-spacesd-version)"; \
+        [ "$got" = "$want" ] || { echo "cua-spacesd release $want reported version $got" >&2; exit 1; }; \
+      fi; \
+    fi; \
+    mkdir -p /etc/cua-image; echo "$CUA_SPACESD_SOURCE" >/etc/cua-image/spacesd-source; \
+    if [ -f /tmp/cua-spacesd-version ]; then mv /tmp/cua-spacesd-version /etc/cua-image/spacesd-release; fi
 
 # Token handling, claim token sync and the in-guest fixtures are shared
 # with libs/images/linux; the session glue and units are Omarchy's own.

@@ -125,6 +125,67 @@ func readAll(_ fd: Int32) -> Data {
     close(b0)
 }
 
+/// A closed client and a guest server that never answers the end of its
+/// stream: the connection must not be held for good.
+@Test func spliceEndsAConnectionLeftHalfClosed() {
+    var a: [Int32] = [0, 0]
+    var b: [Int32] = [0, 0]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &a) == 0)
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &b) == 0)
+    let (a0, a1, b0, b1) = (a[0], a[1], b[0], b[1])
+    let ended = DispatchSemaphore(value: 0)
+    Sockets.splice(a1, b1, idle: 0.2) {
+        close(a1)
+        close(b1)
+        ended.signal()
+    }
+    #expect(Sockets.writeAll(a0, Data("hi".utf8)))
+    close(a0)
+    #expect(readAll(b0) == Data("hi".utf8), "what was sent, then EOF")
+    #expect(ended.wait(timeout: .now() + 10) == .success, "held after its client left")
+    close(b0)
+}
+
+@Test func spliceCarriesASlowAnswerAfterTheEnd() {
+    var a: [Int32] = [0, 0]
+    var b: [Int32] = [0, 0]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &a) == 0)
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &b) == 0)
+    let (a0, a1, b0, b1) = (a[0], a[1], b[0], b[1])
+    Sockets.splice(a1, b1, idle: 1) {
+        close(a1)
+        close(b1)
+    }
+    shutdown(a0, SHUT_WR)
+    Thread {
+        // Longer than the limit in all, never idle for it.
+        for _ in 0..<12 {
+            usleep(125_000)
+            Sockets.writeAll(b0, Data("part ".utf8))
+        }
+        close(b0)
+    }.start()
+    #expect(
+        String(decoding: readAll(a0), as: UTF8.self) == String(repeating: "part ", count: 12))
+    close(a0)
+}
+
+/// A guest or client that sends half a line and then nothing.
+@Test func readLineGivesUpOnASilentPeer() {
+    var fds: [Int32] = [0, 0]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+    let (mine, theirs) = (fds[0], fds[1])
+    #expect(Sockets.writeAll(theirs, Data("{\"ok\"".utf8)))
+    let ended = DispatchSemaphore(value: 0)
+    Thread {
+        #expect(Sockets.readLine(mine, within: 0.2) == nil)
+        ended.signal()
+    }.start()
+    #expect(ended.wait(timeout: .now() + 10) == .success, "waited for good")
+    close(theirs)
+    close(mine)
+}
+
 @Test func loopbackListenersRefuseATakenPort() throws {
     let fd = try Sockets.listenLoopback(0)
     defer { close(fd) }
@@ -135,4 +196,50 @@ func readAll(_ fd: Int32) -> Data {
     }
     let port = UInt16(bigEndian: addr.sin_port)
     #expect(throws: (any Error).self) { try Sockets.listenLoopback(port) }
+}
+
+@Test func logsAreReadableByTheirOwnerOnly() throws {
+    let path = NSTemporaryDirectory() + "cua-vz-log-\(UUID().uuidString)"
+    let older = path + ".1"
+    defer {
+        unlink(path)
+        unlink(older)
+    }
+    // One an earlier version left readable by others.
+    #expect(FileManager.default.createFile(
+        atPath: path, contents: Data("old\n".utf8), attributes: [.posixPermissions: 0o644]))
+    let fd = try Sockets.openLog(path)
+    defer { close(fd) }
+    #expect(Sockets.writeAll(fd, Data("new\n".utf8)))
+    var st = stat()
+    #expect(fstat(fd, &st) == 0)
+    #expect(st.st_mode & 0o777 == 0o600)
+    #expect(try String(contentsOfFile: path, encoding: .utf8) == "old\nnew\n")
+    // Nor is the older copy the size limit makes.
+    #expect(copyfile(path, older, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE)) == 0)
+    #expect(stat(older, &st) == 0)
+    #expect(st.st_mode & 0o777 == 0o600)
+}
+
+@Test func aSavedMachineIdentifierIsNeverReplaced() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cua-vz-id-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("machine-id")
+    let fresh = { Data("new".utf8) }
+
+    // A restore needs the identifier its checkpoint was taken with.
+    #expect(throws: (any Error).self) { _ = try MachineID.load(file, restoring: true, create: fresh) }
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+
+    // The first boot makes one; later boots and restores read it.
+    #expect(try MachineID.load(file, restoring: false) { Data("saved".utf8) } == Data("saved".utf8))
+    #expect(try MachineID.load(file, restoring: false, create: fresh) == Data("saved".utf8))
+    #expect(try MachineID.load(file, restoring: true, create: fresh) == Data("saved".utf8))
+
+    // One that cannot be read is an error, not a missing one.
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+    #expect(throws: (any Error).self) { _ = try MachineID.load(file, restoring: false, create: fresh) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    #expect(try Data(contentsOf: file) == Data("saved".utf8))
 }

@@ -11,12 +11,22 @@ struct FoundationHostVolumeSpaceProbe: HostVolumeSpaceProbe {
     func volume(of url: URL) -> (volume: URL, availableBytes: UInt64)? {
         guard
             let values = try? url.resourceValues(forKeys: [
-                .volumeURLKey, .volumeAvailableCapacityForImportantUsageKey,
+                .volumeURLKey, .volumeAvailableCapacityKey,
+                .volumeAvailableCapacityForImportantUsageKey,
             ]),
             let volume = values.volume,
-            let available = values.volumeAvailableCapacityForImportantUsage
+            let available = Self.availableBytes(
+                free: values.volumeAvailableCapacity.map(Int64.init),
+                freeOrPurgeable: values.volumeAvailableCapacityForImportantUsage)
         else { return nil }
-        return (volume, UInt64(max(0, available)))
+        return (volume, available)
+    }
+
+    /// `freeOrPurgeable` adds what macOS can purge to the free bytes, but it is
+    /// 0 when no user is logged in at the Mac's screen, however much is free.
+    /// Bytes that are free can be allocated either way.
+    static func availableBytes(free: Int64?, freeOrPurgeable: Int64?) -> UInt64? {
+        [free, freeOrPurgeable].compactMap { $0 }.max().map { UInt64(max(0, $0)) }
     }
 }
 

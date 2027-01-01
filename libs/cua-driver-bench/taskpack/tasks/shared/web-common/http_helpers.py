@@ -149,6 +149,17 @@ submit({ preventDefault() {} }).then(() => {
         )
         return json.loads(output.read_text())
 
+    def test_app_that_does_not_answer_is_not_graded(self):
+        """A dead app server is the harness's failure: no result, so the runner runs the trial again."""
+        self.stop()
+        output = Path(self.tmp.name) / "result.json"
+        evaluator = self.bundle / "evaluator/evaluate.py"
+        done = self.run_script(
+            evaluator, "--workspace", self.workspace, "--result", output, ok=False
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(output.exists())
+
     def check_integrity_and_hidden_layout(self):
         self.run_script(self.bundle / "tools/refresh_manifest_digests.py", "--check")
         isolated = Path(self.tmp.name) / self.bundle.name

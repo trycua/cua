@@ -111,7 +111,8 @@ pub struct JobLogs {
     pub offset: u64,
     /// Where to read on from.
     pub next_offset: u64,
-    /// The bytes read (lossy UTF-8).
+    /// The bytes read (lossy UTF-8). A character the read would cut in two
+    /// is left whole for the next one.
     pub text: String,
     /// More log exists after `next_offset`.
     pub more: bool,
@@ -132,14 +133,41 @@ alive() {
   fi
   return 0
 }
+# Which process a PID is, whatever it runs now: a PID is used again once its
+# process is gone (after a restart of the Space, at once).
+ident() {
+  if [ -r "/proc/$1/stat" ]; then
+    b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    s=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20)
+    [ -n "$b" ] && [ -n "$s" ] && printf '%s %s\n' "$b" "$s"
+  else
+    LC_ALL=C TZ=UTC0 ps -ww -o lstart= -p "$1" 2>/dev/null
+  fi
+}
+# Whether the job in $1 still has its process $2 (`runner` or `child`).
+owns() {
+  p=$(cat "$1/$2.pid" 2>/dev/null)
+  case "$p" in ''|*[!0-9]*|0*|1) return 1 ;; esac
+  alive "$p" || return 1
+  if [ -f "$1/$2.id" ]; then
+    was=$(cat "$1/$2.id" 2>/dev/null)
+    [ -n "$was" ] && [ "$was" = "$(ident "$p")" ] || return 1
+    [ "$2" = runner ] || return 0
+  fi
+  # A job an earlier Cua started has no id, but its runner names its script.
+  [ "$2" = runner ] || return 1
+  if [ -r "/proc/$p/cmdline" ]; then args=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+  else args=$(ps -ww -o command= -p "$p" 2>/dev/null); fi
+  case "$args" in *"$1/run.sh"*) return 0 ;; esac
+  return 1
+}
 show() {
   D="$J/$1"
   if [ ! -d "$D" ]; then printf 'job=%s\nstate=notfound\n' "$1"; return; fi
   state=lost; code=; ended=
   # The runner writes `exit` and then ends, so look at `exit` again after
   # finding the runner gone: it may have finished between the two looks.
-  p=$(cat "$D/runner.pid" 2>/dev/null)
-  if [ ! -f "$D/exit" ] && [ -n "$p" ] && alive "$p"; then
+  if [ ! -f "$D/exit" ] && owns "$D" runner; then
     state=running
   elif [ -f "$D/exit" ]; then
     read code ended < "$D/exit"
@@ -155,16 +183,18 @@ show() {
 }
 "#;
 
-/// The runner. `run.sh DIR TIMEOUT_SECONDS`.
-const RUNNER: &str = r#"#!/bin/sh
+/// The runner, after [`PRELUDE`]. `run.sh DIR TIMEOUT_SECONDS`.
+const RUNNER: &str = r#"
 D=$1
 T=$2
 cd "$D" || exit 1
+ident $$ > runner.id
 echo $$ > runner.pid
 trap '' HUP
 set -m 2>/dev/null
 sh ./cmd.sh > log 2>&1 < /dev/null &
 child=$!
+ident "$child" > child.id
 echo "$child" > child.pid
 date +%s > started.tmp && mv started.tmp started
 wd=
@@ -355,11 +385,12 @@ pub fn start_script(id: &str, a: &i::SpaceJob) -> Result<String> {
         r#"{PRELUDE}
 D="$J/{id}"
 mkdir -p "$D" || exit 1
-for e in $(find "$J" -maxdepth 2 -name exit -mtime +{KEEP_DAYS} 2>/dev/null); do rm -rf "$(dirname "$e")"; done
+find "$J" -mindepth 2 -maxdepth 2 -name exit -mtime +{KEEP_DAYS} -exec sh -c 'rm -rf "${{1%/exit}}"' sh {{}} \; 2>/dev/null
 cat > "$D/cmd.sh" <<'{d_cmd}'
 {cmd}
 {d_cmd}
 cat > "$D/run.sh" <<'{d_run}'
+{PRELUDE}
 {RUNNER}
 {d_run}
 cat > "$D/cmdline" <<'{d_line}'
@@ -395,7 +426,7 @@ pub fn logs_script(id: &str, offset: Option<u64>, limit: u64) -> Result<String> 
             "off={o}\necho \"offset=$off\"\necho '---CUA-LOG---'\ntail -c +$((off+1)) \"$J/{id}/log\" 2>/dev/null | head -c {limit}\n"
         ),
         None => format!(
-            "sz=$(wc -c < \"$J/{id}/log\" 2>/dev/null | tr -d ' ')\nsz=${{sz:-0}}\nif [ \"$sz\" -gt {limit} ]; then off=$((sz-{limit})); else off=0; fi\necho \"offset=$off\"\necho '---CUA-LOG---'\ntail -c +$((off+1)) \"$J/{id}/log\" 2>/dev/null | head -c {limit}\n"
+            "sz=$(wc -c < \"$J/{id}/log\" 2>/dev/null | tr -d ' ')\nsz=${{sz:-0}}\nif [ \"$sz\" -gt {limit} ]; then off=$((sz-{limit})); echo cut=1; else off=0; fi\necho \"offset=$off\"\necho '---CUA-LOG---'\ntail -c +$((off+1)) \"$J/{id}/log\" 2>/dev/null | head -c {limit}\n"
         ),
     };
     Ok(format!("{PRELUDE}\nshow {id}\n{read}"))
@@ -411,11 +442,13 @@ D="$J/{id}"
 if [ -d "$D" ] && [ ! -f "$D/exit" ]; then
   : > "$D/cancelled"
   c=$(cat "$D/child.pid" 2>/dev/null)
-  if [ -n "$c" ]; then
+  case "$c" in ''|*[!0-9]*|0*|1) c= ;; esac
+  # Nothing is signalled unless it is this job's own process.
+  if [ -n "$c" ] && {{ owns "$D" child || {{ [ ! -f "$D/child.id" ] && owns "$D" runner; }}; }}; then
     kill -s TERM -- "-$c" 2>/dev/null || kill -s TERM "$c" 2>/dev/null
     i=0
     while [ ! -f "$D/exit" ] && [ "$i" -lt 50 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i+1)); done
-    if [ ! -f "$D/exit" ]; then
+    if [ ! -f "$D/exit" ] && {{ owns "$D" child || {{ [ ! -f "$D/child.id" ] && owns "$D" runner; }}; }}; then
       kill -s KILL -- "-$c" 2>/dev/null || kill -s KILL "$c" 2>/dev/null
       i=0
       while [ ! -f "$D/exit" ] && [ "$i" -lt 50 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i+1)); done
@@ -503,6 +536,24 @@ pub fn parse_list(out: &str) -> Vec<JobStatus> {
     jobs
 }
 
+/// Whether `b` is a UTF-8 byte after the first of its character.
+fn continues(b: u8) -> bool {
+    b & 0b1100_0000 == 0b1000_0000
+}
+
+/// How much of `body` is left without the start of a character cut off at its
+/// end. Bytes that are no UTF-8 are not cut.
+fn whole_characters(body: &[u8]) -> usize {
+    let tail = &body[body.len().saturating_sub(3)..];
+    let Some(at) = tail.iter().rposition(|b| !continues(*b)) else {
+        return body.len();
+    };
+    match std::str::from_utf8(&tail[at..]) {
+        Err(e) if e.error_len().is_none() => body.len() - (tail.len() - at),
+        _ => body.len(),
+    }
+}
+
 /// Reads the output of [`logs_script`]: the header, and the log bytes after
 /// the mark.
 pub fn parse_logs(out: &[u8], limit: u64) -> Result<JobLogs> {
@@ -522,12 +573,25 @@ pub fn parse_logs(out: &[u8], limit: u64) -> Result<JobLogs> {
     if body.len() as u64 > limit {
         body = &body[..limit as usize];
     }
-    let next_offset = offset + body.len() as u64;
+    // The last bytes of a log may start within a character.
+    let mut offset = offset;
+    if f.contains_key("cut") {
+        let rest = body.iter().take(3).take_while(|b| continues(**b)).count();
+        body = &body[rest..];
+        offset += rest as u64;
+    }
+    let more = status.size > offset + body.len() as u64;
+    // What follows completes a character cut at the end: it is left for the
+    // next read, unless it is all this one has and it may not grow.
+    let whole = whole_characters(body);
+    if whole < body.len() && if more { whole > 0 } else { !status.finished() } {
+        body = &body[..whole];
+    }
     Ok(JobLogs {
-        more: status.size > next_offset,
+        more,
         status,
         offset,
-        next_offset,
+        next_offset: offset + body.len() as u64,
         text: String::from_utf8_lossy(body).into_owned(),
     })
 }
@@ -1008,6 +1072,52 @@ mod tests {
     }
 
     #[test]
+    fn logs_never_cut_a_character_in_two() {
+        let home = tempfile::tempdir().unwrap();
+        let text = "né€😀x";
+        let st = start(home.path(), &job(&format!("printf '{text}'")));
+        wait_done(home.path(), &st.job);
+        let read = |offset, limit| {
+            let (_, out, _) = run_sh(home.path(), &logs_script(&st.job, offset, limit).unwrap());
+            parse_logs(&out, limit).unwrap()
+        };
+        for limit in 4..12 {
+            let (mut got, mut at) = (String::new(), 0);
+            loop {
+                let logs = read(Some(at), limit);
+                assert_eq!(logs.offset, at);
+                got += &logs.text;
+                at = logs.next_offset;
+                if !logs.more {
+                    break;
+                }
+            }
+            assert_eq!(got, text, "{limit} bytes at a time");
+            // The end of the log starts with a whole character.
+            let end = read(None, limit);
+            assert!(text.ends_with(&end.text), "{limit}: {:?}", end.text);
+            assert_eq!(end.offset as usize, text.len() - end.text.len());
+        }
+        // A read too small for a character still moves on.
+        assert_eq!(read(Some(1), 1).next_offset, 2);
+    }
+
+    #[test]
+    fn a_character_still_being_written_is_read_when_it_is_whole() {
+        let read = |state: &str, log: &[u8]| {
+            let head = format!("job=j-1\nstate={state}\nsize={}\noffset=0\n", log.len());
+            let out = [head.as_bytes(), LOG_MARK.as_bytes(), log].concat();
+            let logs = parse_logs(&out, 100).unwrap();
+            (logs.text, logs.next_offset, logs.more)
+        };
+        assert_eq!(read("running", b"ab\xe2\x82"), ("ab".into(), 2, false));
+        assert_eq!(read("running", b"\xe2\x82"), (String::new(), 0, false));
+        // One that never will be, and bytes that are no text.
+        assert_eq!(read("exited", b"ab\xe2"), ("ab\u{fffd}".into(), 3, false));
+        assert_eq!(read("running", b"ab\xff").1, 3);
+    }
+
+    #[test]
     fn cwd_and_env_reach_the_command() {
         let home = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -1081,6 +1191,110 @@ mod tests {
             .status();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(status(home.path(), &st.job).state, "lost");
+    }
+
+    #[test]
+    fn removing_old_jobs_touches_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A home with a space in its path, as on a Mac.
+        let home = tmp.path().join("outer/my home");
+        let precious = tmp.path().join("outer/precious.txt");
+        let old = home.join(".cua/jobs/jold");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(&precious, "keep").unwrap();
+        std::fs::write(old.join("exit"), "0 1").unwrap();
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(400 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(old.join("exit"))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        let id = new_job_id();
+        let (ok, _, err) = run_sh(&home, &start_script(&id, &job("true")).unwrap());
+        assert!(precious.exists(), "a file outside the jobs was deleted");
+        assert!(ok, "{err}");
+        assert!(!old.exists(), "the old job is removed");
+        assert_eq!(wait_done(&home, &id).exit_code, Some(0));
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_the_job_and_is_never_signalled() {
+        use std::os::unix::process::CommandExt;
+        let home = tempfile::tempdir().unwrap();
+        let mut other = Command::new("sleep")
+            .arg("120")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // A job from before a restart: its PIDs now belong to `other`. The
+        // first was started by a Cua that kept no process identity.
+        for (id, identity) in [("jbefore", None), ("jafter", Some("an earlier boot 1"))] {
+            let dir = home.path().join(".cua/jobs").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            for which in ["runner", "child"] {
+                std::fs::write(dir.join(format!("{which}.pid")), other.id().to_string()).unwrap();
+                if let Some(i) = identity {
+                    std::fs::write(dir.join(format!("{which}.id")), i).unwrap();
+                }
+            }
+            std::fs::write(dir.join("started"), "1").unwrap();
+            let before = status(home.path(), id).state;
+            let (ok, _, err) = run_sh(home.path(), &cancel_script(id).unwrap());
+            assert!(ok, "{err}");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                other.try_wait().unwrap().is_none(),
+                "{id}: another process was stopped"
+            );
+            assert_eq!(before, "lost", "{id}");
+        }
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    #[test]
+    fn a_job_an_earlier_cua_started_can_still_be_cancelled() {
+        let home = tempfile::tempdir().unwrap();
+        let st = start(home.path(), &job("sleep 300"));
+        let dir = home.path().join(".cua/jobs").join(&st.job);
+        for id in ["runner.id", "child.id"] {
+            let _ = std::fs::remove_file(dir.join(id));
+        }
+        assert_eq!(status(home.path(), &st.job).state, "running");
+        let (ok, _, err) = run_sh(home.path(), &cancel_script(&st.job).unwrap());
+        assert!(ok, "{err}");
+        assert_eq!(status(home.path(), &st.job).state, "cancelled");
+    }
+
+    #[test]
+    fn cancel_does_not_fall_back_to_runner_when_child_id_mismatches() {
+        use std::os::unix::process::CommandExt;
+        let home = tempfile::tempdir().unwrap();
+        let st = start(home.path(), &job("sleep 300"));
+        let dir = home.path().join(".cua/jobs").join(&st.job);
+        let orig_child_pid = std::fs::read_to_string(dir.join("child.pid")).unwrap();
+        // macOS `ps -o lstart=` has 1-second resolution, so give `other` a later start time.
+        std::thread::sleep(Duration::from_millis(1100));
+        let mut other = Command::new("sleep")
+            .arg("120")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::fs::write(dir.join("child.pid"), other.id().to_string()).unwrap();
+        let runner_running = status(home.path(), &st.job).state == "running";
+        let (ok, _, err) = run_sh(home.path(), &cancel_script(&st.job).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        let other_alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        std::fs::write(dir.join("child.pid"), &orig_child_pid).unwrap();
+        let (cleanup_ok, _, cleanup_err) = run_sh(home.path(), &cancel_script(&st.job).unwrap());
+        assert!(runner_running);
+        assert!(ok, "{err}");
+        assert!(other_alive, "unrelated process was signalled");
+        assert!(cleanup_ok, "cleanup cancel failed: {cleanup_err}");
+        assert_eq!(wait_done(home.path(), &st.job).state, "cancelled");
     }
 
     #[test]

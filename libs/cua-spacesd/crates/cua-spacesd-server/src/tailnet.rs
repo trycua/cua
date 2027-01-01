@@ -17,16 +17,22 @@
 //! The peer address comes from [`PEER_HEADER`], which the server sets on
 //! every request from the TCP connection (and strips from what clients
 //! send), so a caller cannot claim another address.
+//!
+//! An address is not something the caller presents: every web page open in a
+//! teammate's browser sends from it too. So a request a browser makes for a
+//! page of another origin is not identified by it ([`from_untrusted_page`]),
+//! and needs a credential of its own (the env token, a ticket).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use cua_proto::env::v1::{Principal, PrincipalKind};
 
 use crate::auth::{ExternalAuthenticator, ExternalGrant, RelayCaller};
+use crate::browser_guard::is_trusted_origin;
 use crate::relay_account::{color_for, HostPolicy};
 
 /// The request header the server sets to the TCP peer (`ip:port`).
@@ -34,6 +40,11 @@ pub const PEER_HEADER: &str = "x-cua-peer-addr";
 
 /// How long a `whois` answer is reused.
 const CACHE: Duration = Duration::from_secs(30);
+
+/// How long `tailscale whois` may take. It asks a daemon on this computer,
+/// which answers at once or, when it hangs, never; the caller's request waits
+/// for it on a server thread.
+const WHOIS_LIMIT: Duration = Duration::from_secs(3);
 
 /// Who owns a tailnet node, per `tailscale whois`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,20 +114,64 @@ fn tailscale_bins() -> Vec<String> {
 
 /// Asks the local tailnet client who owns `peer`.
 pub fn whois(peer: SocketAddr) -> Option<WhoIs> {
-    for bin in tailscale_bins() {
-        let Ok(out) = std::process::Command::new(&bin)
-            .args(["whois", "--json", &peer.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if out.status.success() {
-            return parse_whois(&String::from_utf8_lossy(&out.stdout));
+    whois_with(&tailscale_bins(), peer, WHOIS_LIMIT)
+}
+
+/// Asks the first of `bins` that answers, all of them within `limit`.
+fn whois_with(bins: &[String], peer: SocketAddr, limit: Duration) -> Option<WhoIs> {
+    let deadline = Instant::now() + limit;
+    for bin in bins {
+        match run_whois(bin, peer, deadline) {
+            Ok(Some(out)) => return parse_whois(&String::from_utf8_lossy(&out)),
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!(%bin, %peer, "tailnet identity: whois did not answer in time");
+                return None;
+            }
+            Err(_) => {}
         }
     }
     None
+}
+
+/// What `bin whois` printed, or `None` when it failed. One that is still
+/// running at `deadline` is ended.
+fn run_whois(bin: &str, peer: SocketAddr, deadline: Instant) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(bin)
+        .args(["whois", "--json", &peer.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    // On its own thread: a read of the pipe has no time limit.
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    let answered = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))
+        .and_then(|out| {
+            let out = out?;
+            // It closed its output, so it is about to exit.
+            loop {
+                match child.try_wait()? {
+                    Some(status) => return Ok(status.success().then_some(out)),
+                    None if Instant::now() >= deadline => {
+                        return Err(std::io::ErrorKind::TimedOut.into())
+                    }
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        });
+    if answered.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    answered
 }
 
 struct Cached {
@@ -124,8 +179,10 @@ struct Cached {
     who: Option<WhoIs>,
 }
 
+#[derive(Default)]
 struct CachedPolicy {
-    modified: Option<(SystemTime, u64)>,
+    /// The file the policy was read from, as it was then.
+    raw: Option<Vec<u8>>,
     policy: HostPolicy,
 }
 
@@ -152,24 +209,22 @@ impl TailnetAuth {
         Self {
             policy_file,
             cache: Mutex::new(HashMap::new()),
-            policy: Mutex::new(CachedPolicy {
-                modified: None,
-                policy: HostPolicy::default(),
-            }),
+            policy: Mutex::default(),
             lookup: Box::new(lookup),
         }
     }
 
     fn policy(&self) -> Result<HostPolicy, String> {
         let path = &self.policy_file;
-        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let modified = meta.modified().ok().map(|m| (m, meta.len()));
+        // Compared by content, as `RelayAssertionAuth::policy` does: a
+        // rewrite of the same size within one timestamp tick must not keep
+        // the old policy.
+        let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut cache = self.policy.lock().expect("policy");
-        if cache.modified.is_none() || cache.modified != modified {
-            let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if cache.raw.as_deref() != Some(raw.as_slice()) {
             cache.policy =
                 serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
-            cache.modified = modified;
+            cache.raw = Some(raw);
         }
         Ok(cache.policy.clone())
     }
@@ -199,7 +254,52 @@ impl TailnetAuth {
     }
 }
 
+/// Whether a browser sent this request for a page that may not act as the
+/// person in front of it. Browsers name the page in `Origin` on every
+/// WebSocket and every request that is not a plain GET, and pages cannot
+/// change it; other clients send none. Only this computer's own pages and the
+/// app's are trusted. The host's own origin is not: it also serves the apps
+/// people share (`/share/*`, which lets those reach themselves).
+fn from_untrusted_page(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::ORIGIN)
+        .iter()
+        .any(|origin| !origin.to_str().is_ok_and(is_trusted_origin))
+}
+
+/// What the tailnet user `login` may do under `policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginRole {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+/// `None`: this computer is not shared with `login`.
+fn login_role(policy: &HostPolicy, login: &str) -> Option<LoginRole> {
+    let is = |a: &str| a.eq_ignore_ascii_case(login);
+    if !policy.sharing {
+        None
+    } else if policy.owner_email.as_deref().is_some_and(is)
+        || policy.owner.as_deref().is_some_and(is)
+    {
+        Some(LoginRole::Owner)
+    } else if policy.viewers.iter().any(|a| is(a)) {
+        Some(LoginRole::Viewer)
+    } else if policy.allow.iter().any(|a| is(a)) {
+        Some(LoginRole::Editor)
+    } else {
+        None
+    }
+}
+
 impl ExternalAuthenticator for TailnetAuth {
+    fn link_still_allowed(&self, caller: &RelayCaller) -> Result<bool, String> {
+        let policy = self.policy()?;
+        let role = login_role(&policy, &caller.account);
+        Ok(policy.share_desktop && matches!(role, Some(LoginRole::Owner | LoginRole::Editor)))
+    }
+
     fn share_gateway(&self) -> Result<Option<std::path::PathBuf>, String> {
         let policy = self.policy()?;
         if !policy.sharing {
@@ -210,7 +310,7 @@ impl ExternalAuthenticator for TailnetAuth {
 
     fn authenticate(&self, headers: &http::HeaderMap) -> Option<Result<ExternalGrant, String>> {
         let peer: SocketAddr = headers.get(PEER_HEADER)?.to_str().ok()?.parse().ok()?;
-        if !is_tailnet(peer.ip()) {
+        if !is_tailnet(peer.ip()) || from_untrusted_page(headers) {
             return None;
         }
         // A tagged node acts for no user; it can still use the env token.
@@ -223,19 +323,9 @@ impl ExternalAuthenticator for TailnetAuth {
                 return None;
             }
         };
-        if !policy.sharing {
-            return None;
-        }
         let login = who.login.as_str();
-        let is = |a: &str| a.eq_ignore_ascii_case(login);
-        let owner = policy.owner_email.as_deref().is_some_and(is)
-            || policy.owner.as_deref().is_some_and(is);
-        let viewer = !owner && policy.viewers.iter().any(|a| is(a));
-        let allowed = owner || viewer || policy.allow.iter().any(|a| is(a));
-        if !allowed {
-            // Not shared with this user: the env token (if any) decides.
-            return None;
-        }
+        // Not shared with this user: the env token (if any) decides.
+        let role = login_role(&policy, login)?;
         let principal = Principal {
             id: format!("tailnet:{}", login.to_ascii_lowercase()),
             display_name: if who.name.is_empty() {
@@ -248,13 +338,20 @@ impl ExternalAuthenticator for TailnetAuth {
         };
         Some(Ok(ExternalGrant {
             principal,
-            view_only: viewer,
+            view_only: role == LoginRole::Viewer,
             host_only: !policy.share_desktop,
             account: Some(RelayCaller {
                 account: login.to_owned(),
                 email: login.contains('@').then(|| login.to_owned()),
                 name: (!who.name.is_empty()).then(|| who.name.clone()),
-                role: if owner { "owner" } else { "shared" }.into(),
+                user: String::new(),
+                role: if role == LoginRole::Owner {
+                    "owner"
+                } else {
+                    "shared"
+                }
+                .into(),
+                relay_role: String::new(),
                 // The tailnet vouched for this caller just now (no relay
                 // assertion to date it by).
                 issued_at: std::time::SystemTime::now()
@@ -346,6 +443,89 @@ mod tests {
         assert!(a.authenticate(&headers("100.101.1.1:5000")).is_none());
         let (a, _d) = auth(r#"{"owner_email":"alice@example.com"}"#);
         assert!(a.authenticate(&headers("100.101.1.2:5000")).is_none());
+    }
+
+    /// Alice's laptop, as [`auth`] knows it.
+    fn alice() -> String {
+        SocketAddr::from((std::net::Ipv4Addr::new(100, 101, 1, 1), 5000)).to_string()
+    }
+
+    /// The address is the credential, and every page open in Alice's browser
+    /// sends from it.
+    #[test]
+    fn a_web_page_does_not_act_as_the_person_who_opened_it() {
+        let (a, _d) = auth(r#"{"owner_email":"alice@example.com"}"#);
+        let from = |origins: &[&str]| {
+            let mut h = headers(&alice());
+            h.insert(http::header::HOST, "mini:3211".parse().unwrap());
+            for origin in origins {
+                h.append(http::header::ORIGIN, origin.parse().unwrap());
+            }
+            a.authenticate(&h).is_some()
+        };
+        for refused in [
+            &["https://evil.example"][..],
+            &["null"],
+            // The host's own origin serves shared apps next to the API.
+            &["http://mini:3211"],
+            &["http://localhost:1420", "https://evil.example"],
+        ] {
+            assert!(!from(refused), "{refused:?}");
+        }
+        // The CLI and SDKs (no origin), the app, and a local viewer.
+        for kept in [&[][..], &["tauri://localhost"], &["http://localhost:1420"]] {
+            assert!(from(kept), "{kept:?}");
+        }
+    }
+
+    /// Same length, same modification time: still a new policy.
+    #[test]
+    fn a_policy_rewritten_in_place_applies_at_once() {
+        let (a, dir) = auth(r#"{"owner_email":"alice@example.com","sharing": true}"#);
+        let path = dir.path().join("host.json");
+        assert!(a.authenticate(&headers(&alice())).is_some());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(
+            &path,
+            r#"{"owner_email":"alice@example.com","sharing":false}"#,
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(a.authenticate(&headers(&alice())).is_none());
+        assert!(a.share_gateway().is_err());
+    }
+
+    /// A tailnet client that hangs holds up a request for a moment, not for
+    /// good; one that answers is still asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_tailnet_client_that_hangs_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let peer = "192.0.2.1:5000".parse().unwrap();
+        let hangs = script("hangs", "exec sleep 20");
+        let started = Instant::now();
+        assert_eq!(whois_with(&[hangs], peer, Duration::from_millis(300)), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let fails = script("fails", "exit 1");
+        let answers = script(
+            "answers",
+            r#"echo '{"UserProfile":{"LoginName":"alice@example.com"}}'"#,
+        );
+        let who = whois_with(&[fails, answers], peer, Duration::from_secs(20)).unwrap();
+        assert_eq!(who.login, "alice@example.com");
     }
 
     #[test]

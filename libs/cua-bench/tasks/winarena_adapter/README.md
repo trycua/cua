@@ -18,6 +18,24 @@ Without it the canonical Windows image runs, which lacks most WAA apps. The
 docker golden-image flow below (`trycua/winarena`) predates 0.3; `cb run` does
 not use it.
 
+### Scores, errors and infeasible tasks
+
+- 13 tasks per difficulty cannot be done. They score 1 when the agent says so and
+  0 when it does not. An agent says so with `session.infeasible = True`, with
+  `"FAIL"` as the last entry of `session.action_history`, or with a line in
+  `session.final_answer` that is `FAIL` or starts with `INFEASIBLE`. If the
+  session has none of these attributes, the task is an evaluation error. Giving
+  up on any other task scores 0.
+- A task that cannot be graded (the VM does not answer, a reference file cannot be
+  downloaded, a getter is not implemented) raises `WAAEvaluationError`. It is
+  reported as an error, never as a score of 0.
+  Today that is the case for 52 of the 154 tasks, whose getters are not ported to
+  the session API or do not read the parameters the task gives (mostly Edge, VLC,
+  Clock and File Explorer).
+- Every run keeps its files in its own temporary directory, so runs can go in
+  parallel. Reference files are cached in `$CUA_BENCH_CACHE` (default
+  `~/.cache/cua-bench`).
+
 ## Requirements
 
 - **x86_64 Linux** with KVM support (nested virtualization)
@@ -38,6 +56,12 @@ python -m tasks.winarena_adapter.cli vm setup --download-iso
 # Or provide your own ISO
 python -m tasks.winarena_adapter.cli vm setup --iso /path/to/windows.iso
 ```
+
+The downloaded ISO is a pinned build, checked against its SHA-256 before it is
+used. With your own ISO, pass `--iso-sha256` to have it checked too. The
+installers that run inside the VM are pinned the same way in
+`infra/vm/setup/tools_config.json`: to upgrade one, change its URL and `sha256`
+together. A tool without a matching `sha256` is not installed.
 
 ### 2. Check Status
 
@@ -83,13 +107,15 @@ python -m tasks.winarena_adapter.cli vm setup [options]
 
 Options:
   --iso PATH          Path to Windows 11 ISO file
-  --download-iso      Download Windows 11 ISO from Microsoft (~6GB)
+  --download-iso      Download Windows 11 ISO from Microsoft (~7GB)
+  --iso-sha256 HEX    SHA-256 the ISO must have (default: the pinned build)
   --detach, -d        Run in background (detached mode)
   --force             Force recreation even if base image exists
   --ram SIZE          VM RAM size (default: 8G)
   --cpus NUM          VM CPU cores (default: 8)
   --browser-port PORT noVNC port (default: 8006)
   --rdp-port PORT     RDP port (default: 3390)
+  --bind-address IP   Address to publish both ports on (default: 127.0.0.1)
 ```
 
 #### `vm start`
@@ -104,6 +130,7 @@ Options:
   --cpus NUM          VM CPU cores (default: 8)
   --browser-port PORT noVNC port (default: 8006)
   --rdp-port PORT     RDP port (default: 3390)
+  --bind-address IP   Address to publish both ports on (default: 127.0.0.1)
   --container-name    Container name (default: winarena)
 ```
 
@@ -150,6 +177,7 @@ Options:
   --cpus NUM          VM CPU cores (default: 8)
   --browser-port PORT noVNC port (default: 8006)
   --rdp-port PORT     RDP port (default: 3390)
+  --bind-address IP   Address to publish both ports on (default: 127.0.0.1)
   --container-name    Container name (default: winarena)
 ```
 
@@ -252,6 +280,11 @@ User: Docker
 Password: (none)
 ```
 
+Both ports are published on `127.0.0.1` only, because neither asks for a password.
+From another machine, use an SSH tunnel
+(`ssh -L 8006:localhost:8006 -L 3390:localhost:3390 <host>`). `--bind-address`
+publishes them on another address; do that only on a network you trust.
+
 ## Troubleshooting
 
 ### Golden image creation fails
@@ -259,7 +292,7 @@ Password: (none)
 1. Check Docker is running: `docker info`
 2. Verify KVM is available: `ls -la /dev/kvm`
 3. Check disk space: `df -h ~/.local/share/cua-bench`
-4. View logs: `docker logs winarena-setup`
+4. View logs: `docker logs winarena-setup`, and `C:\Users\Public\ps_script_log.txt` inside the VM
 
 ### Connection to the VM's control server fails
 
@@ -288,7 +321,7 @@ The setup scripts (`setup.ps1`, `tools_config.json`, etc.) control how the Windo
 
 **Local CLI (vm setup, vm start, task run):**
 
-- Setup folder is **mounted** at `/shared` inside the container
+- Setup folder is **mounted** read-only at `/shared` inside the container
 - Changes to `infra/vm/setup/` take effect immediately without rebuilding
 - Edit `tools_config.json` to update download mirrors, then re-run `vm setup`
 
@@ -311,20 +344,7 @@ infra/vm/setup/
 To update tool mirrors or setup behavior:
 
 1. Edit files in `infra/vm/setup/`
-2. Sync to remote VM: `./sync-to-remote.sh`
-3. Re-run `vm setup` (local setup folder is auto-mounted)
-
-### Syncing to Remote VM
-
-For testing on a remote x86_64 VM with KVM:
-
-```bash
-# Edit sync-to-remote.sh with your VM details
-./sync-to-remote.sh
-
-# Watch for changes and auto-sync
-./sync-to-remote.sh --watch
-```
+2. Re-run `vm setup` (local setup folder is auto-mounted)
 
 ### Rebuilding Docker Image
 

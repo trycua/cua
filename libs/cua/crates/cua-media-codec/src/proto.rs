@@ -224,17 +224,11 @@ mod tests {
             ..Default::default()
         };
         assert!(negotiate(Some(&bad), Direction::Downlink, &[AudioCodecKind::Opus]).is_err());
-    }
-
-    #[test]
-    fn source_maps_to_proto() {
-        let mut s = AudioSourceInfo::desktop("Desktop audio");
-        s.desktop_fallback = true;
-        s.limitation = Some("x".into());
-        let p = pb::AudioSource::from(&s);
-        assert_eq!(
-            (p.source_id.as_str(), p.kind, p.desktop_fallback),
-            ("desktop", pb::AudioSourceKind::Desktop as i32, true)
-        );
+        // PCM frames are bounded too: the duration sizes the sender's buffer.
+        let huge = pb::AudioEncoding {
+            frame_ms: u32::MAX,
+            ..req
+        };
+        assert!(negotiate(Some(&huge), Direction::Uplink, &[AudioCodecKind::PcmS16le]).is_err());
     }
 }

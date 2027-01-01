@@ -14,10 +14,15 @@ cd "$(dirname "$0")/../apps/cua-spaces"
 CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 OUT="docs/images/spaces-list-agents.png"
 
-npx vite --port 5199 --strictPort >/tmp/vite-shot.log 2>&1 &
+LOG="$(mktemp "${TMPDIR:-/tmp}/vite-shot.XXXXXX")"
+npx vite --port 5199 --strictPort >"$LOG" 2>&1 &
 VITE=$!
-trap 'kill $VITE 2>/dev/null || true' EXIT
-until grep -q "ready in" /tmp/vite-shot.log; do sleep 1; done
+trap 'kill "$VITE" 2>/dev/null || true; rm -f "$LOG"' EXIT
+# "Port 5199 is already in use" holds the words "ready in" too.
+until grep -Eq '(^|[[:space:]])ready in ' "$LOG"; do
+  kill -0 "$VITE" 2>/dev/null || { echo "vite did not start:" >&2; cat "$LOG" >&2; exit 1; }
+  sleep 1
+done
 
 "$CHROME" --headless=new --disable-gpu --hide-scrollbars \
   --force-device-scale-factor=2 --window-size=1040,740 \

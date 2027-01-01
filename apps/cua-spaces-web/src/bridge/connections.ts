@@ -15,12 +15,13 @@
 
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 
+import { removalFailure } from "../lib/connected-apps";
 import { isUnsupported } from "./adapter";
 import { BridgeContext } from "./BridgeProvider";
 import type { CoreClient } from "./core";
 import type { ConnectionReport, ConnectionRow, ConnectionRowView } from "./contracts/agents";
 
-export type { ConnectionReport, ConnectionRow, ConnectionRowView, ConnectResult } from "./contracts/agents";
+export type { ConnectionReport, ConnectionRow, ConnectionRowView, ConnectResult, DisconnectResult } from "./contracts/agents";
 
 /** The core's rows; the same rules when this build's core lacks them. */
 export function connectionRows(core: CoreClient | null, rows: ConnectionRow[]): ConnectionRowView[] {
@@ -148,7 +149,9 @@ export function useConnections(active = true): ConnectionsHook {
       } else if (action === "sign-in") {
         await adapter.call("agents.signIn", { agent });
       } else if (action === "disconnect") {
-        await adapter.call("agents.disconnect", { agents: [agent], signIn: true });
+        const result = await adapter.call("agents.disconnect", { agents: [agent], signIn: true });
+        const line = removalFailure(report?.agents.find((a) => a.id === agent)?.name ?? agent, result);
+        if (line) throw new Error(line);
       }
     } catch (e) {
       setNotes((n) => ({ ...n, [agent]: e instanceof Error ? e.message : String(e) }));

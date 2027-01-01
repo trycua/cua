@@ -17,20 +17,21 @@ jobs:
     name: contributor-attribution
     if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # For pull_request, github.sha is the merge commit, which contains the pull request's
       # own code. Check out the tip of the base branch instead (the PR's recorded base.sha can
       # be stale after main advances). The PR head stays inert API data and is never
       # checked out or executed.
       - name: Check out trusted base validator
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 

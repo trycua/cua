@@ -176,6 +176,11 @@ pub struct ContainerizationRuntime {
     /// cua's own services were seen running.
     ready: std::sync::atomic::AtomicBool,
     locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Serializes read-modify-write updates to `<root>/aliases.json`.
+    aliases_lock: std::sync::Mutex<()>,
+    /// Create attempt ids of warm-pool containers claimed in this process
+    /// (`container_id -> create_id`), since container labels are fixed at create.
+    claimed_creates: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl ContainerizationRuntime {
@@ -185,6 +190,8 @@ impl ContainerizationRuntime {
             setup: Mutex::new(()),
             ready: std::sync::atomic::AtomicBool::new(false),
             locks: std::sync::Mutex::new(HashMap::new()),
+            aliases_lock: std::sync::Mutex::new(()),
+            claimed_creates: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -403,9 +410,22 @@ impl ContainerizationRuntime {
 
     fn save_aliases(&self, aliases: &BTreeMap<String, String>) -> Result<()> {
         std::fs::create_dir_all(&self.cfg.root)?;
-        let tmp = self.cfg.root.join("aliases.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(aliases).unwrap_or_default())?;
-        std::fs::rename(tmp, self.aliases_path())?;
+        let data = serde_json::to_vec_pretty(aliases).unwrap_or_default();
+        host::write_atomic(&self.aliases_path(), &data)?;
+        Ok(())
+    }
+
+    /// Reads, modifies, and atomically persists `<root>/aliases.json` under
+    /// `self.aliases_lock` when `edit` returns `true`.
+    fn update_aliases(
+        &self,
+        edit: impl FnOnce(&mut BTreeMap<String, String>) -> bool,
+    ) -> Result<()> {
+        let _g = self.aliases_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut aliases = self.aliases();
+        if edit(&mut aliases) {
+            self.save_aliases(&aliases)?;
+        }
         Ok(())
     }
 
@@ -432,14 +452,16 @@ impl ContainerizationRuntime {
             .map_or_else(|| id.to_string(), |(k, _)| k.clone())
     }
 
-    /// One container (by Space name), or [`VmmError::NotFound`].
+    /// One container cua created (by Space name), or [`VmmError::NotFound`]:
+    /// one the user put in this application root is no Space, so nothing
+    /// starts, stops or deletes it.
     pub async fn inspect(&self, name: &str) -> Result<ContainerInfo> {
         let id = self.id_of(name);
         let args = vec!["inspect".to_string(), id.clone()];
         match self.cli(&args, QUICK).await {
             Ok(out) => cli::parse_containers(&out)?
                 .into_iter()
-                .find(|c| c.id == id)
+                .find(|c| c.id == id && c.ours())
                 .ok_or_else(|| VmmError::NotFound(name.into())),
             Err(VmmError::Command { stderr, .. }) if cli::not_found(&stderr) => {
                 Err(VmmError::NotFound(name.into()))
@@ -519,7 +541,9 @@ impl ContainerizationRuntime {
         };
         let ep = Self::endpoints_of(&c);
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        crate::probe::wait_all(name, &ep, probes, left).await?;
+        crate::probe::wait_all(name, &ep, probes, left)
+            .await
+            .map_err(|e| e.with_timeout(timeout))?;
         Ok(Self::instance(&c, name))
     }
 
@@ -556,14 +580,11 @@ impl ContainerizationRuntime {
         let staged = dir.join("cua-spacesd");
         if !staged.is_file() {
             std::fs::create_dir_all(&dir)?;
-            let tmp = dir.join("cua-spacesd.partial");
-            std::fs::copy(binary, &tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
-            }
-            std::fs::rename(&tmp, &staged)?;
+            let from = binary.to_path_buf();
+            let to = staged.clone();
+            tokio::task::spawn_blocking(move || stage_binary(&from, &to))
+                .await
+                .map_err(|e| VmmError::other(e.to_string()))??;
         }
         // The image's own command, user and working directory: pulled, then
         // read back from the image store.
@@ -640,7 +661,7 @@ impl ContainerizationRuntime {
         budget: Duration,
     ) -> Result<()> {
         let arch = spec.effective_arch();
-        let creds = spec.registry_auth.as_ref();
+        let creds = spec.bound_registry_auth();
         // A digest names one image for good: if the store has it, the
         // registry need not be asked (three requests, 0.7 s on every start).
         if image.contains("@sha256:") && self.image_present(image).await {
@@ -649,7 +670,7 @@ impl ContainerizationRuntime {
         // The layers go to the shared cache; the digest says which variant
         // the registry serves now.
         let t = std::time::Instant::now();
-        let layers = resolver.resolve_rootfs(image, arch, creds).await?;
+        let layers = resolver.resolve_rootfs(image, arch, creds.as_ref()).await?;
         let pulled = t.elapsed();
         if self.image_has(image, &layers.digest).await {
             return Ok(());
@@ -660,7 +681,7 @@ impl ContainerizationRuntime {
         let t = std::time::Instant::now();
         let loaded: Result<String> = async {
             let digest = resolver
-                .pull_oci_archive(image, arch, creds, &archive)
+                .pull_oci_archive(image, arch, creds.as_ref(), &archive)
                 .await?;
             let args: Vec<String> = vec![
                 "image".into(),
@@ -756,7 +777,7 @@ impl ContainerizationRuntime {
             let body = cli::env_file(&spec.env).map_err(VmmError::invalid)?;
             let dir = self.cfg.root.join("run");
             std::fs::create_dir_all(&dir)?;
-            let p = dir.join(format!("{}.env", spec.name));
+            let p = dir.join(format!("{}.{}.env", spec.name, host::unique_suffix()));
             host::write_private(&p, body.as_bytes())?;
             Some(p)
         };
@@ -780,13 +801,15 @@ impl ContainerizationRuntime {
                 }
                 other => other,
             };
-            // A half-made container would hold the name.
-            let _ = self
-                .cli(
-                    &["delete".into(), "--force".into(), spec.name.clone()],
-                    QUICK,
-                )
-                .await;
+            // A half-made container would hold the name, unless another create owns it.
+            let want = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty());
+            if let Ok(c) = self.inspect(&spec.name).await
+                && want.is_none_or(|w| c.labels.get(LABEL_CREATE) == Some(w))
+            {
+                let _ = self
+                    .cli(&["delete".into(), "--force".into(), c.id], QUICK)
+                    .await;
+            }
             return Err(e);
         }
         Ok(())
@@ -797,6 +820,25 @@ impl ContainerizationRuntime {
 /// (the support table's words, [`crate::network::WHY_CONTAINERIZATION`]).
 pub const NO_PROTECTION_WHY: &str = crate::network::WHY_CONTAINERIZATION;
 
+/// Puts an executable copy of `binary` at `to`. Two creates may do it at once:
+/// each writes a file of its own, and `to` is always a whole one.
+fn stage_binary(binary: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = to.with_file_name(format!(".cua-spacesd.{}", crate::host::unique_suffix()));
+    let staged = (|| {
+        std::fs::copy(binary, &tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
+        }
+        std::fs::rename(&tmp, to)
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    staged
+}
+
 /// What a person can do when `image` needs a registry sign-in: the reason
 /// the shared puller gave when it was asked first (the registry's own words),
 /// else how to give Cua the credential.
@@ -806,7 +848,8 @@ fn sign_in_hint(image: &str, through_cua: Option<VmmError>) -> VmmError {
         None => format!(
             "{image} is private or needs a registry sign-in. Cua pulls with the credentials \
              it holds (CUA_REGISTRY_USERNAME and CUA_REGISTRY_PASSWORD in the daemon's \
-             environment, `docker login`, or GITHUB_TOKEN for ghcr.io)"
+             environment, with CUA_REGISTRY_HOST for a registry other than ghcr.io, \
+             `docker login`, or GITHUB_TOKEN for ghcr.io)"
         ),
     })
 }
@@ -882,7 +925,7 @@ impl Runtime for ContainerizationRuntime {
                 if !self.ready.load(Ordering::SeqCst) =>
             {
                 let (resolver, reference) = (resolver.clone(), reference.clone());
-                let (arch, creds) = (spec.effective_arch(), spec.registry_auth.clone());
+                let (arch, creds) = (spec.effective_arch(), spec.bound_registry_auth());
                 // One download of an image at a time (the same lock as
                 // [`Self::ensure_image`]): two starts of the same image must
                 // not write one blob file together.
@@ -903,6 +946,15 @@ impl Runtime for ContainerizationRuntime {
         let lock = self.lock_for(&spec.name);
         let _g = lock.lock().await;
         match self.inspect(&spec.name).await {
+            Ok(c)
+                if spec
+                    .labels
+                    .get(LABEL_CREATE)
+                    .filter(|v| !v.is_empty())
+                    .is_some_and(|want| c.labels.get(LABEL_CREATE) != Some(want)) =>
+            {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
             Ok(c) if c.status() == Status::Running => return Ok(Self::instance(&c, &spec.name)),
             Ok(c) => {
                 self.cli(&["start".into(), c.id], QUICK).await?;
@@ -973,8 +1025,16 @@ impl Runtime for ContainerizationRuntime {
             )));
         }
         self.ensure_ready().await?;
-        let lock = self.lock_for(member);
-        let _g = lock.lock().await;
+        // Both names locked, in a fixed order.
+        let mut names = [member, new_name];
+        names.sort_unstable();
+        let first = self.lock_for(names[0]);
+        let _g1 = first.lock().await;
+        let second = (names[0] != names[1]).then(|| self.lock_for(names[1]));
+        let _g2 = match &second {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
         let c = self.inspect(member).await?;
         if c.status() != Status::Running {
             return Err(VmmError::invalid(format!(
@@ -987,10 +1047,17 @@ impl Runtime for ContainerizationRuntime {
             Ok(_) => return Err(VmmError::AlreadyExists(new_name.into())),
             Err(e) => return Err(e),
         }
-        let mut aliases = self.aliases();
-        aliases.remove(member);
-        aliases.insert(new_name.to_string(), c.id.clone());
-        self.save_aliases(&aliases)?;
+        self.update_aliases(|aliases| {
+            aliases.remove(member);
+            aliases.insert(new_name.to_string(), c.id.clone());
+            true
+        })?;
+        if let Some(cid) = identity.create_id.as_deref().filter(|v| !v.is_empty()) {
+            self.claimed_creates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(c.id.clone(), cid.to_string());
+        }
         if let Some(bin) = self.bin() {
             let exec = ContainerizationExec {
                 bin,
@@ -1064,13 +1131,66 @@ impl Runtime for ContainerizationRuntime {
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
         let c = self.inspect(name).await?;
+        let cid = c.id.clone();
         self.cli(&["delete".into(), "--force".into(), c.id], QUICK)
             .await?;
-        let mut aliases = self.aliases();
-        if aliases.remove(name).is_some() {
-            self.save_aliases(&aliases)?;
-        }
+        self.claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cid);
+        self.update_aliases(|aliases| aliases.remove(name).is_some())?;
         Ok(())
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
+        }
+        if !self.services_ours().await {
+            return Ok(DeleteOwned::NotFound);
+        }
+        let lock = self.lock_for(name);
+        let _g = lock.lock().await;
+        let c = match self.inspect(name).await {
+            Ok(c) => c,
+            Err(VmmError::NotFound(_)) => return Ok(DeleteOwned::NotFound),
+            Err(e) => return Err(e),
+        };
+        let label_matches = c.labels.get(LABEL_CREATE).map(String::as_str) == Some(create_id);
+        let claimed_matches = self
+            .claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .is_some_and(|v| v == create_id);
+        if !label_matches && !claimed_matches {
+            return Ok(DeleteOwned::NotOwned);
+        }
+        let cid = c.id.clone();
+        let outcome = match self
+            .cli(&["delete".into(), "--force".into(), c.id], QUICK)
+            .await
+        {
+            Ok(_) => DeleteOwned::Deleted,
+            Err(VmmError::NotFound(_)) => DeleteOwned::NotFound,
+            Err(VmmError::Command { stderr, .. }) if cli::not_found(&stderr) => {
+                DeleteOwned::NotFound
+            }
+            Err(e) => return Err(e),
+        };
+        self.claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cid);
+        let _ = self.update_aliases(|aliases| {
+            if aliases.get(name).is_some_and(|id| id == &cid) {
+                aliases.remove(name);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(outcome)
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {
@@ -1194,5 +1314,32 @@ impl GuestExec for ContainerizationExec {
             sink,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_at_once_each_stage_a_whole_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("built");
+        let whole = vec![7u8; 1 << 20];
+        std::fs::write(&from, &whole).unwrap();
+        let dir = d.path().join("staged");
+        std::fs::create_dir(&dir).unwrap();
+        let to = dir.join("cua-spacesd");
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        stage_binary(&from, &to).unwrap();
+                        assert!(std::fs::read(&to).unwrap() == whole);
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 }

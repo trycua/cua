@@ -20,15 +20,17 @@ if (!existsSync(from)) {
   process.exit(1);
 }
 if (check) {
+  // Both sides: a file the viewer no longer generates is drift too.
+  const files = new Set([...readdirSync(from), ...(existsSync(to) ? readdirSync(to) : [])]);
+  const read = (dir, f) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : undefined);
   let bad = 0;
-  for (const f of readdirSync(from)) {
-    const a = readFileSync(join(from, f), "utf8");
-    const p = join(to, f);
-    if (!existsSync(p) || readFileSync(p, "utf8") !== a) {
+  for (const f of [...files].sort()) {
+    if (read(from, f) !== read(to, f)) {
       console.error(`drift: ${f}`);
       bad++;
     }
   }
+  if (bad) console.error("run `pnpm proto` in apps/cua-spaces-mobile and commit the result");
   process.exit(bad ? 1 : 0);
 }
 rmSync(to, { recursive: true, force: true });

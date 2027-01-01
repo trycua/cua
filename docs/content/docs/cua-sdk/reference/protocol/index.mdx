@@ -11,7 +11,7 @@ description: "The gRPC contracts of cua-spacesd (cua.env.v1) and the cua daemon 
 
 The gRPC contracts, generated from the `.proto` files in `libs/cua/proto`. `cua.env.v1` is served by cua-spacesd inside a sandbox; `cua.daemon.v1` is served by the local `cua daemon`. Changes are additive and pass `buf breaking`.
 
-Contract revision: `cua.env.v1` protocol version 1, revision 13 (reported by `SystemService.GetCapabilities`).
+Contract revision: `cua.env.v1` protocol version 1, revision 15 (reported by `SystemService.GetCapabilities`).
 
 Clients use the SDK's [`SpacesdClient`](/cua-sdk/reference/spacesd) or `cua spacesd ...`; `SpacesdClient.call_json` reaches any RPC below. Sandboxes do not require cua-spacesd: only the computer interfaces and the Spaces primitives need it. It never injects input itself; pointer and keyboard actions go to Cua Driver.
 
@@ -39,9 +39,10 @@ Tickets go in `?ticket=` or the WebSocket subprotocol `cua.ticket.<ticket>`. Tic
 | --- | --- | --- | --- |
 | [`SystemService`](/cua-sdk/reference/protocol/env-system#systemservice) | `cua.env.v1` | [System, diagnostics and shared types](/cua-sdk/reference/protocol/env-system) | 10 |
 | [`ProcessService`](/cua-sdk/reference/protocol/env-process#processservice) | `cua.env.v1` | [Processes and files](/cua-sdk/reference/protocol/env-process) | 15 |
+| [`AgentRunsService`](/cua-sdk/reference/protocol/env-process#agentrunsservice) | `cua.env.v1` | [Processes and files](/cua-sdk/reference/protocol/env-process) | 1 |
 | [`FilesystemService`](/cua-sdk/reference/protocol/env-process#filesystemservice) | `cua.env.v1` | [Processes and files](/cua-sdk/reference/protocol/env-process) | 16 |
 | [`ComputerService`](/cua-sdk/reference/protocol/env-computer#computerservice) | `cua.env.v1` | [Computer, windows and accessibility](/cua-sdk/reference/protocol/env-computer) | 7 |
-| [`DriverService`](/cua-sdk/reference/protocol/env-computer#driverservice) | `cua.env.v1` | [Computer, windows and accessibility](/cua-sdk/reference/protocol/env-computer) | 2 |
+| [`DriverService`](/cua-sdk/reference/protocol/env-computer#driverservice) | `cua.env.v1` | [Computer, windows and accessibility](/cua-sdk/reference/protocol/env-computer) | 3 |
 | [`WindowsService`](/cua-sdk/reference/protocol/env-computer#windowsservice) | `cua.env.v1` | [Computer, windows and accessibility](/cua-sdk/reference/protocol/env-computer) | 11 |
 | [`AccessibilityService`](/cua-sdk/reference/protocol/env-computer#accessibilityservice) | `cua.env.v1` | [Computer, windows and accessibility](/cua-sdk/reference/protocol/env-computer) | 3 |
 | [`StreamService`](/cua-sdk/reference/protocol/env-stream#streamservice) | `cua.env.v1` | [Streams, teleport and tunnels](/cua-sdk/reference/protocol/env-stream) | 5 |

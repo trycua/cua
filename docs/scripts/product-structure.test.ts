@@ -4,6 +4,7 @@
 //   pnpm exec tsx --test scripts/product-structure.test.ts
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import Module from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 
@@ -223,5 +224,50 @@ test('redirects point at pages that exist', () => {
     for (let hop = 0; hop < 8 && Object.hasOwn(redirects, target); hop++) target = redirects[target];
     assert.ok(live.has(target.replace(/#.*$/, '')), `redirect ${from} -> ${to} does not reach a page`);
     assert.ok(!Object.hasOwn(redirects, to.replace(/#.*$/, '')), `redirect ${from} -> ${to} is a chain: point it at the final page`);
+  }
+});
+
+// "Copy as markdown" and "Edit on GitHub" open the page's source file, so a
+// section's index page must not resolve to a file that does not exist.
+test('page actions point at the source file of every page, index pages included', async () => {
+  const DocActionsMenu = () => null;
+  let current = '';
+  const stubs: Record<string, unknown> = {
+    '@/lib/doc-modules.generated': {
+      docModules: new Proxy({}, { get: () => async () => ({ default: () => null, toc: [] }) }),
+    },
+    '@/lib/source': {
+      getApiVersions: async () => [],
+      source: { getPage: () => ({ path: current, url: '/', data: { title: 'Page' } }) },
+    },
+    '@/mdx-components': { getMDXComponents: () => ({}) },
+    '@/components/doc-actions-menu': { DocActionsMenu },
+  };
+  const loader = Module as unknown as { _load: (id: string, ...rest: unknown[]) => unknown };
+  const load = loader._load;
+  const inert = new Proxy({}, { get: (_, key) => (key === '__esModule' ? true : () => null) });
+  loader._load = (id, ...rest) =>
+    stubs[id] ?? (/^(fumadocs-ui|next|lucide-react)(\/|$)/.test(id) ? inert : load(id, ...rest));
+  let Page: (props: { params: Promise<{ slug: string[] }> }) => Promise<unknown>;
+  try {
+    Page = require('../src/app/(docs)/[[...slug]]/page.tsx').default;
+  } finally {
+    loader._load = load;
+  }
+
+  const filePaths = (element: any): string[] => {
+    if (Array.isArray(element)) return element.flatMap(filePaths);
+    if (!element?.props) return [];
+    if (element.type === DocActionsMenu) return [element.props.filePath];
+    return [element.props.children, element.props.tableOfContent?.footer].flatMap(filePaths);
+  };
+  for (current of ['index.mdx', 'lume/index.mdx', 'lume/quickstart.mdx']) {
+    const slug = current
+      .replace(/\.mdx$/, '')
+      .split('/')
+      .filter((part) => part !== 'index');
+    const found = filePaths(await Page({ params: Promise.resolve({ slug }) }));
+    assert.deepEqual(found, [current, current]);
+    assert.ok(existsSync(path.join(content, current)));
   }
 });

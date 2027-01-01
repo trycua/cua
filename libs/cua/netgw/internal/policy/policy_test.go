@@ -35,6 +35,9 @@ func TestLockedDeniesHoldWhateverTheRulesSay(t *testing.T) {
 		"64:ff9b::7f00:1":  ReasonLoopback,
 		"169.254.169.254":  ReasonMetadata,
 		"169.254.170.2":    ReasonMetadata,
+		"169.254.170.23":   ReasonMetadata,
+		"fd00:ec2::23":     ReasonMetadata,
+		"fd20:ce::254":     ReasonMetadata,
 		"fd00:ec2::254":    ReasonMetadata,
 		"168.63.129.16":    ReasonMetadata,
 		"100.100.100.200":  ReasonMetadata,
@@ -137,7 +140,7 @@ func TestStripAnswer(t *testing.T) {
 		"10.9.1.1":        "",
 		"93.184.216.34":   "",
 	} {
-		strip, reason := f.StripAnswer(testNet, a(ip))
+		strip, reason := f.StripAnswer(testNet, a(ip), nil)
 		if strip != (want != "") || reason != want {
 			t.Errorf("%s: strip=%v %q, want %q", ip, strip, reason, want)
 		}

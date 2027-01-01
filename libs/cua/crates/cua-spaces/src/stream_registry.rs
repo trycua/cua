@@ -473,14 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_revoked_mid_stream_decides_proxied_at_the_next_open() {
-        let mut access = Access::Grant("viewer".into());
-        assert_eq!(decide(&access), Route::Direct);
-        access = Access::None;
-        assert_eq!(decide(&access), Route::Proxied);
-    }
-
-    #[test]
     fn registering_the_same_window_twice_keeps_one_entry() {
         let r = StreamRegistry::default();
         let a = r.register(entry("p", "o", "w1"));

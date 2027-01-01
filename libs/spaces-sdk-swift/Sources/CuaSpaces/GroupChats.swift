@@ -255,6 +255,8 @@ public final class GroupChatStore: ObservableObject {
 
         var deliveries: [GroupDelivery] = []
         for botID in chat.memberIDs {
+            // Removed while an earlier member was being told: it is not told.
+            guard isMember(botID, of: chatID) else { continue }
             let framed = Self.frame(text, for: botID, in: chat, names: name)
             let d = await messenger?.deliver(framed, to: botID)
                 ?? GroupDelivery(botID: botID, accepted: false,
@@ -289,7 +291,8 @@ public final class GroupChatStore: ObservableObject {
         guard let chat = chat(chatID) else { return [] }
         var added: [GroupMessage] = []
         for botID in chat.memberIDs {
-            guard let reply = await messenger?.latestReply(from: botID) else { continue }
+            guard let reply = await messenger?.latestReply(from: botID),
+                  isMember(botID, of: chatID) else { continue }
             let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             if consumed[chatID]?[botID] == trimmed { continue }
@@ -317,6 +320,12 @@ public final class GroupChatStore: ObservableObject {
 
     public func workingBots(in chatID: String) -> [String] {
         (working[chatID] ?? []).sorted()
+    }
+
+    /// Whether the Bot is in the chat now: membership can change while a
+    /// message is delivered or a reply is read.
+    private func isMember(_ botID: String, of chatID: String) -> Bool {
+        chat(chatID)?.memberIDs.contains(botID) == true
     }
 
     private func name(_ botID: String) -> String {

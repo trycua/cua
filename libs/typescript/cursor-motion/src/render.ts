@@ -14,7 +14,7 @@ import {
   motionFrame,
   type EffectFrame,
 } from './effects';
-import { anchorForPointer, type Pt, type Rect } from './geom';
+import { anchorForPointer, requireFinite, type Pt, type Rect } from './geom';
 import type { MotionParams } from './params';
 import { planMove, planSpec, REST_HEADING, type Trajectory } from './plan';
 import type { MotionSpec } from './spec';
@@ -47,21 +47,34 @@ const FLOAT_SECS = 4;
 
 let cursorPath: Path2D | null = null;
 
-function hexRgb(hex: string): [number, number, number] {
-  const h = hex.replace('#', '');
-  const n = parseInt(h.length === 3 ? h.replace(/./g, (c) => c + c) : h, 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+/**
+ * The red, green and blue of a CSS colour. A canvas reads back any sRGB colour it was given as
+ * `#rrggbb`, or as `rgba(r, g, b, a)` if it is translucent. Other colours count as Cua blue.
+ */
+function cssRgb(g: CanvasRenderingContext2D, color: string): [number, number, number] {
+  g.save();
+  g.fillStyle = CUA_BLUE; // stays if the colour is not valid
+  g.fillStyle = color;
+  const read = String(g.fillStyle);
+  g.restore();
+  const channels = read.startsWith('#')
+    ? (read.match(/[0-9a-f]{2}/gi) ?? []).map((c) => parseInt(c, 16))
+    : read.startsWith('rgb')
+      ? (read.match(/[\d.]+/g) ?? []).map(Number)
+      : [];
+  const [r, gr, b] = channels;
+  return r === undefined || gr === undefined || b === undefined ? [94, 192, 232] : [r, gr, b];
 }
 
 export interface CursorStyle {
-  /** Body fill. Default Cua blue. */
+  /** Body fill, any CSS colour. Default Cua blue. */
   fill?: string;
   /** Scale on top of the 42 pt display size. */
   scale?: number;
   /** Click squish, 0..1 of the size. */
   squish?: number;
   alpha?: number;
-  /** Seconds into the driver's gentle float (it restarts with each move), or null for none. */
+  /** Seconds into the gentle float (it restarts with each move), or null for none. */
   floatT?: number | null;
 }
 
@@ -117,7 +130,7 @@ export function drawEffectsUnder(
   f: EffectFrame,
   fill = CUA_BLUE
 ): void {
-  const c = effectRgb(hexRgb(fill));
+  const c = effectRgb(cssRgb(g, fill));
   if (f.glow) {
     const grad = g.createRadialGradient(f.glow.x, f.glow.y, 0, f.glow.x, f.glow.y, f.glow.r);
     grad.addColorStop(0, rgba(c, f.glow.alpha));
@@ -166,7 +179,7 @@ export function drawEffectsOver(
   fill = CUA_BLUE
 ): void {
   if (!f.ripple) return;
-  g.strokeStyle = rgba(effectRgb(hexRgb(fill)), f.ripple.alpha);
+  g.strokeStyle = rgba(effectRgb(cssRgb(g, fill)), f.ripple.alpha);
   g.lineWidth = f.ripple.width;
   g.beginPath();
   g.arc(f.ripple.x, f.ripple.y, f.ripple.r, 0, 2 * Math.PI);
@@ -189,7 +202,7 @@ export interface PlayerOptions {
   fill?: string;
   /** Called before the cursor each frame, in canvas points; draw your scene here. */
   drawScene?: (g: CanvasRenderingContext2D, player: MotionPlayer) => void;
-  /** The driver's gentle float. Default true. */
+  /** The gentle float. Default true. */
   float?: boolean;
 }
 
@@ -207,8 +220,7 @@ export class MotionPlayer {
   pos: Pt = { x: 0, y: 0 };
   heading = REST_HEADING;
   trajectory: Trajectory | null = null;
-  /** Playback speed; 0.25 plays at quarter speed. */
-  timeScale = 1;
+  private speed = 1;
   private motionT = 0;
   private arrival: (() => void) | null = null;
   private clickAge: number | null = null;
@@ -218,6 +230,7 @@ export class MotionPlayer {
   private idleT = 0;
   private last = 0;
   private raf = 0;
+  private destroyed = false;
   private moves = 0;
   private readonly g: CanvasRenderingContext2D;
 
@@ -231,8 +244,20 @@ export class MotionPlayer {
     this.raf = requestAnimationFrame(this.frame);
   }
 
+  /** Playback speed; 0.25 plays at quarter speed, 0 pauses. */
+  get timeScale(): number {
+    return this.speed;
+  }
+
+  set timeScale(speed: number) {
+    requireFinite('timeScale', speed);
+    if (speed < 0) throw new RangeError(`timeScale must be 0 or more, got ${speed}`);
+    this.speed = speed;
+  }
+
   /** Put the cursor at rest on `p` without motion. */
   place(p: Pt): void {
+    requireFinite('position', p.x, p.y);
     const pending = this.arrival;
     this.arrival = null;
     pending?.();
@@ -241,9 +266,12 @@ export class MotionPlayer {
     this.trajectory = null;
   }
 
-  /** Move to `to`; resolves when the tip arrives (any settle keeps playing). */
+  /**
+   * Move to `to`; resolves when the tip arrives (any settle keeps playing), or when another move,
+   * `place` or `destroy` ends the move early.
+   */
   moveTo(to: Pt, opts: MoveOptions = {}): Promise<void> {
-    this.arrival?.();
+    if (this.destroyed) return Promise.resolve();
     const req = {
       from: this.pos,
       fromHeading: this.heading,
@@ -253,6 +281,7 @@ export class MotionPlayer {
       reducedMotion: opts.reducedMotion ?? false,
     };
     this.trajectory = opts.spec ? planSpec(opts.spec, req) : planMove(opts.params ?? {}, req);
+    this.arrival?.();
     this.motionT = 0;
     this.idleT = 0;
     this.pendingClick = !!opts.click;
@@ -273,15 +302,19 @@ export class MotionPlayer {
   }
 
   destroy(): void {
+    this.destroyed = true;
     cancelAnimationFrame(this.raf);
+    this.arrival?.();
+    this.arrival = null;
   }
 
   private frame = (now: number) => {
+    // First, so that `drawScene` can call destroy(), and an error it throws costs one frame only
+    this.raf = requestAnimationFrame(this.frame);
     const dt = this.last ? Math.min((now - this.last) / 1000, 0.1) : 0;
     this.last = now;
-    this.tick(dt * this.timeScale);
+    this.tick(dt * this.speed);
     this.paint();
-    this.raf = requestAnimationFrame(this.frame);
   };
 
   private tick(dt: number) {

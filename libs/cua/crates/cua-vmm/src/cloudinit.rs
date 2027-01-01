@@ -136,6 +136,17 @@ impl Seed {
     }
 }
 
+/// Host-injected infrastructure switches that are not workload variables:
+/// guests with cloud-init (Linux) still receive them, while a guest without
+/// a provisioning channel (Windows under QEMU) runs without them rather than
+/// failing before boot.
+///
+/// - `CUA_SPACESD_TELEMETRY`: injected on local creates when host telemetry is on.
+/// - `CUA_MESH`: injected on relay-backed host creates
+///   (`cua_spaces::mesh::provided_space_env`, key `cua_mesh::policy::ENV`); a
+///   guest's `cua-spacesd` defaults to `prefer` when it is unset.
+const HOST_INFRA_ENV_VARS: &[&str] = &["CUA_SPACESD_TELEMETRY", "CUA_MESH"];
+
 /// What a VM guest without cloud-init (Windows under QEMU) cannot take:
 /// a command or a workload environment. Checked before anything is
 /// created, so a refused start leaves nothing behind.
@@ -148,11 +159,9 @@ pub fn check_guest_support(spec: &StartSpec) -> Result<()> {
             op: "a sandbox command on a non-Linux VM guest (bake it into the image)",
         });
     }
-    // The host's telemetry switch is infrastructure, not a workload variable:
-    // a guest with no provisioning channel simply runs without it.
     let carries_workload_env = workload_env(&spec.env)
         .keys()
-        .any(|k| k != "CUA_SPACESD_TELEMETRY");
+        .any(|k| !HOST_INFRA_ENV_VARS.contains(&k.as_str()));
     if !linux && carries_workload_env {
         // Only Linux guests run cloud-init, and a Windows guest has no other
         // channel the host could write to (no cloud-init, no SSH, no guest
@@ -305,6 +314,12 @@ pub fn guest_env_cloud_config(env: &BTreeMap<String, String>) -> Result<Option<S
     guest_cloud_config(env, None)
 }
 
+/// What a YAML block cannot hold besides control characters: the line and
+/// paragraph separators, which end a line of it (the rest of the value would
+/// be read as cloud-config, and all of the seed refused), and what YAML does
+/// not allow anywhere.
+const NOT_IN_YAML_BLOCK: [char; 4] = ['\u{2028}', '\u{2029}', '\u{fffe}', '\u{ffff}'];
+
 /// A `#cloud-config` that delivers `env` and runs `command` in the guest.
 ///
 /// The spacesd token (`CUA_ENV_TOKEN`) follows the cloud contract (a
@@ -366,8 +381,15 @@ pub fn guest_cloud_config(
     let mut files = String::new();
     let block = |out: &mut String, path: &str, mode: &str, content: &str| {
         out.push_str(&format!(
-            "  - path: {path}\n    owner: 'root:root'\n    permissions: '{mode}'\n    content: |\n"
+            "  - path: {path}\n    owner: 'root:root'\n    permissions: '{mode}'\n"
         ));
+        if content.contains(NOT_IN_YAML_BLOCK) {
+            use base64::Engine as _;
+            let content = base64::engine::general_purpose::STANDARD.encode(content);
+            out.push_str(&format!("    encoding: b64\n    content: {content}\n"));
+            return;
+        }
+        out.push_str("    content: |\n");
         for line in content.lines() {
             out.push_str("      ");
             out.push_str(line);
@@ -1017,6 +1039,34 @@ mod tests {
         assert!(!ud.contains("bootcmd"), "no token, no token copy");
     }
 
+    /// Text copied from a web page or a JSON string may hold U+2028. It is not
+    /// a control character, but YAML ends the line there.
+    #[test]
+    fn text_with_yaml_line_breaks_arrives_whole() {
+        use base64::Engine as _;
+        let value = "one\u{2028}runcmd: [two]\u{2029}three";
+        let mut env = token_env("tok");
+        env.insert("NOTE".into(), value.into());
+        let argv = ["echo".to_string(), value.to_string()];
+        let ud = guest_cloud_config(&env, Some(&argv)).unwrap().unwrap();
+        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&ud).expect("valid YAML");
+        let file = |path: &str| {
+            let files = doc["write_files"].as_sequence().unwrap();
+            let file = files.iter().find(|f| f["path"] == path).unwrap();
+            let content = file["content"].as_str().unwrap();
+            if file["encoding"] != "b64" {
+                return content.to_string();
+            }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(content);
+            String::from_utf8(bytes.unwrap()).unwrap()
+        };
+        assert_eq!(file(GUEST_ENV_FILE), format!("NOTE=\"{value}\"\n"));
+        assert!(file(GUEST_COMMAND_SCRIPT).ends_with(&format!("exec 'echo' '{value}'\n")));
+        // A file without such text stays readable in the seed.
+        assert_eq!(file(GUEST_TOKEN_RUNTIME), "tok\n");
+        assert!(ud.contains("    content: |\n      tok\n"), "{ud}");
+    }
+
     fn spec_with(env: BTreeMap<String, String>) -> StartSpec {
         let mut s = StartSpec::new("vm1", crate::types::ImageSource::Existing);
         s.env = env;
@@ -1085,10 +1135,43 @@ mod tests {
             matches!(err, VmmError::Unsupported { backend: "vm", op } if op.contains("environment variables")),
             "{err}"
         );
-        // The host's telemetry switch is not workload env: a Windows guest runs without it.
-        win.env.clear();
+        // Host-injected infrastructure switches are not workload env: a Windows
+        // guest runs without them (while still failing when paired with user env).
+        for (k, v) in [
+            ("CUA_SPACESD_TELEMETRY", "1"),
+            ("CUA_MESH", "prefer"),
+            ("CUA_MESH", "require"),
+            ("CUA_MESH", "off"),
+        ] {
+            win.env = token_env("tok");
+            win.env.insert(k.into(), v.into());
+            assert!(seed_for_spec("w1", &win).unwrap().is_none(), "{k}={v}");
+            win.env.insert("FOO".into(), "bar".into());
+            let err = seed_for_spec("w1", &win).unwrap_err();
+            assert!(
+                matches!(err, VmmError::Unsupported { backend: "vm", op } if op.contains("environment variables")),
+                "{k}={v}: {err}"
+            );
+        }
+        // Combined host-injected switches without user env are accepted.
+        win.env = token_env("tok");
         win.env.insert("CUA_SPACESD_TELEMETRY".into(), "1".into());
+        win.env.insert("CUA_MESH".into(), "prefer".into());
         assert!(seed_for_spec("w1", &win).unwrap().is_none());
+        // Linux guests still receive CUA_MESH via cloud-init, and workload_env
+        // keeps it so non-cloud-init transports (such as Lume over SSH) can too.
+        assert_eq!(
+            workload_env(&win.env).get("CUA_MESH").map(String::as_str),
+            Some("prefer")
+        );
+        let linux_seed = seed_for_spec("l1", &spec_with(win.env.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            linux_seed.user_data.contains("      CUA_MESH=\"prefer\"\n"),
+            "{}",
+            linux_seed.user_data
+        );
         // An empty env keeps today's behavior.
         win.env.clear();
         assert!(seed_for_spec("w1", &win).unwrap().is_none());

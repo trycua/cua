@@ -1,13 +1,14 @@
 # WinForms window for the cua-driver live smoke: a text box, two buttons, a
-# drop-down-list combo box and an editable combo box, each with a label that
-# echoes its state so a fresh snapshot can verify every action.
+# drop-down-list combo box, an editable combo box and a multiline text box
+# (a native multiline Edit, like classic Notepad's) and a 3-character text
+# box; each but the last has a label that echoes its state so a fresh snapshot can verify every action.
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Cua Live Smoke"
 $form.Width = 440
-$form.Height = 860
+$form.Height = 1010
 $form.StartPosition = "Manual"
 $form.Location = New-Object System.Drawing.Point(40, 40)
 
@@ -66,6 +67,23 @@ $sizeCombo.SelectedIndex = 0
 $panel.Controls.Add($sizeCombo)
 $size = Add-Label "Size: Small"
 $sizeCombo.Add_TextChanged({ $size.Text = "Size: " + $sizeCombo.Text })
+
+[void](Add-Label "Notes")
+$notesBox = New-Object System.Windows.Forms.TextBox
+$notesBox.Multiline = $true
+$notesBox.Width = 300
+$notesBox.Height = 60
+$notesBox.AccessibleName = "Notes field"
+$panel.Controls.Add($notesBox)
+$notes = Add-Label "Notes: none"
+$notesBox.Add_TextChanged({ $notes.Text = "Notes: " + ($notesBox.Text -replace "`r`n", " / ") })
+
+[void](Add-Label "Code")
+$codeBox = New-Object System.Windows.Forms.TextBox
+$codeBox.MaxLength = 3
+$codeBox.Width = 100
+$codeBox.AccessibleName = "Code field"
+$panel.Controls.Add($codeBox)
 
 # Padding rows keep a one-row change small next to the whole tree, as in a
 # real window, so `since` answers with a diff rather than a full read.

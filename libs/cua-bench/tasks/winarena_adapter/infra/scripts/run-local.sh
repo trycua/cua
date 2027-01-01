@@ -20,6 +20,7 @@ mount_server=true
 container_name="winarena"
 browser_port=8006
 rdp_port=3390
+bind_address="127.0.0.1"
 start_client=true
 agent="navi"
 model="gpt-4-vision-preview"
@@ -82,6 +83,10 @@ while [[ $# -gt 0 ]]; do
             rdp_port="$2"
             shift 2
             ;;
+        --bind-address)
+            bind_address="$2"
+            shift 2
+            ;;
         --start-client)
             start_client=$2
             shift 2
@@ -126,6 +131,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --mount-server <true/false> : Mount the server directory. Applies only for --mode dev. (default: true)"
             echo "  --browser-port <port> : Port to expose for connecting to the VM using browser (default: 8006)"
             echo "  --rdp-port <port> : Port to expose for connecting to the VM using RDP (default: 3390)"
+            echo "  --bind-address <ip> : Host address to publish the browser and RDP ports on; they have no password (default: 127.0.0.1)"
             echo "  --start-client <true/false> : Whether to start the arena client process (default: true)"
             echo "  --agent <navi> : Agent to use for the arena container (default: navi)"
             echo "  --model <model>: The model to use (default: gpt-4-vision-preview, available options are: gpt-4o-mini, gpt-4-vision-preview, gpt-4o, gpt-4-1106-vision-preview)"
@@ -148,7 +154,7 @@ SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 config_file_path="$SCRIPT_DIR/../config.json"
 
 # Solve absolute path
-config_file_path=$(getrealpath $config_file_path)
+config_file_path=$(getrealpath "$config_file_path")
 echo "Using configuration file: $config_file_path"
 echo "Using mode: $mode"
 
@@ -158,7 +164,31 @@ AZURE_ENDPOINT=$(extract_json_field_from_file "AZURE_ENDPOINT" "$config_file_pat
 
 # Check if at least one key has been set: OPENAI_API_KEY or both AZURE_API_KEY and AZURE_ENDPOINT
 if [[ -z "$OPENAI_API_KEY" && (-z "$AZURE_API_KEY" || -z "$AZURE_ENDPOINT") ]]; then
-    log_error_exit "Either OPENAI_API_KEY must be set or both AZURE_API_KEY and AZURE_ENDPOINT must be set: $1"
+    log_error_exit "Either OPENAI_API_KEY must be set or both AZURE_API_KEY and AZURE_ENDPOINT must be set in $config_file_path"
 fi
 
-./run.sh --mode $mode --prepare-image $prepare_image --container-name $container_name --skip-build $skip_build --interactive $interactive --connect $connect --use-kvm $use_kvm --ram-size $ram_size --cpu-cores $cpu_cores --mount-vm-storage $mount_vm_storage --mount-client $mount_client --mount-server $mount_server --browser-port $browser_port --rdp-port $rdp_port --start-client $start_client --agent $agent --model $model --som-origin $som_origin --a11y-backend $a11y_backend --gpu-enabled $gpu_enabled --openai-api-key $OPENAI_API_KEY --azure-api-key $AZURE_API_KEY --azure-endpoint $AZURE_ENDPOINT
+# run.sh reads the keys from the environment, which keeps them out of the process list
+export OPENAI_API_KEY AZURE_API_KEY AZURE_ENDPOINT
+
+./run.sh \
+    --mode "$mode" \
+    --prepare-image "$prepare_image" \
+    --container-name "$container_name" \
+    --skip-build "$skip_build" \
+    --interactive "$interactive" \
+    --connect "$connect" \
+    --use-kvm "$use_kvm" \
+    --ram-size "$ram_size" \
+    --cpu-cores "$cpu_cores" \
+    --mount-vm-storage "$mount_vm_storage" \
+    --mount-client "$mount_client" \
+    --mount-server "$mount_server" \
+    --browser-port "$browser_port" \
+    --rdp-port "$rdp_port" \
+    --bind-address "$bind_address" \
+    --start-client "$start_client" \
+    --agent "$agent" \
+    --model "$model" \
+    --som-origin "$som_origin" \
+    --a11y-backend "$a11y_backend" \
+    --gpu-enabled "$gpu_enabled"

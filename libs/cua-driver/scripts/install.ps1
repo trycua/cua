@@ -1,5 +1,5 @@
-# cua-driver-rs installer (Windows) — download the latest cua-driver-rs
-# release zip from GitHub Releases and wire it up via a chain of
+# Cua Driver installer (Windows) — download the latest release zip
+# from GitHub Releases and wire it up via a chain of
 # directory junctions, so future upgrades / rollbacks retarget a
 # junction instead of overwriting files. Sudo-free, no Developer Mode
 # required, no admin elevation.
@@ -90,10 +90,13 @@
 #   -NoConnect  do not connect Claude Code, Codex and Cursor to Cua Driver.
 #               Same as $env:CUA_DRIVER_NO_CONNECT=1 (use the env var with
 #               `irm | iex`, which cannot take switches).
+#   -NoSkills   do not refresh an agent skill pack that is already installed.
+#               Same as $env:CUA_DRIVER_NO_SKILLS=1.
 #   -NoTest     do not run `cua-driver test` at the end. Same as
 #               $env:CUA_DRIVER_NO_TEST=1.
 #
-# After installing, this script runs `cua-driver connect` and then
+# After installing, this script runs `cua-driver skills update` when the agent
+# skill pack is already installed, then `cua-driver connect` and
 # `cua-driver test`. Each is skipped when the installed binary does not have
 # it yet, and a failing step never fails the install. There is no permission
 # step on Windows.
@@ -120,9 +123,11 @@ param(
     [switch]$NoPathUpdate,
     [switch]$RequireSignature,
     [switch]$NoConnect,
+    [switch]$NoSkills,
     [switch]$NoTest
 )
 if ($env:CUA_DRIVER_NO_CONNECT -eq '1') { $NoConnect = $true }
+if ($env:CUA_DRIVER_NO_SKILLS -eq '1') { $NoSkills = $true }
 if ($env:CUA_DRIVER_NO_TEST -eq '1') { $NoTest = $true }
 # `-NoAutoStart` is the explicit opt-out and takes precedence over
 # the default-true `-AutoStart`.
@@ -163,7 +168,6 @@ $ReleaseDownloadBase = if ($env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL) {
 $TagPrefix  = "cua-driver-rs-v"
 $NightlyTagPrefix = "nightly-cua-driver-rs-v"
 $BinaryName = "cua-driver.exe"
-$ThemeBinaryName = "cua-cursor-theme.exe"
 
 # Baked-version constant — advanced by the Cua Driver CD workflow only after
 # the matching GitHub release and all staged assets are public. The sentinel
@@ -176,7 +180,7 @@ $ThemeBinaryName = "cua-cursor-theme.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-$Script:CuaDriverRsBakedVersion = "0.69.0" # published-installer-version
+$Script:CuaDriverRsBakedVersion = "0.91.1" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a release published without valid
@@ -187,7 +191,6 @@ $Script:CuaDriverRsBakedVersion = "0.69.0" # published-installer-version
 # ~~~ WITHDRAWN_VERSIONS: mirrors the release-state list — do not edit alone ~~~
 $Script:CuaDriverRsWithdrawnVersions = @('0.28.3') # withdrawn-installer-versions
 # ~~~ END_WITHDRAWN_VERSIONS ~~~
-$CursorThemeRequiredFrom = [version]"0.12.7"
 
 # Release integrity. Stable releases from $ChecksumsRequiredFrom on publish a
 # checksum file: SHA256SUMS, or (0.31.0, from the older release workflow)
@@ -315,7 +318,7 @@ function Get-TargetTriple {
         "Arm64" { return "aarch64-pc-windows-msvc" }
         default {
             Write-ErrorStep "unsupported Windows architecture: $arch"
-            Write-ErrorStep "  cua-driver-rs ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
+            Write-ErrorStep "  Cua Driver ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
             Write-ErrorStep "  Please file an issue at https://github.com/trycua/cua/issues with the output of"
             Write-ErrorStep "  'echo `$env:PROCESSOR_ARCHITECTURE'."
             exit 1
@@ -678,9 +681,11 @@ function Get-JunctionTarget([string]$linkPath) {
     }
 }
 
-# Ensure a junction at $linkPath points at $targetPath. Refuses to clobber
-# an existing non-junction directory at $linkPath — the user may have
-# legitimate files there and we don't want to surprise them.
+# Ensure a junction at $linkPath points at $targetPath. An empty directory
+# there (for example one made by hand before setting
+# CUA_DRIVER_RS_INSTALL_DIR) is replaced. Refuses to clobber anything else
+# at $linkPath — the user may have legitimate files there and we don't want
+# to surprise them.
 #
 # Retarget is in-place and atomic: DeviceIoControl(FSCTL_SET_REPARSE_POINT)
 # on an existing reparse point overwrites the reparse-data buffer in a
@@ -689,7 +694,21 @@ function Get-JunctionTarget([string]$linkPath) {
 # reparse points (CreateSymbolicLink + MoveFileEx-replace-existing only
 # works for files, not directories). For the initial-create case the path
 # is the same: Directory.CreateDirectory followed by SET_REPARSE_POINT.
+function Test-IsEmptyDirectory([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { return $false }
+    try {
+        $entries = [System.IO.Directory]::EnumerateFileSystemEntries($path).GetEnumerator()
+        try { return -not $entries.MoveNext() } finally { $entries.Dispose() }
+    } catch {
+        return $false
+    }
+}
+
 function Ensure-Junction([string]$linkPath, [string]$targetPath) {
+    # PowerShell's location and .NET's working directory can differ, so make
+    # both absolute before the Test-Path checks and the .NET calls below.
+    $linkPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($linkPath)
+    $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($targetPath)
     if (Test-Path -LiteralPath $linkPath) {
         if (Test-IsJunction $linkPath) {
             $existingTarget = Get-JunctionTarget $linkPath
@@ -701,8 +720,15 @@ function Ensure-Junction([string]$linkPath, [string]$targetPath) {
             # Remove-Item first — that would open a window where PATH
             # consumers see the junction as missing.
         }
+        elseif (Test-IsEmptyDirectory $linkPath) {
+            # Only an empty directory: Delete($path, $false) refuses one
+            # that gained an entry since the check.
+            [System.IO.Directory]::Delete($linkPath, $false)
+            Write-Step "replaced empty directory $linkPath with a junction"
+        }
         else {
-            Write-ErrorStep "found existing non-junction directory at $linkPath; refusing to replace"
+            $kind = if (Test-Path -LiteralPath $linkPath -PathType Container) { "a directory that is not empty" } else { "a file" }
+            Write-ErrorStep "cannot create the junction ${linkPath}: $kind is already there; refusing to replace it"
             Write-ErrorStep "  Move or remove $linkPath manually, then re-run the installer."
             Write-ErrorStep "  (The installer needs to put a directory junction there so future"
             Write-ErrorStep "   upgrades retarget the junction instead of overwriting your files.)"
@@ -907,7 +933,7 @@ function Acquire-InstallLock {
         }
         catch [System.IO.IOException] {
             if (-not $announced) {
-                Write-Step "another cua-driver-rs install is already in progress (lock at $($Script:LockFilePath)); waiting..."
+                Write-Step "another Cua Driver install is already in progress (lock at $($Script:LockFilePath)); waiting..."
                 $announced = $true
             }
             Start-Sleep -Seconds $Script:LockPollIntervalSeconds
@@ -1268,6 +1294,20 @@ function Resolve-Version {
     return $v
 }
 
+# The stable pin can trail the newest release, or be rolled back on purpose, so
+# an unpinned install may replace a newer driver. Allow it, but say so.
+function Write-DowngradeNotice([string]$installedBinary, [string]$version) {
+    if ($Script:CuaDriverRsSelectedChannel -ne 'stable' -or
+        $Script:CuaDriverRsVersionSource -notin @('baked', 'api') -or
+        -not (Test-Path -LiteralPath $installedBinary)) { return }
+    try { $reported = (& $installedBinary --version 2>$null | Out-String).Trim() } catch { return }
+    if ($reported -notmatch '^cua-driver (\d+\.\d+\.\d+)$') { return }
+    $installed = $Matches[1]
+    if ([version]$installed -le [version]$version -or (Test-WithdrawnVersion $installed)) { return }
+    Write-WarningStep "replacing cua-driver $installed with $version, the current stable release, which is older"
+    Write-WarningStep "  to go back to ${installed}: `$env:CUA_DRIVER_RS_VERSION='$installed'; irm https://cua.ai/driver/install.ps1 | iex"
+}
+
 # ---------- Download + extract --------------------------------------------
 
 function Get-HttpStatusCode($exception) {
@@ -1293,14 +1333,21 @@ function Test-TransientDownloadFailure($statusCode) {
     # A missing status means the request failed below HTTP (DNS, connect,
     # timeout, TLS, etc.). Retry those plus standard transient HTTP statuses.
     if ($null -eq $statusCode) { return $true }
-    return ($statusCode -eq 408 -or $statusCode -eq 429 -or $statusCode -ge 500)
+    # Definite client errors (400, 401, 403, 410, ...) are final. Everything
+    # else is retried: 408, 425, 429, 5xx and non-standard codes (618 seen).
+    if ($statusCode -ge 400 -and $statusCode -lt 500) {
+        return ($statusCode -eq 408 -or $statusCode -eq 425 -or $statusCode -eq 429)
+    }
+    return $true
 }
 
-function Get-ReleaseZip([string]$version, [string]$archLabel, [string]$destDir) {
+function Get-ReleaseZip([string]$version, [string]$archLabel, [string]$destDir, [string]$zipName = "") {
     # Returns a structured result so a confirmed missing asset (HTTP 404) is
     # never confused with a transient network, server, or authentication
-    # failure. Only the former may activate baked-version fallback.
-    $zipName = "cua-driver-rs-$version-$archLabel.zip"
+    # failure. Only the former may activate fallback.
+    if ([string]::IsNullOrWhiteSpace($zipName)) {
+        $zipName = "cua-driver-rs-$version-$archLabel.zip"
+    }
     $url     = "$ReleaseDownloadBase/$Script:CuaDriverRsReleaseTag/$zipName"
     $zipPath = Join-Path $destDir $zipName
     $maxAttempts = $Script:ReleaseRetryDelays.Count + 1
@@ -1491,13 +1538,26 @@ function Assert-StagedAuthenticode([string]$stageDir, [string]$version) {
     Write-Step "verified the Authenticode signatures of the staged executables"
 }
 
+function Get-PreferredReleaseZip([string]$version, [string]$archLabel, [string]$destDir) {
+    # Prefer the slim CLI zip (omits SDK DLL/Node addon/ABI header). Fall back
+    # to the legacy zip ONLY on confirmed HTTP 404 (historical releases).
+    $cliZip = "cua-driver-rs-$version-$archLabel-cli.zip"
+    $download = Get-ReleaseZip $version $archLabel $destDir $cliZip
+    if (-not $download.Missing -or $download.ErrorMessage) {
+        return $download
+    }
+    $legacyZip = "cua-driver-rs-$version-$archLabel.zip"
+    Write-Step "slim archive unavailable (HTTP 404); falling back to $legacyZip"
+    return Get-ReleaseZip $version $archLabel $destDir $legacyZip
+}
+
 function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir) {
     # Returns @{ StageDir; Version }. Version can differ from the requested one
     # when a baked version had no downloadable asset and the API named a
     # different published release — so callers must re-read it rather than
     # assuming the version they passed in is what landed on disk.
     $resolvedVersion = $version
-    $download = Get-ReleaseZip $resolvedVersion $archLabel $destDir
+    $download = Get-PreferredReleaseZip $resolvedVersion $archLabel $destDir
     $missingDetail = $null
 
     if ($download.ErrorMessage) {
@@ -1528,7 +1588,7 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
             Write-WarningStep "temporary fallback: baked release $TagPrefix$resolvedVersion is missing its $archLabel asset (HTTP 404); installing latest published release $TagPrefix$apiVersion instead"
             $resolvedVersion = $apiVersion
             $Script:CuaDriverRsReleaseTag = "$TagPrefix$resolvedVersion"
-            $download = Get-ReleaseZip $resolvedVersion $archLabel $destDir
+            $download = Get-PreferredReleaseZip $resolvedVersion $archLabel $destDir
             if ($download.ErrorMessage) {
                 if (Test-TransientDownloadFailure $download.StatusCode) {
                     Write-ErrorStep "fallback download failed after $($download.Attempts) attempts for $TagPrefix$resolvedVersion ($archLabel): $($download.ErrorMessage)"
@@ -1565,9 +1625,10 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
     }
     Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
 
-    # Directory zip from the CD workflow expands to
-    # cua-driver-rs-<v>-<arch>\cua-driver.exe (+ LICENSE, THIRD_PARTY_NOTICES.md).
-    $stage = "cua-driver-rs-$version-$archLabel"
+    # Directory zip from the CD workflow expands to either
+    # cua-driver-rs-<v>-<arch>-cli\ (slim CLI zip) or
+    # cua-driver-rs-<v>-<arch>\ (legacy zip).
+    $stage = [System.IO.Path]::GetFileNameWithoutExtension($zipName)
     $stageDir = Join-Path $extractDir $stage
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $BinaryName))) {
         Write-ErrorStep "expected $BinaryName inside $zipName but didn't find it"
@@ -1580,7 +1641,7 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
 
 # ---------- Main -----------------------------------------------------------
 
-Write-Step "cua-driver-rs installer (Windows)"
+Write-Step "Cua Driver installer (Windows)"
 Write-Step "  install dir : $VisibleBinDir"
 Write-Step "  package home: $HomeDir"
 
@@ -1739,15 +1800,6 @@ if (-not $skipDownload) {
         else {
             New-Item -ItemType Directory -Force -Path $versionedDir | Out-Null
             Copy-Item -LiteralPath (Join-Path $stageDir $BinaryName) -Destination (Join-Path $versionedDir $BinaryName) -Force
-            $themeStage = Join-Path $stageDir $ThemeBinaryName
-            if (-not (Test-Path -LiteralPath $themeStage)) {
-                if ([version]$version -ge $CursorThemeRequiredFrom) {
-                    throw "release archive is missing required $ThemeBinaryName"
-                }
-                Write-WarningStep "release $version predates $ThemeBinaryName; installing without custom cursor themes"
-            } else {
-                Copy-Item -LiteralPath $themeStage -Destination (Join-Path $versionedDir $ThemeBinaryName) -Force
-            }
             Write-Step "installed $versionedDir\$BinaryName (version $version, target $target)"
             # Optional sibling: the reserved uiAccess worker
             # (cua-driver-uia.exe). It started shipping with
@@ -1765,6 +1817,8 @@ if (-not $skipDownload) {
         Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+
+Write-DowngradeNotice (Join-Path $VisibleBinDir $BinaryName) $version
 
 # Persist the bounded installer channel before the new junction target becomes
 # visible. If a user command wins the lifecycle lock before the detached hook,
@@ -1934,6 +1988,17 @@ function Add-UserPathEntry([string]$dir) {
     }
 }
 
+# The cua-driver that a shell finds before the one in $dir, such as a Python
+# package's copy in an active conda environment. Call before editing PATH: the
+# installer appends to the User PATH, so whatever resolves now still wins later.
+function Get-ShadowingDriver([string]$dir) {
+    $first = Get-Command cua-driver -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $first) { return $null }
+    if ((Split-Path -Parent $first.Source).TrimEnd('\') -ieq $dir.TrimEnd('\')) { return $null }
+    return $first.Source
+}
+
 function Write-ManualPathInstructions([string]$dir) {
     Write-Host "$dir is not on your user PATH yet." -ForegroundColor Yellow
     Write-Host "Add it for future shells with:" -ForegroundColor Yellow
@@ -1947,12 +2012,15 @@ function Write-ManualPathInstructions([string]$dir) {
 }
 
 Write-Host ""
-Write-Host "cua-driver-rs $version installed."
+Write-Host "Cua Driver $version installed."
 Write-Host ""
+$shadowingDriver = Get-ShadowingDriver $VisibleBinDir
 $onPath = Test-OnUserPath $VisibleBinDir
 if ($onPath) {
-    Write-Host "$VisibleBinDir is on your user PATH -- cua-driver should resolve in any new shell."
-    Write-Host ""
+    if (-not $shadowingDriver) {
+        Write-Host "$VisibleBinDir is on your user PATH -- cua-driver should resolve in any new shell."
+        Write-Host ""
+    }
 }
 elseif ($NoPathUpdate) {
     Write-Host "Skipping PATH update (-NoPathUpdate set)." -ForegroundColor Yellow
@@ -1970,6 +2038,12 @@ else {
         Write-WarningStep "could not auto-update User PATH: $($_.Exception.Message)"
         Write-ManualPathInstructions $VisibleBinDir
     }
+}
+if ($shadowingDriver) {
+    Write-WarningStep "another cua-driver comes first on your PATH: $shadowingDriver"
+    Write-WarningStep "  'cua-driver' still runs that copy, which this install did not change. Update or remove it"
+    Write-WarningStep "  (a Python package: python -m pip uninstall cua-driver), or run $(Join-Path $VisibleBinDir $BinaryName)"
+    Write-Host ""
 }
 
 # Kill any cua-driver / cua-driver-uia process still running off the
@@ -2063,7 +2137,25 @@ function Test-CuaDriverCommand {
     try {
         $helpText = (& $Binary --help 2>&1 | Out-String)
     } catch { return $false }
-    return [bool]($helpText -match "(?m)^Subcommands:.*(: |, )$([regex]::Escape($Name))(,|\s*$)")
+    # From 0.88, `--help` lists one command per line; before, on one line.
+    $command = [regex]::Escape($Name)
+    return [bool]($helpText -match "(?m)^Subcommands:.*(: |, )$command(,|\s*$)|^  $command\s")
+}
+
+# Keep an installed agent skill pack on the release just installed. Runs before
+# `connect`, which may install the pack for the agents it connects: that is not
+# a pack this user had. Offline, the installed pack stays as it is.
+if (-not $NoSkills -and (Test-Path -LiteralPath (Join-Path $HomeDir 'skills\cua-driver') -PathType Container)) {
+    Write-Host "Refreshing the installed agent skill pack..."
+    $skillsRc = 1
+    try {
+        & $installedBinary skills update
+        $skillsRc = $LASTEXITCODE
+    } catch { }
+    if ($skillsRc -ne 0) {
+        Write-Host "Warning: the agent skill pack was not refreshed. Run it again later: $installedBinary skills update" -ForegroundColor Yellow
+    }
+    Write-Host ""
 }
 
 $ConnectedAgent = ''

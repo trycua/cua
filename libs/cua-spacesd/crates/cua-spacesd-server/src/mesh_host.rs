@@ -686,6 +686,8 @@ fn mint(ctx: &Ctx, grant: &Grant) -> String {
         space_role: None,
         dev: None,
         dcls: None,
+        client: None,
+        auth_time: None,
     })
 }
 

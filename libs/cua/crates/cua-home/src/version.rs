@@ -177,6 +177,9 @@ mod tests {
         assert!(is_newer("0.7.1", "0.7.0"));
         assert!(is_newer("0.10.0", "0.9.9"));
         assert!(is_newer("1.0.0", "0.99.99"));
+        assert!(is_newer("1.0.0-preview.1", "0.31.28"));
+        assert!(!is_newer("0.31.28", "1.0.0-preview.1"));
+        assert!(is_newer("1.0.0", "1.0.0-preview.1"));
         assert!(!is_newer("0.7.0", "0.7.0"));
         assert!(!is_newer("0.6.0", "0.7.0"));
         assert!(is_newer("0.7.0", "0.7.0-rc.1"));
@@ -213,6 +216,10 @@ mod tests {
         // Newer installed (the UL2 case: CLI 0.7.99, app bundling 0.6.0): keep.
         assert!(!bundled_replaces(Some("cua 0.7.99"), "cua 0.6.0"));
         assert!(!bundled_replaces(Some("cua 0.7.0"), "cua 0.6.0"));
+        assert!(!bundled_replaces(
+            Some("cua 1.0.0-preview.1"),
+            "cua 0.31.28"
+        ));
         // Same version: keep (a different build of it too).
         assert!(!bundled_replaces(Some("cua 0.7.0"), "cua 0.7.0"));
         assert!(!bundled_replaces(

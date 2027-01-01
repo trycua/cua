@@ -11,7 +11,7 @@
 //                lost succeeds (it makes another session), and a prompt for
 //                an id it does not know is answered with stopReason "refusal"
 //
-// Steps: {say}, {tool: {id,title,kind,input,permission,effect,fail}},
+// Steps: {untilCancel}, {say, parent}, {tool: {id,title,kind,input,permission,effect,fail}},
 //        {crash, once}, {killRunner, once}, {hold}, {pause}, {startsOnly}
 import * as acp from "@agentclientprotocol/sdk";
 import fs from "node:fs";
@@ -46,10 +46,11 @@ log({ ev: "start", epochEnv: process.env.CUA_SESSION_EPOCH ?? null, secret: proc
 // Notifications are fire-and-forget: let the runner read them before it dies.
 const settle = () => new Promise((r) => setTimeout(r, 300));
 
+let cancelled = null; // ends the step that waits for session/cancel
 async function runSteps(steps, sid, cx) {
   const note = (update) => cx.notify("session/update", { sessionId: sid, update });
   for (const st of steps) {
-    if (st.say) await note({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: st.say } });
+    if (st.say) await note({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: st.say }, ...(st.parent ? { _meta: { claudeCode: { parentToolUseId: st.parent } } } : {}) });
     if (st.pause) await new Promise((r) => setTimeout(r, st.pause));
     if (st.crash && (!st.once || once(st.once))) process.exit(st.code ?? 1);
     if (st.killRunner && (!st.once || once(st.once))) {
@@ -57,6 +58,7 @@ async function runSteps(steps, sid, cx) {
       process.kill(process.ppid, "SIGKILL");
       await new Promise((r) => setTimeout(r, 5000));
     }
+    if (st.untilCancel) await new Promise((r) => (cancelled = r));
     if (st.hold) await new Promise(() => {});
     if (st.tool) {
       const t = st.tool;
@@ -169,18 +171,20 @@ agent
     log({ ev: "set_mode", modeId: ctx.params.modeId });
     return {};
   })
-  .onRequest("session/load", (ctx) => {
+  .onRequest("session/load", async (ctx) => {
     if (!sessions()[ctx.params.sessionId]) throw new Error("unknown session");
     log({ ev: "session_load", id: ctx.params.sessionId });
+    for (const update of script.replay ?? []) await ctx.client.notify("session/update", { sessionId: ctx.params.sessionId, update });
     return {};
   })
-  .onRequest("session/resume", (ctx) => {
+  .onRequest("session/resume", async (ctx) => {
     if (!sessions()[ctx.params.sessionId] && script.forgets) {
       log({ ev: "session_resume_forgot", id: ctx.params.sessionId });
       return {};
     }
     if (!sessions()[ctx.params.sessionId]) throw new Error("unknown session");
     log({ ev: "session_resume", id: ctx.params.sessionId });
+    for (const update of script.replay ?? []) await ctx.client.notify("session/update", { sessionId: ctx.params.sessionId, update });
     return {};
   })
   .onRequest("session/prompt", async (ctx) => {
@@ -197,5 +201,8 @@ agent
     await runSteps(entry?.steps ?? [], ctx.params.sessionId, ctx.client);
     return { stopReason: "end_turn" };
   })
-  .onNotification("session/cancel", () => {})
+  .onNotification("session/cancel", () => {
+    log({ ev: "cancel" });
+    cancelled?.();
+  })
   .connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));

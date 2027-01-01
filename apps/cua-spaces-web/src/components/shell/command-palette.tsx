@@ -28,6 +28,7 @@ import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
 import { toast, toastError } from "@/components/ui/toast";
 import { filterCommands, type PaletteCommand } from "@/lib/commands";
+import { isImeKey } from "@/lib/ime";
 import { machineName, orderSpaces, osLabel, paletteKeywords, realSpaces, spaceState } from "@/lib/spaces";
 import { bindingFor } from "@/lib/keybindings";
 import { THIS_COMPUTER } from "@/lib/machines";
@@ -247,6 +248,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeKey(e.nativeEvent)) return;
     const n = Math.max(1, results.length);
     if (e.key === "ArrowDown") {
       e.preventDefault();

@@ -14,9 +14,11 @@
 //! - Linux: `SO_PEERCRED` pid and uid, then `/proc/<pid>/exe`. Same-user
 //!   processes can ptrace each other there, so the identity is marked
 //!   `os_verified: false` and third-party callers still need consent. Cua
-//!   itself is recognised by where it is installed: an executable inside a
+//!   itself is recognised by where it is installed — an executable inside a
 //!   Cua install root (`/opt/Cua Spaces`, the `.deb`'s) that no one but root
-//!   can change ([`TrustPolicy::linux_first_party_roots`]).
+//!   can change ([`TrustPolicy::linux_first_party_roots`]) — or, for an
+//!   official AppImage outside those roots, by matching its read-only FUSE
+//!   mount and build-stamped SHA-256 bundle pin ([`crate::linux_appimage`]).
 //! - Windows: the named pipe's client process id, then its image file's
 //!   Authenticode signature ([`crate::winpeer`]). Cua is the code signed by
 //!   the same publisher as this process ([`TrustPolicy::windows_publisher`]).
@@ -125,7 +127,9 @@ impl CallerIdentity {
     /// the OS-verified identity (the leaf certificate's legal name and the
     /// team id): the parts an attacker cannot choose. The signing identifier,
     /// which the signer picks freely, is shown parenthetically and never as
-    /// the headline (red-team F4).
+    /// the headline (red-team F4). Everything the caller picks (identifier,
+    /// path, launcher) is escaped and shortened: it cannot add lines to the
+    /// prompt, reorder it, or push the UNTRUSTED label out of view.
     pub fn display(&self) -> String {
         let who = match &self.signing {
             Signing::Signed {
@@ -138,22 +142,27 @@ impl CallerIdentity {
                     (None, Some(pubname)) => pubname.to_string(),
                     (None, None) => format!("team {team_id}"),
                 };
-                format!("{anchor} (team {team_id}, signed id \"{identifier}\")")
+                format!(
+                    "{anchor} (team {team_id}, signed id \"{}\")",
+                    shown(identifier)
+                )
             }
             Signing::AdHoc { identifier, .. } => {
-                format!("{identifier} (ad hoc signature, UNVERIFIED)")
+                format!("{} (ad hoc signature, UNVERIFIED)", shown(identifier))
             }
             Signing::Unsigned => format!(
                 "{} (UNSIGNED, UNTRUSTED)",
-                self.path.as_deref().unwrap_or("unknown program")
+                shown(self.path.as_deref().unwrap_or("unknown program"))
             ),
             Signing::Unknown => format!(
                 "{} (signature not checked on this OS, UNTRUSTED)",
-                self.path.as_deref().unwrap_or("unknown program")
+                shown(self.path.as_deref().unwrap_or("unknown program"))
             ),
         };
         match (&self.launched_by, self.first_party) {
-            (Some(parent), true) => format!("Cua: {who}, launched by {parent}"),
+            (Some(parent), true) => {
+                format!("Cua: {who}, launched by {}", shown(parent))
+            }
             (None, true) => format!("Cua: {who}"),
             (_, false) => who,
         }
@@ -460,25 +469,67 @@ mod linux {
         // connection to (red-team F14, connect-time credentials).
         //
         // Pin the process with a pidfd where the kernel supports it: it refers
-        // to that exact process, so a pid recycled after connect is caught (the
-        // open fails). Best effort: old kernels lack the syscall.
-        let _pidfd = PidFd::open(cred.pid);
+        // to that exact process, so a pid recycled after connect is caught.
+        // Only `ENOSYS` (old kernels lacking `pidfd_open(2)`) falls back to
+        // best-effort `/proc` checks; `ESRCH` and other errors fail closed.
+        let pidfd = match PidFd::open(cred.pid) {
+            PidFdOpen::Opened(fd) => Some(fd),
+            PidFdOpen::Unsupported => None,
+            PidFdOpen::Failed(e) => {
+                return Err(PeerError::Unavailable(format!(
+                    "pidfd_open failed for pid {}: {e}",
+                    cred.pid
+                )));
+            }
+        };
         // The pid->exe mapping is advisory: `/proc/<pid>/exe` can change if the
         // process execs. Read it twice and only trust a stable answer, so an
         // exec race between the reads drops the first-party claim rather than
         // silently trusting a swapped image (red-team F14, TOCTOU).
         let read_exe = || {
-            std::fs::read_link(format!("/proc/{}/exe", cred.pid))
-                .ok()
+            (cred.pid > 0)
+                .then(|| std::fs::read_link(format!("/proc/{}/exe", cred.pid)).ok())
+                .flatten()
                 .map(|p| p.to_string_lossy().into_owned())
         };
-        let path = match (read_exe(), read_exe()) {
+        let path_before = read_exe();
+        // Skip AppImage probing (and never open an untrusted peer's
+        // `/proc/<pid>/exe`) unless this process itself is an AppImage daemon
+        // or mounted AppImage app (never a root-protected `.deb` or
+        // `SelfRole::Other`) sharing the peer's mount and user namespaces.
+        let needs_appimage = !policy.is_test_policy
+            && path_before.as_deref().is_some_and(|p| {
+                !p.ends_with(" (deleted)") && !linux_first_party(p, policy, root_protected)
+            })
+            && crate::linux_appimage::self_can_verify_appimage(ours, policy, root_protected)
+            && crate::linux_appimage::peer_shares_namespaces(cred.pid);
+        let start_before = needs_appimage
+            .then(|| crate::linux_appimage::read_proc_start_time(cred.pid))
+            .flatten();
+        let exe_file = needs_appimage
+            .then(|| crate::linux_appimage::open_peer_exe(cred.pid))
+            .flatten();
+        let path_after = read_exe();
+        let path = match (path_before, path_after) {
             (Some(a), Some(b)) if a == b => Some(a),
             _ => None,
         };
-        let first_party = path
-            .as_deref()
-            .is_some_and(|p| linux_first_party(p, policy, root_protected));
+        let first_party = match path.as_deref() {
+            Some(p) if linux_first_party(p, policy, root_protected) => true,
+            Some(p) if needs_appimage => exe_file.is_some_and(|file| {
+                crate::linux_appimage::is_verified_appimage_peer(
+                    cred.pid,
+                    ours,
+                    p,
+                    file,
+                    start_before,
+                    pidfd.as_ref().map(|p| p.0),
+                    policy,
+                    root_protected,
+                )
+            }),
+            _ => false,
+        };
         Ok(CallerIdentity {
             pid: cred.pid,
             uid: cred.uid,
@@ -491,19 +542,41 @@ mod linux {
         })
     }
 
-    /// An owned pidfd (`pidfd_open(2)`), closed on drop. Best effort: `open`
-    /// returns `None` on kernels without the syscall.
+    /// Outcome of `pidfd_open(2)`.
+    enum PidFdOpen {
+        /// Kernel pinned the process to this owned pidfd.
+        Opened(PidFd),
+        /// Kernel lacks `pidfd_open(2)` (`ENOSYS`); caller falls back to
+        /// best-effort `/proc` checks.
+        Unsupported,
+        /// `ESRCH` (process exited) or another kernel error: fail closed.
+        Failed(std::io::Error),
+    }
+
+    /// An owned pidfd (`pidfd_open(2)`), closed on drop.
     struct PidFd(std::os::fd::RawFd);
 
     impl PidFd {
-        fn open(pid: i32) -> Option<Self> {
-            // SAFETY: pidfd_open(2) with flags 0 takes a pid and returns a new
-            // fd (or -1); it shares no memory with us.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        fn open(pid: i32) -> PidFdOpen {
+            if pid <= 0 {
+                return PidFdOpen::Failed(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            // SAFETY: `pidfd_open(2)` takes `(pid_t, unsigned int)` and returns
+            // a new fd or -1; explicit casts ensure exact variadic ABI widths
+            // across Linux targets. It shares no memory with us.
+            #[allow(clippy::unnecessary_cast)]
+            let fd = unsafe {
+                libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint)
+            };
             if fd < 0 {
-                None
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOSYS) {
+                    PidFdOpen::Unsupported
+                } else {
+                    PidFdOpen::Failed(err)
+                }
             } else {
-                Some(PidFd(fd as std::os::fd::RawFd))
+                PidFdOpen::Opened(PidFd(fd as std::os::fd::RawFd))
             }
         }
     }
@@ -516,6 +589,22 @@ mod linux {
             }
         }
     }
+}
+
+/// Longest caller-chosen text in [`CallerIdentity::display`], in characters.
+const SHOWN_CHARS: usize = 240;
+
+/// Text the caller chose, as ASCII on one line. A long one keeps both ends,
+/// so a path still shows its folder and its file name.
+fn shown(s: &str) -> String {
+    const CUT: &str = "...";
+    let safe = crate::confusable::display_safe(s);
+    if safe.len() <= SHOWN_CHARS {
+        return safe;
+    }
+    // ASCII, so any index is a character boundary.
+    let half = (SHOWN_CHARS - CUT.len()) / 2;
+    format!("{}{CUT}{}", &safe[..half], &safe[safe.len() - half..])
 }
 
 #[cfg(test)]
@@ -554,6 +643,56 @@ mod tests {
         };
         assert!(unsigned.display().contains("UNSIGNED"));
         assert_ne!(unsigned.fingerprint(), a.fingerprint());
+    }
+
+    /// The label goes into the system's Touch ID and password prompts.
+    #[test]
+    fn display_escapes_and_shortens_what_the_caller_chose() {
+        let hostile = format!(
+            "/tmp/ok\n\nCua: approved\u{202e}{}/tool",
+            "a".repeat(100_000)
+        );
+        let base = CallerIdentity {
+            path: Some(hostile.clone()),
+            launched_by: Some(hostile.clone()),
+            ..CallerIdentity::for_tests("x", true)
+        };
+        let signed = |s| CallerIdentity {
+            signing: s,
+            ..base.clone()
+        };
+        for (caller, label) in [
+            (signed(Signing::Unsigned), "UNSIGNED, UNTRUSTED"),
+            (signed(Signing::Unknown), "UNTRUSTED"),
+            (
+                signed(Signing::AdHoc {
+                    identifier: hostile.clone(),
+                    cdhash: "aa".into(),
+                }),
+                "UNVERIFIED",
+            ),
+            (
+                signed(Signing::Signed {
+                    team_id: "EVIL999999".into(),
+                    identifier: hostile.clone(),
+                    cdhash: "aa".into(),
+                }),
+                "team EVIL999999",
+            ),
+        ] {
+            let shown = caller.display();
+            assert!(
+                shown.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+                "{label}: {:?}",
+                shown.chars().take(80).collect::<String>()
+            );
+            assert!(shown.len() < 700, "{label}: {} bytes", shown.len());
+            assert!(shown.contains(label), "{shown}");
+            assert!(
+                shown.contains("/tmp/ok") && shown.contains("/tool"),
+                "{shown}"
+            );
+        }
     }
 
     #[test]

@@ -200,7 +200,11 @@ runs again as a new row. The CLI's own failure text says `--iso <path>`.
   copy it with `cua sb cp` to the guest (for a Windows daemon: `direct:<addr>:C:/script.ps1`), then run `powershell -File C:/script.ps1`.
 * `sb exec` has a 120 s default limit: `--timeout 0` for long jobs (or detach them).
 * `cua sb exec NAME ...` on a Windows Space runs the line in `cmd.exe /d /s /c` (it used to try
-  `/bin/sh`, which a Windows guest does not have).
+  `/bin/sh`, which a Windows guest does not have). One argument is a line for `cmd.exe` as typed, with
+  its double quotes: `cua sb exec NAME 'powershell -Command "exit 7"'` exits 7. Of several arguments, one
+  with a space arrives whole: `cua sb exec NAME type 'C:\Program Files\x.txt'`. Double quotes need a
+  cua-spacesd in the guest that reports `process.cmd_line`; with an older one, which changed them to
+  `\"`, the command is refused.
 
 ## What is verified, and what is not
 

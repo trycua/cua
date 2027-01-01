@@ -46,6 +46,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc = "0.2"
+memchr = "2"
 mime_guess = "2"
 # Not used directly: turns on OpenSSL `vendored` for tokio-tungstenite
 # (see the workspace entry), so the Linux driver has no libssl.so dependency.
@@ -55,7 +56,9 @@ percent-encoding = "2"
 prost.workspace = true
 rand.workspace = true
 # mesh_host: is the relay coordinating a mesh (`/v1/info`)?
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# process::services: http(s) health checks, which also trust the system's
+# certificates (a guest's private CA).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
 serde.workspace = true
 # `join` account mode: relay assertion verification (relay_account).
 cua-relay = { path = "../cua-relay", default-features = false }
@@ -74,13 +77,20 @@ tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
-# ConPTY for PTY processes (portable-pty is MIT; its errors are anyhow).
-anyhow = "1"
-portable-pty = "0.9"
 # The Cua Volume drive: GetLogicalDrives, GetDriveTypeW, WNetGetConnectionW.
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet"] }
+# PTY processes (ConPTY): CreatePseudoConsole, CreateProcessW.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 # SHA-256 with the CPU's SHA instructions on arm64 (Apple silicon, Graviton):
 # every transferred byte is hashed, and the portable code is about 5x slower.

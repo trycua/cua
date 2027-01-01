@@ -139,32 +139,46 @@ impl HostPolicy {
         claims: &AssertionClaims,
         relay_owner: Option<&str>,
     ) -> Result<Access, String> {
+        self.access_of(
+            &claims.acct,
+            &claims.sub,
+            claims.email.as_deref(),
+            &claims.role,
+            relay_owner,
+        )
+    }
+
+    /// [`Self::authorize`] for the account `acct` (user id `sub`) to which
+    /// the relay gave `role`.
+    pub fn access_of(
+        &self,
+        acct: &str,
+        sub: &str,
+        email: Option<&str>,
+        role: &str,
+        relay_owner: Option<&str>,
+    ) -> Result<Access, String> {
         if !self.sharing {
             return Err("this computer stopped sharing".into());
         }
         let owner = self.owner.as_deref().or(relay_owner);
-        if owner.is_some_and(|o| o == claims.acct) {
+        if owner.is_some_and(|o| o == acct) {
             return Ok(Access::Full);
         }
-        let email = claims.email.as_deref().unwrap_or("");
+        let email = email.unwrap_or("");
         let listed = |list: &[String]| {
             list.iter().any(|a| {
-                a == &claims.acct
-                    || a == &claims.sub
-                    || (!email.is_empty() && a.eq_ignore_ascii_case(email))
+                a == acct || a == sub || (!email.is_empty() && a.eq_ignore_ascii_case(email))
             })
         };
         let trusted = self.trust_relay_allowlist && owner.is_some();
-        if listed(&self.viewers) || (trusted && claims.role == "viewer") {
+        if listed(&self.viewers) || (trusted && role == "viewer") {
             return Ok(Access::ViewOnly);
         }
-        if listed(&self.allow) || (trusted && claims.role == "shared") {
+        if listed(&self.allow) || (trusted && role == "shared") {
             return Ok(Access::Full);
         }
-        Err(format!(
-            "account {} is not allowed on this computer",
-            claims.acct
-        ))
+        Err(format!("account {acct} is not allowed on this computer"))
     }
 }
 
@@ -259,8 +273,8 @@ pub struct RelayAssertionAuth {
     /// The phones kill switch and the log of what phones did. `None`: this
     /// machine does not answer phones at all.
     phone: Option<Arc<crate::phone_control::PhoneControl>>,
-    /// The mobile experiment as last read, and when.
-    mobile: Mutex<(std::time::Instant, bool)>,
+    /// The mobile experiment as last read, and when. `None` until it is read.
+    mobile: Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 impl RelayAssertionAuth {
@@ -275,7 +289,7 @@ impl RelayAssertionAuth {
                 policy: HostPolicy::default(),
             }),
             phone: None,
-            mobile: Mutex::new((std::time::Instant::now(), false)),
+            mobile: Mutex::new(None),
         }
     }
 
@@ -283,29 +297,30 @@ impl RelayAssertionAuth {
     /// in `phone`. Still off until the `mobile` experiment is on.
     pub fn with_phone(mut self, phone: Arc<crate::phone_control::PhoneControl>) -> Self {
         self.phone = Some(phone);
-        // The first call reads the switch.
-        self.mobile = Mutex::new((
-            std::time::Instant::now() - std::time::Duration::from_secs(60),
-            false,
-        ));
         self
     }
 
     /// Whether the mobile experiment is on, read at most once a second.
     fn mobile_on(&self, policy: &HostPolicy) -> bool {
-        let mut m = self.mobile.lock().expect("mobile switch");
-        if m.0.elapsed() >= std::time::Duration::from_secs(1) {
-            let home = policy
-                .spaces_daemon
-                .as_ref()
-                .filter(|d| !d.cua_home.is_empty())
-                .map(|d| std::path::PathBuf::from(&d.cua_home));
-            *m = (
-                std::time::Instant::now(),
-                crate::phone_control::mobile_enabled(home.as_deref()),
-            );
+        self.mobile_on_at(policy, std::time::Instant::now())
+    }
+
+    /// [`Self::mobile_on`] at `now`.
+    fn mobile_on_at(&self, policy: &HostPolicy, now: std::time::Instant) -> bool {
+        let mut last = self.mobile.lock().expect("mobile switch");
+        if let Some((read, on)) = *last {
+            if now.saturating_duration_since(read) < std::time::Duration::from_secs(1) {
+                return on;
+            }
         }
-        m.1
+        let home = policy
+            .spaces_daemon
+            .as_ref()
+            .filter(|d| !d.cua_home.is_empty())
+            .map(|d| std::path::PathBuf::from(&d.cua_home));
+        let on = crate::phone_control::mobile_enabled(home.as_deref());
+        *last = Some((now, on));
+        on
     }
 
     /// What a verified assertion says about a phone: `Ok(None)` for a
@@ -372,6 +387,18 @@ impl ExternalAuthenticator for RelayAssertionAuth {
             return Err("this machine stopped sharing".into());
         }
         Ok(policy.shares.then_some(policy.shares_gateway).flatten())
+    }
+
+    fn link_still_allowed(&self, caller: &crate::auth::RelayCaller) -> Result<bool, String> {
+        let policy = self.policy()?;
+        let access = policy.access_of(
+            &caller.account,
+            &caller.user,
+            caller.email.as_deref(),
+            &caller.relay_role,
+            self.link.owner().as_deref(),
+        );
+        Ok(policy.share_desktop && access == Ok(Access::Full))
     }
 
     fn phone_refused(&self, caller: &crate::auth::RelayCaller, path: &str) {
@@ -452,7 +479,9 @@ impl ExternalAuthenticator for RelayAssertionAuth {
                     account: claims.acct.clone(),
                     email: claims.email.clone(),
                     name: claims.name.clone(),
+                    user: claims.sub.clone(),
                     role: if owner { "owner" } else { "shared" }.into(),
+                    relay_role: claims.role.clone(),
                     issued_at: claims.iat,
                     teams: claims.teams.clone(),
                     space: None,
@@ -506,7 +535,9 @@ fn thread_grant(
             account: claims.acct.clone(),
             email: claims.email.clone(),
             name: claims.name.clone(),
+            user: claims.sub.clone(),
             role: role.into(),
+            relay_role: claims.role.clone(),
             issued_at: claims.iat,
             teams: claims.teams.clone(),
             space: Some(space.to_owned()),
@@ -541,6 +572,8 @@ mod tests {
             space_role: None,
             dev: None,
             dcls: None,
+            client: None,
+            auth_time: None,
         }
     }
 
@@ -786,6 +819,38 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert(ASSERTION_HEADER, rig.key.sign(c).parse().unwrap());
         rig.auth.authenticate(&headers).unwrap()
+    }
+
+    /// The earliest instant the clock can represent. On Windows that is the
+    /// boot, so a driver started with the machine runs right after it.
+    fn clock_start() -> std::time::Instant {
+        let mut start = std::time::Instant::now();
+        let mut step = std::time::Duration::from_secs(1 << 63);
+        while !step.is_zero() {
+            while let Some(earlier) = start.checked_sub(step) {
+                start = earlier;
+            }
+            step /= 2;
+        }
+        start
+    }
+
+    /// The switch is read on the first call and then at most once a second,
+    /// also when the driver starts as the machine boots.
+    #[test]
+    fn the_mobile_switch_is_read_on_the_first_call_right_after_boot() {
+        if std::env::var_os("CUA_EXPERIMENTS").is_some() {
+            return; // the environment would decide, not the switch under test
+        }
+        let boot = clock_start();
+        let second = std::time::Duration::from_secs(1);
+        assert_eq!(boot.checked_sub(second), None);
+        let rig = phone_rig(true, true);
+        let policy = rig.auth.policy().unwrap();
+        assert!(rig.auth.mobile_on_at(&policy, boot));
+        std::fs::write(rig.home.path().join("experiments/mobile"), "off\n").unwrap();
+        assert!(rig.auth.mobile_on_at(&policy, boot + second / 2));
+        assert!(!rig.auth.mobile_on_at(&policy, boot + second));
     }
 
     /// Nothing about phones works until the owner turned the experiment on,

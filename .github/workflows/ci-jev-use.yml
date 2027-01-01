@@ -13,11 +13,8 @@ on:
       - "libs/cua-driver/tests/fixtures/build/linux.sh"
       - "libs/cua-driver/docs/jev-use-validation.md"
       - "docs/content/docs/cua-driver/guides/visual-regions.mdx"
-      - "docs/content/docs/how-to-guides/driver/meta.json"
       - "skills/jev-use/**"
       - ".github/workflows/ci-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use-demo.yml"
       - "scripts/ci/windows/run-jev-use-elevated-autostart.ps1"
   merge_group:
   push:
@@ -33,11 +30,8 @@ on:
       - "libs/cua-driver/tests/fixtures/build/linux.sh"
       - "libs/cua-driver/docs/jev-use-validation.md"
       - "docs/content/docs/cua-driver/guides/visual-regions.mdx"
-      - "docs/content/docs/how-to-guides/driver/meta.json"
       - "skills/jev-use/**"
       - ".github/workflows/ci-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use.yml"
-      - ".github/workflows/authorized-live-jev-use-demo.yml"
       - "scripts/ci/windows/run-jev-use-elevated-autostart.ps1"
   # Perception and jev-use are frozen (no new work). Pull requests and main run
   # the quick, unit and Linux mock E2E jobs; the macOS, Windows and native
@@ -80,8 +74,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -109,8 +103,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -135,14 +129,16 @@ jobs:
       CUA_E2E_BROWSER_NO_SANDBOX: "1"
       CUA_E2E_BROWSER_STDERR: "1"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua-driver/rust
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -150,7 +146,7 @@ jobs:
           version: "0.8.15"
           enable-cache: true
           cache-dependency-glob: libs/cua-driver/examples/jev-use/uv.lock
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -234,7 +230,7 @@ jobs:
           SH
       - name: Build the exact candidate Driver
         working-directory: ${{ github.workspace }}
-        run: cargo build --locked --release -p cua-driver --features portal-input --manifest-path libs/cua-driver/rust/Cargo.toml
+        run: cargo build --locked --release -p cua-driver --features portal-input,portal-capture --manifest-path libs/cua-driver/rust/Cargo.toml
       - name: Install locked example dependencies
         run: |
           uv sync --frozen
@@ -245,7 +241,7 @@ jobs:
           echo "Candidate SHA: $(git rev-parse HEAD)"
           "$CUA_DRIVER_BIN" --version
           tools="$($CUA_DRIVER_BIN list-tools)"
-          for name in browser_prepare list_windows get_browser_state browser_navigate browser_type browser_click; do
+          for name in browser_prepare list_windows get_browser_state browser_cdp; do
             grep -Fq "$name" <<< "$tools"
           done
       - name: Run both mock agents through MCP on X11
@@ -281,7 +277,7 @@ jobs:
             --output-dir "$proof/guarded-completion"
           uv run --frozen python verify_setup.py --typescript --guarded-completion \
             --guarded-completion-decline --output-dir "$proof/guarded-completion-decline"
-          # Visual-path fixture: Submit has no DOM button ref. Without the
+          # Visual-path fixture: Submit has no DOM button. Without the
           # cua-perception extension, both runners must log not_installed on
           # every step that attempts a visual parse, fall back to the
           # page-structure path, and never submit.
@@ -318,7 +314,7 @@ jobs:
           }
           assert all(item["observed"] == {"submitted": "jev-guide-mock"} for item in summary["checks"])
           assert all(item["acted_path"] == "page_structure" for item in summary["checks"])
-          assert all(item["submit_tool"] == "browser_click" for item in summary["checks"])
+          assert all(item["submit_tool"] == "browser_cdp" for item in summary["checks"])
           guarded = json.loads((root / "guarded-completion" / "summary.json").read_text())
           assert guarded["complete"] is True
           assert guarded["guarded_completion_requested"] is True
@@ -340,7 +336,7 @@ jobs:
           assert all(item["decision_routes"] == ["provider", "provider"]
                      and item["observed"] == {"submitted": "jev-guide-mock"}
                      for item in declined["checks"])
-          # Page-structure refs exist on every default-fixture step, so the
+          # Page controls exist on every default-fixture step, so the
           # visual parse is skipped rather than paid for and discarded.
           assert all(item["visual_statuses"] and set(item["visual_statuses"]) == {"skipped"}
                      for item in summary["checks"])
@@ -354,7 +350,7 @@ jobs:
           for item in visual["checks"]:
               assert item["acted_path"] is None and item["submit_tool"] is None
               assert item["observed"] == {"submitted": None}
-              # Typing has a page ref (parse skipped); every Submit decision
+              # Typing has a page control (parse skipped); every Submit decision
               # has none, so each one attempts the parse and logs not_installed.
               statuses = item["visual_statuses"]
               assert statuses[0] == "skipped", statuses
@@ -373,7 +369,7 @@ jobs:
           PY
       - name: Upload redacted action evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jev-use-linux-mock
           path: |
@@ -405,11 +401,11 @@ jobs:
       CUA_DRIVER_BIN: /Applications/CuaDriver.app/Contents/MacOS/cua-driver
       MIN_RELEASED_DRIVER_VERSION: "0.30.1"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -417,7 +413,7 @@ jobs:
           version: "0.8.15"
           enable-cache: true
           cache-dependency-glob: libs/cua-driver/examples/jev-use/uv.lock
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -427,7 +423,7 @@ jobs:
         env:
           CUA_DRIVER_NO_MODIFY_PATH: "1"
         run: |
-          /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
+          /bin/bash libs/cua-driver/scripts/install.sh
           version_output="$("$CUA_DRIVER_BIN" --version)"
           echo "$version_output"
           resolved="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' <<< "$version_output" | head -n 1)"
@@ -487,7 +483,7 @@ jobs:
           # runners' own outcome events are not the oracle.
           assert all(item["observed"] == {"submitted": "jev-guide-mock"} for item in summary["checks"])
           assert all(item["acted_path"] == "page_structure" for item in summary["checks"])
-          assert all(item["submit_tool"] == "browser_click" for item in summary["checks"])
+          assert all(item["submit_tool"] == "browser_cdp" for item in summary["checks"])
           forbidden = ("typesafe_api_key", "authorization", "environment", "image_base64", "screenshot")
           for path in root.iterdir():
               if path.name == "summary.json" or path.suffix == ".jsonl":
@@ -499,7 +495,7 @@ jobs:
         run: '"$CUA_DRIVER_BIN" stop || true'
       - name: Upload redacted action evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jev-use-macos-released-mock
           path: |
@@ -523,11 +519,11 @@ jobs:
       CUA_DRIVER_BIN: /Applications/CuaDriver.app/Contents/MacOS/cua-driver
       MIN_RELEASED_DRIVER_VERSION: "0.30.1"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -535,7 +531,7 @@ jobs:
           version: "0.8.15"
           enable-cache: true
           cache-dependency-glob: libs/cua-driver/examples/jev-use/uv.lock
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -545,7 +541,7 @@ jobs:
         env:
           CUA_DRIVER_NO_MODIFY_PATH: "1"
         run: |
-          /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
+          /bin/bash libs/cua-driver/scripts/install.sh
           version_output="$("$CUA_DRIVER_BIN" --version)"
           echo "$version_output"
           resolved="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' <<< "$version_output" | head -n 1)"
@@ -656,7 +652,7 @@ jobs:
         run: '"$CUA_DRIVER_BIN" stop || true'
       - name: Upload redacted native evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jev-use-macos-native-appkit-mock
           path: |
@@ -680,11 +676,11 @@ jobs:
         shell: pwsh
         working-directory: libs/cua-driver/examples/jev-use
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -692,7 +688,7 @@ jobs:
           version: "0.8.15"
           enable-cache: true
           cache-dependency-glob: libs/cua-driver/examples/jev-use/uv.lock
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -707,7 +703,7 @@ jobs:
           # token is an administrator's, so both that daemon and the
           # in-process runtime of `cua-driver mcp` are elevated, and the
           # Driver must launch its isolated browsers de-elevated (#4234).
-          & ([scriptblock]::Create((irm https://cua.ai/driver/install.ps1))) -NoPathUpdate
+          & (Join-Path $env:GITHUB_WORKSPACE "libs\cua-driver\scripts\install.ps1") -NoPathUpdate
           $driver = Join-Path $env:LOCALAPPDATA "Programs\Cua\cua-driver\bin\cua-driver.exe"
           if (-not (Test-Path -LiteralPath $driver -PathType Leaf)) { throw "installer did not create $driver" }
           $versionOutput = (& $driver --version | Out-String).Trim()
@@ -753,7 +749,7 @@ jobs:
           # runners' own outcome events are not the oracle.
           assert all(item["observed"] == {"submitted": "jev-guide-mock"} for item in summary["checks"])
           assert all(item["acted_path"] == "page_structure" for item in summary["checks"])
-          assert all(item["submit_tool"] == "browser_click" for item in summary["checks"])
+          assert all(item["submit_tool"] == "browser_cdp" for item in summary["checks"])
           forbidden = ("typesafe_api_key", "authorization", "environment", "image_base64", "screenshot")
           for path in root.iterdir():
               if path.name == "summary.json" or path.suffix == ".jsonl":
@@ -766,7 +762,7 @@ jobs:
         run: Get-Process cua-driver -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
       - name: Upload redacted action evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jev-use-windows-released-mock
           path: |
@@ -796,11 +792,11 @@ jobs:
         shell: pwsh
         working-directory: libs/cua-driver/examples/jev-use
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -808,7 +804,7 @@ jobs:
           version: "0.8.15"
           enable-cache: true
           cache-dependency-glob: libs/cua-driver/examples/jev-use/uv.lock
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -818,7 +814,7 @@ jobs:
         run: .\scripts\ci\windows\verify-user-session.ps1
       - name: Install the released Driver with the canonical installer defaults
         run: |
-          & ([scriptblock]::Create((irm https://cua.ai/driver/install.ps1))) -NoPathUpdate
+          & (Join-Path $env:GITHUB_WORKSPACE "libs\cua-driver\scripts\install.ps1") -NoPathUpdate
           $driver = Join-Path $env:LOCALAPPDATA "Programs\Cua\cua-driver\bin\cua-driver.exe"
           if (-not (Test-Path -LiteralPath $driver -PathType Leaf)) { throw "installer did not create $driver" }
           $versionOutput = (& $driver --version | Out-String).Trim()
@@ -913,7 +909,7 @@ jobs:
           Get-Process cua-driver, CuaTestHarness.Wpf -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
       - name: Upload redacted native evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jev-use-windows-native-wpf-mock
           path: |
@@ -944,11 +940,11 @@ jobs:
         shell: pwsh
         working-directory: libs/cua-driver/examples/jev-use
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -956,7 +952,7 @@ jobs:
           version: "0.8.15"
           enable-cache: true
           cache-dependency-glob: libs/cua-driver/examples/jev-use/uv.lock
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -966,7 +962,7 @@ jobs:
         run: .\scripts\ci\windows\verify-user-session.ps1
       - name: Install the released Driver with the canonical installer defaults
         run: |
-          & ([scriptblock]::Create((irm https://cua.ai/driver/install.ps1))) -NoPathUpdate
+          & (Join-Path $env:GITHUB_WORKSPACE "libs\cua-driver\scripts\install.ps1") -NoPathUpdate
           $driver = Join-Path $env:LOCALAPPDATA "Programs\Cua\cua-driver\bin\cua-driver.exe"
           if (-not (Test-Path -LiteralPath $driver -PathType Leaf)) { throw "installer did not create $driver" }
           $versionOutput = (& $driver --version | Out-String).Trim()
@@ -1061,7 +1057,7 @@ jobs:
           Get-Process cua-driver, CuaTestHarness.WinUI3 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
       - name: Upload redacted native evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jev-use-windows-native-winui3-mock
           path: |
@@ -1094,7 +1090,7 @@ jobs:
       # Older Drivers run the other two tasks and record that limitation.
       SAVE_NOTE_MIN_DRIVER_VERSION: "0.30.3"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -1103,7 +1099,7 @@ jobs:
           version: "0.8.15"
           enable-cache: true
           cache-dependency-glob: libs/cua-driver/examples/jev-use/uv.lock
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -1118,7 +1114,7 @@ jobs:
         env:
           CUA_DRIVER_NO_MODIFY_PATH: "1"
         run: |
-          /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
+          /bin/bash libs/cua-driver/scripts/install.sh
           version_output="$("$CUA_DRIVER_BIN" --version)"
           echo "$version_output"
           resolved="$(grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' <<< "$version_output" | head -n 1)"
@@ -1235,7 +1231,7 @@ jobs:
           PY
       - name: Upload redacted native evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jev-use-linux-native-gtk3-mock
           path: |

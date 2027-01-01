@@ -26,7 +26,7 @@ except ImportError:
     _telemetry_available = False
 
 
-async def _call_function(func, *args, **kwargs):
+async def call_function(func, *args, **kwargs):
     """Calls a function, awaiting it if it is awaitable."""
     result = func(*args, **kwargs)
     if inspect.isawaitable(result):
@@ -39,6 +39,17 @@ class MaxStepsExceeded(Exception):
     """Raised when the environment's max step budget is exhausted."""
 
     pass
+
+
+def _is_success(result: Any) -> bool:
+    """Whether an evaluation counts as solved, scored as ``cb run`` scores it."""
+    from .runner.episode import EpisodeError, reward_of
+
+    try:
+        reward = reward_of(result)
+    except EpisodeError:
+        return False
+    return reward is not None and reward >= 0.5
 
 
 class Environment:
@@ -151,8 +162,10 @@ class Environment:
         (:func:`cua_bench.sandboxes.open_sandbox`) on ``self.target``
         (default: ``--on local``, or ``CUA_BENCH_*``); :meth:`close` releases
         it. ``provider_config={"api_url": ...}`` attaches to an existing
-        machine instead. The retired ``simulated`` provider runs on the Linux
-        container (see :func:`cua_bench.targets.resolve_env_spec`).
+        machine instead. The ``dataset`` provider starts nothing: the session is
+        a :class:`~cua_bench.computers.dataset.DatasetSession`. The retired
+        ``simulated`` provider runs on the Linux container (see
+        :func:`cua_bench.targets.resolve_env_spec`).
         """
         from .targets import resolve_env_spec, resolve_target
 
@@ -163,7 +176,13 @@ class Environment:
         await self._release_sandbox()
         target = self.target if self.target is not None else resolve_target()
         spec = resolve_env_spec({"provider": provider, "setup_config": self.setup_config}, target)
-        if not self.session_config.get("api_url"):
+        api_url = self.session_config.get("api_url")
+        if not api_url and not spec.needs_sandbox:
+            from .computers.dataset import DatasetSession
+
+            self.session = DatasetSession(width=spec.width, height=spec.height)
+            self.session.env = self
+        elif not api_url:
             from contextlib import AsyncExitStack
 
             from .computers.remote import RemoteDesktopSession
@@ -185,7 +204,8 @@ class Environment:
             self.session = SessionCls(**self.session_config)
             self.session.env = self
             await self.session.start(config=self.setup_config, headless=self.headless)
-        self.page = self.session.page
+        # A DatasetSession has no page.
+        self.page = getattr(self.session, "page", None)
 
         self.bot = Bot(self)
 
@@ -207,7 +227,7 @@ class Environment:
 
         # Reset step counter and telemetry tracking
         self.step_count = 0
-        self._execution_start_time = time.time()
+        self._execution_start_time = time.monotonic()
         self._run_id = run_id
 
         # Get tasks
@@ -215,8 +235,11 @@ class Environment:
             self.tasks = self.tasks_config_fn()
 
         # Get current task
-        if self.tasks is not None and self.current_task is None:
-            self.current_task = self.tasks[0] if task_id is None else self.tasks[task_id]
+        if self.tasks is not None:
+            if task_id is not None:
+                self.current_task = self.tasks[task_id]
+            elif self.current_task is None:
+                self.current_task = self.tasks[0]
 
         # Create sandbox from task config if provided
         if (
@@ -233,7 +256,7 @@ class Environment:
         # Setup current task
         if self.current_task is not None and self.setup_task_fn is not None:
             try:
-                await _call_function(self.setup_task_fn, self.current_task, self.session)
+                await call_function(self.setup_task_fn, self.current_task, self.session)
             except Exception as e:
                 # Track setup failure
                 if _telemetry_available:
@@ -382,7 +405,7 @@ class Environment:
 
         # solve task
         try:
-            await _call_function(self.solve_task_fn, self.current_task, self.session)
+            await call_function(self.solve_task_fn, self.current_task, self.session)
         except MaxStepsExceeded:
             # Gracefully stop solving when the step budget is exhausted
             pass
@@ -416,7 +439,7 @@ class Environment:
 
         # evaluate task, return score
         try:
-            result = await _call_function(self.evaluate_task_fn, self.current_task, self.session)
+            result = await call_function(self.evaluate_task_fn, self.current_task, self.session)
         except Exception as e:
             # Track evaluate failure
             if _telemetry_available:
@@ -437,14 +460,15 @@ class Environment:
 
         # Track task evaluation completed
         if _telemetry_available:
-            duration = time.time() - self._execution_start_time if self._execution_start_time else 0
-            success = False
-            if isinstance(result, (int, float)):
-                success = result >= 0.5  # Common threshold for success
-            elif isinstance(result, bool):
-                success = result
-            elif isinstance(result, dict) and "success" in result:
+            duration = (
+                time.monotonic() - self._execution_start_time
+                if self._execution_start_time is not None
+                else 0
+            )
+            if isinstance(result, dict) and "success" in result:
                 success = result["success"]
+            else:
+                success = _is_success(result)
 
             track_task_evaluation_completed(
                 env_name=self.env_name or "unknown",

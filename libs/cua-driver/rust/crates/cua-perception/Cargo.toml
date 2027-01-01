@@ -1,6 +1,6 @@
 [package]
 name = "cua-perception"
-version = "0.2.2"
+version = "0.2.4"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -19,6 +19,12 @@ libloading.workspace = true
 ort.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml.workspace = true
+serde_yaml_ng.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+# SHA-256 with the CPU's SHA instructions on arm64 (Apple silicon, Graviton):
+# a worker hashes every model before it parses, and the portable code is about
+# 5x slower.
+[target.'cfg(all(target_arch = "aarch64", not(windows)))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

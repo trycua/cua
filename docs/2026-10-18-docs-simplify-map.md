@@ -108,9 +108,8 @@ The gap to about 80 is the SDK reference: each method shows its signature in fiv
 | `/docs/cua-driver/reference/cli/permissions` | `/docs/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions` | 21 |
 | `/docs/cua-driver/reference/cli/config` | `/docs/cua-driver/reference/cli/serve-and-configure#cua-driver-config` | 4 |
 | `/docs/cua-driver/reference/cli/updates` | `/docs/cua-driver/reference/cli/serve-and-configure#cua-driver-check-update` | 8 |
-| `/docs/cua-driver/reference/cli/extensions` | `/docs/cua-driver/reference/cli/skills-recording-and-history#cua-driver-skills` | 10 |
-| `/docs/cua-driver/reference/cli/recording` | `/docs/cua-driver/reference/cli/skills-recording-and-history#cua-driver-recording` | 3 |
-| `/docs/cua-driver/reference/cli/history` | `/docs/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history` | 3 |
+| `/docs/cua-driver/reference/cli/extensions` | `/docs/cua-driver/reference/cli/skills-and-recording#cua-driver-skills` | 10 |
+| `/docs/cua-driver/reference/cli/recording` | `/docs/cua-driver/reference/cli/skills-and-recording#cua-driver-recording` | 3 |
 | `/docs/cua-driver/reference/mcp-tools/apps-and-windows` | `/docs/cua-driver/reference/mcp-tools/apps-windows-and-screen#app-and-window-tools` | 16 |
 | `/docs/cua-driver/reference/mcp-tools/window-state` | `/docs/cua-driver/reference/mcp-tools/apps-windows-and-screen#window-state-tools` | 14 |
 | `/docs/cua-driver/reference/mcp-tools/screen` | `/docs/cua-driver/reference/mcp-tools/apps-windows-and-screen#screen-tools` | 5 |

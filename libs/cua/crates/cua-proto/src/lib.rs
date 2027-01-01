@@ -81,8 +81,12 @@ pub const ENV_PROTOCOL_VERSION: u32 = 1;
 /// `fs.run_as`, `fs.xattr`, `files.multipart`); 12 = the raw terminating
 /// signal of a process (`ProcessEnd.signal_number` / `signal_name`).
 /// 13 = the bulk lane (`GetCapabilitiesResponse.bulk`,
-/// `ReadFileRequest.bulk_slot`, `UploadChunkRequest.bulk_slot`).
-pub const ENV_PROTOCOL_REVISION: u32 = 13;
+/// `ReadFileRequest.bulk_slot`, `UploadChunkRequest.bulk_slot`);
+/// 14 = `AgentRunsService` (agent runs listed without starting a process);
+/// 15 = `DriverService.CallSealedTool` (a tool call sealed to the guest's own
+/// key and guest id, `GetCapabilitiesResponse.machine_seal_guest_id`; feature
+/// `driver.sealed_call`).
+pub const ENV_PROTOCOL_REVISION: u32 = 15;
 
 /// The first [`ENV_PROTOCOL_REVISION`] of Cua 0.8, the release that added the
 /// host RPCs a Cua 0.7 machine (revision 8) does not serve:

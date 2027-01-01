@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use cua_byoc::aws::Aws;
 use cua_byoc::model::{self, ProvisionSpec, Resource};
+use cua_byoc::share_edge::{EdgeInputs, EdgePlan, plan};
+use cua_byoc::share_net::ShareNetApi as _;
 use cua_byoc::{CloudApi, Connection};
 
 #[path = "support/fake_aws.rs"]
@@ -306,6 +308,26 @@ async fn an_interrupted_vpc_create_is_finished_not_duplicated() {
     let a = s.lock().unwrap();
     assert_eq!(a.vpcs.len(), 2);
     assert!(a.subnets.values().all(|s| s.0 == "vpc-half"));
+}
+
+/// A create cut short between making the gateway and attaching it: the next
+/// one attaches that gateway instead of leaving it behind and making another.
+#[tokio::test]
+async fn a_gateway_that_was_never_attached_is_used_not_left_behind() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    aws.provision(&conn(), &spec("owner1")).await.unwrap();
+    let vpc = {
+        let mut a = s.lock().unwrap();
+        a.calls.clear();
+        a.igws.values_mut().next().unwrap().0.take()
+    };
+    assert!(vpc.is_some());
+    aws.provision(&conn(), &spec("owner1")).await.unwrap();
+    assert_eq!(calls_to(&s, "CreateInternetGateway").len(), 0);
+    let a = s.lock().unwrap();
+    let at: Vec<_> = a.igws.values().map(|g| g.0.clone()).collect();
+    assert_eq!(at, [vpc]);
 }
 
 /// Our VPC parts go in the order AWS needs (the group, subnets, route
@@ -864,4 +886,259 @@ async fn a_vpc_made_twice_at_once_keeps_the_lowest_and_deletes_the_other() {
     assert!(a.subnets.values().all(|v| v.0 == "vpc-0"));
     drop(a);
     assert_eq!(calls_to(&s, "DeleteVpc").len(), 1);
+}
+
+/// Custom `--tag` entries on a pool host are attached only to the EC2 instance
+/// and its root EBS volume, not to the primary network interface, the shared
+/// pool security group, or Cua's shared VPC resources (VPC, subnets, route
+/// table and internet gateway). Matches the `cua cloud add aws --tag` contract.
+#[tokio::test]
+async fn custom_host_tags_apply_only_to_instance_and_volume() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let mut tags = model::tags("owner1", "host:aws-1", "", 1_900_000_000);
+    tags.insert(model::tag::ROLE.into(), model::ROLE_HOST.into());
+    for (k, v) in cua_byoc::hosts::user_tags(&["team=ml".into(), "cost-center=42".into()]).unwrap()
+    {
+        tags.entry(k).or_insert(v);
+    }
+    let host = ProvisionSpec {
+        name: "cua-host-aws-1-abcdef".into(),
+        machine_type: "c7i.large".into(),
+        disk_gb: 60,
+        user_data: "#!/bin/bash\n".into(),
+        tags,
+        arch: "amd64".into(),
+        peer_ports: Some((0, 65535)),
+        role: model::ROLE_HOST.into(),
+        ..Default::default()
+    };
+    let made = aws.provision(&conn(), &host).await.unwrap();
+    let types: Vec<_> = made.iter().map(|r| r.resource_type.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "instance",
+            "security_group",
+            "vpc",
+            "internet_gateway",
+            "route_table",
+            "subnet",
+        ]
+    );
+
+    let run = calls_to(&s, "RunInstances").pop().unwrap();
+    let mut spec_types: Vec<String> = (1..)
+        .map_while(|n| {
+            run.get(&format!("TagSpecification.{n}.ResourceType"))
+                .cloned()
+        })
+        .collect();
+    spec_types.sort();
+    assert_eq!(spec_types, ["instance", "volume"]);
+    for resource in ["instance", "volume"] {
+        let got = spec_tags(&run, resource);
+        assert_eq!(
+            got.get("team").map(String::as_str),
+            Some("ml"),
+            "{resource}"
+        );
+        assert_eq!(
+            got.get("cost-center").map(String::as_str),
+            Some("42"),
+            "{resource}"
+        );
+        assert_eq!(got.get("cua-managed").map(String::as_str), Some("true"));
+    }
+    assert_eq!(made[0].tags.get("team").map(String::as_str), Some("ml"));
+    assert_eq!(
+        made[0].tags.get("cost-center").map(String::as_str),
+        Some("42")
+    );
+
+    for shared in &made[1..] {
+        assert!(model::is_ours(&shared.tags, "owner1"), "{shared:?}");
+        for k in ["team", "cost-center"] {
+            assert!(
+                !shared.tags.contains_key(k),
+                "{} must not carry custom tag {k}: {:?}",
+                shared.resource_type,
+                shared.tags
+            );
+        }
+    }
+
+    let acct = s.lock().unwrap();
+    for (label, t) in acct
+        .groups
+        .values()
+        .map(|g| ("security_group", &g.2))
+        .chain(acct.vpcs.values().map(|v| ("vpc", &v.2)))
+        .chain(acct.igws.values().map(|g| ("internet_gateway", &g.1)))
+        .chain(acct.rts.values().map(|r| ("route_table", &r.tags)))
+        .chain(acct.subnets.values().map(|sn| ("subnet", &sn.3)))
+    {
+        for k in ["team", "cost-center"] {
+            assert!(!t.contains_key(k), "{label} carried custom tag {k}: {t:?}");
+        }
+    }
+    for call in &acct.calls {
+        if matches!(
+            call["Action"].as_str(),
+            "CreateSecurityGroup"
+                | "AuthorizeSecurityGroupIngress"
+                | "CreateVpc"
+                | "CreateInternetGateway"
+                | "CreateRouteTable"
+                | "CreateSubnet"
+        ) {
+            assert!(
+                !call.values().any(|v| v == "team" || v == "cost-center"),
+                "{} must not send custom tags: {call:?}",
+                call["Action"]
+            );
+        }
+    }
+}
+
+/// EC2 may answer a listing in pages, the first of them empty: what is on a
+/// later one is ours too, or a sweep and a failed create would forget it.
+#[tokio::test]
+async fn a_listing_reads_every_page() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    put(&s, "i-mine", model::tags("me", "s", "c", 0));
+    let tags = model::tags("me", "", "", 0);
+    {
+        let mut a = s.lock().unwrap();
+        a.groups.insert(
+            "sg-mine".into(),
+            ("cua".into(), "vpc-mine".into(), tags.clone()),
+        );
+        let mut vpc = tags;
+        vpc.insert(model::tag::GROUP.into(), "sandbox-vpc".into());
+        a.vpcs
+            .insert("vpc-mine".into(), ("10.77.0.0/16".into(), false, vpc));
+        a.paged = true;
+    }
+    let listed = aws.list_owned(&conn(), "me").await.unwrap();
+    let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["i-mine", "sg-mine", "vpc-mine"]);
+}
+
+/// EC2 answers "not found" for a few seconds after a create: a delete then
+/// says so instead of calling a starting machine deleted.
+#[tokio::test]
+async fn a_new_instance_ec2_does_not_show_yet_is_not_gone() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let new = Resource {
+        provider: "aws".into(),
+        id: "i-new".into(),
+        resource_type: "instance".into(),
+        created: model::now(),
+        ..Default::default()
+    };
+    let e = aws.delete(&conn(), &new, "me").await.unwrap_err();
+    assert!(e.to_string().contains("does not show i-new yet"), "{e}");
+    assert!(aws.describe(&conn(), &new).await.is_err());
+    // Once it shows, it is deleted.
+    put(&s, "i-new", model::tags("me", "s", "c", 0));
+    aws.delete(&conn(), &new, "me").await.unwrap();
+    assert_eq!(s.lock().unwrap().instances["i-new"].0, "terminated");
+    // An old one EC2 does not know is gone.
+    let old = Resource {
+        id: "i-old".into(),
+        created: model::now() - 3600,
+        ..new
+    };
+    aws.delete(&conn(), &old, "me").await.unwrap();
+}
+
+fn edge_plan(owner: &str) -> EdgePlan {
+    plan(&EdgeInputs {
+        provider: "aws",
+        region: "us-west-2",
+        owner,
+        token: "edge-test-token-not-a-secret",
+        version: "1.2.3",
+        now: 1_900_000_000,
+    })
+}
+
+/// The share edge's group is open to the internet and in the same VPC with
+/// the same owner: neither a sandbox nor a pool host is ever put into it.
+#[tokio::test]
+async fn no_machine_joins_the_share_edges_open_group() {
+    let (url, s) = fake().await;
+    s.lock().unwrap().boots_at_once = true;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let edge = aws
+        .deploy_edge(&conn(), &edge_plan("owner1"))
+        .await
+        .unwrap();
+    let made = aws.provision(&conn(), &spec("owner1")).await.unwrap();
+    let host = ProvisionSpec {
+        name: "cua-host-1".into(),
+        tags: model::tags("owner1", "host:aws-1", "", 1_900_000_000),
+        peer_ports: Some((0, 65535)),
+        ..spec("owner1")
+    };
+    let hosts = aws.provision(&conn(), &host).await.unwrap();
+    let a = s.lock().unwrap();
+    let group = |id: &str| a.placed[id].2.clone();
+    assert_eq!(group(&edge.instance), edge.group);
+    let (sandbox, pool) = (group(&made[0].id), group(&hosts[0].id));
+    assert_eq!(a.groups[&sandbox].0, "cua-sandboxes-owner1");
+    assert_eq!(a.groups[&pool].0, "cua-pool-hosts-owner1");
+    assert_eq!(a.groups[&edge.group].1, a.groups[&sandbox].1, "one VPC");
+    assert!(
+        !a.rules
+            .iter()
+            .any(|r| r.starts_with(&format!("{sandbox} "))),
+        "{:?}",
+        a.rules
+    );
+}
+
+/// An edge that went away without its group (a deploy or a removal cut
+/// short, the machine terminated by hand) does not block the next one: EC2
+/// allows a group name once per VPC.
+#[tokio::test]
+async fn a_group_an_earlier_share_edge_left_does_not_block_the_next_one() {
+    let (url, s) = fake().await;
+    s.lock().unwrap().boots_at_once = true;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let plan = edge_plan("owner1");
+    let first = aws.deploy_edge(&conn(), &plan).await.unwrap();
+
+    // While its machine runs, the group stays, and so does the machine.
+    let e = aws.deploy_edge(&conn(), &plan).await.unwrap_err();
+    assert!(e.to_string().contains("DependencyViolation"), "{e}");
+    assert!(s.lock().unwrap().groups.contains_key(&first.group));
+    assert_eq!(s.lock().unwrap().instances[&first.instance].0, "running");
+
+    s.lock()
+        .unwrap()
+        .instances
+        .get_mut(&first.instance)
+        .unwrap()
+        .0 = "terminated".into();
+    let next = aws.deploy_edge(&conn(), &plan).await.unwrap();
+    assert_ne!(next.group, first.group);
+    {
+        let a = s.lock().unwrap();
+        assert!(!a.groups.contains_key(&first.group));
+        assert_eq!(a.placed[&next.instance].2, next.group);
+    }
+
+    // A group of that name without the edge's tags is nobody's to delete.
+    {
+        let mut a = s.lock().unwrap();
+        a.instances.get_mut(&next.instance).unwrap().0 = "terminated".into();
+        a.groups.get_mut(&next.group).unwrap().2 = model::tags("owner1", "", "", 0);
+    }
+    let e = aws.deploy_edge(&conn(), &plan).await.unwrap_err();
+    assert!(e.to_string().contains("InvalidGroup.Duplicate"), "{e}");
+    assert!(s.lock().unwrap().groups.contains_key(&next.group));
 }

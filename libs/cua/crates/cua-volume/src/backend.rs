@@ -35,6 +35,29 @@ pub struct ObjectMeta {
     pub modified_ms: u64,
 }
 
+/// Whether `version` names one content of a key. A store without
+/// versioning answers with no id (or S3's `null`) for every content.
+pub(crate) fn has_version_id(version: &str) -> bool {
+    !version.is_empty() && version != "null"
+}
+
+/// What lies directly in `folder`, from everything under it: its files and
+/// its subfolders.
+pub(crate) fn split_folder(folder: &str, all: Vec<ObjectMeta>) -> (Vec<ObjectMeta>, Vec<String>) {
+    let mut files = vec![];
+    let mut folders = std::collections::BTreeSet::new();
+    for m in all {
+        let rest = crate::path::below(&m.key, folder);
+        match rest.find('/') {
+            Some(i) => {
+                folders.insert(format!("{folder}{}/", &rest[..i]));
+            }
+            None => files.push(m),
+        }
+    }
+    (files, folders.into_iter().collect())
+}
+
 /// One entry in an object's history (newest first).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -88,18 +111,7 @@ pub trait Backend: Send + Sync {
     /// One level of `folder` (`""` or ending in `/`): the objects directly
     /// in it and the names of its sub-folders (each ending in `/`), sorted.
     async fn list_dir(&self, folder: &str) -> Result<(Vec<ObjectMeta>, Vec<String>)> {
-        let mut files = vec![];
-        let mut folders = std::collections::BTreeSet::new();
-        for m in self.list(folder).await? {
-            let rest = &m.key[folder.len()..];
-            match rest.find('/') {
-                Some(i) => {
-                    folders.insert(format!("{folder}{}/", &rest[..i]));
-                }
-                None => files.push(m),
-            }
-        }
-        Ok((files, folders.into_iter().collect()))
+        Ok(split_folder(folder, self.list(folder).await?))
     }
     /// Current objects under `prefix` whose key sorts after `start_after`,
     /// at most `max`, sorted (a change feed's cursor read).
@@ -118,10 +130,35 @@ pub trait Backend: Send + Sync {
         v.truncate(max);
         Ok(v)
     }
+    /// Copies the content `src` describes (from [`Backend::head`]) to a new
+    /// version of `to`, whatever its key holds by now. A store without
+    /// versioning keeps only the current content: it refuses when that is
+    /// no longer `src`.
+    async fn copy_version(
+        &self,
+        src: &ObjectMeta,
+        to: &str,
+        cond: Condition,
+    ) -> Result<ObjectMeta> {
+        copy_through(self, src, to, cond).await
+    }
     /// Copies the current version of `from` to a new version of `to`.
     async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
-        let (bytes, _) = self.get(from, None).await?;
-        self.put(to, bytes, Condition::None).await
+        let src = current(self, from).await?;
+        self.copy_version(&src, to, Condition::None).await
+    }
+    /// [`Backend::copy`] only if nothing is at `to`
+    /// ([`Condition::IfNoneMatch`]).
+    async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        let src = current(self, from).await?;
+        self.copy_version(&src, to, Condition::IfNoneMatch).await
+    }
+    /// Whether the store itself keeps both contents when two machines write
+    /// one file at once. A writer then needs no condition to lose nothing,
+    /// and has reason not to set one: such a store takes unconditional
+    /// writes while it cannot reach the machine that orders them.
+    fn keeps_both(&self) -> bool {
+        false
     }
     /// Whether reads cross a network (the block cache only sits in front of
     /// remote backends).
@@ -142,6 +179,35 @@ pub trait Backend: Send + Sync {
         }
         Ok(out)
     }
+}
+
+/// No store holds a larger object. A size or an offset past it is a mistake
+/// or an attack.
+pub(crate) const MAX_OBJECT: u64 = 64 << 40;
+
+async fn current<B: Backend + ?Sized>(b: &B, key: &str) -> Result<ObjectMeta> {
+    b.head(key)
+        .await?
+        .ok_or_else(|| crate::Error::NotFound(key.to_string()))
+}
+
+/// [`Backend::copy_version`] by reading the content here and writing it back.
+pub(crate) async fn copy_through<B: Backend + ?Sized>(
+    b: &B,
+    src: &ObjectMeta,
+    to: &str,
+    cond: Condition,
+) -> Result<ObjectMeta> {
+    let pinned = has_version_id(&src.version);
+    let version = pinned.then_some(src.version.as_str());
+    let (bytes, got) = b.get(&src.key, version).await?;
+    if !pinned && got.etag != src.etag {
+        return Err(crate::Error::Precondition(format!(
+            "{} changed since it was read",
+            src.key
+        )));
+    }
+    b.put(to, bytes, cond).await
 }
 
 /// A backend that is configured but cannot run here (for example `s3` in a

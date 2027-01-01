@@ -34,16 +34,35 @@ import asyncio
 import concurrent.futures
 import contextlib
 import contextvars
+import errno
 import inspect
 import json
+import logging
 import os
 import posixpath
+import re
 import secrets
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Protocol, Tuple
+from typing import (
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    TypeVar,
+)
+
+from e2b.exceptions import SandboxException
+
+logger = logging.getLogger("e2b")
+
+T = TypeVar("T")
 
 
 @dataclass
@@ -191,10 +210,14 @@ class Backend(Protocol):
         *,
         network: Optional[str] = None,
         egress: Optional[dict] = None,
-    ) -> Machine: ...
+    ) -> Machine:
+        """Enforces `network` and `egress` before the sandbox runs, or raises."""
+        ...
+
     async def connect(self, sandbox_id: str, reboot: bool = False) -> Machine: ...
     async def save_template(self, name: str, record: dict) -> None: ...
     def template(self, name: str) -> Optional[dict]: ...
+    def edit_templates(self, change: Callable[[dict], T]) -> T: ...
     async def delete_template(self, name: str) -> bool: ...
     async def list_snapshots(self) -> List[dict]: ...
     async def delete_snapshot(self, name: str) -> bool: ...
@@ -362,6 +385,20 @@ def _scrollback(cua) -> dict:
     return {}
 
 
+GIVEN_ENV = "CUA_E2B_ENVS"
+"""The names of the variables a command was given, for the profile of a
+template: its ENV values are defaults, which those replace. A login shell reads
+the profile after it got its environment, and cannot tell them from the rest."""
+
+
+def _with_given(env: Dict[str, str]) -> Dict[str, str]:
+    """`env` with the names in it listed in `GIVEN_ENV`. Not PATH: a login shell
+    sets that itself, so a given one is lost before the profile runs, and without
+    the template's there would be neither."""
+    names = [k for k in env if k != "PATH" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)]
+    return {**env, GIVEN_ENV: " ".join(names)} if names else dict(env)
+
+
 class OutputLost(Exception):
     """Command output was evicted from cua-spacesd's scrollback before the
     reader got it (mapped to a `SandboxException`)."""
@@ -468,6 +505,14 @@ class CuaDownload:
                 pass
 
 
+# Moves $1 to the path $2. `mv` moves into a $2 that is a directory; only GNU's
+# has an option (`-T`) against it, and the guest can be a Mac.
+_MOVE = (
+    'if [ -d "$2" ]; then echo "$2 is a directory" >&2; exit 1; fi; '
+    'mkdir -p -- "$(dirname -- "$2")" && mv -f -- "$1" "$2"'
+)
+
+
 def _denied(e: BaseException) -> bool:
     return type(e).__name__ == "PermissionDenied"
 
@@ -513,6 +558,8 @@ class CuaMachine:
         self._driver_user: Optional[str] = None
         self._known_users: set = set()
         self._features: Optional[Dict[str, object]] = None
+        # its network belongs to a forked snapshot or existing (direct:) machine, not known here
+        self.network_inherited = False
 
     # capabilities
 
@@ -584,7 +631,7 @@ class CuaMachine:
         cmd = cua.SpacesdCommand(
             program=argv[0],
             args=list(argv[1:]),
-            env=dict(env),
+            env=_with_given(env),
             cwd=cwd,
             user=user,
             timeout_ms=timeout_ms,
@@ -600,7 +647,10 @@ class CuaMachine:
         return CuaProcess(await self._env.attach(pid, None, cua.ReplayMode.NONE()))
 
     async def list_processes(self) -> List[dict]:
-        return json.loads(await self._env.list_processes(False))
+        procs = json.loads(await self._env.list_processes(False))
+        for p in procs:
+            ((p.get("config") or {}).get("env") or {}).pop(GIVEN_ENV, None)
+        return procs
 
     # files
     #
@@ -712,18 +762,23 @@ class CuaMachine:
                 raise
             made = await self._missing_dirs(posixpath.dirname(path))
             stage = self._stage()
-            await put(stage)
-            await self._as(
-                "root",
-                [
-                    "sh",
-                    "-c",
-                    'mkdir -p -- "$(dirname -- "$1")" && mv -f -- "$2" "$1"',
-                    "_",
-                    path,
-                    stage,
-                ],
-            )
+            try:
+                await put(stage)
+                await self._as(
+                    "root",
+                    [
+                        "sh",
+                        "-c",
+                        _MOVE,
+                        "_",
+                        stage,
+                        path,
+                    ],
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._env.remove(stage, False)
+                raise
             other = other or await self.driver_user()
         if other:
             await self._chown(other, [*made, path])
@@ -750,17 +805,21 @@ class CuaMachine:
             return CuaDownload(await self._env.open_download(path, None, user="root"))
         stage = self._stage()
         me = await self.driver_user()
-        await self._as(
-            "root", ["sh", "-c", 'cp -- "$1" "$2" && chown "$3": "$2"', "_", path, stage, me]
-        )
 
         async def cleanup():
             try:
-                await self._env.remove(stage, False)
-            except Exception:  # noqa: BLE001
-                pass
+                await self._as("root", ["rm", "-f", "--", stage])
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cua-e2b: could not remove the copy %s of a file: %s", stage, e)
 
-        return CuaDownload(await self._env.open_download(stage, None), cleanup)
+        try:
+            await self._as(
+                "root", ["sh", "-c", 'cp -- "$1" "$2" && chown "$3": "$2"', "_", path, stage, me]
+            )
+            return CuaDownload(await self._env.open_download(stage, None), cleanup)
+        except BaseException:
+            await cleanup()
+            raise
 
     async def remove(self, path: str, user: Optional[str] = None) -> None:
         try:
@@ -971,7 +1030,7 @@ class CuaMachine:
                 [
                     "sh",
                     "-c",
-                    'mkdir -p -- "$(dirname -- "$2")" && mv -f -- "$1" "$2"',
+                    _MOVE,
                     "_",
                     old,
                     new,
@@ -1115,7 +1174,9 @@ class CuaMachine:
             # machine, one of your machines or the cloud. The forward closes
             # when its handle is dropped, so it is kept.
             fwd = await self._env.forward_tcp(port, bind)
-            self._forwards[port] = fwd
+            # Another caller may have opened one meanwhile. Its address is in use.
+            if self._forwards.setdefault(port, fwd) is not fwd:
+                await fwd.stop()
         return self._forwards[port].local_addr()
 
     # lifecycle
@@ -1174,10 +1235,21 @@ class CuaMachine:
             try:
                 sb = await self._c.sandboxes().fork(ck, name)
             finally:
-                await self._c.sandboxes().delete_checkpoint(ck)
-        return CuaMachine(
-            self._c, sb.name(), await sb.spacesd(None), sandbox=sb, embedded=self._embedded
-        )
+                # Neither the fork nor its error is undone by a checkpoint that stays.
+                try:
+                    await self._c.sandboxes().delete_checkpoint(ck)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("cua-e2b: could not delete the checkpoint %s: %s", ck, e)
+        try:
+            env = await sb.spacesd(None)
+        except BaseException:
+            # The caller gets no handle to end the running copy with.
+            try:
+                await sb.delete()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cua-e2b: could not delete the failed fork %s: %s", name, e)
+            raise
+        return CuaMachine(self._c, sb.name(), env, sandbox=sb, embedded=self._embedded)
 
     async def _is_paused(self) -> bool:
         return await CuaBackend(self._c).state(self.sandbox_id) == "paused"
@@ -1256,12 +1328,16 @@ class CuaMachine:
             await asyncio.sleep(2)
 
     async def delete(self) -> bool:
+        deleted = await self._delete()
         for fwd in list(self._forwards.values()):
             try:
                 await fwd.stop()
             except Exception:  # noqa: BLE001
                 pass
         self._forwards.clear()
+        return deleted
+
+    async def _delete(self) -> bool:
         try:
             if self._release is not None:
                 # a `direct:` machine is one Space shared by every sandbox: only
@@ -1322,65 +1398,134 @@ def _records_path() -> str:
     return os.path.join(home, "e2b-sandboxes.json")
 
 
-def _load_records() -> dict:
+class StateFileError(SandboxException):
+    """The records file exists but cannot be read. It is left as it is."""
+
+
+def _read_records(path: str) -> dict:
+    """The records in `path`; none when there is no file yet. A file that is
+    there but unreadable is an error, never "no records": the next save would
+    replace every record in it."""
     try:
-        with open(_records_path()) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+        with open(path, encoding="utf-8") as f:
+            records = json.load(f)
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as e:
+        raise StateFileError(
+            f"cannot read the sandbox and template records in {path}: {e}. The file was left "
+            "as it is: repair it, or move it away to start without records"
+        ) from e
+    if not isinstance(records, dict):
+        raise StateFileError(
+            f"the sandbox and template records in {path} are not a JSON object. The file was "
+            "left as it is: repair it, or move it away to start without records"
+        )
+    return records
 
 
-def _save_record(sandbox_id: str, record: Optional[dict]) -> None:
-    """Sets or drops one record. The read-modify-write is serialised across
-    processes with an advisory lock, so many rollout workers on one machine
-    never lose each other's updates."""
+def _load_records() -> dict:
+    path = _records_path()
+    if os.name == "nt" and os.path.exists(path):
+        # Windows cannot replace a file somebody has open: readers take turns
+        # with writers. Elsewhere a reader sees the old file or the new one.
+        with _records_lock(path):
+            return _read_records(path)
+    return _read_records(path)
+
+
+def _write_records(path: str, records: dict) -> None:
+    """Replaces the file in one step, on disk before it takes the old one's
+    place, so a crash leaves the old records or the new ones. Only the user can
+    read it: it holds the metadata and network rules of the callers."""
+    tmp = f"{path}.tmp-{secrets.token_hex(4)}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(records, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    # Nothing below may fail: the new records are in place.
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            fd = os.open(os.path.dirname(path), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+def _edit_records(change: Callable[[dict], T]) -> T:
+    """Runs `change` on the records and saves them, as one step for every
+    process on this machine. Nothing is saved when `change` raises. `change`
+    must not await: the lock is held while it runs."""
     path = _records_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with _records_lock(path):
-        records = _load_records()
+        records = _read_records(path)
+        result = change(records)
+        _write_records(path, records)
+    return result
+
+
+def _save_record(sandbox_id: str, record: Optional[dict]) -> None:
+    """Sets or drops one record."""
+
+    def change(records: dict) -> None:
         if record is None:
             records.pop(sandbox_id, None)
         else:
             records[sandbox_id] = record
-        tmp = f"{path}.tmp-{secrets.token_hex(4)}"
-        with open(tmp, "w") as f:
-            json.dump(records, f)
-        os.replace(tmp, path)
+
+    _edit_records(change)
 
 
 def _update_record(sandbox_id: str, **fields) -> None:
-    """Merges `fields` into one record (a `None` value drops the field) under
-    the records lock."""
-    path = _records_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with _records_lock(path):
-        records = _load_records()
-        record = records.get(sandbox_id, {})
+    """Merges `fields` into one record (a `None` value drops the field)."""
+
+    def change(records: dict) -> None:
+        record = records.setdefault(sandbox_id, {})
         for k, v in fields.items():
             if v is None:
                 record.pop(k, None)
             else:
                 record[k] = v
-        records[sandbox_id] = record
-        tmp = f"{path}.tmp-{secrets.token_hex(4)}"
-        with open(tmp, "w") as f:
-            json.dump(records, f)
-        os.replace(tmp, path)
+
+    _edit_records(change)
 
 
 @contextlib.contextmanager
 def _records_lock(path: str):
-    try:
-        import fcntl
-    except ImportError:  # Windows: single-process use
-        yield
-        return
-    with open(path + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    """An exclusive lock across processes (and threads), beside the file."""
+    with open(path + ".lock", "a+b") as lock:
         try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            import fcntl
+        except ImportError:
+            import msvcrt
+
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EACCES, errno.EDEADLK):
+                        raise
+                    time.sleep(0.01)  # held by another process or thread
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                with contextlib.suppress(OSError):  # closing the file releases it too
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield  # closing the file releases the lock
 
 
 def _has_core_labels() -> bool:
@@ -1400,7 +1545,9 @@ _HAS_EGRESS = _has_core_labels()
 
 def _core_create_options(egress: Optional[dict]) -> dict:
     """Space labels (they mark the Space as an e2b sandbox for every Cua tool)
-    and egress rules, which the core applies before create returns."""
+    and egress rules, which the core enforces from the guest's first
+    instruction. An SDK without them never gets here with rules to apply:
+    `create` refuses those."""
     if not _HAS_EGRESS:
         return {}
     import cua
@@ -1409,6 +1556,24 @@ def _core_create_options(egress: Optional[dict]) -> dict:
     if egress:
         out["egress"] = cua.EgressPolicy(allow=list(egress["allow"]), deny=list(egress["deny"]))
     return out
+
+
+# Images the core starts by forking a saved machine (a checkpoint, a
+# `cua build` result) instead of booting a new one.
+_FORK_IMAGES = ("checkpoint:", "build:")
+
+
+def _refuse_network(where: str, instead: str) -> None:
+    """Refuses a create whose network restriction (`allow_internet_access=False`
+    or `network=` rules) cannot hold from the guest's first instruction.
+    Called before anything is created: a sandbox never starts more open than
+    it was asked to be."""
+    from e2b.exceptions import InvalidArgumentException
+
+    raise InvalidArgumentException(
+        "cua-e2b: allow_internet_access=False and network rules cannot be enforced on "
+        f"{where}, so no sandbox was started. {instead}"
+    )
 
 
 def _forkable() -> bool:
@@ -1435,15 +1600,20 @@ class CuaBackend:
         """The cua client, opened once for the process. The sync API runs on
         its own event-loop thread, so the first caller (from any loop) opens
         it and the others wait on that result."""
-        if self._c is not None:
-            return self._c
-        with self._guard:
-            fut = self._opening
-            owner = fut is None
-            if owner:
-                fut = self._opening = concurrent.futures.Future()
-        if not owner:
-            return await asyncio.wrap_future(fut)
+        while True:
+            if self._c is not None:
+                return self._c
+            with self._guard:
+                opening = self._opening
+                if opening is None:
+                    fut = self._opening = concurrent.futures.Future()
+                    break
+            # Shielded: a waiter that is cancelled must not cancel the result
+            # that the others wait for.
+            c = await asyncio.shield(asyncio.wrap_future(opening))
+            if c is not None:
+                return c
+            # The caller that was opening it was cancelled: open it here.
         try:
             import cua
 
@@ -1460,7 +1630,10 @@ class CuaBackend:
         except BaseException as e:
             with self._guard:
                 self._opening = None  # a later call may try again
-            fut.set_exception(e)
+            if isinstance(e, Exception):
+                fut.set_exception(e)
+            else:  # cancelled or interrupted: that is about this caller only
+                fut.set_result(None)
             raise
 
     async def _daemon_or_embedded(self, cua, address):
@@ -1501,6 +1674,25 @@ class CuaBackend:
         except Exception:  # noqa: BLE001 - a location without checkpoints
             return set()
 
+    @contextlib.asynccontextmanager
+    async def _deleted_on_failure(self, name: str) -> AsyncIterator[List[str]]:
+        """Deletes the new sandbox `name` when the block fails: the caller
+        never gets a handle on it, so nobody else would. The block adds the id
+        of its Space to the list it gets, once it knows it: `kill` finds a
+        sandbox by its record, which may be what could not be saved."""
+        space_ids: List[str] = []
+        try:
+            yield space_ids
+        except BaseException:
+            try:
+                if space_ids:
+                    await (await self.client()).spaces().delete(space_ids[0])
+                else:
+                    await self.kill(name)
+            except Exception as e:  # noqa: BLE001 - keep the first error
+                logger.warning("could not delete the sandbox %s after a failure: %s", name, e)
+            raise
+
     async def create(
         self,
         template: Optional[str],
@@ -1510,10 +1702,18 @@ class CuaBackend:
     ) -> CuaMachine:
         import cua
 
+        restricted = network is not None or bool(egress)
+        on = os.environ.get("CUA_E2B_ON", "auto").strip() or "auto"
+        if restricted and on.lower().startswith("direct:"):
+            _refuse_network(
+                "an existing machine (CUA_E2B_ON=direct:), whose network Cua does not control",
+                "Restrict that machine's network where it runs and create without them, or "
+                "let Cua create the sandbox (CUA_E2B_ON=auto)",
+            )
+        _load_records()  # unreadable records fail here, before there is a VM to lose
         c = await self.client()
         name = f"{NAME_PREFIX}{secrets.token_hex(5)}"
-        on = os.environ.get("CUA_E2B_ON", "auto").strip() or "auto"
-        if on.startswith("direct:"):
+        if on.lower().startswith("direct:"):
             # An existing machine: added as a Space, never created. Every
             # sandbox is the same Space, so the claims on it are counted here
             # (before the add, so a kill racing a create cannot remove it).
@@ -1529,15 +1729,16 @@ class CuaBackend:
                 raise
             with self._guard:
                 self._direct[name] = (info.id, url)
-            _save_record(
-                name,
-                {
-                    "template": template,
-                    "space_id": info.id,
-                    "started_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
-            return CuaMachine(
+            async with self._deleted_on_failure(name):
+                _save_record(
+                    name,
+                    {
+                        "template": template,
+                        "space_id": info.id,
+                        "started_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+            m = CuaMachine(
                 c,
                 name,
                 space.spacesd(),
@@ -1545,6 +1746,9 @@ class CuaBackend:
                 embedded=self._embedded,
                 release=self._release_direct,
             )
+            m.network_inherited = True
+            return m
+        asked = template
         trec = self.template(template) if template else None
         if trec and trec.get("kind") == "snapshot":
             template = trec["snapshot"]
@@ -1553,57 +1757,73 @@ class CuaBackend:
             # `template="macos"` / `"windows"` / `"linux"`: Cua's own image
             # of that OS (a macOS VM needs a Mac host, placed by `on`).
             source = cua.canonical_image(source, None)
-        if source and source in await self._checkpoint_names(c):
-            # A fork keeps its checkpoint's network: a world baked offline
-            # stays offline. With copy-on-write forks (Spaces.fork) the new
-            # sandbox is a Space like any other; older SDKs fork a sandbox.
-            if _HAS_SPACE_FORK:
-                space = await c.spaces().fork(source, name)
-                info = space.info()
+        checkpoint = bool(source) and source in await self._checkpoint_names(c)
+        forked = checkpoint or (source or "").strip().lower().startswith(_FORK_IMAGES)
+        if restricted and forked:
+            # The core's forks take no network settings of their own, and it
+            # does not say which ones a checkpoint has. Rules set on the
+            # fork afterwards would be late: its processes already run.
+            _refuse_network(
+                f"a sandbox forked from a snapshot or template ({asked!r}): it keeps the "
+                "network its snapshot was taken with",
+                "Take the snapshot from a sandbox created with the restriction and create "
+                "from it without these options, or create from an image",
+            )
+        if restricted and egress and not _HAS_EGRESS:
+            _refuse_network(
+                "a new sandbox by this version of the cua SDK, which cannot set egress rules "
+                "before the sandbox runs",
+                "Upgrade `cua`, or use allow_internet_access=False alone for no network",
+            )
+        async with self._deleted_on_failure(name) as space_ids:
+            if checkpoint:
+                # A fork keeps its checkpoint's network: a world baked offline
+                # stays offline. With copy-on-write forks (Spaces.fork) the new
+                # sandbox is a Space like any other; older SDKs fork a sandbox.
+                if _HAS_SPACE_FORK:
+                    space = await c.spaces().fork(source, name)
+                    info = space.info()
+                    space_ids.append(info.id)
+                    m = CuaMachine(
+                        c, info.name, space.spacesd(), space_id=info.id, embedded=self._embedded
+                    )
+                else:
+                    sb = await c.sandboxes().fork(source, name)
+                    env = await sb.spacesd(None)
+                    m = CuaMachine(c, sb.name(), env, sandbox=sb, embedded=self._embedded)
+                if _load_records().get(f"snapshot/{source}", {}).get("cold"):
+                    await m.reboot()  # a filesystem-only snapshot: a cold boot
+            else:
+                created = await c.spaces().create(
+                    cua.SpaceCreateOptions(
+                        image=source,
+                        on=on,
+                        kind=os.environ.get("CUA_E2B_KIND", "vm").strip() or "vm",
+                        name=name,
+                        cpus=_size("CUA_E2B_CPUS", "cpus"),
+                        memory_mb=_size("CUA_E2B_MEMORY_MB", "memory_mb"),
+                        disk_gb=_env_int("CUA_E2B_DISK_GB"),
+                        wait=True,
+                        network=network,
+                        **({"forkable": _forkable()} if _HAS_SPACE_FORK else {}),
+                        **_core_create_options(egress),
+                    )
+                )
+                info = created.space
+                space_ids.append(info.id)
+                space = await c.spaces().space(info.id)
                 m = CuaMachine(
                     c, info.name, space.spacesd(), space_id=info.id, embedded=self._embedded
                 )
-            else:
-                sb = await c.sandboxes().fork(source, name)
-                env = await sb.spacesd(None)
-                m = CuaMachine(c, sb.name(), env, sandbox=sb, embedded=self._embedded)
-            if _load_records().get(f"snapshot/{source}", {}).get("cold"):
-                await m.reboot()  # a filesystem-only snapshot: a cold boot
-        else:
-            created = await c.spaces().create(
-                cua.SpaceCreateOptions(
-                    image=source,
-                    on=on,
-                    kind=os.environ.get("CUA_E2B_KIND", "vm").strip() or "vm",
-                    name=name,
-                    cpus=_size("CUA_E2B_CPUS", "cpus"),
-                    memory_mb=_size("CUA_E2B_MEMORY_MB", "memory_mb"),
-                    disk_gb=_env_int("CUA_E2B_DISK_GB"),
-                    wait=True,
-                    network=network,
-                    **({"forkable": _forkable()} if _HAS_SPACE_FORK else {}),
-                    **_core_create_options(egress),
-                )
+            m.network_inherited = forked
+            _save_record(
+                m.sandbox_id,
+                {
+                    "template": template,
+                    "space_id": m._space_id,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                },
             )
-            info = created.space
-            if _HAS_EGRESS:
-                egress = None  # applied by the core, before create returned
-            space = await c.spaces().space(info.id)
-            m = CuaMachine(c, info.name, space.spacesd(), space_id=info.id, embedded=self._embedded)
-        if egress:
-            try:
-                await m.set_egress(egress["allow"], egress["deny"])
-            except BaseException:
-                await m.delete()
-                raise
-        _save_record(
-            m.sandbox_id,
-            {
-                "template": template,
-                "space_id": m._space_id,
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
         return m
 
     # templates (e2b's `Template.build`): a recipe kept under a name
@@ -1614,6 +1834,22 @@ class CuaBackend:
     async def save_template(self, name: str, record: dict) -> None:
         """Keeps `record` as template `name`."""
         _save_record(f"template/{name}", record)
+
+    def edit_templates(self, change: Callable[[dict], T]) -> T:
+        """Runs `change` on the template records (name -> record) and saves
+        what it did to them, all in one step: builds in other processes wait,
+        and a crash leaves either all of it or none."""
+        prefix = "template/"
+
+        def edit(records: dict) -> T:
+            templates = {k[len(prefix) :]: v for k, v in records.items() if k.startswith(prefix)}
+            result = change(templates)
+            for k in [k for k in records if k.startswith(prefix)]:
+                del records[k]
+            records.update({prefix + name: rec for name, rec in templates.items()})
+            return result
+
+        return _edit_records(edit)
 
     async def delete_template(self, name: str) -> bool:
         rec = self.template(name)
@@ -1704,14 +1940,16 @@ class CuaBackend:
             space_id, url = held
             self._direct_claims[url] -= 1
             last = self._direct_claims[url] <= 0
-        _save_record(name, None)
         if last:
-            c = await self.client()
             try:
-                await c.spaces().delete(space_id)
-            except Exception as e:  # noqa: BLE001
+                await (await self.client()).spaces().delete(space_id)
+            except BaseException as e:
                 if type(e).__name__ != "NotFound":
+                    with self._guard:  # still there: the claim stays, to delete it again
+                        self._direct[name] = held
+                        self._direct_claims[url] += 1
                     raise
+        self.forget(name)
         return True
 
     async def state(self, sandbox_id: str) -> Optional[str]:
@@ -1719,7 +1957,7 @@ class CuaBackend:
         c = await self.client()
         if sandbox_id in self._direct:
             return "running"
-        for s in await self._spaces(c, _load_records()):
+        for s in await self._spaces(c):
             if s.name == sandbox_id:
                 return "paused" if await self._off(c, s) else "running"
         for sb in await c.sandboxes().list("local"):
@@ -1775,13 +2013,15 @@ class CuaBackend:
             pass
 
     def forget(self, sandbox_id: str) -> None:
+        """Drops the record of a sandbox that is gone. It is gone whether or
+        not that works, so a failure is only logged."""
         try:
             _save_record(sandbox_id, None)
-        except OSError:
-            pass
+        except (OSError, StateFileError) as e:
+            logger.warning("cua-e2b: could not drop the record of %s: %s", sandbox_id, e)
 
     @staticmethod
-    async def _spaces(c, records: dict) -> list:
+    async def _spaces(c) -> list:
         """The Spaces of this machine. When the account's other machines cannot
         be listed (signed out / relay refused), the Spaces this machine created
         are resolved one by one from the records, so listing never depends on
@@ -1792,7 +2032,7 @@ class CuaBackend:
             if type(e).__name__ != "Unauthenticated":
                 raise
         out = []
-        for name, rec in records.items():
+        for name, rec in _load_records().items():
             ref = rec.get("space_id") if isinstance(rec, dict) else None
             if not ref or not name.startswith(NAME_PREFIX):
                 continue
@@ -1808,7 +2048,7 @@ class CuaBackend:
         out = []
         seen = set()
         shared = {space_id for space_id, _ in self._direct.values()}
-        for s in await self._spaces(c, records):
+        for s in await self._spaces(c):
             if not s.name.startswith(NAME_PREFIX) or s.id in shared:
                 continue  # a `direct:` machine is listed once per sandbox below
             seen.add(s.name)

@@ -72,7 +72,7 @@ pub struct BundledSkill {
 }
 
 /// The MCP server to register.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AgentMcpServer {
     /// Server name (`cua`).
     #[uniffi(default = "cua")]
@@ -84,6 +84,26 @@ pub struct AgentMcpServer {
     pub args: Vec<String>,
     /// Extra environment.
     pub env: HashMap<String, String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for AgentMcpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            command,
+            args,
+            env,
+        } = self;
+        f.debug_struct("AgentMcpServer")
+            .field("name", name)
+            .field("command", command)
+            .field("args", args)
+            .field("env", &crate::types::sorted_names(env))
+            .finish()
+    }
 }
 
 /// What an operation touched.

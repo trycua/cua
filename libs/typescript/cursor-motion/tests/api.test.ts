@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { driverSnippets, planMove, planSpec, specForStyle, MOTION_STYLES } from '../src/index';
+import { planMove, planSpec, specForStyle, MOTION_STYLES } from '../src/index';
 
 describe('api', () => {
   it('the arc styles are specs', () => {
@@ -20,28 +20,5 @@ describe('api', () => {
       expect(traj.end()).toMatchObject({ x: 500, y: 300 });
       expect(traj.arrivalT).toBeLessThanOrEqual(traj.duration());
     }
-  });
-
-  it('exports the Cua Driver equivalent', () => {
-    const s = driverSnippets(
-      { style: 'comet_swoop', timing: 'fitts', arcSize: 0.4, effects: { glow: true } },
-      'demo'
-    );
-    expect(s.configSet).toEqual([
-      'cua-driver config set cursor.motion.style comet_swoop',
-      'cua-driver config set cursor.motion.timing fitts',
-      'cua-driver config set cursor.motion.effects.glow true',
-    ]);
-    expect(s.cursorMotion).toBe(
-      'cua-driver cursor motion --session demo --style comet_swoop --timing fitts --effects glow=on'
-    );
-    expect(s.setAgentCursorMotion).toEqual({
-      session: 'demo',
-      style: 'comet_swoop',
-      timing: 'fitts',
-      arc_size: 0.4,
-      effects: { glow: true },
-    });
-    expect(s.callOnly).toEqual(['arc_size']);
   });
 });

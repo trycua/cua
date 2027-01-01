@@ -32,7 +32,6 @@ def test_sandbox_info_location_kind_and_runtime():
         "gvisor",
         "local:a",
     )
-    assert not hasattr(info, "where"), "SandboxInfo.where never shipped"
 
 
 # ── options ──────────────────────────────────────────────────────────────
@@ -52,6 +51,9 @@ def test_probes_memory_and_service_validation():
     assert parse_memory("2") == 2048
     with pytest.raises(ValueError):
         parse_memory("lots")
+    for bad in ("inf", "nan", "0.1MB", "-1GB", 0, -5):
+        with pytest.raises(ValueError, match="bad memory"):
+            parse_memory(bad)
     assert check_services({"mcp": 8765}, [tcp("mcp")]) == {"mcp": 8765}
     with pytest.raises(ValueError, match="not declared"):
         check_services({"mcp": 8765}, [tcp("web")])

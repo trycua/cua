@@ -31,6 +31,7 @@
 //! the same command). When `install.ps1` evolves, this code follows it
 //! for free.
 
+use crate::cli::args::AutostartCommand;
 use anyhow::{anyhow, Result};
 
 /// Canonical task name for this installed product.
@@ -142,10 +143,11 @@ fn classify_task_query(success: bool, exit_code: Option<i32>) -> TaskQueryOutcom
 // ── Public API ────────────────────────────────────────────────────────────
 
 /// Register the platform-native autostart entry for `cua-driver serve`.
-/// Idempotent: any existing entry with the same name is replaced.
-pub fn enable() -> Result<()> {
+/// Idempotent: any existing entry with the same name is replaced. `elevated`
+/// says that an earlier `enable` relaunched this process as Administrator.
+pub fn enable(elevated: bool) -> Result<()> {
     let exe = current_exe_for_autostart()?;
-    platform::enable(&exe)
+    platform::enable(&exe, elevated)
 }
 
 /// Remove the autostart entry. No-op if none is registered.
@@ -234,13 +236,18 @@ fn starts_with_drive_letter(path: &str) -> bool {
 ///    `exit 0` is precisely the trap that produced the bug. It also covers a
 ///    process object that came back without an exit code.
 ///
-/// `__INNER_COMMAND__` is substituted with the single-quoted PowerShell string
-/// holding the elevated child's `-Command` argument.
+/// `__EXE__` is substituted with the executable as a PowerShell string. It is
+/// the program to start, never part of an argument: `Start-Process` joins
+/// `-ArgumentList` with spaces and adds no quotes, so an elevated shell that was
+/// given `& "C:\Users\Jane Doe\..."` ran `C:\Users\Jane` instead (#2564).
+///
+/// `--elevated` tells the child that it is the relaunched process. Environment
+/// variables are not reliably inherited across `RunAs`.
 #[cfg(any(target_os = "windows", test))]
 const ELEVATE_PS: &str = r#"
 $p = $null
 try {
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-Command',__INNER_COMMAND__) -Verb RunAs -Wait -PassThru -ErrorAction Stop
+    $p = Start-Process -FilePath __EXE__ -ArgumentList @('autostart','enable','--elevated') -Verb RunAs -Wait -PassThru -ErrorAction Stop
 } catch {
     [Console]::Error.WriteLine("cua-driver: UAC elevation for autostart registration failed: " + $_.Exception.Message)
     exit 1
@@ -252,20 +259,41 @@ if ($null -eq $p -or $null -eq $p.ExitCode) {
 exit $p.ExitCode
 "#;
 
-/// Build the self-elevation script for `exe`.
+/// Run `elevate` unless this process is itself the result of an elevation.
 ///
-/// The elevated child runs `<exe> autostart enable` so the registration happens
-/// inside the elevated process, where the first (direct) attempt succeeds and
-/// does not re-enter the elevation branch.
+/// `RunAs` does not guarantee Administrator rights: under a restricted token
+/// that still reports itself as elevated, Windows skips UAC and starts another
+/// non-admin process. Elevating again from there would never end (#10295).
+#[cfg(any(target_os = "windows", test))]
+fn elevate_at_most_once<T>(
+    already_attempted: bool,
+    elevate: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if already_attempted {
+        return Err(anyhow!(
+            "access denied: the relaunched process still lacks Administrator rights, so \
+             autostart was not registered. Run `{} autostart enable` from an \
+             Administrator PowerShell.",
+            crate::bundle::cli_name()
+        ));
+    }
+    elevate()
+}
+
+/// Build the self-elevation script for `exe`.
 #[cfg(any(target_os = "windows", test))]
 fn elevation_script(exe: &str) -> String {
-    // `& "<exe>" autostart enable` — PowerShell escapes `"` as `` `" `` inside
-    // a double-quoted string.
-    let inner = format!("& \"{}\" autostart enable", exe.replace('"', "`\""));
-    // Embed that as a single-quoted PowerShell string (PS escapes `'` as `''`
-    // inside `'`-strings).
-    let inner_quoted = format!("'{}'", inner.replace('\'', "''"));
-    ELEVATE_PS.replace("__INNER_COMMAND__", &inner_quoted)
+    // Nothing expands inside a single-quoted PowerShell string. A quote in it
+    // is doubled, and PowerShell takes the typographic ones for quotes as well.
+    let mut literal = String::from("'");
+    for c in exe.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            literal.push(c);
+        }
+        literal.push(c);
+    }
+    literal.push('\'');
+    ELEVATE_PS.replace("__EXE__", &literal)
 }
 
 // ── Windows impl ──────────────────────────────────────────────────────────
@@ -280,14 +308,19 @@ mod platform {
     /// install.ps1 surfaces any divergence; the moment install.ps1 changes
     /// shape, this script needs the same edit.
     ///
-    /// **Hidden-console launch (issue #1645):** the task action wraps
-    /// `cua-driver.exe serve` in `powershell -WindowStyle Hidden` +
-    /// `Start-Process -WindowStyle Hidden`. Without this, Task Scheduler
-    /// allocates a new CUI console window (because `cua-driver.exe` is a
-    /// console-subsystem binary) that stays visible on the user's desktop
-    /// for the lifetime of the daemon. The PowerShell wrapper exits
-    /// immediately after spawning the child, leaving only `cua-driver.exe`
-    /// in the process tree.
+    /// **Hidden-console launch (issues #1645, #3983):** the task action runs
+    /// `conhost.exe --headless "<cua-driver.exe>" serve`. `cua-driver.exe` is
+    /// a console-subsystem binary, so launching it directly makes Task
+    /// Scheduler allocate a visible console for the daemon's lifetime
+    /// (#1645). The earlier fix wrapped it in `powershell.exe -WindowStyle
+    /// Hidden`, but `powershell.exe` is itself a console binary: its console
+    /// is created (and, with Windows Terminal as the default terminal on
+    /// Windows 11, a Terminal window is shown) before `-WindowStyle Hidden`
+    /// takes effect, so a window still flashes at every logon. A headless
+    /// conhost gives the daemon a console that is never rendered, so no
+    /// window is created at any point. conhost stays as the daemon's
+    /// console host, so the task instance stays `Running` while the daemon
+    /// lives (ExecutionTimeLimit is already unlimited).
     ///
     /// **RunLevel = Highest** (since 2026-05-21): the daemon is registered to
     /// run at the user's elevated/admin token rather than the filtered
@@ -319,17 +352,13 @@ if ($env:USERDOMAIN -and $env:USERDOMAIN -ne 'WORKGROUP' -and $env:USERDOMAIN -n
     $domain = $env:COMPUTERNAME
 }
 $user = "$domain\$env:USERNAME"
-# Use a hidden PowerShell wrapper as the task action so Windows never
-# allocates a visible console window when the daemon is launched at
-# logon. cua-driver.exe is a CUI (console-subsystem) binary: without
-# this wrapper, Task Scheduler allocates a new console and the window
-# stays on the user's desktop for the lifetime of the daemon (issue #1645).
-# Start-Process -WindowStyle Hidden spawns the child fully detached;
-# the powershell.exe wrapper exits immediately after, leaving only the
-# cua-driver.exe daemon in the process tree.
+# Launch the daemon under a headless conhost so no console window is ever
+# shown at logon. cua-driver.exe is a CUI (console-subsystem) binary, and a
+# powershell.exe -WindowStyle Hidden wrapper still flashes its own console
+# (a Windows Terminal window on Windows 11) before hiding (#1645, #3983).
 $action = New-ScheduledTaskAction `
-    -Execute 'powershell.exe' `
-    -Argument "-NoProfile -WindowStyle Hidden -NonInteractive -Command `"Start-Process -FilePath '$env:CUA_DRIVER_AS_EXE' -ArgumentList 'serve' -WindowStyle Hidden -WorkingDirectory '$env:USERPROFILE'`"" `
+    -Execute "$env:SystemRoot\System32\conhost.exe" `
+    -Argument "--headless `"$env:CUA_DRIVER_AS_EXE`" serve" `
     -WorkingDirectory $env:USERPROFILE
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
@@ -346,7 +375,7 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
 # the authorized parent daemon rather than exposed to public clients. See #1602.
 "#;
 
-    pub fn enable(exe: &str) -> Result<()> {
+    pub fn enable(exe: &str, elevated: bool) -> Result<()> {
         // First attempt: register directly. Works when called from an
         // already-elevated context (install.ps1's self-elevated child shell,
         // or a user running cua-driver autostart enable from an admin
@@ -378,15 +407,14 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
             ));
         }
 
-        // Access-denied — caller is at Medium IL but the task wants Highest.
-        // Self-elevate via ShellExecute "runas" verb, which fires the UAC
-        // prompt. The elevated child runs the same registration via
-        // powershell -Command, with the registered binary path injected as
-        // an env var (durable across the elevation boundary).
-        eprintln!("cua-driver: registering autostart at RunLevel=Highest needs admin.");
-        eprintln!("cua-driver: triggering UAC prompt — accept it to register the task.");
+        // Access-denied — the caller lacks the admin rights that Highest needs.
+        // Self-elevate via ShellExecute "runas" verb, which normally fires the
+        // UAC prompt. The relaunched child runs `<exe> autostart enable` again,
+        // marked so that it cannot elevate a second time.
+        let elevated_status = elevate_at_most_once(elevated, || {
+            eprintln!("cua-driver: registering autostart at RunLevel=Highest needs admin.");
+            eprintln!("cua-driver: triggering UAC prompt — accept it to register the task.");
 
-        let elevated_status = {
             use std::os::windows::process::CommandExt;
             // CREATE_NO_WINDOW = 0x08000000 — keep the elevated child's
             // console out of the foreground; PowerShell already runs hidden
@@ -401,17 +429,18 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
                 .args(["-NoProfile", "-NonInteractive", "-Command", &outer])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
-                .map_err(|e| anyhow!("failed to spawn elevation helper: {e}"))?
-        };
+                .map_err(|e| anyhow!("failed to spawn elevation helper: {e}"))
+        })?;
 
         if elevated_status.success() {
             confirm_registered()
         } else {
             Err(anyhow!(
-                "self-elevation for autostart registration failed (exit {}). The UAC \
-                 prompt was probably dismissed. Re-run `cua-driver autostart enable` \
-                 and accept the prompt, or run install.ps1 -AutoStart which has the \
-                 same self-elevation flow. See https://github.com/trycua/cua/issues/1602.",
+                "self-elevation for autostart registration failed (exit {}). Either the \
+                 UAC prompt was dismissed, or the relaunched process could not register \
+                 the task, for example because it still lacks Administrator rights. Re-run \
+                 `cua-driver autostart enable` and accept the prompt, or run it from an \
+                 Administrator PowerShell. See https://github.com/trycua/cua/issues/1602.",
                 elevated_status.code().unwrap_or(-1)
             ))
         }
@@ -592,7 +621,7 @@ mod platform {
          LaunchAgent recipe. Linux users: same script registers a systemd \
          --user unit. A cross-platform impl is tracked as a follow-up.";
 
-    pub fn enable(_exe: &str) -> Result<()> {
+    pub fn enable(_exe: &str, _elevated: bool) -> Result<()> {
         Err(anyhow!(NOT_YET))
     }
     pub fn disable() -> Result<()> {
@@ -609,57 +638,29 @@ mod platform {
 // ── CLI dispatcher ────────────────────────────────────────────────────────
 
 /// `cua-driver autostart <subcommand>` entry point. Prints user-facing
-/// output and exits the process via `std::process::exit` so the caller
-/// (main) doesn't need to plumb back an exit code for every subcommand.
-pub fn run_autostart_cmd(subcommand: &str) {
-    let (verb_result, success_text): (Result<()>, String) = match subcommand {
-        "enable" => (
-            enable(),
+/// output, and exits the process on failure.
+pub fn run_autostart_cmd(command: AutostartCommand) {
+    let task = task_name();
+    let result = match command {
+        AutostartCommand::Status => status().map(|status| status.tag().to_owned()),
+        AutostartCommand::Enable { elevated } => enable(elevated).map(|()| {
             format!(
-                "Registered autostart entry '{}'.\n  \
-             {} serve will start at every interactive logon.",
-                task_name(),
+                "Registered autostart entry '{task}'.\n  {} serve will start at every interactive logon.",
                 crate::bundle::cli_name()
-            ),
-        ),
-        "disable" => (
-            disable(),
-            format!(
-                "Removed autostart entry '{}' (no-op if it was already absent).",
-                task_name()
-            ),
-        ),
-        "status" => match status() {
-            Ok(s) => {
-                println!("{}", s.tag());
-                std::process::exit(0);
-            }
-            Err(e) => {
-                eprintln!("cua-driver autostart status: {e}");
-                std::process::exit(1);
-            }
-        },
-        "kick" => (
-            kick(),
-            format!(
-                "Started autostart entry '{}' for the current session.",
-                task_name()
-            ),
-        ),
-        other => {
-            eprintln!("Unknown autostart subcommand: {other:?}");
-            eprintln!("Usage: cua-driver autostart {{enable|disable|status|kick}}");
-            std::process::exit(64);
+            )
+        }),
+        AutostartCommand::Disable => disable().map(|()| {
+            format!("Removed autostart entry '{task}' (no-op if it was already absent).")
+        }),
+        AutostartCommand::Kick => {
+            kick().map(|()| format!("Started autostart entry '{task}' for the current session."))
         }
     };
-    match verb_result {
-        Ok(()) => {
-            println!("{success_text}");
-            std::process::exit(0);
-        }
-        Err(e) => {
-            eprintln!("cua-driver autostart {subcommand}: {e}");
-            std::process::exit(1);
+    match result {
+        Ok(message) => println!("{message}"),
+        Err(error) => {
+            eprintln!("cua-driver autostart: {error}");
+            crate::cli::exit(1);
         }
     }
 }
@@ -669,24 +670,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_task_path_strips_short_extended_drive_prefix() {
+    fn windows_task_path_strips_only_a_short_extended_drive_prefix() {
         assert_eq!(
             windows_task_path(r"\\?\C:\Users\Example\cua-driver.exe".to_owned()),
             r"C:\Users\Example\cua-driver.exe"
         );
-    }
-
-    #[test]
-    fn windows_task_path_preserves_extended_unc_path() {
-        let path = r"\\?\UNC\server\share\cua-driver.exe";
-        assert_eq!(windows_task_path(path.to_owned()), path);
-    }
-
-    #[test]
-    fn windows_task_path_preserves_extended_long_drive_path() {
-        let path = format!(r"\\?\C:\{}\cua-driver.exe", "nested".repeat(50));
-        assert!(path.len() >= 260);
-        assert_eq!(windows_task_path(path.clone()), path);
+        let long = format!(r"\\?\C:\{}\cua-driver.exe", "nested".repeat(50));
+        for path in [r"\\?\UNC\server\share\cua-driver.exe", &long] {
+            assert_eq!(windows_task_path(path.to_owned()), path);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -761,34 +753,49 @@ mod tests {
 
     // ── Self-elevation exit-code semantics (#3179) ────────────────────────
 
-    #[test]
-    fn elevation_script_guards_every_failure_path() {
-        let script = elevation_script(r"C:\Cua\cua-driver.exe");
+    /// The program and the argument list the script hands to `Start-Process`.
+    fn elevated_command(script: &str) -> (String, Vec<String>) {
+        /// Read one single-quoted PowerShell string and return what follows it.
+        fn literal(text: &str) -> (String, &str) {
+            let is_quote = |c: char| matches!(c, '\'' | '\u{2018}'..='\u{201b}');
+            let mut value = String::new();
+            let mut chars = text.char_indices().skip(1).peekable();
+            while let Some((at, c)) = chars.next() {
+                if is_quote(c) && chars.next_if(|&(_, next)| is_quote(next)).is_none() {
+                    return (value, &text[at + c.len_utf8()..]);
+                }
+                value.push(c);
+            }
+            panic!("unterminated string: {text}");
+        }
 
-        // Promotes the declined-UAC non-terminating error to a terminating one.
-        assert!(script.contains("-ErrorAction Stop"), "{script}");
-        assert!(script.contains("catch {"), "{script}");
-        // Defence in depth: `exit $null` exits 0, which is the trap that made a
-        // dismissed prompt look like a successful registration.
-        assert!(
-            script.contains("if ($null -eq $p -or $null -eq $p.ExitCode)"),
-            "{script}"
-        );
-        assert!(!script.contains("__INNER_COMMAND__"), "{script}");
-        assert!(
-            script.contains(r#"'& "C:\Cua\cua-driver.exe" autostart enable'"#),
-            "{script}"
-        );
+        let (_, program) = script.split_once("-FilePath ").unwrap();
+        let (program, _) = literal(program);
+        let (_, mut rest) = script.split_once("-ArgumentList @(").unwrap();
+        let mut arguments = Vec::new();
+        while !rest.starts_with(')') {
+            let (argument, after) = literal(rest.trim_start_matches(','));
+            arguments.push(argument);
+            rest = after;
+        }
+        (program, arguments)
     }
 
     #[test]
-    fn elevation_script_escapes_quotes_in_the_executable_path() {
-        let script = elevation_script("C:\\o'brien\\a\"b\\cua-driver.exe");
-
-        // `'` doubled for the single-quoted PowerShell string, `"` backtick-
-        // escaped for the double-quoted call operator argument.
-        assert!(script.contains("o''brien"), "{script}");
-        assert!(script.contains("a`\"b"), "{script}");
+    fn elevation_starts_the_driver_itself_whatever_its_path_contains() {
+        for exe in [
+            r"C:\Cua\cua-driver.exe",
+            r"C:\Users\Jane Doe\cua-driver.exe",
+            r"C:\Users\R&D (x86); a\cua-driver.exe",
+            r"C:\Users\$env:TEMP $(1)`n\cua-driver.exe",
+            r"C:\Users\o'brien\cua-driver.exe",
+            // PowerShell reads these as single quotes too.
+            "C:\\Users\\o\u{2018}\u{2019}\u{201a}\u{201b}brien\\cua-driver.exe",
+        ] {
+            let (program, arguments) = elevated_command(&elevation_script(exe));
+            assert_eq!(program, exe, "started with {arguments:?}");
+            assert_eq!(arguments, ["autostart", "enable", "--elevated"]);
+        }
     }
 
     /// Run the shipped elevation script against a stubbed `Start-Process`.
@@ -798,6 +805,11 @@ mod tests {
     /// exit-code contract testable in CI at all.
     #[cfg(target_os = "windows")]
     fn elevation_script_exit_code(stub_body: &str) -> i32 {
+        stubbed_elevation_exit_code(r"C:\Cua\cua-driver.exe", stub_body)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn stubbed_elevation_exit_code(exe: &str, stub_body: &str) -> i32 {
         use std::process::Command;
 
         let temp = tempfile::tempdir().unwrap();
@@ -809,7 +821,7 @@ mod tests {
              [switch]$Wait,[switch]$PassThru)\n\
              {stub_body}\n\
              }}\n{}",
-            elevation_script(r"C:\Cua\cua-driver.exe")
+            elevation_script(exe)
         );
         std::fs::write(&script_path, contents).unwrap();
 
@@ -827,120 +839,137 @@ mod tests {
         status.code().expect("powershell reported no exit code")
     }
 
-    /// The regression itself: declining UAC raises a non-terminating error, so
-    /// the pre-fix `$p = Start-Process ...; exit $p.ExitCode` exited 0 and
-    /// `enable()` reported a registered autostart entry (#3179).
+    /// Declining UAC raises a non-terminating error, which once read as
+    /// success and left `enable()` reporting an entry that did not exist (#3179).
     #[cfg(target_os = "windows")]
     #[test]
-    fn declined_uac_exits_non_zero() {
-        let declined = "Write-Error 'This command cannot be run due to the error: \
-                        The operation was canceled by the user.'";
-        assert_eq!(elevation_script_exit_code(declined), 1);
+    fn elevation_forwards_the_child_exit_code_and_never_invents_success() {
+        for (start_process, exit) in [
+            ("Write-Error 'The operation was canceled by the user.'", 1),
+            ("return $null", 1),
+            ("return [pscustomobject]@{ ExitCode = $null }", 1),
+            ("return [pscustomobject]@{ ExitCode = 0 }", 0),
+            ("return [pscustomobject]@{ ExitCode = 3 }", 3),
+        ] {
+            assert_eq!(
+                elevation_script_exit_code(start_process),
+                exit,
+                "{start_process}"
+            );
+        }
     }
 
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn absent_process_object_exits_non_zero() {
-        assert_eq!(elevation_script_exit_code("return $null"), 1);
-    }
+    // ── At most one self-elevation per chain (#10295) ─────────────────────
 
+    /// Let the real `Start-Process` start a harmless stub, without the UAC
+    /// prompt, and check what the stub receives.
     #[cfg(target_os = "windows")]
     #[test]
-    fn absent_child_exit_code_exits_non_zero() {
+    fn relaunched_command_marks_the_child_as_already_elevated() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("o'brien test");
+        std::fs::create_dir(&dir).unwrap();
+        let stub = dir.join("stub driver.cmd");
+        std::fs::write(
+            &stub,
+            "@echo off\r\n\
+             > \"%~dp0seen.txt\" echo [%*]\r\n",
+        )
+        .unwrap();
+
+        let start = "return Microsoft.PowerShell.Management\\Start-Process \
+                     -FilePath $FilePath -ArgumentList $ArgumentList \
+                     -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop";
         assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = $null }"),
-            1
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn accepted_uac_forwards_the_child_exit_code() {
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = 0 }"),
+            stubbed_elevation_exit_code(&stub.to_string_lossy(), start),
             0
         );
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = 3 }"),
-            3
+        let seen = std::fs::read_to_string(dir.join("seen.txt")).unwrap();
+        assert_eq!(seen.trim(), "[autostart enable --elevated]");
+    }
+
+    #[test]
+    fn denied_child_errors_without_elevating_again() {
+        let mut elevations = 0;
+        let error = elevate_at_most_once(true, || {
+            elevations += 1;
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(elevations, 0);
+        assert!(
+            error.contains("still lacks Administrator rights"),
+            "{error}"
         );
+        assert!(error.contains("Administrator PowerShell"), "{error}");
+    }
+
+    /// Unmarked: the shipped script calls the stubbed `Start-Process` once.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn denied_first_attempt_elevates_exactly_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let calls = temp.path().join("calls.txt");
+        let stub = format!(
+            "[IO.File]::AppendAllText('{}', \"$Verb`n\")\n\
+             return [pscustomobject]@{{ ExitCode = 0 }}",
+            calls.display().to_string().replace('\'', "''")
+        );
+
+        let code = elevate_at_most_once(false, || Ok(elevation_script_exit_code(&stub))).unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "RunAs\n");
     }
 
     // ── Post-registration verification ────────────────────────────────────
 
     #[test]
-    fn present_task_confirms_registration() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::Registered),
-            RegistrationCheck::Confirmed
-        );
-    }
-
-    #[test]
-    fn absent_task_contradicts_reported_success() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::NotRegistered),
-            RegistrationCheck::Missing
-        );
-    }
-
-    #[test]
-    fn unanswerable_query_is_never_a_false_failure() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::PermissionDenied),
-            RegistrationCheck::Unverifiable
-        );
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::Unknown),
-            RegistrationCheck::Unverifiable
-        );
-    }
-
-    #[test]
-    fn successful_task_query_is_registered() {
-        assert_eq!(
-            classify_task_query(true, Some(0)),
-            TaskQueryOutcome::Registered
-        );
-        assert_eq!(
-            classify_task_query(true, Some(HRESULT_ACCESS_DENIED as i32)),
-            TaskQueryOutcome::Registered
-        );
-    }
-
-    #[test]
-    fn file_not_found_is_not_registered() {
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_FILE_NOT_FOUND as i32)),
-            TaskQueryOutcome::NotRegistered
-        );
-    }
-
-    #[test]
-    fn access_failure_is_permission_denied() {
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_ACCESS_DENIED as i32)),
-            TaskQueryOutcome::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn unrecognized_failure_is_unknown() {
-        const HRESULT_PATH_NOT_FOUND: u32 = 0x8007_0003;
-        const HRESULT_RPC_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
-
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_PATH_NOT_FOUND as i32)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_RPC_SERVER_UNAVAILABLE as i32)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(
-            classify_task_query(false, Some(1)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(classify_task_query(false, None), TaskQueryOutcome::Unknown);
+    fn a_registration_check_only_fails_when_the_task_is_known_to_be_missing() {
+        use RegistrationCheck::{Confirmed, Missing, Unverifiable};
+        use TaskQueryOutcome::{NotRegistered, PermissionDenied, Registered, Unknown};
+        const RPC_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
+        for (success, code, outcome, check) in [
+            (true, Some(0), Registered, Confirmed),
+            (
+                true,
+                Some(HRESULT_ACCESS_DENIED as i32),
+                Registered,
+                Confirmed,
+            ),
+            (
+                false,
+                Some(HRESULT_FILE_NOT_FOUND as i32),
+                NotRegistered,
+                Missing,
+            ),
+            (
+                false,
+                Some(HRESULT_ACCESS_DENIED as i32),
+                PermissionDenied,
+                Unverifiable,
+            ),
+            (
+                false,
+                Some(RPC_SERVER_UNAVAILABLE as i32),
+                Unknown,
+                Unverifiable,
+            ),
+            (false, Some(1), Unknown, Unverifiable),
+            (false, None, Unknown, Unverifiable),
+        ] {
+            assert_eq!(
+                classify_task_query(success, code),
+                outcome,
+                "{success} {code:?}"
+            );
+            assert_eq!(
+                classify_registration_check(outcome),
+                check,
+                "{success} {code:?}"
+            );
+        }
     }
 }

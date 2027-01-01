@@ -18,7 +18,7 @@ import { cn, isMacPlatform } from "@/lib/utils";
 
 import { AgentTile, MemberAvatar } from "./avatar";
 import { ChildSpaceRow, SubagentRow } from "./child-rows";
-import { FailureComputerContext, FailureNote, type FailureComputer } from "./failure-note";
+import { FailureComputerContext, FailureNote, FailureSummary, type FailureComputer } from "./failure-note";
 import { AgentName, AiTag, holderNames, MemberEventNote } from "./identity";
 import { MentionChip, ProfileTrigger } from "./profile-card";
 import { waitingFor } from "./rights";
@@ -86,8 +86,10 @@ export function ThreadView({
   const ref = useRef<HTMLDivElement | null>(null);
   const atEnd = useRef(true);
   const opened = useRef(false);
-  // Older entries read in above: keep what you were looking at in place.
-  const keep = useRef<number | null>(null);
+  // Older entries being read in above: how tall the thread was and what it
+  // started with, to keep what you were looking at in place.
+  const keep = useRef<{ height: number; first: string } | null>(null);
+  const [reads, setReads] = useState(0);
   const first = items.length ? items[0]!.key : "";
   const last = items.length ? items[items.length - 1]!.key : "";
   // Your own message just went in: the thread follows it to the end, wherever you were reading.
@@ -98,9 +100,12 @@ export function ThreadView({
     if (!el || !items.length) return;
     if (mineLast && opened.current) atEnd.current = true;
     if (keep.current !== null) {
-      el.scrollTop += el.scrollHeight - keep.current;
-      keep.current = null;
-      return;
+      const was = keep.current;
+      keep.current = { height: el.scrollHeight, first };
+      if (was.first !== first) {
+        el.scrollTop += el.scrollHeight - was.height;
+        return;
+      }
     }
     if (!opened.current) {
       opened.current = true;
@@ -117,6 +122,12 @@ export function ThreadView({
     // Follows the first and last items, not every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [first, last, items.length, mineLast]);
+  // A read of older entries ended, and what it brought is on the page (the
+  // effect above placed it): the next scroll to the top may ask again.
+  useLayoutEffect(() => {
+    keep.current = null;
+    if (ref.current) ref.current.style.overflowAnchor = "";
+  }, [reads]);
   // The mini-player moved to (or grew at) the bottom: keep the newest entry in view above it.
   useLayoutEffect(() => {
     const el = ref.current;
@@ -142,11 +153,11 @@ export function ThreadView({
         const el = e.currentTarget;
         atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         if (el.scrollTop < 80 && onReachTop && keep.current === null) {
-          keep.current = el.scrollHeight;
-          void onReachTop().then(() => {
-            // Nothing came in: the next scroll to the top may ask again.
-            if (ref.current && keep.current === ref.current.scrollHeight) keep.current = null;
-          });
+          keep.current = { height: el.scrollHeight, first };
+          // A browser that keeps the place itself (WebKit does not) would move it a second time.
+          el.style.overflowAnchor = "none";
+          const ended = () => setReads((n) => n + 1);
+          void onReachTop().then(ended, ended);
         }
       }}
       // Soft fades at the edges: an entry cut off there reads as scrolled, not broken.
@@ -394,7 +405,15 @@ function Message({
           {status ? <span className="shrink-0">{status}</span> : null}
         </div>
         {quote ? <ReplyQuote quote={quote} roster={roster} /> : null}
-        {entry.text && !hideText ? <ThreadText text={entry.text} handles={roster.handles} /> : null}
+        {entry.text && !hideText ? (
+          entry.failure ? (
+            <FailureSummary failure={entry.failure} harness={who.harness ?? ""}>
+              <ThreadText text={entry.text} handles={roster.handles} />
+            </FailureSummary>
+          ) : (
+            <ThreadText text={entry.text} handles={roster.handles} />
+          )
+        ) : null}
         {entry.failure ? <FailureNote failure={entry.failure} harness={who.harness ?? ""} taskText={task?.text ?? null} onRetry={task?.onRetry} /> : null}
         {entry.view ? <ViewLine view={entry.view} /> : null}
         {footnote ? (

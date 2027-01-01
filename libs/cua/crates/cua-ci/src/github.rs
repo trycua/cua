@@ -406,8 +406,17 @@ impl GitHubClient {
                 .await
                 .map_err(|e| Error::GitHub(format!("{method} {path}: {}", e.without_url())))?;
             let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let text = resp.text().await;
+            // A success that cannot be read is no answer: taken as empty, a
+            // list of runners would say that there are none.
+            let v: Value = if matches!(status, 200 | 201) {
+                let text = text
+                    .map_err(|e| Error::GitHub(format!("{method} {path}: {}", e.without_url())))?;
+                serde_json::from_str(&text)
+                    .map_err(|e| Error::GitHub(format!("{method} {path}: not JSON: {e}")))?
+            } else {
+                serde_json::from_str(&text.unwrap_or_default()).unwrap_or(Value::Null)
+            };
             // An installation token GitHub no longer accepts (revoked,
             // clock skew): buy a fresh one once.
             if status == 401
@@ -993,6 +1002,42 @@ mod tests {
         assert_eq!(gh.delete_runner(3).await.unwrap(), DeleteOutcome::NotFound);
         // One installation token for every call: it is cached.
         assert_eq!(fake.token_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The pool deletes the Spaces of runners that GitHub does not list.
+    #[tokio::test]
+    async fn a_runner_list_that_cannot_be_read_is_an_error_not_an_empty_list() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let body = r#"{"total_count":1,"runners":[{"id":1,"name":"r","busy":true}]}"#;
+        // The connection drops halfway; a proxy answers with a page.
+        for (length, sent) in [(body.len(), &body[..20]), (13, "<html></html>")] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&b[..n]);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(sent.as_bytes()).await.unwrap();
+                s.shutdown().await.unwrap();
+            });
+            let gh = GitHubClient::new(
+                &url,
+                Scope::parse("repo:a/b").unwrap(),
+                Credentials::Token(Secret::new("t")),
+            )
+            .unwrap();
+            let e = gh.list_runners().await.unwrap_err().to_string();
+            assert!(e.contains("GET repos/a/b/actions/runners"), "{e}");
+        }
     }
 
     #[tokio::test]

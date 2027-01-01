@@ -73,6 +73,8 @@ impl Exchange {
             issuer,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                // A redirect would carry the token on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             login_url: login_url.trim_end_matches('/').into(),
@@ -155,6 +157,7 @@ impl Exchange {
                 "Microsoft Entra answered without an access token".into(),
             ));
         }
-        Ok((token, now_secs() + v["expires_in"].as_u64().unwrap_or(3600)))
+        let lasts = v["expires_in"].as_u64().unwrap_or(3600);
+        Ok((token, now_secs().saturating_add(lasts)))
     }
 }

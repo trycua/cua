@@ -14,7 +14,9 @@
  *  - `cua_node_runtime.node`: the pinned uniffi-bindgen-react-native N-API
  *    runtime, rebuilt Electron-safe by libs/cua/scripts/build-node-runtime.mjs;
  *  - `cua` (`cua.exe`): the Spaces build of the CLI (`cua-spaces-cli`), which
- *    the app starts its daemon with and installs on PATH.
+ *    the app starts its daemon with and installs on PATH;
+ *  - `cua-netgw.exe` (Windows x64/arm64, Go; `libs/cua/netgw`): the network
+ *    gateway QEMU VMs route secure networking through, beside `cua.exe`.
  *
  * `--bindings` also regenerates the TypeScript bindings of that library into
  * `src/native/generated/` (committed, like the Swift app's binding in
@@ -136,8 +138,93 @@ function buildNative() {
   strip(join(outDir, libraryName), "lib");
   strip(join(outDir, "cua_node_runtime.node"), "lib");
   strip(join(outDir, cliName), "exe");
+  if (platform === "win32") buildNetgw();
   if (platform === "win32" && arch === "x64") buildGuestInit();
   console.log(`native layer for ${target} in ${outDir}`);
+}
+
+/** Node arch -> Go's GOARCH for cua-netgw.exe. */
+const GO_ARCH = { x64: "amd64", arm64: "arm64" };
+/** Node arch -> PE COFF FileHeader.Machine (0x8664 AMD64, 0xaa64 ARM64). */
+const PE_MACHINE = { x64: 0x8664, arm64: 0xaa64 };
+const DEFAULT_GOPROXY = "https://proxy.golang.org|https://goproxy.io|direct";
+
+/** Version embedded into `cua-netgw -version`: explicit override, else libs/cua/VERSION. */
+export function netgwVersion(cuaDir = cuaRoot, env = process.env) {
+  const override = env.CUA_NETGW_VERSION?.trim();
+  if (override) return override;
+  const fromFile = readFileSync(join(cuaDir, "VERSION"), "utf8").trim();
+  if (!fromFile) throw new Error(`empty ${join(cuaDir, "VERSION")}`);
+  return fromFile;
+}
+
+/** Output path, arguments, environment and expected PE machine for building cua-netgw.exe directly with `go`. */
+export function netgwBuildSpec(targetPlatform, targetArch, dir, version, env = process.env) {
+  if (targetPlatform !== "win32") return null;
+  const goArch = GO_ARCH[targetArch];
+  if (!goArch) throw new Error(`unsupported arch for cua-netgw.exe: ${targetArch}`);
+  const output = join(dir, "cua-netgw.exe");
+  return {
+    output,
+    goArch,
+    machine: PE_MACHINE[targetArch],
+    args: ["build", "-trimpath", "-buildvcs=false", "-ldflags", `-s -w -X main.version=${version}`, "-o", output, "./cmd/cua-netgw"],
+    env: {
+      ...env,
+      CGO_ENABLED: "0",
+      GOOS: "windows",
+      GOARCH: goArch,
+      GOPROXY: env.GOPROXY || DEFAULT_GOPROXY,
+    },
+  };
+}
+
+/** Reads a PE buffer's COFF Machine field (uint16 LE), or null when the header is not valid PE. */
+export function peMachine(bytes) {
+  if (bytes.length < 0x40 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) return null;
+  const offset = bytes.readUInt32LE(0x3c);
+  if (offset + 6 > bytes.length) return null;
+  if (bytes[offset] !== 0x50 || bytes[offset + 1] !== 0x45 || bytes[offset + 2] !== 0 || bytes[offset + 3] !== 0) return null;
+  return bytes.readUInt16LE(offset + 4);
+}
+
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+function sleepMs(ms) {
+  Atomics.wait(sleepBuf, 0, 0, ms);
+}
+
+/**
+ * Windows QEMU VMs route secure networking through `cua-netgw.exe` (Go,
+ * CGO_ENABLED=0; libs/cua/netgw), shipped next to `cua.exe` where
+ * `cua_vmm::netgw::bin()` looks. Calls `go` directly instead of `build.sh` so
+ * `pnpm native` works from cmd.exe and PowerShell without Git Bash.
+ */
+function buildNetgw() {
+  const spec = netgwBuildSpec(platform, arch, outDir, netgwVersion());
+  if (!spec) return;
+  const netgwDir = join(cuaRoot, "netgw");
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    console.log("> go mod download");
+    const dl = spawnSync("go", ["mod", "download"], { cwd: netgwDir, env: spec.env, stdio: "inherit" });
+    if (dl.error) {
+      if (dl.error.code === "ENOENT") {
+        throw new Error("Go is missing: install Go matching libs/cua/netgw/go.mod to build cua-netgw.exe (e.g. winget install GoLang.Go)");
+      }
+      throw dl.error;
+    }
+    if (dl.status === 0) break;
+    if (attempt >= 4) throw new Error(`go mod download exited with status ${dl.status}`);
+    console.warn(`warning: go mod download failed (attempt ${attempt}/4); retrying in ${attempt * 15}s`);
+    sleepMs(attempt * 15_000);
+  }
+  run("go", spec.args, { cwd: netgwDir, env: spec.env });
+  if (!existsSync(spec.output)) throw new Error(`missing ${spec.output}`);
+  const got = peMachine(readFileSync(spec.output));
+  if (got !== spec.machine) {
+    throw new Error(
+      `unexpected PE machine for ${spec.output}: got ${got === null ? "invalid" : `0x${got.toString(16)}`}, expected 0x${spec.machine.toString(16)}`,
+    );
+  }
 }
 
 /**

@@ -236,20 +236,22 @@ impl SpacesdClient {
             let version = self
                 .capabilities()
                 .await
-                .map(|c| c.version)
+                .map(|c| crate::error::printable(&c.version))
                 .unwrap_or_default();
             return Err(unsupported(format!(
                 "cua-spacesd {version} does not advertise {TUNNEL_FORWARD_FEATURE:?}; \
                  upgrade the driver in the sandbox image"
             )));
         }
-        let ticket = mint(self, &options).await?;
+        // Before the guest opens its end: that one would stay open when this
+        // one can't.
         let listener = TcpListener::bind(options.bind)
             .await
             .map_err(|e| Error::Transport(format!("cannot listen on {}: {e}", options.bind)))?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| Error::Transport(e.to_string()))?;
+        let ticket = mint(self, &options).await?;
         let shared = Arc::new(Shared {
             client: self.clone(),
             forward_ids: Mutex::new(vec![ticket.forward_id.clone()]),
@@ -271,31 +273,33 @@ impl SpacesdClient {
     /// Opens a WebSocket to a driver-relative path (such as the `ws_path` of
     /// a tunnel, hotspot or media ticket) with this client's endpoint, path
     /// prefix and gateway credentials.
-    pub async fn open_websocket(
-        &self,
-        ws_path: &str,
-    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>>
-    {
+    pub async fn open_websocket(&self, ws_path: &str) -> Result<crate::RoutedWebSocket> {
         let options = &self.inner.options;
         let url = options.endpoint.ws_url(ws_path);
         let mut request = url
             .as_str()
             .into_client_request()
             .map_err(|e| Error::Protocol(format!("invalid WebSocket URL: {e}")))?;
-        HeaderInjector::new(&options.channel_config())?
-            .apply(&mut request)
+        // For errors, which callers log: the query holds the ticket, a
+        // credential that opens the tunnel until it expires.
+        let shown = url.split_once('?').map_or(url.as_str(), |(base, _)| base);
+        // Same proxy routing as RPC; the deadline covers the whole setup,
+        // fetching the gateway credentials included.
+        let deadline = options.connect_timeout.max(Duration::from_secs(5));
+        let started = tokio::time::Instant::now();
+        let injector = HeaderInjector::new(&options.channel_config())?;
+        tokio::time::timeout(deadline, injector.apply(&mut request))
             .await
+            .map_err(|_| Error::Transport(format!("WebSocket {shown}: timed out")))?
             .map_err(|e| Error::Transport(e.to_string()))?;
         ensure_crypto_provider();
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_TUNNEL_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_TUNNEL_MESSAGE_BYTES));
-        let connect = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
-        match tokio::time::timeout(options.connect_timeout.max(Duration::from_secs(5)), connect)
-            .await
-        {
-            Ok(Ok((ws, _))) => Ok(ws),
-            Ok(Err(tungstenite::Error::Http(resp))) => {
+        let left = deadline.saturating_sub(started.elapsed());
+        match crate::connect_websocket(request, Some(config), left).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(tungstenite::Error::Http(resp)) => {
                 let status = resp.status();
                 let body = resp
                     .body()
@@ -309,7 +313,10 @@ impl SpacesdClient {
                         404 | 410 => tonic::Code::NotFound,
                         _ => tonic::Code::Unavailable,
                     } as i32,
-                    message: format!("WebSocket {status}: {}", body.trim()),
+                    message: crate::error::printable(&format!(
+                        "WebSocket {status}: {}",
+                        body.trim()
+                    )),
                     metadata: Default::default(),
                 };
                 Err(match status.as_u16() {
@@ -318,35 +325,29 @@ impl SpacesdClient {
                     _ => Error::Transport(details.message),
                 })
             }
-            Ok(Err(e)) => Err(Error::Transport(format!("WebSocket {url}: {e}"))),
-            Err(_) => Err(Error::Transport(format!("WebSocket {url}: timed out"))),
+            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(Error::Transport(format!("WebSocket {shown}: timed out")))
+            }
+            Err(e) => Err(Error::Transport(format!("WebSocket {shown}: {e}"))),
         }
     }
 }
 
 async fn mint(client: &SpacesdClient, options: &ForwardOptions) -> Result<Ticket> {
     let resp = client
-        .tunnel()
-        .forward(pb::ForwardRequest {
+        .call(client.tunnel().forward(pb::ForwardRequest {
             port: options.port as u32,
             host: options.host.clone(),
-            ttl: options.ttl.map(|d| pbjson_types::Duration {
-                seconds: d.as_secs() as i64,
-                nanos: d.subsec_nanos() as i32,
-            }),
-        })
+            ttl: options.ttl.map(crate::process::duration_pb),
+        }))
         .await
-        .map_err(|status| {
-            if status.code() == tonic::Code::Unimplemented {
-                unsupported(format!(
-                    "cua-spacesd does not implement TunnelService.Forward: {}",
-                    status.message()
-                ))
-            } else {
-                Error::from(status)
-            }
-        })?
-        .into_inner();
+        .map_err(|e| match &e {
+            Error::Rpc(d) if e.code() == Some(tonic::Code::Unimplemented) => unsupported(format!(
+                "cua-spacesd does not implement TunnelService.Forward: {}",
+                d.message
+            )),
+            _ => e,
+        })?;
     let ws_path = if resp.ws_path.is_empty() {
         format!(
             "{}?ticket={}",
@@ -358,7 +359,8 @@ async fn mint(client: &SpacesdClient, options: &ForwardOptions) -> Result<Ticket
     };
     let expires_at = resp.expires_at.and_then(|t| {
         let secs = u64::try_from(t.seconds).ok()?;
-        Some(SystemTime::UNIX_EPOCH + Duration::new(secs, t.nanos.max(0) as u32))
+        // A time past what this machine can represent is no expiry.
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, t.nanos.max(0) as u32))
     });
     Ok(Ticket {
         forward_id: resp.forward_id,
@@ -386,10 +388,7 @@ impl Shared {
         Ok(current.clone())
     }
 
-    async fn open(
-        &self,
-    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>>
-    {
+    async fn open(&self) -> Result<crate::RoutedWebSocket> {
         let ticket = self.ticket(None).await?;
         match self.client.open_websocket(&ticket.ws_path).await {
             Ok(ws) => Ok(ws),
@@ -417,13 +416,7 @@ async fn accept_loop(
             _ = stopped.changed() => break,
         };
         let inbound = tokio::select! {
-            r = listener.accept() => match r {
-                Ok((s, _)) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "tunnel listener failed");
-                    break;
-                }
-            },
+            s = crate::accept::accept(&listener, "tunnel port forward") => s,
             _ = stopped.changed() => break,
         };
         // Reap finished connections so the set stays bounded.
@@ -453,13 +446,22 @@ async fn accept_loop(
 
 /// Splices one local connection and its WebSocket until either side ends
 /// or the forward stops.
+///
+/// The local connection is closed cleanly only when the guest said it was
+/// done. Otherwise (the WebSocket dropped, the drain ran out, the forward
+/// stopped) it is reset: a clean end would pass off the bytes that made it
+/// as the whole transfer.
 async fn relay(
     inbound: TcpStream,
-    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    ws: crate::RoutedWebSocket,
     stats: &ForwardStats,
     mut stopped: watch::Receiver<bool>,
 ) {
-    let (mut local_rx, mut local_tx) = inbound.into_split();
+    let mut inbound = Inbound {
+        tcp: inbound,
+        finished: false,
+    };
+    let (mut local_rx, mut local_tx) = inbound.tcp.split();
     let (mut ws_tx, mut ws_rx) = ws.split();
     // Set when the local side reaches EOF: from then on the guest gets at
     // most DRAIN_AFTER_CLOSE to finish.
@@ -468,7 +470,9 @@ async fn relay(
         let mut buf = vec![0u8; RELAY_CHUNK_BYTES];
         loop {
             match local_rx.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                // Reset: no Close, which would tell the guest it got it all.
+                Err(_) => return false,
                 Ok(n) => {
                     stats.bytes_to_guest.fetch_add(n as u64, Ordering::Relaxed);
                     if ws_tx
@@ -476,13 +480,14 @@ async fn relay(
                         .await
                         .is_err()
                     {
-                        break;
+                        return false;
                     }
                 }
             }
         }
         let _ = ws_tx.send(Message::Close(None)).await;
         let _ = local_done_tx.send(true);
+        true
     };
     let down = async {
         loop {
@@ -499,14 +504,14 @@ async fn relay(
                         .bytes_from_guest
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
                     if local_tx.write_all(&data).await.is_err() {
-                        break;
+                        return false;
                     }
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Close(_))) => return local_tx.shutdown().await.is_ok(),
+                Some(Err(_)) | None => return false,
                 Some(Ok(_)) => {}
             }
         }
-        let _ = local_tx.shutdown().await;
     };
     // The guest closing ends the connection; the local side closing first
     // leaves the guest a bounded drain.
@@ -514,12 +519,27 @@ async fn relay(
         tokio::pin!(up);
         tokio::pin!(down);
         tokio::select! {
-            _ = &mut down => {}
-            _ = &mut up => down.await,
+            finished = &mut down => finished,
+            sent = &mut up => sent && down.await,
         }
     };
-    tokio::select! {
-        _ = spliced => {}
-        _ = stopped.wait_for(|s| *s) => {}
+    let finished = tokio::select! {
+        finished = spliced => finished,
+        _ = stopped.wait_for(|s| *s) => false,
+    };
+    inbound.finished = finished;
+}
+
+/// The local end of a [`relay`], reset on drop unless the relay finished.
+struct Inbound {
+    tcp: TcpStream,
+    finished: bool,
+}
+
+impl Drop for Inbound {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.tcp.set_zero_linger();
+        }
     }
 }

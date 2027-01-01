@@ -601,3 +601,52 @@ t("a model the agent does not offer is kept as it is, with a notice", async (box
   assert.deepEqual(modelEvents(box), []);
   assert.ok(JSON.stringify(box.events()).includes("does not offer the model huge"));
 });
+
+t("a session the agent lost is replaced by one with the model the message names", async (box) => {
+  box.script({ resume: true, forgets: true, models: ["small", "large"], prompts: [{ match: ".", steps: [{ say: "ok" }] }] });
+  box.config();
+  assert.equal((await box.go({ epoch: 1, resume: false })).code, 0);
+  fs.rmSync(path.join(box.mock, "sessions.json"), { force: true });
+  fs.mkdirSync(path.join(box.run, "inbox"), { recursive: true });
+  fs.writeFileSync(path.join(box.run, "inbox", "0000000000001-0001.json"), JSON.stringify({ op: "prompt", files: [], text: "second", model: "large" }));
+  box.config({ exitWhenIdle: false, idleExitSecs: 2 });
+  const r = await box.go({ epoch: 2 });
+  assert.equal(r.code, 0, r.stderr);
+  const log = box.agentLog();
+  assert.equal(log.filter((l) => l.ev === "prompt_refused").length, 1);
+  assert.deepEqual(modelEvents(box), ["large"]);
+  const at = (f) => log.findLastIndex(f);
+  assert.ok(at((l) => l.ev === "set_config_option") < at((l) => l.ev === "prompt"), "the model is set before the prompt");
+});
+
+// ---- whose words, and all of them -------------------------------------------
+
+t("the recovery note carries the whole last message, not its last chunk", async (box) => {
+  box.script({
+    loadSession: false,
+    prompts: [
+      { match: "recovery", steps: [{ say: "ok" }] },
+      {
+        match: ".",
+        steps: [{ say: "Looking first." }, tool("call-1"), { say: "Step one is done, " }, { pause: 600 }, { say: "step two is half done." }, { pause: 600 }, { crash: true, once: "c1" }],
+      },
+    ],
+  });
+  box.config({ durable: { maxAgentRestarts: 0 } });
+  assert.equal((await box.go({ epoch: 1, resume: false })).code, 1);
+  assert.equal((await box.go({ epoch: 2 })).code, 0);
+  assert.match(box.prompts()[1], /\n> Step one is done, step two is half done\.\n/);
+});
+
+t("a subagent's words are journaled as its own, never inside the agent's", async (box) => {
+  box.script({
+    prompts: [{ match: ".", steps: [{ say: "I asked " }, { say: "child talking", parent: "toolu_1" }, { say: "a helper." }] }],
+  });
+  box.config();
+  assert.equal((await box.go({ epoch: 1, resume: false })).code, 0);
+  const said = box.events().filter((e) => e.update?.sessionUpdate === "agent_message_chunk");
+  assert.deepEqual(
+    said.map((e) => [e.update.content.text, e.update._meta?.claudeCode?.parentToolUseId]),
+    [["I asked ", undefined], ["child talking", "toolu_1"], ["a helper.", undefined]],
+  );
+});

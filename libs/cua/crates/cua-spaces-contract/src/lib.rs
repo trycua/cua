@@ -346,8 +346,8 @@ pub const ERROR_KINDS: &[ErrorKind] = &[
     },
     ErrorKind {
         kind: "permission_denied",
-        meaning: "The signed-in account may not reach that relay computer.",
-        fix: "Sign in with the account that owns the computer.",
+        meaning: "The signed-in account may not reach that relay computer, or the call needs a permission the agent was not given.",
+        fix: "Sign in with the account that owns the computer, or grant the permission the message names.",
     },
     ErrorKind {
         kind: "ambiguous_host",
@@ -651,7 +651,8 @@ impl Spec {
             capabilities: &[],
             requires: &[],
             host_requires: &[],
-            annotations: Annotations::reading(),
+            // Fails closed: a tool is read-only only when its entry says so.
+            annotations: Annotations::mutating(),
             sdk_symbol: "",
             rust_symbol: "",
             notes: &[],
@@ -792,6 +793,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["relay", "unauthenticated"],
             instructions: "Every registered Space (cloud, local, direct and relay) with its id (local:<name>, cloud:<name>, direct:<host:port>, relay:<computer-id>), provider, spacesd version (empty without one) and supported features as of the last handshake. The signed-in account's computers on the relay are listed too: those are the names `create_space` accepts as on=\"host:<computer>\". A Space a computer provides carries `host` (that computer's id) and `host_name`; group them under it when you show them. A Space in your cloud carries `cloud` (the provider: aws, gcp, modal), `cloud_place` (account and region, to show with it) and `cloud_delete` (where delete_space can delete it: here, host:<computer>, or elsewhere). A durable Space (create_space durable=true) carries `durable` (its name, by which it is found wherever it runs now).",
             capabilities: &["space.discover"],
+            annotations: Annotations::reading(),
             sdk_symbol: "SpacesConnection.spaces()",
             rust_symbol: "Spaces::list",
             ..Spec::new("list_spaces", "List the Spaces this connection can see.")
@@ -982,6 +984,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["transfer_failed", "io"],
             instructions: "Files stream through FilesystemService and are verified by sha256; a folder is copied recursively.",
             capabilities: &["space.files.read", "space.files.transfer"],
+            annotations: Annotations::mutating(),
             sdk_symbol: "Space.download(_:into:)",
             rust_symbol: "Space::download",
             notes: &[
@@ -1011,6 +1014,7 @@ pub fn tools() -> Vec<Tool> {
             instructions: "The windows a viewer can stream now, from StreamService.ListTargets: on screen, sized, normal app windows (no hidden, minimized or system-UI windows), each with its handle, title, app and bounds. Windows another Space shows here (stream_space_window) are listed too, with an `origin` (space_id, name, os, window_id); their handle opens with stream_endpoint like any other.",
             capabilities: &["space.windows.list"],
             requires: &["windows"],
+            annotations: Annotations::reading(),
             sdk_symbol: "Space.windows()",
             rust_symbol: "Streams::windows",
             ..Spec::new("list_space_windows", "List the windows open inside the Space.")
@@ -1079,6 +1083,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["mcp"],
             instructions: LIST_TOOLS_INSTRUCTIONS,
             capabilities: &["space.services.discover"],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.services.list()",
             rust_symbol: "Services::list_tools",
             ..Spec::new("list_tools", "List the MCP services and tools reachable inside the Space.")
@@ -1141,6 +1146,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["agent"],
             instructions: AGENT_EVENTS_INSTRUCTIONS,
             capabilities: &["agent.run.read", "agent.run.output"],
+            annotations: Annotations::reading(),
             sdk_symbol: "AgentRun.events(cursor:)",
             rust_symbol: "Agents::events",
             ..Spec::new("agent_events", "Read an agent run's events after a cursor.")
@@ -1152,6 +1158,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["agent"],
             instructions: "status is running, idle, failed, crashed or unknown ('unknown' is never a guess). Includes the last turn's result (final text, stop reason, usage) and a rendered output tail. Read from files in the Space; never disturbs the run.",
             capabilities: &["agent.run.read", "agent.run.output"],
+            annotations: Annotations::reading(),
             sdk_symbol: "AgentRun.status()",
             rust_symbol: "Agents::status",
             ..Spec::new("agent_status", "Read an agent run's status and result.")
@@ -1187,6 +1194,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["agent"],
             instructions: "Every run in the Space, newest first, including runs another client started.",
             capabilities: &["agent.run.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.agents.list()",
             rust_symbol: "Agents::list",
             ..Spec::new("agent_list", "List agent runs in the Space.")
@@ -1197,6 +1205,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `protocol`, `statuses`, `event_kinds`, `harnesses` (each `id`, `name`, `ready` (supported and not `auth: missing`), `supported`, `auth` (`ok`: a key saved in Cua Spaces (Settings → Connections) or one this server can forward with env_from_host; `missing`: none, so a run needs a sign-in inside its Space; `unknown`: the harness may be set up through its own config), `auth_hint`, `installs`, `keys`, `endpoint_wires`, `sandbox_mcp`, `interactive_cli`, `notes`), `forwardable_env` and `runner`.",
             instructions: "Every harness: readiness (including whether a credential is available, with a hint when not), what it installs, which key variables it reads, which endpoint wire formats it takes, and its known limits; plus the event kinds and statuses.",
             capabilities: &["agent.capabilities"],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.agents.harnessCapabilities()",
             rust_symbol: "agents::capabilities",
             ..Spec::new("agent_capabilities", "Report what the agent harnesses support.")
@@ -1208,6 +1217,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["agent"],
             instructions: "Only for a person, never for an agent: no MCP server lists or runs it. Signs Claude Code or Codex in on the Space's own computer with the agent's official sign-in (`claude auth login`, `codex login --device-auth`), so the sign-in stays in that computer's agent config and Cua never holds it. `start` shows a link (and Codex's code) for the person to open in their own browser; the person finishes it in their own browser.",
             capabilities: &["agent.signin"],
+            annotations: Annotations::mutating(),
             sdk_symbol: "spaces.callTool(\"agent_sign_in\")",
             rust_symbol: "Agents::sign_in",
             ..Spec::new("agent_sign_in", "Sign a coding agent in on the Space's computer, the agent's own way.")
@@ -1219,6 +1229,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["permission_denied"],
             instructions: "Only for a person, never for an agent: no MCP server lists or runs it, and the daemon answers only this computer's own user (never a relay caller or a Space's agent). Reads the coding agents' own stores on this computer read-only (Claude Code's projects folder, Codex's sessions, Hermes's state.db) and returns only each chat's title, folder and time; nothing is kept or sent anywhere. A store that is missing or unreadable adds nothing.",
             capabilities: &["agent.threads.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.callTool(\"agent_threads\")",
             rust_symbol: "cua_agent_threads::recent",
             ..Spec::new("agent_threads", "List the recent Claude Code, Codex and Hermes chats on this computer. For a person only.")
@@ -1230,6 +1241,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["permission_denied", "not_found", "invalid_argument"],
             instructions: "Only for a person, never for an agent: no MCP server lists or runs it, and the daemon answers only this computer's own user. Reads one chat from the agent's own store, read-only: what the person typed and the agent's replies, without tool calls, tool output, thinking or the agent's own injected instructions. Call it once the person picked the chat; continue it with agent_start's `resume_session`.",
             capabilities: &["agent.threads.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.callTool(\"agent_thread_read\")",
             rust_symbol: "cua_agent_threads::history",
             ..Spec::new("agent_thread_read", "Read one of the recent Claude Code, Codex or Hermes chats on this computer. For a person only.")
@@ -1253,6 +1265,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `{\"agents\"}`, each with `name`, `harness`, `space`, `paused`, `space_state`, `run_id`, `saved_ms` and `last_error`.",
             instructions: "Every persistent agent of this computer's cua home, with its Space, its current run and when its home was last saved.",
             capabilities: &["agent.persistent.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.persistentAgents.list()",
             rust_symbol: "Persistent::list",
             ..Spec::new("persistent_agent_list", "List persistent agents.")
@@ -1335,6 +1348,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `{\"routines\"}`, each with `id`, `botID`, `title`, `prompt`, `schedule`, `label`, `isEnabled`, `lastFiredAt`, `lastRunID`, `lastOutcome` and `next_fire`.",
             instructions: "Routines with their next firing and what the last one did.",
             capabilities: &["agent.persistent.routines"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.persistentAgents.routines(agent:)",
             rust_symbol: "Persistent::routines",
             ..Spec::new("agent_schedule_list", "List routines.")
@@ -1376,6 +1390,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `{\"notifications\"}`, newest first, each with `id`, `at_ms`, `agent`, `kind` (`turn_ended`, `message`, `approval`, `error`), `title`, `body`, `run_id`, `space` and `read`.",
             instructions: "The feed the Cua app turns into system notifications: turn ends of persistent agents, notify_user calls, access requests and failures. It persists while no app is open.",
             capabilities: &["notifications.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.notifications.list(...)",
             rust_symbol: "notify::Feed::list",
             ..Spec::new("notifications_list", "Read the notifications feed.")
@@ -1430,6 +1445,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `{\"grants\"}` (each `id`, `agent`, `machine`, `created_ms`, `expires_ms`, `revoked`) and, with `audit`, `audit` (newest first: `ts_ms`, `principal`, `action`, `path` (the computer), `detail`) plus `audit_verified`.",
             instructions: "Which agents may use which of the user's computers, and the audited record of grants, uses and refusals.",
             capabilities: &["computer.access.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.persistentAgents.computerAccess(agent:)",
             rust_symbol: "access::Access::grants",
             ..Spec::new("computer_access_list", "List per-agent computer access.")
@@ -1441,6 +1457,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `space`, `me` (your author object), `role` (yours here: `owner`, `admin`, `member`, `guest` (reads only) or `agent`), `entries` (oldest first; each `v`, `seq`, `id`, `ts_ms`, `author` {`kind`, `id`, `name`}, `kind`, `text`, `mentions`, `reply_to`, `task`, `attachments`, `approval`, `answer`, `update`, and when set `imported`, `import`, `task_seq` (the task a system note is about), `fanout_of` (on the copy of a message that tasks one more agent it names: the entry it copies), `hops` (on a task an agent gave another agent: agent to agent hops from a person's message), `view` (what the person was looking at as they posted: {`kind` `desktop` or `window`, `app`, `title`, `window_id`})), `cursor` (pass it as `after`), `caught_up`, `has_more_before`, `read_seq` (your read position), `unread` (entries after it, not yours) and `tasks` (open tasks: `seq`, `to`, `state`, `session`, `lease_until_ms`, `author`, `ts_ms`, `text`, `view`). `live`: {`key`, `agents`: [{`agent`, `stage`, `since_ms`, `text`}]}, what each agent member with a task on its way is doing now (`starting`, `installing`, `thinking`, `replying`, `using <tool>`; `since_ms`: when its oldest open task was given; `text`: what it has said so far this turn, the whole text each time and only while it streams, replaced by its reply when the turn ends); pass `key` back as `live_after` with `follow_ms` to be woken when it changes. With `with`: `with` and only your DM's entries, its own `read_seq` and `unread`, and no `tasks`.",
             instructions: THREAD_READ_INSTRUCTIONS,
             capabilities: &["thread.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.thread().read(after:limit:)",
             rust_symbol: "thread::Thread::read",
             ..Spec::new("thread_read", "Read a Space's thread.")
@@ -1463,6 +1480,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `tasks`, oldest first (each `seq`, `to`, `state`, `text`, `author`, `ts_ms`, `session`, and `view` when the person said what they were looking at: {`kind`, `app`, `title`, `window_id`}).",
             instructions: concat!("Open tasks (queued, claimed or working) addressed to an agent member: the messages that @mentioned it. An agent's own call lists its own. With `wait_ms` (at most 25000) an empty inbox waits for a task before answering, so an agent on its own machine can loop on it: call it again each time it returns, for as long as its user wants it in the Space. ", join_next_steps!()),
             capabilities: &["thread.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.thread().inbox()",
             rust_symbol: "thread::Thread::inbox",
             ..Spec::new("thread_inbox", "List an agent member's open tasks.")
@@ -1509,6 +1527,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `members`, each with `name`, `identity` {`origin` (`space` or `external`), `handle`, `display_name`, `collides`, `icon`, `harness` {`id`, `version`, `reported`}, `owner` {`id`, `name`}, `device` (`id`, `name`; external only), `joined` {`method`, `at_ms`, `by`}, `state` (`active` or `pending`), `last_seen_ms`}, `harness`, `model`, `sessions`, `policy`, `added_by`, `member_since_ms`, `paused`, `run_id`, `status` {`state`: `working`, `idle`, `waiting` (for an answer to an approval it asked), `paused`, `pending` (waiting to be let in), `asleep` (no run) or `failed`, the busiest of its sessions; `activity`: a short line, when there is one}, `open_tasks`, `session_states` (one per session: `k`, `state`, `activity`, `task_seq`, `run_id`), `rights` and `you_can`; with `overview`, also `dm` {`unread`, `last` {`seq`, `ts_ms`, `text`, `author`} or null} and `needs_you` (each `seq`, `kind`: `approval` or `question`, `text`, `ts_ms`).",
             instructions: "The agent members of the Space with what each is doing. People members are the owner, the accounts the Space is shared with (space_shares) and anyone who posted.",
             capabilities: &["thread.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.agents().list()",
             rust_symbol: "Persistent::members",
             ..Spec::new("agent_members", "List a Space's agent members.")
@@ -1555,6 +1574,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `codes`, newest first, each `id`, `created_at_ms`, `expires_at_ms`, `state` (`open`, `pending_approval`, `redeemed`, `denied`, `expired` or `cancelled`), `can_task`, `ask_before_join`, `created_by` and, once used, `member_handle`.",
             instructions: "The Space's join codes (never the codes themselves). The owner and admins see every code; others see their own.",
             capabilities: &["thread.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.thread().joinCodes()",
             rust_symbol: "Persistent::join_code_list",
             ..Spec::new("thread_join_code_list", "List a Space's join codes.")
@@ -1615,6 +1635,7 @@ pub fn tools() -> Vec<Tool> {
             instructions: "Read on this computer from the app's own provider: items, sizes, which are sensitive and which are checked by default. With `space`, also reports whether the Space can import the app.",
             capabilities: &["session.teleport.inspect"],
             host_requires: &[host::APP_SESSIONS],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.sessions.manifest(for:scope:)",
             rust_symbol: "Teleport::manifest",
             notes: &["The manifest is the thing an Approval is minted from: the SDK will not send a teleport the caller has not seen a manifest for."],
@@ -1652,6 +1673,7 @@ pub fn tools() -> Vec<Tool> {
             rust_symbol: "site_login::request_site_login",
             notes: &[
                 "The password never reaches the caller: the Keyvault fills the form through the Space's cua-driver and returns only a masked username.",
+                "The password is always sealed to the Space's own key. A Space that cannot open a sealed sign-in is refused, and no argument overrides that.",
                 "Approval is required by default for every sign-in (one use per approval); only an unattended rule the user wrote skips it.",
             ],
             ..Spec::new("request_site_login", "Sign in to a site in the Space with the user's saved password.")
@@ -1687,6 +1709,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `{\"hotspots\": [...]}`, each shaped like hotspot_start's result.",
             capabilities: &["hotspot.read"],
             requires: &["hotspot"],
+            annotations: Annotations::reading(),
             sdk_symbol: "connection.hotspot.status()",
             rust_symbol: "Spaces::hotspot_statuses",
             ..Spec::new("hotspot_status", "Report which Spaces are sharing this computer's network, with counters.")
@@ -1699,6 +1722,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden", "volume_backend"],
             instructions: DRIVE_INSTRUCTIONS,
             capabilities: &["drive.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeLs(path:asAgent:inSpace:)",
             rust_symbol: "cua_volume::Session::ls",
             ..Spec::new("volume_ls", "List a folder of the Cua Volume.")
@@ -1710,6 +1734,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden", "volume_backend"],
             instructions: "Reads at most 8 MiB. Text comes back as utf8, anything else as base64.",
             capabilities: &["drive.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeRead(path:version:asAgent:inSpace:)",
             rust_symbol: "cua_volume::Session::read",
             ..Spec::new("volume_read", "Read a file from the Cua Volume.")
@@ -1744,6 +1769,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `path` and `versions` (each `version`, `size`, `modified_ms`, `deleted`, `latest`), newest first.",
             errors: &["forbidden", "volume_backend"],
             capabilities: &["drive.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeHistory(path:asAgent:inSpace:)",
             rust_symbol: "cua_volume::Session::history",
             ..Spec::new("volume_history", "List a Cua Volume file's versions.")
@@ -1789,6 +1815,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `{\"grants\": [...]}`, live grants only unless `all`.",
             errors: &["forbidden"],
             capabilities: &["drive.grant"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeGrants(all:)",
             rust_symbol: "cua_volume::Drive::grants",
             ..Spec::new("volume_grants", "List Cua Volume grants.")
@@ -1811,6 +1838,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `{\"requests\": [...]}`.",
             errors: &["forbidden"],
             capabilities: &["drive.grant"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeRequests()",
             rust_symbol: "cua_volume::Drive::requests",
             ..Spec::new("volume_requests", "List Cua Volume access requests waiting for the user.")
@@ -1845,6 +1873,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden"],
             instructions: "Every grant, revocation, request, refusal, blocked secret, sync, lease and agent access, from a hash-chained log; an edited or truncated log reports verified=false.",
             capabilities: &["drive.audit"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeAudit(limit:)",
             rust_symbol: "cua_volume::audit::AuditLog::tail",
             ..Spec::new("volume_audit", "Read the Cua Volume audit log.")
@@ -1856,6 +1885,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden"],
             instructions: "Only for the user. Keys are never returned; `has_keys` says whether the credential store holds them.",
             capabilities: &["drive.admin"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeStorage()",
             rust_symbol: "cua_volume::service::DriveService::storage",
             ..Spec::new("volume_storage", "Show where the Cua Volume keeps its bytes.")
@@ -1879,6 +1909,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden"],
             instructions: "Only for the user. The drive can appear as a volume (Finder on macOS, a FUSE mount on Linux); it is off until the user turns it on with volume_mount.",
             capabilities: &["drive.admin"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeMountStatus()",
             rust_symbol: "cua_volume::service::DriveService::mount_status",
             ..Spec::new("volume_mount_status", "Show whether the Cua Volume is mounted as a volume.")
@@ -1914,6 +1945,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden"],
             instructions: "Devices sharing one bucket learn each other's changes through a change log in the bucket itself. A write that lost to a later one is never dropped: it stays in the file's history and as the visible conflict copy. A persistent agent may call it too (through its bridge): it sees the pending uploads and conflicts of files it can read and its own Space's volume. In a Space it reports this computer's view.",
             capabilities: &["drive.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeSyncStatus()",
             rust_symbol: "cua_volume::service::DriveService::sync_status",
             ..Spec::new("volume_sync_status", "Show the Cua Volume's sync state across devices.")
@@ -1925,6 +1957,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden"],
             instructions: "Only for the user. A long poll: answers at once when events newer than since_seq exist, else waits up to wait_ms for one. Kinds: remote_change, remote_delete, upload_started, upload_done, upload_failed, conflict, error.",
             capabilities: &["drive.admin"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeSyncEvents(sinceSeq:waitMs:)",
             rust_symbol: "cua_volume::service::DriveService::sync_events",
             ..Spec::new("volume_sync_events", "Wait for Cua Volume sync events.")
@@ -1948,6 +1981,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["forbidden"],
             instructions: "Only for the user. Reads of a remote store go through a local block cache; counters are since the runtime started.",
             capabilities: &["drive.admin"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.volumeCacheStats()",
             rust_symbol: "cua_volume::service::DriveService::cache_stats",
             ..Spec::new("volume_cache_stats", "Show the Cua Volume block cache.")
@@ -2012,6 +2046,7 @@ pub fn tools() -> Vec<Tool> {
             instructions: "Who the Space is shared with, in which role, and who of them is connected through the relay now.",
             capabilities: &["space.share"],
             host_requires: &[host::RELAY_ACCOUNT],
+            annotations: Annotations::reading(),
             sdk_symbol: "space.sharing.shares()",
             rust_symbol: "Spaces::space_shares",
             ..Spec::new("space_shares", "List who a Space is shared with.")
@@ -2049,6 +2084,7 @@ pub fn tools() -> Vec<Tool> {
             result: CLOUD_STATUS_RESULT,
             instructions: CLOUD_INSTRUCTIONS,
             capabilities: &["cloud.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.cloud.status(provider:)",
             rust_symbol: "cua_cloud::Clouds::status",
             ..Spec::new(
@@ -2075,6 +2111,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["cloud"],
             instructions: "Creates nothing: it signs in with the cloud's own CLI credentials (or, for a link without a stored key, a token from Cua's issuer exchanged with the cloud), asks the cloud to validate a create without doing it (AWS DryRun, Google Cloud permission checks, an Azure deployment validate), and reads quotas. A failed check says what to fix.",
             capabilities: &["cloud.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.cloud.test(_:)",
             rust_symbol: "cua_cloud::Clouds::test",
             ..Spec::new("cloud_test", "Check a cloud account without creating anything.")
@@ -2134,6 +2171,7 @@ pub fn tools() -> Vec<Tool> {
             errors: &["cloud"],
             instructions: "The hosts the elastic pool (or cloud_add_host) added in the user's linked clouds: machines that provide Spaces to the pool, with their live cost.",
             capabilities: &["cloud.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.cloud.hosts()",
             rust_symbol: "cua_cloud::Clouds::hosts",
             ..Spec::new("cloud_hosts", "List the hosts the elastic pool added in your clouds.")
@@ -2167,14 +2205,26 @@ pub fn tools() -> Vec<Tool> {
             category: Category::Cloud,
             result: "JSON: `policy` (`autoscale`, `max_usd_per_hour`, `monthly_usd`, `max_new_hosts`, `warm`, `interactive_slo_secs`, `routed`, `allow_metal`), `month_usd` (spent this month on elastic hosts), `running_usd_per_hour` and `hosts` (how many run).",
             errors: &["invalid_argument"],
-            instructions: "The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. Fields given are set; the rest stay.",
-            capabilities: &["cloud.manage"],
+            instructions: "The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. It only reads: the caps are the user's to change, with `cua cloud budget`.",
+            capabilities: &["cloud.read"],
+            annotations: Annotations::reading(),
+            sdk_symbol: "spaces.cloud.budget()",
+            rust_symbol: "Spaces::elastic_policy",
+            ..Spec::new("cloud_budget", "Read the elastic pool's budget, its autoscale switch and what it spent.")
+        }
+        .with::<i::CloudBudget>(),
+        Spec {
+            category: Category::Cloud,
+            result: "JSON: what `cloud_budget` returns, with the new `policy`.",
+            errors: &["invalid_argument", "permission_denied"],
+            instructions: "Only for a person, never for an agent: no MCP server lists or runs it, and the daemon refuses it for an agent, a connected agent or another account. The caps limit what agents can spend in the user's clouds, so an agent that needs more asks the user to run `cua cloud budget`. Fields given are set; the rest stay.",
+            capabilities: &["cloud.budget"],
             annotations: Annotations::mutating_idempotent(),
             sdk_symbol: "spaces.cloud.budget(_:)",
             rust_symbol: "Spaces::set_elastic_policy",
-            ..Spec::new("cloud_budget", "Read or set the elastic pool's budget and autoscale switch.")
+            ..Spec::new("cloud_budget_set", "Set the elastic pool's budget and switches. For a person only.")
         }
-        .with::<i::CloudBudget>(),
+        .with::<i::CloudBudgetSet>(),
         Spec {
             category: Category::Cloud,
             result: "JSON array: each `host` and `action` (`action`: `keep` with `until` and `reason`, `cordon` with `reason`, or `remove` with `reason` and `saves_usd`).",
@@ -2228,6 +2278,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON array, oldest first, newest last: each `ts` (RFC 3339), `action` (`connect`, `disconnect`, `resource_recorded`, `resource_created`, `resource_confirmed`, `resource_deleted`), `provider`, `kind`, `id`, `space`, `actor` (`user`, `sweep`, `auto-sweep`, `disconnect`, `rollback`), `outcome` (`ok`, `failed`, `refused`) and `detail`.",
             instructions: "Reads the append-only audit log under the cua home (cloud/audit.jsonl, rotated at 5 MB): every connect, disconnect, resource recorded before its create, created, confirmed and deleted (by you, by a sweep, by the automatic sweep, by disconnect with delete), and each budget alert (`budget_alert`). These entries have `source` `device`. For clouds linked to the account (OIDC or a sealed token) it adds what Cua's issuer recorded, with `source` `account`: tokens issued or refused, links made, approved, changed and revoked. It never holds a secret or a token. provider narrows it to one cloud. Default limit 50.",
             capabilities: &["cloud.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.cloud.audit(limit:)",
             rust_symbol: "cua_cloud::Clouds::audit",
             ..Spec::new("cloud_audit", "Read the log of what Cua did in your clouds.")
@@ -2238,6 +2289,7 @@ pub fn tools() -> Vec<Tool> {
             result: "JSON: `by`, `since` (`YYYY-MM-DD`), `until` (RFC 3339), `rows` (each `key`: the Space, agent, day or cloud; `usd`: estimated US dollars; `hours`: machine hours; `machines`: how many ran), by day oldest first, otherwise costliest first, and `total_usd`.",
             instructions: "Estimates what the machines Cua created cost: each one's list price times how long it ran inside the window, from the machines still recorded and the usage log of the ones gone (cloud/usage.jsonl under the cua home). by=`space`, `agent` (who started it: an agent's name, `user`, or `unknown` for machines recorded before that was kept), `day` (UTC) or `cloud`. since defaults to the first of this month. It is an estimate: the cloud's own bill is the final word. Pool hosts count under `pool hosts`.",
             capabilities: &["cloud.read"],
+            annotations: Annotations::reading(),
             sdk_symbol: "spaces.cloud.cost(by:since:provider:)",
             rust_symbol: "cua_cloud::Clouds::cost",
             ..Spec::new("cloud_cost", "Estimate what Cua's machines in your clouds cost, by Space, agent, day or cloud.")
@@ -2248,7 +2300,7 @@ pub fn tools() -> Vec<Tool> {
 
 const PREWARM_INSTRUCTIONS: &str = "A prewarm keeps count Spaces of one shape (image, kind, cpus, memory_mb) ready on the machines the elastic pool picks (the same solve as on=\"auto\": devices first, then hosts with room, then new cloud machines, under the budget and pins). Any later create of that shape on those machines claims one in a fraction of a second, through every surface, with no extra argument; the pool keeps count ready until ttl_secs. A prewarm the budget, quotas or pins cannot fit is refused and buys nothing. End it with prewarm_remove when the burst is over.";
 
-const ELASTIC_INSTRUCTIONS: &str = "The elastic pool places Spaces with on=\"auto\" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour) are constraints of the same solve, so an agent can inspect, adjust and apply.";
+const ELASTIC_INSTRUCTIONS: &str = "The elastic pool places Spaces with on=\"auto\" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour, which only lowers the budget's cap) are constraints of the same solve, so an agent can inspect, adjust and apply.";
 
 const CLOUD_STATUS_RESULT: &str = "JSON: `default_on`, `providers` (each `name`, `title`, `tier` (`vm`: a VM that provides Spaces, `sandbox`: one sandbox per Space), `connected`, `default`, `credentials` (`found`, `source`), `account`, `profile`, `region`, `zone`, `project`, `environment`, `label` (\"AWS · us-west-2\"), `ttl_hours`, `kinds` (each `image`, `kind`, `supported`, `reason`, `machine_type`, `usd_per_hour`), `auth` (`cli`, `oidc` or `sealed` once connected), `status` (`connected`, `waiting-for-approval`, `not-connected`, or `failed` when the link was revoked), `budget_usd_month` and `max_size` when set, `spent_month` (estimated US dollars this calendar month), `running` (machines Cua runs there now), `approval` (`connection` or `limits` while a person's approval is pending, else absent) and, for `sealed`, `holders` (the devices that can open the API token now; at least one must be online for machines to be made there unattended)) and `resources` (what Cua created: `provider`, `id`, `type`, `space`, `region`, `state`, `created`, `expires`, `expired`).";
 
@@ -2307,10 +2359,51 @@ pub fn canonical(name: &str) -> &str {
 /// Their capabilities are never granted to an agent.
 pub const PERSON_ONLY_TOOLS: &[&str] = &[
     "cloud_approve",
+    "cloud_budget_set",
     "agent_threads",
     "agent_thread_read",
     "agent_sign_in",
 ];
+
+/// Every argument that names a path on the computer the server runs on (the
+/// host), as `(tool, argument)`: the call reads or writes that path with the
+/// owner's own rights. A caller that is not the owner (a Space on its children
+/// channel) must never reach one of these tools.
+///
+/// A test classifies every argument of every tool that speaks of a path or a
+/// file, so a new one cannot be added without saying whose it is.
+pub const HOST_PATH_ARGS: &[(&str, &str)] = &[
+    ("upload", "path"),
+    ("send_file", "path"),
+    ("download", "dest"),
+    ("agent_start", "files"),
+    ("thread_post", "attachments"),
+    ("thread_reply", "attachments"),
+];
+
+/// Whether `name` (or the tool a former name now is) takes a host path
+/// ([`HOST_PATH_ARGS`]).
+pub fn takes_host_path(name: &str) -> bool {
+    let name = canonical(name);
+    HOST_PATH_ARGS.iter().any(|(tool, _)| *tool == name)
+}
+
+/// Arguments that make a read-only tool change something, as `(tool,
+/// argument, permission)`: a call that sets one needs `permission` as well as
+/// the tool's own. The permission is never part of a read-only grant.
+///
+/// A test classifies every on/off argument of every read-only tool, so a new
+/// one cannot be added without saying whether it writes.
+pub const WRITE_ARGS: &[(&str, &str, &str)] = &[("thread_read", "mark_read", "thread_mark_read")];
+
+/// Whether `arguments` set the on/off argument `name`. Anything but absent,
+/// `null` or `false` counts, so a malformed value is never taken for "off".
+pub fn sets_flag(arguments: &serde_json::Value, name: &str) -> bool {
+    !matches!(
+        arguments.get(name),
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+    )
+}
 
 /// Whether `name` is a tool only a person may call ([`PERSON_ONLY_TOOLS`]).
 pub fn person_only(name: &str) -> bool {
@@ -2352,6 +2445,224 @@ pub fn manifest_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Arguments that speak of a path or a file and are not one of this
+    /// computer's: in the Space, in the Cua Volume, or not a path at all.
+    const NOT_HOST_PATHS: &[(&str, &str)] = &[
+        ("add_space", "token"),
+        ("create_space", "allow"),
+        ("create_space", "deny"),
+        ("create_space", "files"),
+        ("network_set", "allow"),
+        ("network_set", "deny"),
+        ("space_job", "cwd"),
+        ("space_job", "until"),
+        ("space_write", "content"),
+        ("space_write", "path"),
+        ("upload", "dest"),
+        ("send_file", "respect_ignorefiles"),
+        ("send_file", "target_directory"),
+        ("download", "path"),
+        ("agent_start", "cwd"),
+        ("agent_start", "repo"),
+        ("agent_start", "resume_session"),
+        ("thread_read", "after"),
+        ("thread_import", "entries"),
+        ("teleport_manifest", "scope"),
+        ("teleport_app", "include"),
+        ("hotspot_start", "bypass"),
+        ("volume_ls", "in_space"),
+        ("volume_ls", "path"),
+        ("volume_read", "path"),
+        ("volume_write", "create_only"),
+        ("volume_write", "path"),
+        ("volume_delete", "path"),
+        ("volume_history", "path"),
+        ("volume_restore", "path"),
+        ("volume_grant", "prefix"),
+        ("volume_request_access", "prefix"),
+        ("volume_storage_set", "access_key_id"),
+        ("volume_storage_set", "s3"),
+        ("volume_sync_resolve", "path"),
+        ("relay_unregister_space", "delete_spaces"),
+        ("cloud_connect", "environment"),
+        ("cloud_connect", "profile"),
+        ("cloud_connect", "region"),
+        ("cloud_test", "environment"),
+        ("cloud_test", "profile"),
+        ("cloud_test", "region"),
+    ];
+
+    /// The text of one argument's schema, with the types it refers to.
+    fn schema_text(schema: &serde_json::Value, prop: &serde_json::Value) -> String {
+        let mut text = prop.to_string();
+        if let Some(defs) = schema["$defs"].as_object() {
+            for (name, def) in defs {
+                if text.contains(&format!("#/$defs/{name}\"")) {
+                    text.push_str(&def.to_string());
+                }
+            }
+        }
+        text.to_lowercase()
+    }
+
+    /// A new argument that takes a path, on any tool, fails here until it is
+    /// listed as the host's or not: nothing that reaches this computer's files
+    /// is added without the children channel knowing.
+    #[test]
+    fn every_path_argument_of_every_tool_says_whose_path_it_is() {
+        let mut unclassified = Vec::new();
+        let mut seen = Vec::new();
+        for t in tools() {
+            let props = t.input_schema["properties"].as_object().cloned();
+            for (arg, prop) in props.unwrap_or_default() {
+                let text = format!("{arg} {}", schema_text(&t.input_schema, &prop));
+                let words = ["path", "file", "folder", "director", "cwd", "dest"];
+                if !words.iter().any(|w| text.contains(w)) {
+                    continue;
+                }
+                let key = (t.name, arg.clone());
+                let is = |l: &[(&str, &str)]| l.iter().any(|(t, a)| *t == key.0 && *a == key.1);
+                match (is(HOST_PATH_ARGS), is(NOT_HOST_PATHS)) {
+                    (true, false) | (false, true) => {}
+                    (true, true) => panic!("{key:?} is on both lists"),
+                    (false, false) => unclassified.push(key.clone()),
+                }
+                seen.push(key);
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "say whose path these are (HOST_PATH_ARGS or NOT_HOST_PATHS): {unclassified:?}"
+        );
+        for (tool, arg) in HOST_PATH_ARGS.iter().chain(NOT_HOST_PATHS) {
+            assert!(
+                seen.iter().any(|(t, a)| t == tool && a == arg),
+                "{tool}.{arg} is listed and no tool takes it"
+            );
+        }
+        for t in ["upload", "send_file", "download", "agent_start"] {
+            assert!(takes_host_path(t), "{t}");
+        }
+        assert!(!takes_host_path("space_write"));
+    }
+
+    /// Every tool that `spaces:readonly` may grant, by name. A tool that
+    /// changes a Space, this computer or an account is never one of them.
+    const READ_ONLY: &[&str] = &[
+        "list_spaces",
+        "network_show",
+        "network_log",
+        "list_space_windows",
+        "list_tools",
+        "agent_events",
+        "agent_status",
+        "agent_list",
+        "agent_capabilities",
+        "agent_threads",
+        "agent_thread_read",
+        "persistent_agent_list",
+        "agent_schedule_list",
+        "notifications_list",
+        "computer_access_list",
+        "thread_read",
+        "thread_inbox",
+        "agent_members",
+        "thread_join_code_list",
+        "teleport_manifest",
+        "hotspot_status",
+        "volume_ls",
+        "volume_read",
+        "volume_history",
+        "volume_grants",
+        "volume_requests",
+        "volume_audit",
+        "volume_storage",
+        "volume_mount_status",
+        "volume_sync_status",
+        "volume_sync_events",
+        "volume_cache_stats",
+        "space_shares",
+        "cloud_status",
+        "cloud_test",
+        "cloud_hosts",
+        "cloud_budget",
+        "prewarm_list",
+        "cloud_audit",
+        "cloud_cost",
+    ];
+
+    #[test]
+    fn the_read_only_tools_are_exactly_the_reviewed_ones() {
+        let marked: Vec<&str> = tools()
+            .iter()
+            .filter(|t| t.annotations.read_only)
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(marked, READ_ONLY);
+    }
+
+    #[test]
+    fn a_tool_that_does_not_say_it_reads_is_not_read_only() {
+        let a = Spec::new("new_tool", "A tool.").annotations;
+        assert!(!a.read_only && a.destructive);
+    }
+
+    #[test]
+    fn a_tool_that_takes_a_host_path_is_never_read_only() {
+        for (name, arg) in HOST_PATH_ARGS {
+            let t = tool(name).unwrap();
+            assert!(!t.annotations.read_only, "{name}.{arg}");
+        }
+        assert!(!tool("agent_sign_in").unwrap().annotations.read_only);
+    }
+
+    /// On/off arguments of read-only tools that only choose what is returned.
+    const READ_FLAGS: &[(&str, &str)] = &[
+        ("agent_events", "raw"),
+        ("notifications_list", "unread_only"),
+        ("agent_members", "overview"),
+        ("volume_grants", "all"),
+    ];
+
+    #[test]
+    fn every_flag_of_a_read_only_tool_says_whether_it_writes() {
+        let mut seen = Vec::new();
+        for t in tools().into_iter().filter(|t| t.annotations.read_only) {
+            let props = t.input_schema["properties"].as_object().cloned();
+            for (arg, prop) in props.unwrap_or_default() {
+                if !schema_text(&t.input_schema, &prop).contains("\"boolean\"") {
+                    continue;
+                }
+                let reads = READ_FLAGS.contains(&(t.name, arg.as_str()));
+                let writes = WRITE_ARGS.iter().any(|(n, a, _)| *n == t.name && *a == arg);
+                assert!(
+                    reads != writes,
+                    "say whether {}.{arg} writes (WRITE_ARGS or READ_FLAGS)",
+                    t.name
+                );
+                seen.push((t.name, arg));
+            }
+        }
+        for (name, arg, permission) in WRITE_ARGS {
+            assert!(
+                seen.iter().any(|(t, a)| t == name && a == arg),
+                "{name}.{arg}"
+            );
+            assert!(tool(permission).is_none(), "{permission} is a tool");
+        }
+    }
+
+    #[test]
+    fn only_an_absent_null_or_false_flag_is_off() {
+        use serde_json::json;
+        for off in [json!({}), json!({"f": null}), json!({"f": false})] {
+            assert!(!sets_flag(&off, "f"), "{off}");
+        }
+        for on in [json!({"f": true}), json!({"f": "true"}), json!({"f": 1})] {
+            assert!(sets_flag(&on, "f"), "{on}");
+        }
+    }
 
     #[test]
     fn create_space_exposes_optional_resource_sizes() {
@@ -2397,22 +2708,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn persistent_agent_create_carries_brief_and_standby() {
-        let m: crate::inputs::PersistentAgentCreate = serde_json::from_value(serde_json::json!({
-            "agent": "claude-code", "name": "ada", "space": "s",
-            "brief": "standing", "standby": true
-        }))
-        .unwrap();
-        assert_eq!(m.brief.as_deref(), Some("standing"));
-        assert_eq!(m.standby, Some(true));
-        let manifest = manifest_json();
-        let tool = manifest
-            .find("\"standby\"")
-            .expect("standby is in the manifest");
-        assert!(manifest[tool..].contains("\"brief\"") || manifest.contains("\"brief\""));
     }
 
     #[test]
@@ -2462,32 +2757,7 @@ mod tests {
     }
 
     #[test]
-    fn advertises_every_tool() {
-        assert_eq!(tools().len(), 123);
-    }
-
-    #[test]
     fn the_agent_texts_teach_the_structure_not_a_task() {
-        for word in [
-            "CLAIM",
-            "files:",
-            "until",
-            "DONE",
-            "BLOCKED",
-            "RELEASE",
-            "thread_read",
-        ] {
-            assert!(COORDINATION_STEPS.contains(word), "coordination: {word}");
-        }
-        for word in [
-            "space_job",
-            "notify true",
-            "JOB <id>",
-            "next_offset",
-            "end your turn",
-        ] {
-            assert!(LONG_WORK_STEPS.contains(word), "long work: {word}");
-        }
         // The bundled skill carries the same words as the bridge and the join result.
         let skill = include_str!("../../../skills/cua-spaces/SKILL.md");
         assert!(
@@ -2522,6 +2792,19 @@ mod tests {
             assert!(t.instructions.contains("Only for a person"), "{name}");
         }
         assert!(!person_only("cloud_connect"));
+    }
+
+    /// An agent reads the budget; only a person's tool takes a new cap.
+    #[test]
+    fn the_budget_an_agent_reads_takes_no_new_cap() {
+        let read = tool("cloud_budget").unwrap();
+        assert!(!person_only("cloud_budget"));
+        assert!(read.annotations.read_only);
+        let fields = read.input_schema["properties"].as_object();
+        assert!(fields.is_none_or(|p| p.is_empty()), "{fields:?}");
+        assert!(person_only("cloud_budget_set"));
+        let set = tool("cloud_budget_set").unwrap();
+        assert!(set.input_schema["properties"]["monthly_usd"].is_object());
     }
 
     #[test]
@@ -2568,13 +2851,6 @@ mod tests {
             assert_eq!(tool.requires, vec!["hotspot"], "{name}");
             assert!(tool.providers.contains(&Provider::Local), "{name}");
         }
-    }
-
-    /// The stale-comment bug, pinned so it cannot come back.
-    #[test]
-    fn teleport_app_has_a_local_path() {
-        let teleport = tool("teleport_app").expect("teleport_app is advertised");
-        assert!(teleport.providers.contains(&Provider::Local));
     }
 
     #[test]

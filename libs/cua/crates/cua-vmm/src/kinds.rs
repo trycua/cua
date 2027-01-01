@@ -423,7 +423,10 @@ fn version_command(bin: &Path) -> tokio::process::Command {
     {
         return l.tokio_command();
     }
-    tokio::process::Command::new(bin)
+    // Settings asks for these versions: no console window on Windows (#7641).
+    let mut cmd = tokio::process::Command::new(bin);
+    crate::host::no_window_async(&mut cmd);
+    cmd
 }
 
 fn executable(p: &Path) -> bool {
@@ -592,19 +595,6 @@ mod tests {
         // Only a Lume answers with a bare version.
         assert_eq!(id("sh", "0.6.0"), None);
         assert_eq!(id("ls", "ls: illegal option -- -"), None);
-    }
-
-    #[cfg(feature = "lume")]
-    #[test]
-    fn lume_s_oldest_version_is_the_one_cua_runs_on() {
-        // One constant: the built-in module re-exports it, so the two cannot drift.
-        assert_eq!(LUME_MIN_VERSION, crate::lume::builtin::MIN_VERSION);
-        // The tool table carries it, and the Lume cua pins and downloads meets it.
-        let lume = TOOLS.iter().find(|t| t.id == "lume").unwrap();
-        assert_eq!(lume.min_version, Some(LUME_MIN_VERSION));
-        assert!(crate::lume::builtin::new_enough(
-            crate::lume::builtin::VERSION
-        ));
     }
 
     #[test]

@@ -12,8 +12,8 @@
 //!   whose provider is not the app asked for). Every bundle it sends is
 //!   refused before an importer runs, so no profile is written.
 //! - `teleport.import.fixture`: a canned Firefox bundle imported by the
-//!   same importer code cua-spacesd links, into a throwaway home under the
-//!   doctor's scratch directory, with process and keychain effects faked.
+//!   same importer code cua-spacesd links, into a throwaway home of the
+//!   doctor's own, with process and keychain effects faked.
 //! - `teleport.receive_files` (effectful): a real file transfer into a
 //!   per-run subdirectory of the guest user's Downloads (ignore rules,
 //!   chunked upload with a duplicate, rename on conflict, abort), checked
@@ -83,22 +83,16 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         .await;
     }
     if advertised.iter().any(|a| a == "firefox") {
-        let home = std::path::Path::new(&ctx.scratch).join("teleport-home");
         rec.run(
             "teleport.import.fixture",
             &["feature:teleport.firefox"],
             Duration::from_secs(30),
-            async move {
-                let result = tokio::task::spawn_blocking({
-                    let home = home.clone();
-                    move || import_fixture(&home)
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    Check::new("teleport.import.fixture", Status::Fail, e.to_string())
-                });
-                let _ = tokio::fs::remove_dir_all(&home).await;
-                result
+            async {
+                tokio::task::spawn_blocking(import_into_temporary_home)
+                    .await
+                    .unwrap_or_else(|e| {
+                        Check::new("teleport.import.fixture", Status::Fail, e.to_string())
+                    })
             },
         )
         .await;
@@ -111,11 +105,11 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         )
         .await;
     }
-    rec.run_effectful(
+    rec.run_undoing(
         "teleport.receive_files",
         &[FILES_CLAIM],
         Duration::from_secs(60),
-        receive_files(&ctx.client, &ctx.nonce),
+        |work| receive_files(&ctx.client, &ctx.nonce, work),
     )
     .await;
 }
@@ -344,6 +338,23 @@ pub async fn import_verify(client: &SpacesdClient, app: &str, nonce: &str) -> Ch
     )
 }
 
+/// [`import_fixture`] in a new directory only the doctor can write to. Not the
+/// scratch directory: that one is the service's user's, who could put a link
+/// to someone's real home there for a root doctor to import into.
+fn import_into_temporary_home() -> Check {
+    match tempfile::Builder::new()
+        .prefix("cua-doctor-teleport-")
+        .tempdir()
+    {
+        Ok(home) => import_fixture(home.path()),
+        Err(e) => Check::new(
+            "teleport.import.fixture",
+            Status::Fail,
+            format!("temporary directory: {e}"),
+        ),
+    }
+}
+
 /// Imports a canned Firefox bundle into `home` with the linked importer
 /// and faked host effects, and checks what landed.
 pub fn import_fixture(home: &std::path::Path) -> Check {
@@ -382,7 +393,13 @@ pub fn import_fixture(home: &std::path::Path) -> Check {
     };
     let host = std::sync::Arc::new(cua_spacesd_teleport::FakeHost::new());
     let receiver = cua_spacesd_teleport::Receiver::with_host(home.to_path_buf(), host.clone());
-    let outcome = match receiver.import_bundle(Cursor::new(bundle), "firefox", false) {
+    let ledgers = cua_spacesd_teleport::LedgerStore::new(home.join(".cua-doctor-ledgers"));
+    let delivery = cua_spacesd_teleport::Delivery {
+        ledgers: &ledgers,
+        import_id: "doctor",
+        expires_at_ms: 0,
+    };
+    let outcome = match receiver.import_bundle(Cursor::new(bundle), "firefox", false, &delivery) {
         Ok(o) => o,
         Err(e) => return Check::new(id, Status::Fail, format!("import: {e}")),
     };
@@ -497,8 +514,16 @@ fn entry(rel: &str, bytes: Option<&[u8]>) -> pb::TransferEntry {
     }
 }
 
-/// A file transfer into `Downloads/cua-doctor-<nonce>`, removed afterwards.
-pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
+/// Whether `destination` (a guest path, with `/` or `\`) is the run's own directory
+/// `subdir`. Only that one is removed afterwards: a service that did not make
+/// it answers with the user's Downloads.
+fn is_own_destination(destination: &str, subdir: &str) -> bool {
+    destination.rsplit(['/', '\\']).next() == Some(subdir)
+}
+
+/// A file transfer into `Downloads/cua-doctor-<nonce>`. Works for at most
+/// `work`, then removes what landed.
+pub async fn receive_files(client: &SpacesdClient, nonce: &str, work: Duration) -> Check {
     let id = "teleport.receive_files";
     let subdir = format!("cua-doctor-{nonce}");
     let mut teleport = client.teleport();
@@ -539,7 +564,7 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             }),
         };
     let mut destination = String::new();
-    let result = async {
+    let transfer = async {
         // 1. The transfer, with ignore rules and a resent chunk.
         let t1 = format!("cua-doctor-{nonce}-1");
         let begun = teleport
@@ -566,12 +591,13 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             .await
             .map_err(|s| format!("CommitReceiveFiles: {}", s.message()))?
             .into_inner();
-        destination = committed.destination.clone();
-        if !destination.ends_with(&subdir) {
+        if !is_own_destination(&committed.destination, &subdir) {
             return Err(format!(
-                "destination {destination:?} is not the {subdir} subdirectory"
+                "destination {:?} is not the {subdir} subdirectory",
+                committed.destination
             ));
         }
+        destination = committed.destination.clone();
         if committed.files.len() != 3 {
             return Err(format!("{} files committed, want 3", committed.files.len()));
         }
@@ -637,13 +663,20 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             return Err("an aborted transfer was committed".into());
         }
         Ok((duplicate, renamed_path))
-    }
-    .await;
-    // Remove what landed, whatever happened.
+    };
+    let result = tokio::time::timeout(work, transfer)
+        .await
+        .unwrap_or_else(|_| Err(format!("timed out after {} ms", work.as_millis())));
+    // Remove what landed, whatever happened. An unfinished transfer is
+    // staging the service drops with its TTL.
     let cleaned = if destination.is_empty() {
         true
     } else {
-        client.remove(&destination, true).await.is_ok()
+        let remove = client.remove(&destination, true);
+        matches!(
+            tokio::time::timeout(crate::TIDY_TIME, remove).await,
+            Ok(Ok(_))
+        )
     };
     match result {
         Ok((duplicate, renamed)) => Check::new(
@@ -656,6 +689,89 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
                 if cleaned { "ok" } else { "FAILED" }
             ),
         ),
+        Err(message) if !cleaned => Check::new(
+            id,
+            Status::Fail,
+            format!("{message}; {destination} could not be removed"),
+        ),
         Err(message) => Check::new(id, Status::Fail, message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_directory_of_this_run_is_cleaned_up() {
+        let own = "cua-doctor-n1";
+        for destination in [
+            "/home/cua/Downloads/cua-doctor-n1",
+            r"C:\Users\cua\Downloads\cua-doctor-n1",
+        ] {
+            assert!(is_own_destination(destination, own), "{destination}");
+        }
+        for destination in [
+            "",
+            "/home/cua/Downloads",
+            "/home/cua/Downloads/",
+            "/home/cua/Downloads/not-cua-doctor-n1",
+            "/home/cua/Downloads/cua-doctor-n1/..",
+            r"C:\Users\cua\Downloads",
+        ] {
+            assert!(!is_own_destination(destination, own), "{destination}");
+        }
+    }
+
+    /// The scratch directory is made by the service, so its user can put a
+    /// link in it before a root doctor gets here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_fixture_is_not_imported_through_the_scratch_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scratch, victim) = (dir.path().join("scratch"), dir.path().join("root"));
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, scratch.join("teleport-home")).unwrap();
+
+        // The selected check makes no calls.
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", service.local_addr().unwrap());
+        let mut connect = cua_spacesd_client::ConnectOptions::parse(&url).unwrap();
+        connect.probe = false;
+        let ctx = Ctx {
+            client: SpacesdClient::connect(connect).await.unwrap(),
+            token: None,
+            print_config: Default::default(),
+            driver_version: Default::default(),
+            caps: pb::GetCapabilitiesResponse {
+                features: vec![pb::Feature {
+                    name: "teleport.firefox".into(),
+                    supported: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            manifest: crate::Loaded::read(&dir.path().join("none.json")),
+            options: crate::Options {
+                only: vec!["teleport.import.fixture".into()],
+                ..Default::default()
+            },
+            nonce: "n4".into(),
+            scratch: scratch.to_string_lossy().into_owned(),
+            runtime: String::new(),
+            init: String::new(),
+            fixtures: Default::default(),
+            fidelity: Default::default(),
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
+            started_wall: std::time::SystemTime::now(),
+        };
+        let mut rec = Recorder::new(&ctx, None);
+        run(&ctx, &mut rec).await;
+        let check = rec.checks.last().expect("the check ran");
+        assert_eq!(check.id, "teleport.import.fixture");
+        assert_eq!(check.status, Status::Pass, "{}", check.message);
+        let written = std::fs::read_dir(&victim).unwrap().count();
+        assert_eq!(written, 0, "the import followed the planted link");
     }
 }

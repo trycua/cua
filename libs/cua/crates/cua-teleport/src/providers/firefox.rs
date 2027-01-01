@@ -21,7 +21,10 @@ use crate::host::{HostEffects, default_host};
 use crate::layout::firefox::{
     APP_IDS as FIREFOX_APP_IDS, BUNDLE_PREFIX, PROFILE_DIRS, PROFILE_FILES, TABS_JSON,
 };
-use crate::providers::util::{add_dir_recursive, add_file_best_effort, dir_len, file_len};
+use crate::providers::util::{
+    add_database_best_effort, add_dir_recursive, add_file_best_effort, count_sqlite_rows, dir_len,
+    file_len,
+};
 use crate::{
     AppRef, ExportProvider, ManifestItem, Platform, Result, TeleportError, TransferManifest,
     TransferScope,
@@ -152,9 +155,6 @@ impl ExportProvider for FirefoxProvider {
             && let Some(dir) = &profile
         {
             for (name, sensitive) in PROFILE_FILES {
-                if *name == "sessionstore.jsonlz4" {
-                    continue; // already added above
-                }
                 let disk = dir.join(name);
                 if !disk.is_file() {
                     continue;
@@ -184,8 +184,10 @@ impl ExportProvider for FirefoxProvider {
                 let bytes = dir_len(&disk);
                 total += bytes;
                 // Site storage carries logged-in web-app state → checked;
-                // extensions default off (bulky, optional).
-                let checked = *name == "storage" || *name == "sessionstore-backups";
+                // extensions default off (bulky, optional). The session
+                // backups hold session cookies, so they are an opt-in like
+                // the cookies; the open tabs travel as their own item.
+                let checked = *name == "storage";
                 items.push(item(
                     &format!("{}/", pretty_dir(name)),
                     &format!("{BUNDLE_PREFIX}/{name}"),
@@ -257,7 +259,7 @@ impl ExportProvider for FirefoxProvider {
                 }
                 let disk = profile.join(name);
                 if disk.is_file() {
-                    add_file_best_effort(&mut writer, &disk, &rel)?;
+                    add_database_best_effort(&mut writer, &disk, &rel)?;
                 }
             }
             for (name, _sensitive) in PROFILE_DIRS {
@@ -481,6 +483,7 @@ fn describe_file(name: &str, disk: &Path) -> (&'static str, Option<(u64, &'stati
         "cert9.db" => ("Certificates", None),
         "permissions.sqlite" => ("Site permissions", None),
         "webappsstore.sqlite" => ("Local storage", None),
+        "sessionstore.jsonlz4" => ("Last session, with its session cookies", None),
         _ => ("Profile data", None),
     }
 }
@@ -488,7 +491,7 @@ fn describe_file(name: &str, disk: &Path) -> (&'static str, Option<(u64, &'stati
 fn pretty_dir(name: &str) -> &str {
     match name {
         "storage" => "Site data",
-        "sessionstore-backups" => "Session backups",
+        "sessionstore-backups" => "Session backups, with session cookies",
         "extensions" => "Extensions",
         "browser-extension-data" => "Extension data",
         other => other,
@@ -568,17 +571,15 @@ fn tabs_from_sessionstore(value: &serde_json::Value) -> Vec<String> {
         return live;
     }
     // Only the single most-recently-closed window, to avoid resurrecting a long
-    // history of closed windows.
-    let mut closed = Vec::new();
-    if let Some(last) = value
+    // history of closed windows. Firefox keeps the newest first.
+    let Some(newest) = value
         .get("_closedWindows")
         .and_then(|w| w.as_array())
-        .and_then(|a| a.last())
-    {
-        let single = serde_json::json!({ "windows": [last] });
-        closed = tabs_from_sessionstore(&single);
-    }
-    closed
+        .and_then(|a| a.first())
+    else {
+        return Vec::new();
+    };
+    tabs_from_sessionstore(&serde_json::json!({ "windows": [newest] }))
 }
 
 /// Decode a mozLz4 blob (`mozLz40\0` + LE u32 decompressed size + one raw LZ4
@@ -592,10 +593,19 @@ fn mozlz4_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     lz4_block_decompress(&bytes[MAGIC.len() + 4..], size)
 }
 
-/// Decompress one raw LZ4 block into an output of exactly `dest_size` bytes.
+/// Largest session store decoded.
+const MAX_SESSION_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decompress one raw LZ4 block into an output of at most `dest_size` bytes.
 /// A compact, dependency-free implementation of the LZ4 block format.
+/// `dest_size` is the file's own claim: more than [`MAX_SESSION_BYTES`], or a
+/// block that expands past it, is refused.
 fn lz4_block_decompress(src: &[u8], dest_size: usize) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(dest_size);
+    if dest_size > MAX_SESSION_BYTES {
+        return None;
+    }
+    // Grows with what is decoded: a size is a claim, not a reservation.
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
     // A varlength field: sum 0xFF bytes until a non-0xFF terminator.
     let read_len = |src: &[u8], i: &mut usize, mut len: usize| -> Option<usize> {
@@ -616,7 +626,7 @@ fn lz4_block_decompress(src: &[u8], dest_size: usize) -> Option<Vec<u8>> {
         if lit == 15 {
             lit = read_len(src, &mut i, lit)?;
         }
-        if i + lit > src.len() {
+        if lit > src.len() - i || lit > dest_size - out.len() {
             return None;
         }
         out.extend_from_slice(&src[i..i + lit]);
@@ -635,19 +645,18 @@ fn lz4_block_decompress(src: &[u8], dest_size: usize) -> Option<Vec<u8>> {
             mlen = read_len(src, &mut i, mlen)?;
         }
         mlen += 4; // minmatch
+        if mlen > dest_size - out.len() {
+            return None;
+        }
         let start = out.len() - offset;
         for k in 0..mlen {
             let byte = out[start + k]; // overlapping copies are intentional
             out.push(byte);
         }
     }
-    if out.len() == dest_size {
-        Some(out)
-    } else {
-        // A truncated/oversized decode still yields usable JSON up to a point;
-        // accept it so a slightly-off size hint doesn't drop the whole session.
-        Some(out)
-    }
+    // Shorter than claimed is accepted, so a slightly-off size hint doesn't drop
+    // the whole session.
+    Some(out)
 }
 
 /// Count saved logins in a `logins.json`.
@@ -656,24 +665,6 @@ fn count_logins(path: &Path) -> Option<(u64, &'static str)> {
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let n = value.get("logins")?.as_array()?.len() as u64;
     Some((n, "logins"))
-}
-
-/// Count rows of a table in a SQLite DB opened read-only. `None` on any failure
-/// (locked, absent, unexpected schema).
-fn count_sqlite_rows(path: &Path, table: &str) -> Option<u64> {
-    use rusqlite::OpenFlags;
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    // Table name can't be bound; it comes from our own constant list, never input.
-    let count: i64 = conn
-        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .ok()?;
-    Some(count.max(0) as u64)
 }
 
 #[cfg(test)]
@@ -696,6 +687,12 @@ mod tests {
         let p = dir.path().join("Profiles").join("abc.default-release");
         std::fs::create_dir_all(p.join("storage/default/https+++example.com")).unwrap();
         std::fs::write(p.join("sessionstore.jsonlz4"), b"mozLz40\0fake").unwrap();
+        std::fs::create_dir_all(p.join("sessionstore-backups")).unwrap();
+        std::fs::write(
+            p.join("sessionstore-backups/recovery.jsonlz4"),
+            b"mozLz40\0fake",
+        )
+        .unwrap();
         std::fs::write(p.join("cookies.sqlite"), b"SQLite format 3\0cookies").unwrap();
         std::fs::write(p.join("key4.db"), b"SQLite format 3\0key").unwrap();
         std::fs::write(
@@ -761,6 +758,80 @@ mod tests {
         assert_eq!(logins.count, Some(2));
     }
 
+    /// A running Firefox holds its databases locked. The preview still counts
+    /// them, without waiting for the lock.
+    #[test]
+    fn a_locked_database_is_counted_without_waiting() {
+        let dir = fake_profile();
+        let provider = provider_for(dir.path());
+        let db = dir
+            .path()
+            .join("Profiles/abc.default-release/places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        let firefox = rusqlite::Connection::open(&db).unwrap();
+        firefox
+            .execute_batch(
+                "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+                 INSERT INTO moz_places (url) VALUES ('https://a'), ('https://b');
+                 BEGIN EXCLUSIVE;",
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        let manifest = provider
+            .manifest(&app(Platform::MacOS), None, TransferScope::FullProfile)
+            .unwrap();
+        let places = manifest
+            .items
+            .iter()
+            .find(|i| i.rel_path == "firefox/places.sqlite")
+            .unwrap();
+        assert_eq!(places.count, Some(2));
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// Firefox keeps its latest commits in the write-ahead log while it runs.
+    #[test]
+    fn rows_only_in_the_log_of_a_running_firefox_are_exported() {
+        let dir = fake_profile();
+        let provider = provider_for(dir.path());
+        let db = dir
+            .path()
+            .join("Profiles/abc.default-release/places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        let firefox = rusqlite::Connection::open(&db).unwrap();
+        firefox
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+                 INSERT INTO moz_places (url) VALUES ('https://a');
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 INSERT INTO moz_places (url) VALUES ('https://b'), ('https://c');",
+            )
+            .unwrap();
+        let include: HashSet<String> = ["firefox/places.sqlite".to_string()].into();
+        let mut bundle = Vec::new();
+        provider
+            .capture_selected(
+                &app(Platform::MacOS),
+                TransferScope::FullProfile,
+                Some(&include),
+                &mut bundle,
+            )
+            .unwrap();
+        let entries = BundleReader::open(Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let out = dir.path().join("exported.sqlite");
+        std::fs::write(&out, &entries[0].bytes).unwrap();
+        let n: i64 = rusqlite::Connection::open(&out)
+            .unwrap()
+            .query_row("SELECT count(*) FROM moz_places", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3);
+    }
+
     /// Nothing credential-shaped moves by default, and every withheld item
     /// is reachable through exactly the groups the catalog offers.
     #[test]
@@ -781,7 +852,17 @@ mod tests {
             "firefox/logins.json",
             "firefox/key4.db",
             "firefox/places.sqlite",
+            // Both hold the live session cookies.
+            "firefox/sessionstore.jsonlz4",
+            "firefox/sessionstore-backups",
         ] {
+            assert!(
+                manifest
+                    .items
+                    .iter()
+                    .any(|i| i.rel_path == withheld && i.sensitive),
+                "{withheld} is not listed as sensitive"
+            );
             assert!(
                 !checked.contains(&withheld),
                 "{withheld} is checked: {checked:?}"
@@ -944,6 +1025,26 @@ mod tests {
         );
     }
 
+    /// Firefox inserts a closed window before the ones closed earlier.
+    #[test]
+    fn with_no_window_open_the_last_closed_one_is_restored() {
+        let window = |url: &str, closed_at: u64| {
+            serde_json::json!({
+                "closedAt": closed_at,
+                "tabs": [{"index": 1, "entries": [{"url": url}]}]
+            })
+        };
+        let value = serde_json::json!({
+            "windows": [],
+            "_closedWindows": [
+                window("https://newest.example/", 3000),
+                window("https://older.example/", 2000),
+                window("https://oldest.example/", 1000)
+            ]
+        });
+        assert_eq!(tabs_from_sessionstore(&value), ["https://newest.example/"]);
+    }
+
     #[test]
     fn mozlz4_round_trips_an_all_literal_block() {
         // Build a valid mozLz4 blob whose LZ4 block is pure literals (no match).
@@ -974,6 +1075,20 @@ mod tests {
         assert_eq!(
             tabs_from_sessionstore(&value),
             vec!["https://x/".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_session_store_cannot_expand_past_what_it_claims() {
+        // One literal, then a match of it: 1 + 4 + 15 + 255 + 1 = 276 bytes.
+        let block = [0x1f, b'x', 1, 0, 255, 1];
+        assert_eq!(lz4_block_decompress(&block, 276).unwrap().len(), 276);
+        assert!(lz4_block_decompress(&block, 275).is_none());
+        let blob = |size: u32| [&b"mozLz40\0"[..], &size.to_le_bytes(), &block].concat();
+        assert!(mozlz4_decode(&blob(276)).is_some());
+        assert!(
+            mozlz4_decode(&blob(u32::MAX)).is_none(),
+            "a 4 GiB claim is refused"
         );
     }
 

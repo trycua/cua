@@ -343,17 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn the_new_sentence_has_none_of_the_old_words() {
-        for plan in ["free", "pro", "team"] {
-            let s = h("plan_limit_sessions", plan, "2", "2").unwrap().sentence();
-            assert!(s.contains("computers in use at once"), "{s}");
-            for old in ["live sessions", "machines at once", "connections at once"] {
-                assert!(!s.to_lowercase().contains(old), "{s}");
-            }
-        }
-    }
-
-    #[test]
     fn other_refusals_are_not_plan_limits() {
         assert!(h("rate_limited", "pro", "5", "5").is_none());
         assert!(

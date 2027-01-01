@@ -450,7 +450,10 @@ class LinuxSessionSupervisorTest(unittest.TestCase):
             'xdotool getdisplaygeometry > "$CDB_SESSION_DIR/geom.txt"; '
             'XAUTHORITY=/dev/null xdotool getdisplaygeometry; '
             'echo $? > "$CDB_SESSION_DIR/noauth.txt"; exit 7',
-            AT_SPI_BUS_ADDRESS="unix:path=/nonexistent", WAYLAND_DISPLAY="wayland-9",
+            AT_SPI_BUS_ADDRESS="unix:path=/nonexistent",
+            WAYLAND_DISPLAY="wayland-9",
+            GNOME_KEYRING_CONTROL="/tmp/fake-keyring",
+            GNOME_KEYRING_PID="99999",
         )  # fmt: skip
         self.assertEqual(code, 7, out)
         self.assertEqual((self.ev / "exit").read_text().strip(), "command=7 evidence=0")
@@ -462,7 +465,17 @@ class LinuxSessionSupervisorTest(unittest.TestCase):
         self.assertIn("XDG_SESSION_TYPE=x11", env)
         self.assertTrue(any(x.startswith("XAUTHORITY=") and len(x) > 11 for x in env))
         self.assertFalse(
-            any(x.startswith(("AT_SPI_BUS_ADDRESS=", "WAYLAND_DISPLAY=")) for x in env)
+            any(
+                x.startswith(
+                    (
+                        "AT_SPI_BUS_ADDRESS=",
+                        "WAYLAND_DISPLAY=",
+                        "GNOME_KEYRING_CONTROL=",
+                        "GNOME_KEYRING_PID=",
+                    )
+                )
+                for x in env
+            )
         )
         self.assertEqual(
             {e["role"] for e in self._ledger()}, {"xvfb", "dbus", "openbox", "picom", "command"}
@@ -561,6 +574,44 @@ class LinuxSessionSupervisorTest(unittest.TestCase):
             finally:
                 os.killpg(p.pid, signal.SIGKILL)
                 p.wait()
+
+
+class LinuxSessionDbusConfigTest(unittest.TestCase):
+    """Cross-platform unit tests for the keyring-denying private D-Bus session config."""
+
+    def test_write_dbus_config_and_argv(self) -> None:
+        import importlib.util
+        import xml.etree.ElementTree as ET
+
+        spec = importlib.util.spec_from_file_location("linux_session", SESSION_PY)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertIn("GNOME_KEYRING_CONTROL", mod.STRIP_ENV)
+        self.assertIn("GNOME_KEYRING_PID", mod.STRIP_ENV)
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "rt"
+            runtime.mkdir()
+            base_conf = Path(tmp) / "a&b" / "session.conf"
+            base_conf.parent.mkdir()
+            base_conf.write_text("<busconfig/>\n", encoding="utf-8")
+            with mock.patch.object(mod, "_session_dbus_conf", return_value=base_conf):
+                argv = mod._dbus_argv(runtime, 7)
+            self.assertEqual(argv[0], "dbus-daemon")
+            self.assertNotIn("--session", argv)
+            conf_arg = next(a for a in argv if a.startswith("--config-file="))
+            conf_path = Path(conf_arg.split("=", 1)[1])
+            root = ET.fromstring(conf_path.read_text("utf-8"))
+            self.assertEqual(root.findtext("include"), str(base_conf))
+            denies = root.findall("./policy[@context='default']/deny")
+            denied_dests = {
+                el.attrib["send_destination"] for el in denies if "send_destination" in el.attrib
+            }
+            denied_owns = {el.attrib["own"] for el in denies if "own" in el.attrib}
+            self.assertEqual(denied_dests, set(mod.KEYRING_BUS_NAMES))
+            self.assertEqual(denied_owns, set(mod.KEYRING_BUS_NAMES))
+            with mock.patch.object(mod, "_session_dbus_conf", return_value=None):
+                fallback = mod._dbus_argv(runtime, 7)
+            self.assertIn("--session", fallback)
 
 
 if __name__ == "__main__":

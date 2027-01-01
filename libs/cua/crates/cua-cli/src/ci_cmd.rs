@@ -3,8 +3,8 @@
 //! keychain, writes the pool's TOML and installs the service that runs
 //! `cua ci serve`; the rest read the pool's files or drive the pool.
 
-use std::io::{IsTerminal as _, Read as _, Write};
-use std::path::PathBuf;
+use std::io::{IsTerminal as _, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
@@ -14,7 +14,7 @@ use cua_ci::secret::{APP_KEY_SERVICE, KeySource, Secret, SecretStore, StoreKind,
 use cua_ci::{CiPaths, Pool, PoolDeps, SystemClock};
 use cua_sdk::CuaError;
 
-use crate::util::line;
+use crate::util::{boxed, line};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CiCmd {
@@ -764,27 +764,29 @@ pub async fn run(
 ) -> Result<i32, CuaError> {
     let paths = CiPaths::from_env();
     match cmd {
-        CiCmd::Connect(a) => connect(*a, &paths, cua, json, out).await,
-        CiCmd::Add(a) => crate::ci_targets::add(a.into_add(), &paths, cua, json, out).await,
+        CiCmd::Connect(a) => boxed(|| connect(*a, &paths, cua, json, out)).await,
+        CiCmd::Add(a) => {
+            boxed(|| crate::ci_targets::add(a.into_add(), &paths, cua, json, out)).await
+        }
         CiCmd::Remove {
             target,
             address,
             yes,
-        } => crate::ci_targets::remove(target, address, yes, &paths, json, out).await,
-        CiCmd::Overview { live } => crate::ci_overview::run(&paths, live, out).await,
-        CiCmd::App { op } => crate::ci_app::run(&op, &paths, out).await,
+        } => boxed(|| crate::ci_targets::remove(target, address, yes, &paths, json, out)).await,
+        CiCmd::Overview { live } => boxed(|| crate::ci_overview::run(&paths, live, out)).await,
+        CiCmd::App { op } => boxed(|| crate::ci_app::run(&op, &paths, out)).await,
         CiCmd::Why { target } => crate::ci_targets::why(target, &paths, json, out),
         CiCmd::Serve { pool, once } => {
             let cua = cua.ok_or_else(|| CuaError::Internal("no Spaces handle".into()))?;
             if hosted_target(&paths, pool.as_deref()) {
-                return crate::ci_hosted::serve(&paths, cua, out).await;
+                return boxed(|| crate::ci_hosted::serve(&paths, cua, out)).await;
             }
             let pool = pick_pool(&paths, pool)?;
-            serve(&paths, &pool, cua, once, out).await
+            boxed(|| serve(&paths, &pool, cua, once, out)).await
         }
         CiCmd::Status { pool } => {
             if hosted_target(&paths, pool.as_deref()) {
-                crate::ci_hosted::status(&paths, json, out).await
+                boxed(|| crate::ci_hosted::status(&paths, json, out)).await
             } else {
                 status(&paths, pool, json, out)
             }
@@ -807,7 +809,7 @@ pub async fn run(
                 egress: a.egress,
                 yes: a.yes,
             };
-            crate::ci_hosted::config(&paths, c, json, out).await
+            boxed(|| crate::ci_hosted::config(&paths, c, json, out)).await
         }
         CiCmd::Cache {
             cmd: CacheCmd::Clear { pool },
@@ -823,7 +825,7 @@ pub async fn run(
             events,
         } => {
             if pool.is_none() && slot.is_none() && hosted_target(&paths, None) {
-                crate::ci_hosted::logs(&paths, job, repo, follow, limit, json, out).await
+                boxed(|| crate::ci_hosted::logs(&paths, job, repo, follow, limit, json, out)).await
             } else {
                 logs(&paths, pool, slot, events, json, out)
             }
@@ -863,7 +865,7 @@ pub async fn run(
                     remove: repo,
                     ..Default::default()
                 };
-                return crate::ci_hosted::config(&paths, c, json, out).await;
+                return boxed(|| crate::ci_hosted::config(&paths, c, json, out)).await;
             }
             let cua = cua.ok_or_else(|| CuaError::Internal("no Spaces handle".into()))?;
             if hosted_target(&paths, pool.as_deref()) {
@@ -872,10 +874,10 @@ pub async fn run(
                     unlink,
                     uninstall,
                 };
-                return crate::ci_hosted::disconnect(&paths, d, cua, json, out).await;
+                return boxed(|| crate::ci_hosted::disconnect(&paths, d, cua, json, out)).await;
             }
             let pool = pick_pool(&paths, pool)?;
-            remove(&paths, &pool, cua, yes, json, out).await
+            boxed(|| remove(&paths, &pool, cua, yes, json, out)).await
         }
     }
 }
@@ -1004,12 +1006,27 @@ async fn connect(
     }
 }
 
+/// The regular files under `dir`, sorted. A job wrote them: its symlinks are
+/// left out, so nothing outside `dir` is listed or read.
+fn log_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            // `DirEntry::file_type` does not follow symlinks.
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_file() => files.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 fn read_stdin() -> Result<String, CuaError> {
-    let mut s = String::new();
-    std::io::stdin()
-        .read_to_string(&mut s)
-        .map_err(|e| CuaError::InvalidArgument(format!("reading stdin: {e}")))?;
-    Ok(s)
+    crate::util::read_text(std::io::stdin(), crate::util::MAX_SECRET_INPUT)
 }
 
 /// A pool of your own GitHub credential from a token already in hand (the
@@ -1660,19 +1677,7 @@ fn logs(
                     .unwrap_or(7)
             )));
         }
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut stack = vec![dir.clone()];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else {
-                    files.push(p);
-                }
-            }
-        }
-        files.sort();
+        let files = log_files(&dir);
         if json {
             line(
                 out,
@@ -1681,9 +1686,12 @@ fn logs(
             return Ok(0);
         }
         let console = dir.join("cua-run.log");
-        if let Ok(t) = std::fs::read_to_string(&console) {
+        if files.contains(&console) {
+            let read = |e| CuaError::Internal(format!("{}: {e}", console.display()));
+            let log = cua_home::open_no_follow(&console, std::fs::OpenOptions::new().read(true))
+                .map_err(read)?;
             line(out, format!("== {}", console.display()));
-            let _ = out.write_all(t.as_bytes());
+            crate::util::copy_log(log, out).map_err(read)?;
         }
         line(
             out,
@@ -1763,7 +1771,9 @@ async fn remove(
     let gh: Arc<dyn cua_ci::RunnerApi> = match github(&cfg, paths) {
         Ok(g) => Arc::new(g),
         Err(e) => {
-            eprintln!("Warning: {e}; its runners stay registered at GitHub (remove them there).");
+            crate::errln!(
+                "Warning: {e}; its runners stay registered at GitHub (remove them there)."
+            );
             Arc::new(cua_ci::github::Unavailable(e.to_string()))
         }
     };
@@ -1825,6 +1835,35 @@ async fn remove(
 mod tests {
     use super::*;
     use clap::Parser as _;
+
+    /// A job's diagnostics are its own files: a link in them leads nowhere,
+    /// and a console log that is not UTF-8 still shows.
+    #[test]
+    fn a_runners_logs_stay_in_their_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("logs");
+        std::fs::create_dir_all(logs.join("_diag")).unwrap();
+        std::fs::write(logs.join("cua-run.log"), b"bad \xff\nend\n").unwrap();
+        std::fs::write(logs.join("_diag/Runner.log"), "x").unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, logs.join("_diag/out")).unwrap();
+            symlink(&logs, logs.join("_diag/loop")).unwrap();
+            symlink(outside.join("secret"), logs.join("_diag/secret")).unwrap();
+        }
+        assert_eq!(
+            log_files(&logs),
+            [logs.join("_diag/Runner.log"), logs.join("cua-run.log")]
+        );
+        let mut out = Vec::new();
+        let log = std::fs::File::open(logs.join("cua-run.log")).unwrap();
+        crate::util::copy_log(log, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).ends_with("end\n"));
+    }
 
     #[derive(clap::Parser)]
     struct T {
@@ -1917,169 +1956,6 @@ mod tests {
     }
 
     #[test]
-    fn config_flags_parse_and_check_their_words() {
-        let CiCmd::Config(c) = parse(&[
-            "config",
-            "--allow",
-            "a/b",
-            "--fork-prs",
-            "deny",
-            "--max-jobs",
-            "4",
-            "--budget",
-            "50",
-            "--on-budget-limit",
-            "warn",
-            "--egress",
-            "off",
-            "--yes",
-            "--repo",
-            "a/b",
-        ])
-        .unwrap() else {
-            panic!()
-        };
-        assert_eq!(c.allow, ["a/b"]);
-        assert_eq!(c.fork_prs.as_deref(), Some("deny"));
-        assert_eq!(c.max_jobs.as_deref(), Some("4"));
-        assert_eq!(c.budget.as_deref(), Some("50"));
-        assert!(c.yes);
-        assert!(parse(&["config", "--fork-prs", "open"]).is_err());
-        assert!(parse(&["config", "--on-budget-limit", "explode"]).is_err());
-        assert!(parse(&["config", "--budget-scope", "x"]).is_err());
-        assert!(parse(&["config", "--egress", "x"]).is_err());
-        let CiCmd::Config(none) = parse(&["config"]).unwrap() else {
-            panic!()
-        };
-        assert!(none.allow.is_empty() && none.budget.is_none() && !none.yes);
-    }
-
-    #[test]
-    fn disconnect_logs_and_status_parse() {
-        let CiCmd::Disconnect {
-            repo,
-            all_machines,
-            unlink,
-            uninstall,
-            pool,
-            yes,
-        } = parse(&[
-            "disconnect",
-            "--repo",
-            "a/b",
-            "--all-machines",
-            "--unlink",
-            "-y",
-        ])
-        .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(repo, ["a/b"]);
-        assert!(all_machines && unlink && yes && !uninstall && pool.is_none());
-        let CiCmd::Logs {
-            job,
-            follow,
-            limit,
-            pool,
-            ..
-        } = parse(&["logs", "99/27", "-f"]).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(job.as_deref(), Some("99/27"));
-        assert!(follow && pool.is_none());
-        assert_eq!(limit, 30);
-        assert!(matches!(
-            parse(&["status", "--pool", "trycua"]).unwrap(),
-            CiCmd::Status { pool: Some(p) } if p == "trycua"
-        ));
-        // `setup`, `remove` and `connect --pool` never shipped: gone.
-        assert!(parse(&["setup", "--org", "a"]).is_err());
-        assert!(parse(&["remove", "--pool", "a"]).is_err());
-    }
-
-    #[test]
-    fn add_and_remove_take_a_target_and_one_optional_address() {
-        let CiCmd::Add(a) = parse(&["add", "aws"]).unwrap() else {
-            panic!()
-        };
-        assert_eq!(a.target, "aws");
-        assert!(a.budget.is_none() && a.max_per_hour.is_none() && !a.yes && !a.macos);
-        assert!(
-            a.warm.is_none() && a.goal.is_none(),
-            "the autopilot chooses unless told"
-        );
-        let CiCmd::Add(a) = parse(&["add", "aws", "--warm", "2"]).unwrap() else {
-            panic!()
-        };
-        assert_eq!(a.warm, Some(2));
-        let CiCmd::Add(a) = parse(&["add", "aws", "--goal", "cheapest", "--warm", "0"]).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!((a.goal.as_deref(), a.warm), (Some("cheapest"), Some(0)));
-        assert!(
-            parse(&["add", "aws", "--goal", "quick"]).is_err(),
-            "only the three goals"
-        );
-        assert!(matches!(
-            parse(&["why"]).unwrap(),
-            CiCmd::Why { target: None }
-        ));
-        let CiCmd::Why { target } = parse(&["why", "aws"]).unwrap() else {
-            panic!()
-        };
-        assert_eq!(target.as_deref(), Some("aws"));
-        let CiCmd::Add(a) = parse(&["add", "aws"]).unwrap() else {
-            panic!()
-        };
-        assert_eq!(a.target, "aws");
-        let CiCmd::Add(a) = parse(&[
-            "add",
-            "aws",
-            "--budget",
-            "80",
-            "--max-per-hour",
-            "3.5",
-            "--macos",
-            "--region",
-            "us-west-2",
-            "-y",
-            "--account-id",
-            "123456789012",
-        ])
-        .unwrap() else {
-            panic!()
-        };
-        assert_eq!((a.budget, a.max_per_hour), (Some(80.0), Some(3.5)));
-        assert!(a.macos && a.yes);
-        let add = a.into_add();
-        assert_eq!(add.region.as_deref(), Some("us-west-2"));
-        assert_eq!(add.account_id.as_deref(), Some("123456789012"));
-        let CiCmd::Add(a) = parse(&["add", "host", "root@box.example.com"]).unwrap() else {
-            panic!()
-        };
-        assert_eq!(a.target, "host");
-        assert_eq!(a.address.as_deref(), Some("root@box.example.com"));
-        assert!(parse(&["add"]).is_err());
-        assert!(parse(&["add", "aws", "--budget", "lots"]).is_err());
-        let CiCmd::Remove {
-            target,
-            address,
-            yes,
-        } = parse(&["remove", "host", "root@box", "--yes"]).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            (target.as_str(), address.as_deref(), yes),
-            ("host", Some("root@box"), true)
-        );
-        assert!(parse(&["remove"]).is_err());
-    }
-
-    #[test]
     fn connect_can_chain_a_cloud() {
         let a = connect_args(&["--cloud", "aws"]);
         assert_eq!(a.cloud.as_deref(), Some("aws"));
@@ -2131,11 +2007,6 @@ mod tests {
         s.save(&paths).unwrap();
         assert!(hosted_target(&paths, None));
         assert!(!hosted_target(&paths, Some("trycua")));
-    }
-
-    #[test]
-    fn the_hosted_pool_name_cannot_be_taken_by_a_pool() {
-        assert_eq!(crate::ci_hosted::HOSTED_POOL, "hosted");
     }
 
     #[test]

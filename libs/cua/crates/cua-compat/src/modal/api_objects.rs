@@ -35,6 +35,23 @@ fn creation(t: f64) -> pb::CreationInfo {
     }
 }
 
+/// A Volume name as Modal's client and server take it.
+fn valid_name(n: &str) -> bool {
+    (1..=64).contains(&n.len())
+        && !n.starts_with('.')
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+}
+
+fn check_name(n: &str) -> Result<(), Status> {
+    if valid_name(n) {
+        return Ok(());
+    }
+    Err(errors::invalid(format!(
+        "Invalid Volume name '{n}': names are up to 64 letters, digits, dashes, periods and underscores"
+    )))
+}
+
 fn vol_meta(v: &crate::modal::db::VolumeRec) -> pb::VolumeMetadata {
     pb::VolumeMetadata {
         version: pb::VolumeFsVersion::V1 as i32,
@@ -81,7 +98,7 @@ impl Api {
                     )));
                 }
                 (Some(v), T::CreateOverwriteIfExists) => {
-                    m.vol_purge(&c, &v).await;
+                    m.vol_purge(&c, &v).await?;
                     m.init_volume(&c, &v).await?;
                     return Ok(Response::new(pb::VolumeGetOrCreateResponse {
                         volume_id: v.id.clone(),
@@ -111,9 +128,46 @@ impl Api {
             named.then(|| q.deployment_name.clone()),
             &env,
             1,
+            kind == T::Ephemeral,
         );
-        m.init_volume(&c, &v).await?;
-        m.db.write(|d| d.volumes.insert(v.id.clone(), v.clone()));
+        if named {
+            check_name(&q.deployment_name)?;
+        }
+        // The record takes its folder in one step with the checks, so two
+        // volumes never share (and purge) one folder.
+        let unique = !matches!(kind, T::Ephemeral | T::AnonymousOwnedByApp);
+        let (v, new) = m.db.write(|d| {
+            if unique
+                && v.name.is_some()
+                && let Some(x) = d.volumes.values().find(|x| {
+                    x.key_id == v.key_id && x.name == v.name && x.environment == v.environment
+                })
+            {
+                return (x.clone(), false);
+            }
+            let mut v = v;
+            if d.volumes
+                .values()
+                .any(|x| x.store.eq_ignore_ascii_case(&v.store))
+            {
+                v.store = format!("{}-{}", v.store, v.id.to_ascii_lowercase());
+            }
+            d.volumes.insert(v.id.clone(), v.clone());
+            (v, true)
+        });
+        // Not new: made by another request a moment ago.
+        if !new && kind == T::CreateFailIfExists {
+            return Err(errors::exists(format!(
+                "Volume '{}' already exists",
+                q.deployment_name
+            )));
+        }
+        if let Err(e) = m.init_volume(&c, &v).await {
+            if new {
+                m.db.write(|d| d.volumes.remove(&v.id));
+            }
+            return Err(e);
+        }
         Ok(Response::new(pb::VolumeGetOrCreateResponse {
             volume_id: v.id.clone(),
             version: pb::VolumeFsVersion::V1 as i32,
@@ -172,18 +226,13 @@ impl Api {
     pub(super) async fn h_volume_delete(&self, r: Request<pb::VolumeDeleteRequest>) -> Resp<()> {
         let c = caller(&r)?;
         let v = self.0.volume_of(&c, &r.into_inner().volume_id)?;
-        let mounted = self.0.db.read(|d| {
-            d.sandboxes
-                .values()
-                .any(|s| s.running() && s.def().volume_mounts.iter().any(|m| m.volume_id == v.id))
-        });
-        if mounted {
+        if self.0.volume_mounted(&v.id) {
             return Err(errors::conflict(format!(
-                "Volume {} is mounted in a running Sandbox",
+                "Volume {} is mounted in a running Sandbox or Function",
                 v.id
             )));
         }
-        self.0.vol_purge(&c, &v).await;
+        self.0.vol_purge(&c, &v).await?;
         self.0.db.write(|d| d.volumes.remove(&v.id));
         Ok(Response::new(()))
     }
@@ -192,6 +241,7 @@ impl Api {
         let c = caller(&r)?;
         let q = r.into_inner();
         let v = self.0.volume_of(&c, &q.volume_id)?;
+        check_name(&q.name)?;
         let taken = self.0.db.read(|d| {
             d.volumes.values().any(|x| {
                 x.key_id == c.key_id()
@@ -354,6 +404,9 @@ impl Api {
             q.len.min(size - start)
         };
         let mut urls = Vec::new();
+        // The blocks of one answer are read from one copy of the file, made
+        // after `size` was: never one an earlier download left.
+        let read = crate::modal::ids::new_id("rd");
         if len > 0 {
             let first = start / BLOCK_SIZE;
             let last = (start + len - 1) / BLOCK_SIZE;
@@ -364,7 +417,7 @@ impl Api {
                     "vol",
                     &v.id,
                     600,
-                    serde_json::json!({"path": rel, "lo": lo, "hi": hi, "key": c.key_id()}),
+                    serde_json::json!({"path": rel, "lo": lo, "hi": hi, "key": c.key_id(), "read": read}),
                 );
                 urls.push(format!("{}/_cua/vol/{tok}", m.cfg.api_url));
             }
@@ -871,15 +924,24 @@ impl Api {
         let deadline = tokio::time::Instant::now() + secs(q.timeout);
         let n = q.n_values.max(1) as usize;
         loop {
-            let got = self.0.db.write(|d| {
-                let x = d.queues.get_mut(&q.queue_id)?;
-                let p = x.partitions.get_mut(&part)?;
-                if p.is_empty() {
-                    return None;
-                }
-                let take = n.min(p.len());
-                Some(p.drain(..take).map(|(_, v)| v).collect::<Vec<_>>())
+            // Looked at first: a write saves the whole state.
+            let some = self.0.db.read(|d| {
+                d.queues
+                    .get(&q.queue_id)
+                    .and_then(|x| x.partitions.get(&part))
+                    .is_some_and(|p| !p.is_empty())
             });
+            let got = some
+                .then(|| {
+                    self.0.db.write(|d| {
+                        let x = d.queues.get_mut(&q.queue_id)?;
+                        let p = x.partitions.get_mut(&part)?;
+                        let take = n.min(p.len());
+                        Some(p.drain(..take).map(|(_, v)| v).collect::<Vec<_>>())
+                    })
+                })
+                .flatten()
+                .filter(|v| !v.is_empty());
             if let Some(vals) = got {
                 return Ok(Response::new(pb::QueueGetResponse {
                     values: vals

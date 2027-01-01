@@ -3,11 +3,9 @@
 
 use super::{CuaDriver, DriverHostOptions};
 use cua_driver_core::element_token::{token_for, ResolvedElement};
+use cua_driver_core::observations::{register_runtime_store, Observations, SnapshotPayload};
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::snapshot_store::{register_runtime_store, SnapshotPayload, SnapshotStore};
-use cua_driver_core::tool::{
-    current_dispatch_runtime_scope, with_runtime_scope, Tool, ToolDef, ToolRegistry,
-};
+use cua_driver_core::wire::{with_runtime_scope, ToolDef, Wire};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
@@ -28,7 +26,7 @@ impl SnapshotPayload for ProbePayload {
 }
 
 fn resolve<S: SnapshotPayload>(
-    cache: &SnapshotStore<S>,
+    cache: &Observations<S>,
     pid: i32,
     token: &str,
 ) -> Result<(u64, usize), String> {
@@ -56,7 +54,7 @@ struct CaptureProbe {
     native_finished: Notify,
     release: Mutex<Option<mpsc::Receiver<()>>>,
     published: Mutex<Option<(String, String)>>,
-    cache: Mutex<Option<Arc<SnapshotStore<ProbePayload>>>>,
+    cache: Mutex<Option<Arc<Observations<ProbePayload>>>>,
 }
 
 struct ReleaseNative(Option<mpsc::Sender<()>>);
@@ -82,17 +80,13 @@ thread_local! {
 }
 
 struct CaptureTool {
+    scope: String,
     def: ToolDef,
     probe: Arc<CaptureProbe>,
-    cache: Arc<SnapshotStore<ProbePayload>>,
+    cache: Arc<Observations<ProbePayload>>,
 }
 
-#[async_trait::async_trait]
-impl Tool for CaptureTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
+impl CaptureTool {
     async fn invoke(&self, _args: Value) -> ToolResult {
         let _lifetime = InvocationLifetime(self.probe.clone());
         let native = self.probe.clone();
@@ -105,7 +99,7 @@ impl Tool for CaptureTool {
         })
         .await
         .unwrap();
-        let scope = current_dispatch_runtime_scope().expect("SDK supplied runtime scope");
+        let scope = self.scope.clone();
         let snapshot = self.cache.publish(731_347, 17, ProbePayload);
         let token = token_for(snapshot, 0);
         *self.probe.published.lock().unwrap() = Some((scope, token.clone()));
@@ -113,12 +107,13 @@ impl Tool for CaptureTool {
     }
 }
 
-fn register_capture_probe(registry: &mut ToolRegistry) {
+fn register_capture_probe(registry: &mut Wire) {
     let probe = NEXT_PROBE.with(|probe| probe.borrow_mut().take().unwrap());
-    let cache = Arc::new(SnapshotStore::new());
+    let cache = Arc::new(Observations::new());
     register_runtime_store(&cache);
     *probe.cache.lock().unwrap() = Some(cache.clone());
-    registry.register(Box::new(CaptureTool {
+    let probe = Arc::new(CaptureTool {
+        scope: registry.runtime_scope_key().into(),
         def: ToolDef {
             name: "health_report".into(),
             description: "test-only capture completion and lifecycle probe".into(),
@@ -130,10 +125,14 @@ fn register_capture_probe(registry: &mut ToolRegistry) {
         },
         probe,
         cache,
-    }));
+    });
+    registry.register_handler(probe.def.clone(), move |args| {
+        let p = probe.clone();
+        async move { p.invoke(args).await }
+    });
 }
 
-fn driver_with_tools(register: fn(&mut ToolRegistry)) -> Arc<CuaDriver> {
+fn driver_with_tools(register: fn(&mut Wire)) -> Arc<CuaDriver> {
     CuaDriver::try_create_for_host(DriverHostOptions {
         cursor: cursor_overlay::CursorConfig {
             enabled: false,
@@ -141,7 +140,6 @@ fn driver_with_tools(register: fn(&mut ToolRegistry)) -> Arc<CuaDriver> {
         },
         host_owns_permission_ux: false,
         host_bundle_id: None,
-        claude_code_compatibility: false,
         prepare_desktop_environment: false,
         register_host_tools: Some(register),
         authorization_host: None,
@@ -275,10 +273,10 @@ async fn sdk_cancelled_capture_does_not_publish_after_shutdown() {
 mod native {
     use super::*;
     use crate::DriverBackend;
-    use core_foundation::base::{CFGetRetainCount, CFRetain, CFTypeRef, TCFType};
+    use core_foundation::base::{CFGetRetainCount, CFTypeRef, TCFType};
     use core_foundation::string::CFString;
-    use cua_driver_core::snapshot_store::current_runtime_store;
-    use platform_macos::ax::snapshot::{AxSnapshot, Snapshots};
+    use cua_driver_core::observations::current_runtime_store;
+    use platform_macos::ax::snapshot::{AxSnapshot, RetainedElement, Snapshots};
 
     thread_local! {
         static NEXT_STATE: RefCell<Option<(usize, u32, Option<String>)>> = const { RefCell::new(None) };
@@ -290,12 +288,7 @@ mod native {
         token: String,
     }
 
-    #[async_trait::async_trait]
-    impl Tool for NativeStateTool {
-        fn def(&self) -> &ToolDef {
-            &self.def
-        }
-
+    impl NativeStateTool {
         async fn invoke(&self, _args: Value) -> ToolResult {
             ToolResult::text(
                 resolve(&self.cache, 731_348, &self.token)
@@ -305,21 +298,17 @@ mod native {
         }
     }
 
-    fn register_native_state(registry: &mut ToolRegistry) {
+    fn register_native_state(registry: &mut Wire) {
         let cache =
             current_runtime_store::<AxSnapshot>().expect("built-in native cache registered");
         let token = NEXT_STATE.with(|next| {
             let mut next = next.borrow_mut();
             let (ptr, windows, oldest) = next.as_mut().unwrap();
             for window in 0..*windows {
-                unsafe { CFRetain(*ptr as CFTypeRef) };
                 let id = cache.publish(
                     731_348,
                     u64::from(window),
-                    AxSnapshot {
-                        elements: vec![*ptr],
-                        identities: Vec::new(),
-                    },
+                    AxSnapshot::from_handles(vec![unsafe { RetainedElement::retain(*ptr) }]),
                 );
                 if window == 0 {
                     *oldest = Some(token_for(id, 0));
@@ -327,7 +316,7 @@ mod native {
             }
             oldest.clone().unwrap()
         });
-        registry.register(Box::new(NativeStateTool {
+        let probe = Arc::new(NativeStateTool {
             cache,
             token,
             def: ToolDef {
@@ -339,7 +328,11 @@ mod native {
                 idempotent: true,
                 open_world: false,
             },
-        }));
+        });
+        registry.register_handler(probe.def.clone(), move |args| {
+            let p = probe.clone();
+            async move { p.invoke(args).await }
+        });
     }
 
     fn native_driver(ptr: usize, windows: u32) -> (Arc<CuaDriver>, String, String) {

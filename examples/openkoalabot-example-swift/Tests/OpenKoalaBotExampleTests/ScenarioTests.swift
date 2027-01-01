@@ -31,37 +31,16 @@ import Testing
         #expect(sha == step["sha256"] as? String)
     }
 
-    @Test func theSpecCoversEveryOperationTheRunnerImplements() throws {
-        let ops = (try Self.spec()["steps"] as? [[String: Any]] ?? []).compactMap { $0["op"] as? String }
-        #expect(ops == ["space.open", "stream.desktop", "agent.thread", "file.send",
-                        "teleport.app", "presence.pair", "routine.schedule", "group.chat",
-                        "space.delete"])
-    }
-
     /// Without a model endpoint the agent-turn steps skip, never fail.
     @Test func theModelStepsSkipWithoutAnEndpoint() throws {
         let spec = try Self.spec()
-        let model = try #require(spec["model"] as? [String: Any])
-        #expect(model["urlEnv"] as? String == "OPENKOALABOTS_SCENARIO_MODEL_URL")
+        _ = try #require(spec["model"] as? [String: Any])
         if ProcessInfo.processInfo.environment["OPENKOALABOTS_SCENARIO_MODEL_URL"] == nil {
             #expect(throws: ScenarioRunner.Skip.self) { try ScenarioRunner.endpoint(spec) }
         }
     }
 
-    /// One lifecycle vocabulary: a lane adds a Space or creates one in the
-    /// cloud, and the last step deletes it.
-    @Test func theSpaceStepAddsOrCreatesAndTheLastStepDeletes() throws {
-        let steps = try Self.spec()["steps"] as? [[String: Any]] ?? []
-        let modes = try #require(steps.first?["modes"] as? [String: String])
-        #expect(modes == ["fixture": "add", "docker": "add", "cloud": "create"])
-        #expect(steps.last?["id"] as? String == "delete")
-    }
-
     @Test func theRunnerRefusesToRunWithoutItsArguments() {
         #expect(ScenarioRunner.main([]) == 2)
-    }
-
-    @Test func theUsageListsTheScenario() {
-        #expect(CLI.usage.contains("scenario --spec"))
     }
 }

@@ -7,7 +7,7 @@
  * reads the apps and writes the state; this decides.
  */
 
-import type { AgentSetupRow } from "@/bridge";
+import type { AgentSetupRow, DisconnectResult } from "@/bridge";
 import { t } from "@/i18n";
 
 /** What Cua remembers between runs (one local key, `cua.connectedApps`). */
@@ -108,12 +108,14 @@ export const BY_HAND: Record<string, { file: string; snippet: string }> = {
   cursor: { file: "~/.cursor/mcp.json", snippet: '{\n  "mcpServers": {\n    "cua": { "command": "cua", "args": ["mcp"] }\n  }\n}' },
 };
 
+const READ_ONLY = /permission|read-only|readonly|EACCES|EPERM|os error 13|not writable/i;
+
 /**
  * Why a setup failed, in a sentence a person can use. The setup's own words
  * ("Permission denied (os error 13)") stay out of sight.
  */
 export function failureText(name: string, detail: string): string {
-  if (/permission|read-only|readonly|EACCES|EPERM|os error 13|not writable/i.test(detail)) {
+  if (READ_ONLY.test(detail)) {
     return t("settings.connections.failure.read_only", { name });
   }
   const said = detail.trim();
@@ -122,4 +124,16 @@ export function failureText(name: string, detail: string): string {
       ? t("settings.connections.failure.generic", { name })
       : t("settings.connections.failure.said", { name, said: said.replace(/\.$/, "") })
   ).trim();
+}
+
+/**
+ * Why Cua is still in an app after a removal; null when it is out. The host
+ * answers a removal it could not do with a failed outcome, not an error.
+ */
+export function removalFailure(name: string, result: DisconnectResult): string | null {
+  const failed = result.outcomes?.find((o) => o.change === "failed");
+  if (!failed) return null;
+  if (READ_ONLY.test(failed.detail)) return t("settings.connections.failure.remove_read_only", { name });
+  const said = failed.detail.trim().replace(/\.$/, "");
+  return said ? t("settings.connections.failure.remove_said", { name, said }) : t("settings.connections.failure.remove_generic", { name });
 }

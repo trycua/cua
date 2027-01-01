@@ -18,6 +18,8 @@
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
+use cua_vmm::network::{METADATA_V4, METADATA_V6};
+use cua_vmm::resolver::is_platform_resolver;
 
 use crate::relay::Join;
 
@@ -28,20 +30,48 @@ pub const CONTAINER: &str = "cua-sandbox";
 /// relay files are theirs, readable by nobody else.
 pub const GUEST_UID: u32 = 1000;
 
-/// The Docker drop-in that keeps containers from the metadata service
-/// (169.254.169.254) but lets DNS through (Compute Engine's resolver is that
-/// address). `-I` inserts at the top, so the DNS exceptions go in last.
-pub const METADATA_RULES: &str = "[Service]\n\
-     ExecStartPost=-/sbin/iptables -I DOCKER-USER -d 169.254.169.254 -j DROP\n\
-     ExecStartPost=-/sbin/iptables -I DOCKER-USER -d 169.254.169.254 -p udp --dport 53 -j RETURN\n\
-     ExecStartPost=-/sbin/iptables -I DOCKER-USER -d 169.254.169.254 -p tcp --dport 53 -j RETURN\n";
+/// The Docker drop-in that keeps containers from every cloud's metadata
+/// service ([`METADATA_V4`], [`METADATA_V6`]) but lets DNS through to the two
+/// that are also their cloud's resolver (Compute Engine's and Azure's). `-I`
+/// inserts at the top, so the DNS exceptions go in last.
+///
+/// They go in before Docker starts (it keeps the chain it finds): after a
+/// reboot it starts the sandbox's container as it comes up. Only making the
+/// chain may fail (it is there already); without the rules Docker stays down.
+/// A computer without `ip6tables` has no IPv6 rules, as with the network
+/// guard ([`crate::hostnet`]).
+pub fn metadata_rules() -> String {
+    let mut s = String::from("[Service]\nExecStartPre=-/sbin/iptables -w -N DOCKER-USER\n");
+    let v4 = "ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d";
+    for net in METADATA_V4 {
+        s.push_str(&format!("{v4} {net} -j DROP\n"));
+    }
+    for net in METADATA_V4 {
+        let ip = net.trim_end_matches("/32").parse();
+        if ip.is_ok_and(is_platform_resolver) {
+            for proto in ["udp", "tcp"] {
+                s.push_str(&format!("{v4} {net} -p {proto} --dport 53 -j RETURN\n"));
+            }
+        }
+    }
+    let have = "command -v ip6tables >/dev/null || exit 0";
+    s.push_str(&format!(
+        "ExecStartPre=-/bin/sh -c '{have}; ip6tables -w -N DOCKER-USER'\n"
+    ));
+    for net in METADATA_V6 {
+        s.push_str(&format!(
+            "ExecStartPre=/bin/sh -c '{have}; ip6tables -w -I DOCKER-USER -d {net} -j DROP'\n"
+        ));
+    }
+    s
+}
 
 /// The environment variables a Linux image's start script reads extra
 /// driver arguments from, newest spelling first.
 pub const JOIN_ARG_VARS: &[&str] = &["CUA_SPACESD_ARGS", "CUA_GUESTD_ARGS", "CUA_ENV_DRIVER_ARGS"];
 
 /// What one VM's first boot needs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VmBoot<'a> {
     /// The relay machine the sandbox joins as.
     pub join: &'a Join,
@@ -66,6 +96,23 @@ pub struct VmBoot<'a> {
     pub share_slots: bool,
 }
 
+/// Without the environment's values: the spacesd token is one of them.
+impl std::fmt::Debug for VmBoot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmBoot")
+            .field("join", &self.join)
+            .field("image", &self.image)
+            .field("env", &self.env.keys())
+            .field("expires", &self.expires)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("shm_mb", &self.shm_mb)
+            .field("provider", &self.provider)
+            .field("net_guard", &self.net_guard)
+            .field("share_slots", &self.share_slots)
+            .finish()
+    }
+}
+
 impl VmBoot<'_> {
     /// The two switches as the experiments on this computer say.
     pub fn switches() -> (bool, bool) {
@@ -83,6 +130,27 @@ fn b64(s: &str) -> String {
 /// Single-quotes `s` for `sh`.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `s` as one word of a shell command: as it is when nothing in it means
+/// anything to a shell, else single-quoted. A `<placeholder>` for a person to
+/// fill in stays readable.
+pub fn sh_word(s: &str) -> String {
+    let inner = s.strip_prefix('<').and_then(|r| r.strip_suffix('>'));
+    let hole = inner.is_some_and(|w| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
+    });
+    let plain = !s.is_empty()
+        && !s.starts_with('~')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@%+,~".contains(&b));
+    if hole || plain {
+        s.to_owned()
+    } else {
+        sh_quote(s)
+    }
 }
 
 /// The script the VM runs once (as root) from cloud-init.
@@ -270,15 +338,15 @@ pub fn cloud_init(boot: &VmBoot<'_>) -> String {
         service,
     ));
     y.push_str(&file("/etc/systemd/system/cua-expire.timer", "0644", timer));
-    // After every Docker start (reboots, stop and start): the sandbox cannot
+    // Before every Docker start (reboots, stop and start): the sandbox cannot
     // read the cloud's metadata service (the user data holds its tokens),
-    // except DNS, which Compute Engine serves at the same address. (Under
+    // except DNS, which Compute Engine and Azure serve at the same address. (Under
     // Secure Spaces the computer's network guard does this, and more.)
     if !boot.net_guard {
         y.push_str(&file(
             "/etc/systemd/system/docker.service.d/cua-metadata.conf",
             "0644",
-            METADATA_RULES,
+            &metadata_rules(),
         ));
     }
     y.push_str(&file(
@@ -371,6 +439,8 @@ mod tests {
         let run = script.find("docker run -d").unwrap();
         assert!(guard < run, "{script}");
         assert!(script.contains("systemctl enable --now cua-host-net.service"));
+        // And before Docker starts it again after a reboot.
+        assert!(script.contains("ExecStartPre=/usr/local/sbin/cua-host-net\n"));
         assert!(script.contains("PLATFORM_V4=\"169.254.169.254/32 169.254.170.2/32"));
         assert!(!y.contains("docker.service.d/cua-metadata.conf"));
         assert!(script.contains("shred -u /etc/cua/sandbox.env"));
@@ -399,6 +469,49 @@ mod tests {
         let drop = rules.find("-j DROP").unwrap();
         let dns = rules.find("--dport 53 -j RETURN").unwrap();
         assert!(dns > drop, "{rules}");
+        // Before Docker starts, so before the container it restarts after a
+        // reboot, and not optional.
+        let chain = rules.find("ExecStartPre=-/sbin/iptables -w -N DOCKER-USER");
+        assert!(chain.unwrap() < drop, "{rules}");
+        assert!(!rules.contains("ExecStartPost"), "{rules}");
+        // Every cloud's endpoints, and DNS only at the two that serve it.
+        let of = |start: &str, end: &str| -> Vec<String> {
+            rules
+                .lines()
+                .filter_map(|l| l.strip_prefix(start)?.strip_suffix(end))
+                .map(str::to_string)
+                .collect()
+        };
+        let v4 = "ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d ";
+        let alibaba_v4 = format!("{}/32", std::net::Ipv4Addr::new(100, 100, 100, 200));
+        assert_eq!(
+            of(v4, " -j DROP"),
+            [
+                "169.254.169.254/32",
+                "169.254.170.2/32",
+                "169.254.170.23/32",
+                "168.63.129.16/32",
+                alibaba_v4.as_str(),
+            ]
+        );
+        for proto in ["udp", "tcp"] {
+            assert_eq!(
+                of(v4, &format!(" -p {proto} --dport 53 -j RETURN")),
+                ["169.254.169.254/32", "168.63.129.16/32"]
+            );
+        }
+        // `-I` puts the last rule first: the DNS exceptions go in after
+        // every IPv4 drop.
+        assert!(
+            !rules[dns..]
+                .lines()
+                .any(|l| l.starts_with(v4) && l.ends_with("-j DROP"))
+        );
+        for net in ["fd00:ec2::23/128", "fd00:ec2::254/128", "fd20:ce::254/128"] {
+            let want = format!("ip6tables -w -I DOCKER-USER -d {net} -j DROP");
+            assert!(rules.contains(&want), "missing {want}: {rules}");
+        }
+        assert!(y.len() < 16 * 1024, "{}", y.len());
         let script = decode(&y, "/usr/local/sbin/cua-first-boot");
         assert!(!script.contains("cua-host-net"), "{script}");
         assert!(!script.contains("-p 26500-26515"), "{script}");
@@ -424,5 +537,27 @@ mod tests {
         assert!(!script.contains("shutdown -h +"));
         assert!(script.contains("'x'\\''y'"), "{script}");
         assert!(script.contains("--shm-size 64m"));
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_environments_values() {
+        let j = join();
+        let env = BTreeMap::from([("CUA_SPACESD_TOKEN".to_string(), "hush-hush".to_string())]);
+        let shown = format!(
+            "{:?}",
+            VmBoot {
+                join: &j,
+                image: "x",
+                env: &env,
+                expires: 0,
+                ttl_secs: 0,
+                shm_mb: 0,
+                provider: "gcp",
+                net_guard: true,
+                share_slots: false,
+            }
+        );
+        assert!(shown.contains("CUA_SPACESD_TOKEN"), "{shown}");
+        assert!(!shown.contains("hush-hush"), "{shown}");
     }
 }

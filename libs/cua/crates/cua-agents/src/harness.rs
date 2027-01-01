@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+#[path = "hermes_config.rs"]
+mod hermes_config;
+pub(crate) use hermes_config::{MAX_HERMES_CONFIG_BYTES, merge as merge_hermes_config};
+
 /// A model endpoint's wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -710,6 +714,8 @@ pub fn apply_effort(h: &Harness, l: &mut Launch, effort: Option<&str>) {
 /// from the person's connections (`cua_connections::hermes`). Hermes then
 /// starts from it, not from the guest's own setup, and uses the provider it
 /// names. Ignored for any other harness and when an endpoint is given.
+/// [`crate::Agents::start`] merges this file into a persistent Hermes home,
+/// preserving unrelated saved settings and an existing context-length override.
 pub fn launch_with_config(
     h: &Harness,
     endpoint: Option<&Endpoint>,
@@ -1001,17 +1007,26 @@ pub fn launch_with_config(
 }
 
 /// Starts a loopback Gateway for `openclaw acp` and stops it with the agent.
+/// `acp` runs in the background (on the wrapper's own stdin): a shell runs no
+/// trap while it waits for a foreground command, and the runner, which stops
+/// only this shell, would kill it with the Gateway still up.
 const OPENCLAW_WRAPPER: &str = r#"#!/bin/sh
 "$HOME/.cua/bin/openclaw" gateway --port 18789 --auth none > "$OPENCLAW_STATE_DIR/gateway.log" 2>&1 &
 gw=$!
-trap 'kill $gw 2>/dev/null' EXIT INT TERM
+acp=
+trap 'kill $gw $acp 2>/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 i=0
 while [ $i -lt 240 ]; do
   if command -v nc >/dev/null 2>&1; then nc -z 127.0.0.1 18789 2>/dev/null && break
   else (echo > /dev/tcp/127.0.0.1/18789) 2>/dev/null && break; fi
   i=$((i+1)); sleep 0.5
 done
-"$HOME/.cua/bin/openclaw" acp --url ws://127.0.0.1:18789
+exec 3<&0
+"$HOME/.cua/bin/openclaw" acp --url ws://127.0.0.1:18789 <&3 &
+acp=$!
+wait $acp
 "#;
 
 /// Published capabilities of one harness.
@@ -1086,6 +1101,75 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runner stops an agent with SIGTERM to its process alone, and
+    /// SIGKILL three seconds later.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_openclaw_stops_its_gateway() {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".cua/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("openclaw");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho $$ > \"$HOME/$1.pid\"\n\
+             if [ \"$1\" = gateway ]; then exec sleep 20; fi\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Something answers on the Gateway's port (already, if this fails).
+        let _port = std::net::TcpListener::bind("127.0.0.1:18789");
+        let mut wrapper = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(OPENCLAW_WRAPPER)
+            .env("HOME", home.path())
+            .env("OPENCLAW_STATE_DIR", home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = wrapper.stdin.take().unwrap();
+        stdin.write_all(b"hello\n").unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(wrapper.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "hello\n", "acp talks on the wrapper's stdio");
+
+        let signal = |sig: &str, pid: &str| {
+            Command::new("kill")
+                .args([sig, pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let gone = |f: &mut dyn FnMut() -> bool| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                if f() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(signal("-TERM", &wrapper.id().to_string()));
+        let stopped = gone(&mut || wrapper.try_wait().unwrap().is_some());
+        let _ = wrapper.kill();
+        let _ = wrapper.wait();
+        assert!(stopped, "the wrapper outlived its SIGTERM");
+        for part in ["gateway", "acp"] {
+            let pid = std::fs::read_to_string(home.path().join(format!("{part}.pid"))).unwrap();
+            assert!(gone(&mut || !signal("-0", pid.trim())), "{part} still runs");
+        }
+    }
 
     #[test]
     fn a_reasoning_level_reaches_only_the_apps_that_take_one() {

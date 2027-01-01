@@ -189,6 +189,47 @@ pub struct CloudConnectOptions {
     pub agent: Option<String>,
 }
 
+impl CloudConnectOptions {
+    /// The `cloud_connect` arguments these options set. The daemon must take
+    /// every one of them: see `Spaces::cloud_connect`.
+    fn args(&self) -> Vec<(&'static str, Value)> {
+        // Every field, so that a new one cannot be left out.
+        let Self {
+            auth,
+            budget_usd_month,
+            max_size,
+            account_id,
+            role_arn,
+            project_number,
+            service_account,
+            subscription_id,
+            tenant_id,
+            client_id,
+            resource_group,
+            check,
+            agent,
+        } = self;
+        [
+            ("auth", json!(auth)),
+            ("budget_usd_month", json!(budget_usd_month)),
+            ("max_size", json!(max_size)),
+            ("account_id", json!(account_id)),
+            ("role_arn", json!(role_arn)),
+            ("project_number", json!(project_number)),
+            ("service_account", json!(service_account)),
+            ("subscription_id", json!(subscription_id)),
+            ("tenant_id", json!(tenant_id)),
+            ("client_id", json!(client_id)),
+            ("resource_group", json!(resource_group)),
+            ("check", json!(check.then_some(true))),
+            ("agent", json!(agent)),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_null())
+        .collect()
+    }
+}
+
 /// One thing Cua created in a cloud.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, uniffi::Record)]
 pub struct CloudResource {
@@ -506,36 +547,13 @@ impl Spaces {
             if let Some(o) = options {
                 // An older daemon ignores fields it does not know and would
                 // link through the CLI sign-in instead: refuse first.
-                let asked: Vec<&str> = [
-                    ("auth", o.auth.is_some()),
-                    ("budget_usd_month", o.budget_usd_month.is_some()),
-                    ("max_size", o.max_size.is_some()),
-                    ("account_id", o.account_id.is_some()),
-                    ("role_arn", o.role_arn.is_some()),
-                    ("check", o.check),
-                ]
-                .into_iter()
-                .filter_map(|(k, set)| set.then_some(k))
-                .collect();
-                host.require_fields(
-                    "cloud_connect",
-                    &asked,
-                    "link a cloud with OIDC, a budget or a largest machine",
-                )
-                .await?;
-                args["auth"] = json!(o.auth);
-                args["budget_usd_month"] = json!(o.budget_usd_month);
-                args["max_size"] = json!(o.max_size);
-                args["account_id"] = json!(o.account_id);
-                args["role_arn"] = json!(o.role_arn);
-                args["project_number"] = json!(o.project_number);
-                args["service_account"] = json!(o.service_account);
-                args["subscription_id"] = json!(o.subscription_id);
-                args["tenant_id"] = json!(o.tenant_id);
-                args["client_id"] = json!(o.client_id);
-                args["resource_group"] = json!(o.resource_group);
-                args["check"] = json!(o.check);
-                args["agent"] = json!(o.agent);
+                let options = o.args();
+                let asked: Vec<&str> = options.iter().map(|(k, _)| *k).collect();
+                host.require_fields("cloud_connect", &asked, "link a cloud with these options")
+                    .await?;
+                for (k, v) in options {
+                    args[k] = v;
+                }
             }
             connected(host.tool_value("cloud_connect", args).await?)
         })

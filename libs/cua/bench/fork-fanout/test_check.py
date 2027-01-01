@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -76,6 +77,61 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(bad.returncode, 1)
             unknown = subprocess.run([sys.executable, here, r, b, "--host", "x"], capture_output=True)
             self.assertEqual(unknown.returncode, 2)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class RunScript(unittest.TestCase):
+    def test_only_what_the_run_made_is_stopped_and_deleted(self):
+        """ROOT is the user's folder: its files and what runs from it stay."""
+        idle = "import time; time.sleep(60)"
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            root, stubs, cwd = (os.path.join(d, n) for n in ("root", "bin", "cwd"))
+            for path in (root, stubs, cwd):
+                os.mkdir(path)
+            keep = os.path.join(root, "keep")
+            open(keep, "w").close()
+            test = os.path.join(stubs, "fanout")
+            with open(test, "w") as f:
+                f.write(
+                    "#!/bin/bash\n"
+                    f"'{sys.executable}' -c '{idle}' \"$CUA_FORK_ROOT/vm/disk\" >/dev/null 2>&1 &\n"
+                    f"echo $! > '{d}/vm.pid'\n"
+                    'echo "{}" > "$CUA_FORK_BENCH_OUT"\n'
+                )
+            cargo = os.path.join(stubs, "cargo")
+            message = {"reason": "compiler-artifact", "target": {"name": "qemu_fork_fanout"}, "executable": test}
+            with open(cargo, "w") as f:
+                f.write(f"#!/bin/sh\necho '{json.dumps(message)}'\n")
+            os.chmod(test, 0o755)
+            os.chmod(cargo, 0o755)
+            other = subprocess.Popen([sys.executable, "-c", idle, os.path.join(root, "other")])
+            try:
+                time.sleep(0.5)
+                p = subprocess.run(
+                    ["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.sh"), "out.json"],
+                    env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "ROOT": root, "DISK": "disk.img"},
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIsNone(other.poll(), "a process of the user's was stopped")
+                self.assertEqual(os.listdir(root), ["keep"])
+                self.assertTrue(os.path.exists(os.path.join(cwd, "out.json")))
+                with open(os.path.join(d, "vm.pid")) as f:
+                    self.assertFalse(alive(int(f.read())), "the run's own VM is still up")
+            finally:
+                other.kill()
+                other.wait()
 
 
 if __name__ == "__main__":

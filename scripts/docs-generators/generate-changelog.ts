@@ -13,7 +13,7 @@
  *   npx tsx scripts/docs-generators/generate-changelog.ts --sdk=agent     # Specific SDK
  */
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -57,12 +57,6 @@ const SDK_CONFIGS: SDKConfig[] = [
     displayName: 'Lume',
     tagPrefix: 'lume-v',
     outputPath: 'lume/reference/changelog.mdx',
-  },
-  {
-    name: 'cuabot',
-    displayName: 'Cua-Bot',
-    tagPrefix: 'cuabot-v',
-    outputPath: 'cuabot/reference/changelog.mdx',
   },
 ];
 
@@ -160,46 +154,43 @@ async function main() {
 // ============================================================================
 
 /**
+ * Run gh without a shell (tag names are data, never shell text). A failure
+ * throws: an outage must not look like "no releases" or an empty release.
+ */
+function gh(args: string[]): string {
+  return execFileSync('gh', args, {
+    encoding: 'utf-8',
+    cwd: ROOT_DIR,
+    maxBuffer: 10 * 1024 * 1024,
+  });
+}
+
+const RELEASE_LIMIT = 10_000;
+
+/**
  * Fetch all releases at once (without body) to avoid per-SDK limit issues.
- * Uses --limit 500 to get all releases across the entire repo.
+ * gh stops at --limit without saying so, and the releases it leaves out would
+ * vanish from the changelog: a full list is an error, not a complete one.
  */
 function fetchAllReleases(): GitHubRelease[] {
-  try {
-    const output = execSync(
-      'gh release list --limit 500 --json tagName,name,publishedAt,isDraft,isPrerelease',
-      { encoding: 'utf-8', cwd: ROOT_DIR, maxBuffer: 10 * 1024 * 1024 }
-    );
-    return JSON.parse(output);
-  } catch (error) {
-    console.error(`Failed to fetch releases: ${error}`);
-    return [];
+  const fields = 'tagName,name,publishedAt,isDraft,isPrerelease';
+  const releases: GitHubRelease[] = JSON.parse(
+    gh(['release', 'list', '--limit', String(RELEASE_LIMIT), '--json', fields])
+  );
+  if (releases.length >= RELEASE_LIMIT) {
+    throw new Error(`gh listed ${releases.length} releases, its limit; older ones may be missing`);
   }
+  return releases;
 }
 
 /**
  * Fetch release bodies individually for a filtered set of releases.
  */
 function fetchBodies(releases: GitHubRelease[]): GitHubRelease[] {
-  const results: GitHubRelease[] = [];
-
-  for (const release of releases) {
-    try {
-      const output = execSync(`gh release view "${release.tagName}" --json body`, {
-        encoding: 'utf-8',
-        cwd: ROOT_DIR,
-        maxBuffer: 1024 * 1024,
-      });
-      const data = JSON.parse(output);
-      results.push({
-        ...release,
-        body: data.body || '',
-      });
-    } catch {
-      results.push({ ...release, body: '' });
-    }
-  }
-
-  return results;
+  return releases.map((release) => {
+    const data = JSON.parse(gh(['release', 'view', '--json', 'body', '--', release.tagName]));
+    return { ...release, body: data.body || '' };
+  });
 }
 
 function compareVersions(a: string, b: string): number {

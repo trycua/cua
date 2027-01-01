@@ -116,11 +116,13 @@ pip install 'cua-sandbox[driver]==0.11.18'
 ```
 
 ```python test="container" id="typed-driver" prelude="image-desktop"
-from cua_driver import GetScreenSizeInput
+from cua_driver import GetDesktopStateInput
 
 async with Sandbox.ephemeral(image) as sb:
     async with sb.driver.connect() as driver:
-        result = await driver.get_screen_size(GetScreenSizeInput(session=None))
+        result = await driver.get_desktop_state(
+            GetDesktopStateInput(session=None, screenshot_out_file=None)
+        )
         print(result.text)
 ```
 
@@ -223,7 +225,7 @@ Images without cua-spacesd that serve their own web display page open with
 A coding agent can browse the web with the `cua` MCP server and nothing else.
 The browser runs inside a sandbox, never on your machine: in a local container
 (gVisor when installed) or a VM. The agent drives it through the sandbox's own
-Cua Driver, and the `cua` MCP server reaches Cua Driver's typed browser tools
+Cua Driver, and the `cua` MCP server reaches Cua Driver's tab commands
 with `call_tool`.
 
 ### Set up your agent
@@ -283,52 +285,48 @@ cua sb create --browser --open https://example.com --name web
 
 ### Read, click and type
 
-Every browser action is a `call_tool` on the sandbox with the ids above plus
-the tool's own arguments:
-
-| Tool | Arguments | Does |
-|---|---|---|
-| `get_browser_state` | `snapshot_format: "semantic_v2"`, `include_screenshot` | Reads the page: an outline and refs such as `p2:0`; optionally the tab as an image |
-| `browser_navigate` | `url` | Opens a URL |
-| `browser_click` | `ref`, `delivery_mode: "foreground"` | Clicks an element |
-| `browser_type` | `ref`, `text`, `replace` | Types; `replace: true` fills a field; text `"\n"` with `mode: "keystrokes"` presses Enter |
-| `browser_pointer` | `action`, `ref` | Hover, double-click, right-click, scroll, drag |
-
-A small helper keeps the calls short:
+The sandbox returns a runnable `next.call_tool` example. Keep the three IDs
+and call `browser_cdp` with a `method` and its `params`. In this dedicated
+sandbox the browser can come to the foreground for input.
 
 ```python test="excerpt" id="browse-helpers" source="tests/e2e/browse/e2e_browse.py#helpers"
-async def driver(tool: str, **args) -> dict:
-    return await agent.ok(
-        "call_tool", {"space": space, "tool": tool, "arguments": {**ids, **args}}
+async def cdp(method: str, **params) -> dict:
+    args = {**ids, "method": method, "params": params}
+    if method.startswith("Input."):
+        args["delivery_mode"] = "foreground"
+    reply = await agent.ok(
+        "call_tool", {"space": space, "tool": "browser_cdp", "arguments": args}
     )
+    if reply.get("status") != "ok":
+        raise Step(f"{method} refused: {reply.get('refusal')}")
+    return reply.get("result", {})
 
-async def read() -> dict:
-    return await driver("get_browser_state", snapshot_format="semantic_v2")
+async def evaluate(expression: str):
+    reply = await cdp("Runtime.evaluate", expression=expression, returnByValue=True)
+    return reply.get("result", {}).get("value")
 
-async def click(ref: str) -> None:
-    # In a sandbox nobody else uses the browser window, so the
-    # trusted route may activate it (Linux Chromium needs that).
-    await driver("browser_click", ref=ref, delivery_mode="foreground")
+async def wait_for(expression: str):
+    for _ in range(MAX_READS):
+        if await evaluate(expression):
+            return
+        await asyncio.sleep(0.25)
+    raise Step(f"timed out waiting for {expression}")
 ```
 
-Refs belong to the read that returned them and stay valid until the page
-changes. Read again after a navigation or a submit.
-
-The sandbox is a whole computer, so you can also serve your app in it
-(`space_write`, `space_bash`) and browse `http://127.0.0.1:<port>`. This fills
-and submits a form:
+Serve an app inside the sandbox using `space_write` and `space_bash`. This
+example opens the test form, waits for its name field, fills it and submits.
 
 ```python test="excerpt" id="browse-fill" source="tests/e2e/browse/e2e_browse.py#fill"
-await driver("browser_navigate", url=f"http://127.0.0.1:{FORM_PORT}/")
-# One read; its refs stay valid until the page changes.
-page = await read()
-name_ref = find_ref(page, "textbox", "Name")
-agree_ref = find_ref(page, "checkbox", "I agree")
-submit_ref = find_ref(page, "button", "Submit")
-await driver("browser_type", ref=name_ref, text="Ada Lovelace", replace=True)
-await click(agree_ref)
-await click(submit_ref)
+await cdp("Page.navigate", url=f"http://127.0.0.1:{FORM_PORT}/")
+await wait_for("document.querySelector('#name') !== null")
+await evaluate("document.querySelector('#name').focus()")
+await cdp("Input.insertText", text="Ada Lovelace")
+await evaluate("document.querySelector('#agree').click()")
+await evaluate("document.querySelector('#go').click()")
 ```
+
+Re-read the page to verify the result. `Page.navigate` can finish before the
+page renders, so the example polls for a known element with a time limit.
 
 ### Sign in with your own session
 
@@ -348,14 +346,11 @@ await agent.call("sandbox_delete", {"name": space})
 
 ### What the browser tools cover
 
-Reading pages (outline, refs, text, a scoped `query`), navigation, clicks,
-typing and filling, Enter, hover, scroll, drag, uploads
-(`browser_set_input_files`), downloads (`browser_download`), page dialogs
-(`browser_dialog`) and tab screenshots. They drive Chromium-family browsers
-over the Chrome DevTools Protocol. Firefox ships in the image too: drive it
-with the desktop tools (`computer_screenshot`, `computer_click`). Waiting is a
-bounded loop of reads. There is no JavaScript `eval`, network interception or
-cookie editing tool.
+Use `Runtime.evaluate` to inspect page content, `Input.*` for keyboard and
+pointer events, `Page.handleJavaScriptDialog` for authorized page dialogs
+and `Page.captureScreenshot` to read the viewport as base64 image data.
+The driver restricts CDP to permitted tab commands. For Firefox in the same
+image use the desktop tools `computer_screenshot` and `computer_click`.
 
 ## Thumbnails
 

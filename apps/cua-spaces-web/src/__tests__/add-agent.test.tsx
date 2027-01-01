@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BridgeProvider } from "@/bridge";
 import { createDemoAdapter } from "@/bridge/adapters/demo";
 import { DEMO_THREAD_SPACE, JOIN_LINE_STEPS } from "@/bridge/adapters/demo/thread";
-import { testCore } from "@/bridge/__tests__/testCore";
+import { testCore, wasmBuilt } from "@/bridge/__tests__/testCore";
 import { threadOpAvailable } from "@/bridge/ops/thread";
 import { AddAgentSheet, freeHandle } from "@/components/add-agent/add-agent-sheet";
 import { mountApp, stubBrowserApis } from "./app-harness";
@@ -94,7 +94,8 @@ describe("Add an agent", () => {
 
   // Regression (first run): Start succeeded on a new account, and the first task failed with "Hermes
   // needs a connected provider". The sheet says so before Start, in the core's words; with a key it says nothing.
-  it("says before Start that the agent needs a provider when none is connected", async () => {
+  // The note comes from the core, so without the built wasm core (`node scripts/build-core-wasm.mjs`) this skips.
+  it.skipIf(!wasmBuilt)("says before Start that the agent needs a provider when none is connected", async () => {
     await app({ joinRedeemMs: null, keys: "none" });
     await openSheet("start");
     const note = (await found("[data-start-needs-key]")).textContent ?? "";
@@ -174,6 +175,49 @@ describe("Add an agent", () => {
       ["cancelled", true],
       ["cancelled", false],
     ]);
+  });
+
+  it("a changed setting cancels the code that was copied, so it can't let an agent in on the old settings", async () => {
+    const { demo } = await app({ joinRedeemMs: null });
+    await openSheet("connect");
+    await waitFor(() => expect(line()?.value).toBe(LINE));
+    await click(q("[data-prompt-copy]")!);
+    await found("[data-join-waiting]");
+    await click(q("[data-join-ask]")!);
+    await waitFor(() => expect(line()?.value).toMatch(/^Join my Cua Space/));
+    expect(line()?.value).not.toBe(LINE);
+    const states = async () => (await demo.call("thread.joinCodeList", { spaceId: DEMO_THREAD_SPACE })).codes.map((c) => [c.state, c.askBeforeJoin]);
+    expect(await states()).toEqual([
+      ["open", true],
+      ["cancelled", false],
+    ]);
+    // Copied and Done: that one stays valid for the agent.
+    await click(q("[data-prompt-copy]")!);
+    await click(await found("[data-join-done]"));
+    await waitFor(() => expect(q("[data-add-agent]")).toBeNull());
+    expect((await states())[0]).toEqual(["open", true]);
+  });
+
+  it("says when a code could not be cancelled, and Try again cancels it", async () => {
+    let refuse = true;
+    const { demo } = await mountApp(path, {
+      failsCreates: false,
+      listsGhost: false,
+      demo: { joinRedeemMs: null },
+      intercept: (op) => (op === "thread.joinCodeCancel" && refuse ? Promise.reject(new Error("the computer is offline")) : undefined),
+    });
+    const state = async () => (await demo.call("thread.joinCodeList", { spaceId: DEMO_THREAD_SPACE })).codes[0]?.state;
+    await openSheet("connect");
+    await waitFor(() => expect(line()?.value).toBe(LINE));
+    await click(q("[data-join-cancel]")!);
+    await waitFor(() => expect(document.body.textContent).toContain("Couldn't cancel the join code"));
+    expect(document.body.textContent).toContain("It may still let an agent in until it expires: the computer is offline");
+    expect(await state()).toBe("open");
+    refuse = false;
+    await click(qa("button").find((b) => b.textContent === "Try again")!);
+    await waitFor(() => expect(document.body.textContent).toContain("Join code cancelled"));
+    expect(await state()).toBe("cancelled");
+    await waitFor(() => expect(document.body.textContent).not.toContain("Couldn't cancel the join code"));
   });
 
   it("Ask me before it joins: the agent asks in the thread, and Let it join brings it in", async () => {

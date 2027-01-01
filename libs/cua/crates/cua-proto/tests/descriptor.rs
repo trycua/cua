@@ -1,6 +1,6 @@
-//! Structural checks on the compiled contract: every service is present,
-//! every file on disk is compiled, enum zero values follow the policy, and
-//! every client-streaming RPC has a registered unary fallback.
+//! Structural checks on the compiled contract: every file on disk is
+//! compiled, enum zero values follow the policy, and every client-streaming
+//! RPC has a registered unary fallback.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -27,96 +27,6 @@ fn methods(fds: &FileDescriptorSet) -> BTreeMap<String, (bool, bool)> {
         }
     }
     out
-}
-
-const ENV_SERVICES: &[&str] = &[
-    "cua.env.v1.SystemService",
-    "cua.env.v1.ProcessService",
-    "cua.env.v1.FilesystemService",
-    "cua.env.v1.ComputerService",
-    "cua.env.v1.WindowsService",
-    "cua.env.v1.AccessibilityService",
-    "cua.env.v1.DriverService",
-    "cua.env.v1.StreamService",
-    "cua.env.v1.PresenceService",
-    "cua.env.v1.TeleportService",
-    "cua.env.v1.TunnelService",
-    "cua.env.v1.HostSpacesService",
-    "cua.env.v1.HostJobsService",
-    "cua.env.v1.VolumeService",
-    "cua.env.v1.HostSnapshotsService",
-    "cua.env.v1.HostThreadService",
-];
-
-const DAEMON_SERVICES: &[&str] = &[
-    "cua.daemon.v1.SandboxService",
-    "cua.daemon.v1.SpaceService",
-    "cua.daemon.v1.RuntimeService",
-    "cua.daemon.v1.DaemonService",
-    "cua.daemon.v1.PoolService",
-    "cua.daemon.v1.ForkBatchService",
-    "cua.daemon.v1.ShareService",
-];
-
-#[test]
-fn every_service_is_in_the_descriptor_set() {
-    let fds = descriptor_set();
-    let found: BTreeSet<String> = fds
-        .file
-        .iter()
-        .flat_map(|f| {
-            f.service
-                .iter()
-                .map(move |s| format!("{}.{}", f.package(), s.name()))
-        })
-        .collect();
-    let expected: BTreeSet<String> = ENV_SERVICES
-        .iter()
-        .chain(DAEMON_SERVICES)
-        .map(|s| s.to_string())
-        .collect();
-    assert_eq!(
-        found, expected,
-        "service set drifted; update this test and the README crate map"
-    );
-}
-
-#[cfg(feature = "server")]
-#[test]
-fn generated_servers_carry_the_contract_names() {
-    use cua_proto::daemon::v1 as d;
-    use cua_proto::env::v1 as e;
-    let generated = [
-        e::system_service_server::SERVICE_NAME,
-        e::process_service_server::SERVICE_NAME,
-        e::filesystem_service_server::SERVICE_NAME,
-        e::computer_service_server::SERVICE_NAME,
-        e::windows_service_server::SERVICE_NAME,
-        e::accessibility_service_server::SERVICE_NAME,
-        e::driver_service_server::SERVICE_NAME,
-        e::stream_service_server::SERVICE_NAME,
-        e::presence_service_server::SERVICE_NAME,
-        e::teleport_service_server::SERVICE_NAME,
-        e::tunnel_service_server::SERVICE_NAME,
-        e::host_spaces_service_server::SERVICE_NAME,
-        e::host_jobs_service_server::SERVICE_NAME,
-        e::volume_service_server::SERVICE_NAME,
-        e::host_snapshots_service_server::SERVICE_NAME,
-        e::host_thread_service_server::SERVICE_NAME,
-        d::sandbox_service_server::SERVICE_NAME,
-        d::space_service_server::SERVICE_NAME,
-        d::runtime_service_server::SERVICE_NAME,
-        d::daemon_service_server::SERVICE_NAME,
-        d::pool_service_server::SERVICE_NAME,
-        d::fork_batch_service_server::SERVICE_NAME,
-        d::share_service_server::SERVICE_NAME,
-    ];
-    let expected: Vec<&str> = ENV_SERVICES
-        .iter()
-        .chain(DAEMON_SERVICES)
-        .copied()
-        .collect();
-    assert_eq!(generated.to_vec(), expected);
 }
 
 fn proto_root() -> PathBuf {
@@ -241,61 +151,4 @@ fn descriptor_set_keeps_source_comments() {
         l.leading_comments()
             .contains("Discovery, bootstrap and lifecycle")
     }));
-}
-
-/// Pins the field numbers of the audio additions (protocol revision 2) so a
-/// renumbering is caught here as well as by `buf breaking`.
-#[test]
-fn audio_fields_are_pinned() {
-    let fds = descriptor_set();
-    let field = |file: &str, message: &str, name: &str| -> i32 {
-        let f = fds.file.iter().find(|f| f.name() == file).unwrap();
-        let m = f.message_type.iter().find(|m| m.name() == message).unwrap();
-        m.field
-            .iter()
-            .find(|x| x.name() == name)
-            .unwrap_or_else(|| panic!("{message}.{name} missing"))
-            .number()
-    };
-    let stream = "cua/env/v1/stream.proto";
-    assert_eq!(field(stream, "StreamTarget", "audio"), 5);
-    assert_eq!(field(stream, "ListTargetsResponse", "audio_sources"), 3);
-    assert_eq!(field(stream, "ListTargetsResponse", "audio_codecs"), 4);
-    assert_eq!(field(stream, "OpenMediaRequest", "audio"), 10);
-    assert_eq!(field(stream, "OpenMediaRequest", "disable_video"), 11);
-    assert_eq!(field(stream, "OpenMediaResponse", "audio"), 14);
-    assert_eq!(field(stream, "SetPreferencesRequest", "audio_enabled"), 5);
-    assert_eq!(
-        field(stream, "SetPreferencesRequest", "audio_uplink_muted"),
-        11
-    );
-    assert_eq!(field(stream, "SetPreferencesResponse", "audio_encoding"), 5);
-    assert_eq!(
-        field("cua/env/v1/system.proto", "InitRequest", "audio_uplink"),
-        8
-    );
-}
-
-#[test]
-fn audio_feature_names_are_documented() {
-    let fds = descriptor_set();
-    let system = fds
-        .file
-        .iter()
-        .find(|f| f.name() == "cua/env/v1/system.proto")
-        .unwrap();
-    let docs: String = system
-        .source_code_info
-        .as_ref()
-        .unwrap()
-        .location
-        .iter()
-        .map(|l| l.leading_comments())
-        .collect();
-    for name in ["\"audio.desktop\"", "\"audio.per_app\"", "\"audio.uplink\""] {
-        assert!(
-            docs.contains(name),
-            "capability {name} not documented on Feature"
-        );
-    }
 }

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cua_bench import make, run_single_task, sandboxes
+from cua_bench import make, run_interactive, run_single_task, sandboxes
 from cua_bench.targets import Target
 
 from .fakes import FakeSDK
@@ -56,7 +56,6 @@ async def test_gym_target_cloud_ends_with_cua_cloud(sdk):
 async def test_reset_twice_releases_the_first_sandbox(sdk):
     env = make(str(HELLO))
     await env.reset(task_id=0)
-    env.current_task = None
     await env.reset(task_id=1)
     assert sdk.released == 1 and sdk.live == 1
     await env.close()
@@ -97,3 +96,30 @@ def test_core_interact_runs_setup_and_evaluate(sdk, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Setup complete" in out and "Evaluation result: [0.0]" in out
     assert sdk.live == 0 and sdk.released == 1
+
+
+@pytest.mark.asyncio
+async def test_reset_switches_to_the_requested_task(sdk):
+    env = make(str(HELLO))
+    _, first = await env.reset(task_id=0)
+    _, second = await env.reset(task_id=1)
+    assert second is not first and second.metadata["word"] == "bench"
+    _, again = await env.reset()
+    assert again is second
+    await env.close()
+
+
+@pytest.mark.asyncio
+async def test_run_interactive_releases_the_sandbox_when_setup_fails(sdk, tmp_path):
+    (tmp_path / "main.py").write_text(
+        "import cua_bench as cb\n"
+        "@cb.tasks_config(split='train')\n"
+        "def tasks():\n"
+        "    return [cb.Task(description='d', computer={'provider': 'native'})]\n"
+        "@cb.setup_task(split='train')\n"
+        "def setup(task, session):\n"
+        "    raise RuntimeError('setup failed')\n"
+    )
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await run_interactive(tmp_path)
+    assert sdk.released == 1 and sdk.live == 0

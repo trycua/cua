@@ -653,6 +653,88 @@ async fn rm_and_relay_unregister_leave_no_stale_relay_record() {
     assert!(!ada.relay_unregister("local:ghost").await.unwrap_or(false));
 }
 
+/// Taking access away needs the record of which relay machine a Space has.
+/// When it can't be read, the answer is an error, not "nobody has access".
+#[tokio::test]
+async fn an_unreadable_share_record_is_not_reported_as_unshared() {
+    let (relay, ada, _bob, homes) = two_accounts().await;
+    let env = MockServer::start(MockAuth::default()).await;
+    let info = ada.add(&env.url(), None, Some("bot".into())).await.unwrap();
+    let machine = "space-00000000000000cc";
+    register(&relay, machine, false).await;
+    let file = homes[0].path().join("shared-spaces.json");
+    std::fs::write(
+        &file,
+        format!("{{\"{}\": {{\"machine\": \"{machine}", info.id),
+    )
+    .unwrap();
+
+    for (what, e) in [
+        ("shares", ada.space_shares(&info.id).await.err()),
+        ("unshare", ada.unshare_space(&info.id, None).await.err()),
+        (
+            "unshare from team",
+            ada.unshare_from_team(&info.id, "team").await.err(),
+        ),
+        ("unregister", ada.relay_unregister(&info.id).await.err()),
+        (
+            "unregister a Space that is gone",
+            ada.relay_unregister("local:ghost").await.err(),
+        ),
+    ] {
+        let e = e.unwrap_or_else(|| panic!("{what}: reported as done"));
+        assert!(e.to_string().contains("shared-spaces.json"), "{what}: {e}");
+    }
+    let message = ada.delete(&info.id).await.unwrap();
+    assert!(message.contains("may still be on the relay"), "{message}");
+    assert!(relay.machine(machine).is_some());
+}
+
+/// An attachment recorded before instance ids may be of a Space that was
+/// deleted since: its machine, and whoever that was shared with, never passes
+/// to the Space that has the name now.
+#[tokio::test]
+async fn an_attachment_without_an_instance_is_replaced() {
+    let (relay, ada, _bob, homes) = two_accounts().await;
+    let env = MockServer::start(MockAuth::default()).await;
+    env.state.advertise(&["relay_attach"]);
+    let info = ada.add(&env.url(), None, Some("bot".into())).await.unwrap();
+    let old = "space-00000000000000ee";
+    register(&relay, old, false).await;
+    relay.set_online(old, true, "0.1.0");
+    let file = homes[0].path().join("shared-spaces.json");
+    let legacy = serde_json::json!({
+        info.id.clone(): {"machine": old, "auto": true, "account": "ada"}
+    });
+    std::fs::write(&file, legacy.to_string()).unwrap();
+    let (state, handle) = (env.state.clone(), relay.clone());
+    tokio::spawn(async move {
+        for _ in 0..400 {
+            if let Some(a) = state.relay_attached.lock().unwrap().clone() {
+                handle.set_online(&a.machine_id, true, "0.1.0");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let r = ada.relay_register(&info.id).await.unwrap();
+    assert_ne!(r.machine, old);
+    assert!(r.machine.starts_with("space-"), "{}", r.machine);
+    assert!(relay.machine(old).is_none(), "the old machine is released");
+    assert!(relay.machine(&r.machine).is_some());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let row = &saved[&info.id];
+    assert_eq!(row["machine"], r.machine.as_str());
+    assert_eq!(row["instance"].as_str().unwrap().len(), 32);
+    assert_eq!(
+        (&row["auto"], &row["account"]),
+        (&true.into(), &"ada".into())
+    );
+    // From now on it is known to be this Space's.
+    let again = ada.relay_register(&info.id).await.unwrap();
+    assert_eq!(again.machine, r.machine);
+}
+
 /// Removing a stale record: `rm` of a gone Space's `relay:<machine>` and
 /// `relay_unregister` of a machine that is no longer connected (or listed
 /// as connected but not answering) remove it from the relay directory, and
@@ -987,15 +1069,6 @@ async fn owners_read_and_acknowledge_who_was_removed() {
     assert!(spaces.share_removals().await.unwrap().is_empty());
 }
 
-#[test]
-fn refusals_read_in_plain_words() {
-    assert_eq!(
-        cua_spaces::share::outside_team("bob@example.com"),
-        "bob@example.com isn't in your team. Invite them to your team first."
-    );
-    assert!(cua_spaces::share::NO_TEAM.starts_with("Sharing is for teams."));
-}
-
 /// The sheet's check is an explanation, not the gate: with no Spaces API to
 /// ask first (or one that lacks the check), a direct SDK call still reaches
 /// the relay, and its refusal reads in plain words.
@@ -1051,4 +1124,47 @@ async fn the_relays_refusal_of_an_outsider_reads_in_plain_words() {
     // And nothing was shared with her.
     let shares = spaces.space_shares(&info.id).await.unwrap();
     assert!(shares.shares.iter().all(|s| s.who != "eve@outside.test"));
+}
+
+/// "Stop sharing with everyone" on a computer that stays on the relay takes
+/// it off its teams too, and says so when a team may still have it.
+#[tokio::test]
+async fn unsharing_a_computer_from_everyone_takes_it_off_its_teams() {
+    cua_home::experimental::set_teams_enabled(Some(true));
+    let relay = FakeRelay::start().await;
+    relay.add_account("ada-token", "ada", Some("ada@example.com"));
+    let api = cua_host::testing::FakeSpacesApi::start().await;
+    api.add_account("ada-token", "ada", "ada@example.com");
+    let team = api.add_org("aigis", "AIGIS", "ada", &["team_machines", "space_sharing"]);
+    let machine = "0123abcd4567ef89";
+    register(&relay, machine, false).await;
+    relay.set_online(machine, true, "0.1.0");
+    let home = tempfile::tempdir().unwrap();
+    let account = |api: &str| {
+        RelayAccount::new(&relay.url, Arc::new(StaticToken("ada-token".into())))
+            .with_spaces_api(api)
+    };
+    let spaces = Spaces::builder()
+        .home(home.path())
+        .relay(account(&api.url))
+        .share_consent(yes())
+        .build();
+    let id = format!("relay:{machine}");
+    spaces
+        .share_space(&id, &format!("team:{team}"), ShareRole::Editor)
+        .await
+        .unwrap();
+    assert_eq!(api.machines(&team), [machine]);
+
+    // The teams can't be looked at: not reported as unshared.
+    let offline = Spaces::builder()
+        .home(home.path())
+        .relay(account("http://127.0.0.1:1"))
+        .build();
+    let e = offline.unshare_space(&id, None).await.unwrap_err();
+    assert!(e.to_string().contains("a team may still"), "{e}");
+
+    let left = spaces.unshare_space(&id, None).await.unwrap();
+    assert!(left.shares.is_empty(), "{left:?}");
+    assert!(api.machines(&team).is_empty(), "the team still has it");
 }

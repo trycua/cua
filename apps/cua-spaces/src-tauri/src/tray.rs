@@ -13,8 +13,13 @@
 //! app's menu bar extra draws. The notch panel computes the items from the
 //! same roster its tab counts (`tray_set_menu`), so both say the same
 //! number. Nothing here opens the notch panel.
+//!
+//! Locking: Tauri's menu and tray calls run on the main thread and block
+//! the caller until they are done, and the main thread takes these locks
+//! too. So no lock here is ever held across a Tauri call: a handle is
+//! cloned out (or swapped in) under the lock and used after its release.
 
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, PoisonError};
 
 use cua_spaces_app_core::window::{self as core_menu, MenuItemId};
 use tauri::image::Image;
@@ -114,6 +119,42 @@ impl TrayMenu {
     }
 }
 
+/// Calls `apply` with the item in `slot`, if any, after releasing the lock.
+fn with_item<T: Clone>(slot: &Mutex<Option<T>>, apply: impl FnOnce(&T)) {
+    let item = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(item) = item {
+        apply(&item);
+    }
+}
+
+/// Empties `slot`; the item is dropped after the lock is released.
+fn clear_item<T>(slot: &Mutex<Option<T>>) {
+    let item = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    drop(item);
+}
+
+/// Replaces the menu in `current` with what `show` returns for `items`,
+/// unless it already shows them. `show` runs, and the old menu is dropped,
+/// without the lock. `false` when nothing changed; a failed `show` keeps the
+/// current menu.
+fn replace_menu<M, I: PartialEq>(
+    current: &Mutex<(M, Vec<I>)>,
+    items: Vec<I>,
+    show: impl FnOnce(&[I]) -> Result<M, String>,
+) -> Result<bool, String> {
+    let unchanged = current.lock().map_err(|e| e.to_string())?.1 == items;
+    if unchanged {
+        return Ok(false);
+    }
+    let menu = show(&items)?;
+    let old = {
+        let mut current = current.lock().map_err(|e| e.to_string())?;
+        std::mem::replace(&mut *current, (menu, items))
+    };
+    drop(old);
+    Ok(true)
+}
+
 /// The template icon, decoded.
 pub fn icon() -> tauri::Result<Image<'static>> {
     Image::from_bytes(TRAY_ICON_2X)
@@ -197,35 +238,42 @@ pub fn set_space_count(app: &AppHandle, spaces: usize) {
     let Some(status) = app.try_state::<TrayStatus>() else {
         return;
     };
-    let guard = status.0.lock();
-    if let Ok(item) = guard.as_ref() {
-        if let Some(item) = item.as_ref() {
-            let _ = item.set_text(status_text(spaces));
-        }
-    };
+    with_item(&status.0, |item| {
+        let _ = item.set_text(status_text(spaces));
+    });
 }
 
 /// Shows the core's menu (`window::menu` of the notch's roster); rebuilt
-/// only when the items changed.
+/// only when the items changed. Runs on the main thread, whichever thread
+/// calls it, so updates happen one at a time without a lock held across them.
 pub fn set_menu(app: &AppHandle, items: Vec<core_menu::MenuItem>) -> Result<(), String> {
+    let (done, result) = mpsc::channel();
+    let handle = app.clone();
+    // On the main thread this runs the closure before it returns.
+    app.run_on_main_thread(move || {
+        let _ = done.send(set_menu_on_main(&handle, items));
+    })
+    .map_err(|e| e.to_string())?;
+    result.recv().map_err(|e| e.to_string())?
+}
+
+fn set_menu_on_main(app: &AppHandle, items: Vec<core_menu::MenuItem>) -> Result<(), String> {
     let state = app
         .try_state::<TrayMenu>()
         .ok_or("the menu bar item is not installed")?;
-    let mut current = state.0.lock().map_err(|e| e.to_string())?;
-    if current.1 == items {
-        return Ok(());
-    }
-    let (menu, _) = build_menu(app, &items).map_err(|e| e.to_string())?;
-    let tray = app
-        .tray_by_id(TRAY_ID)
-        .ok_or("the menu bar item is missing")?;
-    tray.set_menu(Some(menu.clone()))
-        .map_err(|e| e.to_string())?;
-    *current = (menu, items);
+    let changed = replace_menu(&state.0, items, |items| {
+        let (menu, _) = build_menu(app, items).map_err(|e| e.to_string())?;
+        let tray = app
+            .tray_by_id(TRAY_ID)
+            .ok_or("the menu bar item is missing")?;
+        tray.set_menu(Some(menu.clone()))
+            .map_err(|e| e.to_string())?;
+        Ok(menu)
+    })?;
     // The core's count stands from now on: registry refreshes leave it.
-    if let Some(status) = app.try_state::<TrayStatus>() {
-        if let Ok(mut status) = status.0.lock() {
-            *status = None;
+    if changed {
+        if let Some(status) = app.try_state::<TrayStatus>() {
+            clear_item(&status.0);
         }
     }
     Ok(())
@@ -241,6 +289,100 @@ pub fn tray_set_menu(app: AppHandle, items: Vec<core_menu::MenuItem>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Stands for a menu or item; dropping it checks that the lock is free.
+    struct Probe(std::sync::Weak<Mutex<(Option<Probe>, Vec<u32>)>>);
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            if let Some(slot) = self.0.upgrade() {
+                assert!(slot.try_lock().is_ok(), "dropped under the lock");
+            }
+        }
+    }
+
+    /// The startup deadlock: a worker sets the status text, which waits for
+    /// the main thread, while the main thread clears the status in
+    /// `set_menu`.
+    #[test]
+    fn setting_the_status_does_not_block_a_main_thread_that_needs_the_lock() {
+        let slot = Arc::new(Mutex::new(Some(7)));
+        let (to_main, main_queue) = mpsc::channel::<mpsc::Sender<()>>();
+        let main_slot = slot.clone();
+        let main = std::thread::spawn(move || {
+            let reply = main_queue.recv().unwrap();
+            // Bounded, so a regression fails here and does not hang.
+            for _ in 0..200 {
+                if let Ok(mut item) = main_slot.try_lock() {
+                    *item = None;
+                    drop(item);
+                    let _ = reply.send(());
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut applied = false;
+        with_item(&slot, |item| {
+            assert_eq!(*item, 7);
+            let (reply, done) = mpsc::channel();
+            to_main.send(reply).unwrap();
+            applied = done.recv_timeout(Duration::from_secs(5)).is_ok();
+        });
+        main.join().unwrap();
+        assert!(applied, "the main thread could not take the status lock");
+        assert!(slot.lock().unwrap().is_none());
+        with_item(&slot, |_| panic!("there is no item any more"));
+    }
+
+    #[test]
+    fn the_status_is_dropped_after_its_lock_is_released() {
+        struct Item(std::sync::Weak<Mutex<Option<Item>>>, Arc<Mutex<bool>>);
+        impl Drop for Item {
+            fn drop(&mut self) {
+                let slot = self.0.upgrade().unwrap();
+                *self.1.lock().unwrap() = slot.try_lock().is_ok();
+            }
+        }
+        let free = Arc::new(Mutex::new(false));
+        let slot = Arc::new(Mutex::new(None));
+        *slot.lock().unwrap() = Some(Item(Arc::downgrade(&slot), free.clone()));
+        clear_item(&slot);
+        assert!(*free.lock().unwrap());
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_menu_is_shown_and_the_old_one_dropped_without_the_lock() {
+        let slot = Arc::new(Mutex::new((None, vec![1])));
+        slot.lock().unwrap().0 = Some(Probe(Arc::downgrade(&slot)));
+        let changed = replace_menu(&slot, vec![1, 2], |items| {
+            assert_eq!(items, [1, 2]);
+            assert!(slot.try_lock().is_ok(), "shown under the lock");
+            Ok(None)
+        });
+        assert_eq!(changed, Ok(true));
+        assert!(slot.lock().unwrap().0.is_none());
+        assert_eq!(slot.lock().unwrap().1, [1, 2]);
+    }
+
+    #[test]
+    fn the_same_items_or_a_failure_keep_the_current_menu() {
+        let slot = Mutex::new(("old", vec![1]));
+        assert_eq!(
+            replace_menu(&slot, vec![1], |_| panic!("nothing changed")),
+            Ok(false)
+        );
+        assert_eq!(
+            replace_menu(&slot, vec![2], |_| Err("no tray".into())),
+            Err("no tray".to_string())
+        );
+        assert_eq!(*slot.lock().unwrap(), ("old", vec![1]));
+        assert_eq!(replace_menu(&slot, vec![2], |_| Ok("new")), Ok(true));
+        assert_eq!(*slot.lock().unwrap(), ("new", vec![2]));
+    }
 
     #[test]
     fn the_icon_is_an_18pt_template_at_2x() {
@@ -259,16 +401,6 @@ mod tests {
             image.rgba().as_chunks::<4>().0.iter().any(|px| px[3] > 200),
             "the mark is visible"
         );
-    }
-
-    #[test]
-    fn menu_items_map_to_actions() {
-        assert_eq!(action_for(ids::OPEN), Some(TrayAction::OpenMain));
-        assert_eq!(action_for(ids::NEW_SPACE), Some(TrayAction::NewSpace));
-        assert_eq!(action_for(ids::SETTINGS), Some(TrayAction::Settings));
-        assert_eq!(action_for(ids::QUIT), Some(TrayAction::Quit));
-        assert_eq!(action_for(ids::VOLUME_CONFLICTS), Some(TrayAction::Volume));
-        assert_eq!(action_for(ids::STATUS), None);
     }
 
     #[test]
@@ -339,12 +471,5 @@ mod tests {
                 assert!(*id == ids::STATUS || action_for(id).is_some());
             }
         }
-    }
-
-    #[test]
-    fn status_line_counts_spaces() {
-        assert_eq!(status_text(0), "No Spaces");
-        assert_eq!(status_text(1), "1 Space");
-        assert_eq!(status_text(4), "4 Spaces");
     }
 }

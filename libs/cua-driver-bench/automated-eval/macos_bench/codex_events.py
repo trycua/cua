@@ -22,17 +22,15 @@ CUA_CLASSES = {
     "double_click": "click",
     "right_click": "click",
     "type_text": "type",
-    "browser_type": "type",
     "set_value": "set_value",
     "press_key": "key",
     "hotkey": "key",
     "scroll": "scroll",
     "drag": "drag",
-    "browser_click": "click",
-    "browser_pointer": "click",
+    "browser": "other",
+    "browser_cdp": "other",
     "get_window_state": "observe",
     "get_desktop_state": "observe",
-    "get_accessibility_tree": "observe",
     "get_browser_state": "observe",
     "list_windows": "observe",
     "list_apps": "observe",
@@ -80,7 +78,8 @@ def _empty_by_class() -> dict[str, int]:
 
 def read_events(path: Path) -> list[tuple[float, dict[str, Any]]]:
     events: list[tuple[float, dict[str, Any]]] = []
-    for line in path.read_text("utf-8", errors="replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for line in path.read_text("utf-8", errors="replace").split("\n"):
         stamp, _, raw = line.partition("\t")
         try:
             events.append((float(stamp), json.loads(raw)))
@@ -153,6 +152,30 @@ def summarize(events: list[tuple[float, dict[str, Any]]]) -> dict[str, Any]:
                         latencies[cls].append(latency / len(hits))
                 else:
                     cls = CUA_CLASSES.get(name, "other")
+                    if name == "browser_cdp" and isinstance(arguments, dict):
+                        method = arguments.get("method")
+                        if method == "Input.insertText":
+                            cls = "type"
+                        elif method == "Input.dispatchKeyEvent":
+                            cls = "key"
+                        elif method in (
+                            "Page.captureScreenshot",
+                            "Page.getFrameTree",
+                            "Accessibility.getFullAXTree",
+                        ):
+                            cls = "observe"
+                        elif method == "Input.dispatchMouseEvent":
+                            params = arguments.get("params")
+                            if isinstance(params, dict):
+                                cls = {"mouseWheel": "scroll", "mousePressed": "click"}.get(
+                                    params.get("type"), "other"
+                                )
+                    elif (
+                        name == "browser"
+                        and isinstance(arguments, dict)
+                        and not arguments.get("steps")
+                    ):
+                        cls = "observe"
                     by_class[cls] += 1
                     latencies[cls].append(latency)
             elif itype == "command_execution":
@@ -212,7 +235,7 @@ def rollout_usage(codex_home: Path) -> dict[str, int] | None:
     )
     last = None
     for path in files:
-        for line in path.read_text("utf-8", errors="replace").splitlines():
+        for line in path.read_text("utf-8", errors="replace").split("\n"):
             if '"token_count"' not in line:
                 continue
             try:

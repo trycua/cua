@@ -17,7 +17,11 @@ fn caller<T>(r: &Request<T>) -> Result<Caller, Status> {
 
 fn ts_ns(t: &Option<prost_types::Timestamp>, default: u64) -> u64 {
     t.as_ref()
-        .map(|t| (t.seconds.max(0) as u64) * 1_000_000_000 + t.nanos.max(0) as u64)
+        .map(|t| {
+            (t.seconds.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(t.nanos.max(0) as u64)
+        })
         .unwrap_or(default)
 }
 
@@ -230,10 +234,31 @@ impl Api {
                 "the default Environment cannot be renamed",
             ));
         }
-        let new_name = q.name.filter(|n| !n.is_empty());
+        let new_name = q.name.filter(|n| !n.is_empty() && *n != q.current_name);
+        let kid = c.key_id();
         let out = self.0.db.write(|d| {
-            let key = format!("{}/{}", c.key_id(), q.current_name);
-            let mut e = d.environments.remove(&key)?;
+            let key = format!("{kid}/{}", q.current_name);
+            if let Some(n) = &new_name
+                && d.environments.contains_key(&key)
+            {
+                if n == "main" || d.environments.contains_key(&format!("{kid}/{n}")) {
+                    return Err(errors::exists(format!("Environment '{n}' already exists")));
+                }
+                // What is in it goes with it.
+                macro_rules! rename {
+                    ($($objects:ident),*) => {$(
+                        for x in d.$objects.values_mut() {
+                            if x.key_id == kid && x.environment == q.current_name {
+                                x.environment = n.clone();
+                            }
+                        }
+                    )*};
+                }
+                rename!(apps, secrets, volumes, dicts, queues);
+            }
+            let Some(mut e) = d.environments.remove(&key) else {
+                return Ok(None);
+            };
             if let Some(n) = &new_name {
                 e.name = n.clone();
             }
@@ -241,8 +266,8 @@ impl Api {
             let name = e.name.clone();
             d.environments
                 .insert(format!("{}/{}", c.key_id(), e.name), e);
-            Some((name, created))
-        });
+            Ok(Some((name, created)))
+        })?;
         match out {
             Some((name, created_at)) => Ok(Response::new(pb::EnvironmentListItem {
                 environment_id: format!("en-{name}"),
@@ -621,5 +646,19 @@ impl crate::modal::Modal {
         }
         out.sort_by_key(|e| e.0);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_beyond_the_clock_is_its_end() {
+        let t = prost_types::Timestamp {
+            seconds: i64::MAX,
+            nanos: 999,
+        };
+        assert_eq!(ts_ns(&Some(t), 0), u64::MAX);
     }
 }

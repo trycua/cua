@@ -29,9 +29,11 @@ import {
 } from "../core/phone";
 import type { Backend, TaskResult, ThreadEntry } from "../data/types";
 import { errorText, isNetworkError } from "./network";
-import type { SealedStore } from "./sealed";
+import { readPatiently, type SealedStore } from "./sealed";
 
 const SLOT = "outbox";
+/** How many of a thread's newest entries are read to find a message or an answer in it. */
+const LOOK_BACK = 80;
 
 export interface SendInput {
   space: string;
@@ -77,11 +79,18 @@ export class OutboxDriver {
   private readonly listeners = new Set<() => void>();
   private readonly deliveredListeners = new Set<(d: Delivered) => void>();
   private readonly waiters = new Map<string, { resolve(d: Delivered): void; reject(e: Error): void }>();
-  private readonly results = new Map<string, Delivered>();
+  /** This driver is finished (sign-out, another account): it posts, saves and wakes nothing any more. */
+  private closed = false;
+  /** The saved outbox could not be read, so it is left as it is for the next launch rather than written over. */
+  private unread = false;
   private persisting: Promise<void> = Promise.resolve();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private timerAt = 0;
-  private readonly verifying = new Set<string>();
+  /**
+   * Messages an earlier launch may have posted without hearing back, by id, with when it claimed them (the core moves
+   * that time with each claim). Each is looked for in its thread before it is posted.
+   */
+  private readonly unverified = new Map<string, number>();
   readonly ready: Promise<void>;
   private readonly now: () => number;
   private readonly newId: () => string;
@@ -131,6 +140,11 @@ export class OutboxDriver {
     const done = new Promise<Delivered>((resolve, reject) => this.waiters.set(id, { resolve, reject }));
     // A caller that never awaits `done` must not raise an unhandled rejection when the message is later deleted.
     done.catch(() => {});
+    if (this.closed) {
+      this.waiters.get(id)!.reject(new Error("Signed out."));
+      this.waiters.delete(id);
+      return { id, done };
+    }
     if (!this.state) {
       // No state machine: straight to the backend.
       void this.deliverDirect(id, { ...input, kind });
@@ -154,10 +168,22 @@ export class OutboxDriver {
     this.apply({ type: "retry", nowMs: this.now(), id });
   }
 
-  discard(id: string): void {
+  discard(id: string, why = "Deleted before it was sent."): void {
     this.apply({ type: "discard", nowMs: this.now(), id });
-    this.waiters.get(id)?.reject(new Error("Deleted before it was sent."));
+    this.waiters.get(id)?.reject(new Error(why));
     this.waiters.delete(id);
+  }
+
+  /**
+   * Drops the answers waiting here for requests that `entries` (of `space`'s thread) show as answered, by whoever it
+   * was: the daemon takes one answer per request, so they can only be refused, and would hold every message behind them.
+   */
+  dropAnswered(space: string, entries: readonly ThreadEntry[]): void {
+    if (!this.state) return;
+    const answered = new Set(entries.flatMap((e) => (e.answer ? [e.answer.approval] : [])));
+    for (const m of this.state.messages)
+      if (m.space === space && m.kind === "answer" && (m.state === "queued" || m.state === "failed") && answered.has(m.extra?.approval as number))
+        this.discard(m.id, "That request was already answered.");
   }
 
   /** The reachability the app saw: a poll that failed on the connection, or any call that worked. */
@@ -171,15 +197,17 @@ export class OutboxDriver {
     this.apply({ type: "tick", nowMs: this.now() });
   }
 
-  /** Sign-out: forget everything, on disk too. */
-  async clear(): Promise<void> {
-    this.state = outboxInitial();
-    for (const w of this.waiters.values()) w.reject(new Error("Signed out."));
-    this.waiters.clear();
+  /**
+   * The account (or the screen tree) this driver belongs to is gone. What it was posting is not taken back, but nothing
+   * else is sent, no timer fires and nothing is saved: the messages were this account's, never the next one's.
+   */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    this.bump();
-    await this.deps.store.remove(SLOT);
+    for (const w of this.waiters.values()) w.reject(new Error("Signed out."));
+    this.waiters.clear();
   }
 
   /* ---- the state machine ---- */
@@ -187,14 +215,20 @@ export class OutboxDriver {
   private async load(): Promise<void> {
     if (!this.state) return;
     try {
-      const raw = await this.deps.store.get(SLOT);
+      const raw = await readPatiently(this.deps.store, SLOT).catch(() => {
+        this.unread = true;
+        return null;
+      });
       if (raw) {
         const saved = JSON.parse(raw) as OutboxState;
         if (saved && saved.schema === this.state.schema && Array.isArray(saved.messages)) this.state = { ...saved, online: true, lost: 0 };
       }
     } catch {
-      /* an unreadable saved outbox is dropped; nothing is posted from a guess */
+      /* a saved outbox that makes no sense is dropped; nothing is posted from a guess */
     }
+    if (this.closed) return;
+    // A task has no thread yet to look in; the daemon takes the same client id as the same task, so it just goes again.
+    for (const m of this.state.messages) if (m.kind !== "task" && m.state !== "delivered" && m.claimedMs != null) this.unverified.set(m.id, m.claimedMs);
     // Whatever was being posted when the app quit is looked for in its thread, never posted blindly.
     this.apply({ type: "resume", nowMs: this.now() });
     // A new launch is a fresh chance: what waited out a lost connection last time (and its backoff) goes now.
@@ -202,7 +236,7 @@ export class OutboxDriver {
   }
 
   private apply(action: OutboxAction): void {
-    if (!this.state) return;
+    if (!this.state || this.closed) return;
     const r = outboxReduce(this.state, action);
     if (!r) return;
     this.state = r.state;
@@ -213,6 +247,7 @@ export class OutboxDriver {
   }
 
   private persist(): void {
+    if (this.unread) return;
     const snapshot = JSON.stringify(this.state);
     this.persisting = this.persisting.then(() => this.deps.store.set(SLOT, snapshot)).catch(() => {});
   }
@@ -235,7 +270,10 @@ export class OutboxDriver {
 
   private async run(e: OutboxEffect): Promise<void> {
     if (e.type === "wakeAt") return this.wake(e.atMs);
-    if (e.type === "verifyDelivery") return this.verify(e.id, e.space);
+    if (e.type === "verifyDelivery") return this.verify(e.id);
+    // The claim is on disk before the post leaves, so a quit in between is looked up in the thread, not posted blindly.
+    await this.persisting;
+    if (this.closed) return;
     return this.deliver(e.id);
   }
 
@@ -259,7 +297,9 @@ export class OutboxDriver {
     const extra = m.extra ?? {};
     if (m.kind === "task") {
       if (!backend.startTask) throw new Error(backend.capabilities.why.startTask ?? "This account cannot start a task from the phone yet.");
-      const task = await backend.startTask(extra.request as never);
+      const task = await (typeof extra.host === "string"
+        ? backend.startTask(extra.request as never, { host: extra.host })
+        : backend.startTask(extra.request as never));
       return { id: m.id, space: task.space, kind: m.kind, entry: null, task };
     }
     if (m.kind === "answer") {
@@ -285,18 +325,30 @@ export class OutboxDriver {
     const backend = this.deps.backend();
     if (!backend) return this.apply({ type: "deliveryFailed", nowMs: this.now(), id, network: true, error: "" });
     try {
+      if (this.unverified.has(id)) {
+        const found = await this.inThread(backend, m);
+        if (this.closed) return;
+        this.unverified.delete(id);
+        if (found) return this.apply({ type: "threadHas", nowMs: this.now(), id, found });
+      }
       const d = await this.post(backend, m);
-      this.results.set(id, d);
       this.apply({ type: "delivered", nowMs: this.now(), id });
       for (const l of this.deliveredListeners) l(d);
       this.waiters.get(id)?.resolve(d);
       this.waiters.delete(id);
     } catch (e) {
-      const network = isNetworkError(e);
-      this.apply({ type: "deliveryFailed", nowMs: this.now(), id, network, error: errorText(e) });
-      // A delivery that fails on the connection is the app's first news that it is offline.
-      if (network) this.setOnline(false);
+      // An answer the computer refused may be too late: the thread says whether the request has one.
+      const page = m.kind === "answer" && !isNetworkError(e) ? await backend.readThread(m.space, { limit: LOOK_BACK }).catch(() => null) : null;
+      this.failed(id, e);
+      if (page) this.dropAnswered(m.space, page.entries);
     }
+  }
+
+  private failed(id: string, e: unknown): void {
+    const network = isNetworkError(e);
+    this.apply({ type: "deliveryFailed", nowMs: this.now(), id, network, error: errorText(e) });
+    // A delivery that fails on the connection is the app's first news that it is offline.
+    if (network) this.setOnline(false);
   }
 
   /** Without a state machine: one try, the failure is the caller's. */
@@ -322,32 +374,34 @@ export class OutboxDriver {
   }
 
   /** A message that was being posted when the app quit: is it already in the thread? */
-  private async verify(id: string, space: string): Promise<void> {
-    if (this.verifying.has(id)) return;
+  private async verify(id: string): Promise<void> {
     const m = this.message(id);
     if (!m) return;
-    // A task has no thread yet to look in; the daemon takes the same client id as the same task, so it goes again.
-    if (m.kind === "task") return this.apply({ type: "threadHas", nowMs: this.now(), id, found: false });
+    if (!this.unverified.has(id)) return this.apply({ type: "threadHas", nowMs: this.now(), id, found: false });
     const backend = this.deps.backend();
-    this.verifying.add(id);
+    if (!backend) return this.apply({ type: "deliveryFailed", nowMs: this.now(), id, network: true, error: "" });
     try {
-      if (!backend) throw new Error("Not connected.");
-      const page = await backend.readThread(space, { limit: 80 });
-      const lite: EntryLite[] = page.entries.map((e) => ({
-        id: e.id,
-        clientId: e.clientId ?? e.answer?.clientId ?? null,
-        authorId: e.author.id,
-        text: e.text,
-        tsMs: e.tsMs,
-      }));
-      const found = outboxFound(m, lite, this.deps.me() ?? page.me ?? "") ?? false;
-      this.verifying.delete(id);
+      const found = await this.inThread(backend, m);
+      this.unverified.delete(id);
       this.apply({ type: "threadHas", nowMs: this.now(), id, found });
-    } catch {
-      this.verifying.delete(id);
-      // Cannot tell yet: look again shortly. The message stays claimed, so nothing is posted twice meanwhile.
-      setTimeout(() => void this.verify(id, space), 3_000);
+    } catch (e) {
+      // Cannot tell yet. It counts like a post that failed (tried again later, given up on after five refusals), and as it
+      // is still unverified the next try looks again first: nothing is posted twice.
+      this.failed(id, e);
     }
+  }
+
+  /** Whether `m` is in its Space's thread already, as of when it was first claimed. */
+  private async inThread(backend: Backend, m: OutMessage): Promise<boolean> {
+    const page = await backend.readThread(m.space, { limit: LOOK_BACK });
+    const lite: EntryLite[] = page.entries.map((e) => ({
+      id: e.id,
+      clientId: e.clientId ?? e.answer?.clientId ?? null,
+      authorId: e.author.id,
+      text: e.text,
+      tsMs: e.tsMs,
+    }));
+    return outboxFound({ ...m, claimedMs: this.unverified.get(m.id) ?? m.claimedMs }, lite, this.deps.me() ?? page.me ?? "") ?? false;
   }
 }
 

@@ -93,6 +93,10 @@ function syncTitlebarInset(win: BrowserWindow): void {
   win.on("leave-full-screen", () => void apply());
 }
 
+// Windows made with a title bar overlay. A viewer and a picture-in-picture
+// panel have none, and Electron throws when it is set there.
+const overlaid = new WeakSet<BrowserWindow>();
+
 // Windows whose page shows a dialog backdrop (see overlay.ts).
 const dimmed = new WeakSet<BrowserWindow>();
 
@@ -104,7 +108,7 @@ const overlayNext = new WeakMap<BrowserWindow, NodeJS.Timeout>();
 
 /** The title bar overlay (Windows, Linux) in `theme`, dimmed while the page shows a backdrop. */
 function applyOverlay(win: BrowserWindow, theme: "dark" | "light"): void {
-  if (process.platform === "darwin") return;
+  if (process.platform === "darwin" || !overlaid.has(win)) return;
   const { now, next } = overlaySteps(process.platform, overlayColorsFor(theme, dimmed.has(win), surfaces.get(win)), TITLEBAR_HEIGHT);
   clearTimeout(overlayNext.get(win));
   for (const style of now) win.setTitleBarOverlay(style);
@@ -174,6 +178,14 @@ export function handleViewerKeyboard(): void {
   });
 }
 
+/** A new page is in the window: what the last one reported went with it, and the new one's preload reports only what changes from nothing. */
+function forgetPage(win: BrowserWindow): void {
+  dimmed.delete(win);
+  surfaces.delete(win);
+  applyOverlay(win, resolvedTheme());
+  applyKeyboard(win.webContents, false);
+}
+
 /** End-to-end runs (`CUA_SPACES_E2E_HIDDEN=1`, the web UI's e2e on this
  * shell): the window never shows, so a run doesn't cover the screen. */
 const hidden = () => process.env.CUA_SPACES_E2E_HIDDEN === "1";
@@ -182,6 +194,7 @@ const hidden = () => process.env.CUA_SPACES_E2E_HIDDEN === "1";
  * links that leave the app open in the user's browser, and it never
  * navigates away from the app origin. */
 export function appWindow(options: BrowserWindowConstructorOptions): BrowserWindow {
+  const titleBar = { ...titleBarOptions(), ...options };
   const win = new BrowserWindow({
     minWidth: 720,
     minHeight: 480,
@@ -194,8 +207,7 @@ export function appWindow(options: BrowserWindowConstructorOptions): BrowserWind
       exists: existsSync,
     }),
     backgroundColor: BACKGROUND[resolvedTheme()],
-    ...titleBarOptions(),
-    ...options,
+    ...titleBar,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -207,7 +219,9 @@ export function appWindow(options: BrowserWindowConstructorOptions): BrowserWind
       backgroundThrottling: !hidden(),
     },
   });
+  if (titleBar.titleBarOverlay) overlaid.add(win);
   syncTitlebarInset(win);
+  win.webContents.on("did-navigate", () => forgetPage(win));
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (opensOutside(url)) void shell.openExternal(url);
     return { action: "deny" };

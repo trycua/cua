@@ -25,6 +25,20 @@ export interface UplinkGrant {
   configEpoch: number;
 }
 
+/** Whether audio can be captured and framed as `grant` says. The numbers come
+ * from the server; a frame of no samples would never fill in the worklet. */
+function usableGrant(grant: UplinkGrant): boolean {
+  return (
+    Number.isInteger(grant.channels) &&
+    grant.channels >= 1 &&
+    grant.channels <= 8 &&
+    grant.sampleRate >= 8_000 &&
+    grant.sampleRate <= 192_000 &&
+    grant.frameMs >= 2.5 &&
+    grant.frameMs <= 120
+  );
+}
+
 /** Interleaves float planes into s16le bytes. */
 export function floatToS16le(planes: Float32Array[]): Uint8Array {
   const channels = planes.length;
@@ -56,6 +70,9 @@ export function resample(plane: Float32Array, from: number, to: number): Float32
   return out;
 }
 
+/** Minimum gap between two encoders of one microphone. */
+const ENCODER_RETRY_MS = 1000;
+
 const CAPTURE_URL = new URL("./captureWorklet.js", import.meta.url);
 
 export class MicUplink {
@@ -63,12 +80,14 @@ export class MicUplink {
   private stream: MediaStream | null = null;
   private node: AudioWorkletNode | null = null;
   private encoder: AudioEncoder | null = null;
+  private encoderOpenedAt = 0;
   private sequence = Math.floor(Math.random() * 0xffff_ffff) >>> 0;
   private sent = 0;
   private readonly startedAt = performance.now();
   private captureRate = 48000;
   private captured = 0;
   private lastError: string | null = null;
+  private stopped = false;
 
   constructor(
     private grant: UplinkGrant,
@@ -96,16 +115,31 @@ export class MicUplink {
 
   /** An `audio_config` for the uplink track changed the encoding. */
   reconfigure(grant: UplinkGrant): void {
+    if (!usableGrant(grant)) return;
     this.grant = grant;
-    if (this.encoder) {
-      this.encoder.close();
-      this.encoder = null;
-      this.makeEncoder();
+    // The next frame opens the encoder the new encoding needs.
+    this.closeEncoder();
+    this.encoderOpenedAt = Number.NEGATIVE_INFINITY;
+  }
+
+  /** Opens the microphone and starts sending. It is closed again when any
+   * step fails, or when `stop` was called meanwhile. */
+  async start(): Promise<void> {
+    try {
+      await this.open();
+    } catch (error) {
+      this.release();
+      throw error;
     }
   }
 
-  async start(): Promise<void> {
+  private async open(): Promise<void> {
     const grant = this.grant;
+    if (!usableGrant(grant)) {
+      throw new Error(
+        `unusable microphone settings: ${grant.channels} channels, ${grant.sampleRate} Hz, ${grant.frameMs} ms frames`,
+      );
+    }
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: grant.channels,
@@ -114,11 +148,13 @@ export class MicUplink {
         autoGainControl: true,
       },
     });
+    if (this.stopped) return this.release();
     // The device rate: some engines refuse to connect a MediaStream to a
     // context running at another rate. Frames are resampled to the grant.
     this.context = new AudioContext({ latencyHint: "interactive" });
     this.captureRate = this.context.sampleRate;
     await this.context.audioWorklet.addModule(CAPTURE_URL.href);
+    if (this.stopped) return this.release();
     const source = this.context.createMediaStreamSource(this.stream);
     const frameSamples = Math.round((this.captureRate * grant.frameMs) / 1000);
     this.node = new AudioWorkletNode(this.context, "cua-capture", {
@@ -135,23 +171,33 @@ export class MicUplink {
   }
 
   stop(): void {
+    this.stopped = true;
     this.control("audio_uplink_state", { track_id: this.grant.trackId, muted: true });
+    this.release();
+  }
+
+  private release(): void {
     this.node?.disconnect();
     this.node = null;
     for (const track of this.stream?.getTracks() ?? []) track.stop();
     this.stream = null;
+    this.closeEncoder();
+    void this.context?.close().catch(() => {});
+    this.context = null;
+  }
+
+  private closeEncoder(): void {
     try {
       this.encoder?.close();
     } catch {
       // closed
     }
     this.encoder = null;
-    void this.context?.close().catch(() => {});
-    this.context = null;
   }
 
   private makeEncoder(): void {
     const grant = this.grant;
+    this.encoderOpenedAt = performance.now();
     const encoder = new AudioEncoder({
       output: (chunk) => {
         const data = new Uint8Array(chunk.byteLength);
@@ -160,10 +206,12 @@ export class MicUplink {
         this.packet(data, frameSamples);
       },
       error: (e) => {
+        // It is closed for good; `frame` opens another.
         this.lastError = String(e?.message ?? e);
-        this.encoder = null;
+        if (this.encoder === encoder) this.encoder = null;
       },
     });
+    this.encoder = encoder;
     const base = {
       codec: "opus",
       sampleRate: grant.sampleRate,
@@ -176,7 +224,6 @@ export class MicUplink {
     } catch {
       encoder.configure(base as AudioEncoderConfig);
     }
-    this.encoder = encoder;
   }
 
   private frame(captured: Float32Array[]): void {
@@ -188,6 +235,14 @@ export class MicUplink {
     if (grant.codec === "pcm") {
       this.packet(floatToS16le(planes), frameSamples);
       return;
+    }
+    if (!this.encoder && performance.now() - this.encoderOpenedAt >= ENCODER_RETRY_MS) {
+      try {
+        this.makeEncoder();
+      } catch (error) {
+        this.lastError = String((error as Error)?.message ?? error);
+        this.closeEncoder();
+      }
     }
     if (!this.encoder || this.encoder.state !== "configured") return;
     const planar = new Float32Array(frameSamples * planes.length);

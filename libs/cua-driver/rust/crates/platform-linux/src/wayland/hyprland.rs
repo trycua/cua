@@ -715,7 +715,9 @@ pub fn single_output_transform() -> Result<u32> {
     Ok(monitor.transform)
 }
 
-fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, Result<DesktopFrame>)> {
+type FrameOrigin = Result<(i32, i32)>;
+
+fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, FrameOrigin)> {
     if let Ok(ms) = serde_json::from_slice::<Vec<DisplayMonitor>>(bytes) {
         let any = ms.iter().any(|m| m.dpms_status);
         if let Some(active) = ms.iter().try_fold(HashSet::new(), |mut set, m| {
@@ -724,7 +726,7 @@ fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, Result<Deskt
             set.extend([a.id, s.id].into_iter().filter(|&id| on && id != 0));
             Some(set)
         }) {
-            return Ok((active, desktop_frame_from_monitors(&ms)));
+            return Ok((active, desktop_frame_from_monitors(&ms).map(|f| (f.x, f.y))));
         }
     }
     let ms = serde_json::from_slice(bytes).context("invalid Hyprland IPC JSON")?;
@@ -732,7 +734,7 @@ fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, Result<Deskt
     Ok((active_workspaces(ms), Err(err)))
 }
 
-fn list_windows_with_frame() -> Result<(Vec<Window>, Result<DesktopFrame>)> {
+fn list_windows_with_frame() -> Result<(Vec<Window>, FrameOrigin)> {
     let (active, frame) = parse_monitors_with_frame(&query_bytes("j/monitors")?)?;
     Ok((windows_from_clients(query("j/clients")?, &active)?, frame))
 }

@@ -255,34 +255,27 @@ fn query_outputs(deadline: Instant) -> Result<Vec<RawOutput>> {
     serde_json::from_value(outputs_val).context("invalid Umbriel outputs payload")
 }
 
-fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<DesktopFrame> {
-    let mut outputs = Vec::new();
-    for raw in raw_outputs {
-        if !raw.enabled || !raw.powered {
-            continue;
-        }
-        let Ok(width) = u32::try_from(raw.logical_size.width) else {
-            continue;
-        };
-        let Ok(height) = u32::try_from(raw.logical_size.height) else {
-            continue;
-        };
-        if width == 0 || height == 0 {
-            continue;
-        }
-        outputs.push(FrameOutput {
-            scale: raw.scale(),
-            name: raw.name.clone(),
-            x: raw.position.x,
-            y: raw.position.y,
-            width,
-            height,
-        });
-    }
+fn powered_output(raw: &RawOutput) -> Option<(i32, i32, u32, u32)> {
+    let (w, h) = (raw.logical_size.width, raw.logical_size.height);
+    let ok = raw.enabled && raw.powered && w > 0 && h > 0;
+    ok.then_some((raw.position.x, raw.position.y, w as u32, h as u32))
+}
 
-    if outputs.is_empty() {
-        bail!("Umbriel has no enabled powered output");
-    }
+fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<DesktopFrame> {
+    let outputs = raw_outputs
+        .iter()
+        .filter_map(|raw| {
+            let (x, y, width, height) = powered_output(raw)?;
+            Some(FrameOutput {
+                scale: raw.scale(),
+                name: raw.name.clone(),
+                x,
+                y,
+                width,
+                height,
+            })
+        })
+        .collect();
     Backend::Umbriel.desktop_frame(outputs)
 }
 
@@ -432,7 +425,10 @@ impl WaylandCompositor for Adapter {
                         window_info(w.id, Some(w.pid), w.app_id, w.title, w.visible, bounds)
                     })
                     .collect();
-                let frame = outputs.and_then(|outputs| desktop_frame_from_outputs(&outputs));
+                let frame = outputs.and_then(|o| {
+                    let rects = o.iter().filter_map(powered_output).map(Ok);
+                    Backend::Umbriel.frame_bounds(rects).map(|b| (b.0, b.1))
+                });
                 (apply_pid_filter(windows, pid), None, Some(frame))
             })
             .into()

@@ -39,8 +39,8 @@ fn aim_in(scene: &Scene, window_id: u64, local: Option<(i32, i32)>) -> Result<Fr
     let window = scene.window(window_id).map_err(input_unavailable)?;
     let aimed = aim_at(&window, local)?;
     let (x, y) = aimed.point;
-    let reported = screen_frame_in(scene).ok().map(|f| f.from_layout(x, y));
-    Ok((aimed, reported))
+    let sub = |(ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy));
+    Ok((aimed, frame_origin_in(scene).ok().map(sub)))
 }
 
 /// Window-addressed pointer input needs a single output: with several, the

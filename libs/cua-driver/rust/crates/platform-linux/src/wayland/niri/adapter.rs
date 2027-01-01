@@ -45,7 +45,7 @@ impl WaylandCompositor for Adapter {
                 })
                 .collect();
             let windows = apply_pid_filter(windows, pid);
-            Ok((windows, None, Some(screen_frame_in(&scene))))
+            Ok((windows, None, Some(frame_origin_in(&scene))))
         })
     }
 

@@ -130,6 +130,12 @@ fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> FrameOutput {
     }
 }
 
+fn frame_origin_in(scene: &Scene) -> Result<(i32, i32)> {
+    let logical = scene.outputs.values().filter_map(|o| o.logical.as_ref());
+    let rects = logical.map(|l| l.checked().map(|l| (l.x, l.y, l.width, l.height)));
+    Backend::Niri.frame_bounds(rects).map(|b| (b.0, b.1))
+}
+
 /// Every enabled output's logical rectangle, and their bounding box with the
 /// largest scale, as Hyprland reports its frame. Desktop scope uses this
 /// frame: the capture composes every output and a point must land on one of

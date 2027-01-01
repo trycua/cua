@@ -62,7 +62,7 @@ pub(crate) fn window_origins(id: u64, report: bool) -> Result<FramedPoint<(i32, 
     };
     let label = || (backend == Backend::Umbriel).then(|| lookup_identity(id, false))?;
     let (x, y, ..) = bounds(id, &windows, label).ok_or_else(missing)?;
-    Ok(((x, y), frame.and_then(Result::ok).map(|f| (f.x, f.y))))
+    Ok(((x, y), frame.and_then(Result::ok)))
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel

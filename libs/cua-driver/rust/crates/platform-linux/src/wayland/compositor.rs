@@ -33,8 +33,7 @@ use std::time::{Duration, Instant};
 /// `(x, y, width, height)` in layout coordinates.
 pub(super) type Bounds = (i32, i32, u32, u32);
 
-type ListedFrame = Option<Result<DesktopFrame>>;
-pub(crate) type Listing = (Vec<WindowInfo>, Option<String>, ListedFrame);
+pub(crate) type Listing = (Vec<WindowInfo>, Option<String>, Option<Result<(i32, i32)>>);
 pub(super) type FramedPoint<T = AimedPoint> = (T, Option<(i32, i32)>);
 
 /// The input an adapter runs while it holds an input gate.

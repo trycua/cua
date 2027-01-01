@@ -34,10 +34,11 @@ pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
     if wayland::is_wayland() {
         wayland::remember_observed_window_origins(&windows);
         if windows.iter().any(|w| w.width > 0 && w.height > 0) {
-            match frame.or_else(|| wayland::logical_layout::desktop_frame().transpose()) {
-                Some(Ok(f)) => super::screen::rebase_windows(&mut windows, (f.x, f.y)),
+            let fallback = || wayland::logical_layout::desktop_frame().transpose();
+            match frame.or_else(|| fallback().map(|r| r.map(|f| (f.x, f.y)))) {
+                Some(Ok(o)) if o != (0, 0) => super::screen::rebase_windows(&mut windows, o),
                 Some(Err(e)) => note = Some(format!("Using compositor-layout coordinates. {e:#}")),
-                None => {}
+                _ => {}
             }
         }
     }

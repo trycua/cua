@@ -39,7 +39,7 @@ import {
   type ProviderWay,
 } from "@/bridge";
 import { connectedAppsState, setConnectedAppsState, useConnectedApps, useConnectedAppsState, type ConnectedApps } from "@/hooks/use-connected-apps";
-import { withSwitch } from "@/lib/connected-apps";
+import { failureText, removalFailure, withSwitch } from "@/lib/connected-apps";
 
 type Step = ConnectorsInput["busy"][number]["step"];
 
@@ -256,9 +256,14 @@ export function useConnectors(): Connectors {
         if (plan.device) {
           if (plan.tools) {
             start(id, "connecting");
-            await data.call("agents.connect", { agents: [agent], signIn: false });
+            const [result] = await data.call("agents.connect", { agents: [agent], signIn: false });
             await data.call("agents.setupDriver", { agents: [agent] }).catch(() => undefined);
             setConnectedAppsState(withSwitch(connectedAppsState(), agent, true));
+            if (result && !result.tools_ok) {
+              await reload();
+              fail(id, result.tools_line ?? "Couldn't add Cua to it.");
+              return "failed";
+            }
           }
           return await runDevice(agent, plan.tokenProvider ?? "openai");
         }
@@ -405,6 +410,8 @@ export function useConnectors(): Connectors {
     [keys],
   );
 
+  const nameOf = useCallback((agent: string) => apps.rows?.find((r) => r.agent === agent)?.name ?? agent, [apps.rows]);
+
   const setToggle = useCallback(
     async (agent: string, which: "skills" | "mcp" | "auto", on: boolean) => {
       if (which === "auto") {
@@ -417,16 +424,23 @@ export function useConnectors(): Connectors {
       try {
         // Only that part: in, or out (the other stays as it is).
         const part = { skills: which === "skills", mcp: which === "mcp" };
-        if (on) await data.call("agents.connect", { agents: [agent], signIn: false, ...part });
-        else await data.call("agents.disconnect", { agents: [agent], signIn: false, ...part });
+        let line: string | null = null;
+        if (on) {
+          const [result] = await data.call("agents.connect", { agents: [agent], signIn: false, ...part });
+          const refused = result?.parts?.find((p) => p.part === which && p.status === "failed");
+          if (refused || result?.tools_ok === false) line = failureText(nameOf(agent), refused?.line ?? result?.tools_line ?? "");
+        } else {
+          line = removalFailure(nameOf(agent), await data.call("agents.disconnect", { agents: [agent], signIn: false, ...part }));
+        }
         await reload();
+        if (line) fail(id, line);
       } catch (e) {
         fail(id, message(e));
       } finally {
         stop(id);
       }
     },
-    [data, reload],
+    [data, nameOf, reload],
   );
 
   const removeFromApp = useCallback(
@@ -435,16 +449,18 @@ export function useConnectors(): Connectors {
       const id = `app:${agent}`;
       start(id, "connecting");
       try {
-        await data.call("agents.disconnect", { agents: [agent], signIn: false });
+        const result = await data.call("agents.disconnect", { agents: [agent], signIn: false });
         setConnectedAppsState(withSwitch(connectedAppsState(), agent, false));
         await reload();
+        const line = removalFailure(nameOf(agent), result);
+        if (line) fail(id, line);
       } catch (e) {
         fail(id, message(e));
       } finally {
         stop(id);
       }
     },
-    [data, reload],
+    [data, nameOf, reload],
   );
 
   return {

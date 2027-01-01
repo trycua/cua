@@ -1189,8 +1189,10 @@ export function createDemoAdapter(options: DemoOptions = {}): DataAdapter & { re
       await wait(step);
       // Some parts only (an app's page's switches): what stays keeps its state.
       const part = skills !== undefined || mcp !== undefined;
+      // An app whose config Cua can't write keeps Cua, and the answer says so.
+      const kept = agents.filter((a) => state.readOnlyAgents.includes(a));
       state.agentSetup = state.agentSetup.map((r) => {
-        if (!agents.includes(r.agent)) return r;
+        if (!agents.includes(r.agent) || kept.includes(r.agent)) return r;
         if (!part) return { ...r, configured: false, skillsInstalled: 0, detail: "Not set up" };
         const hasSkills = skills ? false : r.skillsInstalled > 0;
         const hasMcp = mcp ? false : r.configured || /MCP/.test(r.detail);
@@ -1204,7 +1206,10 @@ export function createDemoAdapter(options: DemoOptions = {}): DataAdapter & { re
       const removed = signIn ? state.imported.filter((a) => agents.includes(a)) : [];
       if (signIn && agents.includes("claude-code")) state.keyStore.keys = state.keyStore.keys.filter((k) => k.env !== "CLAUDE_CODE_OAUTH_TOKEN");
       state.imported = state.imported.filter((a) => !removed.includes(a));
-      return { removed_sign_ins: removed };
+      return {
+        outcomes: kept.map((a) => ({ agents: [a], target: "mcp", item: "cua", change: "failed", detail: "Permission denied (os error 13)" })),
+        removed_sign_ins: removed,
+      };
     },
     // The demo's browser sign-in finishes a moment later.
     "agents.signIn": async ({ agent }) => {

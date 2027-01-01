@@ -92,6 +92,7 @@ export {
   type ConnectionRow,
   type ConnectionRowView,
   type ConnectResult,
+  type DisconnectResult,
 } from "./connections";
 export {
   DEFAULT_SETTINGS,

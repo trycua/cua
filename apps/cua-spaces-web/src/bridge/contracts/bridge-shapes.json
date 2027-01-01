@@ -8881,6 +8881,39 @@
     "agents.disconnect": {
       "type": "object",
       "properties": {
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agents": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "target": {
+                "type": "string"
+              },
+              "item": {
+                "type": "string"
+              },
+              "change": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agents",
+              "target",
+              "item",
+              "change",
+              "detail"
+            ]
+          }
+        },
         "removed_sign_ins": {
           "type": "array",
           "items": {
@@ -12721,6 +12754,39 @@
     "agents.disconnect": {
       "type": "object",
       "properties": {
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agents": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "target": {
+                "type": "string"
+              },
+              "item": {
+                "type": "string"
+              },
+              "change": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agents",
+              "target",
+              "item",
+              "change",
+              "detail"
+            ]
+          }
+        },
         "removed_sign_ins": {
           "type": "array",
           "items": {

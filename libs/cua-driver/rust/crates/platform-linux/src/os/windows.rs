@@ -134,6 +134,7 @@ mod tests {
             };
             child
                 .env("WAYLAND_DISPLAY", "wayland-7")
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
                 .env(backend.socket_env_var(), socket)
                 .env(ENABLE_WAYLAND_ENV, "1")
                 .env(CASE, case);
@@ -235,7 +236,11 @@ mod tests {
         requests
     }
 
-    fn check_listing(requests: &mpsc::Receiver<String>, expected: [&str; 2], error: Option<&str>) {
+    fn check_listing_and_aim(
+        requests: &mpsc::Receiver<String>,
+        expected: [&str; 2],
+        error: Option<&str>,
+    ) {
         let listed = inventory();
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
         assert_eq!(listed.windows.len(), 1);
@@ -257,11 +262,26 @@ mod tests {
             assert_eq!(window.frame, Frame::Pixels(100, 60, 300, 200));
             assert!(listed.notes.is_empty());
         }
+
+        let raw = wayland::list_windows_checked(None).unwrap();
+        assert_eq!((raw[0].x, raw[0].y), (2020, -670));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
+
+        let (aimed, frame) =
+            wayland::window_local_to_output_with_frame(window.id.0, 10, 20).unwrap();
+        assert_eq!(aimed.point, (2030, -650));
+        assert_eq!(frame, error.is_none().then_some((110, 80)));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
+
+        let missing = wayland::window_local_to_output_with_frame(999, 10, 20).unwrap();
+        assert_eq!(missing, ((10, 20).into(), None));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]
-    fn hyprland_list_uses_the_workspace_monitors_for_the_frame() {
-        let test = "os::windows::tests::hyprland_list_uses_the_workspace_monitors_for_the_frame";
+    fn hyprland_list_and_aim_use_the_workspace_monitors_for_the_frame() {
+        let test =
+            "os::windows::tests::hyprland_list_and_aim_use_the_workspace_monitors_for_the_frame";
         let Some((_display, ipc, case)) =
             session(test, IpcCompositor::Hyprland, &["offset", "malformed"])
         else {
@@ -282,12 +302,12 @@ mod tests {
             "class": "app", "at": [2020, -670], "size": [300, 200]
         }]);
         let requests = serve_queries(ipc, [("j/monitors", monitors), ("j/clients", clients)]);
-        check_listing(&requests, ["j/monitors", "j/clients"], error);
+        check_listing_and_aim(&requests, ["j/monitors", "j/clients"], error);
     }
 
     #[test]
-    fn umbriel_list_uses_the_same_outputs_even_when_the_frame_is_unavailable() {
-        let test = "os::windows::tests::umbriel_list_uses_the_same_outputs_even_when_the_frame_is_unavailable";
+    fn umbriel_list_and_aim_reuse_outputs_even_when_the_frame_is_unavailable() {
+        let test = "os::windows::tests::umbriel_list_and_aim_reuse_outputs_even_when_the_frame_is_unavailable";
         let Some((_display, ipc, case)) = session(
             test,
             IpcCompositor::Umbriel,
@@ -314,6 +334,25 @@ mod tests {
         };
         let commands = [r#"{"cmd":"windows"}"#, r#"{"cmd":"outputs"}"#];
         let requests = serve_queries(ipc, [(commands[0], windows), (commands[1], outputs)]);
-        check_listing(&requests, commands, error);
+        check_listing_and_aim(&requests, commands, error);
+    }
+
+    #[test]
+    fn aim_does_not_repeat_a_refused_owner_listing() {
+        let test = "os::windows::tests::aim_does_not_repeat_a_refused_owner_listing";
+        let Some((_display, ipc, _)) = session(test, IpcCompositor::Umbriel, &["refused"]) else {
+            return;
+        };
+        let windows = r#"{"cmd":"windows"}"#;
+        let requests = serve_queries(
+            ipc,
+            [
+                (windows, json!({"err":"unavailable"})),
+                (r#"{"cmd":"outputs"}"#, json!({"ok":[]})),
+            ],
+        );
+        let aimed = wayland::window_local_to_output_with_frame(7, 10, 20).unwrap();
+        assert_eq!(aimed, ((10, 20).into(), None));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), [windows]);
     }
 }

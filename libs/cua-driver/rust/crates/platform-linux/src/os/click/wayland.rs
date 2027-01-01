@@ -63,7 +63,7 @@ fn find(pid: u32, xid: u64, token: &TokenElement) -> Result<PlacedPoint> {
     let (x, y) = checked_local_center(pid, token, xid)?;
     let (output, frame_point) =
         window_local_to_output_with_frame(xid, x.round() as i32, y.round() as i32)?;
-    Ok(((x, y), Some(output), Some(frame_point)))
+    Ok(((x, y), Some(output), frame_point))
 }
 
 #[cfg(test)]

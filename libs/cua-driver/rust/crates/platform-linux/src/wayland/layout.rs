@@ -99,23 +99,6 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
     }
 }
 
-/// The active compositor's current desktop frame, if it exposes one.
-fn current_desktop_frame() -> anyhow::Result<Option<DesktopFrame>> {
-    if !is_wayland() {
-        return Ok(None);
-    }
-    if let Some(owner) = owner() {
-        return owner.capture_layout().map(|(frame, _)| Some(frame));
-    }
-    logical_layout::desktop_frame()
-}
-
-/// Convert a compositor-layout point into the desktop frame. On X11 and
-/// compositors without a frame this is the identity.
-pub(super) fn desktop_frame_point(x: i32, y: i32) -> anyhow::Result<(i32, i32)> {
-    Ok(current_desktop_frame()?.map_or((x, y), |frame| frame.from_layout(x, y)))
-}
-
 /// An IPC owner supplies its origin alongside its windows. Only other
 /// Wayland sessions need a separate logical layout query.
 pub(crate) fn desktop_frame_origin() -> anyhow::Result<Option<(i32, i32)>> {

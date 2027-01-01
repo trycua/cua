@@ -291,22 +291,24 @@ impl ToplevelIdentity {
 }
 
 pub(super) fn identity_for(id: u64) -> Option<ToplevelIdentity> {
-    windows()
-        .label(id)
+    let cached = windows().label(id);
+    cached
         .or_else(|| {
             window_tree::by_id(id).map(|window| ToplevelIdentity {
                 title: window.title,
                 app_id: window.app_id,
             })
         })
-        .or_else(|| {
-            crate::atspi::list_windows(None)
-                .into_iter()
-                .find(|window| window.xid == id || u64::from(window.xid as u32) == id)
-                .map(|window| ToplevelIdentity {
-                    title: window.title,
-                    app_id: window.app_name,
-                })
+        .or_else(|| atspi_identity(id))
+}
+
+pub(super) fn atspi_identity(id: u64) -> Option<ToplevelIdentity> {
+    crate::atspi::list_windows(None)
+        .into_iter()
+        .find(|window| window.xid == id || u64::from(window.xid as u32) == id)
+        .map(|window| ToplevelIdentity {
+            title: window.title,
+            app_id: window.app_name,
         })
 }
 

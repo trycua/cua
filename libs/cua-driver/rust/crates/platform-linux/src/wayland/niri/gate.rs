@@ -39,7 +39,11 @@ pub fn aim(window_id: u64, x: i32, y: i32) -> Result<AimedPoint> {
 
 /// Like [`aim`], plus the same point translated into niri's desktop frame from
 /// the same IPC snapshot so callers do not make a second round trip.
-pub fn aim_with_frame_point(window_id: u64, x: i32, y: i32) -> Result<(AimedPoint, (i32, i32))> {
+pub fn aim_with_frame_point(
+    window_id: u64,
+    x: i32,
+    y: i32,
+) -> Result<(AimedPoint, Option<(i32, i32)>)> {
     let scene = ipc().scene().map_err(input_unavailable)?;
     aim_with_frame_in(&scene, window_id, x, y)
 }
@@ -49,13 +53,13 @@ fn aim_with_frame_in(
     window_id: u64,
     x: i32,
     y: i32,
-) -> Result<(AimedPoint, (i32, i32))> {
+) -> Result<(AimedPoint, Option<(i32, i32)>)> {
     single_output_pointer(scene)?;
     let window = scene.window(window_id).map_err(input_unavailable)?;
     let aimed = aim_at(&window, x, y)?;
-    let frame_point = super::screen_frame_in(scene).map_or(aimed.point, |frame| {
-        frame.from_layout(aimed.point.0, aimed.point.1)
-    });
+    let frame_point = super::screen_frame_in(scene)
+        .ok()
+        .map(|frame| frame.from_layout(aimed.point.0, aimed.point.1));
     Ok((aimed, frame_point))
 }
 
@@ -397,7 +401,7 @@ mod tests {
 
     #[test]
     fn aim_with_frame_translates_offset_output_point_into_desktop_frame() {
-        let scene = scene(
+        let mut scene = scene(
             vec![floating(7, 1, (100.0, 60.0), (300, 200))],
             vec![workspace(1, "DP-2", true, None)],
             vec![output("DP-2", 1920, -730, (2560, 1440), 1.0, "Normal")],
@@ -405,7 +409,11 @@ mod tests {
         );
         let (aimed, frame_point) = aim_with_frame_in(&scene, 7, 10, 20).unwrap();
         assert_eq!(aimed.point, (2030, -650));
-        assert_eq!(frame_point, (110, 80));
+        assert_eq!(frame_point, Some((110, 80)));
+
+        let output = scene.outputs.get_mut("DP-2").unwrap();
+        output.logical.as_mut().unwrap().scale = 0.0;
+        assert_eq!(aim_with_frame_in(&scene, 7, 10, 20).unwrap(), (aimed, None));
     }
 
     #[test]

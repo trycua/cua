@@ -165,7 +165,11 @@ impl WaylandCompositor for Adapter {
         aim(id, x, y).into()
     }
 
-    fn aim_with_frame(&self, id: u64, (x, y): (i32, i32)) -> Outcome<(AimedPoint, (i32, i32))> {
+    fn aim_with_frame(
+        &self,
+        id: u64,
+        (x, y): (i32, i32),
+    ) -> Outcome<(AimedPoint, Option<(i32, i32)>)> {
         aim_with_frame_point(id, x, y).into()
     }
 

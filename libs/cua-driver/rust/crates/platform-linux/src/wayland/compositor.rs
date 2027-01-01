@@ -260,9 +260,13 @@ pub(super) trait WaylandCompositor: Sync {
         Outcome::NotApplicable
     }
 
-    /// Layout point and desktop-frame point of window-local `(x, y)` from one
-    /// compositor snapshot when the adapter exposes both.
-    fn aim_with_frame(&self, _id: u64, _local: (i32, i32)) -> Outcome<(AimedPoint, (i32, i32))> {
+    /// Layout point and, when available, the desktop-frame point from the
+    /// same compositor snapshot.
+    fn aim_with_frame(
+        &self,
+        _id: u64,
+        _local: (i32, i32),
+    ) -> Outcome<(AimedPoint, Option<(i32, i32)>)> {
         Outcome::NotApplicable
     }
 

@@ -8,9 +8,9 @@ use super::compositor::{ask, owner, owner_route, Bounds, Listing};
 use super::compositor_peer::session;
 use super::cua_compositor::{apply_inject_geometry, inject_geometry, is_inject_mode};
 use super::gate::AimedPoint;
-use super::identity::identity_for;
-use super::identity::remember_listed_windows;
-use super::identity::windows as ids;
+use super::identity::{
+    atspi_identity, identity_for, remember_listed_windows, windows as ids, ToplevelIdentity,
+};
 use super::{compositor_peer, ext_toplevel, hyprland, is_wayland, kwin, sway_ipc, window_tree};
 use crate::foreign_toplevel_pid::{
     match_atspi_exact, AtspiCandidate, ToplevelInput, ToplevelMatch,
@@ -41,25 +41,64 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
     }
 }
 
-/// Like [`window_local_to_output`], plus the same point translated into the
-/// compositor's desktop frame (`get_desktop_state` space). When the active
-/// compositor implements `aim_with_frame`, both points come from one snapshot.
+/// Like [`window_local_to_output`], with the desktop-frame point when known.
+/// An IPC owner must supply both points from the same snapshot.
 pub(crate) fn window_local_to_output_with_frame(
     window_id: u64,
     x: i32,
     y: i32,
-) -> anyhow::Result<(AimedPoint, (i32, i32))> {
-    if let Some(owner) = owner() {
+) -> anyhow::Result<(AimedPoint, Option<(i32, i32)>)> {
+    let in_frame = |(x, y): (i32, i32), (ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy));
+    if let Some((backend, owner)) = owner_route() {
         match owner.aim_with_frame(window_id, (x, y)) {
             Outcome::Done(points) => return Ok(points),
             Outcome::Refused(error) => return Err(error),
             Outcome::NotApplicable => {}
         }
+        match owner.list_windows(None) {
+            Outcome::Done(listing) => {
+                let Some(window) = owner_window(backend, &listing.windows, window_id) else {
+                    return Ok(((x, y).into(), None));
+                };
+                let point = (window.x.saturating_add(x), window.y.saturating_add(y));
+                let frame_point = listing
+                    .origin
+                    .and_then(Result::ok)
+                    .map(|origin| in_frame(point, origin));
+                return Ok((point.into(), frame_point));
+            }
+            Outcome::Refused(_) => return Ok(((x, y).into(), None)),
+            Outcome::NotApplicable => {}
+        }
     }
     let aimed = window_local_to_output(window_id, x, y)?;
-    let (sx, sy) = aimed.point;
-    let frame_point = super::layout::desktop_frame_point(sx, sy).unwrap_or((sx, sy));
+    let frame_point = super::layout::desktop_frame_origin()
+        .ok()
+        .map(|origin| origin.map_or(aimed.point, |origin| in_frame(aimed.point, origin)));
     Ok((aimed, frame_point))
+}
+
+fn owner_window(backend: Backend, windows: &[WindowInfo], id: u64) -> Option<&WindowInfo> {
+    let listed = windows.iter().find(|window| window.xid == id);
+    // Only Umbriel accepts a foreign handle. The listing already answered
+    // the tree lookup, and asking Hyprland for bounds would read it again.
+    if listed.is_some() || backend != Backend::Umbriel {
+        return listed;
+    }
+    let cached = ids().label(id);
+    let identity = cached.or_else(|| atspi_identity(id))?;
+    by_identity(windows, &identity)
+}
+
+fn by_identity<'a>(
+    windows: &'a [WindowInfo],
+    identity: &ToplevelIdentity,
+) -> Option<&'a WindowInfo> {
+    identity.find(
+        windows.iter().filter(|w| w.width > 0 && w.height > 0),
+        |w| (undecorated_native_title(w), &w.app_name),
+        true,
+    )
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
@@ -82,16 +121,11 @@ pub fn window_geometry(window_id: u64) -> Option<Bounds> {
         }
     }
 
-    let mut windows = list_windows_dispatch(None);
-    windows.retain(|window| window.width > 0 && window.height > 0);
-    let listed = windows.iter().find(|window| window.xid == window_id);
-    let window = listed.or_else(|| {
-        identity.as_ref()?.find(
-            windows.iter(),
-            |window| (undecorated_native_title(window), &window.app_name),
-            true,
-        )
-    })?;
+    let windows = list_windows_dispatch(None);
+    let listed = windows
+        .iter()
+        .find(|w| w.xid == window_id && w.width > 0 && w.height > 0);
+    let window = listed.or_else(|| by_identity(&windows, identity.as_ref()?))?;
     Some((window.x, window.y, window.width, window.height))
 }
 
@@ -532,6 +566,41 @@ pub(super) mod tests {
             width: 0,
             height: 0,
         }
+    }
+
+    #[test]
+    fn only_umbriel_matches_a_foreign_handle_to_a_unique_sized_window() {
+        if std::env::var_os("CUA_TEST_CHILD").is_none() {
+            let runtime = tempfile::tempdir().unwrap();
+            let test = "wayland::windows::tests::only_umbriel_matches_a_foreign_handle_to_a_unique_sized_window";
+            crate::test_env::assert_passes(&mut crate::test_env::child(test, runtime.path()));
+            return;
+        }
+        let foreign = 0xdecaf;
+        ids().name(foreign, "Editor", "app");
+        let placed = |id, title: &str| {
+            window_info(
+                id,
+                None,
+                "app".into(),
+                title.into(),
+                true,
+                (10, 20, 300, 200),
+            )
+        };
+        let mut windows = [
+            placed(7, "Editor [app]"),
+            placed(8, "Editor"),
+            placed(9, "Other"),
+        ];
+        windows[1].width = 0;
+        let lookup = |backend, windows: &[WindowInfo]| {
+            owner_window(backend, windows, foreign).map(|w| w.xid)
+        };
+        assert_eq!(lookup(Backend::Umbriel, &windows), Some(7));
+        assert_eq!(lookup(Backend::Hyprland, &windows), None);
+        windows[2].title = "Editor".into();
+        assert_eq!(lookup(Backend::Umbriel, &windows), None);
     }
 
     #[test]

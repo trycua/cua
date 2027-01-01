@@ -69,6 +69,9 @@ pub mod installed_apps;
 pub mod capture;
 #[cfg(target_os = "linux")]
 mod clipboard;
+// Un-gated so its unit tests run on every host.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod clipboard_file;
 #[cfg(target_os = "linux")]
 mod interaction;
 

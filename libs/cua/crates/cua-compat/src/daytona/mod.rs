@@ -35,6 +35,7 @@ use crate::auth::{KeyEntry, Keys};
 use crate::backend::{Backend, BackendError, Identity, Liveness};
 use crate::e2b::TemplateTarget;
 use crate::state::{Record, Store};
+use crate::statefile::StateFile;
 use axum::Router;
 use axum::body::Body;
 use http::{HeaderMap, Response, StatusCode, header};
@@ -153,6 +154,7 @@ pub struct Daytona {
     /// Signed preview tokens: token -> (sandbox id, port, expiry unix ms).
     pub signed: Mutex<HashMap<String, (String, u16, u64)>>,
     pub snapshots: Mutex<Vec<SnapshotEntry>>,
+    snapshots_file: Option<StateFile>,
     /// Held from reading the snapshots to having written them, so an older
     /// list is never written over a newer one.
     saving_snapshots: Mutex<()>,
@@ -179,9 +181,12 @@ impl Daytona {
         keys: Arc<RwLock<Keys>>,
         seed: HashMap<String, TemplateTarget>,
     ) -> std::io::Result<Arc<Self>> {
-        let mut snapshots: Vec<SnapshotEntry> = match &cfg.snapshots_file {
-            Some(p) => crate::tls::read_json(p)?,
-            None => Vec::new(),
+        let (snapshots_file, mut snapshots) = match &cfg.snapshots_file {
+            Some(p) => {
+                let (f, snapshots) = StateFile::open::<Vec<SnapshotEntry>>(p)?;
+                (Some(f), snapshots)
+            }
+            None => (None, Vec::new()),
         };
         // What a gateway that stopped was still making will not finish.
         for s in &mut snapshots {
@@ -229,6 +234,7 @@ impl Daytona {
             ptys: toolbox::Ptys::default(),
             signed: Mutex::default(),
             snapshots: Mutex::new(snapshots),
+            snapshots_file,
             saving_snapshots: Mutex::new(()),
             volumes: stores::Persist::open(cfg_dir.as_ref().map(|d| d.join("volumes.json")))?,
             secrets: stores::Persist::open(cfg_dir.as_ref().map(|d| d.join("secrets.json")))?,
@@ -285,17 +291,13 @@ impl Daytona {
     }
 
     pub async fn save_snapshots(&self) {
-        let Some(p) = &self.cfg.snapshots_file else {
+        let Some(f) = &self.snapshots_file else {
             return;
         };
         let _saving = self.saving_snapshots.lock().await;
         let list = self.snapshots.lock().await.clone();
-        if let Err(e) = crate::tls::write_file(
-            p,
-            &serde_json::to_vec_pretty(&list).expect("snapshots"),
-            0o600,
-        ) {
-            tracing::warn!("compat: saving {}: {e}", p.display());
+        if let Err(e) = f.write(&serde_json::to_vec_pretty(&list).expect("snapshots")) {
+            tracing::warn!("compat: saving {}: {e}", f.path().display());
         }
     }
 

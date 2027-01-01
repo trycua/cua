@@ -49,18 +49,21 @@ struct File {
 
 /// The secrets of one gateway.
 pub struct Secrets {
-    path: Option<PathBuf>,
+    state: Option<crate::statefile::StateFile>,
     inner: Mutex<BTreeMap<String, SecretRec>>,
 }
 
 impl Secrets {
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Arc<Self>> {
-        let file: File = match &path {
-            Some(p) => crate::tls::read_json(p)?,
-            None => File::default(),
+        let (state, file) = match &path {
+            Some(p) => {
+                let (s, file) = crate::statefile::StateFile::open::<File>(p)?;
+                (Some(s), file)
+            }
+            None => (None, File::default()),
         };
         Ok(Arc::new(Self {
-            path,
+            state,
             inner: Mutex::new(
                 file.secrets
                     .into_iter()
@@ -71,15 +74,12 @@ impl Secrets {
     }
 
     fn persist(&self, map: &BTreeMap<String, SecretRec>) {
-        let Some(p) = &self.path else { return };
+        let Some(s) = &self.state else { return };
         let body = serde_json::to_vec_pretty(&File {
             secrets: map.values().cloned().collect(),
         })
         .expect("secrets");
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = crate::tls::write_file(p, &body, 0o600) {
+        if let Err(e) = s.write(&body) {
             tracing::warn!("compat: saving secrets: {e}");
         }
     }

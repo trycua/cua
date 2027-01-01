@@ -4,6 +4,7 @@
 //! auto-stop): delete it, or suspend it when the record says so.
 
 use crate::backend::{Backend, BackendError, Identity, Liveness};
+use crate::statefile::StateFile;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -176,7 +177,7 @@ struct Persisted {
 
 /// All records of one provider, persisted to `path` (0600).
 pub struct Store {
-    path: Option<PathBuf>,
+    file: Option<Arc<StateFile>>,
     inner: Mutex<(HashMap<String, Record>, BTreeMap<String, u32>)>,
     unnamed: Mutex<std::collections::BTreeSet<String>>,
     fs_only: Mutex<std::collections::BTreeSet<String>>,
@@ -226,9 +227,12 @@ const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
 impl Store {
     /// Loads `path` (missing: empty). `None`: in memory only (tests).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Arc<Store>> {
-        let persisted: Persisted = match &path {
-            Some(p) => crate::tls::read_json(p)?,
-            None => Persisted::default(),
+        let (file, persisted) = match &path {
+            Some(p) => {
+                let (f, persisted) = StateFile::open::<Persisted>(p)?;
+                (Some(Arc::new(f)), persisted)
+            }
+            None => (None, Persisted::default()),
         };
         // Counted again from the records: a fork that a stop interrupted holds
         // its checkpoint no longer.
@@ -246,7 +250,7 @@ impl Store {
             .map(|r| (r.id.clone(), r))
             .collect();
         let store = Arc::new(Store {
-            path,
+            file,
             inner: Mutex::new((map, held)),
             unnamed: Mutex::new(persisted.unnamed),
             fs_only: Mutex::new(persisted.fs_only),
@@ -259,7 +263,7 @@ impl Store {
         });
         // Writes are coalesced off the request path: with hundreds of
         // sandboxes a full rewrite per update would serialise everything.
-        if store.path.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+        if store.file.is_some() && tokio::runtime::Handle::try_current().is_ok() {
             let weak = Arc::downgrade(&store);
             let dirty = store.dirty.clone();
             tokio::spawn(async move {
@@ -292,7 +296,7 @@ impl Store {
     /// Writes the current state now (the writer calls this; so do shutdown
     /// paths and tests that reopen the file); whether it was written.
     pub async fn flush(&self) -> bool {
-        let Some(p) = self.path.clone() else {
+        let Some(file) = self.file.clone() else {
             return true;
         };
         let saving = self.saving.clone().lock_owned().await;
@@ -309,10 +313,7 @@ impl Store {
                 snapshot_owners,
             })
             .expect("state");
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let written = crate::tls::write_file(&p, &body, 0o600);
+            let written = file.write(&body);
             // Released by the write, not by a caller that stopped waiting.
             drop(saving);
             written
@@ -855,6 +856,25 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    /// A gateway that was stopped still had a change to save when the next
+    /// one had opened the state and dropped the sandboxes that were gone.
+    #[tokio::test]
+    async fn a_stopped_gateway_does_not_bring_its_records_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state.json");
+        let old = Store::open(Some(p.clone())).unwrap();
+        old.insert(rec("gone", "gone", None)).await;
+        assert!(old.flush().await);
+        let new = Store::open(Some(p.clone())).unwrap();
+        reconcile(&new, &MockBackend::new()).await;
+        new.insert(rec("x", "cx", None)).await;
+        assert!(new.flush().await);
+        assert!(old.flush().await);
+        let ids = |records: Vec<Record>| records.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let saved = Store::open(Some(p)).unwrap();
+        assert_eq!(ids(saved.all().await), ["x"]);
     }
 
     #[tokio::test]

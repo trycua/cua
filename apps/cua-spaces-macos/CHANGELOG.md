@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.76](https://github.com/trycua/cua/compare/cua-spaces-v0.46.75...cua-spaces-v0.46.76) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd-client:** wait on the flood signal, not a racing send-counter stall ([#11933](https://github.com/trycua/cua/issues/11933)) ([bb1abd9](https://github.com/trycua/cua/commit/bb1abd9838b38337fdfbc00e3f94c4061e1a37fb))
+* **cua-spaces:** keep rootfs symlinks on ADD and setuid bits on COPY --chown ([#11932](https://github.com/trycua/cua/issues/11932)) ([86b07f7](https://github.com/trycua/cua/commit/86b07f7348fb30929967716b114eda93719da6a1))
+
 ## [0.46.75](https://github.com/trycua/cua/compare/cua-spaces-v0.46.74...cua-spaces-v0.46.75) (2027-01-01)
 
 

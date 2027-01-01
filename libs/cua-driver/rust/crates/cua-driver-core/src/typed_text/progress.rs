@@ -46,17 +46,26 @@ pub fn typed_progress(
     text: &str,
     terminal_copies: Option<usize>,
 ) -> TypedProgress {
+    progress_when(before, after, text, |after| match terminal_copies {
+        Some(copies) => Some(after) != before && after.matches(text).count() > copies,
+        None => after.contains(text),
+    })
+}
+
+/// [`typed_progress`] with the caller's rule for when `after` shows the text.
+fn progress_when(
+    before: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+    shown: impl FnOnce(&str) -> bool,
+) -> TypedProgress {
     if text.is_empty() {
         return TypedProgress::Complete;
     }
     let Some(after) = after else {
         return TypedProgress::Unverifiable;
     };
-    let shown = match terminal_copies {
-        Some(copies) => Some(after) != before && after.matches(text).count() > copies,
-        None => after.contains(text),
-    };
-    if shown {
+    if shown(after) {
         return TypedProgress::Complete;
     }
     // Enter, Tab and Return are not characters a field keeps: they submit,
@@ -79,27 +88,45 @@ pub fn typed_progress(
     }
 }
 
-/// Read-back verification for the `AXSelectedText` write. An insert at an
-/// empty selection that leaves the value exactly as it was inserted nothing,
-/// even when the value already contains the text: Chromium contenteditables
-/// accept the write without applying it, and a field that already held the
-/// piece elsewhere would otherwise read as complete and skip the key rung.
-/// A non-empty selection replaced by equal text is a legitimate no-op, so it
-/// keeps the substring verdict, as does an unreadable selection.
+/// Whether `after` shows a copy of `text` besides those in `kept`, the part of
+/// the old value that typing leaves in place. An app that reformats its value
+/// can merge copies, so growth by the whole text counts too.
+fn shows_new_copy(before: Option<&str>, kept: &str, after: &str, text: &str) -> bool {
+    let chars = |value: &str| value.chars().count();
+    Some(after) != before
+        && after.contains(text)
+        && (after == text
+            || after.matches(text).count() > kept.matches(text).count()
+            || chars(after) >= chars(kept) + chars(text))
+}
+
+/// Read-back verification for the `AXSelectedText` write. An insert that must
+/// change the value and leaves it exactly as it was inserted nothing, even
+/// when the value already contains the text: Chromium contenteditables accept
+/// the write without applying it, and a field that already held the piece
+/// elsewhere would otherwise read as complete and skip the key rung. A
+/// selection replaced by equal text is a legitimate no-op, so it keeps the
+/// substring verdict, as does an unreadable selection.
 pub fn ax_insert_progress(
     before: Option<&str>,
     after: Option<&str>,
     text: &str,
-    selection_was_empty: bool,
+    changes_value: bool,
 ) -> TypedProgress {
-    if selection_was_empty && !text.is_empty() && before.is_some() && before == after {
+    if changes_value && !text.is_empty() && before.is_some() && before == after {
         return TypedProgress::Unchanged;
     }
     typed_progress(before, after, text, None)
 }
 
+/// Poll the field until it shows the typed text, or `deadline`.
+///
+/// `kept` is the old value without the selection that the text replaces. Give
+/// it when the field already held the text and typing must change the value:
+/// only a further copy then proves delivery. Without it, any copy does.
 pub fn await_typed_delivery(
     before: Option<&str>,
+    kept: Option<&str>,
     text: &str,
     terminal: bool,
     deadline: Instant,
@@ -108,6 +135,7 @@ pub fn await_typed_delivery(
 ) -> (bool, Option<usize>) {
     await_typed_delivery_on(
         before,
+        kept,
         text,
         terminal,
         deadline,
@@ -117,8 +145,10 @@ pub fn await_typed_delivery(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn await_typed_delivery_on(
     before: Option<&str>,
+    kept: Option<&str>,
     text: &str,
     terminal: bool,
     deadline: Instant,
@@ -134,7 +164,12 @@ fn await_typed_delivery_on(
     let mut deadline = deadline;
     loop {
         let after = read_value();
-        let progress = typed_progress(before, after.as_deref(), text, terminal_copies);
+        let progress = match kept {
+            Some(kept) => progress_when(before, after.as_deref(), text, |after| {
+                shows_new_copy(before, kept, after, text)
+            }),
+            None => typed_progress(before, after.as_deref(), text, terminal_copies),
+        };
         if last_value.is_some() && after != last_value {
             still_since = now();
         }
@@ -274,6 +309,7 @@ mod tests {
         let mut reads = 0;
         let delivery = await_typed_delivery(
             Some(""),
+            None,
             text,
             false,
             Instant::now() + Duration::from_secs(1),
@@ -291,6 +327,7 @@ mod tests {
     fn drained_prefix_reports_the_delivered_character_count() {
         let delivery = await_typed_delivery(
             Some(""),
+            None,
             "BEGIN-payload-END",
             false,
             Instant::now(),
@@ -355,6 +392,7 @@ mod tests {
         let mut reads = 0;
         let outcome = await_typed_delivery(
             Some("xx"),
+            None,
             "hi",
             false,
             Instant::now() + Duration::from_secs(1),
@@ -414,6 +452,7 @@ mod tests {
         let text = "abcdefghijklmnopq";
         let outcome = await_typed_delivery(
             Some(""),
+            None,
             text,
             false,
             Instant::now(),
@@ -459,6 +498,7 @@ mod tests {
         ] {
             let outcome = await_typed_delivery(
                 Some(before),
+                None,
                 text,
                 true,
                 Instant::now(),
@@ -500,6 +540,7 @@ mod tests {
         assert_eq!(
             await_typed_delivery(
                 None,
+                None,
                 "git push",
                 true,
                 Instant::now(),
@@ -511,6 +552,7 @@ mod tests {
         assert_eq!(
             await_typed_delivery(
                 Some(ran),
+                None,
                 "git push",
                 true,
                 Instant::now(),
@@ -521,8 +563,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn keys_that_never_landed_are_not_confirmed_by_text_already_in_the_field() {
+        for (before, kept) in [
+            ("say hello", "say hello"),
+            ("hello", "hello"),
+            // The selected "say" was to be replaced.
+            ("say hello", " hello"),
+        ] {
+            assert_eq!(
+                reads_until_settled_keeping(Some(before), Some(kept), &[before], "hello"),
+                ((false, Some(0)), GIVE_UP_READS),
+                "before={before:?} kept={kept:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_further_copy_of_text_already_in_the_field_is_awaited_and_confirmed() {
+        for (before, kept, values) in [
+            // The first reads still show the old value or part of the text.
+            ("hello", "hello", &["hello", "hellohe", "hellohello"][..]),
+            // At a caret inside the copy that was there.
+            ("hello", "hello", &["hello", "helhellolo"]),
+            // Over a selection: of the whole value, and of another word.
+            ("hello!", "", &["hello!", "hello"]),
+            ("say hello", " hello", &["say hello", "hello hello"]),
+        ] {
+            assert_eq!(
+                reads_until_settled_keeping(Some(before), Some(kept), values, "hello"),
+                ((true, Some(5)), values.len() as u32),
+                "before={before:?} kept={kept:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partial_second_copy_reports_what_arrived() {
+        let outcome = await_typed_delivery(
+            Some("hello"),
+            Some("hello"),
+            "hello",
+            false,
+            Instant::now(),
+            || Some("hellohe".to_owned()),
+            || false,
+        );
+        assert_eq!(outcome, (false, Some(2)));
+    }
+
     fn reads_until_settled(
         before: Option<&str>,
+        values: &[&str],
+        text: &str,
+    ) -> ((bool, Option<usize>), u32) {
+        reads_until_settled_keeping(before, None, values, text)
+    }
+
+    fn reads_until_settled_keeping(
+        before: Option<&str>,
+        kept: Option<&str>,
         values: &[&str],
         text: &str,
     ) -> ((bool, Option<usize>), u32) {
@@ -530,6 +630,7 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let outcome = await_typed_delivery_on(
             before,
+            kept,
             text,
             false,
             start + DELIVERY_DRAIN_TIMEOUT,

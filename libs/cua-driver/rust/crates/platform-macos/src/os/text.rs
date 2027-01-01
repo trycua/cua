@@ -887,10 +887,19 @@ fn type_keys_verified(
             .filter(|_| sent < total)
             .map(|wid| skylight::sibling_focus_refusal(pid, wid, started))
     };
+    insert.focus()?;
+    // Focusing can move the selection, so it is read now. A terminal's screen has its own rule.
+    let kept = before
+        .filter(|value| !terminal && value.contains(text))
+        .and_then(|value| {
+            let element = addressed_or_focused(pid, window_id, insert.element)?;
+            kept_value(value, unsafe { selected_range(*element) }?, text)
+        });
     // A long tail can still be queued after the posts, so poll until the whole text shows.
     let read_back = |web: &dyn Fn() -> bool| {
         await_typed_delivery(
             before,
+            kept.as_deref(),
             text,
             terminal,
             Instant::now() + DELIVERY_DRAIN_TIMEOUT,
@@ -899,7 +908,6 @@ fn type_keys_verified(
         )
     };
 
-    insert.focus()?;
     let (sent, batched) = send(text, insert.delay_ms)?;
     if let Some(error) = stopped(sent, insert.chars, sent > 0) {
         return Err(error.into());
@@ -1047,9 +1055,11 @@ fn ax_insert(
 
     let err = unsafe { set_string_attr(element, "AXSelectedText", line) };
     let after = read("AXValue");
-    let selection_was_empty = selection.is_some_and(|(_, length)| length == 0);
+    let changes_value = selection.is_some_and(|range| {
+        range.1 == 0 || before.is_some_and(|value| kept_value(value, range, line).is_some())
+    });
     let progress = (err == kAXErrorSuccess)
-        .then(|| ax_insert_progress(before, after.as_deref(), line, selection_was_empty));
+        .then(|| ax_insert_progress(before, after.as_deref(), line, changes_value));
     let done = |verified, delivered_chars, notes: Vec<Cow<'static, str>>| {
         Ok(Some(Typed {
             element: Some(element_name.clone()),
@@ -1275,6 +1285,13 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
     let head = String::from_utf16(&units[..location]).ok()?;
     let tail = String::from_utf16(&units[end..]).ok()?;
     Some(format!("{head}{body}{tail}"))
+}
+
+/// What stays of `value` when `text` replaces the UTF-16 selection `(location, length)`. `None`
+/// when that leaves the value as it is, so a read-back can't tell, or the range is not in `value`.
+fn kept_value(value: &str, (location, length): (usize, usize), text: &str) -> Option<String> {
+    let typed = replace_utf16_range(value, location, length, text)?;
+    (typed != value).then(|| replace_utf16_range(value, location, length, ""))?
 }
 
 pub(crate) fn is_text_input_role(role: &str) -> bool {
@@ -1522,6 +1539,27 @@ mod tests {
         assert!(!untouched(Some("abc"), Some("f")));
         // A partial write cannot be ruled out.
         assert!(!untouched(None, Some("abc")) && !untouched(Some("abc"), None));
+    }
+
+    /// Equal text typed over a selection leaves the value as it was, so only then may an unchanged
+    /// value count as delivered.
+    #[test]
+    fn typing_keeps_the_value_around_the_selection() {
+        for (value, selection, text, kept) in [
+            ("say hello", (9, 0), "hello", Some("say hello")),
+            ("say hello", (0, 3), "hello", Some(" hello")),
+            ("say hello", (0, 9), "hello", Some("")),
+            ("say hello", (4, 5), "hello", None),
+            ("hello", (0, 5), "hello", None),
+            ("\u{1F600}hello", (0, 2), "hello", Some("hello")),
+            ("hello", (9, 0), "hello", None),
+        ] {
+            assert_eq!(
+                kept_value(value, selection, text).as_deref(),
+                kept,
+                "{text:?} over {selection:?} of {value:?}"
+            );
+        }
     }
 
     #[test]

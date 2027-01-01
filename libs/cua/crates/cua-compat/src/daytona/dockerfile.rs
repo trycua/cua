@@ -338,49 +338,11 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Replaces `$NAME`, `${NAME}`, `${NAME:-default}` and `${NAME-default}`
-/// from `vars` (unknown names become empty, as Docker does).
+/// Replaces `$NAME`, `${NAME}` and the `:-`, `-`, `:+` and `+` forms from
+/// `vars` (unknown names become empty, as Docker does), by the rules of Cua's
+/// own image builds.
 pub fn substitute(s: &str, vars: &BTreeMap<String, String>) -> String {
-    let b: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == '\\' && i + 1 < b.len() && b[i + 1] == '$' {
-            out.push('$');
-            i += 2;
-        } else if b[i] == '$' && i + 1 < b.len() && b[i + 1] == '{' {
-            if let Some(end) = b[i + 2..].iter().position(|c| *c == '}') {
-                let inner: String = b[i + 2..i + 2 + end].iter().collect();
-                let (name, dflt) = match inner.split_once(":-").or_else(|| inner.split_once('-')) {
-                    Some((n, d)) => (n.to_string(), Some(d.to_string())),
-                    None => (inner.clone(), None),
-                };
-                match vars.get(&name).filter(|v| !v.is_empty()) {
-                    Some(v) => out.push_str(v),
-                    None => out.push_str(&dflt.unwrap_or_default()),
-                }
-                i += end + 3;
-            } else {
-                out.push('$');
-                i += 1;
-            }
-        } else if b[i] == '$'
-            && i + 1 < b.len()
-            && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == '_')
-        {
-            let mut j = i + 1;
-            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == '_') {
-                j += 1;
-            }
-            let name: String = b[i + 1..j].iter().collect();
-            out.push_str(vars.get(&name).map_or("", String::as_str));
-            i = j;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    out
+    cua_image::dockerfile::expand(s, vars)
 }
 
 /// What building the Dockerfile means for Cua.
@@ -674,6 +636,39 @@ mod tests {
             substitute("$A-${A}-${B:-x}-${A:-y}-\\$A-$B", &v),
             "1-1-x-1-$A-"
         );
+    }
+
+    /// `:+` and `+` give the word when the name is set, `-` gives its default
+    /// only when it is not: a name set to nothing is set.
+    #[test]
+    fn substitution_tells_an_empty_name_from_an_unset_one() {
+        let v: BTreeMap<String, String> = [("A", "1"), ("EMPTY", "")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        for (word, value) in [
+            ("${A:+x}", "x"),
+            ("${A+x}", "x"),
+            ("${A-x}", "1"),
+            ("${EMPTY:+x}", ""),
+            ("${EMPTY+x}", "x"),
+            ("${EMPTY:-x}", "x"),
+            ("${EMPTY-x}", ""),
+            ("${UNSET:+x}", ""),
+            ("${UNSET+x}", ""),
+            ("${UNSET-x}", "x"),
+            ("${UNSET-a:-b}", "a:-b"),
+        ] {
+            assert_eq!(substitute(word, &v), value, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_word_in_a_substitution_may_name_another() {
+        let p = planned(
+            "ARG V=3.12\nFROM ${IMAGE:-python:${V}}\nENV LIB=/opt/lib\nENV LIB=/new${LIB:+:$LIB}\n",
+        );
+        assert_eq!(p.from, "python:3.12");
+        assert_eq!(p.env["LIB"], "/new:/opt/lib");
     }
 
     proptest! {

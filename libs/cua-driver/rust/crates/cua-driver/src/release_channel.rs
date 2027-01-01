@@ -124,13 +124,12 @@ fn set_at(path: &std::path::Path, channel: ReleaseChannel) -> Result<(), String>
     Ok(())
 }
 
+/// The file the installers keep the preference in.
 pub fn state_path() -> Result<PathBuf, String> {
-    if let Some(home) = crate::env_vars::var_os("CUA_DRIVER_RS_HOME") {
-        return Ok(PathBuf::from(home).join(FILE_NAME));
-    }
-    let home = crate::bundle::app_paths()
-        .home
-        .ok_or_else(|| "neither HOME nor USERPROFILE is set".to_owned())?;
+    let home = crate::bundle::app_paths().package_home.ok_or_else(|| {
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        format!("neither CUA_DRIVER_RS_HOME nor {variable} is set")
+    })?;
     Ok(home.join(FILE_NAME))
 }
 

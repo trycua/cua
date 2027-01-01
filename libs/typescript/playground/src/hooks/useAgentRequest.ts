@@ -15,6 +15,7 @@ import {
 import { findChatComputer } from '../utils/computers';
 import { requireSecureAgentUrl } from '../utils/endpointUrl';
 import { getErrorMessage } from '../utils/errors';
+import { randomUuid } from '../utils/uuid';
 
 type Messages = (UserMessage | AgentMessage)[];
 
@@ -225,7 +226,7 @@ export function useAgentRequest() {
         unresolved.computerId === computer.id
           ? unresolved
           : {
-              idempotencyKey: crypto.randomUUID(),
+              idempotencyKey: randomUuid(),
               messages,
               modelId: model.id,
               computerId: computer.id,

@@ -16,6 +16,7 @@ import type { PlaygroundAdapters } from '../adapters/types';
 import type { Chat } from '../types';
 import { cn } from '../utils/cn';
 import { getErrorMessage } from '../utils/errors';
+import { randomUuid } from '../utils/uuid';
 
 // =============================================================================
 // Props
@@ -119,7 +120,7 @@ function PlaygroundContentInternal({
         : undefined);
 
     const newChat: Chat = {
-      id: crypto.randomUUID(),
+      id: randomUuid(),
       name: message.slice(0, 50) || 'New Chat',
       messages: [{ type: 'message', role: 'user', content: message }],
       model,

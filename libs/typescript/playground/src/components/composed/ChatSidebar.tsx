@@ -28,6 +28,7 @@ import {
 import { useLoadChatMessages } from '../../hooks/useLoadChatMessages';
 import type { Chat, Computer } from '../../types';
 import { cn } from '../../utils/cn';
+import { randomUuid } from '../../utils/uuid';
 
 interface ChatSidebarProps {
   /** Custom class name */
@@ -94,7 +95,7 @@ export function ChatSidebar({
 
       // Create local chat object
       const newChat: Chat = {
-        id: crypto.randomUUID(), // Temporary ID, adapter may replace it
+        id: randomUuid(), // Temporary ID, adapter may replace it
         name: 'New Chat',
         messages: [],
         computer: computerAsChat,

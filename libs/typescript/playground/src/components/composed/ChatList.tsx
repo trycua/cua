@@ -28,6 +28,7 @@ import {
 import { useLoadChatMessages } from '../../hooks/useLoadChatMessages';
 import type { Chat, Computer } from '../../types';
 import { cn } from '../../utils/cn';
+import { randomUuid } from '../../utils/uuid';
 
 interface ChatListProps {
   className?: string;
@@ -95,7 +96,7 @@ export function ChatList({
 
       // Create local chat object
       const newChat: Chat = {
-        id: crypto.randomUUID(), // Temporary ID, adapter may replace it
+        id: randomUuid(), // Temporary ID, adapter may replace it
         name: 'New Chat',
         messages: [],
         computer,

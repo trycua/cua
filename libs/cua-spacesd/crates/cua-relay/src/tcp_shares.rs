@@ -65,14 +65,15 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::{error, Caller};
+use crate::client_socket::ClientSocket;
 use crate::devices::AuditEvent;
 use crate::erasure::Holds;
 use crate::persist::Durable;
-use crate::server::{Registrant, Relay};
+use crate::server::{ClientConnection, Registrant, Relay};
 use crate::viewer::Recent;
 
 /// How often the reconcile sweep runs.
@@ -85,12 +86,6 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 pub const REFUSED_TARGET_PORTS: &[u16] = &[
     22, 23, 2375, 2376, 3306, 3389, 5432, 5900, 5901, 6379, 6443, 10250, 25575, 27017,
 ];
-
-/// A connection that carries nothing is probed after this long, then every
-/// [`KEEPALIVE_INTERVAL`]: a client that vanished without closing (its network
-/// is gone) must not hold one of the share's connections until the share ends.
-const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Once one side of a connection closed it, the other one has this long to
 /// finish.
@@ -883,10 +878,6 @@ fn spawn_listener(
             let Some(guard) = ConnGuard::take(&conns2, tcp2.config.max_conns_per_share) else {
                 continue;
             };
-            let _ = stream.set_nodelay(true);
-            if let Err(e) = keep_alive(&stream) {
-                tracing::debug!(port, error = %e, "tcp shares: no keep-alive on a connection");
-            }
             let (relay, tcp, bytes, cut) =
                 (relay2.clone(), tcp2.clone(), bytes2.clone(), cut2.clone());
             tokio::spawn(async move {
@@ -1069,15 +1060,6 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Has the system probe an idle connection and end it when the client is gone.
-fn keep_alive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
-    socket2::SockRef::from(stream).set_tcp_keepalive(
-        &socket2::TcpKeepalive::new()
-            .with_time(KEEPALIVE_IDLE)
-            .with_interval(KEEPALIVE_INTERVAL),
-    )
-}
-
 /// What the connection rate counts a client as: an IPv4 address (also when
 /// written as IPv4-mapped IPv6), or the /64 of an IPv6 one, all of which a
 /// single host can use.
@@ -1160,14 +1142,22 @@ async fn serve_connection(
             _ => return,
         }
     }
-    let ws = match open_machine_socket(&relay, &a, client).await {
+    // Ends the relay's side of it with this function: the copy to the computer
+    // would wait for one that does not read, and never see its client go.
+    let connection = tokio_util::sync::CancellationToken::new();
+    let _ends = connection.clone().drop_guard();
+    let ws = match open_machine_socket(&relay, &a, client, ClientConnection(connection)).await {
         Ok(ws) => ws,
         Err(e) => {
             tracing::debug!(port, error = %e, "tcp shares: could not reach the share");
             return;
         }
     };
-    splice(stream, ws, bytes, cut, first, a.max_bytes, CLOSE_LINGER).await;
+    let (io, gone) = ClientSocket::watch(stream, relay.config.client_keepalive);
+    tokio::select! {
+        () = splice(io, ws, bytes, cut, first, a.max_bytes, CLOSE_LINGER) => {}
+        () = gone.cancelled() => {}
+    }
 }
 
 /// Whether `ip` is in `cidr` (`a.b.c.d/n`, IPv6 too).
@@ -1272,13 +1262,15 @@ async fn open_machine_socket(
     relay: &Relay,
     a: &Allocation,
     client: SocketAddr,
+    connection: ClientConnection,
 ) -> Result<MachineSocket, String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
     let (ours, theirs) = tokio::io::duplex(256 * 1024);
     let router = relay
         .router()
-        .layer(axum::Extension(axum::extract::ConnectInfo(client)));
+        .layer(axum::Extension(axum::extract::ConnectInfo(client)))
+        .layer(axum::Extension(connection));
     tokio::spawn(async move {
         let service = hyper_util::service::TowerToHyperService::new(router);
         let _ = hyper::server::conn::http1::Builder::new()
@@ -1326,7 +1318,7 @@ async fn open_machine_socket(
 /// finish. Cancels `cut` when the share reaches its data cap; the caller ends
 /// every connection on it.
 async fn splice(
-    stream: tokio::net::TcpStream,
+    stream: impl AsyncRead + AsyncWrite,
     ws: MachineSocket,
     bytes: Arc<ByteBucket>,
     cut: &tokio_util::sync::CancellationToken,
@@ -1334,7 +1326,7 @@ async fn splice(
     max_bytes: u64,
     linger: Duration,
 ) {
-    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let (mut tcp_read, mut tcp_write) = tokio::io::split(stream);
     let (mut ws_write, mut ws_read) = ws.split();
     let up_bytes = bytes.clone();
     let from_client = &mut tcp_read;
@@ -2395,21 +2387,6 @@ mod tests {
         });
         assert!(carried <= CAP && carried > CAP - 7, "{carried}");
         assert_eq!(b.moved(), CAP, "the share counts as full");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_idle_connection_is_probed_for_a_client_that_is_gone() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (_client, accepted) =
-            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
-        let stream = accepted.unwrap().0;
-        keep_alive(&stream).unwrap();
-        let socket = socket2::SockRef::from(&stream);
-        assert!(socket.keepalive().unwrap());
-        assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);
-        assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
     }
 
     /// The sweep and an owner's close act on what they looked up. By then the

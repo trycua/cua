@@ -191,7 +191,7 @@ async function startNativeHost(showRoute: (route: string) => void, globalShortcu
   app.on("will-quit", () => {
     pip.closeAll();
     viewers.closeAll();
-    // Closing the last window quits on Windows and Linux: send the usage
+    // Closing the last window quits on Linux, Quit everywhere: send the usage
     // events still queued (at most 1 s; the rest go with the next launch).
     try {
       native.telemetryFlush(1000);
@@ -497,8 +497,10 @@ if (!app.requestSingleInstanceLock()) {
     afterStart.started();
   });
 
+  // On Windows the app stays in the tray, as when the main window is closed: after a quiet launch at
+  // login there is no hidden main window, and a Space's viewer may be the only window there was.
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    if (process.platform !== "darwin" && !closesToTray()) app.quit();
   });
 }
 

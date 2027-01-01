@@ -464,6 +464,11 @@ pub(super) struct Packed {
     /// What `--chmod` applies to: the entries. A parent the extraction
     /// creates is no copy of anything and stays traversable.
     pub moded: Vec<u8>,
+    /// The entries with `setuid` or `setgid` bits and their original mode, as
+    /// `<octal>\0<path>\0` pairs: Linux `chown` strips those bits from a
+    /// regular file, so `COPY --chown` has to set them back after the chown
+    /// and before any `--chmod` (which is the user's last word).
+    pub setid: Vec<u8>,
 }
 
 /// Packs `entries`. `Archive` entries are not included (they travel as their
@@ -472,11 +477,24 @@ pub(super) fn pack(entries: &[CopyEntry]) -> Result<Packed> {
     let mut tar = tar::Builder::new(Vec::new());
     tar.mode(tar::HeaderMode::Deterministic);
     let mut moded = Vec::new();
+    let mut setid = Vec::new();
     let mut parents = BTreeSet::new();
     for e in entries {
         let name = e.dest.trim_start_matches('/');
         if name.is_empty() {
             continue;
+        }
+        // Only regular files need the restore. On Linux, root `chown`
+        // clears `S_ISUID`/`S_ISGID` on regular files; a directory's
+        // setgid is left alone. And (unlike `owned` and `moded`) `setid`
+        // runs without the existing-directories filter, so a chmod on a
+        // directory entry could rewrite a directory the image already
+        // has.
+        if matches!(e.kind, EntryKind::File { .. }) && e.mode & 0o6000 != 0 {
+            setid.extend_from_slice(format!("{:o}", e.mode & 0o7777).as_bytes());
+            setid.push(0);
+            setid.extend_from_slice(e.dest.as_bytes());
+            setid.push(0);
         }
         match &e.kind {
             EntryKind::Dir => {
@@ -546,6 +564,7 @@ pub(super) fn pack(entries: &[CopyEntry]) -> Result<Packed> {
         tar: tar.into_inner()?,
         owned,
         moded,
+        setid,
     })
 }
 
@@ -827,6 +846,52 @@ mod tests {
         std::os::unix::fs::symlink("app", d.path().join("in")).unwrap();
         let e = plan_copy(Some(d.path()), &["in/main.py".into()], "/w/", false).unwrap();
         assert_eq!(dests(&e), ["/w/main.py"]);
+    }
+
+    /// `setid` restoration is a regular-file thing. A directory with
+    /// `setgid` such as `0o2755` (common on shared or macOS contexts) must
+    /// not be in the list: Linux `chown` leaves a directory's setgid alone,
+    /// and the list runs without the existing-directories filter, so a
+    /// chmod on a directory that lands on one the image has (`/opt`) would
+    /// rewrite its mode.
+    #[cfg(unix)]
+    #[test]
+    fn setid_covers_regular_files_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("tool"), "").unwrap();
+        std::fs::set_permissions(
+            d.path().join("tool"),
+            std::fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        std::fs::create_dir(d.path().join("shared")).unwrap();
+        std::fs::set_permissions(
+            d.path().join("shared"),
+            std::fs::Permissions::from_mode(0o2755),
+        )
+        .unwrap();
+        std::fs::write(d.path().join("shared/inside"), "").unwrap();
+        let e = plan_copy(Some(d.path()), &[".".into()], "/opt", false).unwrap();
+        let packed = pack(&e).unwrap();
+        let list: Vec<String> = String::from_utf8(packed.setid)
+            .unwrap()
+            .split_terminator('\0')
+            .map(String::from)
+            .collect();
+        assert!(
+            list.windows(2)
+                .any(|w| w[0] == "4755" && w[1] == "/opt/tool"),
+            "expected the setuid file in setid: {list:?}"
+        );
+        assert!(
+            !list.iter().any(|s| s == "/opt/shared"),
+            "setgid directory must not be in setid (would clobber an image dir): {list:?}"
+        );
+        assert!(
+            !list.iter().any(|s| s == "/opt"),
+            "parent directory never appears in setid: {list:?}"
+        );
     }
 
     #[cfg(unix)]

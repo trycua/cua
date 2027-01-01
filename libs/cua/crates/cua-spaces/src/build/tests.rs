@@ -962,6 +962,163 @@ async fn add_gives_what_it_unpacks_the_owner() {
     assert_eq!(run.mode("image/opt/new/a\nfile"), 0o640);
 }
 
+/// `ADD x.tar /opt` without `--chown`: unpacking the archive must not replace
+/// a rootfs directory symlink like `/opt/bin -> usr/bin` with a real
+/// directory, and must not clobber the existing owner or mode of `/opt`. The
+/// `--chown` path already avoids this through a re-tar with numeric owner;
+/// the no-owner path has to pass the same tar flags.
+#[tokio::test]
+async fn add_without_chown_keeps_rootfs_directory_symlinks_and_owner() {
+    let ctx = tempfile::tempdir().unwrap();
+    std::fs::write(ctx.path().join("x.tar"), b"fake").unwrap();
+    let fake = Fake::new();
+    build(
+        &fake,
+        &recipe(vec![BuildStep::Copy {
+            sources: vec!["x.tar".into()],
+            dest: "/opt".into(),
+            owner: None,
+            mode: None,
+            unpack: true,
+        }]),
+        Some(ctx.path()),
+        &opts(None),
+    )
+    .await
+    .unwrap();
+    let line = fake
+        .lines()
+        .into_iter()
+        .find(|l| l.contains("tar -") && l.contains("/opt"))
+        .unwrap_or_else(|| panic!("no tar extract line: {:?}", fake.lines()));
+    assert!(
+        line.contains("--keep-directory-symlink"),
+        "no --keep-directory-symlink (rootfs symlink like /opt/bin -> usr/bin would be replaced): {line}"
+    );
+    assert!(
+        line.contains("--no-overwrite-dir"),
+        "no --no-overwrite-dir (the existing /opt directory's owner and mode would be overwritten): {line}"
+    );
+}
+
+/// `COPY --chown=app` of a file with `setuid`/`setgid` bits (no `--chmod`):
+/// on Linux, `chown` strips those bits from regular files, so the extraction
+/// script has to restore them after the `chown` runs. Without `--chown`, or
+/// when `--chmod` is given, nothing is restored (the user's `--chmod` wins).
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_chown_restores_setuid_and_setgid_bits_after_chown() {
+    use std::os::unix::fs::PermissionsExt;
+    let ctx = tempfile::tempdir().unwrap();
+    let write = |name: &str, mode: u32| {
+        let p = ctx.path().join(name);
+        std::fs::write(&p, "").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write("suid", 0o4755);
+    write("sgid", 0o2755);
+    write("plain", 0o644);
+    let copy = |owner: Option<&str>, mode: Option<&str>| BuildStep::Copy {
+        sources: vec!["suid".into(), "sgid".into(), "plain".into()],
+        dest: "/usr/local/bin/".into(),
+        owner: owner.map(str::to_string),
+        mode: mode.map(str::to_string),
+        unpack: false,
+    };
+    let line_of = |fake: &Fake| -> String {
+        fake.lines()
+            .into_iter()
+            .find(|l| l.contains("tar -xpf"))
+            .unwrap_or_else(|| panic!("no tar extract: {:?}", fake.lines()))
+    };
+    // With `--chown`, the setid files' original modes are restored after chown.
+    let fake = Fake::new();
+    build(
+        &fake,
+        &recipe(vec![copy(Some("app"), None)]),
+        Some(ctx.path()),
+        &opts(None),
+    )
+    .await
+    .unwrap();
+    let line = line_of(&fake);
+    let setid = fake
+        .st
+        .lock()
+        .unwrap()
+        .files
+        .iter()
+        .find(|(p, _)| p.ends_with(".setid"))
+        .map(|(p, d)| (p.clone(), d.clone()))
+        .unwrap_or_else(|| panic!("no setid restore list was uploaded: {line}"));
+    let list = String::from_utf8(setid.1).unwrap();
+    let got: std::collections::BTreeSet<&str> = list.split_terminator('\0').collect();
+    assert!(
+        got.contains("4755") && got.contains("/usr/local/bin/suid"),
+        "no 4755 restore for /usr/local/bin/suid: {list:?}"
+    );
+    assert!(
+        got.contains("2755") && got.contains("/usr/local/bin/sgid"),
+        "no 2755 restore for /usr/local/bin/sgid: {list:?}"
+    );
+    assert!(
+        !got.contains("/usr/local/bin/plain"),
+        "plain file (no setid bits) listed: {list:?}"
+    );
+    let setid_name = std::path::Path::new(&setid.0)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let chown = line
+        .find("chown -h")
+        .unwrap_or_else(|| panic!("no chown: {line}"));
+    let restore = line
+        .find(setid_name)
+        .unwrap_or_else(|| panic!("no setid restore: {line}"));
+    assert!(chown < restore, "restore runs before chown: {line}");
+    // Without `--chown`, nothing's at risk and no restore list is uploaded.
+    let fake = Fake::new();
+    build(
+        &fake,
+        &recipe(vec![copy(None, None)]),
+        Some(ctx.path()),
+        &opts(None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !fake
+            .st
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .any(|p| p.ends_with(".setid")),
+        "setid restore list uploaded without --chown"
+    );
+    // With `--chmod` the user's mode is the last word; no restore either.
+    let fake = Fake::new();
+    build(
+        &fake,
+        &recipe(vec![copy(Some("app"), Some("755"))]),
+        Some(ctx.path()),
+        &opts(None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !fake
+            .st
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .any(|p| p.ends_with(".setid")),
+        "setid restore list uploaded with --chmod"
+    );
+}
+
 #[tokio::test]
 async fn a_changed_context_file_rebuilds_only_the_copy_and_after() {
     let ctx = tempfile::tempdir().unwrap();

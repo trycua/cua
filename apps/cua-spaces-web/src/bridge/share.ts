@@ -17,6 +17,7 @@ import { checklistDone } from "./checklist";
 import type { CoreClient } from "./core";
 import type { ShareEntry, ShareGate, ShareInput, ShareSheetAction, ShareSheetState, ShareSheetView } from "./contracts/share";
 import type { Space } from "./contracts/spaces";
+import { stripInternalPrefixes } from "./friendly-errors";
 import type { BridgeStore } from "./store";
 import { telemetryShare, type TelemetrySignal } from "./telemetry";
 
@@ -29,9 +30,15 @@ export const shareView = (core: CoreClient, input: ShareInput, state: ShareSheet
  * (as the SwiftUI app decides it). */
 export const shareable = (space: Pick<Space, "id" | "sdk">): boolean => space.id.startsWith("relay:") || Boolean(space.sdk?.features.includes("relay_attach"));
 
+/** Whether `input.shares` is who has access: an empty list says "only you" only once it was `read`. */
+export type SharePeople =
+  /** Signed out: never asked for. */
+  { status: "unread" } | { status: "loading" } | { status: "read" } | { status: "failed"; error: string };
+
 export interface ShareSession {
   input: ShareInput;
   state: ShareSheetState;
+  people: SharePeople;
   view: ShareSheetView;
   /** Closed because the account is in no team (null: open, or not known). */
   gate: ShareGate | null;
@@ -40,7 +47,7 @@ export interface ShareSession {
 const words = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export class ShareStore {
-  private session: { input: ShareInput; state: ShareSheetState } | null = null;
+  private session: { input: ShareInput; state: ShareSheetState; people: SharePeople } | null = null;
   /** In a team that can share; null until the host says. */
   private hasTeam: boolean | null = null;
   private view: ShareSession | null = null;
@@ -74,24 +81,37 @@ export class ShareStore {
   private setShares(spaceId: string, shares: ShareEntry[]): void {
     if (this.session?.input.spaceId !== spaceId) return;
     this.changes++;
-    this.session = { ...this.session, input: { ...this.session.input, shares } };
+    this.session = { ...this.session, input: { ...this.session.input, shares }, people: { status: "read" } };
   }
 
   /** Opens the sheet and reads who the Space is shared with. */
   open(space: Pick<Space, "id" | "name" | "sdk">, signedIn: boolean): void {
     if (this.core.status !== "ready") throw new Error("Sharing needs the app core, which isn't loaded");
     const input: ShareInput = { spaceId: space.id, spaceName: space.name, shares: [], signedIn, shareable: shareable(space) };
-    this.session = { input, state: shareInitial(this.core) };
-    this.publish();
+    this.session = { input, state: shareInitial(this.core), people: { status: "unread" } };
+    this.readShares();
+  }
+
+  /** Reads who the open sheet's Space is shared with (again, after a failed read). */
+  readShares(): void {
+    const s = this.session;
+    if (!s) return;
     const asked = ++this.changes;
+    const { spaceId, signedIn } = s.input;
+    if (signedIn) this.session = { ...s, people: { status: "loading" } };
+    this.publish();
     if (!signedIn) return;
-    void this.adapter.call("sharing.list", { spaceId: space.id }).then(
+    void this.adapter.call("sharing.list", { spaceId }).then(
       (shares) => {
         if (asked !== this.changes) return;
-        this.setShares(space.id, shares);
+        this.setShares(spaceId, shares);
         this.publish();
       },
-      () => {},
+      (e: unknown) => {
+        if (asked !== this.changes || !this.session) return;
+        this.session = { ...this.session, people: { status: "failed", error: stripInternalPrefixes(words(e)) } };
+        this.publish();
+      },
     );
   }
 
@@ -150,7 +170,7 @@ export class ShareStore {
 
   /** Draws this input and state, as if the host and the user had produced them. */
   show(input: ShareInput, state: ShareSheetState): void {
-    this.session = { input, state };
+    this.session = { input, state, people: { status: "read" } };
     this.publish();
   }
 }

@@ -285,18 +285,18 @@ class QMPTransport(Transport):
         )
 
     async def _mouse_click(self, x: int, y: int, button: str = "left", **_: Any) -> None:
-        """Move to (x,y) then press+release a mouse button."""
-        btn = _qmp_btn(button)
-        await self._execute(
-            "input-send-event",
-            {
-                "events": [
-                    *await self._position(x, y),
-                    {"type": "btn", "data": {"down": True, "button": btn}},
-                    {"type": "btn", "data": {"down": False, "button": btn}},
-                ]
-            },
-        )
+        """Move to (x,y) then press+release a mouse button.
+
+        Two commands: the mouse reports its buttons to the guest once per command,
+        so a press that is released in the same one never happened for the guest.
+        """
+        try:
+            await self._mouse_down(x, y, button)
+            await self._mouse_up(x, y, button)
+        except (asyncio.CancelledError, TimeoutError):
+            # QEMU may have the press already, or run it later.
+            await self._release_button(x, y, button)
+            raise
 
     async def _mouse_double_click(self, x: int, y: int, **_: Any) -> None:
         await self._mouse_click(x, y, "left")
@@ -393,11 +393,11 @@ class QMPTransport(Transport):
         await self._mouse_up(ex, ey, button)
 
     async def _release_button(self, x: int, y: int, button: str) -> None:
-        """Release the button of a drag that failed."""
+        """Release the button of a click or drag that failed."""
         try:
             await self._mouse_up(x, y, button)
         except Exception:
-            logger.debug("QMP: best-effort mouse_up during drag cleanup failed", exc_info=True)
+            logger.debug("QMP: best-effort mouse_up during cleanup failed", exc_info=True)
 
     # ── Keyboard actions ──────────────────────────────────────────────────
 

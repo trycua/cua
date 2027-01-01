@@ -79,8 +79,11 @@ def novnc_page_url(base: str) -> str:
         return base
     query = parse_qsl(parts.query, keep_blank_values=True)
     params = list(query) + [("autoconnect", "1"), ("resize", "scale")]
-    if prefix:
-        ws_path = f"{prefix.lstrip('/')}/websockify"
+    # noVNC's default websocket path is "websockify" (relative to vnc.html), so
+    # it inherits neither a gateway prefix nor a signed-URL query token from the
+    # page. Pin it down whenever either is present.
+    if prefix or parts.query:
+        ws_path = f"{prefix.lstrip('/')}/websockify" if prefix else "websockify"
         if parts.query:
             ws_path += f"?{parts.query}"
         params.append(("path", ws_path))

@@ -46,7 +46,7 @@ pub(super) fn declares_desktop(desktop: &str) -> bool {
         .is_ok_and(|desktops| crate::desktop::lists_desktop(&desktops, desktop))
 }
 
-pub(super) fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+pub(crate) fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     if timeout.is_zero() {
         return Err(std::io::ErrorKind::TimedOut.into());
     }

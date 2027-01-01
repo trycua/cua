@@ -9,7 +9,6 @@ use super::logical_layout::{track_outputs, Outputs};
 use super::primary_seat;
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use std::collections::HashMap;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -319,36 +318,37 @@ pub(crate) enum DisplayLivenessError {
     Stalled(String),
 }
 
-struct LivenessState;
-client_state!(LivenessState);
-
-impl Globals for LivenessState {
-    fn global(&mut self, _: Global<'_, Self>) {}
-}
+struct NoopState;
+wayland_client::delegate_dispatch!(NoopState: [WlCallback: Answered] => Answered);
 
 /// Bound the initial handshake without requiring a particular clipboard protocol.
 pub(crate) fn probe_display_liveness(
     socket: &Path,
     timeout: Duration,
 ) -> Result<(), DisplayLivenessError> {
+    use libc::{EACCES, ECONNREFUSED, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTSOCK};
+    use std::io::ErrorKind::*;
     use DisplayLivenessError::{Stalled, Unavailable};
     let deadline = Instant::now() + timeout;
     let stream =
-        super::compositor_peer::connect_unix(socket, timeout).map_err(|e| match e.kind() {
-            ErrorKind::NotFound | ErrorKind::ConnectionRefused => Unavailable,
+        super::connect_unix(socket, timeout).map_err(|e| match (e.kind(), e.raw_os_error()) {
+            (NotFound | ConnectionRefused | PermissionDenied | InvalidInput | NotADirectory, _)
+            | (
+                _,
+                Some(ENOENT | ECONNREFUSED | EACCES | ENOTDIR | EISDIR | ENOTSOCK | ENAMETOOLONG),
+            ) => Unavailable,
             _ => Stalled(format!("Wayland clipboard probe could not connect: {e}")),
         })?;
     let conn = Connection::from_socket(stream)
         .map_err(|e| Stalled(format!("Wayland clipboard probe failed: {e}")))?;
-    Client::open(conn, LivenessState, Some(deadline))
-        .map(|_| ())
-        .map_err(|e| {
-            if e.is::<RoundTripTimedOut>() {
-                Stalled("Wayland clipboard probe timed out waiting for the compositor".into())
-            } else {
-                Stalled(format!("Wayland clipboard probe failed: {e:#}"))
-            }
-        })
+    let mut queue = conn.new_event_queue();
+    let answered = Answered::default();
+    conn.display().sync(&queue.handle(), answered.clone());
+    match poll_until(&mut queue, &mut NoopState, deadline, |_| answered.is_set()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Stalled("Wayland clipboard probe timed out".into())),
+        Err(e) => Err(Stalled(format!("Wayland clipboard probe failed: {e:#}"))),
+    }
 }
 
 /// Set when the `wl_display.sync` it was sent with is answered.
@@ -616,13 +616,32 @@ mod tests {
     use std::os::unix::net::{UnixListener, UnixStream};
 
     #[test]
-    fn missing_and_refused_displays_allow_clipboard_fallback() {
+    fn unusable_displays_allow_clipboard_fallback() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wayland-0");
-        let probe = || probe_display_liveness(&path, Duration::from_millis(100));
-        assert!(matches!(probe(), Err(DisplayLivenessError::Unavailable)));
-        drop(UnixListener::bind(&path).unwrap());
-        assert!(matches!(probe(), Err(DisplayLivenessError::Unavailable)));
+        let unavailable = |path: &Path| {
+            let probe = probe_display_liveness(path, Duration::from_millis(100));
+            assert!(
+                matches!(probe, Err(DisplayLivenessError::Unavailable)),
+                "{path:?}: {probe:?}"
+            );
+        };
+        unavailable(&path);
+        unavailable(&dir.path().join("w".repeat(120)));
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        unavailable(&file.join("wayland-0"));
+        let listener = UnixListener::bind(&path).unwrap();
+        if crate::proc_fs::effective_uid() != 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            unavailable(&path);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        drop(listener);
+        unavailable(&path);
     }
 
     #[test]

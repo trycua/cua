@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.29.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.21...cua-spacesd-v0.29.0) (2027-01-01)
+
+
+### Features
+
+* **cua-driver:** flatten permissioning into 2-layer daemon and optional UI SDK ([#11928](https://github.com/trycua/cua/issues/11928)) ([0e5ca9c](https://github.com/trycua/cua/commit/0e5ca9c1ffd2bc61f451a33e93d7eb32f0c2553f))
+* **cua-relay:** cap all relayed traffic per month ([#11989](https://github.com/trycua/cua/issues/11989)) ([24fe780](https://github.com/trycua/cua/commit/24fe7809bad7f7a7e1d4556218803d79977852c2))
+
 ## [0.28.21](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.20...cua-spacesd-v0.28.21) (2027-01-01)
 
 

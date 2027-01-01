@@ -90,6 +90,8 @@ impl DockerIgnore {
         let mut b = GitignoreBuilder::new(context);
         let mut any = false;
         let mut again = Vec::new();
+        // A UTF-8 BOM some editors write is not part of the first pattern.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -659,6 +661,23 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         assert!(plan_copy(Some(d.path()), &[".".into()], "/w", false).is_ok());
+    }
+
+    /// Some editors on Windows start a file with a UTF-8 byte order mark. The
+    /// first pattern counts all the same.
+    #[test]
+    fn a_dockerignore_with_a_byte_order_mark_keeps_its_first_pattern() {
+        let d = tree();
+        let file = d.path().join(".dockerignore");
+        std::fs::write(&file, "\u{feff}hello.txt\r\napp/lib\r\n").unwrap();
+        let got = dests(&plan_copy(Some(d.path()), &[".".into()], "/w", false).unwrap());
+        assert!(!got.contains(&"/w/hello.txt".to_string()), "{got:?}");
+        assert!(!got.contains(&"/w/app/lib/util.py".to_string()), "{got:?}");
+        assert!(got.contains(&"/w/app/main.py".to_string()), "{got:?}");
+        // The same for a first line that includes again.
+        std::fs::write(&file, "\u{feff}!app/main.py\n").unwrap();
+        let ignore = DockerIgnore::load(d.path()).unwrap();
+        assert!(ignore.includes_below("app"));
     }
 
     #[test]

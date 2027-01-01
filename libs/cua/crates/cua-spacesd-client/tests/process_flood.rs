@@ -56,6 +56,12 @@ struct Server {
     connects: Arc<AtomicU64>,
     /// Output frames sent on the first connection.
     sent: Arc<AtomicU64>,
+    /// HTTP/2 connection handlers that have ended. Reaches 1 when the
+    /// client's own flood protection fires in [`Mode::Flood`] and closes
+    /// the connection (the only signal that flood really fired: a stalled
+    /// `sent` also races with TCP buffering and with the reader finishing
+    /// first, so waiting on it lets the test exit before any resume).
+    closed: Arc<AtomicU64>,
 }
 
 /// Tiny frames that must sit unread in the client before h2's flood
@@ -181,15 +187,25 @@ async fn start(mode: Mode) -> Server {
     let addr = listener.local_addr().unwrap();
     let connects = Arc::new(AtomicU64::new(0));
     let sent = Arc::new(AtomicU64::new(0));
-    let (c, sc) = (connects.clone(), sent.clone());
+    let closed = Arc::new(AtomicU64::new(0));
+    let (c, sc, cl) = (connects.clone(), sent.clone(), closed.clone());
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
-            let (connects, sent, closer) =
-                (c.clone(), sc.clone(), Arc::new(tokio::sync::Notify::new()));
+            let (connects, sent, closed, closer) = (
+                c.clone(),
+                sc.clone(),
+                cl.clone(),
+                Arc::new(tokio::sync::Notify::new()),
+            );
             tokio::spawn(async move {
+                // Exactly one increment per connection task, whichever branch
+                // ends it: the task has run (handshake, accept, or closer),
+                // and the count is what the slow reader waits on to learn
+                // that the client closed the connection (flood protection).
+                let _end = EndGuard(closed);
                 let Ok(mut conn) = h2::server::handshake(tcp).await else {
                     return;
                 };
@@ -218,6 +234,15 @@ async fn start(mode: Mode) -> Server {
         addr,
         connects,
         sent,
+        closed,
+    }
+}
+
+struct EndGuard(Arc<AtomicU64>);
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -247,9 +272,39 @@ async fn drain(mode: Mode, slow_first: bool) {
         .attach(ProcessRef::Tag("flood".into()), Replay::All)
         .await
         .expect("attach");
+    if slow_first {
+        assert!(
+            flood_frames() < LINES,
+            "the test must send more lines than the budget"
+        );
+        // Stop the reader from doing anything: `next_event` is never
+        // called, so no frame leaves the client's stream buffer and no
+        // flow-control capacity is released back to the server. h2's own
+        // receive task keeps parsing the server's tiny DATA frames and
+        // [`counts::record_data_frame`] drains the connection's data-frame
+        // budget; once the budget goes negative h2 sends GOAWAY
+        // ENHANCE_YOUR_CALM and ends the connection, and this server's
+        // connection handler task exits (the `closed` counter ticks up).
+        // Waiting on that exit is the only deterministic flood signal:
+        // waiting on `sent` stalling races with TCP send buffering, with
+        // the reader's parallel read-ahead releasing capacity (the test's
+        // two-worker runtime lets hyper's auto-release unblock the server
+        // during the first `next_event`, so the server can finish all
+        // LINES before a post-first-event slow phase starts), and with the
+        // server finishing normally.
+        let start = tokio::time::Instant::now();
+        while server.closed.load(Ordering::SeqCst) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "flood protection did not fire after {:?} ({} frames sent)",
+                start.elapsed(),
+                server.sent.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     let mut got = Vec::new();
     let mut exit = None;
-    let mut slowed = false;
     while let Some(ev) = tokio::time::timeout(Duration::from_secs(60), handle.next_event())
         .await
         .expect("stream stalled")
@@ -261,29 +316,6 @@ async fn drain(mode: Mode, slow_first: bool) {
                     assert_eq!(offset, got.len() as u64, "no gap, no duplicate");
                 }
                 got.extend_from_slice(&data);
-                if slow_first && !slowed {
-                    // A reader that stops polling while the server writes,
-                    // until the server can send no more: either h2's flood
-                    // protection closed the connection (the expected case,
-                    // after flood_frames() unread frames) or flow control
-                    // stopped it (no flood: the assertion below fails).
-                    // Deterministic, not a race against a fixed sleep.
-                    slowed = true;
-                    assert!(
-                        flood_frames() < LINES,
-                        "the test must send more lines than the budget"
-                    );
-                    let (mut last, mut still) = (u64::MAX, 0);
-                    for _ in 0..1200 {
-                        let now = server.sent.load(Ordering::SeqCst);
-                        still = if now == last { still + 1 } else { 0 };
-                        if still >= 20 {
-                            break;
-                        }
-                        last = now;
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
             }
             ProcessEvent::Exit(s) => exit = Some(s),
             other => panic!("unexpected {other:?}"),
@@ -310,8 +342,10 @@ async fn drain(mode: Mode, slow_first: bool) {
     );
 }
 
-/// The client's own h2 flood protection fires: the reader stops polling for
-/// 1.5 s while the server sends one tiny frame per line.
+/// The client's own h2 flood protection fires: the reader stops polling
+/// while the server sends one tiny frame per line, so the client's h2
+/// receive task exhausts the data-frame budget and closes the connection
+/// with GOAWAY ENHANCE_YOUR_CALM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_flood_of_tiny_frames_is_resumed_without_loss() {
     drain(Mode::Flood, true).await;

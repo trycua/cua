@@ -70,6 +70,42 @@ fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
     );
 }
 
+/// Sending `null` for an argument must not get past a rule that denies calls
+/// without it: the tool would run exactly as if it had been left out.
+#[test]
+fn a_null_argument_does_not_escape_a_rule_for_calls_without_it() {
+    let directory = tempfile::tempdir().expect("temporary policy directory");
+    let policy_path = directory.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "allow: [list_windows]\ndeny:\n  rules:\n    - tool: list_windows\n      constraints:\n        pid: {optional: true, allowed: []}\n",
+    )
+    .expect("write permission policy");
+    let policy = policy_path.display().to_string();
+    let Some(mut driver) = RawDriver::spawn_with_env(&[("CUA_DRIVER_POLICY_FILE", &policy)]) else {
+        return;
+    };
+    driver.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    driver.recv();
+
+    for (id, arguments) in [(2, json!({})), (3, json!({"pid": null}))] {
+        driver.send(&json!({
+            "jsonrpc":"2.0",
+            "id":id,
+            "method":"tools/call",
+            "params":{"name":"list_windows","arguments":arguments}
+        }));
+        let response = driver.recv();
+        assert!(
+            response["result"]["isError"] == true
+                && response["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Permission denied")),
+            "{arguments}: {response}"
+        );
+    }
+}
+
 #[test]
 fn damaged_exclusion_document_stops_pixels_and_input_on_an_open_mcp_connection() {
     let dir = tempfile::tempdir().unwrap();

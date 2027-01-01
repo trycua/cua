@@ -9,7 +9,7 @@
 
 use super::{call, program::Action, program::Control, structured, Driver, View};
 use anyhow::Result;
-use cua_driver_core::desktop_state::desktop;
+use cua_driver_core::{desktop_state::desktop, typed_text::normalize_newlines};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -125,8 +125,8 @@ fn find(action: &Action, data: &Value) -> Result<Option<String>, Miss> {
     let mut rows = rows.map(fold).filter(|row| row.starts_with("- "));
     let asked = match (action, action.control()) {
         (Action::Expect(text), _) => {
-            let wanted = fold(text);
-            return if rows.any(|row| row.contains(&wanted)) {
+            let wanted = fold(&normalize_newlines(text));
+            return if rows.any(|row| row.contains(&wanted)) || in_multiline_text(data, &wanted) {
                 Ok(None)
             } else {
                 Err(Miss::Absent(format!(
@@ -193,6 +193,20 @@ fn fold(text: &str) -> String {
 fn starts_word(text: &str, needle: &str) -> bool {
     text.match_indices(needle)
         .any(|(at, _)| !text[..at].ends_with(char::is_alphanumeric))
+}
+
+/// Whether an element's multi-line text contains `wanted`. Only the first line
+/// of such a text is on its `- ` row, and the lines after it look like the
+/// notes below the tree, so the structured rows are searched instead.
+fn in_multiline_text(data: &Value, wanted: &str) -> bool {
+    ["elements", "observations"]
+        .into_iter()
+        .filter_map(|rows| data[rows].as_array())
+        .flatten()
+        .flat_map(|row| ["label", "value", "title", "description"].map(|key| row[key].as_str()))
+        .flatten()
+        .filter(|text| text.contains(['\n', '\r']))
+        .any(|text| fold(&normalize_newlines(text)).contains(wanted))
 }
 
 fn has_area(element: &Value) -> bool {
@@ -316,6 +330,60 @@ mod tests {
             Err(Miss::Absent(_))
         ));
         assert_eq!(find(&action(json!({"key":"tab"})), &data), Ok(None));
+    }
+
+    /// The reply comes from the driver's own renderer, so the rows are split
+    /// into lines as in a real read.
+    #[test]
+    fn expected_text_is_found_on_any_line_of_a_multi_line_element() {
+        use cua_driver_contract::Platform;
+        use cua_driver_core::accessibility::{Node, Projection, TreeText};
+
+        let note = Node {
+            index: Some(0),
+            role: "text area",
+            label: Some("Notes"),
+            name: Some("Notes"),
+            value: Some("Buy milk\r\n\r\nCall Ada\rDone"),
+            ..Node::default()
+        };
+        let toggle = Node {
+            index: Some(1),
+            role: "check box",
+            label: Some("Wrap"),
+            name: Some("Wrap"),
+            value_description: Some("enabled"),
+            ..Node::default()
+        };
+        let caption = Node {
+            role: "label",
+            label: Some("Saved\nJust now"),
+            name: Some("Saved\nJust now"),
+            ..Node::default()
+        };
+        for platform in [Platform::Macos, Platform::Windows, Platform::Linux] {
+            let nodes = [note.clone(), toggle.clone(), caption.clone()];
+            let rows = nodes.each_ref().map(|node| (0, node.text(platform)));
+            let markdown = TreeText::of(&rows).out_of_view(4).to_string();
+            let mut data = json!({});
+            Projection::new(nodes, Some(1), None, None, false)
+                .publish(&mut data, platform, markdown, true);
+            let expect = |text: &str| find(&action(json!({"expect":text})), &data);
+            for shown in [
+                "buy milk",
+                "Call Ada",
+                "done",
+                "Call Ada\nDone",
+                "Call Ada\r\nDone",
+                "just now",
+            ] {
+                assert_eq!(expect(shown), Ok(None), "{shown:?}");
+            }
+            // The note below the tree is not text of the window.
+            for absent in ["Call Bob", "scrolled out of view", "Done\nCall Ada"] {
+                assert!(matches!(expect(absent), Err(Miss::Absent(_))), "{absent:?}");
+            }
+        }
     }
 
     #[test]

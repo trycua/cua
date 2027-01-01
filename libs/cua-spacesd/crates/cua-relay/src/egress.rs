@@ -78,6 +78,10 @@ const CLAIM_RETRY: Duration = Duration::from_secs(1);
 /// A claim not written after this long counts as failed.
 const CLAIM_LATE: Duration = Duration::from_secs(30);
 
+/// A claim not written after this long no longer keeps a map that takes access
+/// away waiting ([`Budget::claims_fail`]).
+pub(crate) const CLAIM_SLOW: Duration = Duration::from_secs(2);
+
 /// How often the background task rolls the month over, retries a failed
 /// write and saves an uncapped relay's count.
 const TICK: Duration = Duration::from_secs(15);
@@ -716,6 +720,15 @@ impl Budget {
         Refusal::Unsaved
     }
 
+    /// Whether it is no use to wait for a claim under way: the last one could
+    /// not be written, or this one takes long.
+    pub(crate) fn claims_fail(&self) -> bool {
+        let s = self.current();
+        let now = self.clock.now();
+        let slow = |c: &Claim| now.saturating_duration_since(c.since) >= CLAIM_SLOW;
+        s.claim_failed || s.claim.as_ref().is_some_and(slow)
+    }
+
     /// Gives back what `reservation` took beyond the `payload` bytes that
     /// were forwarded.
     pub fn settle(&self, reservation: Reservation, payload: usize) {
@@ -835,6 +848,12 @@ impl Budget {
     #[cfg(test)]
     pub(crate) fn stall(&self) -> crate::persist::StallGuard<'_> {
         self.file.stall()
+    }
+
+    /// Runs `hook` at every look at the count.
+    #[cfg(test)]
+    pub(crate) fn on_look(&self, hook: impl FnMut(&Self) + Send + 'static) {
+        *self.on_look.lock().expect("hook") = Some(Box::new(hook));
     }
 
     /// Prometheus text for `/metrics`.

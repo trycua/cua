@@ -705,6 +705,9 @@ pub struct MeshState {
     /// What each account's maps and discovery packets used lately.
     fair: Mutex<fair::Ledger>,
     hashes: fair::Hashes,
+    /// Network maps written out as JSON since start.
+    #[cfg(test)]
+    netmaps_written: AtomicU64,
     /// Per node: when its refusals were last logged, and how many came since.
     limited_logs: Mutex<HashMap<PublicKey, (Instant, u64)>>,
     /// Where write failures are counted and reported.
@@ -728,6 +731,13 @@ impl std::fmt::Debug for MeshState {
 }
 
 impl MeshState {
+    /// A network map is about to be written out.
+    #[cfg(test)]
+    fn note_written(&self) {
+        assert!(self.fair.try_lock().is_ok(), "the ledger is locked");
+        self.netmaps_written.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Loads the registry from `path` (missing: empty).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Self> {
         Self::open_with(path, Arc::default())
@@ -793,6 +803,8 @@ impl MeshState {
             netmap_held: AtomicU64::default(),
             fair: Mutex::default(),
             hashes: fair::Hashes::default(),
+            #[cfg(test)]
+            netmaps_written: AtomicU64::default(),
             limited_logs: Mutex::default(),
             storage,
             save_asked: AtomicU64::new(0),
@@ -1924,23 +1936,29 @@ struct MapUpdate {
 /// Queues the network map `peers` on `tx` if it says anything else than
 /// `sent`, the last one queued there, and may be sent now. `shared`: whether
 /// the node is of an account, among others on this relay.
+///
+/// A map is written out only once it is paid for, and the ledger is locked
+/// only to look something up in it: neither a large map nor one that has to
+/// wait holds up a map that takes access away.
 fn deliver_netmap(
     relay: &Relay,
     tx: &mpsc::Sender<Message>,
     sent: Option<&fair::Map>,
-    map: fair::Map,
+    mut map: fair::Map,
     mut peers: Vec<PeerInfo>,
     shared: bool,
 ) -> Delivered {
-    let now = relay.budget.clock().now();
-    let mut ledger = relay.mesh.fair.lock().expect("fair");
+    let budget = &relay.budget;
+    let now = budget.clock().now();
+    let ledger = || relay.mesh.fair.lock().expect("fair");
     let mut reserve = None;
-    let mut map = map;
     loop {
-        let mut granted = match ledger.judge(map, sent, reserve, now) {
-            fair::Verdict::Same => return Delivered::Same,
-            fair::Verdict::Later => return Delivered::Held,
-            fair::Verdict::Send(granted) => granted,
+        let Some(change) = map.change_since(sent) else {
+            return Delivered::Same;
+        };
+        let judged = ledger().judge(map, change, sent, reserve, now);
+        let Some(granted) = judged else {
+            return Delivered::Held;
         };
         let Ok(slot) = tx.try_reserve() else {
             return if tx.is_closed() {
@@ -1952,44 +1970,108 @@ fn deliver_netmap(
         if peers.len() != granted.map.len() {
             peers.retain(|p| granted.map.has(&p.node_key));
         }
-        let message = ServerMsg::Netmap { peers };
-        let json = serde_json::to_string(&message).expect("netmap json");
-        let ServerMsg::Netmap { peers: named } = message else {
-            unreachable!("made above");
-        };
-        peers = named;
         if !peers.is_empty() {
             let class = match reserve {
                 None => Class::Data,
                 Some(_) if granted.urgent => Class::Revocation,
                 Some(_) => Class::Map,
             };
-            match relay.budget.try_reserve(class, json.len()) {
-                // All of it is sent.
-                Ok(_) => ledger.charge(&granted, egress::wire_bytes(json.len()), reserve, now),
-                Err(egress::Refusal::Claiming) => return Delivered::Deferred,
+            match budget.try_reserve(class, netmap_at_most(&peers)) {
+                Ok(paid) => {
+                    #[cfg(test)]
+                    relay.mesh.note_written();
+                    let json = serde_json::to_string(&ServerMsg::Netmap { peers });
+                    let json = json.expect("netmap json");
+                    budget.settle(paid, json.len());
+                    ledger().charge(&granted, egress::wire_bytes(json.len()), reserve, now);
+                    slot.send(Message::Text(json.into()));
+                    return Delivered::Sent(granted.map);
+                }
                 Err(egress::Refusal::LimitReached { period, .. }) if reserve.is_none() => {
                     reserve = Some(fair::Reserve {
                         period,
-                        bytes: relay.budget.reserve_bytes(),
+                        bytes: budget.reserve_bytes(),
                         shared,
                     });
                     map = granted.map;
                     continue;
                 }
-                // Not even the reserve has room to say who is left. A node
-                // that may have lost a peer is told that it has none.
-                Err(egress::Refusal::LimitReached { .. }) if granted.urgent => {
-                    granted.map = granted.map.emptied();
-                    slot.send(text(&ServerMsg::Netmap { peers: Vec::new() }));
-                    return Delivered::Sent(granted.map);
+                Err(egress::Refusal::Claiming) if !(granted.urgent && budget.claims_fail()) => {
+                    return Delivered::Deferred;
                 }
-                Err(_) => return Delivered::Held,
+                Err(_) if !granted.urgent => return Delivered::Held,
+                // Who is left cannot be said: not even the reserve has room,
+                // or the disk takes no claims. A node that may have lost a
+                // peer is told that it has none.
+                Err(_) => {}
             }
         }
-        slot.send(Message::Text(json.into()));
-        return Delivered::Sent(granted.map);
+        slot.send(text(&ServerMsg::Netmap { peers: Vec::new() }));
+        return Delivered::Sent(granted.map.emptied());
     }
+}
+
+/// The most the network map `peers` can take as JSON, without writing it.
+fn netmap_at_most(peers: &[PeerInfo]) -> usize {
+    const MAP: usize = r#"{"type":"netmap","peers":[]}"#.len();
+    // Every field, with the longest value of those of no more than so many.
+    const PEER: usize = concat!(
+        r#"{"node_key":"","disco_key":"","quic_pin":"","kind":"machine","machine_id":"","#,
+        r#""name":"","endpoints":[],"online":false,"version":4294967295,"grant":{"user":"","#,
+        r#""account":"","email":"","name":"","role":"","device":""}},"#
+    )
+    .len();
+    const KEY: usize = 44;
+    const V4: usize = r#""255.255.255.255:65535","#.len();
+    const V6: usize = r#""[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535","#.len();
+    let string = |s: &str| -> usize {
+        let escaped = |b| match b {
+            b'"' | b'\\' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        };
+        s.bytes().map(escaped).sum()
+    };
+    let maybe = |s: &Option<String>| s.as_deref().map_or(0, string);
+    let peer = |p: &PeerInfo| {
+        // Named, so that a field added to either type is not forgotten here.
+        let PeerInfo {
+            node_key: _,
+            disco_key: _,
+            quic_pin,
+            kind: _,
+            machine_id,
+            name,
+            endpoints,
+            online: _,
+            version: _,
+            grant,
+        } = p;
+        let endpoints = endpoints.iter().map(|e| if e.is_ipv4() { V4 } else { V6 });
+        let grant = grant.as_ref().map_or(0, |g| {
+            let Grant {
+                user,
+                account,
+                email,
+                name,
+                role,
+                device,
+            } = g;
+            string(user)
+                + string(account)
+                + maybe(email)
+                + maybe(name)
+                + string(role)
+                + maybe(device)
+        });
+        PEER + 2 * KEY
+            + string(quic_pin)
+            + maybe(machine_id)
+            + string(name)
+            + endpoints.sum::<usize>()
+            + grant
+    };
+    MAP + peers.iter().map(peer).sum::<usize>()
 }
 
 /// Recomputes every connection's network map and sends the ones that
@@ -2074,7 +2156,7 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             // limit nowhere else, so the same rule holds for a modified client.
             peers.retain(|p| !denied.contains_key(&(key, p.node_key)));
             *allowed.write().expect("allowed") = peers.iter().map(|p| p.node_key).collect();
-            let map = mesh.hashes.map(node.kind, of(&key), &peers, of);
+            let map = mesh.hashes.map(of(&key), &peers, of);
             let shared = match &node.owner {
                 Owner::Machine { registrant, .. } => is_account(registrant),
                 Owner::Account { .. } => true,
@@ -3271,18 +3353,22 @@ fn pay_for_discovery(
         Err(refusal @ egress::Refusal::LimitReached { .. }) => refusal,
         other => return other,
     };
-    if let (Some(account), egress::Refusal::LimitReached { period, .. }) = (account, refusal) {
-        let reserve = fair::Reserve {
-            period,
-            bytes: relay.budget.reserve_bytes(),
-            shared: true,
-        };
-        let mut ledger = relay.mesh.fair.lock().expect("fair");
-        if !ledger.discover(account, egress::wire_bytes(bytes), reserve) {
-            return Err(refusal);
-        }
+    let (Some(account), egress::Refusal::LimitReached { period, .. }) = (account, refusal) else {
+        return relay.budget.reserve(Class::Discovery, bytes);
+    };
+    let reserve = fair::Reserve {
+        period,
+        bytes: relay.budget.reserve_bytes(),
+        shared: true,
+    };
+    let now = relay.budget.clock().now();
+    let ledger = || relay.mesh.fair.lock().expect("fair");
+    if !ledger().may_discover(account, reserve, now) {
+        return Err(refusal);
     }
-    relay.budget.reserve(Class::Discovery, bytes)
+    let paid = relay.budget.reserve(Class::Discovery, bytes)?;
+    ledger().discovered(account, egress::wire_bytes(bytes), reserve, now);
+    Ok(paid)
 }
 
 fn relay_packet(
@@ -6001,22 +6087,169 @@ mod tests {
         assert_eq!(ada.names(&late), Some(false));
 
         // Nothing is left at all.
+        spend_all(&relay).await;
+        let new = bob.join();
+        // What cannot be paid is not written out, however often it is tried.
+        let written = || relay.mesh.netmaps_written.load(Ordering::Relaxed);
+        let before = written();
+        for _ in 0..3 {
+            assert_eq!(bob.names(&new), None);
+        }
+        assert_eq!(written(), before);
+        bob.leave(&his);
+        let (peers, _) = bob.told().unwrap();
+        assert!(peers.is_empty());
+        assert!(bob.told().is_none());
+        assert!(used() <= CAP);
+    }
+
+    /// Uses up all of the budget, the reserve too.
+    async fn spend_all(relay: &Relay) {
         loop {
             match relay.budget.reserve(Class::Revocation, 500) {
                 Ok(_) => {}
                 Err(egress::Refusal::Claiming) => {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                Err(_) => break,
+                Err(_) => return,
             }
         }
-        let new = bob.join();
-        assert_eq!(bob.names(&new), None);
-        bob.leave(&his);
-        let (peers, _) = bob.told().unwrap();
+    }
+
+    /// Uses up what is claimed on disk, and asks for more.
+    fn spend_claimed(relay: &Relay) {
+        while relay.budget.reserve(Class::Data, egress::MAX_CHUNK).is_ok() {}
+        while relay.budget.reserve(Class::Data, 1).is_ok() {}
+    }
+
+    /// While the disk takes no claims, a machine that lost a peer is told that
+    /// it has none, also while the next claim is tried.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn access_is_taken_away_while_the_disk_fails() {
+        let (dir, clock, relay) = capped(1 << 30, 0);
+        let file = dir.path().join("egress.json");
+        let mut hosts = ["ada", "bob"].map(|account| Hosted::new(&relay, account, 2));
+        let gone = hosts.each_ref().map(Hosted::join);
+        for (host, gone) in hosts.iter_mut().zip(&gone) {
+            assert_eq!(host.names(gone), Some(true));
+        }
+        // A directory in the file's place: renames onto it fail.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        spend_claimed(&relay);
+        relay.flush_state().await;
+        for (host, gone) in hosts.iter_mut().zip(&gone) {
+            host.leave(gone);
+            let (peers, _) = host.told().expect("told at once");
+            assert!(peers.is_empty());
+            clock.advance(Duration::from_secs(5));
+        }
+        // Those who are left come back with the disk.
+        std::fs::remove_dir(&file).unwrap();
+        assert!(hosts[0].told().is_none());
+        relay.flush_state().await;
+        let (peers, _) = hosts[0].told().unwrap();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.iter().all(|p| p.node_key != gone[0]));
+    }
+
+    /// A claim under way is waited for, and not for long.
+    #[tokio::test]
+    async fn access_is_taken_away_while_the_disk_hangs() {
+        let (_dir, clock, relay) = capped(1 << 30, 0);
+        let mut ada = Hosted::new(&relay, "ada", 2);
+        let gone = ada.join();
+        assert_eq!(ada.names(&gone), Some(true));
+        let _stall = relay.budget.stall();
+        spend_claimed(&relay);
+        ada.leave(&gone);
+        assert!(ada.told().is_none());
+        clock.advance(egress::CLAIM_SLOW);
+        let (peers, _) = ada.told().expect("told");
         assert!(peers.is_empty());
-        assert!(bob.told().is_none());
-        assert!(used() <= CAP);
+    }
+
+    /// Maps are paid for and written out while others use the ledger.
+    #[tokio::test]
+    async fn the_ledger_is_not_locked_while_a_map_is_paid_for() {
+        const CAP: u64 = 1 << 30;
+        let (_dir, _, relay) = capped(CAP, CAP - CAP / 100);
+        let mut ada = Hosted::new(&relay, "ada", 2);
+        let looks = Arc::new(AtomicU64::new(0));
+        let (mesh, seen) = (relay.mesh.clone(), looks.clone());
+        relay.budget.on_look(move |_| {
+            assert!(mesh.fair.try_lock().is_ok(), "the ledger is locked");
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(ada.told().is_some());
+        assert!(looks.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_map_is_never_larger_than_it_is_paid_for() {
+        let long = |c: &str| c.repeat(40);
+        let mut peers = vec![];
+        for strings in ["a", "\"", "\\", "\n", "\u{1}", "\u{7f}", "é", "\u{2028}"].map(long) {
+            for endpoint in [
+                "255.255.255.255:65535",
+                "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535",
+            ] {
+                peers.push(PeerInfo {
+                    node_key: SecretKey::generate().public(),
+                    disco_key: SecretKey::generate().public(),
+                    quic_pin: strings.clone(),
+                    kind: NodeKind::Machine,
+                    machine_id: Some(strings.clone()),
+                    name: strings.clone(),
+                    endpoints: vec![endpoint.parse().unwrap(); 3],
+                    online: false,
+                    version: u32::MAX,
+                    grant: Some(Grant {
+                        user: strings.clone(),
+                        account: strings.clone(),
+                        email: Some(strings.clone()),
+                        name: Some(strings.clone()),
+                        role: strings.clone(),
+                        device: Some(strings.clone()),
+                    }),
+                });
+            }
+        }
+        let written = |peers: &[PeerInfo]| {
+            let peers = peers.to_vec();
+            serde_json::to_string(&ServerMsg::Netmap { peers })
+                .unwrap()
+                .len()
+        };
+        for n in 0..=peers.len() {
+            let (most, is) = (netmap_at_most(&peers[..n]), written(&peers[..n]));
+            assert!(is <= most, "{n}: {is} > {most}");
+        }
+        // And what is paid for first is not far off.
+        let real = node(NodeKind::Client, client_of("ada", None)).info(true, None);
+        let real = vec![real; 100];
+        assert!(netmap_at_most(&real) < written(&real) * 3 / 2);
+    }
+
+    /// A packet the budget refuses costs its account nothing.
+    #[tokio::test]
+    async fn refused_discovery_is_not_charged_to_the_account() {
+        let mut c = Capped::new();
+        c.sender.account = Some(1);
+        spend_all(&c.relay).await;
+        let real = c.call_me_maybe(&c.disco);
+        for _ in 0..200 {
+            c.clock.advance(Duration::from_secs(1));
+            assert!(!c.passes(&real));
+        }
+        let reserve = fair::Reserve {
+            period: crate::clock::period_key_of(c.clock.unix_secs()),
+            bytes: c.relay.budget.reserve_bytes(),
+            shared: true,
+        };
+        let ledger = c.relay.mesh.fair.lock().unwrap();
+        assert!(ledger.may_discover(1, reserve, c.clock.now()));
     }
 
     /// Discovery goes on at the limit, for each account out of its own share.

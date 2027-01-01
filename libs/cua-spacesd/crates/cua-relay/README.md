@@ -622,10 +622,12 @@ starts.
   maps that take access away.
 - **Network maps count.** A map names all peers of a node and is sent again when
   one of them changes, never when nothing did. Each account's maps have a pace
-  of their own (64 MiB at once, 32 KiB/s after that), so one whose nodes change
-  all the time delays its own news and nobody else's. Changes that wait go out
-  together in one map; a map that takes access away does not wait. At the cap an
-  account has a share of the 1% (1/200 for maps, 1/20 for discovery), and a map
+  of their own (64 MiB at once, 32 KiB/s after that; 8 times that for what it
+  shares with others, and no more than one of the 8 with each), so one whose
+  nodes or share list change all the time delays its own news and nobody else's.
+  Changes that wait go out together in one map; a map that takes access away
+  does not wait, but counts. At the cap these are shares of the 1% (1/200, 8
+  times that with others, and 1/20 for discovery), and a map
   is sent only when a peer is new, changed or gone: peers that know each other
   tell each other their new addresses. So at the cap a node is told that
   nothing is relayed and until when, keeps its map and its direct connections,
@@ -647,7 +649,9 @@ starts.
   so is a `CUA_RELAY_EGRESS_FILE` that names no file; a volume it cannot write
   is one too. Later, streams wait for a slow disk once the claim is used up;
   if the write fails or takes 30 s, relaying stops (`relay_usage_unsaved`) and
-  goes on when writes work again. To start a month over, stop the relay and
+  goes on when writes work again. Until then a node that loses a peer is told
+  that it has none, rather than keep a direct connection it may no longer have.
+  To start a month over, stop the relay and
   delete the file.
 
 `/metrics` has `cua_relay_egress_month_bytes`,

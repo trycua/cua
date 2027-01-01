@@ -10,24 +10,23 @@
 //! send far more than the nodes say themselves. Every map is charged to the
 //! budget, and [`Ledger`] decides when one is sent:
 //!
-//! - **Lanes.** What a map costs is charged to a [`Lane`]: the account that
-//!   owns the machine side of what changed, and the account on the other
-//!   side. Each lane has its own pace ([`MAP_BURST`], [`MAP_PER_SEC`]), so an
-//!   account that keeps changing delays what others hear about it, and never
-//!   what they hear about themselves or anyone else. An account's lanes with
-//!   others have a pace together too ([`PARTNERS`] times that of one).
+//! - **Lanes.** What a map costs is charged to the [`Lane`] of what changed:
+//!   the node's account and the peer's. Each lane has its own pace
+//!   ([`MAP_BURST`], [`MAP_PER_SEC`]), and so have all lanes of one account
+//!   with others together ([`Purse::Others`]). So an account that keeps
+//!   changing, or keeps changing who may reach it, delays what others hear
+//!   about it, and never what they hear about themselves or anyone else.
 //! - **What waits.** Past its pace, a lane's new peers, endpoints and names
 //!   wait, and go out together in one map. A map that takes access away does
 //!   not wait, nor does the first one of a connection, which may: a machine
-//!   must not go on serving a peer it lost. They are charged, so what waits
-//!   then waits longer. A lane that used up as much again that way is left
-//!   out of its maps until its turn comes: the same peers are gone with less
-//!   to send.
+//!   must not go on serving a peer it lost. They are charged like any other,
+//!   so what waits then waits longer. Who used up as much again that way is
+//!   left out of such maps until its turn comes: the same peers are gone with
+//!   less to send.
 //! - **At the monthly limit** maps live on the budget's reserve. Peers that
 //!   know each other exchange endpoints in discovery packets, so a map goes
-//!   out only for peers that are new, changed or gone, and each lane has a
-//!   share of the reserve ([`MAP_SHARE`]) for the rest of the month.
-//!
+//!   out only for peers that are new, changed or gone, and each [`Purse`] has
+//!   a share of the reserve ([`MAP_SHARE`]) for the rest of the month.
 //! - **A map that names nobody** is as small as the welcome before it, and is
 //!   not charged. So access can be taken away even when nothing else can be
 //!   sent.
@@ -36,7 +35,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash as _, Hasher as _, RandomState};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cua_mesh::proto::{NodeKind, PeerInfo};
 use cua_mesh::PublicKey;
@@ -46,21 +45,55 @@ use cua_mesh::PublicKey;
 const MAP_BURST: f64 = (64 << 20) as f64;
 /// Map bytes a second a lane gets back.
 const MAP_PER_SEC: f64 = (32 << 10) as f64;
-/// How many lanes' worth an account's lanes with others have together.
-const PARTNERS: f64 = 8.0;
-/// A lane's share of the reserve, for maps: one part in this many.
+/// A lane's share of the reserve: one part in this many.
 const MAP_SHARE: u64 = 200;
-/// An account's share of the reserve, for discovery packets.
-const DISCOVERY_SHARE: u64 = 20;
-/// Lanes remembered before the idle ones are forgotten.
-const MAX_LANES: usize = 4096;
+/// Purses remembered before the idle ones are forgotten.
+const MAX_PURSES: usize = 4096;
+/// No month is longer: what was used of its reserve is history.
+const MONTH: Duration = Duration::from_secs(31 * 86_400);
 
-/// Whose change a map is sent for: the (hashed) account or static token that
-/// owns the machine, and that of its peer.
+/// Whose change a map is sent for: the (hashed) accounts or static tokens of
+/// a node and its peer, in order. Twice the same one: its own nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Lane {
-    owner: u64,
-    other: u64,
+pub(crate) struct Lane(u64, u64);
+
+impl Lane {
+    fn new(a: u64, b: u64) -> Self {
+        Self(a.min(b), a.max(b))
+    }
+
+    /// Who pays for it.
+    fn purses(self) -> impl Iterator<Item = Purse> {
+        let others = |account| (self.0 != self.1).then_some(Purse::Others(account));
+        [Some(Purse::Lane(self)), others(self.0), others(self.1)]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// What has a pace and a share of the reserve of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Purse {
+    Lane(Lane),
+    /// All lanes of an account with others.
+    Others(u64),
+    /// The discovery packets an account sends out of the reserve.
+    Discovery(u64),
+}
+
+impl Purse {
+    /// What it may use, in lanes' worth.
+    fn worth(self) -> u32 {
+        match self {
+            Self::Lane(_) => 1,
+            Self::Others(_) => 8,
+            Self::Discovery(_) => 10,
+        }
+    }
+
+    fn burst(self) -> f64 {
+        MAP_BURST * f64::from(self.worth())
+    }
 }
 
 /// What a node was told about one peer.
@@ -85,15 +118,14 @@ pub(crate) struct Map {
 
 /// What changed from one map to the next.
 #[derive(Debug, PartialEq, Eq)]
-struct Change {
-    /// The connection has had no map.
-    first: bool,
+pub(crate) struct Change {
+    /// It may take access away: a peer is gone or may do less, or the
+    /// connection has had no map.
+    urgent: bool,
     /// More than endpoints and who is online.
     peers: bool,
-    /// The lanes of what changed.
+    /// The lanes of what changed; of an urgent change, only of what was taken.
     lanes: BTreeSet<Lane>,
-    /// The lanes that lost a peer, or some of its access.
-    taken: BTreeSet<Lane>,
 }
 
 /// Hashes what maps are compared by. Seeded, so nobody can look for a change
@@ -102,28 +134,20 @@ struct Change {
 pub(crate) struct Hashes(RandomState);
 
 impl Hashes {
-    /// The map `peers` of a `kind` node of the account `me`, whose peers'
-    /// own accounts `of` names. A static relay's client has none (`None`): it
-    /// goes with the machine it is paired with.
+    /// The map `peers` of a node of the account `me`, whose peers' own accounts
+    /// `of` names. A static relay's client has none (`None`): it goes with the
+    /// machine it is paired with.
     pub(crate) fn map(
         &self,
-        kind: NodeKind,
         me: Option<u64>,
         peers: &[PeerInfo],
         of: impl Fn(&PublicKey) -> Option<u64>,
     ) -> Map {
-        let own = me.unwrap_or_default();
         let told = |p: &PeerInfo| {
             let theirs = of(&p.node_key);
-            let (owner, other) = match kind {
-                NodeKind::Machine => (own, theirs.unwrap_or(own)),
-                NodeKind::Client => {
-                    let owner = theirs.unwrap_or(own);
-                    (owner, me.unwrap_or(owner))
-                }
-            };
+            let mine = me.or(theirs).unwrap_or_default();
             Told {
-                lane: Lane { owner, other },
+                lane: Lane::new(mine, theirs.unwrap_or(mine)),
                 fixed: self.fixed(p),
                 moves: self.0.hash_one((&p.endpoints, p.online)),
                 rank: p.grant.as_ref().map_or(0, |g| match g.role.as_str() {
@@ -134,11 +158,9 @@ impl Hashes {
                 }),
             }
         };
+        let own = me.unwrap_or_default();
         Map {
-            own: Lane {
-                owner: own,
-                other: own,
-            },
+            own: Lane::new(own, own),
             peers: peers.iter().map(|p| (p.node_key, told(p))).collect(),
         }
     }
@@ -187,37 +209,41 @@ impl Hashes {
 
 impl Map {
     /// What is new since `sent`, the last map the node got.
-    fn change_since(&self, sent: Option<&Self>) -> Option<Change> {
-        let mut change = Change {
-            first: sent.is_none(),
-            peers: sent.is_none(),
-            lanes: BTreeSet::new(),
-            taken: BTreeSet::new(),
-        };
+    pub(crate) fn change_since(&self, sent: Option<&Self>) -> Option<Change> {
         let Some(sent) = sent else {
             // Whoever connects is sent a map, whatever its peers do.
-            change.lanes.insert(self.own);
-            return Some(change);
+            return Some(Change {
+                urgent: true,
+                peers: true,
+                lanes: BTreeSet::from([self.own]),
+            });
         };
+        let mut peers = false;
+        let (mut changed, mut taken) = (BTreeSet::new(), BTreeSet::new());
         for (key, now) in &self.peers {
             let before = sent.peers.get(key);
             if before == Some(now) {
                 continue;
             }
-            change.lanes.insert(now.lane);
-            change.peers |= before.is_none_or(|b| (b.fixed, b.lane) != (now.fixed, now.lane));
+            changed.insert(now.lane);
+            peers |= before.is_none_or(|b| (b.fixed, b.lane) != (now.fixed, now.lane));
             if before.is_some_and(|b| now.rank < b.rank) {
-                change.taken.insert(now.lane);
+                taken.insert(now.lane);
             }
         }
         for (key, before) in &sent.peers {
             if !self.peers.contains_key(key) {
-                change.peers = true;
-                change.lanes.insert(before.lane);
-                change.taken.insert(before.lane);
+                peers = true;
+                taken.insert(before.lane);
             }
         }
-        (!change.lanes.is_empty()).then_some(change)
+        let urgent = !taken.is_empty();
+        let lanes = if urgent { taken } else { changed };
+        (!lanes.is_empty()).then_some(Change {
+            urgent,
+            peers,
+            lanes,
+        })
     }
 
     /// Whether the map names `peer`.
@@ -251,120 +277,98 @@ pub(crate) struct Reserve {
     pub(crate) shared: bool,
 }
 
-/// What is done about a node's map.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Verdict {
-    /// It says what the node was told last.
-    Same,
-    /// It waits.
-    Later,
-    /// It is sent.
-    Send(Granted),
+impl Reserve {
+    /// What of it `purse` may use; `None`: all.
+    fn share(self, purse: Purse) -> Option<u64> {
+        let share = (self.bytes / MAP_SHARE).saturating_mul(purse.worth().into());
+        self.shared.then_some(share.max(1))
+    }
 }
 
 /// A map that may be sent. [`Ledger::charge`] it once it was.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Granted {
-    /// The map as sent: without the peers of lanes that used up too much.
+    /// The map as sent: without the peers of those who used up too much.
     pub(crate) map: Map,
     /// It may take access away, so it may use all of the reserve.
     pub(crate) urgent: bool,
-    lanes: BTreeSet<Lane>,
+    payers: BTreeSet<Purse>,
 }
 
-/// What a lane, or all of an account's lanes with others, used.
+/// What a [`Purse`] used.
 #[derive(Debug)]
 struct Used {
-    /// Below zero: a debt.
+    /// Map bytes it had left at `at`. Below zero: a debt.
     tokens: f64,
+    /// When it last paid.
     at: Instant,
-    /// Bytes of this month's reserve.
+    /// Bytes used of the reserve, and of which month's.
     reserve: u64,
+    period: u32,
 }
 
 impl Used {
-    fn new(scale: f64, now: Instant) -> Self {
-        Self {
-            tokens: MAP_BURST * scale,
-            at: now,
-            reserve: 0,
-        }
+    fn tokens(&self, purse: Purse, now: Instant) -> f64 {
+        let since = now.saturating_duration_since(self.at).as_secs_f64();
+        let gained = since * MAP_PER_SEC * f64::from(purse.worth());
+        (self.tokens + gained).min(purse.burst())
     }
 
-    fn refill(&mut self, scale: f64, now: Instant) {
-        let gained = now.saturating_duration_since(self.at).as_secs_f64() * MAP_PER_SEC * scale;
-        self.tokens = (self.tokens + gained).min(MAP_BURST * scale);
-        self.at = now;
-    }
-
-    fn has_room(&self, share: Option<u64>) -> bool {
-        self.tokens > 0.0 && share.is_none_or(|share| self.reserve < share)
-    }
-
-    /// It used as much again as it may.
-    fn is_spent(&self, share: Option<u64>) -> bool {
-        self.tokens <= -MAP_BURST
-            || share.is_some_and(|share| self.reserve >= share.saturating_mul(2))
+    /// Whether forgetting it would change anything.
+    fn is_busy(&self, purse: Purse, now: Instant) -> bool {
+        self.tokens(purse, now) < purse.burst()
+            || (self.reserve > 0 && now.saturating_duration_since(self.at) < MONTH)
     }
 }
 
 /// What each account used lately. See the module docs.
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
-    lanes: HashMap<Lane, Used>,
-    /// By owner: its lanes with others.
-    partners: HashMap<u64, Used>,
-    /// By account: the discovery packets it sent out of the reserve.
-    discovery: HashMap<u64, u64>,
-    /// The month the shares of the reserve are of.
-    period: u32,
+    /// Who never paid, or not lately, is not in it.
+    used: HashMap<Purse, Used>,
+    /// How many make the idle ones be looked for, when over [`MAX_PURSES`].
+    forget_at: usize,
 }
 
 impl Ledger {
-    /// What to do about `map`, when the node's last one was `sent`. `reserve`
-    /// once relayed traffic stopped.
+    /// What to send of `map`, which is `change` away from `sent`, the node's
+    /// last one. `None`: it waits. `reserve` once relayed traffic stopped.
     pub(crate) fn judge(
-        &mut self,
+        &self,
         mut map: Map,
+        mut change: Change,
         sent: Option<&Map>,
         reserve: Option<Reserve>,
         now: Instant,
-    ) -> Verdict {
-        let Some(change) = map.change_since(sent) else {
-            return Verdict::Same;
-        };
-        let share = self.share(reserve, MAP_SHARE);
-        let urgent = change.first || !change.taken.is_empty();
-        let lanes = if change.first {
-            change.lanes
-        } else if urgent {
-            change.taken
-        } else if reserve.is_some() && !change.peers {
-            return Verdict::Later;
-        } else {
-            let mut open = change.lanes;
-            open.retain(|lane| self.has_room(*lane, share, now));
-            open
-        };
-        if lanes.is_empty() {
-            return Verdict::Later;
+    ) -> Option<Granted> {
+        if !change.urgent {
+            if reserve.is_some() && !change.peers {
+                return None;
+            }
+            change
+                .lanes
+                .retain(|lane| lane.purses().all(|p| self.left(p, reserve, now) > 0.0));
+            if change.lanes.is_empty() {
+                return None;
+            }
         }
-        // A spent lane adds nothing to a map that is sent for another one,
-        // and is left out of one that is sent for it.
-        let all: BTreeSet<Lane> = map.peers.values().map(|p| p.lane).collect();
-        let spent = |lane: &Lane| self.lane(*lane, now).is_spent(share);
-        let spent: BTreeSet<Lane> = all.union(&lanes).copied().filter(spent).collect();
-        if change.first && spent.contains(&map.own) {
+        // Who owes as much as it may use at once adds nothing to a map that is
+        // sent for another, and is left out of one that is sent for it.
+        let spent = |purse: &Purse| self.left(*purse, reserve, now) <= -1.0;
+        let payers: BTreeSet<Purse> = change.lanes.iter().flat_map(|l| l.purses()).collect();
+        let out: BTreeSet<Purse> = payers.iter().copied().filter(spent).collect();
+        if sent.is_none() && !out.is_empty() {
             map.peers.clear();
         }
         map.peers.retain(|key, p| {
-            !spent.contains(&p.lane)
-                || (!lanes.contains(&p.lane) && sent.is_some_and(|s| s.has(key)))
+            !p.lane.purses().any(|purse| out.contains(&purse))
+                && (sent.is_some_and(|s| s.has(key)) || !p.lane.purses().any(|p| spent(&p)))
         });
-        if sent == Some(&map) {
-            return Verdict::Later;
-        }
-        Verdict::Send(Granted { map, urgent, lanes })
+        (sent != Some(&map)).then_some(Granted {
+            map,
+            urgent: change.urgent,
+            payers,
+        })
     }
 
     /// `granted` was sent, for `bytes` of the budget.
@@ -375,86 +379,62 @@ impl Ledger {
         reserve: Option<Reserve>,
         now: Instant,
     ) {
-        for lane in &granted.lanes {
-            let partners = (lane.owner != lane.other && !granted.urgent)
-                .then(|| partners(&mut self.partners, lane.owner, now));
-            let lane = lane_of(&mut self.lanes, *lane, now);
-            for used in std::iter::once(lane).chain(partners) {
-                used.tokens -= bytes as f64;
-                if reserve.is_some() {
-                    used.reserve = used.reserve.saturating_add(bytes);
-                }
-            }
-        }
-        if self.lanes.len() > MAX_LANES {
-            self.forget_idle(now);
+        for purse in &granted.payers {
+            self.pay(*purse, bytes, reserve, now);
         }
     }
 
-    /// Whether `account` may send another discovery packet of `bytes` out of
-    /// the reserve, which is then charged to it.
-    pub(crate) fn discover(&mut self, account: u64, bytes: u64, reserve: Reserve) -> bool {
-        let share = self.share(Some(reserve), DISCOVERY_SHARE);
-        let used = self.discovery.entry(account).or_default();
-        let after = used.saturating_add(bytes);
-        let fits = share.is_none_or(|share| after <= share);
-        if fits {
-            *used = after;
-        }
-        fits
+    /// Whether `account` may send another discovery packet out of `reserve`.
+    /// [`Ledger::discovered`] once it did: those it sends at the same time may
+    /// take it past its share by one packet each.
+    pub(crate) fn may_discover(&self, account: u64, reserve: Reserve, now: Instant) -> bool {
+        self.left(Purse::Discovery(account), Some(reserve), now) > 0.0
     }
 
-    /// One part in `parts` of `reserve`, where it is shared. A new month
-    /// starts new shares.
-    fn share(&mut self, reserve: Option<Reserve>, parts: u64) -> Option<u64> {
-        let reserve = reserve?;
-        if self.period != reserve.period {
-            self.period = reserve.period;
-            self.discovery.clear();
-            for used in self.lanes.values_mut().chain(self.partners.values_mut()) {
-                used.reserve = 0;
-            }
-        }
-        reserve.shared.then_some(reserve.bytes / parts)
+    /// `account` sent a discovery packet, for `bytes` of `reserve`.
+    pub(crate) fn discovered(&mut self, account: u64, bytes: u64, reserve: Reserve, now: Instant) {
+        self.pay(Purse::Discovery(account), bytes, Some(reserve), now);
     }
 
-    fn lane(&mut self, lane: Lane, now: Instant) -> &Used {
-        lane_of(&mut self.lanes, lane, now)
-    }
-
-    fn has_room(&mut self, lane: Lane, share: Option<u64>, now: Instant) -> bool {
-        let together = share.map(|share| share.saturating_mul(PARTNERS as u64));
-        self.lane(lane, now).has_room(share)
-            && (lane.owner == lane.other
-                || partners(&mut self.partners, lane.owner, now).has_room(together))
-    }
-
-    fn forget_idle(&mut self, now: Instant) {
-        let busy = |used: &mut Used, scale: f64| {
-            used.refill(scale, now);
-            used.reserve > 0 || used.tokens < MAP_BURST * scale
+    /// The part `purse` has left of what it may use at once, or of its share
+    /// of `reserve` if that is less. Below zero: what it owes.
+    fn left(&self, purse: Purse, reserve: Option<Reserve>, now: Instant) -> f64 {
+        let Some(used) = self.used.get(&purse) else {
+            return 1.0;
         };
-        self.lanes.retain(|_, used| busy(used, 1.0));
-        self.partners.retain(|_, used| busy(used, PARTNERS));
+        let pace = used.tokens(purse, now) / purse.burst();
+        let share = reserve
+            .filter(|r| r.period == used.period)
+            .and_then(|r| r.share(purse))
+            .map_or(1.0, |share| 1.0 - used.reserve as f64 / share as f64);
+        pace.min(share)
     }
-}
 
-fn lane_of(lanes: &mut HashMap<Lane, Used>, lane: Lane, now: Instant) -> &mut Used {
-    let used = lanes.entry(lane).or_insert_with(|| Used::new(1.0, now));
-    used.refill(1.0, now);
-    used
-}
-
-fn partners(all: &mut HashMap<u64, Used>, owner: u64, now: Instant) -> &mut Used {
-    let used = all.entry(owner).or_insert_with(|| Used::new(PARTNERS, now));
-    used.refill(PARTNERS, now);
-    used
+    fn pay(&mut self, purse: Purse, bytes: u64, reserve: Option<Reserve>, now: Instant) {
+        let used = self.used.entry(purse).or_insert_with(|| Used {
+            tokens: purse.burst(),
+            at: now,
+            reserve: 0,
+            period: 0,
+        });
+        used.tokens = used.tokens(purse, now) - bytes as f64;
+        used.at = now;
+        if let Some(Reserve { period, .. }) = reserve {
+            if used.period != period {
+                (used.period, used.reserve) = (period, 0);
+            }
+            used.reserve = used.reserve.saturating_add(bytes);
+        }
+        if self.used.len() > self.forget_at.max(MAX_PURSES) {
+            self.used.retain(|purse, used| used.is_busy(*purse, now));
+            // Not again for every map while they are all busy.
+            self.forget_at = self.used.len() * 2;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use cua_mesh::proto::Grant;
     use cua_mesh::SecretKey;
 
@@ -463,6 +443,11 @@ mod tests {
     const ADA: u64 = 1;
     const BOB: u64 = 2;
     const MIB: u64 = 1 << 20;
+    const RESERVE: Reserve = Reserve {
+        period: 202701,
+        bytes: 200 * MIB,
+        shared: true,
+    };
 
     fn peer(role: &str) -> PeerInfo {
         PeerInfo {
@@ -517,17 +502,19 @@ mod tests {
                 let found = self.peers.iter().find(|(p, _)| p.node_key == *key);
                 found.map(|(_, account)| *account)
             };
-            let map = self.hashes.map(NodeKind::Machine, Some(ADA), &peers, of);
+            let map = self.hashes.map(Some(ADA), &peers, of);
             let sent = self.sent.as_ref();
-            match self.ledger.judge(map, sent, self.reserve, self.now) {
-                Verdict::Send(granted) => {
-                    self.ledger.charge(&granted, bytes, self.reserve, self.now);
-                    let named = granted.map.len();
-                    self.sent = Some(granted.map);
-                    Some(named)
-                }
-                _ => None,
+            let change = map.change_since(sent)?;
+            let granted = self
+                .ledger
+                .judge(map, change, sent, self.reserve, self.now)?;
+            let named = granted.map.len();
+            // One that names nobody is free.
+            if named > 0 {
+                self.ledger.charge(&granted, bytes, self.reserve, self.now);
             }
+            self.sent = Some(granted.map);
+            Some(named)
         }
 
         fn moves(&mut self, peer: usize) {
@@ -635,11 +622,7 @@ mod tests {
     fn at_the_limit_a_lane_has_its_share_and_peers_that_only_moved_wait() {
         let mut m = Machine::new();
         m.told(1);
-        let reserve = |period| Reserve {
-            period,
-            bytes: 200 * MIB,
-            shared: true,
-        };
+        let reserve = |period| Reserve { period, ..RESERVE };
         m.reserve = Some(reserve(202701));
         m.moves(0);
         assert_eq!(m.told(1), None);
@@ -667,34 +650,100 @@ mod tests {
         }
     }
 
+    /// Ada lets one account after another reach her machine, and takes it back.
     #[test]
-    fn discovery_at_the_limit_is_shared_out_too() {
-        let mut l = Ledger::default();
-        let reserve = Reserve {
-            period: 202701,
-            bytes: 20_000,
-            shared: true,
-        };
-        assert!(l.discover(ADA, 1000, reserve));
-        assert!(!l.discover(ADA, 1, reserve));
-        assert!(l.discover(BOB, 1000, reserve));
-        let next = Reserve {
-            period: 202702,
-            ..reserve
-        };
-        assert!(l.discover(ADA, 1000, next));
+    fn rotating_who_may_reach_a_machine_uses_no_more_than_one_accounts_share() {
+        for reserve in [None, Some(RESERVE)] {
+            let mut m = Machine::new();
+            m.reserve = reserve;
+            let share = reserve.map_or(MAP_BURST as u64, |r| r.bytes / MAP_SHARE);
+            m.told(1);
+            let mut sent = 0;
+            for other in 100..1100 {
+                m.peers[1] = (peer("shared"), other);
+                if m.told(share / 10).is_some_and(|named| named > 0) {
+                    sent += share / 10;
+                }
+            }
+            assert!(sent > 2 * share, "{sent}");
+            assert!(sent < 20 * share, "{} shares", sent / share);
+            // Nor did Bob's go with it, or what Ada hears of her own.
+            let bobs = Lane::new(BOB, 100);
+            let now = m.now;
+            assert!(bobs.purses().all(|p| m.ledger.left(p, reserve, now) > 0.0));
+            m.peers.push((peer("owner"), ADA));
+            assert_eq!(m.told(1), Some(2));
+            // All of hers with others are left out, and none comes back.
+            m.peers[1] = (peer("shared"), 2000);
+            assert_eq!(m.told(1), None);
+        }
+    }
+
+    /// Ada's nodes come and go at the machines of everyone who shares with her.
+    #[test]
+    fn an_account_many_share_with_uses_no_more_than_its_share_either() {
+        let (hashes, mut ledger, now) = (Hashes::default(), Ledger::default(), Instant::now());
+        let share = RESERVE.bytes / MAP_SHARE;
+        let mut sent = 0;
+        for owner in 100..1100 {
+            let before = hashes.map(Some(owner), &[], |_| None);
+            let map = hashes.map(Some(owner), &[peer("shared")], |_| Some(ADA));
+            let change = map.change_since(Some(&before)).unwrap();
+            let granted = ledger.judge(map, change, Some(&before), Some(RESERVE), now);
+            if let Some(granted) = granted {
+                ledger.charge(&granted, share / 2, Some(RESERVE), now);
+                sent += share / 2;
+            }
+        }
+        assert_eq!(sent, 8 * share);
     }
 
     #[test]
-    fn idle_lanes_are_forgotten_and_busy_ones_are_not() {
+    fn discovery_at_the_limit_is_shared_out_too() {
+        let mut l = Ledger::default();
+        let now = Instant::now();
+        let share = RESERVE.bytes / 20;
+        assert!(l.may_discover(ADA, RESERVE, now));
+        l.discovered(ADA, share - 1, RESERVE, now);
+        assert!(l.may_discover(ADA, RESERVE, now));
+        l.discovered(ADA, 1, RESERVE, now);
+        assert!(!l.may_discover(ADA, RESERVE, now));
+        assert!(l.may_discover(BOB, RESERVE, now));
+        let next = Reserve {
+            period: 202702,
+            ..RESERVE
+        };
+        assert!(l.may_discover(ADA, next, now));
+    }
+
+    #[test]
+    fn only_who_paid_lately_is_remembered() {
         let mut m = Machine::new();
         m.told(1);
-        for other in 10..10 + 2 * MAX_LANES as u64 {
-            m.peers[1].1 = other;
-            m.told(1);
-            m.now += Duration::from_secs(1);
+        let first = m.ledger.used.len();
+        // Judged, and not sent.
+        for other in 100..200 {
+            let map = m.hashes.map(Some(other), &[peer("shared")], |_| Some(BOB));
+            let change = map.change_since(None).unwrap();
+            assert!(m.ledger.judge(map, change, None, None, m.now).is_some());
+            assert!(m.ledger.may_discover(other, RESERVE, m.now));
         }
-        assert!(m.ledger.lanes.len() <= MAX_LANES + 1);
-        assert!(!m.ledger.lanes.is_empty());
+        assert_eq!(m.ledger.used.len(), first);
+
+        let pay = |m: &mut Machine, accounts: std::ops::Range<u64>| {
+            for account in accounts {
+                m.ledger.discovered(account, 1, RESERVE, m.now);
+                m.now += Duration::from_millis(1);
+            }
+        };
+        let many = MAX_PURSES as u64;
+        // All of them used this month's reserve, which is not forgotten ...
+        pay(&mut m, 0..2 * many);
+        assert!(m.ledger.used.len() >= 2 * MAX_PURSES);
+        // ... before the month is over.
+        m.now += MONTH;
+        pay(&mut m, 2 * many..5 * many);
+        assert!(m.ledger.used.len() <= 3 * MAX_PURSES + 1);
+        assert!(!m.ledger.used.contains_key(&Purse::Discovery(0)));
     }
 }

@@ -48,6 +48,8 @@ export class HostModel {
   accountToken: ((force: boolean) => Promise<string | null>) | null = null;
   /** The signed-in account's id, email and name, read without the network. */
   currentAccount: (() => AppHostAccount | null) | null = null;
+  /** Told at each account check whether a session is stored (never when that is unknown, as offline). */
+  onSession: ((signedIn: boolean) => void) | null = null;
   /** The account the page was last checked against. */
   account: AppHostAccount | null = null;
   /** Signs in to Cua (opens the browser and waits): true once signed in. */
@@ -382,12 +384,14 @@ export class HostModel {
   }
 
   private async followAccount(host: HostLike): Promise<void> {
-    let signedIn: AppHostAccount | null;
+    let stored: boolean;
     try {
-      signedIn = (await this.readToken(false)) === null ? null : (this.currentAccount?.() ?? { display: this.identity ?? undefined });
+      stored = (await this.readToken(false)) !== null;
     } catch {
       return;
     }
+    this.onSession?.(stored);
+    const signedIn: AppHostAccount | null = stored ? (this.currentAccount?.() ?? { display: this.identity ?? undefined }) : null;
     this.accountCheckedAt = Date.now();
     this.account = signedIn;
     if (!this.state) await this.refresh();

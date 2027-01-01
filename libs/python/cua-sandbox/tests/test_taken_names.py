@@ -11,7 +11,11 @@ from cua_sandbox import Image, Sandbox, sandbox_state
 from cua_sandbox.runtime import native as native_module
 from cua_sandbox.runtime import qemu
 from cua_sandbox.runtime.docker import DockerRuntime
-from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime, QEMUWSL2Runtime
+from cua_sandbox.runtime.qemu import (
+    NativeQEMURuntime,
+    QEMUBaremetalRuntime,
+    QEMUWSL2Runtime,
+)
 
 sandbox_module = importlib.import_module("cua_sandbox.sandbox")  # not the function
 
@@ -95,20 +99,77 @@ async def test_a_second_create_keeps_the_token_of_the_sandbox(core):
     assert first._runtime_info.env_token == second._runtime_info.env_token == token
 
 
-async def test_a_second_create_that_fails_keeps_the_sandbox(core, monkeypatch):
-    await _create()
+@pytest.fixture
+def guest(monkeypatch):
+    """The steps that ran in the guest of each VM, in order. ``guest.error`` fails the next."""
+    monkeypatch.setattr(
+        native_module.native(), "resolve_image", lambda *args: SimpleNamespace(spacesd=True)
+    )
+    fake = SimpleNamespace(steps=[], error=None)
 
-    async def no_layers(self, info, image):
-        raise RuntimeError("layer failed")
+    async def apply_layers(self, info, image):
+        fake.steps.append((info.name, image._files))
+        if fake.error is not None:
+            raise fake.error
 
-    monkeypatch.setattr(native_module.NativeRuntime, "_apply_layers", no_layers)
+    monkeypatch.setattr(native_module.NativeRuntime, "_apply_layers", apply_layers)
+    return fake
+
+
+VM = Image.from_registry("registry.example/desktop:1", kind="vm").copy("app.conf", "/etc/app.conf")
+
+
+def _create_vm(name="dev"):
+    return Sandbox.create(
+        VM, name=name, local=True, runtime=NativeQEMURuntime(), telemetry_enabled=False
+    )
+
+
+async def test_a_second_create_does_not_copy_over_the_files_of_the_guest(core, guest):
+    first = await _create_vm()
+    assert guest.steps == [("dev", VM._files)]
+    assert not first._runtime_info.preexisting
+
+    second = await _create_vm()
+    assert second._runtime_info.preexisting
+    assert guest.steps == [("dev", VM._files)]
+
+
+async def test_a_sandbox_made_by_another_program_keeps_its_files(core, guest):
+    record = {"name": "dev", "runtime_type": "qemu", "services": {}}
+    sandbox_state._state_path("dev").write_text(json.dumps(record))
+    assert (await _create_vm())._runtime_info.preexisting
+    assert guest.steps == []
+
+
+async def test_a_second_create_finishes_the_steps_of_one_that_was_cut_short(
+    core, guest, monkeypatch
+):
+    async def killed(self, name):
+        """The process is gone before it can clean up."""
+
+    guest.error = RuntimeError("killed")
+    with monkeypatch.context() as patch:
+        patch.setattr(native_module.NativeRuntime, "_delete_quietly", killed)
+        with pytest.raises(RuntimeError, match="killed"):
+            await _create_vm()
+
+    # A create that fails does not cost the sandbox that was there, nor ends its setup.
+    guest.error = RuntimeError("layer failed")
     with pytest.raises(RuntimeError, match="layer failed"):
-        await _create()
+        await _create_vm()
     assert core.deleted == [] and sandbox_state.load("dev")
 
-    # One that this create did make is still cleaned up.
+    guest.error = None
+    await _create_vm()
+    await _create_vm()
+    assert len(guest.steps) == 3
+
+
+async def test_a_first_create_that_fails_deletes_its_sandbox(core, guest):
+    guest.error = RuntimeError("layer failed")
     with pytest.raises(RuntimeError, match="layer failed"):
-        await _create("new")
+        await _create_vm("new")
     assert core.deleted == ["new"]
 
 

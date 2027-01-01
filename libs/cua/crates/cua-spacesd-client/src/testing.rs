@@ -311,7 +311,9 @@ impl Proc {
 pub type AgentRunsPage = fn(&str) -> pb::ListAgentRunsResponse;
 
 /// What a test answers for a `sh -c` line: exit code, stdout and stderr, or
-/// `None` to leave the line to the mock.
+/// `None` to leave the line to the mock. On a multi-thread runtime it may block
+/// while the mock serves other calls; on a current-thread one nothing else runs
+/// until it returns.
 pub type ScriptHandler =
     Arc<dyn Fn(&MockState, &str) -> Option<(i32, Vec<u8>, Vec<u8>)> + Send + Sync>;
 
@@ -1524,6 +1526,18 @@ enum Script {
     Unknown(String),
 }
 
+/// Runs a test's code that may block. A blocked worker keeps the task it was to
+/// run next from the other workers: when that is the connection's, every call
+/// on the connection waits for the one that blocks.
+fn may_block<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        // There is no other worker to take over, and `block_in_place` panics.
+        RuntimeFlavor::CurrentThread => f(),
+        _ => tokio::task::block_in_place(f),
+    }
+}
+
 /// `whoami`, `id -un` and `id -u` answer for `user`.
 fn parse_script(cfg: &pb::ProcessConfig, user: &str) -> Script {
     let shell = cfg.command.ends_with("sh") || cfg.command.ends_with("bash");
@@ -1825,7 +1839,7 @@ impl ProcessService for Svc {
         let handler = self.0.script_handler.lock().unwrap().clone();
         let handled = handler.and_then(|answer| {
             let line = run.args.iter().find(|a| !a.starts_with('-'))?;
-            let (code, stdout, stderr) = answer(&self.0, line)?;
+            let (code, stdout, stderr) = may_block(|| answer(&self.0, line))?;
             Some(Script::Answered(code, stdout, stderr))
         });
         let script = handled

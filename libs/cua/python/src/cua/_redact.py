@@ -7,6 +7,7 @@ call would log its token. The fields themselves keep their values.
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
 
 from . import _native
@@ -46,6 +47,21 @@ SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     "ViewerLink": ("url",),
 }
 
+# Class -> the fields that hold a URL, which may carry `user:password@` or
+# `token@` (a private clone URL, a gateway). The rest of it is shown.
+URL_FIELDS: dict[str, tuple[str, ...]] = {
+    "AgentRunMcpServer": ("url",),
+    "AgentRunOptions": ("repo", "base_url"),
+    "McpConfig": ("url",),
+    "PersistentAgentInfo": ("base_url",),
+    "PersistentAgentOptions": ("base_url",),
+    "ServiceEndpoint": ("url",),
+    "SpaceAgentOptions": ("repo", "base_url"),
+}
+
+# Up to the last `@` before the path: a password may hold an unescaped one.
+_URL_CREDENTIALS = re.compile(r"(://)[^/?#]*@")
+
 
 def _mask(value: Any) -> Any:
     if isinstance(value, dict):
@@ -55,21 +71,27 @@ def _mask(value: Any) -> Any:
     return "***" if value else value
 
 
-def _redact(cls: Any, fields: tuple[str, ...]) -> None:
+def _mask_url(value: Any) -> Any:
+    return _URL_CREDENTIALS.sub(r"\1***@", value, count=1) if isinstance(value, str) else value
+
+
+def _redact(cls: Any, fields: tuple[str, ...], urls: tuple[str, ...]) -> None:
     plain = cls.__str__
 
     def __str__(self: Any) -> str:
         shown = copy.copy(self)
         for field in fields:
             setattr(shown, field, _mask(getattr(self, field)))
+        for field in urls:
+            setattr(shown, field, _mask_url(getattr(self, field)))
         return str(plain(shown))
 
     cls.__str__ = __str__
 
 
 def install() -> None:
-    for name, fields in SECRET_FIELDS.items():
+    for name in {**SECRET_FIELDS, **URL_FIELDS}:
         cls: Any = _native
         for part in name.split("."):
             cls = getattr(cls, part)
-        _redact(cls, fields)
+        _redact(cls, SECRET_FIELDS.get(name, ()), URL_FIELDS.get(name, ()))

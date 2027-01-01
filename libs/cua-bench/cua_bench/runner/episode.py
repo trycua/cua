@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import math
+import shutil
 import time
 from dataclasses import dataclass, field
 from numbers import Real
@@ -306,6 +307,25 @@ def _save_traces(
         print(f"✓ ATIF trajectory saved to {path}")
     except Exception as error:  # noqa: BLE001 - optional export
         print(f"Warning: Failed to write trajectory.json: {error}")
+
+
+def discard_evidence(output_dir: Path, task_index: int) -> None:
+    """Remove what an earlier :func:`run_episode` of this variant left in ``output_dir``.
+
+    Only for a directory that is the variant's own: ``trajectory.json`` and
+    ``imgs`` carry no task index. Raises ``OSError`` if something has to stay.
+    """
+    for name in (
+        "trajectory.json",
+        "imgs",
+        f"task_{task_index}_trace",
+        f"task_{task_index}_agent_logs",
+    ):
+        path = output_dir / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
 
 
 async def run_episode(

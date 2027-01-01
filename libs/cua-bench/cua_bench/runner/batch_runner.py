@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional, Protocol
 
 from ..sandboxes import Progress, explain_error, image_facts, open_sandbox
 from ..targets import EnvSpec, Target, TargetError
-from .episode import AgentOptions, run_episode
+from .episode import AgentOptions, discard_evidence, run_episode
 from .output import routed_stdio, task_log
 
 
@@ -304,8 +304,11 @@ class BatchRunner:
         agent_started = False
         job.output_dir.mkdir(parents=True, exist_ok=True)
         # An earlier run in the same --output-dir (or the attempt being retried)
-        # left its result here. If this one is killed, that must not pass for its own.
+        # left its result here. If this one is killed, that must not pass for its own,
+        # nor may the earlier trajectory, trace or agent logs if it fails before it
+        # writes any.
         (job.output_dir / "result.json").unlink(missing_ok=True)
+        discard_evidence(job.output_dir, job.variant)
         self._status(job, "starting")
 
         opener, attach = environment_for(spec, self._opener, self._attach)

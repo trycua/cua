@@ -1274,3 +1274,31 @@ async fn download_under_never_leaves_the_folder_or_replaces_a_file() {
         .unwrap_err();
     assert_eq!(std::fs::read_dir(root.join("a")).unwrap().count(), 1);
 }
+
+/// A mock's script handler that blocks holds up its own call only, even when
+/// the runtime has a single worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_blocked_script_handler_leaves_the_mock_serving() {
+    let srv = server().await;
+    let env = connect_to(&srv.url(), Transport::Native).await;
+    let (entered, mut blocked) = tokio::sync::mpsc::unbounded_channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    *srv.state.script_handler.lock().unwrap() = Some(Arc::new(move |_, line| {
+        if line != "hold" {
+            return None;
+        }
+        let _ = entered.send(());
+        // Bounded, so that a mock that is held up fails the test.
+        let released = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        Some((i32::from(released.is_err()), vec![], vec![]))
+    }));
+    let held = tokio::spawn({
+        let env = env.clone();
+        async move { env.run(Command::new("sh").args(["-c", "hold"])).await }
+    });
+    blocked.recv().await.unwrap();
+    assert_eq!(env.run("echo on").await.unwrap().stdout_str(), "on\n");
+    let _ = go.send(());
+    assert!(held.await.unwrap().unwrap().success());
+}

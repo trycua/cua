@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 import re
 
+import pytest
+
 import cua
 from cua import _native
 
@@ -59,6 +61,45 @@ def test_one_time_codes_and_links_that_grant_access_are_hidden():
         cua.BuildOptions(build_args={"NPM_TOKEN": "S3CR"}),
     ):
         assert "S3CR" not in str(shown)
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("https://S3CR@git.example/o/r.git", "https://***@git.example/o/r.git"),
+        ("https://bot:S3CR@git.example:8443/o/r", "https://***@git.example:8443/o/r"),
+        ("https://bot:S3@CR@git.example?ref=a@b", "https://***@git.example?ref=a@b"),
+        ("https://git.example/@scope/r", "https://git.example/@scope/r"),
+        ("git@git.example:o/r.git", "git@git.example:o/r.git"),
+        ("", ""),
+    ],
+)
+def test_the_credentials_in_a_url_are_hidden_and_the_rest_is_shown(url, shown):
+    records = [
+        (cua.AgentRunOptions(repo=url, base_url=url), ("repo", "base_url")),
+        (cua.SpaceAgentOptions(repo=url, base_url=url), ("repo", "base_url")),
+        (cua.PersistentAgentOptions(base_url=url), ("base_url",)),
+        (cua.AgentRunMcpServer(name="m", url=url), ("url",)),
+        (cua.McpConfig(url=url, headers=[]), ("url",)),
+        (cua.ServiceEndpoint(url=url, headers=[]), ("url",)),
+    ]
+    for record, fields in records:
+        for field in fields:
+            assert f"{field}={shown}" in str(record)
+            assert getattr(record, field) == url
+    assert "repo=None" in str(cua.AgentRunOptions())
+
+
+def test_every_repo_and_base_url_of_the_binding_is_covered():
+    from cua._redact import URL_FIELDS
+
+    missing = [
+        f"{name}.{field}"
+        for name, cls in _records()
+        for field in inspect.signature(cls.__init__).parameters
+        if field in ("repo", "base_url") and field not in URL_FIELDS.get(name, ())
+    ]
+    assert missing == []
 
 
 def _records():

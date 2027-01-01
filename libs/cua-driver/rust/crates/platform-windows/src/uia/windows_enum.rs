@@ -811,7 +811,7 @@ unsafe fn qt_native_ancestry(
         true => walker.GetFirstChildElement(n),
         false => walker.GetNextSiblingElement(n),
     };
-    let (mut node, mut came_from) = (element.clone(), None);
+    let (mut node, mut came_from, mut ancestors) = (element.clone(), None, Vec::new());
     for _ in 0..64 {
         let ok = if came_from.is_none() {
             live_plain_button(&node, cancelled)
@@ -838,17 +838,38 @@ unsafe fn qt_native_ancestry(
             qt_overlap_clear(same, || (!stop()).then(|| read_current_offscreen(c))?)
         })?;
         if native == root {
-            return (!stop()).then_some(());
+            return ancestors_contain_point(
+                point,
+                &ancestors,
+                &stop,
+                |a: &IUIAutomationElement| a.CurrentBoundingRectangle().ok(),
+            );
         }
         let parent = (!stop()).then(|| walker.GetParentElement(&node).ok())??;
         let rect = (!stop()).then(|| parent.CurrentBoundingRectangle().ok())??;
         if !point_in_rect_half_open(point, rect) {
             return None;
         }
+        ancestors.push(parent.clone());
         came_from = Some(node);
         node = parent;
     }
     None
+}
+
+fn ancestors_contain_point<T>(
+    point: (i32, i32),
+    ancestors: &[T],
+    stop: &impl Fn() -> bool,
+    rect_of: impl Fn(&T) -> Option<RECT>,
+) -> Option<()> {
+    for ancestor in ancestors {
+        let rect = (!stop()).then(|| rect_of(ancestor))??;
+        if !point_in_rect_half_open(point, rect) {
+            return None;
+        }
+    }
+    (!stop()).then_some(())
 }
 
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
@@ -1974,6 +1995,39 @@ mod tests {
         assert!(point_in_rect_half_open((50, 10), viewport));
         viewport.right = 10;
         assert!(!point_in_rect_half_open((10, 10), viewport));
+        // A viewport that shrinks during traversal must fail post-walk
+        // ancestor revalidation on both token and coordinate paths.
+        let root = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let initial_vp = RECT {
+            left: 10,
+            top: 10,
+            right: 200,
+            bottom: 200,
+        };
+        let shrunk_vp = RECT {
+            bottom: 40,
+            ..initial_vp
+        };
+        assert_eq!(
+            ancestors_contain_point((50, 60), &[initial_vp, root], &|| false, |&r| Some(r)),
+            Some(())
+        );
+        let clear = ancestors_contain_point((50, 60), &[shrunk_vp, root], &|| false, |&r| Some(r))
+            .is_some();
+        assert!(!clear);
+        assert_eq!(
+            classify_qt_live_target(Some(true), Some((50, 60)), None, clear),
+            QtLiveClickTarget::OffscreenOrClipped
+        );
+        assert_eq!(
+            ancestors_contain_point((50, 60), &[initial_vp, root], &|| true, |&r| Some(r)),
+            None
+        );
     }
 
     #[test]

@@ -170,6 +170,23 @@ impl DaemonRequest {
         }
     }
 
+    /// Read TCC and gate state in the daemon process without prompting.
+    pub fn status() -> Self {
+        Self::direct("status", None)
+    }
+
+    /// Bind this connection to a new policy or replace its current policy.
+    /// There is deliberately no session selector or floor setter.
+    pub fn set_policy(policy: serde_json::Value, permission_ui: bool) -> Self {
+        Self::direct(
+            "set_policy",
+            Some(serde_json::json!({
+                "policy": policy,
+                "permission_ui": permission_ui,
+            })),
+        )
+    }
+
     /// Asks a daemon for its read-only, content-free authorization state
     /// (including permission mode and active launch grants).
     pub fn authorization_status() -> Self {

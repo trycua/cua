@@ -14,6 +14,23 @@ use serde_json::{json, Value};
 use super::claim::read_pid_file;
 use super::{send_request, DaemonRequest};
 
+/// The SDK probes the process holding the OS grants. A standalone macOS
+/// bundle supplies its own identity, while embedded hosts keep theirs.
+pub(super) async fn status(sdk: &cua_driver_live::SdkAdapter) -> super::DaemonResponse {
+    match sdk.driver().daemon_status().await {
+        Ok(status) => {
+            let mut value = json!(status);
+            #[cfg(target_os = "macos")]
+            if crate::bundle::is_executable_inside_cuadriver_app() {
+                value["bundle_id"] = json!(crate::bundle::bundle_id());
+            }
+            value["ready"] = json!(!status.permissions_pending);
+            super::DaemonResponse::ok(value)
+        }
+        Err(e) => super::DaemonResponse::err(e.to_string(), 70),
+    }
+}
+
 /// How long `stop` waits for a starting daemon to answer before it gives up.
 const STOP_STARTING_WAIT: Duration = Duration::from_secs(10);
 

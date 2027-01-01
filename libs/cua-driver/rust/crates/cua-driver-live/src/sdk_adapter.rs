@@ -272,9 +272,15 @@ impl SdkAdapter {
         // its early guard sees. Explicit sessions use their public label;
         // unnamed sessions use the transport-minted lifecycle id. Tracking
         // both shapes lets an explicit start_session revive either episode.
-        let mirror_session = named_session(&arguments, "session")
-            .or(owner)
-            .map(str::to_owned);
+        // The socket lease owns lifecycle and teardown for policy clients.
+        // Never retain their unguessable transport IDs in the legacy index.
+        let mirror_session = if owner.is_some_and(cua_driver_core::wire::PolicyLease::reserved) {
+            None
+        } else {
+            named_session(&arguments, "session")
+                .or(owner)
+                .map(str::to_owned)
+        };
         let mut ending_tombstone = None;
         if let Some(session) = &mirror_session {
             let mut sessions = self.public_sessions.lock().unwrap();

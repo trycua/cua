@@ -40,6 +40,11 @@ mod abi;
 mod activity_observer;
 mod authorization_host;
 mod embedded;
+mod permission;
+pub use permission::{
+    AskReply, AskRequest, DaemonState, DaemonStatus, Delivery, PermissionOnboarding, PermissionUI,
+    Policy, PolicyDecision, PolicyRule,
+};
 pub mod remote;
 pub mod remote_foreign;
 pub mod remote_mcp;
@@ -358,19 +363,23 @@ impl CuaDriver {
 }
 
 struct DaemonBackend {
+    policy: permission::connection::Transport,
     socket_path: String,
     transport_session: String,
 }
 
 impl DaemonBackend {
-    fn new(socket_path: String) -> Arc<Self> {
+    fn new(socket_path: String, ui: Option<Arc<dyn PermissionUI>>) -> Arc<Self> {
+        let mut policy = permission::connection::Transport::default();
+        policy.ui = ui;
         Arc::new(Self {
+            policy,
             socket_path,
             transport_session: format!("sdk-{}", uuid::Uuid::new_v4()),
         })
     }
 
-    async fn compatible_metadata(&self) -> Result<DaemonMetadata, DriverError> {
+    async fn endpoint_metadata(&self) -> Result<DaemonMetadata, DriverError> {
         // Local socket paths can be rebound by a replacement daemon between
         // calls. Re-negotiate every action instead of caching a successful
         // result from an earlier process generation.
@@ -383,11 +392,9 @@ impl DaemonBackend {
             })?;
         check_daemon_metadata(&socket_path, reply)
     }
-}
 
-impl Drop for DaemonBackend {
-    fn drop(&mut self) {
-        let request = DaemonRequest {
+    fn end_request(&self) -> DaemonRequest {
+        DaemonRequest {
             method: "session_end".into(),
             name: None,
             args: None,
@@ -396,8 +403,15 @@ impl Drop for DaemonBackend {
             client_kind: Some(DaemonClientKind::Unknown),
             display_frame_path: None,
             display_frame_info: None,
-        };
-        let _ = send_request(&self.socket_path, &request);
+        }
+    }
+}
+
+impl Drop for DaemonBackend {
+    fn drop(&mut self) {
+        if self.policy.legacy() {
+            let _ = send_request(&self.socket_path, &self.end_request());
+        }
     }
 }
 
@@ -1287,6 +1301,14 @@ fn connect_for_client(
     socket_path: Option<String>,
     client_kind: DaemonClientKind,
 ) -> Result<Arc<CuaDriver>, DriverError> {
+    connect_for_client_with_ui(socket_path, client_kind, None)
+}
+
+fn connect_for_client_with_ui(
+    socket_path: Option<String>,
+    client_kind: DaemonClientKind,
+    ui: Option<Arc<dyn PermissionUI>>,
+) -> Result<Arc<CuaDriver>, DriverError> {
     let socket_path =
         socket_path.unwrap_or_else(|| AppPaths::for_namespace(RELEASE_NAMESPACE).socket);
     if socket_path.trim().is_empty() {
@@ -1295,7 +1317,7 @@ fn connect_for_client(
         });
     }
     Ok(Arc::new(CuaDriver {
-        backend: DriverBackend::Daemon(DaemonBackend::new(socket_path)),
+        backend: DriverBackend::Daemon(DaemonBackend::new(socket_path, ui)),
         client_kind,
     }))
 }
@@ -1625,9 +1647,6 @@ impl CuaDriver {
             DriverBackend::PrivateWorker(worker) => worker.list_tools().await?,
             DriverBackend::Remote(remote) => remote.list_tools().await?,
             DriverBackend::Daemon(daemon) => {
-                daemon.compatible_metadata().await?;
-                let socket_path = daemon.socket_path.clone();
-                let request_path = socket_path.clone();
                 let request = DaemonRequest {
                     method: "list".into(),
                     name: None,
@@ -1638,16 +1657,7 @@ impl CuaDriver {
                     display_frame_path: None,
                     display_frame_info: None,
                 };
-                let response =
-                    tokio::task::spawn_blocking(move || send_request(&request_path, &request))
-                        .await
-                        .map_err(|error| DriverError::Protocol {
-                            reason: format!("list task failed: {error}"),
-                        })?
-                        .map_err(|error| DriverError::Transport {
-                            socket_path,
-                            reason: error.to_string(),
-                        })?;
+                let response = daemon.request(request).await?;
                 if !response.ok {
                     return Err(DriverError::Protocol {
                         reason: response
@@ -1747,13 +1757,13 @@ impl CuaDriver {
     }
 
     /// Stop accepting new embedded operations. Repeated calls are harmless;
-    /// daemon compatibility clients do not own the daemon and therefore no-op.
+    /// a policy client closes only its socket, leaving the shared daemon running.
     pub async fn shutdown(&self) -> Result<(), DriverError> {
         match &self.backend {
             DriverBackend::Embedded(runtime) => runtime.shutdown().await?,
             DriverBackend::PrivateWorker(worker) => worker.shutdown().await?,
             DriverBackend::Remote(remote) => remote.shutdown().await?,
-            DriverBackend::Daemon(_) => {}
+            DriverBackend::Daemon(daemon) => daemon.policy.close().await,
         }
         Ok(())
     }
@@ -2042,9 +2052,6 @@ impl CuaDriver {
             DriverBackend::PrivateWorker(worker) => worker.invoke(name, arguments, None).await,
             DriverBackend::Remote(remote) => remote.invoke(name, arguments).await,
             DriverBackend::Daemon(daemon) => {
-                daemon.compatible_metadata().await?;
-                let socket_path = daemon.socket_path.clone();
-                let request_path = socket_path.clone();
                 let request = DaemonRequest {
                     method: "call".into(),
                     name: Some(name.into()),
@@ -2055,16 +2062,7 @@ impl CuaDriver {
                     display_frame_path: None,
                     display_frame_info: None,
                 };
-                let response =
-                    tokio::task::spawn_blocking(move || send_request(&request_path, &request))
-                        .await
-                        .map_err(|error| DriverError::Protocol {
-                            reason: format!("{name} transport task failed: {error}"),
-                        })?
-                        .map_err(|error| DriverError::Transport {
-                            socket_path,
-                            reason: error.to_string(),
-                        })?;
+                let response = daemon.request(request).await?;
                 if !response.ok {
                     return Err(DriverError::Tool {
                         tool: name.into(),

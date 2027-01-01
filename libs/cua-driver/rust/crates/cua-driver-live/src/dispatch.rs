@@ -101,6 +101,7 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
     if !known_tool {
         return fail(observation, format!("Unknown tool: {tool_name}"), 64);
     }
+    cua_driver_core::restrictions::refresh_user_policy().await;
     if let Err(error) = cua_driver_core::restrictions::authorize_tool_call(&tool_name, &args) {
         return fail(observation, error.to_string(), 1);
     }

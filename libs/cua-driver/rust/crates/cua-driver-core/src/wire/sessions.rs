@@ -84,6 +84,10 @@ impl PolicyLease {
         self.client.replace(policy);
     }
 
+    pub fn restrictions(&self) -> Restrictions {
+        self.wire.driver.base().intersect(&self.client.current())
+    }
+
     fn revoke(&self) -> Vec<Arc<dyn Bound>> {
         let mut clients = self.wire.clients.lock().unwrap();
         if clients.remove(&self.owner).is_none() {

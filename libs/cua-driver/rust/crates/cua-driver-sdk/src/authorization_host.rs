@@ -70,13 +70,18 @@ pub trait DriverAuthorizationHost: Send + Sync {
     ) -> Result<DriverAuthorizationDecision, DriverAuthorizationHostError>;
 }
 
-pub(crate) struct SdkDriverAuthorizationHost {
-    host: Arc<dyn DriverAuthorizationHost>,
+pub(crate) enum SdkDriverAuthorizationHost {
+    Legacy(Arc<dyn DriverAuthorizationHost>),
+    Ui(Arc<dyn crate::PermissionUI>),
 }
 
 impl SdkDriverAuthorizationHost {
     pub(crate) fn new(host: Arc<dyn DriverAuthorizationHost>) -> Arc<Self> {
-        Arc::new(Self { host })
+        Arc::new(Self::Legacy(host))
+    }
+
+    pub(crate) fn ui(ui: Arc<dyn crate::PermissionUI>) -> Arc<Self> {
+        Arc::new(Self::Ui(ui))
     }
 
     pub(crate) fn adapt(
@@ -93,8 +98,16 @@ impl ProtectedConsentProvider for SdkDriverAuthorizationHost {
     }
 
     async fn request_consent(&self, request: &ConsentRequest) -> Result<ProviderDecision, String> {
-        let decision = self
-            .host
+        let host = match self {
+            Self::Ui(ui) => {
+                return Ok(ProviderDecision {
+                    action: ui.show_prompt(request.into()).await.into(),
+                    request_digest: request.request_digest.clone(),
+                })
+            }
+            Self::Legacy(host) => host,
+        };
+        let decision = host
             .authorize(export_request(request)?)
             .await
             .map_err(|error| error.to_string())?;

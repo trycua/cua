@@ -9,6 +9,8 @@
 //! Request shapes:
 //!   {"method":"call","name":"<tool>","args":{...}}
 //!   {"method":"list"}
+//!   {"method":"status"}
+//!   {"method":"set_policy","args":{"rules":[{"tool":"list_apps","decision":"allow"}]}}
 //!   {"method":"describe","name":"<tool>"}
 //!   {"method":"shutdown"}
 //!
@@ -33,6 +35,7 @@ mod connection;
 mod control;
 mod grants;
 mod listener;
+mod policy;
 
 use std::future::{pending, Future};
 use std::sync::Arc;
@@ -213,6 +216,17 @@ async fn serve_claimed_socket(
     tokio::pin!(shutdown_reason);
 
     let mut connections = tokio::task::JoinSet::new();
+    // Also pick up changes during a long-running prompt or an idle client.
+    // Every call still refreshes the file before admission, so correctness
+    // never depends on the polling interval.
+    if std::env::var_os(cua_driver_core::restrictions::POLICY_FILE_ENV).is_some() {
+        connections.spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                cua_driver_core::restrictions::refresh_user_policy().await;
+            }
+        });
+    }
     let result = loop {
         tokio::select! {
             client = listener.accept() => match client {

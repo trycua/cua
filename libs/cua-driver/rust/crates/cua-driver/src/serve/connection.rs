@@ -16,7 +16,9 @@ use tokio::sync::{oneshot, Mutex};
 
 use super::grants::{self, GrantCoordinator};
 use super::listener::Client;
+use super::policy::SocketPolicy;
 use super::{DaemonRequest, DaemonResponse};
+use cua_driver_core::wire::PolicyLease;
 
 /// State every connection of one daemon shares.
 #[derive(Clone)]
@@ -52,6 +54,25 @@ impl Service {
         self
     }
 
+    pub(super) async fn invoke(&self, request: DaemonRequest) -> DaemonResponse {
+        let sdk = &self.sdk;
+        #[cfg(target_os = "macos")]
+        if request.name.as_deref() == Some("get_window_state") {
+            if let (Some(root), Some(path)) = (
+                self.display_frame_root.clone(),
+                request.display_frame_path.as_deref(),
+            ) {
+                let handoff = display_frame_handoff(root, path, &request);
+                return cua_driver_core::desktop_state::Dispatch::with_display_frame(
+                    handoff,
+                    cua_driver_live::invoke_daemon_tool(sdk, request),
+                )
+                .await;
+            }
+        }
+        cua_driver_live::invoke_daemon_tool(sdk, request).await
+    }
+
     /// Serve one authenticated client until it disconnects.
     pub(super) async fn serve(self, client: Client) {
         let mut connection = Connection {
@@ -59,6 +80,7 @@ impl Service {
             is_embedded_host: client.is_embedded_host,
             control_session: None,
             trusted: None,
+            policy: None,
         };
         connection.run(client.reader, client.writer).await;
         connection.release().await;
@@ -71,6 +93,7 @@ struct Connection {
     /// Legacy `session_begin` binds cleanup to the control connection.
     control_session: Option<String>,
     trusted: Option<TrustedConnectionSession>,
+    policy: Option<SocketPolicy>,
 }
 
 async fn reply(writer: &mut lanes::ServerWriter, response: DaemonResponse) -> anyhow::Result<()> {
@@ -111,7 +134,7 @@ async fn disconnected(reader: &mut (impl AsyncBufRead + Unpin), ahead: &mut Vec<
 
 impl Connection {
     fn is_fresh(&self) -> bool {
-        self.control_session.is_none() && self.trusted.is_none()
+        self.control_session.is_none() && self.trusted.is_none() && self.policy.is_none()
     }
 
     async fn run(
@@ -123,7 +146,14 @@ impl Connection {
         let mut ahead = std::io::Cursor::new(Vec::new());
         loop {
             let mut lines = lanes::Lines::new((&mut ahead).chain(&mut reader), lanes::MAX_REPLY);
-            let Ok(Some(line)) = lines.next().await else {
+            let next = match self.policy.as_ref().and_then(SocketPolicy::deadline) {
+                Some(end) => match tokio::time::timeout_at(end, lines.next()).await {
+                    Ok(input) => input,
+                    Err(_) => return,
+                },
+                None => lines.next().await,
+            };
+            let Ok(Some(line)) = next else {
                 return;
             };
             if ahead.position() == ahead.get_ref().len() as u64 {
@@ -132,6 +162,9 @@ impl Connection {
             let request: DaemonRequest = match serde_json::from_slice(&line) {
                 Ok(request) => request,
                 Err(error) => {
+                    if let Some(policy) = self.policy.as_mut() {
+                        policy.set(None);
+                    }
                     let response = DaemonResponse::err(format!("JSON parse error: {error}"), 65);
                     if reply(&mut writer, response).await.is_err() {
                         return;
@@ -139,7 +172,45 @@ impl Connection {
                     continue;
                 }
             };
+            if request
+                .session_id
+                .as_deref()
+                .is_some_and(PolicyLease::reserved)
+                || request.session_id.is_some()
+                    && (request.method == "set_policy" || self.policy.is_some())
+            {
+                if reply(
+                    &mut writer,
+                    DaemonResponse::err("caller-supplied policy identity", 77),
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            if self.policy.is_some() && request.method == "session_end" {
+                let _ = reply(&mut writer, DaemonResponse::ok(json!({"session_end":true}))).await;
+                return;
+            }
             let response = match request.method.as_str() {
+                method
+                    if self.policy.is_some()
+                        && !matches!(
+                            method,
+                            "metadata"
+                                | "status"
+                                | "authorization_status"
+                                | "list"
+                                | "describe"
+                                | "call"
+                                | "set_policy"
+                                | "answer_prompt"
+                        ) =>
+                {
+                    DaemonResponse::err("method unavailable on a policy-bound connection", 77)
+                }
                 // The stream methods hand the whole connection to another
                 // protocol, so they never return here.
                 "session_begin" if request.args.is_some() => match self.lane_surface(request) {
@@ -162,7 +233,7 @@ impl Connection {
                     }
                     Err(refusal) => refusal,
                 },
-                "call" | "trusted_session_call" => tokio::select! {
+                "call" | "trusted_session_call" | "answer_prompt" => tokio::select! {
                     biased;
                     () = disconnected(&mut reader, ahead.get_mut()) => {
                         // Dropping answer also drops the request's focus loan.
@@ -204,14 +275,33 @@ impl Connection {
                 #[cfg(target_os = "macos")]
                 self.service.display_frame_root.is_some(),
             ),
-            "list" => DaemonResponse::ok(sdk.daemon_tools_list().await),
+            "status" => super::control::status(sdk).await,
+            "list" => {
+                cua_driver_core::restrictions::refresh_user_policy().await;
+                let mut list = sdk.daemon_tools_list().await;
+                if let (Some(policy), Some(tools)) = (&self.policy, list["tools"].as_array_mut()) {
+                    let rules = policy.restrictions();
+                    tools.retain(|tool| {
+                        tool["name"]
+                            .as_str()
+                            .is_some_and(|name| rules.listable(name))
+                    });
+                }
+                DaemonResponse::ok(list)
+            }
             "describe" => {
                 let name = request.name.as_deref().unwrap_or("");
                 sdk.describe(name)
+                    .filter(|_| {
+                        self.policy
+                            .as_ref()
+                            .is_none_or(|p| p.restrictions().listable(name))
+                    })
                     .map(DaemonResponse::ok)
                     .unwrap_or_else(|| DaemonResponse::err(format!("Unknown tool: {name}"), 64))
             }
             "authorization_status" => {
+                cua_driver_core::restrictions::refresh_user_policy().await;
                 DaemonResponse::ok(service_authorization_status(self.is_embedded_host))
             }
             "grant_challenge" | "grant_authorization" => {
@@ -235,22 +325,25 @@ impl Connection {
                 let args = request.args.unwrap_or_default();
                 respond(grants::revoke(sdk, &args).await, 64)
             }
-            "call" => {
-                #[cfg(target_os = "macos")]
-                if request.name.as_deref() == Some("get_window_state") {
-                    if let (Some(root), Some(path)) = (
-                        self.service.display_frame_root.clone(),
-                        request.display_frame_path.as_deref(),
-                    ) {
-                        let handoff = display_frame_handoff(root, path, &request);
-                        return cua_driver_core::desktop_state::Dispatch::with_display_frame(
-                            handoff,
-                            cua_driver_live::invoke_daemon_tool(sdk, request),
-                        )
-                        .await;
-                    }
+            "call" => match self.policy.as_mut() {
+                Some(policy) => policy.call(self.service.clone(), request).await,
+                None => self.service.invoke(request).await,
+            },
+            "answer_prompt" => match self.policy.as_mut() {
+                Some(policy) => policy.answer(request.args).await,
+                None => DaemonResponse::err("no permission prompt on this connection", 77),
+            },
+            "set_policy" => {
+                if self.is_fresh() {
+                    self.policy = match SocketPolicy::new(sdk) {
+                        Ok(client) => Some(client),
+                        Err(error) => return error,
+                    };
                 }
-                cua_driver_live::invoke_daemon_tool(sdk, request).await
+                match self.policy.as_mut() {
+                    Some(policy) => policy.set(request.args),
+                    None => DaemonResponse::err("connection already bound to a session", 77),
+                }
             }
             "trusted_session_begin" | "trusted_session_resume" => {
                 self.begin_trusted_session(request).await
@@ -356,6 +449,9 @@ impl Connection {
 
     /// EOF, pipe break and write failure all release the same owner.
     async fn release(self) {
+        if let Some(policy) = self.policy {
+            policy.close().await;
+        }
         if let Some(sid) = self.control_session {
             self.service.sdk.end_transport_sessions(&sid);
         }

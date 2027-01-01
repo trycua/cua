@@ -625,18 +625,25 @@ impl<O: Os> Session<O> {
                     .get(&Pid(p.pid as u32))
                     .is_some_and(|old| old.matches(p))
         });
-        if kill && self.mode == PermissionMode::Standard && !launched {
-            return Err(protected_refusal(
-                "foreign_process_termination_denied",
-                "only a process launched by this session can be terminated in standard mode",
-            )
-            .into());
-        }
-        if kill
-            && self.mode != PermissionMode::Unrestricted
-            && process.as_ref().is_none_or(|p| p.start_time.is_none())
-        {
-            return Err(Refusal::Denied("cannot identify process instance".into()));
+        let mut facts = Evidence {
+            launched,
+            existing_profile: attach,
+            process: process.as_ref(),
+            internal_view: cmd.internal_view,
+            pid: cmd.resolved_pid(),
+            window_id: cmd.window(),
+            ..Evidence::default()
+        };
+        let mode = self.mode.policy().verdict(name, cmd.arguments(), &facts);
+        if mode == Decision::Deny {
+            return Err(match self.mode {
+                PermissionMode::Standard => protected_refusal(
+                    "foreign_process_termination_denied",
+                    "only a process launched by this session can be terminated in standard mode",
+                )
+                .into(),
+                _ => Refusal::Denied("cannot identify process instance".into()),
+            });
         }
         let identity = if access.effective.needs_app() {
             cmd.resolved_pid()
@@ -666,19 +673,12 @@ impl<O: Os> Session<O> {
                 origin = Some(live);
             }
         }
-        let facts = Evidence {
-            launched,
-            process: process.as_ref(),
-            internal_view: cmd.internal_view,
-            bundle: identity.bundle_id.as_deref(),
-            names: &identity.names,
-            pid: cmd.resolved_pid(),
-            window_id: cmd.window(),
-            origin: origin.as_deref(),
-        };
+        facts.bundle = identity.bundle_id.as_deref();
+        facts.names = &identity.names;
+        facts.origin = origin.as_deref();
         // A socket may resolve its own Ask. An Ask from a floor or a
         // protected browser attachment can only go to a trusted host.
-        let mut trusted_only = false;
+        let mut trusted_only = attach;
         let mut evaluate = |args: Arguments<'_>| -> Result<bool, Refusal> {
             let floor = access
                 .floor
@@ -710,8 +710,7 @@ impl<O: Os> Session<O> {
                 ask |= evaluate(Arguments::Wire(&resolved, cmd.target.delivery))?;
             }
         }
-        if attach && self.mode == PermissionMode::Standard && services.provider.is_some() {
-            trusted_only = true;
+        if mode == Decision::Ask && services.provider.is_some() {
             if let (Some(engine), Some(pid), Some(window)) =
                 (&services.browser, pid, cmd.target.window_id)
             {
@@ -768,8 +767,7 @@ impl<O: Os> Session<O> {
             if ask && approved.is_none() {
                 return Err(Refusal::NeedsConsent(Box::new(prompt)));
             }
-            if let (true, Some(expires), Body::Browser(browser)) =
-                (attach && trusted_only, approved, &mut cmd.body)
+            if let (true, Some(expires), Body::Browser(browser)) = (attach, approved, &mut cmd.body)
             {
                 let state = self.life.state.lock().unwrap();
                 if state.generation != access.generation || state.phase != Phase::Open {

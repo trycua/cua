@@ -64,6 +64,8 @@ pub struct Match {
     pub constraints: BTreeMap<String, Constraint>,
     // Only trusted document compilers can install native resource predicates.
     #[serde(skip)]
+    native: Option<fn(&Evidence<'_>) -> bool>,
+    #[serde(skip)]
     outside: Option<Arc<manifest::CapabilityManifest>>,
     #[serde(skip)]
     excluded: Option<Arc<excluded_apps::ExclusionRule>>,
@@ -207,6 +209,7 @@ impl<'a> Arguments<'a> {
 pub(crate) struct Evidence<'a> {
     pub process: Option<&'a ProcessFingerprint>,
     pub launched: bool,
+    pub existing_profile: bool,
     pub internal_view: bool,
     pub bundle: Option<&'a str>,
     pub names: &'a [String],
@@ -259,6 +262,7 @@ impl Match {
             || self.tab_id.is_some()
             || self.origin.is_some()
             || !self.constraints.is_empty()
+            || self.native.is_some()
             || self.outside.is_some()
             || self.excluded.is_some()
     }
@@ -273,6 +277,7 @@ impl Match {
         if self
             .delivery
             .is_some_and(|d| Some(d) != args.delivery(tool))
+            || self.native.is_some_and(|predicate| !predicate(facts))
             || !args.satisfies(&self.constraints)
         {
             return false;
@@ -454,7 +459,16 @@ impl Policy {
     }
 
     pub fn decision(&self, tool: &str, args: &Value) -> Decision {
-        self.first(tool, Arguments::wire(args), &Evidence::default())
+        self.verdict(tool, Arguments::wire(args), &Evidence::default())
+    }
+
+    pub(crate) fn verdict(
+        &self,
+        tool: &str,
+        args: Arguments<'_>,
+        facts: &Evidence<'_>,
+    ) -> Decision {
+        self.first(tool, args, facts)
             .map_or(Decision::Deny, |rule| rule.decision)
     }
 

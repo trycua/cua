@@ -18,6 +18,39 @@ pub enum PermissionMode {
 }
 
 impl PermissionMode {
+    /// Compile the startup mode once. The mode contributes native predicates
+    /// without granting a tool the other documents would refuse. A browser
+    /// Ask can already be satisfied by the operator's verified product grant.
+    pub(crate) fn policy(self) -> &'static Policy {
+        static MODES: OnceLock<[Policy; 3]> = OnceLock::new();
+        let [standard, bounded, unrestricted] = MODES.get_or_init(|| {
+            let mut foreign = Rule::new("kill_app", Decision::Deny);
+            foreign.when.native = Some(|facts| !facts.launched);
+            let mut unidentified = Rule::new("kill_app", Decision::Deny);
+            unidentified.when.native =
+                Some(|facts| facts.process.is_none_or(|p| p.start_time.is_none()));
+            let mut existing = Rule::new("browser_prepare", Decision::Ask);
+            existing.when.native = Some(|facts| facts.existing_profile);
+            let compile = |mut rules: Vec<Rule>| {
+                rules.push(Rule::new("*", Decision::Allow));
+                Policy {
+                    rules,
+                    ..Policy::default()
+                }
+            };
+            [
+                compile(vec![foreign, existing]),
+                compile(vec![unidentified]),
+                compile(vec![]),
+            ]
+        });
+        match self {
+            Self::Standard => standard,
+            Self::Bounded => bounded,
+            Self::Unrestricted => unrestricted,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",

@@ -58,6 +58,7 @@
   "computers.add.waiting": "Waiting for the computer…",
   "computers.add.more": "More",
   "computers.add.revoke": "Revoke",
+  "computers.add.revoke_failed": "Couldn't revoke this code",
   "computers.add.set_up_by_hand": "Set it up by hand",
   "computers.add.enter_trust": "Only use a code you made or got from someone you trust.",
   "computers.add.join_from_link": "A link you opened filled in this code.",

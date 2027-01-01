@@ -91,7 +91,7 @@ export interface PairingHook extends PairingState {
   now: number;
   /** Makes a new code (after one was revoked, or a failure; an expired one is replaced by itself). */
   renew(): void;
-  /** Revokes the active code. */
+  /** Revokes the active code; rejects when it was not revoked, and the code stays active. */
   revoke(): Promise<void>;
 }
 

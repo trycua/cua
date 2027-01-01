@@ -184,16 +184,33 @@ pub fn modifier_keys(names: &[String]) -> Result<Vec<i32>, String> {
         .collect()
 }
 
-/// `"ctrl+shift+t"` (or `"ctrl shift t"`) as keys.
+/// `"ctrl+shift+t"` (or `"ctrl shift t"`) as keys. A `+` separates the keys
+/// around it; anywhere else it is the plus key, as in `"ctrl++"`.
 pub fn hotkey_keys(spec: &str) -> Result<Vec<pb::KeyInput>, String> {
-    let parts: Vec<&str> = spec
-        .split(|c: char| c == '+' || c.is_whitespace())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
+    let mut keys = Vec::new();
+    let mut after_key = false;
+    let mut rest = spec.trim();
+    while !rest.is_empty() {
+        let (part, tail) = if rest.starts_with('+') {
+            rest.split_at(1)
+        } else {
+            let end = rest
+                .find(|c: char| c == '+' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        rest = tail.trim_start();
+        if part == "+" && after_key && !rest.is_empty() {
+            after_key = false;
+        } else {
+            keys.push(key_input(part)?);
+            after_key = true;
+        }
+    }
+    if keys.is_empty() {
         return Err("keys should not be empty".into());
     }
-    parts.iter().map(|p| key_input(p)).collect()
+    Ok(keys)
 }
 
 /// Wheel direction and amount as (delta x, delta y) in lines: down and right
@@ -1761,6 +1778,25 @@ mod tests {
         assert_eq!(button_of(None).unwrap(), pb::MouseButton::Left);
         assert_eq!(button_of(Some("Right")).unwrap(), pb::MouseButton::Right);
         assert!(button_of(Some("laser")).is_err());
+    }
+
+    #[test]
+    fn a_hotkey_can_contain_the_plus_key() {
+        for (spec, want) in [
+            ("ctrl++", &["ctrl", "+"][..]),
+            ("ctrl+shift++", &["ctrl", "shift", "+"]),
+            ("ctrl + +", &["ctrl", "+"]),
+            ("ctrl +", &["ctrl", "+"]),
+            ("ctrl+++t", &["ctrl", "+", "t"]),
+            ("+", &["+"]),
+            // A plus between two keys only separates them.
+            ("ctrl+t", &["ctrl", "t"]),
+            ("ctrl + t", &["ctrl", "t"]),
+            ("ctrl shift t", &["ctrl", "shift", "t"]),
+        ] {
+            let want: Vec<_> = want.iter().map(|k| key_input(k).unwrap()).collect();
+            assert_eq!(hotkey_keys(spec), Ok(want), "{spec:?}");
+        }
     }
 
     #[test]

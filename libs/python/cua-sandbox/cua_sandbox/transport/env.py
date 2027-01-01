@@ -181,16 +181,39 @@ def _point(x: float, y: float) -> dict:
     return {"x": float(x), "y": float(y)}
 
 
+def _abnormal_end(exit_info: Any) -> Optional[str]:
+    """Why a command did not run to its own end, or ``None`` when it did."""
+    if exit_info.timed_out:
+        return "the command was stopped because it ran longer than its timeout"
+    if exit_info.error:
+        return f"the command could not be run: {exit_info.error}"
+    if exit_info.code is None and not exit_info.success:
+        # The name also covers signals that `signal` cannot hold, such as SEGV.
+        name = getattr(exit_info, "signal_name", None) or exit_info.signal
+        return f"the command was ended by signal {name}" if name else None
+    return None
+
+
 def _output_dict(output: Any) -> Dict[str, Any]:
-    """A ``ProcessOutput`` in the shape the interfaces already accept."""
+    """A ``ProcessOutput`` in the shape the interfaces already accept.
+
+    The reason of an abnormal end goes at the end of stderr: a guest writes
+    nothing there itself, and callers see only the output and the exit code.
+    """
     exit_info = output.exit
-    code = exit_info.code
+    # A command can answer the signal of its timeout with exit code 0.
+    success = bool(exit_info.success) and not exit_info.timed_out
+    code = None if exit_info.timed_out else exit_info.code
     if code is None:
-        code = 0 if exit_info.success else -1
+        code = 0 if success else -1
     stdout = bytes(output.stdout or output.pty or b"").decode("utf-8", "replace")
     stderr = bytes(output.stderr or b"").decode("utf-8", "replace")
+    reason = _abnormal_end(exit_info)
+    if reason:
+        separator = "\n" if stderr and not stderr.endswith("\n") else ""
+        stderr = f"{stderr}{separator}cua: {reason}\n"
     result: Dict[str, Any] = {
-        "success": bool(exit_info.success),
+        "success": success,
         "stdout": stdout,
         "stderr": stderr,
         "return_code": code,

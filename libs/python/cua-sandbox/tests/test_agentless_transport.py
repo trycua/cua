@@ -37,7 +37,7 @@ class _Handle:
         return SimpleNamespace(
             stdout=b"ProductName:\tmacOS\n",
             stderr=b"warn\n",
-            exit=SimpleNamespace(code=0, success=True),
+            exit=SimpleNamespace(code=0, signal=None, timed_out=False, error=None, success=True),
         )
 
     async def guest_screenshot(self):

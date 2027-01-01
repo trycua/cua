@@ -1307,8 +1307,10 @@ impl Open {
                     && pool.try_lock().is_ok_and(|a| {
                         !a.holder_live(now)
                             && Arc::strong_count(&a.mailbox) == 1
-                            // A page on its way to a slow reader.
-                            && Arc::strong_count(&a.reads.account) == 1
+                            // Something on its way to a slow reader.
+                            && [&a.reads, &a.mailbox.requests, &a.mailbox.answers]
+                                .iter()
+                                .all(|sent| Arc::strong_count(&sent.account) == 1)
                     })
             })
     }
@@ -1869,23 +1871,27 @@ struct AppendBody {
 async fn append(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    PoolJson(body, _bytes): PoolJson<AppendBody>,
+    PoolJson(body, counted): PoolJson<AppendBody>,
 ) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
     };
     let devices = enrolled_devices(&relay, &who.account);
-    crate::erasure::spawn_blocking(move || append_now(&pool, &device, &devices, body))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "pool append task failed");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "internal server error",
-            )
-        })
+    crate::erasure::spawn_blocking(move || {
+        // The work goes on when the client hangs up, and still has the body.
+        let _counted = counted;
+        append_now(&pool, &device, &devices, body)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "pool append task failed");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal server error",
+        )
+    })
 }
 
 fn append_now(
@@ -2154,7 +2160,7 @@ struct SnapshotBody {
 async fn put_snapshot(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    PoolJson(body, _bytes): PoolJson<SnapshotBody>,
+    PoolJson(body, counted): PoolJson<SnapshotBody>,
 ) -> Response {
     use base64::Engine as _;
     let pool = match pool_of(&relay, &who).await {
@@ -2166,6 +2172,8 @@ async fn put_snapshot(
     };
     let devices = enrolled_devices(&relay, &who.account);
     crate::erasure::spawn_blocking(move || {
+        // As in `append`.
+        let _counted = counted;
         let mut a = pool.blocking_lock();
         let holder_ok = a.lease.holder.as_ref().is_some_and(|h| h.device == device);
         if body.epoch != a.lease.epoch || !holder_ok {
@@ -2794,13 +2802,20 @@ mod memory_tests {
         let body = state.bodies("ada");
         assert_eq!(state.forget_idle(later()), 0, "a body is being read");
         drop(body);
-        let page = {
-            let pool = state.account("ada").await.unwrap();
-            let a = pool.lock().await;
-            a.reads.json(&"a page").unwrap()
-        };
-        assert_eq!(state.forget_idle(later()), 0, "a page is being sent");
-        drop(page);
+        let sent: [fn(&Account) -> &Budgets; 3] = [
+            |a| &a.reads,
+            |a| &a.mailbox.requests,
+            |a| &a.mailbox.answers,
+        ];
+        for budgets in sent {
+            let page = {
+                let pool = state.account("ada").await.unwrap();
+                let a = pool.lock().await;
+                budgets(&a).json(&"a page").unwrap()
+            };
+            assert_eq!(state.forget_idle(later()), 0, "a page is being sent");
+            drop(page);
+        }
 
         assert_eq!(state.forget_idle(later()), 1);
         assert_eq!(open(&state), 0);
@@ -2852,6 +2867,69 @@ mod memory_tests {
         assert_eq!((used(&account), used(&relay)), (80, 80), "nothing leaks");
         drop(first);
         assert_eq!((used(&account), used(&relay)), (0, 0));
+    }
+
+    /// A client that hangs up ends its request, and not the work on it: that
+    /// waits for the account (or the disk) with the whole body in memory.
+    #[tokio::test]
+    async fn a_body_is_counted_until_the_work_on_it_is_over() {
+        const SIZE: usize = 1000;
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let pool = relay.pool.account("ada").await.unwrap();
+        let used = || relay.pool.body_bytes.used.load(Ordering::Acquire);
+        let caller = || {
+            let who = Identity {
+                user: "ada".into(),
+                account: "ada".into(),
+                email: None,
+                name: None,
+                auth_time: None,
+                issued_at: None,
+                mfa: false,
+                orgs: Vec::new(),
+                azp: None,
+            };
+            PoolCaller(who, "dev_1".into())
+        };
+        let bytes = || {
+            let bytes = Arc::new(BodyBytes {
+                budgets: relay.pool.bodies("ada"),
+                held: Mutex::default(),
+            });
+            bytes.add(SIZE).unwrap();
+            bytes
+        };
+        let append = async {
+            let (epoch, from, entries) = (1, 0, Vec::new());
+            let body = AppendBody {
+                epoch,
+                from,
+                entries,
+            };
+            super::append(State(relay.clone()), caller(), PoolJson(body, bytes())).await
+        };
+        let snapshot = async {
+            let (epoch, seq, data) = (1, 0, String::new());
+            let body = SnapshotBody { epoch, seq, data };
+            put_snapshot(State(relay.clone()), caller(), PoolJson(body, bytes())).await
+        };
+        let requests: [Pin<Box<dyn std::future::Future<Output = Response> + '_>>; 2] =
+            [Box::pin(append), Box::pin(snapshot)];
+        for request in requests {
+            let busy = pool.lock().await;
+            let hung_up = tokio::time::timeout(Duration::from_millis(100), request).await;
+            assert!(hung_up.is_err(), "it waits for the account");
+            assert_eq!(used(), SIZE);
+            drop(busy);
+            let given_back = async {
+                while used() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), given_back)
+                .await
+                .expect("given back once it is over");
+        }
     }
 
     /// Accounts that send the largest bodies, slowly, fill the relay's limit.

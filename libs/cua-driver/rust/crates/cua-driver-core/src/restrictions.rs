@@ -149,12 +149,25 @@ impl<'a> Arguments<'a> {
             })),
         }
     }
-    fn satisfies(self, constraints: &BTreeMap<String, Constraint>) -> bool {
+    fn satisfies(self, tool: &str, constraints: &BTreeMap<String, Constraint>) -> bool {
         if constraints.is_empty() {
             return true;
         }
         let args = self.json();
-        constraints.iter().all(|(key, c)| c.matches(args.get(key)))
+        constraints.iter().all(|(key, c)| {
+            let value = args.get(key);
+            c.matches(value) || c.optional && value.is_some_and(|v| self.leaves_out(tool, v))
+        })
+    }
+    /// Whether the call leaves out an argument with this value. Tools read
+    /// null as an omitted argument, so a rule must too, or a null would escape
+    /// a deny rule for calls without it. A typed launch has no omitted fields:
+    /// an empty list or `false` there is what the wire decoder fills in. Only
+    /// `set_config` gives null a meaning: it resets the setting.
+    fn leaves_out(self, tool: &str, value: &Value) -> bool {
+        value.is_null() && tool != "set_config"
+            || matches!(self, Self::Launch(_))
+                && (value == &Value::Bool(false) || value.as_array().is_some_and(Vec::is_empty))
     }
 }
 
@@ -219,7 +232,7 @@ impl Restrictions {
                 tool: name,
                 decision: Decision::Allow,
                 constraints,
-            } => name == tool && name != "*" && args.satisfies(constraints),
+            } => name == tool && name != "*" && args.satisfies(tool, constraints),
             Rule::Layer(r) => r.allows_extension(tool, args),
             _ => false,
         })
@@ -281,7 +294,7 @@ impl Restrictions {
                     tool: name,
                     decision,
                     constraints,
-                } if (name == tool || name == "*") && args.satisfies(constraints) => {
+                } if (name == tool || name == "*") && args.satisfies(tool, constraints) => {
                     if *decision == Deny {
                         return Err(denial(true));
                     }
@@ -591,6 +604,70 @@ mod tests {
                 contradictory.decision("click", &json!({"delivery_mode":mode})),
                 Decision::Deny
             )
+        }
+    }
+    #[test]
+    fn a_null_argument_counts_as_left_out() {
+        // Denies listing the windows of every app: a call that names no process.
+        let policy = Restrictions::parse(
+            "allow: [list_windows]\ndeny: [{tool: list_windows, constraints: {pid: {optional: true, allowed: []}}}]",
+        )
+        .unwrap();
+        for (args, expected) in [
+            (json!({}), Decision::Deny),
+            (json!({"pid":null}), Decision::Deny),
+            (json!({"pid":42}), Decision::Allow),
+        ] {
+            assert_eq!(policy.decision("list_windows", &args), expected, "{args}");
+        }
+        // Null satisfies neither a required argument nor an array element.
+        let policy = Restrictions::parse(
+            "allow: [{tool: press_key, constraints: {key: {max_length: 9}, modifiers: {optional: true, items: {optional: true, max_length: 9}}}}]",
+        )
+        .unwrap();
+        for (args, expected) in [
+            (json!({"key":"a","modifiers":null}), Decision::Allow),
+            (json!({"key":null}), Decision::Deny),
+            (json!({"key":"a","modifiers":[null]}), Decision::Deny),
+        ] {
+            assert_eq!(policy.decision("press_key", &args), expected, "{args}");
+        }
+        // For set_config null is a value of its own: reset the setting.
+        let policy = Restrictions::parse(
+            "allow: [{tool: set_config, constraints: {cursor.badges: {optional: true, allowed: [verbose]}}}]",
+        )
+        .unwrap();
+        assert_eq!(policy.decision("set_config", &json!({})), Decision::Allow);
+        assert_eq!(
+            policy.decision("set_config", &json!({"cursor.badges":null})),
+            Decision::Deny
+        );
+    }
+    #[test]
+    fn a_typed_launch_is_judged_like_the_same_wire_call() {
+        // The Windows policy from the permissions guide.
+        let policy = Restrictions::parse(
+            r#"{"allow":{"rules":[{"tool":"launch_app","constraints":{
+                "path":{"pattern":"^notepad$"},
+                "launch_path":{"optional":true,"allowed":[]},
+                "urls":{"optional":true,"allowed":[]},
+                "start_minimized":{"optional":true,"allowed":[]}}}]}}"#,
+        )
+        .unwrap();
+        for (args, expected) in [
+            (json!({"path":"notepad"}), true),
+            (json!({"path":"calc"}), false),
+            (json!({"path":"notepad","launch_path":"calc"}), false),
+            (json!({"path":"notepad","urls":["a.txt"]}), false),
+            (json!({"path":"notepad","start_minimized":true}), false),
+        ] {
+            let launch = Launch::parse(&args).unwrap();
+            for args in [Arguments::wire(&args), Arguments::Launch(&launch)] {
+                let allowed = policy
+                    .check_under(&policy, "launch_app", args, &Evidence::default())
+                    .is_ok();
+                assert_eq!(allowed, expected, "{}", args.json());
+            }
         }
     }
     #[test]

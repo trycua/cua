@@ -10,15 +10,19 @@
 //! publish, so capture and input share one frame, whatever the layout's origin.
 
 use anyhow::Context as _;
+use std::time::{Duration, Instant};
 use wayland_client::{protocol::wl_output, Connection, Dispatch, Proxy as _, QueueHandle};
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1,
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
-use super::connection::{client_state, Client, Global, Globals};
+use super::compositor_peer::{session, wayland_connection_with_timeout};
+use super::connection::{client_state, Client, Global, Globals, RoundTripTimedOut};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
+use crate::wayland_display::IpcCompositor;
+use cua_driver_core::desktop_state::foreground::operation_deadline;
 use cua_driver_core::os::Monitor;
 
 /// One output's logical rectangle plus its current mode, as announced.
@@ -463,7 +467,7 @@ fn distorted_capture(
 /// only individual outputs, and keeps its first-output default when no
 /// output was requested.
 pub(crate) fn desktop_layout(named: bool) -> anyhow::Result<Option<DesktopLayout>> {
-    let Some((compositor, outputs)) = query(named)? else {
+    let Some((compositor, outputs)) = query(named, None)? else {
         return Ok(None);
     };
     let distorted = match compositor {
@@ -478,11 +482,20 @@ pub(crate) fn desktop_layout(named: bool) -> anyhow::Result<Option<DesktopLayout
     }))
 }
 
-/// The logical desktop frame of a KWin or Mutter session without invoking
-/// the KWin distortion helper. Returns `None` on compositors that do not
-/// expose one through `zxdg_output_manager_v1` here.
+const DESKTOP_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Only KWin and Mutter use this frame. Cache a conclusive negative registry
+/// reply, but always read their current outputs and retry failed probes.
 pub(super) fn desktop_frame() -> anyhow::Result<Option<DesktopFrame>> {
-    let Some((compositor, outputs)) = query(false)? else {
+    if super::is_inject_mode()
+        || IpcCompositor::Sway.known() == Some(true)
+        || session().no_logical_layout
+    {
+        return Ok(None);
+    }
+    let deadline = operation_deadline(DESKTOP_FRAME_TIMEOUT);
+    let Some((compositor, outputs)) = query(false, Some(deadline))? else {
+        session().no_logical_layout = true;
         return Ok(None);
     };
     Ok(Some(frame_of(compositor, &outputs)?))
@@ -491,7 +504,7 @@ pub(super) fn desktop_frame() -> anyhow::Result<Option<DesktopFrame>> {
 /// The largest output scale of a KWin or Mutter desktop, which KWin also runs
 /// XWayland at.
 pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
-    let Some((compositor, outputs)) = query(false)? else {
+    let Some((compositor, outputs)) = query(false, None)? else {
         return Ok(None);
     };
     Ok(Some(frame_of(compositor, &outputs)?.scale))
@@ -500,7 +513,7 @@ pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
 /// The frame plus the monitor list `get_desktop_state` reports, both from one
 /// read of the layout, in the shape the Hyprland and niri adapters publish.
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monitor>)>> {
-    let Some((compositor, outputs)) = query(true)? else {
+    let Some((compositor, outputs)) = query(true, None)? else {
         return Ok(None);
     };
     let mut frame = frame_of(compositor, &outputs)?;
@@ -520,16 +533,34 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
 const UNASKED: &str =
     "the Wayland compositor could not be asked whether it is KWin or GNOME Mutter";
 
-fn query(named: bool) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
-    let connection = Connection::connect_to_env().context(UNASKED)?;
-    query_on(connection, named)
+fn query(
+    named: bool,
+    deadline: Option<Instant>,
+) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+    let connection = match deadline {
+        Some(end) => wayland_connection_with_timeout(end.saturating_duration_since(Instant::now())),
+        None => Connection::connect_to_env().map_err(Into::into),
+    }
+    .context(UNASKED)?;
+    query_on(connection, named, deadline)
+}
+
+fn roundtrip_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<RoundTripTimedOut>() {
+        anyhow::anyhow!("Wayland compositor did not answer a round trip in time")
+    } else {
+        error
+    }
 }
 
 fn query_on(
     connection: Connection,
     named: bool,
+    deadline: Option<Instant>,
 ) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
-    let mut client = Client::open(connection, Report::default(), None).context(UNASKED)?;
+    let mut client = Client::open(connection, Report::default(), deadline)
+        .map_err(roundtrip_error)
+        .context(UNASKED)?;
     let qh = client.qh();
     let report = &mut client.state;
     let compositor = report.announced.compositor().or_else(|| {
@@ -545,7 +576,8 @@ fn query_on(
         .ask_logical(&qh)
         .with_context(|| format!("{name} did not announce zxdg_output_manager_v1"))?;
     client
-        .roundtrip(None)
+        .roundtrip(deadline)
+        .map_err(roundtrip_error)
         .with_context(|| format!("{name}'s output layout could not be read"))?;
     let mut outputs: Vec<_> = client
         .state
@@ -573,8 +605,9 @@ fn query_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env;
     use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use wayland_client::backend::Backend;
 
     fn output(x: i32, y: i32, width: i32, height: i32, mode: (i32, i32)) -> OutputRect {
@@ -815,6 +848,7 @@ mod tests {
         /// Hang up instead of answering this sync: 1 before the client has
         /// the globals, 2 once it has them.
         hang_up_at_sync: Option<u32>,
+        stall_at_sync: Option<u32>,
     }
 
     fn message(object: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
@@ -870,6 +904,13 @@ mod tests {
                 (1, 0) => {
                     syncs += 1;
                     if script.hang_up_at_sync == Some(syncs) {
+                        return;
+                    }
+                    if script.stall_at_sync == Some(syncs) {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        let _ = std::io::copy(&mut stream, &mut std::io::sink());
                         return;
                     }
                     pending.extend(message(word(&request, 2), 0, &0u32.to_ne_bytes()));
@@ -937,7 +978,7 @@ mod tests {
         script: Script,
         named: bool,
     ) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
-        with_compositor(script, |connection| query_on(connection, named))
+        with_compositor(script, |connection| query_on(connection, named, None))
     }
 
     fn with_compositor<T>(script: Script, run: impl FnOnce(Connection) -> T) -> T {
@@ -1060,6 +1101,113 @@ mod tests {
         "xdg_wm_base",
         "gtk_shell1",
     ];
+
+    fn frame_display(test: &str, desktops: &[Option<&str>]) -> Option<UnixListener> {
+        if std::env::var_os("CUA_TEST_CHILD").is_some() {
+            return Some(UnixListener::bind(std::env::var_os("WAYLAND_DISPLAY").unwrap()).unwrap());
+        }
+        for desktop in desktops {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = test_env::child(test, dir.path());
+            child
+                .env("WAYLAND_DISPLAY", dir.path().join("wayland-7"))
+                .env("SWAYSOCK", dir.path().join("stale.sock"));
+            if let Some(desktop) = desktop {
+                child.env("XDG_CURRENT_DESKTOP", desktop);
+            }
+            test_env::assert_passes(&mut child);
+        }
+        None
+    }
+
+    #[test]
+    fn desktop_frame_times_out_at_either_sync_and_retries() {
+        let test =
+            "wayland::logical_layout::tests::desktop_frame_times_out_at_either_sync_and_retries";
+        let Some(display) = frame_display(test, &[None]) else {
+            return;
+        };
+        let server = std::thread::spawn(move || {
+            for sync in [1, 2] {
+                serve(
+                    display.accept().unwrap().0,
+                    Script {
+                        globals: MUTTER_GLOBALS.to_vec(),
+                        stall_at_sync: Some(sync),
+                        ..Script::default()
+                    },
+                );
+            }
+        });
+        for _ in 0..2 {
+            let start = Instant::now();
+            let error = desktop_frame().unwrap_err();
+            assert!(start.elapsed() < DESKTOP_FRAME_TIMEOUT + Duration::from_millis(500));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("Wayland compositor did not answer a round trip in time"),
+                "{message}"
+            );
+            assert!(!message.contains("niri"), "{message}");
+            assert!(!session().no_logical_layout);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn desktop_frame_probes_wlroots_only_once() {
+        let test = "wayland::logical_layout::tests::desktop_frame_probes_wlroots_only_once";
+        let Some(display) = frame_display(test, &[None]) else {
+            return;
+        };
+        let server = std::thread::spawn(move || {
+            serve(
+                display.accept().unwrap().0,
+                Script {
+                    globals: vec![
+                        "zwlr_screencopy_manager_v1",
+                        "wl_output",
+                        "zxdg_output_manager_v1",
+                    ],
+                    ..Script::default()
+                },
+            );
+            display
+        });
+        assert!(desktop_frame().unwrap().is_none());
+        assert!(session().no_logical_layout);
+        let display = server.join().unwrap();
+        assert!(desktop_frame().unwrap().is_none());
+        display.set_nonblocking(true).unwrap();
+        assert_eq!(
+            display.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn desktop_frame_recognises_mutter_from_the_registry() {
+        let test =
+            "wayland::logical_layout::tests::desktop_frame_recognises_mutter_from_the_registry";
+        let Some(display) = frame_display(test, &[Some("GNOME-Classic"), None]) else {
+            return;
+        };
+        let server = std::thread::spawn(move || {
+            serve(
+                display.accept().unwrap().0,
+                Script {
+                    globals: MUTTER_GLOBALS.to_vec(),
+                    logical: vec![(-1280, 75, 1280, 720)],
+                    ..Script::default()
+                },
+            );
+        });
+        assert_eq!(
+            desktop_frame().unwrap().unwrap().bounds(),
+            (-1280, 75, 1280, 720)
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn query_reads_the_logical_layout_of_mutter() {

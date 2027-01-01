@@ -47,6 +47,15 @@ impl UserFloor {
         Ok(Some(Arc::new(self.policy.current())))
     }
 
+    pub(super) fn is_current(&self, bytes: &Arc<str>) -> bool {
+        self.source
+            .lock()
+            .unwrap()
+            .text
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, bytes))
+    }
+
     fn reload(&self) {
         let Some(path) = &self.file else { return };
         let _reader = self.reader.lock().unwrap();
@@ -59,8 +68,9 @@ impl UserFloor {
         {
             return;
         }
-        let text = read.as_deref().ok().map(Arc::from);
-        let compiled = read.and_then(|raw| Restrictions::from_document(path, &raw));
+        let read = read.map(Arc::<str>::from);
+        let text = read.as_ref().ok().cloned();
+        let compiled = read.and_then(|raw| Restrictions::from_document(path, raw));
         let mut current = self.source.lock().unwrap();
         if text.is_none()
             && current.text.is_none()
@@ -83,6 +93,9 @@ impl UserFloor {
             .await
             .is_err()
         {
+            let mut current = self.source.lock().unwrap();
+            current.text = None;
+            current.error = Some("failed to refresh the user policy".into());
             self.policy.publish_floor(Policy::default().into());
         }
     }

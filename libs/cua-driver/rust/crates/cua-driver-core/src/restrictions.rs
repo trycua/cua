@@ -290,7 +290,7 @@ impl Match {
             return false;
         }
         if let Some(exclusion) = &self.excluded {
-            return exclusion.matches(args, facts);
+            return exclusion.matches(facts);
         }
         let raw = match args {
             Arguments::Wire(v, _) => v,

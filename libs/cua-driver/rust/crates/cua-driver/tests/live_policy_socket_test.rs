@@ -51,6 +51,10 @@ async fn admission(client: &CuaDriver, pid: u32) -> String {
     {
         Ok(reply) => {
             let raw: Value = serde_json::from_str(&reply.raw_json).unwrap();
+            if raw["structuredContent"]["reason"] == "app_excluded" {
+                assert_eq!(raw["structuredContent"]["code"], "permission_denied");
+                return "app_excluded".to_owned();
+            }
             raw["structuredContent"]["refusal"]["code"]
                 .as_str()
                 .unwrap_or_else(|| panic!("{raw}"))
@@ -105,9 +109,9 @@ async fn disk_floor_reaches_open_sdk_clients_before_the_next_call() {
     assert_eq!(ui.0.load(SeqCst), 2);
 
     std::fs::write(&user, document(pid)).unwrap();
-    assert_eq!(admission(&a, pid).await, "permission_denied");
+    assert_eq!(admission(&a, pid).await, "app_excluded");
     b.set_policy(policy()).await.unwrap();
-    assert_eq!(admission(&b, pid).await, "permission_denied");
+    assert_eq!(admission(&b, pid).await, "app_excluded");
     assert_eq!(ui.0.load(SeqCst), 2);
 
     std::fs::write(&user, document(pid + 1)).unwrap();

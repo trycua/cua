@@ -40,8 +40,13 @@ impl Exclusions {
         Ok(())
     }
 
-    pub(crate) fn admit<B: Os>(&self, os: &B, command: &Command<B>) -> Result<(), Refusal> {
-        self.verify()?;
+    pub(crate) async fn admit<B: Os>(
+        self: &Arc<Self>,
+        os: &B,
+        command: &Command<B>,
+        floor: &super::UserFloor,
+    ) -> Result<(), Refusal> {
+        self.verify_admission(floor).await?;
         let filter = &self.filter;
         let args = command.arguments().json();
         let name = command.name.as_str();

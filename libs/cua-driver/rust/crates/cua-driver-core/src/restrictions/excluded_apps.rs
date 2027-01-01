@@ -4,7 +4,7 @@
 //! Application exclusions are a ceiling on every permission mode. A caller
 //! may further narrow a capture, but cannot replace any host or session rule.
 
-use super::{Arguments, Decision, Evidence, Policy, Restrictions, Rule};
+use super::{Decision, Evidence, Policy, Restrictions, Rule, UserFloor};
 use crate::{
     os::{Os, Refusal, RefusalCode},
     CaptureFilter,
@@ -71,15 +71,12 @@ impl std::fmt::Debug for ExclusionRule {
 }
 
 impl ExclusionRule {
-    pub(super) fn matches(&self, args: Arguments<'_>, facts: &Evidence<'_>) -> bool {
-        let pid = facts.pid.or_else(|| match args {
-            Arguments::Kill(pid) => Some(pid),
-            Arguments::Wire(v, _) => v["pid"].as_u64().and_then(|id| id.try_into().ok()),
-            _ => None,
-        });
+    pub(super) fn matches(&self, facts: &Evidence<'_>) -> bool {
         // Inventory and redacted context have no single recipient. Native
         // admission verifies each resolved recipient, including aliases.
-        pid.is_some_and(|p| self.filter.exclude_pids.contains(&p))
+        facts
+            .pid
+            .is_some_and(|p| self.filter.exclude_pids.contains(&p))
             || facts
                 .names
                 .iter()
@@ -107,10 +104,10 @@ impl Restrictions {
 
     pub fn from_policy_file(path: &Path) -> Result<Self, String> {
         let source = read_document(path, None).map_err(|error| read_error(path, error))?;
-        Self::from_document(path, &source)
+        Self::from_document(path, source.into())
     }
 
-    pub(super) fn from_document(path: &Path, source: &str) -> Result<Self, String> {
+    pub(super) fn from_document(path: &Path, source: Arc<str>) -> Result<Self, String> {
         if !matches!(
             path.extension().and_then(|s| s.to_str()),
             Some("yaml" | "yml" | "json")
@@ -122,11 +119,11 @@ impl Restrictions {
         }
         // YAML accepts some damaged JSON (e.g. trailing commas).
         if path.extension().is_some_and(|ext| ext == "json") {
-            serde_json::from_str::<serde_json::Value>(source)
+            serde_json::from_str::<serde_json::Value>(&source)
                 .map_err(|e| format!("invalid JSON policy {}: {e}", path.display()))?;
         }
         let mut policy =
-            Self::parse(source).map_err(|e| format!("invalid policy {}: {e}", path.display()))?;
+            Self::parse(&source).map_err(|e| format!("invalid policy {}: {e}", path.display()))?;
         if let Some(exclusions) = Arc::make_mut(&mut policy.0)
             .iter_mut()
             .flat_map(|p| &mut Arc::make_mut(p).rules)
@@ -134,7 +131,7 @@ impl Restrictions {
         {
             let path =
                 std::path::absolute(path).map_err(|e| format!("resolve policy path: {e}"))?;
-            Arc::make_mut(exclusions).source = Some((path, source.into()));
+            Arc::make_mut(exclusions).source = Some((path, source));
         }
         Ok(policy)
     }
@@ -201,18 +198,39 @@ impl Exclusions {
             .collect()
     }
 
+    /// The live floor has already read these exact bytes on a blocking
+    /// worker. Other documents (managed or supplied by an embedded host)
+    /// retain their original check. Capture publication independently
+    /// verifies every file, including the live one.
+    pub(crate) async fn verify_admission(
+        self: &Arc<Self>,
+        floor: &UserFloor,
+    ) -> Result<(), Refusal> {
+        if self.files.iter().all(|(_, bytes)| floor.is_current(bytes)) {
+            return Ok(());
+        }
+        let rules = self.clone();
+        tokio::task::spawn_blocking(move || rules.verify())
+            .await
+            .unwrap_or_else(|_| Err(unavailable()))
+    }
+
     pub fn verify(&self) -> Result<(), Refusal> {
         for (path, original) in &self.files {
             if !read_document(path, Some(original.len()))
                 .is_ok_and(|text| text == original.as_ref())
             {
-                return Err(Refusal::new(RefusalCode::PermissionDenied,
-                    "The exclusion policy changed or cannot be read. Restore the policy or restart the driver with a valid policy.")
-                    .reason("exclusion_policy_unavailable"));
+                return Err(unavailable());
             }
         }
         Ok(())
     }
+}
+
+fn unavailable() -> Refusal {
+    Refusal::new(RefusalCode::PermissionDenied,
+        "The exclusion policy changed or cannot be read. Restore the policy or restart the driver with a valid policy.")
+        .reason("exclusion_policy_unavailable")
 }
 
 impl CaptureFilter {

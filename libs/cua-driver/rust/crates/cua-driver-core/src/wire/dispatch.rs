@@ -164,7 +164,7 @@ impl<B: Os> Session<B> {
             .as_ref()
             .filter(|_| !matches!(name, "stop_recording" | "screen_lock"))
         {
-            policy.verify()?;
+            policy.verify_admission(&self.driver.user_floor).await?;
         }
         let def = d
             .get_def(name)

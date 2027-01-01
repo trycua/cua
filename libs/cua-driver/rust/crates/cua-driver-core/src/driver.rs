@@ -809,7 +809,10 @@ impl<O: Os> Session<O> {
             .as_ref()
             .filter(|_| !matches!(command.name.as_str(), "stop_recording" | "screen_lock"));
         if let Some(policy) = policy {
-            policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+            policy
+                .admit(&self.os, &command, &self.driver.user_floor)
+                .await
+                .map_err(ToolResult::from)?;
             policy.bind(&mut command);
         }
         let mut granted = None;
@@ -853,7 +856,10 @@ impl<O: Os> Session<O> {
                 self.driver.user_floor.refresh().await;
                 self.verify_access(&access, Some(grant.expires))?;
                 if let Some(policy) = policy {
-                    policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+                    policy
+                        .admit(&self.os, &command, &self.driver.user_floor)
+                        .await
+                        .map_err(ToolResult::from)?;
                 }
                 let result = self.authorize(&mut command, &access, Some(&grant)).await?;
                 granted = grant.cache.then_some(grant);
@@ -864,8 +870,14 @@ impl<O: Os> Session<O> {
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
         // A queued action can outlive the policy file or a native window.
+        if physical {
+            self.driver.user_floor.refresh().await;
+        }
         if let Some(policy) = policy.filter(|_| physical) {
-            policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+            policy
+                .admit(&self.os, &command, &self.driver.user_floor)
+                .await
+                .map_err(ToolResult::from)?;
         }
         if physical
             || matches!(

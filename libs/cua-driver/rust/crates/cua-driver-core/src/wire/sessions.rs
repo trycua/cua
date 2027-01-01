@@ -249,7 +249,6 @@ impl Wire {
         {
             return failure("invalid_arguments", "reserved session identifier");
         }
-        crate::restrictions::refresh_user_policy().await;
         let key = label.as_deref().or(transport).unwrap_or("default");
         let client = match transport.filter(|id| PolicyLease::reserved(id)) {
             Some(id) => match self.clients.lock().unwrap().get(id).cloned() {
@@ -266,6 +265,11 @@ impl Wire {
             name,
             "start_session" | "get_session" | "list_sessions" | "end_session"
         );
+        // Tool dispatch refreshes immediately before resolving the target.
+        // Lifecycle calls return here without entering that path.
+        if lifecycle {
+            crate::restrictions::refresh_user_policy().await;
+        }
         if lifecycle
             && (self
                 .driver

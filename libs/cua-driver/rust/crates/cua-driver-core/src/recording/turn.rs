@@ -526,7 +526,7 @@ pub(super) fn write_turn(
     }
     // The result summary and action truth can echo typed text back, so the
     // whole file is scrubbed. `redacted` marks a turn whose arguments lost a value.
-    let arguments_redacted = redactions.scrub_json(&mut payload["arguments"]);
+    let arguments_redacted = redactions.scrub_arguments(&mut payload["arguments"]);
     redactions.scrub_json(&mut payload);
     if arguments_redacted {
         payload["redacted"] = Value::Bool(true);

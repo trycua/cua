@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.74](https://github.com/trycua/cua/compare/cua-spaces-v0.46.73...cua-spaces-v0.46.74) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-ext:** start a new agent home from a phone without a deleted home's access ([#11913](https://github.com/trycua/cua/issues/11913)) ([b0b0da4](https://github.com/trycua/cua/commit/b0b0da408d3d148bab2067a867ee0c5cacad5b90))
+* **cua-spaces-web:** reject dot-dot segments in a typed repo's owner and name ([#11915](https://github.com/trycua/cua/issues/11915)) ([d84fe19](https://github.com/trycua/cua/commit/d84fe19f463a44a43f964fc14685ebf0980b7226))
+* **cua:** hide the link of a Share when it is printed ([#11904](https://github.com/trycua/cua/issues/11904)) ([1148d39](https://github.com/trycua/cua/commit/1148d39037b2164585c5e801b002168899a8bd98))
+
 ## [0.46.73](https://github.com/trycua/cua/compare/cua-spaces-v0.46.72...cua-spaces-v0.46.73) (2027-01-01)
 
 

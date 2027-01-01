@@ -92,15 +92,27 @@ fn absolute(workdir: Option<&str>, path: String) -> String {
     format!("{}/{path}", workdir.unwrap_or("/").trim_end_matches('/'))
 }
 
-fn argv(kw: &str, e: &Exec) -> Result<Vec<String>, String> {
+/// The argv of a command, whose shell form `shell` runs (`/bin/sh` if `None`).
+fn argv(kw: &str, e: &Exec, shell: Option<&[String]>) -> Result<Vec<String>, String> {
     match e {
         Exec::Shell(line) if line.is_empty() => Err(format!("{kw} needs a command")),
-        Exec::Shell(line) => Ok(vec!["/bin/sh".into(), "-c".into(), line.clone()]),
+        Exec::Shell(line) => {
+            let mut argv = shell.map_or_else(|| vec!["/bin/sh".into(), "-c".into()], <[_]>::to_vec);
+            argv.push(line.clone());
+            Ok(argv)
+        }
         Exec::Argv(argv) => Ok(argv.clone()),
     }
 }
 
-/// Walks the instructions and resolves ARG/ENV/WORKDIR/USER into the steps.
+/// `argv` as a shell command.
+fn command_line(argv: &[String]) -> String {
+    let words: Vec<_> = argv.iter().map(|a| shell_quote(a)).collect();
+    words.join(" ")
+}
+
+/// Walks the instructions and resolves ARG/ENV/WORKDIR/USER/SHELL into the
+/// steps.
 /// `build_args` are the values `ARG` may take (none from the SDK).
 pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Plan, String> {
     let mut sc = Scope::default();
@@ -110,6 +122,8 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
         platform: df.from.platform.clone(),
         ..Plan::default()
     };
+    // The last SHELL: what runs the shell forms after it.
+    let mut shell: Option<&[String]> = None;
     for located in &df.instructions {
         match &located.instr {
             Instr::Arg(decls) => sc.declare(decls, build_args),
@@ -134,12 +148,13 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
                 if let Some(w) = &p.workdir {
                     script.push_str(&format!("cd {} && ", shell_quote(w)));
                 }
-                match command {
-                    Exec::Shell(line) => script.push_str(line),
-                    Exec::Argv(argv) => {
-                        let words: Vec<_> = argv.iter().map(|a| shell_quote(a)).collect();
-                        script.push_str(&words.join(" "));
+                match (command, shell) {
+                    // The step is run by a shell already.
+                    (Exec::Shell(line), None) => script.push_str(line),
+                    (Exec::Shell(_), Some(_)) => {
+                        script.push_str(&command_line(&argv("RUN", command, shell)?));
                     }
+                    (Exec::Argv(argv), _) => script.push_str(&command_line(argv)),
                 }
                 let line = match p.user.as_deref() {
                     Some(u) if u != "root" && u != "0" => format!(
@@ -179,14 +194,11 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
                     );
                 }
             }
-            Instr::Entrypoint(e) => p.entrypoint = Some(argv("ENTRYPOINT", e)?),
-            Instr::Cmd(e) => p.cmd = Some(argv("CMD", e)?),
+            Instr::Entrypoint(e) => p.entrypoint = Some(argv("ENTRYPOINT", e, shell)?),
+            Instr::Cmd(e) => p.cmd = Some(argv("CMD", e, shell)?),
+            Instr::Shell(argv) => shell = Some(argv),
             // Metadata that does not change what runs at build time.
-            Instr::Shell(_)
-            | Instr::Label(_)
-            | Instr::Volume(_)
-            | Instr::StopSignal(_)
-            | Instr::Healthcheck(_) => {}
+            Instr::Label(_) | Instr::Volume(_) | Instr::StopSignal(_) | Instr::Healthcheck(_) => {}
         }
     }
     p.env = sc.env;
@@ -447,6 +459,86 @@ mod tests {
         );
         assert_eq!(p.from, "python:3.12");
         assert_eq!(p.env["LIB"], "/new:/opt/lib");
+    }
+
+    /// The script of the last step, which must be a `RUN`.
+    fn last_run(p: &Plan) -> &str {
+        match p.steps.last() {
+            Some(Step::Run(s)) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_runs_the_shell_forms_after_it() {
+        let p = planned(
+            "FROM a\nRUN one\nSHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]\nRUN echo 'a b' | cat\nRUN [\"echo\", \"a b\"]\nSHELL [\"/bin/sh\", \"-c\"]\nRUN two && three\n",
+        );
+        assert_eq!(
+            p.steps,
+            [
+                "one",
+                "/bin/bash -o pipefail -c 'echo '\\''a b'\\'' | cat'",
+                "echo 'a b'",
+                "/bin/sh -c 'two && three'",
+            ]
+            .map(|s| Step::Run(s.into()))
+        );
+    }
+
+    /// As in Docker, `CMD` and `ENTRYPOINT` keep the shell in force where they
+    /// are, and the exec form has none.
+    #[test]
+    fn shell_is_part_of_a_shell_form_cmd_and_entrypoint() {
+        let bash = "SHELL [\"/bin/bash\", \"-lc\"]";
+        for kw in ["CMD", "ENTRYPOINT"] {
+            for (lines, want) in [
+                (format!("{kw} a b"), vec!["/bin/sh", "-c", "a b"]),
+                (format!("{bash}\n{kw} a b"), vec!["/bin/bash", "-lc", "a b"]),
+                (format!("{kw} a b\n{bash}"), vec!["/bin/sh", "-c", "a b"]),
+                (format!("{bash}\n{kw} [\"a\", \"b\"]"), vec!["a", "b"]),
+            ] {
+                let p = planned(&format!("FROM x\n{lines}\n"));
+                let got = if kw == "CMD" { p.cmd } else { p.entrypoint };
+                assert_eq!(got.unwrap(), want, "{lines}");
+            }
+        }
+        let empty = parse(&format!("FROM x\n{bash}\nCMD\n")).unwrap();
+        assert!(plan(&empty, &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_user_runs_the_shell_too() {
+        let p = planned("FROM a\nSHELL [\"/bin/bash\", \"-c\"]\nUSER app\nRUN x\n");
+        assert_eq!(last_run(&p), "su -s /bin/sh app -c '/bin/bash -c x'");
+    }
+
+    /// The steps are run by the `sh` of the image: every one there is here
+    /// must hand the line, the variables and the directory to `SHELL`.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_works_in_its_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let text = |run: &str| {
+            format!(
+                "FROM a\nSHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]\nENV V=\"it's \\$x\"\nWORKDIR {}\nRUN {run}\n",
+                dir.display()
+            )
+        };
+        let shells = ["/bin/sh", "/bin/dash", "/bin/bash"];
+        for sh in shells.iter().filter(|s| std::path::Path::new(s).exists()) {
+            let run = |line: &str| {
+                let p = planned(&text(line));
+                let mut c = std::process::Command::new(sh);
+                c.args(["-c", last_run(&p)]).output().unwrap()
+            };
+            let out = run("a=(1 \"$V\"); [[ $V == it* ]] && echo \"${a[1]}|$PWD\"");
+            let want = format!("it's $x|{}\n", dir.display());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{sh}: {out:?}");
+            // The failure a plain `sh` hides, and the build then goes on.
+            assert!(!run("false | cat").status.success(), "{sh}");
+        }
     }
 
     proptest! {

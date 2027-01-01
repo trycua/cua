@@ -1,6 +1,6 @@
 [project]
 name = "cua-bench"
-version = "0.4.87"
+version = "0.4.88"
 description = "Run computer-use benchmark datasets on sandboxes"
 readme = "README.md"
 license = "MIT"

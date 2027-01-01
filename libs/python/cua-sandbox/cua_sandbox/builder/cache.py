@@ -122,7 +122,8 @@ def cache_inputs(image: Image, base: Path, *, disk_format: str, arch: str) -> di
         "distro": image.distro,
         "os_version": image.version,
         "env": [[k, hashlib.sha256(v.encode()).hexdigest()] for k, v in image._env],
-        "files": [[dst, content_digest(src)] for src, dst in image._files],
+        # A file copied to a directory keeps its name.
+        "files": [[os.path.basename(src), dst, content_digest(src)] for src, dst in image._files],
         "steps": [_step_inputs(step, image.os_type) for step in image._layers],
     }
     # As it reads back from the metadata file (tuples become lists).

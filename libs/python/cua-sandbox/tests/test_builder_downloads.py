@@ -67,6 +67,8 @@ class Guest:
             f'while [ $# -gt 1 ]; do [ "$1" = -o ] && out="$2"; shift; done; '
             f'cp {shlex.quote(str(self.payload))} "$out"',
         )
+        # Like the real one, it looks programs up on a path of its own.
+        self.stub("sudo", 'export AS_ROOT=1 PATH=/usr/bin:/bin\nexec "$@"')
 
     def stub(self, name: str, body: str) -> None:
         path = self.bin / name
@@ -124,8 +126,12 @@ async def _uv_command(os_type: str = "linux") -> str:
     return command
 
 
-def _uv_release(target: str) -> bytes:
-    uv = '#!/bin/sh\necho "uv $*" >>"$HOME/uv-calls"\n'
+#: The Python of a distribution or of Homebrew is "externally managed" (PEP 668).
+UV_INSTALL = "uv pip install --system --break-system-packages flask rich"
+
+
+def _uv_release(target: str, body: str = "") -> bytes:
+    uv = f'#!/bin/sh\necho "uv $*" >>"$HOME/uv-calls"\n{body}\n'
     return _targz({f"uv-{target}/uv": uv, f"uv-{target}/uvx": uv})
 
 
@@ -149,7 +155,7 @@ async def test_uv_is_installed_from_the_pinned_release(tmp_path, machine, shell)
         "https://github.com/astral-sh/uv/releases/download/"
         f"{_downloads.UV_VERSION}/uv-{target}.tar.gz"
     )
-    assert (guest.home / "uv-calls").read_text() == "uv pip install --system flask rich\n"
+    assert (guest.home / "uv-calls").read_text() == f"{UV_INSTALL}\n"
     assert {p.name for p in (guest.home / ".local/bin").iterdir()} == {"uv", "uvx"}
     assert list(guest.tmp.iterdir()) == []
 
@@ -195,8 +201,34 @@ async def test_an_installed_uv_is_used(tmp_path):
     guest.stub("uv", "exit 7")
     # The exit code is the one of `uv pip install`.
     assert guest.run(await _uv_command()).returncode == 7
-    assert guest.calls("uv") == ["uv pip install --system flask rich"]
+    assert guest.calls("uv") == [UV_INSTALL]
     assert guest.calls("curl") == []
+
+
+@posix
+@pytest.mark.parametrize("installed", [True, False], ids=["uv in the guest", "uv downloaded"])
+@pytest.mark.parametrize("os_type", ["linux", "macos"])
+async def test_uv_installs_into_the_system_python(tmp_path, os_type, installed):
+    """Linux keeps its packages in directories of root. Those of Homebrew belong to
+    the user, and would be damaged by files of root."""
+    linux = os_type == "linux"
+    machine = ("Linux", "x86_64") if linux else ("Darwin", "arm64")
+    guest = Guest(tmp_path, system=machine[0], machine=machine[1])
+    body = f"""case " $* " in
+*" --break-system-packages "*) ;;
+*) echo "error: The interpreter is externally managed" >&2; exit 2 ;;
+esac
+[ "${{AS_ROOT:-0}}" = {int(linux)} ] || {{ echo "error: Permission denied" >&2; exit 2; }}"""
+    command = await _uv_command(os_type)
+    if installed:
+        guest.stub("uv", body)
+    else:
+        target = UV_TARGETS[machine]
+        guest.payload.write_bytes(_uv_release(target, body))
+        digest = _sha256(guest.payload.read_bytes())
+        command = command.replace(_downloads.UV_SHA256[target], digest)
+    done = guest.run(command)
+    assert done.returncode == 0, done.stderr
 
 
 async def test_windows_downloads_no_uv():

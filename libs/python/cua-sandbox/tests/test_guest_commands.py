@@ -429,7 +429,7 @@ async def test_posix_package_specs_are_single_arguments(tmp_path, manager, os_ty
     before = {
         "apt": ["apt-get", "install", "-y"],
         "brew": ["brew", "install"],
-        "uv": ["uv", "pip", "install", "--system"],
+        "uv": ["uv", "pip", "install", "--system", "--break-system-packages"],
         "pip": ["pip3", "install", "--break-system-packages"],
     }
     assert guest.calls()[-1] == before[manager] + specs

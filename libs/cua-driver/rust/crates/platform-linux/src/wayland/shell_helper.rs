@@ -570,9 +570,6 @@ fn list_windows_checked_within(
     filter_pid: Option<u32>,
     deadline: Instant,
 ) -> anyhow::Result<Option<Vec<WindowInfo>>> {
-    if Instant::now() >= deadline {
-        return Ok(None);
-    }
     let Some(owner) = shell_owner(false, deadline) else {
         if session_has_helper() {
             anyhow::bail!("GNOME Shell helper became unavailable");
@@ -603,6 +600,9 @@ pub(crate) fn list_windows_within(
     filter_pid: Option<u32>,
     deadline: Instant,
 ) -> Option<Vec<WindowInfo>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
     list_windows_checked_within(filter_pid, deadline)
         .ok()
         .flatten()
@@ -1041,6 +1041,31 @@ mod tests {
         drop(session);
         reader.join().unwrap();
         assert_eq!(result, Ok(true));
+    }
+
+    #[test]
+    fn expired_checked_enumeration_refuses_when_helper_was_verified() {
+        struct ResetShell(bool);
+        impl Drop for ResetShell {
+            fn drop(&mut self) {
+                crate::wayland::compositor_peer::session().shell = self.0;
+            }
+        }
+        let prev = {
+            let mut session = crate::wayland::compositor_peer::session();
+            let prev = session.shell;
+            session.shell = true;
+            prev
+        };
+        let _reset = ResetShell(prev);
+        let err = list_windows_checked_within(None, Instant::now()).expect_err(
+            "an expired deadline with a known helper must refuse instead of falling through",
+        );
+        assert!(
+            err.to_string()
+                .contains("GNOME Shell helper became unavailable"),
+            "{err:#}"
+        );
     }
 
     #[test]

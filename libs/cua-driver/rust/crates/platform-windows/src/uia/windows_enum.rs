@@ -648,21 +648,19 @@ fn try_invoke_in_window_at_point_unbounded(
             Ok(available) => available,
             Err(outcome) => return outcome,
         };
-        // Qt Invoke can block in a modal loop (#11784). Recheck the hit after the walk.
+        // Qt Invoke can block in a modal loop (#11784). Recheck after the walk.
         let qt = !winner_has_expand && crate::input::delivery::is_qt_native_window(hwnd as u64);
-        let enabled = qt
+        let clear = qt
             && !cancelled.load(Ordering::Acquire)
-            && winner.CurrentIsEnabled().is_ok_and(|e| e.as_bool());
-        let clear =
-            enabled && qt_native_target_clear(&uia, hwnd as u64, &winner, (sx, sy), cancelled);
+            && winner.CurrentIsEnabled().is_ok_and(|e| e.as_bool())
+            && qt_native_target_clear(&uia, hwnd as u64, &winner, (sx, sy), cancelled);
         let recheck = (clear && !cancelled.load(Ordering::Acquire))
             .then(|| winner.CurrentBoundingRectangle());
         if cancelled.load(Ordering::Acquire) {
             return Timeout;
         }
         if let Some(bounds) = recheck {
-            let still_hit = bounds.is_ok_and(|r| point_in_rect_half_open((sx, sy), r));
-            if !still_hit
+            if !bounds.is_ok_and(|r| point_in_rect_half_open((sx, sy), r))
                 || !crate::input::point_in_window_bounds(hwnd as u64, sx, sy)
                 || !crate::input::point_on_virtual_desktop(sx, sy)
             {
@@ -724,6 +722,14 @@ fn plain_button(role: Option<UIA_CONTROLTYPE_ID>, absent: impl Fn(UIA_PATTERN_ID
     role == Some(UIA_ButtonControlTypeId) && QT_NON_PLAIN_PATTERNS.into_iter().all(absent)
 }
 
+unsafe fn live_plain_button(element: &IUIAutomationElement, cancelled: &AtomicBool) -> bool {
+    let alive = || !cancelled.load(Ordering::Acquire);
+    let pat =
+        |id, want| alive() && point_pattern_available(element.GetCurrentPattern(id)) == Ok(want);
+    let role = alive().then(|| element.CurrentControlType().ok()).flatten();
+    plain_button(role, |id| pat(id, false)) && pat(UIA_InvokePatternId, true)
+}
+
 unsafe fn qt_native_target_clear(
     uia: &IUIAutomation,
     hwnd: u64,
@@ -732,16 +738,12 @@ unsafe fn qt_native_target_clear(
     cancelled: &AtomicBool,
 ) -> bool {
     let alive = || !cancelled.load(Ordering::Acquire);
-    let pat =
-        |id, want| alive() && point_pattern_available(element.GetCurrentPattern(id)) == Ok(want);
     alive()
         && crate::input::point_in_window_bounds(hwnd, point.0, point.1)
         && crate::input::point_on_virtual_desktop(point.0, point.1)
-        && plain_button(element.CurrentControlType().ok(), |id| pat(id, false))
-        && pat(UIA_InvokePatternId, true)
-        && alive()
         && read_current_offscreen(element) == Some(false)
         && qt_native_ancestry(uia, hwnd, element, point, cancelled).is_some()
+        && live_plain_button(element, cancelled)
 }
 
 fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
@@ -756,25 +758,23 @@ unsafe fn read_current_offscreen(element: &IUIAutomationElement) -> Option<bool>
 fn qt_children_clear<T>(
     node: &T,
     came_from: Option<&T>,
-    budget: &mut u16,
+    depth: u8,
     cancelled: &impl Fn() -> bool,
-    first: &impl Fn(&T) -> windows::core::Result<T>,
-    next: &impl Fn(&T) -> windows::core::Result<T>,
+    step: &impl Fn(&T, bool) -> windows::core::Result<T>,
     check: &impl Fn(&T, Option<&T>) -> Option<()>,
 ) -> Option<()> {
-    let mut child = (!cancelled()).then(|| first(node))?;
+    let mut child = (!cancelled()).then(|| step(node, true))?;
     loop {
         let c = match child {
             _ if cancelled() => return None,
             Ok(c) => c,
             Err(e) => return e.code().is_ok().then_some(()),
         };
-        *budget = budget.checked_sub(1)?;
         check(&c, came_from)?;
         if came_from.is_none() {
-            qt_children_clear(&c, None, budget, cancelled, first, next, check)?;
+            qt_children_clear(&c, None, depth.checked_sub(1)?, cancelled, step, check)?;
         }
-        child = (!cancelled()).then(|| next(&c))?;
+        child = (!cancelled()).then(|| step(&c, false))?;
     }
 }
 
@@ -782,8 +782,7 @@ fn qt_overlap_clear(is_self: Option<bool>, offscreen: impl FnOnce() -> Option<bo
     (is_self? || offscreen() == Some(true)).then_some(())
 }
 
-/// Ordinary Qt containers expose `Invoke` via `QAccessibleActionInterface`, so
-/// only interactive roles and toggle/selection/expand patterns block posting.
+/// Qt containers expose `Invoke` via `QAccessibleActionInterface`; block only interactive roles/patterns.
 fn qt_ancestor_allows_posting(
     role: UIA_CONTROLTYPE_ID,
     pattern_absent: impl Fn(UIA_PATTERN_ID) -> bool,
@@ -801,59 +800,44 @@ unsafe fn qt_native_ancestry(
     cancelled: &AtomicBool,
 ) -> Option<()> {
     let root = HWND(hwnd as *mut _);
-    let cancelled = || cancelled.load(Ordering::Acquire);
-    let walker = (!root.0.is_null() && !cancelled())
-        .then(|| uia.ControlViewWalker().ok())
-        .flatten()?;
-    let (mut node, mut came_from, mut budget) = (element.clone(), None, 256u16);
+    let stop = || cancelled.load(Ordering::Acquire);
+    let walker = (!root.0.is_null() && !stop()).then(|| uia.ControlViewWalker().ok())??;
+    let step = |n: &IUIAutomationElement, first: bool| match first {
+        true => walker.GetFirstChildElement(n),
+        false => walker.GetNextSiblingElement(n),
+    };
+    let (mut node, mut came_from) = (element.clone(), None);
     for _ in 0..64 {
-        let role = (!cancelled())
-            .then(|| node.CurrentControlType().ok())
-            .flatten()?;
-        let ok = role != UIA_DocumentControlTypeId
-            && (came_from.is_none()
-                || qt_ancestor_allows_posting(role, |id| {
-                    !cancelled() && point_pattern_available(node.GetCurrentPattern(id)) == Ok(false)
-                }));
-        let native = (ok && !cancelled())
-            .then(|| node.CurrentNativeWindowHandle().ok())
-            .flatten()?;
+        let ok = if came_from.is_none() {
+            live_plain_button(&node, cancelled)
+        } else {
+            let role = (!stop()).then(|| node.CurrentControlType().ok())??;
+            qt_ancestor_allows_posting(role, |id| {
+                !stop() && point_pattern_available(node.GetCurrentPattern(id)) == Ok(false)
+            })
+        };
+        let native = (ok && !stop()).then(|| node.CurrentNativeWindowHandle().ok())??;
         if !native.0.is_null()
             && !root_belongs_to_window(root, Some(native), |p, c| IsChild(p, c).as_bool())
         {
             return None;
         }
-        qt_children_clear(
-            &node,
-            came_from.as_ref(),
-            &mut budget,
-            &cancelled,
-            &|p| walker.GetFirstChildElement(p),
-            &|c| walker.GetNextSiblingElement(c),
-            &|c, prev| {
-                if cancelled() {
-                    return None;
-                }
-                if !point_in_rect_half_open(point, c.CurrentBoundingRectangle().ok()?) {
-                    return Some(());
-                }
-                let same = prev.map_or(Some(false), |p| {
-                    (!cancelled())
-                        .then(|| uia.CompareElements(c, p).ok().map(|b| b.as_bool()))
-                        .flatten()
-                });
-                qt_overlap_clear(same, || {
-                    (!cancelled()).then(|| read_current_offscreen(c)).flatten()
-                })
-            },
-        )?;
+        qt_children_clear(&node, came_from.as_ref(), 64, &stop, &step, &|c, prev| {
+            let rect = (!stop()).then(|| c.CurrentBoundingRectangle().ok())??;
+            if !point_in_rect_half_open(point, rect) {
+                return Some(());
+            }
+            let same = prev.map_or(Some(false), |p| {
+                (!stop()).then(|| uia.CompareElements(c, p).ok().map(|b| b.as_bool()))?
+            });
+            qt_overlap_clear(same, || (!stop()).then(|| read_current_offscreen(c))?)
+        })?;
         if native == root {
-            return (!cancelled()).then_some(());
+            return (!stop()).then_some(());
         }
-        let parent = (!cancelled())
-            .then(|| walker.GetParentElement(&node).ok())
-            .flatten()?;
-        if cancelled() || !point_in_rect_half_open(point, parent.CurrentBoundingRectangle().ok()?) {
+        let parent = (!stop()).then(|| walker.GetParentElement(&node).ok())??;
+        let rect = (!stop()).then(|| parent.CurrentBoundingRectangle().ok())??;
+        if !point_in_rect_half_open(point, rect) {
             return None;
         }
         came_from = Some(node);
@@ -1292,23 +1276,24 @@ pub(crate) fn qt_native_live_click_target_bounded(
         target,
         "Qt button read",
         ELEMENT_READ_TIMEOUT,
-        move |retained, cancelled| unsafe {
-            let alive = || !cancelled.load(Ordering::Acquire);
-            let raw = alive().then_some(retained.as_ptr() as *mut _)?;
-            let element = IUIAutomationElement::from_raw_borrowed(&raw)?;
-            let enabled = retained.element_is_enabled();
+        move |ret, c| unsafe {
+            let alive = || !c.load(Ordering::Acquire);
+            let raw = alive().then_some(ret.as_ptr() as *mut _)?;
+            let el = IUIAutomationElement::from_raw_borrowed(&raw)?;
+            let enabled = ret.element_is_enabled();
             let read_center = || {
-                let r = alive().then(|| element.CurrentBoundingRectangle().ok())??;
+                let r = alive().then(|| el.CurrentBoundingRectangle().ok())??;
                 control_center(r).filter(|&pt| point_in_rect_half_open(pt, r))
             };
             let center = (enabled != Some(false)).then(read_center).flatten();
             let clear = enabled == Some(true)
                 && alive()
-                && get_uia().zip(center).is_some_and(|(uia, pt)| {
-                    qt_native_target_clear(&uia, hwnd, element, pt, cancelled)
-                });
-            let recheck = clear.then(read_center).flatten();
-            alive().then(|| classify_qt_live_target(enabled, center, recheck, clear))
+                && get_uia()
+                    .zip(center)
+                    .is_some_and(|(u, pt)| qt_native_target_clear(&u, hwnd, el, pt, c));
+            alive().then(|| {
+                classify_qt_live_target(enabled, center, clear.then(read_center).flatten(), clear)
+            })
         },
     )
     .map(|read| read.unwrap_or(QtLiveClickTarget::Unreadable))
@@ -1987,17 +1972,14 @@ mod tests {
         use windows::core::Error;
         // A stacked page may be raised on either side of the button in UIA
         // order. The button's child can also contain a covering grandchild.
-        let first = |node: &u8| match node {
-            0 => Ok(1),
-            2 => Ok(4),
-            4 => Ok(5),
+        let step = |node: &u8, first: bool| match (node, first) {
+            (0, true) => Ok(1),
+            (2, true) => Ok(4),
+            (4, true) => Ok(5),
+            (1 | 2, false) => Ok(node + 1),
             _ => Err(Error::empty()),
         };
-        let next = |node: &u8| match node {
-            1 | 2 => Ok(node + 1),
-            _ => Err(Error::empty()),
-        };
-        let clear = |cover, offscreen, mut budget| {
+        let clear = |cover, offscreen, depth| {
             let check = |child: &u8, prev: Option<&u8>| {
                 if *child != cover && Some(child) != prev {
                     return Some(());
@@ -2007,16 +1989,32 @@ mod tests {
                     offscreen
                 })
             };
-            qt_children_clear(&2, None, &mut budget, &|| false, &first, &next, &check)?;
-            qt_children_clear(&0, Some(&2), &mut budget, &|| false, &first, &next, &check)
+            qt_children_clear(&2, None, depth, &|| false, &step, &check)?;
+            qt_children_clear(&0, Some(&2), depth, &|| false, &step, &check)
         };
-        assert_eq!(clear(2, None, 5), Some(()));
-        assert_eq!(clear(2, None, 4), None, "one shared walk budget");
+        assert_eq!(clear(2, None, 4), Some(()));
+        assert_eq!(clear(2, None, 1), None, "subtree recursion is depth-capped");
         for cover in [1, 3, 4, 5] {
-            assert_eq!(clear(cover, Some(false), 5), None, "cover {cover}");
-            assert_eq!(clear(cover, None, 5), None, "unknown visibility {cover}");
-            assert_eq!(clear(cover, Some(true), 5), Some(()), "offscreen {cover}");
+            assert_eq!(clear(cover, Some(false), 4), None, "cover {cover}");
+            assert_eq!(clear(cover, None, 4), None, "unknown visibility {cover}");
+            assert_eq!(clear(cover, Some(true), 4), Some(()), "offscreen {cover}");
         }
+        // Large non-overlapping sibling toolbars (>256 buttons) must not trip
+        // an artificial sibling count cap.
+        let step_wide = |node: &u16, first: bool| match (*node, first) {
+            (0, true) => Ok(1),
+            (n, false) if n < 300 => Ok(n + 1),
+            _ => Err(Error::empty()),
+        };
+        let visited = std::cell::Cell::new(0u16);
+        assert_eq!(
+            qt_children_clear(&0, Some(&150), 64, &|| false, &step_wide, &|_, _| {
+                visited.set(visited.get() + 1);
+                Some(())
+            }),
+            Some(())
+        );
+        assert_eq!(visited.get(), 300);
     }
 
     #[test]
@@ -2024,27 +2022,35 @@ mod tests {
         use windows::core::Error;
         use windows::Win32::Foundation::E_FAIL;
         assert_eq!(qt_overlap_clear(None, || Some(true)), None);
-        let failure = |_: &u8| Err(Error::from_hresult(E_FAIL));
-        let end = |_: &u8| Err(Error::empty());
         let clear = |_: &u8, _: Option<&u8>| Some(());
         assert_eq!(
-            qt_children_clear(&0, None, &mut 5, &|| false, &failure, &end, &clear),
+            qt_children_clear(
+                &0,
+                None,
+                4,
+                &|| false,
+                &|_, _| Err(Error::from_hresult(E_FAIL)),
+                &clear
+            ),
             None
         );
         assert_eq!(
             qt_children_clear(
                 &0,
                 Some(&1),
-                &mut 5,
+                4,
                 &|| false,
-                &|_| Ok(1),
-                &failure,
+                &|_, first| if first {
+                    Ok(1)
+                } else {
+                    Err(Error::from_hresult(E_FAIL))
+                },
                 &clear
             ),
             None
         );
         assert_eq!(
-            qt_children_clear(&0, None, &mut 5, &|| true, &end, &end, &clear),
+            qt_children_clear(&0, None, 4, &|| true, &|_, _| Err(Error::empty()), &clear),
             None
         );
     }

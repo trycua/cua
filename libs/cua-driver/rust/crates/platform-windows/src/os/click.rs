@@ -202,7 +202,18 @@ impl Native {
             // Use the live center for both the pulse and the post.
             aim.read_live_center(action).await?;
         } else if aim.qt_live {
-            aim.read_qt_live_center(action, qt_live_target).await?;
+            aim.read_qt_live_center(action, |t: Target| async move {
+                spawn_blocking(move || {
+                    windows_enum::qt_native_live_click_target_bounded(
+                        t.pid,
+                        t.hwnd,
+                        t.element().expect("a Qt button is an element"),
+                    )
+                })
+                .await
+                .unwrap_or(Err(()))
+            })
+            .await?;
         }
         self.pulse(&input.call, aim.at);
         if aim.pixel.is_some() {
@@ -280,15 +291,6 @@ fn plain(action: &Click) -> bool {
 
 fn is_qt_native_element_click(background: bool, action: &Click) -> bool {
     background && plain(action) && matches!(action.action.as_str(), "" | "press")
-}
-
-async fn qt_live_target(target: Target) -> Result<QtLiveClickTarget, ()> {
-    spawn_blocking(move || {
-        let element = target.element().expect("a Qt button is an element");
-        windows_enum::qt_native_live_click_target_bounded(target.pid, target.hwnd, element)
-    })
-    .await
-    .unwrap_or(Err(()))
 }
 
 /// The pattern behind an `action` that names one of the actions exposed in the
@@ -655,10 +657,11 @@ impl Aim {
                 !posted_live || crate::win32::window_owner_pid(hwnd) == Some(pid),
                 "the window closed before the click"
             );
-            let changed = qt
-                && (crate::win32::window_closed_or_hidden(hwnd)
-                    || !delivery::is_qt_native_window(hwnd));
-            anyhow::ensure!(!changed, "the Qt window changed before the click");
+            anyhow::ensure!(
+                !qt || (!crate::win32::window_closed_or_hidden(hwnd)
+                    && delivery::is_qt_native_window(hwnd)),
+                "the Qt window changed before the click"
+            );
             mouse::post_click_screen(hwnd, x, y, *count, button)
         });
         let sent = sent.await?;

@@ -3,6 +3,7 @@
 
 //! Compile each approved manifest into an allow list and a resource guard.
 use super::*;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -31,6 +32,110 @@ pub struct CapabilityManifest {
     digest: String,
     data: Value,
 }
+
+/// The part of the document [`CapabilityManifest::data`] is read from. Every
+/// field is typed and an unknown one is an error: a rule the checks below
+/// cannot read would be skipped, and a skipped `deny` opens what it names.
+#[derive(Deserialize)]
+struct Document {
+    resources: Option<ResourceRules>,
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct ResourceRules {
+    apps: Vec<AppRule>,
+    browser: BrowserRules,
+    desktop: DesktopRules,
+    files: FileRules,
+    processes: ProcessRules,
+    driver_configuration: ConfigurationRules,
+    clipboard: ClipboardRules,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AppRule {
+    bundle_id: Option<String>,
+    executable: Option<String>,
+    #[serde(default)]
+    launch: bool,
+    windows: Option<AppWindows>,
+    terminate: Option<String>,
+}
+/// An app rule covers every window of the app. Nothing narrower is enforced.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AppWindows {
+    All,
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct BrowserRules {
+    existing_profiles: Vec<WindowRule>,
+    profiles: Vec<ProfileRule>,
+    origins: Vec<String>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileRule {
+    kind: String,
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct DesktopRules {
+    applications: Vec<i64>,
+    windows: Vec<WindowRule>,
+    display: bool,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WindowRule {
+    pid: i64,
+    window_id: u64,
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileRules {
+    read: Vec<PathRule>,
+    write: Vec<PathRule>,
+    deny: Vec<String>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PathRule {
+    Exact(String),
+    Directory {
+        dir: String,
+        #[serde(default)]
+        recursive: bool,
+    },
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProcessRules {
+    terminate: Vec<i64>,
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct ConfigurationRules {
+    changes: Vec<ConfigurationChange>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigurationChange {
+    key: String,
+    value: Value,
+}
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct ClipboardRules {
+    system_clipboard: Option<SystemClipboardRule>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SystemClipboardRule {
+    content_kind: Vec<String>,
+}
+
 fn entries(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
@@ -54,8 +159,11 @@ impl Restrictions {
     pub fn from_manifest_file(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("read capability manifest {}: {e}", path.display()))?;
-        let doc: Value = serde_yaml_ng::from_slice(&bytes)
+        // Parse through a YAML mapping so a repeated key cannot erase a rule.
+        let raw: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&bytes)
             .map_err(|e| format!("invalid capability manifest: {e}"))?;
+        let doc =
+            serde_json::to_value(raw).map_err(|e| format!("invalid capability manifest: {e}"))?;
         let version = doc["version"]
             .as_u64()
             .filter(|n| (1..=3).contains(n))
@@ -101,10 +209,11 @@ impl Restrictions {
                 }
             }
         }
-        let data = doc["resources"].clone();
-        if !data.is_null() && !data.is_object() {
-            return Err("invalid resources".into());
-        }
+        // Read from the file again: this error names the field and its line.
+        let Document { resources } = serde_yaml_ng::from_slice(&bytes)
+            .map_err(|e| format!("invalid capability manifest: {e}"))?;
+        let data = serde_json::to_value(resources.unwrap_or_default())
+            .map_err(|e| format!("invalid capability manifest: {e}"))?;
         if entries(&data["browser"]["origins"]).next().is_some()
             && [
                 "click",
@@ -453,6 +562,164 @@ mod tests {
             assert_eq!(write("dangling"), Decision::Deny);
             std::os::unix::fs::symlink(temp.path(), output.join("alias")).unwrap();
             assert_eq!(write("alias/screen.png"), Decision::Deny);
+        }
+    }
+
+    /// The checks skip a rule they cannot read, so loading one would leave
+    /// open what the operator wrote it to close.
+    #[test]
+    fn a_resource_rule_that_cannot_be_read_is_refused_by_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (secret, later) = (json!(root.join("secret")), json!(root.join("later")));
+        let document = root.join("capabilities.yaml");
+        let load = |allow: &str, resources: &str| {
+            let text = format!("version: 3\nallow: [{allow}]\nresources:\n{resources}");
+            std::fs::write(&document, text).unwrap();
+            Restrictions::from_manifest_file(&document)
+        };
+        let files = |deny: &str| {
+            let root = json!(root);
+            load(
+                "get_desktop_state",
+                &format!(
+                    "  desktop: {{display: true}}\n  files:\n    write: [{{dir: {root}, recursive: true}}]\n{deny}"
+                ),
+            )
+        };
+
+        let policy = files(&format!("    deny: [{secret}, {later}]\n")).unwrap();
+        for (name, expected) in [
+            ("a.png", Decision::Allow),
+            ("secret", Decision::Deny),
+            ("later", Decision::Deny),
+        ] {
+            let args = json!({"screenshot_out_file": root.join(name)});
+            assert_eq!(policy.decision("get_desktop_state", &args), expected);
+        }
+
+        for (deny, named) in [
+            (format!("    deny: {secret}\n"), "resources.files.deny"),
+            (
+                format!("    deny: {{dir: {secret}}}\n"),
+                "resources.files.deny",
+            ),
+            (
+                format!("    deny: [{{dir: {secret}}}]\n"),
+                "resources.files.deny[0]",
+            ),
+            (format!("    denied: [{secret}]\n"), "denied"),
+            (
+                format!("    deny: [{secret}]\n    deny: [{later}]\n"),
+                "deny",
+            ),
+            (format!("  file: {{deny: [{secret}]}}\n"), "file"),
+        ] {
+            let error = files(&deny).expect_err(&deny);
+            assert!(error.contains(named), "{deny}: {error}");
+        }
+
+        for (tool, resources, named) in [
+            // Read as no origins, this also let desktop tools in beside them.
+            (
+                "click",
+                "  browser: {origins: 'https://a.test'}\n",
+                "resources.browser.origins",
+            ),
+            // An app rule always covers every window of the app.
+            (
+                "click",
+                "  apps: [{bundle_id: a.test, windows: none}]\n",
+                "resources.apps[0].windows",
+            ),
+        ] {
+            let error = load(tool, resources).expect_err(resources);
+            assert!(error.contains(named), "{resources}: {error}");
+        }
+    }
+
+    #[test]
+    fn every_resource_rule_still_loads_and_grants_what_it_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("capabilities.yaml");
+        let source = temp.path().canonicalize().unwrap().join("in.png");
+        std::fs::write(&source, "").unwrap();
+        std::fs::write(
+            &document,
+            format!(
+                r#"
+version: 3
+allow: [click, launch_app, kill_app, set_config, clipboard_write, browser_prepare]
+resources:
+  apps: [{{bundle_id: a.test, launch: true, windows: all, terminate: driver_launched}}]
+  browser:
+    profiles: [{{kind: isolated}}]
+    existing_profiles: [{{pid: 41, window_id: 7}}]
+    origins: []
+  desktop: {{display: false, applications: [7], windows: [{{pid: 8, window_id: 9}}]}}
+  files: {{read: [{}]}}
+  processes: {{terminate: [12]}}
+  driver_configuration: {{changes: [{{key: max_image_dimension, value: 800}}]}}
+  clipboard: {{system_clipboard: {{content_kind: [text, image]}}}}
+"#,
+                json!(source)
+            ),
+        )
+        .unwrap();
+        let policy = Restrictions::from_manifest_file(&document).unwrap();
+        for (tool, args, expected) in [
+            ("click", json!({"pid":7,"window_id":1}), Decision::Allow),
+            ("click", json!({"pid":8,"window_id":9}), Decision::Allow),
+            ("click", json!({"pid":8,"window_id":1}), Decision::Deny),
+            ("click", json!({"x":1,"y":1}), Decision::Deny),
+            ("launch_app", json!({"bundle_id":"a.test"}), Decision::Allow),
+            ("launch_app", json!({"bundle_id":"b.test"}), Decision::Deny),
+            ("kill_app", json!({"pid":12}), Decision::Allow),
+            ("kill_app", json!({"pid":13}), Decision::Deny),
+            (
+                "set_config",
+                json!({"max_image_dimension":800}),
+                Decision::Allow,
+            ),
+            (
+                "set_config",
+                json!({"max_image_dimension":801}),
+                Decision::Deny,
+            ),
+            ("clipboard_write", json!({"text":"a"}), Decision::Allow),
+            (
+                "clipboard_write",
+                json!({"image_path":source}),
+                Decision::Allow,
+            ),
+            (
+                "clipboard_write",
+                json!({"image_path":document}),
+                Decision::Deny,
+            ),
+            (
+                "browser_prepare",
+                json!({"allow_launch":true,"profile":{"mode":"isolated_new"}}),
+                Decision::Allow,
+            ),
+            (
+                "browser_prepare",
+                json!({"strategy":{"kind":"existing_profile"},"pid":41,"window_id":8}),
+                Decision::Deny,
+            ),
+        ] {
+            assert_eq!(policy.decision(tool, &args), expected, "{tool} {args}");
+        }
+
+        // A manifest may leave the section out or empty.
+        for resources in ["", "resources:\n", "resources: {}\n"] {
+            std::fs::write(
+                &document,
+                format!("version: 3\nallow: [list_apps]\n{resources}"),
+            )
+            .unwrap();
+            let policy = Restrictions::from_manifest_file(&document).unwrap();
+            assert_eq!(policy.decision("list_apps", &json!({})), Decision::Allow);
         }
     }
 

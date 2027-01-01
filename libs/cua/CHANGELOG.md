@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.36.38](https://github.com/trycua/cua/compare/cua-sdk-v0.36.37...cua-sdk-v0.36.38) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** match Basic auth scheme case-insensitively in E2B envd requests ([#11944](https://github.com/trycua/cua/issues/11944)) ([9622f81](https://github.com/trycua/cua/commit/9622f81560dc48de25fba30bce5ea843871a2ee9))
+* **cua-compat:** resolve numeric USER uids from /etc/passwd before su ([#11939](https://github.com/trycua/cua/issues/11939)) ([e8237bc](https://github.com/trycua/cua/commit/e8237bcac2cfee1cb52ea117192e39a5ea7ac2d5))
+* **cua-spacesd-client:** wait on the flood signal, not a racing send-counter stall ([#11933](https://github.com/trycua/cua/issues/11933)) ([bb1abd9](https://github.com/trycua/cua/commit/bb1abd9838b38337fdfbc00e3f94c4061e1a37fb))
+* **cua-spaces:** keep rootfs symlinks on ADD and setuid bits on COPY --chown ([#11932](https://github.com/trycua/cua/issues/11932)) ([86b07f7](https://github.com/trycua/cua/commit/86b07f7348fb30929967716b114eda93719da6a1))
+
 ## [0.36.37](https://github.com/trycua/cua/compare/cua-sdk-v0.36.36...cua-sdk-v0.36.37) (2027-01-01)
 
 

@@ -53,7 +53,9 @@ impl Conflict {
 /// Options for [`Space::send_file`].
 #[derive(Clone, Debug)]
 pub struct SendFileOptions {
-    /// Subdirectory of `~/Downloads` (`""` = Downloads itself).
+    /// Subdirectory of `~/Downloads` (`""` = Downloads itself), relative and
+    /// `/`-separated on every guest OS. One with a `.` or `..` segment, a `\`
+    /// or a NUL is refused before anything is read.
     pub subdir: String,
     /// Honor ignore files when sending a folder. Default true.
     pub respect_ignore_files: bool,
@@ -371,10 +373,24 @@ pub fn downloads_subdir(target: Option<&str>, home: Option<&str>) -> Result<Stri
 }
 
 fn check_relative(rest: &str, original: &str) -> Result<String> {
-    if rest.split('/').any(|seg| seg == ".." || seg == ".") {
-        return Err(Error::invalid(format!(
-            "target_directory {original:?} must not contain `.` or `..`"
-        )));
+    let refused = |why: &str| {
+        Err(Error::invalid(format!(
+            "target_directory {original:?} must {why}"
+        )))
+    };
+    if rest.starts_with('/') {
+        return refused("be relative to ~/Downloads");
+    }
+    // `\` splits here only so that `..\x` gets the `..` message.
+    if rest.split(['/', '\\']).any(|seg| seg == ".." || seg == ".") {
+        return refused("not contain `.` or `..`");
+    }
+    // Every guest refuses these, whatever its OS.
+    if rest.contains('\\') {
+        return refused("separate folders with `/`, not `\\`");
+    }
+    if rest.contains('\0') {
+        return refused("not contain a NUL character");
     }
     Ok(rest.to_string())
 }
@@ -418,6 +434,8 @@ impl Space {
         local: &Path,
         options: SendFileOptions,
     ) -> Result<SendFileReport> {
+        // The guest checks this too, but only once every file has been hashed.
+        check_relative(&options.subdir, &options.subdir)?;
         check_host_readable(local).await?;
         let meta = tokio::fs::metadata(local)
             .await
@@ -1208,6 +1226,68 @@ mod tests {
                 downloads_subdir(Some(bad), Some("/home/cua")).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// The guest refuses these as well; the host says so first, and how to
+    /// write the target instead.
+    #[test]
+    fn targets_the_guest_would_refuse_are_refused_on_the_host() {
+        for (bad, why) in [
+            ("..\\x", "must not contain `.` or `..`"),
+            ("a\\..\\b", "must not contain `.` or `..`"),
+            ("a\\.\\b", "must not contain `.` or `..`"),
+            ("a/..\\b", "must not contain `.` or `..`"),
+            ("a\\../b", "must not contain `.` or `..`"),
+            ("~/Downloads/a\\..\\b", "must not contain `.` or `..`"),
+            (
+                "/home/cua/Downloads/a\\..\\b",
+                "must not contain `.` or `..`",
+            ),
+            ("a\\b", "must separate folders with `/`"),
+            ("a\\", "must separate folders with `/`"),
+            ("~/Downloads/a\\b", "must separate folders with `/`"),
+            ("/home/cua/Downloads/a\\b", "must separate folders with `/`"),
+            ("a\0b", "must not contain a NUL"),
+            ("~/Downloads/a\0b", "must not contain a NUL"),
+        ] {
+            let e = downloads_subdir(Some(bad), Some("/home/cua")).unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{bad:?}");
+            assert!(e.to_string().contains(why), "{bad:?}: {e}");
+        }
+    }
+
+    /// Callers that fill in [`SendFileOptions`] themselves get the same
+    /// check. The source does not exist, so an error about the target shows
+    /// that it came before any read.
+    #[tokio::test]
+    async fn send_file_checks_the_subdir_before_it_reads_the_source() {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let added = spaces.add(&guest.url(), None, None).await.unwrap();
+        let space = spaces.space(&added.id).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let to = |subdir: &str| SendFileOptions {
+            subdir: subdir.into(),
+            ..Default::default()
+        };
+
+        let missing = dir.path().join("missing");
+        for bad in ["a\\b", "..\\x", "../x", "a/../b", "a\0b", "/etc"] {
+            let e = space.send_file(&missing, to(bad)).await.unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{bad:?}");
+            assert!(e.to_string().contains("target_directory"), "{bad:?}: {e}");
+        }
+
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hi").unwrap();
+        for (subdir, landed) in [
+            ("", "/Downloads/note.txt"),
+            ("in/box", "/Downloads/in/box/note.txt"),
+        ] {
+            let sent = space.send_file(&file, to(subdir)).await.unwrap();
+            assert!(sent.dest.ends_with(landed), "{}", sent.dest);
         }
     }
 }

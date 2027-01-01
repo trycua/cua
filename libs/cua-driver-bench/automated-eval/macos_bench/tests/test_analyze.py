@@ -120,6 +120,24 @@ class LinuxDisturbanceTest(unittest.TestCase):
         with self.assertRaises(az.TrialFormatError):
             az.validate_row(row, "macos")
 
+    def test_absent_hid_and_human_input_keys_do_not_crash(self):
+        """The validator accepts Linux trials where hid_events and
+        human_input_suspected are absent (not just null).  The analysis
+        code must handle that without a KeyError."""
+        rows = [make_row(A, "MB-09", i, False, platform="linux") for i in (1, 2)]
+        for row in rows:
+            dist = row["disturbance"]
+            del dist["hid_events"]
+            del dist["human_input_suspected"]
+        rows[0]["disturbance"]["front_changes"] = 1
+        for row in rows:
+            az.validate_row(row, "absent-keys")
+        summary = run(rows)["disturbance"][A]
+        self.assertEqual(summary["n_used"], 2)
+        self.assertEqual(summary["fields"]["front_changes"]["sum"], 1)
+        self.assertFalse(summary["any_disturbance"]["measured"])
+        self.assertIsNone(summary["any_disturbance"]["count"])
+
 
 class WilsonTests(unittest.TestCase):
     def test_zero_of_ten(self):

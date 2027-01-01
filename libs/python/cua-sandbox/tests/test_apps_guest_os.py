@@ -14,6 +14,7 @@ from cua_sandbox.transport import env as env_module
 from cua_sandbox.transport.env import EnvTransport
 
 from tests._fake_env import FakeEnv
+from tests._windows_env import WindowsEnv
 
 
 @pytest.fixture
@@ -30,7 +31,8 @@ def catalog(tmp_path, monkeypatch):
 @pytest.fixture(params=["linux", "macos", "windows"])
 def guest(request, catalog, monkeypatch):
     """A guest of each OS behind every cua-spacesd connection."""
-    env = FakeEnv(os_family=request.param)
+    windows = request.param == "windows"
+    env = WindowsEnv() if windows else FakeEnv(os_family=request.param)
 
     async def client(self):
         return env
@@ -56,6 +58,12 @@ def save_state(os_type):
 async def assert_runs_its_own_scripts(sb, guest):
     assert (await sb.apps.install("godot-engine")).success
     assert (await sb.apps.launch("godot-engine")).success
+    if guest.os_family == "windows":
+        assert [script.decode("utf-8-sig") for script in guest.ran + guest.terminal_ran] == [
+            "install on windows",
+            "launch on windows",
+        ]
+        return
     (install,) = [call[1] for call in guest.calls if call[0] == "sh"]
     (launch,) = [call[2][-1] for call in guest.calls if call[0] == "spawn"]
     assert f"install on {guest.os_family}" in install

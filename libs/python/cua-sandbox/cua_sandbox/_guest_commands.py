@@ -9,7 +9,9 @@ command line.
 from __future__ import annotations
 
 import base64
+import codecs
 import logging
+import ntpath
 import re
 import shlex
 import uuid
@@ -227,6 +229,41 @@ def powershell_run(*commands: Sequence[str]) -> str:
             "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
             for command in commands
         )
+    )
+
+
+#: Prints the folder for temporary files. In base64, because a user name that is
+#: not ASCII would arrive in the code page of the console.
+WINDOWS_TEMP_COMMAND = powershell_command(
+    "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetTempPath()))"
+)
+
+
+def windows_script_path(temp_output: str) -> str:
+    """A new, unpredictable path for a script, in the folder that
+    :data:`WINDOWS_TEMP_COMMAND` printed."""
+    folder = base64.b64decode(temp_output.strip(), validate=True).decode("utf-8")
+    return ntpath.join(folder, f"cua-{uuid.uuid4().hex}.ps1")
+
+
+def powershell_file_content(script: str) -> bytes:
+    """``script`` as a file. Without the byte order mark, Windows PowerShell reads
+    it in the code page of the machine."""
+    return codecs.BOM_UTF8 + script.removeprefix("\ufeff").encode("utf-8")
+
+
+def powershell_run_file(path: str) -> str:
+    """The PowerShell code that runs the script at ``path``, deletes it and exits
+    with its exit code.
+
+    A script goes in a file because one of a few kilobytes is already longer than a
+    Windows command line. By default Windows refuses to run script files.
+    """
+    file = powershell_quote(path)
+    return (
+        f"try {{ & powershell -NoProfile -ExecutionPolicy Bypass -File {file} }} "
+        f"finally {{ Remove-Item -LiteralPath {file} -Force -ErrorAction SilentlyContinue }}; "
+        "exit $LASTEXITCODE"
     )
 
 

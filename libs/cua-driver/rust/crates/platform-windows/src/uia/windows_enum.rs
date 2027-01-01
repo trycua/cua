@@ -648,12 +648,15 @@ fn try_invoke_in_window_at_point_unbounded(
             Ok(available) => available,
             Err(outcome) => return outcome,
         };
-        // Qt Invoke can block in a modal loop (#11784). Recheck after the walk.
         let qt = !winner_has_expand && crate::input::delivery::is_qt_native_window(hwnd as u64);
+        let enabled = || {
+            !cancelled.load(Ordering::Acquire)
+                && winner.CurrentIsEnabled().is_ok_and(|e| e.as_bool())
+        };
         let clear = qt
-            && !cancelled.load(Ordering::Acquire)
-            && winner.CurrentIsEnabled().is_ok_and(|e| e.as_bool())
-            && qt_native_target_clear(&uia, hwnd as u64, &winner, (sx, sy), cancelled);
+            && enabled()
+            && qt_native_target_clear(&uia, hwnd as u64, &winner, (sx, sy), cancelled)
+            && enabled();
         let recheck = (clear && !cancelled.load(Ordering::Acquire))
             .then(|| winner.CurrentBoundingRectangle());
         if cancelled.load(Ordering::Acquire) {
@@ -738,11 +741,13 @@ unsafe fn qt_native_target_clear(
     cancelled: &AtomicBool,
 ) -> bool {
     let alive = || !cancelled.load(Ordering::Acquire);
+    let onscreen = || alive() && read_current_offscreen(element) == Some(false);
     alive()
         && crate::input::point_in_window_bounds(hwnd, point.0, point.1)
         && crate::input::point_on_virtual_desktop(point.0, point.1)
-        && read_current_offscreen(element) == Some(false)
+        && onscreen()
         && qt_native_ancestry(uia, hwnd, element, point, cancelled).is_some()
+        && onscreen()
         && live_plain_button(element, cancelled)
 }
 
@@ -1291,9 +1296,13 @@ pub(crate) fn qt_native_live_click_target_bounded(
                 && get_uia()
                     .zip(center)
                     .is_some_and(|(u, pt)| qt_native_target_clear(&u, hwnd, el, pt, c));
-            alive().then(|| {
-                classify_qt_live_target(enabled, center, clear.then(read_center).flatten(), clear)
-            })
+            let enabled = if enabled == Some(true) && center.is_some() && alive() {
+                ret.element_is_enabled()
+            } else {
+                enabled
+            };
+            let recheck = (clear && enabled == Some(true)).then(read_center).flatten();
+            alive().then(|| classify_qt_live_target(enabled, center, recheck, clear))
         },
     )
     .map(|read| read.unwrap_or(QtLiveClickTarget::Unreadable))
@@ -2073,6 +2082,7 @@ mod tests {
         let center = Some((50, 60));
         let classify = classify_qt_live_target;
         assert_eq!(classify(Some(false), None, None, false), Disabled);
+        assert_eq!(classify(Some(false), center, None, true), Disabled);
         let empty = control_center(RECT::default());
         assert_eq!(classify(Some(true), empty, None, false), Unreadable);
         assert_eq!(classify(None, center, None, false), OffscreenOrClipped);

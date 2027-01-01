@@ -82,11 +82,10 @@ fn setting() -> (bool, &'static str) {
     if shared_home.and_then(|home| cua_telemetry::config::config_value(&home)) == Some(false) {
         return (false, "shared_config");
     }
-    let saved = home().and_then(|home| read_config(&home)["telemetry_enabled"].as_bool());
-    match saved {
-        Some(false) => (false, "persisted"),
+    match home().and_then(|home| saved_setting(&home)) {
+        Some((false, source)) => (false, source),
         _ if cua_telemetry::config::is_ci(&env_vars::var) => (false, "ci"),
-        Some(true) => (true, "persisted"),
+        Some(saved) => saved,
         None => (true, "default"),
     }
 }
@@ -95,12 +94,31 @@ fn home() -> Option<PathBuf> {
     crate::bundle::app_paths().telemetry_dir
 }
 
-fn read_config(home: &Path) -> Value {
-    std::fs::read(home.join(CONFIG))
-        .ok()
-        .and_then(|json| serde_json::from_slice(&json).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+/// The choice saved in the driver's config file, if there is one.
+///
+/// The file may hold an opt-out, so doubt means off, as in the shared config:
+/// one that exists but cannot be read or parsed, or a value that is neither on
+/// nor off, never turns telemetry back on.
+fn saved_setting(home: &Path) -> Option<(bool, &'static str)> {
+    const INVALID: (bool, &str) = (false, "invalid_config");
+    let text = match std::fs::read_to_string(home.join(CONFIG)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(INVALID),
+    };
+    // `config_file::update_at` also takes a blank file for an empty object.
+    if text.trim().is_empty() {
+        return None;
+    }
+    let Ok(config) = serde_json::from_str::<serde_json::Map<String, Value>>(&text) else {
+        return Some(INVALID);
+    };
+    let enabled = match config.get("telemetry_enabled")? {
+        Value::Bool(enabled) => Some(*enabled),
+        Value::String(word) => cua_telemetry::config::parse_bool(word),
+        _ => None,
+    };
+    Some(enabled.map_or(INVALID, |enabled| (enabled, "persisted")))
 }
 
 // ── `cua-driver telemetry` ───────────────────────────────────────────────
@@ -1063,6 +1081,44 @@ mod tests {
             env.set(name, value);
             assert_eq!(setting(), expected, "{name}={value}");
         }
+    }
+
+    #[test]
+    fn a_damaged_config_never_turns_telemetry_back_on() {
+        let (_directory, _env) = isolated();
+        let home = home().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(CONFIG);
+        for (saved, expected) in [
+            ("{\"telemetry_enabled\": false,}", (false, "invalid_config")),
+            ("{\"telemetry_enabled\": fal", (false, "invalid_config")),
+            ("[]", (false, "invalid_config")),
+            ("{\"telemetry_enabled\": null}", (false, "invalid_config")),
+            ("{\"telemetry_enabled\": 0}", (false, "invalid_config")),
+            (
+                "{\"telemetry_enabled\": \"never\"}",
+                (false, "invalid_config"),
+            ),
+            ("{\"telemetry_enabled\": \"false\"}", (false, "persisted")),
+            ("{\"telemetry_enabled\": \"on\"}", (true, "persisted")),
+            // Nothing was chosen in these.
+            ("{\"max_image_dimension\": 800}", (true, "default")),
+            (" \n", (true, "default")),
+        ] {
+            std::fs::write(&config, saved).unwrap();
+            assert_eq!(setting(), expected, "{saved}");
+        }
+
+        std::fs::write(&config, "{\"telemetry_enabled\": false,}").unwrap();
+        register(&mut |_| panic!("sent after an opt-out"));
+        record_cli_completed("status", 0);
+        assert!(!home.join(INSTALL_ID).exists());
+        assert!(!home.join(STATE).exists());
+
+        // It exists but cannot be read.
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        assert_eq!(setting(), (false, "invalid_config"));
     }
 
     #[test]

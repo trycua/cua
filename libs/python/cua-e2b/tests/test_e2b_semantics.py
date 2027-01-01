@@ -496,6 +496,39 @@ async def test_request_timeout_bounds_the_input_of_a_command(backend, call):
         await asyncio.wait_for(stuck(), 1)
 
 
+@pytest.mark.parametrize("api", ["commands", "pty"])
+async def test_request_timeout_bounds_a_kill_by_pid(backend, api):
+    sb = await _sandbox(backend)
+    h = await sb.commands.run("forever", background=True, timeout=0)
+    p = backend.machines[sb.sandbox_id].procs[h.pid]
+
+    async def stalled():
+        await asyncio.sleep(3600)
+
+    p.kill = stalled
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(getattr(sb, api).kill(h.pid, request_timeout=0.01), 1)
+    del p.kill
+    assert await getattr(sb, api).kill(h.pid, request_timeout=1) is True
+
+
+async def test_request_timeout_bounds_make_dir(backend):
+    sb = await _sandbox(backend)
+    made = []
+
+    async def stalled(*_, **__):
+        await asyncio.sleep(3600)
+
+    async def make_dir(path, user=None):
+        made.append(path)
+
+    m = backend.machines[sb.sandbox_id]
+    m.stat, m.make_dir = stalled, make_dir
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(sb.files.make_dir("/tmp/d", request_timeout=0.01), 1)
+    assert made == []
+
+
 async def test_bad_lifecycle_is_refused(backend):
     with pytest.raises(e2b.InvalidArgumentException):
         await _sandbox(backend, lifecycle={"on_timeout": "explode"})

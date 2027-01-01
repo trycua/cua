@@ -81,7 +81,7 @@ fn app_paths_resolve_the_pre_migration_locations() {
         home.join(".local/state")
     };
 
-    // Skills alone read `USERPROFILE` on Windows even when `HOME` is set.
+    // Packages and skills read `USERPROFILE` on Windows even when `HOME` is set.
     let skills_home = if cfg!(windows) {
         home.join("profile")
     } else {
@@ -127,17 +127,16 @@ fn app_paths_resolve_the_pre_migration_locations() {
             "{namespace} under CUA_DRIVER_RS_HOME"
         );
 
-        // Skills take an empty override as given. Package home ignores it, as the installers do.
-        let mut empty_override = defaults.clone();
-        empty_override.insert("CUA_DRIVER_RS_HOME", std::path::PathBuf::new());
-        assert_eq!(
-            resolve(namespace, &empty_override),
-            AppPaths {
-                skills_dir: Some(std::path::PathBuf::from("skills")),
-                ..expected.clone()
-            },
-            "{namespace} under an empty CUA_DRIVER_RS_HOME"
-        );
+        // An empty override is no override, as in the installers.
+        for name in ["CUA_DRIVER_RS_HOME", "CUA_DRIVER_TELEMETRY_HOME"] {
+            let mut empty_override = defaults.clone();
+            empty_override.insert(name, std::path::PathBuf::new());
+            assert_eq!(
+                resolve(namespace, &empty_override),
+                expected,
+                "{namespace} under an empty {name}"
+            );
+        }
 
         // Only Linux reads `XDG_STATE_HOME`, and only when it is not empty.
         let mut xdg_state = defaults.clone();

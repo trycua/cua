@@ -173,6 +173,30 @@ function codeSpans(text: string): (from: number) => { length: number; close: num
   };
 }
 
+/** Where each `(` of a URL closes, by its position. Spaces and angle brackets end a URL, so no pair reaches over one. */
+function parenPairs(text: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  let open: number[] = [];
+  for (const { 0: c, index } of text.matchAll(/[()\s<>]/g)) {
+    if (c === "(") open.push(index);
+    else if (c !== ")") open = [];
+    else if (open.length) pairs.set(open.pop()!, index);
+  }
+  return pairs;
+}
+
+/** Where a bare URL ends: parentheses stay in it only as a pair (`/Rust_(language)`), and trailing punctuation never does. */
+function bareUrlEnd(text: string, from: number, pairs: Map<number, number>): number {
+  let end = from;
+  while (end < text.length && !/[\s<>)]/.test(text[end]!)) {
+    const close = text[end] === "(" ? pairs.get(end) : end;
+    if (close === undefined) break;
+    end = close + 1;
+  }
+  while (end > from && /[.,;:!?'"]/.test(text[end - 1]!)) end--;
+  return end;
+}
+
 /** Whether a letter or digit is at a position. */
 const alphanumericAt = (text: string, at: number) => /[a-z\d]/i.test(text[at] ?? "");
 
@@ -202,6 +226,7 @@ export function parseInline(text: string): Inline[] {
   };
   const nextBracket = forwardSearch(text, /\]/g);
   const nextUrlEnd = forwardSearch(text, /[)\s]/g);
+  let pairs: Map<number, number> | undefined;
   let codeSpan: ReturnType<typeof codeSpans> | undefined;
   let emCloser: ReturnType<typeof underscoreCloser> | undefined;
   let strongCloser: ReturnType<typeof underscoreCloser> | undefined;
@@ -258,11 +283,12 @@ export function parseInline(text: string): Inline[] {
       }
     }
     if (c === "[") {
-      // `[words](target)`: the first `]` ends the words, and the target runs to a `)` with no space before it.
+      // `[words](target)`: the first `]` ends the words, and the target runs to the `)` that closes its `(`, with no space
+      // before it. When nothing closes that one, the first `)` ends it.
       const close = nextBracket(i + 1);
       const target = close + 2;
       if (close > i + 1 && text[close + 1] === "(" && SAFE_URL.test(text.slice(target, target + SCHEME_LENGTH))) {
-        const end = nextUrlEnd(target);
+        const end = (pairs ??= parenPairs(text)).get(target - 1) ?? nextUrlEnd(target);
         if (text[end] === ")") {
           flush();
           out.push({ type: "link", href: text.slice(target, end), children: parseInline(text.slice(i + 1, close)) });
@@ -272,11 +298,14 @@ export function parseInline(text: string): Inline[] {
       }
     }
     if (c === "h" && text.startsWith("http", i) && (i === 0 || /[\s(]/.test(text[i - 1]!))) {
-      const m = /^https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/.exec(text.slice(i));
-      if (m) {
+      const scheme = /^https?:\/\/(?=[^\s<>()])/.exec(text.slice(i, i + 9));
+      const host = i + (scheme?.[0].length ?? 0);
+      const end = scheme ? bareUrlEnd(text, host, (pairs ??= parenPairs(text))) : host;
+      if (end > host + 1) {
         flush();
-        out.push({ type: "link", href: m[0], children: [{ type: "text", text: m[0] }] });
-        i += m[0].length;
+        const href = text.slice(i, end);
+        out.push({ type: "link", href, children: [{ type: "text", text: href }] });
+        i = end;
         continue;
       }
     }

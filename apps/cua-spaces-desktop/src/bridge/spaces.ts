@@ -195,9 +195,13 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
       model.setPower(s, bool(args, "on"));
       return spacesState(model);
     },
-    "spaces.delete": (args) => {
-      const s = space(args);
-      model.delete(s, args.removeOnly === true);
+    // `{id, removeOnly?, wait?}`: answers the list at once, the row Deleting. With `wait` it answers when
+    // the delete ended, and a failure is the answer: the page has no banner to read it from.
+    "spaces.delete": async (args) => {
+      const gone = model.delete(space(args), args.removeOnly === true);
+      if (args.wait === true) await gone;
+      // Not waited for: the model restored the row and logged why.
+      else gone.catch(() => {});
       return spacesState(model);
     },
     // `{ids}`: each row shows Deleting until its own result; `{results}` once all are done.

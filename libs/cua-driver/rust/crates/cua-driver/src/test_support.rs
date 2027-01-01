@@ -94,6 +94,7 @@ pub fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
 pub struct TestDaemon {
     directory: tempfile::TempDir,
     server: tokio::task::JoinHandle<anyhow::Result<()>>,
+    _lifetime: tokio::sync::oneshot::Sender<()>,
 }
 
 impl TestDaemon {
@@ -101,12 +102,27 @@ impl TestDaemon {
         let directory = cua_driver_testkit::socket_tempdir().unwrap();
         let socket = directory.path().join("d.sock");
         let path = socket.to_str().unwrap().to_owned();
-        let server = tokio::spawn(async move { crate::serve::run_serve(sdk, &path, None).await });
+        // The Windows pipe listener owns a non-Send security descriptor.
+        // Poll it on one thread, as the CLI does, and release the worker
+        // even when a test panics before it can send shutdown.
+        let (lifetime, dropped) = tokio::sync::oneshot::channel();
+        let server = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    result = crate::serve::run_serve(sdk, &path, None) => result,
+                    _ = dropped => Ok(()),
+                }
+            })
+        });
         use cua_driver_core::ipc::{ConnectPolicy, LocalIpcStream};
         LocalIpcStream::connect(socket.to_str().unwrap(), ConnectPolicy::STARTUP)
             .await
             .expect("probe daemon socket or named pipe");
-        Self { directory, server }
+        Self {
+            directory,
+            server,
+            _lifetime: lifetime,
+        }
     }
 
     pub fn socket(&self) -> std::path::PathBuf {

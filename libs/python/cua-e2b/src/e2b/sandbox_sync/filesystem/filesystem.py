@@ -106,7 +106,7 @@ class Filesystem:
         m = self._f._m
 
         async def start():
-            p = await self._f._abs(path, user)
+            p = await self._f._abs(path, user, request_timeout)
             watcher = await _bounded(m.watch(p, recursive, guest_user(user)), request_timeout)
 
             async def entry_of(x: str):

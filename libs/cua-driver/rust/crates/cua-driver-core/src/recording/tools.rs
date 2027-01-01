@@ -9,6 +9,7 @@
 //! - `stop_recording`      — disable trajectory recording, finalize video
 //! - `get_recording_state` — query current recording state
 
+use std::path::Path;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -135,6 +136,14 @@ pub(crate) fn start_owned(
     owner: Option<&str>,
 ) -> ToolResult {
     let record_video = request.video;
+    let directory = super::expand_tilde(&request.directory);
+    if holds_recording(&directory) {
+        return ToolResult::error(format!(
+            "Failed to start recording: {} already holds a recording, which a new one would \
+             overwrite. Choose an unused output_dir.",
+            directory.display()
+        ));
+    }
     match session.start_with_redactions(
         &request.directory,
         record_video,
@@ -173,6 +182,25 @@ pub(crate) fn start_owned(
         }
         Err(e) => ToolResult::error(format!("Failed to start recording: {e}")),
     }
+}
+
+/// Whether an earlier recording left turns or a video in `directory`. Turn
+/// numbers restart at 1, so a new recording would replace those files and leave
+/// the rest of the old turns among its own. A start that recorded nothing
+/// leaves neither, and its directory can be used again.
+fn holds_recording(directory: &Path) -> bool {
+    let video = directory.join("recording.mp4");
+    if video.metadata().is_ok_and(|video| video.len() > 0) {
+        return true;
+    }
+    let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| {
+            let name = entry.file_name();
+            let number = name.to_str().and_then(|name| name.strip_prefix("turn-"));
+            number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .any(|entry| entry.path().is_dir())
 }
 
 // ── stop_recording ───────────────────────────────────────────────────────────
@@ -390,5 +418,62 @@ mod tests {
                 assert!(!bytes.contains("hunter2-Secret"), "{}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn start_recording_keeps_the_recording_a_directory_already_holds() {
+        fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            let mut found = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    found.extend(files(&path));
+                } else {
+                    found.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+            found
+        }
+        fn press(session: &RecordingSession, key: &str) {
+            let args = json!({ "key": key });
+            let turn = session.begin_turn("press_key", &args, 0, Default::default());
+            session.finish_turn(turn.expect("the recording is live"), "pressed");
+        }
+        let refused = |session: &RecordingSession, args: Value| {
+            let result = start_recording(session, &args);
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            let text = serde_json::to_string(&result.content).unwrap();
+            assert!(text.contains("already holds a recording"), "{text}");
+        };
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let session = RecordingSession::new();
+        let start = json!({ "output_dir": first });
+        assert_ne!(start_recording(&session, &start).is_error, Some(true));
+        press(&session, "a");
+        press(&session, "b");
+
+        // A start over the live recording leaves it running.
+        refused(&session, start.clone());
+        press(&session, "c");
+        assert_eq!(session.current_state().next_turn, 4);
+        session.stop(StopBy::Anyone).unwrap();
+
+        let recorded = files(&first);
+        assert!(recorded.contains_key(&first.join("turn-00003").join("action.json")));
+        refused(&session, start);
+        assert!(!session.current_state().enabled);
+        assert_eq!(files(&first), recorded);
+
+        // A video counts without any turns. Other files do not.
+        let second = root.path().join("second");
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(second.join("turn-notes.txt"), "mine").unwrap();
+        std::fs::write(second.join("recording.mp4"), "video").unwrap();
+        refused(&session, json!({ "output_dir": second }));
+        std::fs::remove_file(second.join("recording.mp4")).unwrap();
+        let result = start_recording(&session, &json!({ "output_dir": second }));
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        session.stop(StopBy::Anyone).unwrap();
     }
 }

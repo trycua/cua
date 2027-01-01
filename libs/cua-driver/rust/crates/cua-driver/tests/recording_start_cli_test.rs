@@ -71,6 +71,31 @@ fn a_recording_lands_in_the_directory_the_caller_named() {
     }
 }
 
+#[test]
+fn a_start_over_an_earlier_recording_is_refused_and_keeps_it() {
+    let driver = CliDriver::new();
+    assert!(driver.available(), "test daemon failed to start");
+    let socket = driver.daemon_socket().expect("test daemon socket");
+    let root = tempfile::tempdir().unwrap();
+    let demo = root.path().join("demo");
+    std::fs::create_dir_all(demo.join("turn-00001")).unwrap();
+    let kept = [
+        demo.join("turn-00001").join("action.json"),
+        demo.join("session.json"),
+    ];
+    for path in &kept {
+        std::fs::write(path, "earlier").unwrap();
+    }
+
+    let started = recording(socket, root.path(), root.path(), &["start", "demo"]);
+    let stderr = String::from_utf8_lossy(&started.stderr);
+    assert_eq!(started.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("already holds a recording"), "{stderr}");
+    for path in &kept {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "earlier");
+    }
+}
+
 /// The daemon answers a refused tool with a result marked as an error.
 #[test]
 fn a_recording_the_daemon_refused_is_not_reported_as_started() {

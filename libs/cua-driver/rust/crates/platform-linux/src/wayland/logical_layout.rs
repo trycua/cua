@@ -9,8 +9,7 @@
 //! place. This reads the layout into the [`DesktopFrame`] Hyprland and niri
 //! publish, so capture and input share one frame, whatever the layout's origin.
 
-use anyhow::{Context as _, Result};
-use std::sync::{LazyLock, Mutex};
+use anyhow::Context as _;
 use std::time::{Duration, Instant};
 use wayland_client::{protocol::wl_output, Connection, Dispatch, Proxy as _, QueueHandle};
 use wayland_protocols::xdg::xdg_output::zv1::client::{
@@ -117,11 +116,18 @@ pub(super) struct Output {
     pub(super) object: wl_output::WlOutput,
     logical: Option<ZxdgOutputV1>,
     pub(super) rect: OutputRect,
+    pending: OutputRect,
+    committed: bool,
+}
+
+fn commit(output: &mut Output) {
+    (output.rect, output.committed) = (output.pending.clone(), true);
 }
 
 /// Every output of one client, whose state delegates their events here.
 #[derive(Debug, Default)]
 pub(super) struct Outputs {
+    staged: bool,
     manager: Option<ZxdgOutputManagerV1>,
     pub(super) all: Vec<Output>,
 }
@@ -138,6 +144,8 @@ impl Outputs {
                 object,
                 logical: None,
                 rect: OutputRect::default(),
+                pending: OutputRect::default(),
+                committed: false,
             });
         }
     }
@@ -169,8 +177,14 @@ impl Outputs {
         Some(())
     }
 
-    fn rect(&mut self, id: u32) -> Option<&mut OutputRect> {
+    fn rect(&mut self, id: u32, done: bool) -> Option<&mut OutputRect> {
         let output = self.all.iter_mut().find(|output| output.id == id)?;
+        if self.staged {
+            if done {
+                commit(output);
+            }
+            return Some(&mut output.pending);
+        }
         Some(&mut output.rect)
     }
 }
@@ -187,7 +201,8 @@ where
         _: &Connection,
         _: &QueueHandle<S>,
     ) {
-        let Some(rect) = state.as_mut().rect(*id) else {
+        let done = matches!(event, wl_output::Event::Done);
+        let Some(rect) = state.as_mut().rect(*id, done) else {
             return;
         };
         match event {
@@ -220,13 +235,14 @@ where
 {
     fn event(
         state: &mut S,
-        _: &ZxdgOutputV1,
+        xdg: &ZxdgOutputV1,
         event: zxdg_output_v1::Event,
         id: &u32,
         _: &Connection,
         _: &QueueHandle<S>,
     ) {
-        let Some(rect) = state.as_mut().rect(*id) else {
+        let done = matches!(event, zxdg_output_v1::Event::Done) && xdg.version() < 3;
+        let Some(rect) = state.as_mut().rect(*id, done) else {
             return;
         };
         match event {
@@ -268,6 +284,7 @@ pub(super) use track_outputs;
 #[derive(Debug, Default)]
 struct Report {
     announced: Announced,
+    known: Option<Compositor>,
     outputs: Outputs,
 }
 
@@ -468,7 +485,7 @@ fn distorted_capture(
 /// only individual outputs, and keeps its first-output default when no
 /// output was requested.
 pub(crate) fn desktop_layout(named: bool) -> anyhow::Result<Option<DesktopLayout>> {
-    let Some((compositor, outputs)) = query(named, None)? else {
+    let Some((compositor, outputs)) = query(named)? else {
         return Ok(None);
     };
     let distorted = match compositor {
@@ -483,27 +500,36 @@ pub(crate) fn desktop_layout(named: bool) -> anyhow::Result<Option<DesktopLayout
     }))
 }
 
-enum CachedDesktopFrame {
-    Unknown,
-    Absent,
-    Live(Compositor, Client<Report>),
-}
-
-use CachedDesktopFrame::*;
-static CACHE: LazyLock<Mutex<CachedDesktopFrame>> = LazyLock::new(|| Mutex::new(Unknown));
+// Cache successful probes, including Some(None) for an unsupported compositor.
+static CACHE: std::sync::Mutex<Option<Option<Client<Report>>>> = std::sync::Mutex::new(None);
 
 pub(crate) fn desktop_frame() -> anyhow::Result<Option<DesktopFrame>> {
     if super::is_inject_mode() || IpcCompositor::Sway.known() == Some(true) {
         return Ok(None);
     }
-    let layout = query(false, Some(operation_deadline(Duration::from_secs(1))))?;
+    let end = operation_deadline(Duration::from_secs(1));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*cache, Some(None)) {
+        return Ok(None);
+    }
+    let mut client = match cache.take().flatten().take_if(|c| c.drain(end)) {
+        Some(client) => client,
+        None => {
+            let mut report = Report::default();
+            report.outputs.staged = true;
+            let conn = wayland_connection_with_timeout(end - Instant::now()).context(UNASKED)?;
+            Client::open(conn, report, Some(end)).context(UNASKED)?
+        }
+    };
+    let layout = query_on(&mut client, false, Some(end))?;
+    *cache = Some(layout.as_ref().map(|_| client));
     layout.map(|(kind, all)| frame_of(kind, &all)).transpose()
 }
 
 /// The largest output scale of a KWin or Mutter desktop, which KWin also runs
 /// XWayland at.
 pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
-    let Some((compositor, outputs)) = query(false, None)? else {
+    let Some((compositor, outputs)) = query(false)? else {
         return Ok(None);
     };
     Ok(Some(frame_of(compositor, &outputs)?.scale))
@@ -512,7 +538,7 @@ pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
 /// The frame plus the monitor list `get_desktop_state` reports, both from one
 /// read of the layout, in the shape the Hyprland and niri adapters publish.
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monitor>)>> {
-    let Some((compositor, outputs)) = query(true, None)? else {
+    let Some((compositor, outputs)) = query(true)? else {
         return Ok(None);
     };
     let mut frame = frame_of(compositor, &outputs)?;
@@ -532,33 +558,16 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
 const UNASKED: &str =
     "the Wayland compositor could not be asked whether it is KWin or GNOME Mutter";
 
-fn query(named: bool, deadline: Option<Instant>) -> Result<Option<(Compositor, Vec<OutputRect>)>> {
-    let mut guard = deadline.map(|_| CACHE.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut fresh = Unknown;
-    let cache = guard.as_deref_mut().unwrap_or(&mut fresh);
-    if matches!(cache, Absent) {
-        return Ok(None);
-    }
-    if let (Some(end), Live(kind, mut client)) = (deadline, std::mem::replace(cache, Unknown)) {
-        if client.drain(end) {
-            return query_on(client, named, deadline, Some(kind), cache);
-        }
-    }
-    let connection = match deadline {
-        Some(end) => wayland_connection_with_timeout(end.saturating_duration_since(Instant::now())),
-        None => Connection::connect_to_env().map_err(Into::into),
-    }
-    .context(UNASKED)?;
-    let client = Client::open(connection, Report::default(), deadline).context(UNASKED)?;
-    query_on(client, named, deadline, None, cache)
+fn query(named: bool) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+    let connection = Connection::connect_to_env().context(UNASKED)?;
+    let mut client = Client::open(connection, Report::default(), None).context(UNASKED)?;
+    query_on(&mut client, named, None)
 }
 
 fn query_on(
-    mut client: Client<Report>,
+    client: &mut Client<Report>,
     named: bool,
     deadline: Option<Instant>,
-    known: Option<Compositor>,
-    cache: &mut CachedDesktopFrame,
 ) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
     let qh = client.qh();
     let report = &mut client.state;
@@ -566,17 +575,22 @@ fn query_on(
         (named && report.announced.screencopy && report.outputs.manager.is_some())
             .then_some(Compositor::Wlroots)
     });
-    let Some(compositor) = known.or(compositor) else {
-        *cache = Absent;
+    let Some(compositor) = report.known.or(compositor) else {
         return Ok(None);
     };
     let name = compositor.name();
-    let pending = |o: &Output| o.logical.is_none() || o.rect.logical_size().is_none();
-    if known.is_none() || report.outputs.all.iter().any(pending) {
+    let ready = |o: &Output| o.logical.is_some() && o.committed && o.rect.logical_size().is_some();
+    if report.known.replace(compositor).is_none() || !report.outputs.all.iter().all(ready) {
         let missing = || format!("{name} did not announce zxdg_output_manager_v1");
         report.outputs.ask_logical(&qh).with_context(missing)?;
         let context = || format!("{name}'s output layout could not be read");
         client.roundtrip(deadline).with_context(context)?;
+        // Only the initial layout can use a round trip in place of a missing done.
+        for output in &mut client.state.outputs.all {
+            if !output.committed && output.pending.logical_size().is_some() {
+                commit(output);
+            }
+        }
     }
     let mut outputs: Vec<_> = client
         .state
@@ -585,7 +599,6 @@ fn query_on(
         .iter()
         .map(|o| o.rect.clone())
         .collect();
-    *cache = Live(compositor, client);
     if compositor == Compositor::Wlroots {
         // Keep powered connectors available when another one has no current mode.
         outputs.retain(|o| o.mode_width > 0 && o.mode_height > 0);
@@ -840,7 +853,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Request {
         Registry(u32),
-        Logical(u32),
+        Logical { wl: u32, xdg: u32 },
         Sync,
     }
 
@@ -848,6 +861,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Script {
         globals: Vec<&'static str>,
+        xdg_version: Option<u32>,
         /// wl_output v4 connector names and current physical modes.
         modes: Vec<(&'static str, i32, i32)>,
         /// Logical position and size sent for each `get_xdg_output`, in order.
@@ -938,10 +952,10 @@ mod tests {
                     registry = word(&request, 2);
                     record(Request::Registry(registry));
                     for (index, interface) in script.globals.iter().enumerate() {
-                        let version = if *interface == "wl_output" && !script.modes.is_empty() {
-                            4
-                        } else {
-                            1
+                        let version = match *interface {
+                            "wl_output" if !script.modes.is_empty() => 4,
+                            "zxdg_output_manager_v1" => script.xdg_version.unwrap_or(1),
+                            _ => 1,
                         };
                         let args = global_args(index as u32 + 1, interface, version);
                         pending.extend(message(registry, 0, &args));
@@ -972,13 +986,16 @@ mod tests {
                 }
                 // zxdg_output_manager_v1.get_xdg_output.
                 (object, 1) if object == manager => {
-                    let xdg = word(&request, 2);
-                    record(Request::Logical(xdg));
+                    let (xdg, wl) = (word(&request, 2), word(&request, 3));
+                    record(Request::Logical { wl, xdg });
                     if let Some((x, y, width, height)) = next_logical.next() {
                         let position = [x.to_ne_bytes(), y.to_ne_bytes()].concat();
                         let size = [width.to_ne_bytes(), height.to_ne_bytes()].concat();
                         pending.extend(message(xdg, 0, &position));
                         pending.extend(message(xdg, 1, &size));
+                        if !script.modes.is_empty() {
+                            pending.extend(message(wl, 2, &[]));
+                        }
                     }
                 }
                 _ => {}
@@ -995,8 +1012,8 @@ mod tests {
         named: bool,
     ) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
         with_compositor(script, |connection| {
-            let client = Client::open(connection, Report::default(), None).context(UNASKED)?;
-            query_on(client, named, None, None, &mut CachedDesktopFrame::Unknown)
+            let mut client = Client::open(connection, Report::default(), None).context(UNASKED)?;
+            query_on(&mut client, named, None)
         })
     }
 
@@ -1168,10 +1185,7 @@ mod tests {
                 "{message}"
             );
             assert!(!message.contains("niri"), "{message}");
-            assert!(matches!(
-                *CACHE.lock().unwrap(),
-                CachedDesktopFrame::Unknown
-            ));
+            assert!(CACHE.lock().unwrap().is_none());
         }
         server.join().unwrap();
     }
@@ -1197,7 +1211,7 @@ mod tests {
             display
         });
         assert!(desktop_frame().unwrap().is_none());
-        assert!(matches!(*CACHE.lock().unwrap(), CachedDesktopFrame::Absent));
+        assert!(matches!(*CACHE.lock().unwrap(), Some(None)));
         let display = server.join().unwrap();
         assert!(desktop_frame().unwrap().is_none());
         display.set_nonblocking(true).unwrap();
@@ -1232,6 +1246,8 @@ mod tests {
                     stream,
                     Script {
                         globals: globals.clone(),
+                        xdg_version: Some(3),
+                        modes: vec![("DP-1", 1280, 720)],
                         logical: vec![(origin, 75, 1280, 720), (-1000, 25, 920, 800)],
                         requests: Some(log.clone()),
                         ..Script::default()
@@ -1244,7 +1260,7 @@ mod tests {
         let seen = || requests.try_iter().collect::<Vec<_>>();
         assert_eq!(bounds(), (-1280, 75, 1280, 720));
         let mut socket = sockets.try_recv().unwrap();
-        let [Registry(registry), Sync, Logical(output), Sync] = seen()[..] else {
+        let [Registry(registry), Sync, Logical { wl, xdg }, Sync] = seen()[..] else {
             panic!("expected registry and initial logical output");
         };
         for _ in 0..3 {
@@ -1252,34 +1268,107 @@ mod tests {
         }
         assert!(seen().is_empty());
         let position = [(-80i32).to_ne_bytes(), (-75i32).to_ne_bytes()].concat();
-        socket.write_all(&message(output, 0, &position)).unwrap();
+        socket.write_all(&message(xdg, 0, &position)).unwrap();
+        socket.write_all(&message(wl, 2, &[])).unwrap();
         assert_eq!(bounds(), (-80, -75, 1280, 720));
         assert!(seen().is_empty());
 
+        let position = [50i32.to_ne_bytes(), 60i32.to_ne_bytes()].concat();
+        socket.write_all(&message(xdg, 0, &position)).unwrap();
         socket
             .write_all(&message(registry, 0, &global_args(42, "wl_output", 4)))
             .unwrap();
         assert_eq!(bounds(), (-1000, -75, 2200, 900));
-        assert!(matches!(seen()[..], [Logical(_), Sync]));
+        assert!(matches!(seen()[..], [Logical { .. }, Sync]));
         socket
             .write_all(&message(registry, 1, &42u32.to_ne_bytes()))
             .unwrap();
         assert_eq!(bounds(), (-80, -75, 1280, 720));
+        socket.write_all(&message(wl, 2, &[])).unwrap();
+        assert_eq!(bounds(), (50, 60, 1280, 720));
         assert!(seen().is_empty());
         assert!(sockets.try_recv().is_err());
 
         socket.shutdown(std::net::Shutdown::Both).unwrap();
         assert_eq!(bounds(), (300, 75, 1280, 720));
-        assert!(matches!(seen()[..], [Registry(_), Sync, Logical(_), Sync]));
+        assert!(matches!(
+            seen()[..],
+            [Registry(_), Sync, Logical { .. }, Sync]
+        ));
         assert_eq!(bounds(), (300, 75, 1280, 720));
         assert!(seen().is_empty());
-        *CACHE.lock().unwrap() = CachedDesktopFrame::Unknown;
+        *CACHE.lock().unwrap() = None;
         let display = server.join().unwrap();
         display.set_nonblocking(true).unwrap();
         assert_eq!(
             display.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn desktop_frame_waits_for_the_negotiated_done_event() {
+        use Request::*;
+        let test =
+            "wayland::logical_layout::tests::desktop_frame_waits_for_the_negotiated_done_event";
+        let Some(display) = frame_display(test, &[None]) else {
+            return;
+        };
+        let (log, requests) = std::sync::mpsc::channel();
+        let (connected, sockets) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for version in 1..=3 {
+                let (stream, _) = display.accept().unwrap();
+                connected.send(stream.try_clone().unwrap()).unwrap();
+                serve(
+                    stream,
+                    Script {
+                        globals: MUTTER_GLOBALS.to_vec(),
+                        xdg_version: Some(version),
+                        // A v1 wl_output has no done event, even on the initial round trip.
+                        modes: if version == 1 {
+                            vec![]
+                        } else {
+                            vec![("DP-1", 1280, 720)]
+                        },
+                        logical: vec![(20, 40, 1280, 720)],
+                        requests: Some(log.clone()),
+                        ..Script::default()
+                    },
+                );
+            }
+        });
+        let frame = || desktop_frame().unwrap().unwrap();
+        for (version, scale) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
+            let initial = frame();
+            assert_eq!(initial.bounds(), (20, 40, 1280, 720));
+            let mut socket = sockets.try_recv().unwrap();
+            let [Registry(_), Sync, Logical { wl, xdg }, Sync] =
+                requests.try_iter().collect::<Vec<_>>()[..]
+            else {
+                panic!("expected registry and initial logical output");
+            };
+            let position = [(-400i32).to_ne_bytes(), 120i32.to_ne_bytes()].concat();
+            socket.write_all(&message(xdg, 0, &position)).unwrap();
+            assert_eq!(frame(), initial);
+            let size = [640i32.to_ne_bytes(), 360i32.to_ne_bytes()].concat();
+            socket.write_all(&message(xdg, 1, &size)).unwrap();
+            assert_eq!(frame(), initial);
+            socket.write_all(&message(xdg, 2, &[])).unwrap();
+            if version == 3 {
+                assert_eq!(frame(), initial);
+                let mode = [1i32, 1920, 1080, 60_000].map(i32::to_ne_bytes).concat();
+                socket.write_all(&message(wl, 1, &mode)).unwrap();
+                assert_eq!(frame(), initial);
+                socket.write_all(&message(wl, 2, &[])).unwrap();
+            }
+            let updated = frame();
+            assert_eq!(updated.bounds(), (-400, 120, 640, 360));
+            assert_eq!(updated.scale, scale);
+            assert!(requests.try_recv().is_err());
+            *CACHE.lock().unwrap() = None;
+        }
+        server.join().unwrap();
     }
 
     #[test]
@@ -1325,12 +1414,9 @@ mod tests {
         assert!(
             format!("{error:#}").contains("Wayland compositor did not answer a round trip in time")
         );
-        assert!(matches!(
-            *CACHE.lock().unwrap(),
-            CachedDesktopFrame::Unknown
-        ));
+        assert!(CACHE.lock().unwrap().is_none());
         assert_eq!(desktop_frame().unwrap().unwrap().x, 200);
-        *CACHE.lock().unwrap() = CachedDesktopFrame::Unknown;
+        *CACHE.lock().unwrap() = None;
         server.join().unwrap();
     }
 

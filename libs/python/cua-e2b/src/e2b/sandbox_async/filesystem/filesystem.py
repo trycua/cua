@@ -18,6 +18,7 @@ from e2b.exceptions import (
     FileNotFoundException,
     InvalidArgumentException,
     SandboxException,
+    TimeoutException,
 )
 from e2b.sandbox.filesystem.filesystem import (
     AsyncFileStreamReader,
@@ -630,8 +631,10 @@ class Filesystem:
         try:
             await self._check_user(user)
             abs_path = await self._abs(path, user)
-            st = await self._m.stat(abs_path, guest_user(user), follow=True)
-        except AuthenticationException:
+            st = await _bounded(
+                self._m.stat(abs_path, guest_user(user), follow=True), request_timeout
+            )
+        except (AuthenticationException, TimeoutException):
             raise
         except Exception as e:  # noqa: BLE001 - nothing there yet (or not readable: create decides)
             st = None

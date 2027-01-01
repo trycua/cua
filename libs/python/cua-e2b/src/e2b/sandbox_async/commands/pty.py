@@ -106,6 +106,8 @@ class Pty:
                 return False
             raise map_error(e, process=pid)
         try:
-            return await proc.kill()
+            return await _bounded(proc.kill(), request_timeout)
+        except Exception as e:  # noqa: BLE001
+            raise map_error(e, process=pid)
         finally:
             await proc.detach()

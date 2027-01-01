@@ -5,6 +5,7 @@ timeout's effect on the task that opened the watch."""
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 from e2b import (
@@ -164,3 +165,59 @@ async def test_a_finished_opener_is_left_alone_when_the_watch_times_out(backend)
     await t
     await asyncio.sleep(0.8)
     assert not t.cancelled() and len(exits) == 1
+
+
+def _in_time(call):
+    """What `call` raises, failing instead of blocking the suite when it hangs."""
+    raised = []
+
+    def work():
+        try:
+            call()
+        except BaseException as e:  # noqa: BLE001
+            raised.append(e)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(3)
+    assert not t.is_alive(), "the call ignored request_timeout"
+    return raised[0] if raised else None
+
+
+async def _stalled(*_, **__):
+    await asyncio.sleep(3600)
+
+
+def test_sync_watch_calls_end_at_their_request_timeout(backend):
+    sb = Sandbox.create(template="w")
+    w = sb.files.watch_dir("/w")
+    m = backend.machines[sb.sandbox_id]
+    m.watch_events = m.unwatch = _stalled
+
+    assert isinstance(_in_time(lambda: w.get_new_events(request_timeout=0.05)), TimeoutException)
+    assert isinstance(_in_time(lambda: w.stop(request_timeout=0.05)), TimeoutException)
+
+    # the watch was not stopped: both can be called again
+    del m.watch_events, m.unwatch
+    m.watchers["/w"].append(FsEvent(path="/w/a", type="create"))
+    assert [e.name for e in w.get_new_events()] == ["a"]
+    w.stop()
+    assert "/w" not in m.watchers
+
+
+def test_sync_events_fetched_before_a_timeout_are_not_lost(backend):
+    sb = Sandbox.create(template="w")
+    w = sb.files.watch_dir("/w", include_entry=True)
+    m = backend.machines[sb.sandbox_id]
+    m.files["/w/a"] = b"1"
+    m.watchers["/w"].append(FsEvent(path="/w/a", type="create"))
+    m.stat = _stalled  # the events arrive, the lookup of their entries does not
+
+    assert isinstance(_in_time(lambda: w.get_new_events(request_timeout=0.05)), TimeoutException)
+
+    del m.stat
+    m.watchers["/w"].append(FsEvent(path="/w/b", type="remove"))
+    events = w.get_new_events()
+    assert [(e.type.value, e.name) for e in events] == [("create", "a"), ("remove", "b")]
+    assert events[0].entry.path == "/w/a"
+    assert w.get_new_events() == []

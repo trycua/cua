@@ -5,15 +5,16 @@ description: Restrict tools, delivery and apps with a JSON policy. Review reques
 
 ## Set the limits
 
-The driver checks each call against three independent policies. The
-administrator supplies `CUA_DRIVER_MANAGED_POLICY_FILE` at launch. The user
-can edit `CUA_DRIVER_POLICY_FILE` while the daemon runs. The SDK can change
-its own client policy with `set_policy`. A missing setting adds no limit.
+The driver checks each call against every configured policy. The daemon
+loads `CUA_DRIVER_MANAGED_POLICY_FILE` and any approved
+`--capability-manifest` at startup. Both limits remain in force when the
+user edits `CUA_DRIVER_POLICY_FILE` or the SDK changes its client policy
+with `set_policy`. A missing setting adds no limit.
 
 The first matching rule in each document wins. A document with no match
 denies the call. Any denial wins over an ask, and an ask wins over an
-allow. No client can relax a managed or user rule. The driver still enforces
-target identity, OS permissions and protected prompts.
+allow. The driver still enforces target identity, OS permissions and
+protected prompts.
 
 For example, save this as `policy.json` to allow inventory, restrict clicks
 to background delivery on one PID and ask before typing. Replace the PID
@@ -53,7 +54,7 @@ remaining reviewed tools.
 
 ## Keep private apps out of observations and input
 
-The driver combines exclusions from all three documents. This example
+The driver combines exclusions from all configured policies. This example
 enables the password-manager preset, excludes a specific app and PID, and
 otherwise leaves the tool selection to the other documents.
 

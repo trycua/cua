@@ -489,19 +489,10 @@ impl Wire {
             });
         }
     }
-    pub fn configure_permissions(&mut self, managed: Option<Policy>) -> Result<(), String> {
+    pub fn configure_permissions(&mut self, launch: Option<Policy>) -> Result<(), String> {
         let mut permissions = Permissions::configured(self.browser.as_ref())?;
-        if let Some(policy) = managed {
-            if std::env::var_os(crate::policy::MANAGED_POLICY_FILE_ENV).is_none() {
-                permissions.managed_floor = Arc::new(policy);
-            } else if std::env::var_os(crate::policy::POLICY_FILE_ENV).is_none() {
-                // A launch ceiling can occupy the otherwise absent user floor.
-                // Neither inherited document can ever be replaced by a client.
-                let policy = Arc::new(policy);
-                permissions.set_floor(Arc::new(move || policy.clone()));
-            } else {
-                return Err("both managed and user policies are already configured".into());
-            }
+        if let Some(policy) = launch {
+            permissions.launch_policy = Arc::new(policy);
         }
         self.permissions = Arc::new(permissions);
         Ok(())

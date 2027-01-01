@@ -330,6 +330,7 @@ pub type Floor = Arc<dyn Fn() -> Arc<Policy> + Send + Sync>;
 /// from a tool argument, including a public session label.
 pub struct Permissions {
     pub managed_floor: Arc<Policy>,
+    pub(crate) launch_policy: Arc<Policy>,
     floor: RwLock<Floor>,
     pub local: Arc<Client>,
     clients: Mutex<HashMap<String, Arc<Client>>>,
@@ -358,6 +359,7 @@ impl Permissions {
         let floor = Arc::new(floor);
         Self {
             managed_floor: Arc::new(managed_floor),
+            launch_policy: Arc::new(Policy::allow_all()),
             floor: RwLock::new(Arc::new(move || floor.clone())),
             local: Client::new(Policy::allow_all(), browser),
             clients: Default::default(),
@@ -374,13 +376,19 @@ impl Permissions {
     pub fn policies(&self, client: &Client) -> Policies {
         let floor = self.floor();
         let mut s = client.state.lock().unwrap();
-        if self.managed_floor.expired() || floor.expired() || s.policy.expired() {
+        let policies = Policies {
+            documents: [
+                self.managed_floor.clone(),
+                floor,
+                self.launch_policy.clone(),
+                s.policy.clone(),
+            ],
+            revocations: s.revocations,
+        };
+        if policies.expired() {
             s.grants.clear();
         }
-        Policies {
-            documents: [self.managed_floor.clone(), floor, s.policy.clone()],
-            revocations: s.revocations,
-        }
+        policies
     }
     pub fn client(&self, owner: Option<&str>) -> Arc<Client> {
         let Some(owner) = owner else {

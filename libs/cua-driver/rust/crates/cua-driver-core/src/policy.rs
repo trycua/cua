@@ -378,11 +378,11 @@ impl Policy {
     }
 }
 
-/// One call takes a snapshot of the managed floor, user floor and client in
-/// that order. The order within each document is independent of the others.
+/// Each call snapshots the managed floor, live user floor, launch ceiling,
+/// and client policy, in that order. The client cannot replace a host limit.
 #[derive(Clone, Debug)]
 pub struct Policies {
-    pub(crate) documents: [Arc<Policy>; 3],
+    pub(crate) documents: [Arc<Policy>; 4],
     // A scoped revoke cancels pending confirmations without invalidating
     // an already attached browser that the operator did not revoke.
     pub(crate) revocations: u64,
@@ -400,7 +400,7 @@ impl Policies {
         // Extensions need a named host rule. Registration and client input
         // alone must never confer authority.
         if crate::wire::reviewed_class(tool).is_none()
-            && !self.documents[..2].iter().any(|p| {
+            && !self.documents[..3].iter().any(|p| {
                 p.first(tool, args, target)
                     .is_some_and(|r| r.when.tool == tool && r.decision == Decision::Allow)
             })
@@ -447,7 +447,7 @@ impl Policies {
                 .all(|(a, b)| Arc::ptr_eq(a, b))
     }
     pub fn client(&self) -> &Arc<Policy> {
-        &self.documents[2]
+        &self.documents[3]
     }
     pub(crate) fn expired(&self) -> bool {
         self.documents.iter().any(|p| p.expired())
@@ -524,11 +524,8 @@ pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), String> {
         );
     }
     // This also covers custom stdio providers outside the native runtime.
-    let policies = Policies {
-        documents: [configured_managed_policy()?, configured_policy()?, None]
-            .map(|p| p.unwrap_or_else(|| Arc::new(Policy::allow_all()))),
-        revocations: 0,
-    };
+    let permissions = crate::driver::Permissions::configured(None)?;
+    let policies = permissions.policies(&permissions.local);
     if policies.decision(tool, args) != Decision::Allow {
         return Err(denial_message(tool));
     }

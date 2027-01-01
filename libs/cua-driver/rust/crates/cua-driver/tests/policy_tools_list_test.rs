@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use cua_driver_testkit::{Driver, McpDriver, RawDriver, ToolResponse};
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
@@ -171,13 +171,30 @@ fn damaged_exclusion_document_stops_pixels_and_input_on_an_open_mcp_connection()
 
 fn denied(reply: ToolResponse) {
     assert!(reply.is_error(), "{}", reply.raw);
-    let data = reply.structured();
+    permission_denied(reply.structured());
+}
+
+fn permission_denied(data: &Value) {
     assert_eq!(
         data.get("refusal").unwrap_or(data)["code"],
         "permission_denied",
-        "{}",
-        reply.raw
+        "{data}"
     );
+}
+
+fn approved<'a>(mode: &'a str, path: &'a std::path::Path) -> [(&'static str, &'a str); 4] {
+    [
+        ("CUA_DRIVER_PERMISSION_MODE", mode),
+        (
+            "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS",
+            if mode == "unrestricted" { "1" } else { "0" },
+        ),
+        (
+            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
+            path.to_str().unwrap(),
+        ),
+        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
+    ]
 }
 
 #[test]
@@ -187,19 +204,8 @@ fn approved_files_remain_ceilings_on_both_launch_paths() {
     let session = json!({"session":"upgrade"});
     let start = |mode, source: &str| {
         std::fs::write(&path, source).unwrap();
-        let mut driver = McpDriver::spawn_with_env(&[
-            ("CUA_DRIVER_PERMISSION_MODE", mode),
-            (
-                "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS",
-                if mode == "unrestricted" { "1" } else { "0" },
-            ),
-            (
-                "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
-                path.to_str().unwrap(),
-            ),
-            ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
-        ])
-        .expect("start isolated daemon with approved file");
+        let mut driver = McpDriver::spawn_with_env(&approved(mode, &path))
+            .expect("start isolated daemon with approved file");
         let reply = driver.call("start_session", session.clone());
         assert!(!reply.is_error(), "{mode}: {}", reply.raw);
         driver
@@ -274,5 +280,107 @@ fn legacy_yaml_floors_apply_immediately_to_the_same_connection() {
             denied(reply);
         }
         denied_launch(&mut driver);
+    }
+}
+
+#[test]
+fn both_floors_and_the_approved_manifest_intersect_on_one_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = dir.path().join("managed.yaml");
+    let user = dir.path().join("user.yaml");
+    let manifest = dir.path().join("manifest.yaml");
+    let five = "version: 3\nexpires_after: 1h\nidle_timeout: 5m\nallow: [start_session, end_session, get_config, get_session, list_sessions]";
+    let wildcard = "version: 3\nexpires_after: 1h\nidle_timeout: 5m\nallow: ['*']\nresources: {desktop: {display: false}}";
+    let editor = include_str!("fixtures/permissions/editor.yaml");
+    std::fs::write(
+        &managed,
+        "allow: [start_session, get_config, list_sessions, launch_app, get_desktop_state]",
+    )
+    .unwrap();
+    for mode in ["bounded", "unrestricted"] {
+        for (source, before, after) in [
+            (
+                five,
+                vec!["get_config", "start_session"],
+                vec!["list_sessions", "start_session"],
+            ),
+            (
+                editor,
+                vec!["start_session"],
+                vec!["launch_app", "start_session"],
+            ),
+            (
+                wildcard,
+                vec!["get_config", "start_session"],
+                vec!["launch_app", "list_sessions", "start_session"],
+            ),
+        ] {
+            std::fs::write(
+                &manifest,
+                source.replace("/data/", if cfg!(windows) { "C:/data/" } else { "/data/" }),
+            )
+            .unwrap();
+            std::fs::write(
+                &user,
+                "allow: [start_session, end_session, get_config, get_desktop_state]",
+            )
+            .unwrap();
+            let mut env = approved(mode, &manifest).to_vec();
+            env.extend([
+                ("CUA_DRIVER_MANAGED_POLICY_FILE", managed.to_str().unwrap()),
+                ("CUA_DRIVER_POLICY_FILE", user.to_str().unwrap()),
+            ]);
+            let mut driver =
+                RawDriver::spawn_with_env(&env).expect("start with all three policies");
+            let mut id = 0;
+            let mut request = |method: &str, params: Value| {
+                id += 1;
+                driver.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+                let mut reply = driver.recv();
+                assert!(reply["result"].is_object(), "{mode} {method}: {reply}");
+                reply["result"].take()
+            };
+            request("initialize", json!({}));
+            for (reload, expected) in [(false, before), (true, after)] {
+                if reload {
+                    std::fs::write(&user, "allow: ['*']\ndeny: [get_config]").unwrap();
+                }
+                let result = request("tools/list", json!({}));
+                let mut names: Vec<_> = result["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| tool["name"].as_str().unwrap())
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(names, expected, "{mode} reload={reload}: {source}");
+                for tool in [
+                    "start_session",
+                    "get_config",
+                    "list_sessions",
+                    "end_session",
+                    "launch_app",
+                    "get_desktop_state",
+                ] {
+                    if reload && tool == "start_session" {
+                        continue;
+                    }
+                    let mut args = json!({"session":"upgrade"});
+                    if tool == "launch_app" {
+                        args["bundle_id"] = json!("org.example.Unlisted");
+                    }
+                    if tool == "get_desktop_state" {
+                        args["metadata_only"] = json!("display");
+                    }
+                    let reply = request("tools/call", json!({"name":tool,"arguments":args}));
+                    // A listed launch_app still requires a matching app grant.
+                    let allowed = expected.contains(&tool) && tool != "launch_app";
+                    assert_eq!(reply["isError"] == true, !allowed, "{mode} {tool}: {reply}");
+                    if !allowed {
+                        permission_denied(&reply["structuredContent"]);
+                    }
+                }
+            }
+        }
     }
 }

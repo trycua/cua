@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.28.21](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.20...cua-spacesd-v0.28.21) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-relay:** add Retry-After on 429 and sanitize 401/500 error responses ([#11857](https://github.com/trycua/cua/issues/11857)) ([48079fc](https://github.com/trycua/cua/commit/48079fcf5a2048b1eb57430081a7d067ed6741de))
+* **cua-spacesd:** apply a new directory's mode to that directory only ([#11844](https://github.com/trycua/cua/issues/11844)) ([4c717cb](https://github.com/trycua/cua/commit/4c717cb31a9d24ee1f15dbd3ebdc3257f4496566))
+
 ## [0.28.20](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.19...cua-spacesd-v0.28.20) (2027-01-01)
 
 

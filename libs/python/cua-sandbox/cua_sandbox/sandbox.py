@@ -759,8 +759,7 @@ class Sandbox:
         """Older named-service helpers; prefer `service(name)`."""
         self.driver = Driver(transport)
         """Typed Cua Driver access (`cua-sandbox[driver]`)."""
-        _os = _runtime_info.environment if _runtime_info and _runtime_info.environment else "linux"
-        self.apps = Apps(transport, os_type=_os)
+        self.apps = Apps(transport, os_type=getattr(_runtime_info, "environment", None))
         """Install and launch catalog applications (cua-spacesd)."""
 
     async def _connect(self) -> None:

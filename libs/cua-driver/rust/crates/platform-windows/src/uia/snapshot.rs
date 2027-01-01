@@ -246,14 +246,9 @@ fn is_qt_native_click_eligible(node: &UiaNode, kind: SnapshotKind, is_qt_window:
     kind == SnapshotKind::Uia
         && is_qt_window
         && node.control_type == "Button"
-        && node.enabled == Some(true)
         && !node.in_web_content
-        && !node.in_other_window
         && node.actions.iter().any(|a| a == "invoke")
         && node.actions.iter().all(plain)
-        && node.rect.is_some_and(|(left, top, right, bottom)| {
-            (left..right).contains(&node.center_x) && (top..bottom).contains(&node.center_y)
-        })
 }
 
 impl UiaSnapshot {
@@ -324,12 +319,17 @@ mod qt_native_click_tests {
             element_index: Some(0),
             control_type: "Button".into(),
             actions: vec!["invoke".into()],
-            enabled: Some(true),
-            center_x: 150,
-            center_y: 80,
-            rect: Some((100, 60, 200, 100)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn enabled_state_and_bounds_are_checked_live() {
+        let mut node = button();
+        assert!(is_qt_native_click_eligible(&node, SnapshotKind::Uia, true));
+        node.enabled = Some(false);
+        node.rect = Some((150, 60, 150, 100));
+        assert!(is_qt_native_click_eligible(&node, SnapshotKind::Uia, true));
     }
 
     #[test]
@@ -363,24 +363,6 @@ mod qt_native_click_tests {
                 control_type: role.into(),
                 ..button()
             }));
-        }
-        assert!(!eligible(&UiaNode {
-            in_other_window: true,
-            ..button()
-        }));
-        for enabled in [Some(false), None] {
-            assert!(!eligible(&UiaNode {
-                enabled,
-                ..button()
-            }));
-        }
-        for rect in [
-            None,
-            Some((150, 60, 150, 100)),
-            Some((100, 60, 150, 100)),
-            Some((100, 60, 200, 80)),
-        ] {
-            assert!(!eligible(&UiaNode { rect, ..button() }));
         }
         assert!(!is_qt_native_click_eligible(
             &button(),

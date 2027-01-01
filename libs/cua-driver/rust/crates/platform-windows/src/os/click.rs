@@ -21,7 +21,7 @@ use crate::uia::{
         explicit_action_pattern, multi_invoke, ClickPattern, PatternAction,
     },
     snapshot::SnapshotKind,
-    windows_enum::{self, PointInvokeOutcome},
+    windows_enum::{self, PointInvokeOutcome, QtLiveClickTarget},
 };
 use cua_driver_core::os::{Button, Sent, WindowTarget};
 use cua_driver_core::{
@@ -197,7 +197,7 @@ impl Native {
             // Use the live center for both the pulse and the post.
             aim.read_live_center(action).await?;
         } else if aim.qt_live {
-            aim.read_qt_live_center(action).await?;
+            aim.read_qt_live_center(action, qt_live_target).await?;
         }
         self.pulse(&input.call, aim.at);
         if aim.pixel.is_some() {
@@ -275,6 +275,15 @@ fn plain(action: &Click) -> bool {
 
 fn is_qt_native_element_click(qt_native_click: bool, background: bool, action: &Click) -> bool {
     qt_native_click && background && plain(action) && matches!(action.action.as_str(), "" | "press")
+}
+
+async fn qt_live_target(target: Target) -> Result<QtLiveClickTarget, ()> {
+    spawn_blocking(move || {
+        let element = target.element().expect("a Qt button is an element");
+        windows_enum::qt_native_live_click_target_bounded(target.pid, target.hwnd, element)
+    })
+    .await
+    .unwrap_or(Err(()))
 }
 
 /// The pattern behind an `action` that names one of the actions exposed in the
@@ -391,24 +400,27 @@ impl Aim {
         Ok(())
     }
 
-    async fn read_qt_live_center(&mut self, action: &Click) -> Result<(), Refusal> {
-        use windows_enum::QtLiveClickTarget::*;
-        let target = self.target.clone();
-        let read = spawn_blocking(move || {
-            let element = target.element().expect("a Qt button is an element");
-            windows_enum::qt_native_live_click_target_bounded(target.pid, target.hwnd, element)
-        });
-        match read.await.unwrap_or(Err(())) {
-            Err(()) => Err(self.target.silent("say whether it is enabled")),
-            Ok(Disabled) => self.target.refuse_enabled_read(Ok(Some(false)), true),
-            Ok(Unreadable) => Err(self.target.out_of_view(self.at)),
-            Ok(OffscreenOrClipped) => Ok(()),
-            Ok(Onscreen(live)) => {
-                self.move_to(live, action);
-                self.qt_post_ready = true;
-                Ok(())
+    async fn read_qt_live_center(
+        &mut self,
+        action: &Click,
+        mut read: impl AsyncFnMut(Target) -> Result<QtLiveClickTarget, ()>,
+    ) -> Result<(), Refusal> {
+        use QtLiveClickTarget::*;
+        // Moving the recorded point can take a screenshot. Recheck after capture.
+        for pass in 0..2 {
+            match read(self.target.clone()).await {
+                Err(()) => return Err(self.target.silent("say whether it is enabled")),
+                Ok(Disabled) => return self.target.refuse_enabled_read(Ok(Some(false)), true),
+                Ok(OffscreenOrClipped) => return Ok(()),
+                Ok(Onscreen(live)) if live == self.at => {
+                    self.qt_post_ready = true;
+                    return Ok(());
+                }
+                Ok(Onscreen(live)) if pass == 0 => self.move_to(live, action),
+                Ok(Onscreen(_) | Unreadable) => break,
             }
         }
+        Err(self.target.out_of_view(self.at))
     }
 
     /// Run the pattern an explicit `action` names. [`Attempt::Fallback`] when
@@ -490,10 +502,8 @@ impl Aim {
         let (done, failed) = blocking(move || run_patterns(&target, at, dialog)).await?;
         self.failed = failed;
         if self.qt_live && matches!(done, Ok(Attempt::Fallback)) {
-            return Err(after_failed_calls(
-                self.target.out_of_view(self.at),
-                &self.failed,
-            ));
+            let refusal = self.target.out_of_view(self.at);
+            return Err(after_failed_calls(refusal, &self.failed));
         }
         done
     }
@@ -603,8 +613,7 @@ impl Aim {
             } else {
                 !delivery::posted_input_reaches(hwnd, Event::Click)
             };
-        let page = chromium && single && !msaa;
-        let posted_live = page || qt;
+        let posted_live = qt || (chromium && single && !msaa);
         if posted_live {
             // Posted at the center as it is, so check it here.
             self.refuse_stale_center()?;
@@ -832,9 +841,8 @@ mod tests {
         assert!(record.attempts.is_empty() && record.fallbacks.is_empty());
     }
 
-    #[test]
-    fn qt_native_element_click_requires_a_plain_background_press() {
-        let mut click = Click {
+    fn left_click() -> Click {
+        Click {
             hold: None,
             button: "left".into(),
             count: 1,
@@ -842,7 +850,63 @@ mod tests {
             action: String::new(),
             debug_image_out: None,
             recorded: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn qt_rechecks_a_moved_button_after_recording_the_new_point() {
+        use QtLiveClickTarget::*;
+        let initial = (210, 110);
+        let moved = (210, 170);
+        for (at, second, error, post) in [
+            (initial, None, None, true),
+            (moved, Some(Ok(Onscreen(moved))), None, true),
+            (
+                moved,
+                Some(Ok(Onscreen((210, 230)))),
+                Some("element_not_visible"),
+                false,
+            ),
+            (moved, Some(Ok(Disabled)), Some("element_disabled"), false),
+            (moved, Some(Ok(OffscreenOrClipped)), None, false),
+            (
+                moved,
+                Some(Ok(Unreadable)),
+                Some("element_not_visible"),
+                false,
+            ),
+            (moved, Some(Err(())), Some("app_unresponsive"), false),
+        ] {
+            let mut aim = Aim {
+                target: Target {
+                    pid: 1,
+                    hwnd: 2,
+                    element: None,
+                },
+                at: initial,
+                pixel: None,
+                live: false,
+                qt_live: true,
+                qt_post_ready: false,
+                failed: vec![],
+                _still: None,
+            };
+            let mut reads = std::iter::once(Ok(Onscreen(at))).chain(second);
+            let result = aim
+                .read_qt_live_center(&left_click(), async |_| {
+                    reads.next().expect("at most one recheck after move_to")
+                })
+                .await;
+            assert!(reads.next().is_none(), "missed recheck after move_to");
+            assert_eq!(result.as_ref().err().map(Refusal::code), error);
+            assert_eq!(aim.at, at);
+            assert_eq!(aim.qt_post_ready, post);
+        }
+    }
+
+    #[test]
+    fn qt_native_element_click_requires_a_plain_background_press() {
+        let mut click = left_click();
         assert!(is_qt_native_element_click(true, true, &click));
         click.action = "press".into();
         assert!(is_qt_native_element_click(true, true, &click));

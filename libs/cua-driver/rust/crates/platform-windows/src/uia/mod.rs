@@ -115,8 +115,6 @@ pub struct UiaNode {
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
     pub in_web_content: bool,
-    /// Qt can splice an owned dialog or floating dock into the owner's UIA tree.
-    pub in_other_window: bool,
 }
 
 impl UiaNode {
@@ -430,10 +428,11 @@ unsafe fn walk_tree_unsafe(
     // The UIA pattern dispatches we lose for SALFRAME (Toggle / Select /
     // ExpandCollapse) only matter for WinUI3 controls, which VCL doesn't
     // host. Net win.
-    let class = crate::win32::combo::class_name(hwnd as isize);
+    let msaa =
+        floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL");
     // A window read through MSAA never enters UIA's walk, so it needs no
     // integrity check.
-    if floating_overlay || class.starts_with("SAL") {
+    if msaa {
         return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
     }
     if let Some(bar) = crate::input::uia_barrier(hwnd) {
@@ -443,12 +442,8 @@ unsafe fn walk_tree_unsafe(
         };
     }
 
-    let root_hwnd = crate::input::delivery::is_qt_window_icon_class(&class).then_some(hwnd_win);
-    nav::with_client(|client| {
-        let walker = Walker { client, root_hwnd };
-        walk_client(walker, hwnd_win, query, max_depth, budget, popup_pid)
-    })
-    .unwrap_or_else(unread_tree)
+    nav::with_client(|client| walk_client(client, hwnd_win, query, max_depth, budget, popup_pid))
+        .unwrap_or_else(unread_tree)
 }
 
 fn unread_tree(why: String) -> UiaTreeResult {
@@ -459,7 +454,7 @@ fn unread_tree(why: String) -> UiaTreeResult {
 }
 
 unsafe fn walk_client(
-    whole_window: Walker<'_>,
+    client: &nav::Client,
     hwnd: HWND,
     query: Option<&str>,
     max_depth: usize,
@@ -473,7 +468,6 @@ unsafe fn walk_client(
     // misbehaving provider doesn't force the agent down to pixel mode. See
     // #1881. A later node that fails is skipped and marks the tree incomplete.
     const MAX_ATTEMPTS: u32 = 3;
-    let client = whole_window.client;
     let mut attempt = 1;
     let root_elem = loop {
         match client
@@ -496,6 +490,7 @@ unsafe fn walk_client(
         state.budget.count_matches(q);
     }
     state.complete = client.complete;
+    let whole_window = Walker { client };
     whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate
@@ -546,7 +541,7 @@ fn root_belongs_to_window(
 }
 
 /// Windowless nodes inherit their parent's window.
-fn native_handle_in_other_window(
+pub(crate) fn native_handle_in_other_window(
     root: HWND,
     native: Option<HWND>,
     is_child: impl FnOnce(HWND, HWND) -> bool,
@@ -561,14 +556,12 @@ struct Place {
     logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
-    in_other_window: bool,
     /// Fetched together with its descendants (see [`nav::Client::visit_children`]).
     loaded: bool,
 }
 
 struct Walker<'a> {
     client: &'a nav::Client,
-    root_hwnd: Option<HWND>,
 }
 
 impl Walker<'_> {
@@ -578,7 +571,6 @@ impl Walker<'_> {
             logical_depth: 0,
             parent_index: None,
             in_web_content: false,
-            in_other_window: false,
             loaded: false,
         };
         self.walk(element, root, state);
@@ -635,17 +627,11 @@ impl Walker<'_> {
         if !state.enter(place.depth, place.logical_depth) {
             return false;
         }
-        let in_other_window = place.in_other_window
-            || self.root_hwnd.is_some_and(|root| {
-                let native = element.CachedNativeWindowHandle().ok();
-                native_handle_in_other_window(root, native, |p, c| IsChild(p, c).as_bool())
-            });
         let emitted = emit_cached_node(
             element,
             place.depth,
             place.parent_index,
             place.in_web_content,
-            in_other_window,
             state,
         );
         if !state.can_fetch() {
@@ -662,7 +648,6 @@ impl Walker<'_> {
                     logical_depth,
                     parent_index: emitted.parent,
                     in_web_content,
-                    in_other_window,
                     loaded,
                 };
                 self.walk(child, child_place, state)
@@ -704,7 +689,6 @@ fn emit_cached_node(
     depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
-    in_other_window: bool,
     state: &mut WalkState<'_>,
 ) -> Emitted {
     let raw_control_type = read_cached_control_type(element);
@@ -803,7 +787,6 @@ fn emit_cached_node(
             depth,
             parent_element_index: parent_index,
             in_web_content,
-            in_other_window,
             ..Default::default()
         };
         let line = Some(node.row().text(PLATFORM));

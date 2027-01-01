@@ -17,6 +17,7 @@ import pytest
 from cua_sandbox import Image, Sandbox, sandbox_state
 from cua_sandbox._names import validate_image_version, validate_sandbox_name
 from cua_sandbox._paths import home_tag
+from cua_sandbox._sdk import Unsupported
 from cua_sandbox.builder.overlay import BASE_REVISION
 from cua_sandbox.runtime import hyperv, tart
 from cua_sandbox.runtime.hyperv import HyperVRuntime
@@ -390,6 +391,44 @@ async def test_tart_sizes_the_vm_as_the_create_asked(tart_host):
         ["--cpu", "6", "--memory", "8192", "--disk-size", "90"],
         ["--cpu", "2", "--memory", "2048", "--disk-size", "50"],
     ]
+
+
+@pytest.mark.parametrize(
+    ("image", "steps"),
+    [
+        (IMAGE.env(API_KEY="hunter2"), "env"),
+        (IMAGE.copy("/host/app.conf", "/etc/app.conf"), "copy"),
+        (IMAGE.run("touch /ready"), "run"),
+        (
+            IMAGE.pip_install("rich").run("a").run("b").copy("x", "/x").env(API_KEY="hunter2"),
+            "env, copy, pip_install, run",
+        ),
+    ],
+    ids=["env", "copy", "run", "several"],
+)
+@pytest.mark.parametrize("ephemeral", [True, False])
+async def test_tart_refuses_an_image_with_steps_it_cannot_apply(tart_host, image, steps, ephemeral):
+    """The VM would come up without them, and nothing would say so."""
+    with pytest.raises(Unsupported, match=rf"image steps \({steps}\)") as error:
+        await TartRuntime().start(image, "dev", ephemeral=ephemeral)
+    assert "hunter2" not in str(error.value)
+    # Before the pull, which can take minutes.
+    assert not (tart_host.home / "calls").exists()
+    assert list(tart_host.vms.iterdir()) == []
+
+
+async def test_a_create_on_tart_with_image_steps_leaves_no_record(tart_host):
+    with pytest.raises(Unsupported, match="TartRuntime"):
+        await Sandbox.create(IMAGE._with(kind="vm").run("true"), name="dev", runtime=TartRuntime())
+    assert sandbox_state.load("dev") is None
+
+
+async def test_tart_starts_an_image_that_only_exposes_a_port(tart_host):
+    """The guest has an address of its own, so there is nothing to forward."""
+    runtime = TartRuntime()
+    info = await runtime.start(IMAGE.expose(8080), "dev")
+    assert info.host == "192.168.64.2"
+    await runtime.stop("dev")
 
 
 async def test_a_failed_tart_boot_leaves_no_vm(tart_host, monkeypatch):

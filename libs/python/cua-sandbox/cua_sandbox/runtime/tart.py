@@ -40,6 +40,7 @@ from typing import Optional
 
 from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._paths import home_tag
+from cua_sandbox._sdk import Unsupported
 from cua_sandbox.image import Image
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
 
@@ -112,6 +113,18 @@ async def _vm_exists(name: str) -> bool:
     return name.casefold() in (line.strip().casefold() for line in stdout.splitlines())
 
 
+def _refuse_image_steps(image: Image) -> None:
+    """Refuse an image with env, files or layers: nothing here applies them, and
+    the VM would come up without them. Names the steps, never their values."""
+    steps = [name for name, used in (("env", image._env), ("copy", image._files)) if used]
+    steps += dict.fromkeys(layer["type"] for layer in image._layers)
+    if steps:
+        raise Unsupported(
+            f"TartRuntime does not apply image steps ({', '.join(steps)}). Bake them into the "
+            "image, or run them in the sandbox with sb.shell.run()"
+        )
+
+
 async def _refuse_existing(name: str) -> None:
     if not await _vm_exists(name):
         return
@@ -134,7 +147,8 @@ class TartRuntime(Runtime):
 
     Uses VNC (host-side, random port) for screenshots and SSH for shell commands.
 
-    ``start()`` always creates a new VM and refuses a name that is taken.
+    ``start()`` always creates a new VM and refuses a name that is taken. It
+    raises ``Unsupported`` for an image with env, files or layers.
     ``stop()`` deletes an ephemeral VM and only stops a persistent one. The VM
     is persistent when either this runtime or the sandbox is not ephemeral.
     """
@@ -175,6 +189,7 @@ class TartRuntime(Runtime):
                 "TartRuntime requires an OCI registry image. "
                 "Use Image.from_registry('ghcr.io/...') to specify one."
             )
+        _refuse_image_steps(image)
         # Before the pull, which can take minutes. `tart rename` checks again.
         await _refuse_existing(name)
 

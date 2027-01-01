@@ -5,9 +5,10 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_core::image_utils::{PixelFormat, RgbaFrame, ScreenshotEncoding};
 use cua_driver_core::ipc::lanes::{Receiver, SLOTS};
+use cua_driver_core::protocol::ResponseBody;
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn png() -> String {
     let mut bytes = Vec::new();
@@ -358,7 +359,9 @@ async fn a_blocked_writer_cannot_delay_actor_revocation() {
             json!({"jsonrpc":"2.0","method":"ping","id":3}),
             interrupt,
         ] {
-            tx.send(serde_json::from_value(req)).await.unwrap();
+            tx.send(Ok(serde_json::from_value(req).unwrap()))
+                .await
+                .unwrap();
         }
         // No one drains even the initialize response until after Stop.
         tokio::time::timeout(
@@ -476,4 +479,98 @@ fn only_live_labels_get_the_connection_suffix() {
     assert_eq!(scoped("packed-browser"), "packed-browser-3f9a12bc");
     // The transport ID, the unnamed session, stays unchanged.
     assert_eq!(scoped("mcp-first"), "mcp-first");
+}
+
+/// A desktop session with no app selected, so no call reaches the platform.
+fn unselected(sdk: &Arc<cua_driver_sdk::CuaDriver>) -> (Live, preview::Viewer) {
+    let driver = super::super::Driver {
+        sdk: sdk.clone(),
+        target: Arc::new(super::super::target::Target::unbound()),
+        foreground: false,
+        allow_focus: false,
+        image: Default::default(),
+        transport: None,
+        scope: super::super::new_scope(),
+    };
+    super::super::new_session(driver, false)
+}
+
+fn insert(id: u64, text: &str) -> String {
+    let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+        "name":"computer","arguments":{"view":1,"actions":[{"insert":text}]}}});
+    format!("{request}\n")
+}
+
+const INITIALIZE: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
+const PING: &str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n";
+
+/// The reply to each line, sent once the one before it is answered. `None`
+/// when the session closed instead.
+async fn replies<const N: usize>(sent: [String; N]) -> [Option<Value>; N] {
+    let sdk = crate::sdk_adapter::host_driver();
+    let (mut live, viewer) = unselected(&sdk);
+    let (input, mut requests) = tokio::io::duplex(4096);
+    let (output, writer) = tokio::io::duplex(4096);
+    let client = async move {
+        let mut output = BufReader::new(output).lines();
+        let mut replies = [const { None }; N];
+        for (line, reply) in sent.iter().zip(&mut replies) {
+            // Writing fails once the session is closed.
+            let _ = requests.write_all(line.as_bytes()).await;
+            let received = output.next_line().await.unwrap();
+            *reply = received.map(|line| serde_json::from_str(&line).unwrap());
+        }
+        replies
+    };
+    let input = BufReader::new(input);
+    let server = serve_io(&mut live, viewer, None, input, writer, None);
+    let (served, replies) = tokio::join!(server, client);
+    served.unwrap();
+    sdk.shutdown().await.unwrap();
+    replies
+}
+
+#[tokio::test]
+async fn a_long_insertion_is_answered_and_keeps_the_session() {
+    let long = insert(2, &"x".repeat(70_000));
+    let [_, insertion, ping] = replies([INITIALIZE.into(), long, PING.into()]).await;
+    let insertion = insertion.expect("the session closed without a reply");
+    assert_eq!(insertion["id"], 2);
+    let answer = insertion["result"]["content"].to_string();
+    assert!(answer.contains("No app selected"), "{insertion}");
+    assert_eq!(ping.expect("the session closed")["id"], 9);
+}
+
+#[tokio::test]
+async fn a_request_over_the_limit_is_refused_and_keeps_the_session() {
+    let long = insert(2, &"x".repeat(MAX_COMMAND));
+    let [_, refusal, ping] = replies([INITIALIZE.into(), long, PING.into()]).await;
+    let refusal = refusal.expect("the session closed without a reply");
+    assert_eq!(refusal["id"], Value::Null);
+    assert_eq!(refusal["error"]["code"], -32600);
+    assert_eq!(ping.expect("the session closed")["id"], 9);
+}
+
+#[test]
+fn stdin_reads_on_after_a_line_it_cannot_use() {
+    let long = insert(3, &"x".repeat(MAX_COMMAND));
+    let mut input = insert(1, &"x".repeat(70_000)).into_bytes();
+    input.extend_from_slice(b"\"\xff\"\n");
+    input.extend_from_slice(long.as_bytes());
+    input.extend_from_slice(PING.trim_end().as_bytes());
+    let mut input = &input[..];
+    let mut next = || {
+        let message = read_message(&mut input).unwrap()?;
+        Some(message.map(|req| req.id.unwrap()).map_err(|reply| {
+            let ResponseBody::Error { error } = reply.body else {
+                panic!("expected an error")
+            };
+            error.code
+        }))
+    };
+    assert_eq!(next(), Some(Ok(json!(1))));
+    assert_eq!(next(), Some(Err(-32700)));
+    assert_eq!(next(), Some(Err(-32600)));
+    assert_eq!(next(), Some(Ok(json!(9))));
+    assert_eq!(next(), None);
 }

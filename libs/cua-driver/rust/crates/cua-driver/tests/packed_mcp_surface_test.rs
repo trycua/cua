@@ -6,7 +6,7 @@
 //! lists the registry itself, and `--pid` serves `computer` alone. Only
 //! ignored desktop tests list windows or send input.
 
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::{CliDriver, RawDriver};
 use serde_json::{json, Value};
 
 const MODERN: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
@@ -385,6 +385,32 @@ fn pid_serves_only_the_live_computer_tool() {
         refusal(&live.call("get_config", json!({}))),
         (-32602, "unknown tool")
     );
+}
+
+/// A host talks to a daemon through the relay, or to the runtime directly.
+/// Neither may end the session, and with it every tool, over a long text.
+#[test]
+fn a_long_request_is_answered_and_keeps_the_session() {
+    let daemon = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
+    let socket = daemon.daemon_socket().expect("test daemon");
+    for args in [&["--direct"][..], &["--socket", socket]] {
+        let Some(mut packed) = Client::start(args) else {
+            return;
+        };
+        let insert = |length| json!({"view":1,"actions":[{"insert":"x".repeat(length)}]});
+        let reply = packed.call("computer", insert(70_000));
+        let answer = reply["result"]["content"].to_string();
+        assert!(answer.contains("No app selected"), "{args:?}: {reply}");
+
+        packed
+            .driver
+            .send(&json!({"jsonrpc":"2.0","id":"long","method":"tools/call",
+                "params":{"name":"computer","arguments":insert(1 << 20)}}));
+        let reply = packed.driver.recv();
+        assert_eq!(reply["id"], Value::Null, "{args:?}: {reply}");
+        assert_eq!(reply["error"]["code"], -32600, "{args:?}: {reply}");
+        assert_eq!(packed.request("ping", json!({}))["result"], json!({}));
+    }
 }
 
 #[cfg(unix)]

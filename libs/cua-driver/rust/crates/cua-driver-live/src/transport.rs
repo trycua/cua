@@ -21,8 +21,8 @@ use anyhow::Result;
 use cua_driver_core::{
     image_defaults::ImageDefaults,
     ipc::lanes::{
-        Admitted, Commands, Dispatch, FrameWriter, Lines, Message as Event, TargetEpoch,
-        MAX_COMMAND,
+        too_long, Admitted, Commands, Dispatch, FrameWriter, Input, Lines, Message as Event,
+        TargetEpoch, MAX_COMMAND,
     },
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
@@ -40,7 +40,12 @@ mod tests;
 pub(crate) use media::{encode_image, to_stdio, Encoded};
 use output::Output;
 
-type Message = serde_json::Result<Request>;
+/// A request, or the reply to a line that holds none.
+type Message = Result<Request, Response>;
+
+fn parse(line: &[u8]) -> Message {
+    serde_json::from_slice(line).map_err(|_| Response::parse_error())
+}
 
 /// The registry side of the desktop surface.
 pub struct Desktop {
@@ -219,11 +224,7 @@ fn admit(
     message: Message,
     active: Option<&Value>,
 ) -> Result<Dispatch> {
-    let Ok(req) = message else {
-        out.send(Response::parse_error())?;
-        return Ok(Dispatch::Ignore);
-    };
-    match commands.admit(req, active) {
+    match message.and_then(|req| commands.admit(req, active)) {
         Ok(dispatch) => Ok(dispatch),
         Err(reply) => {
             out.send(reply)?;
@@ -349,19 +350,26 @@ async fn send_metadata(
     out.send(mcp_wire::finish_response(era, &req.method, reply))
 }
 
+/// The blocking form of [`Lines::next_input`]. A last line needs no newline.
+fn read_message(input: &mut impl BufRead) -> io::Result<Option<Message>> {
+    let mut line = Vec::new();
+    input
+        .by_ref()
+        .take(MAX_COMMAND as u64)
+        .read_until(b'\n', &mut line)?;
+    if line.len() == MAX_COMMAND && !line.ends_with(b"\n") {
+        input.skip_until(b'\n')?;
+        return Ok(Some(Err(too_long())));
+    }
+    Ok((!line.is_empty()).then(|| parse(&line)))
+}
+
 fn read_stdin() -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel(1);
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
-        loop {
-            let mut line = String::new();
-            if !matches!(
-                input.by_ref().take(65537).read_line(&mut line),
-                Ok(1..=65536)
-            ) {
-                break;
-            }
-            if tx.blocking_send(serde_json::from_str(&line)).is_err() {
+        while let Ok(Some(message)) = read_message(&mut input) {
+            if tx.blocking_send(message).is_err() {
                 break;
             }
         }
@@ -369,19 +377,20 @@ fn read_stdin() -> mpsc::Receiver<Message> {
     rx
 }
 
-fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(
-    input: R,
-    limit: usize,
-) -> mpsc::Receiver<Message> {
+fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(input: R) -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
-        let mut input = Lines::new(input, limit);
+        let mut input = Lines::new(input, MAX_COMMAND);
         loop {
-            let line = tokio::select! {
+            let message = tokio::select! {
                 _ = tx.closed() => break,
-                read = input.next() => match read { Ok(Some(line)) => line, _ => break },
+                read = input.next_input() => match read {
+                    Ok(Some(Input::Line(line))) => parse(&line),
+                    Ok(Some(Input::TooLong)) => Err(too_long()),
+                    _ => break,
+                },
             };
-            if tx.send(serde_json::from_slice(&line)).await.is_err() {
+            if tx.send(message).await.is_err() {
                 break;
             }
         }
@@ -411,13 +420,8 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     viewer.native = frames.is_some();
-    let limit = if desktop.is_some_and(|d| d.registry.is_some()) {
-        MAX_COMMAND
-    } else {
-        65536
-    };
     let out = Output::open_async(writer, frames);
-    serve_with(live, viewer, desktop, read_async(reader, limit), out).await
+    serve_with(live, viewer, desktop, read_async(reader), out).await
 }
 
 async fn serve_with(

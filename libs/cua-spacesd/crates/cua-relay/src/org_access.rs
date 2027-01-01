@@ -2604,7 +2604,8 @@ mod token_refresh_tests {
         let tokens = org.tokens.as_ref().unwrap();
         let mut s = tokens.state.lock().unwrap();
         let c = s.current.as_mut().unwrap();
-        let past = Instant::now() - Duration::from_secs(1);
+        let past = Instant::now().checked_sub(Duration::from_secs(1));
+        let past = past.expect("the clock is old enough");
         c.refresh_at = past;
         if expired {
             c.expires_at = past;

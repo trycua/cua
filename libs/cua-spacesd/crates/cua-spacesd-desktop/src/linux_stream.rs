@@ -584,7 +584,8 @@ fn capture_loop(
     let mut changed_since_grab: Option<Instant> = None;
     let mut suspended = false;
     let mut last_geometry_check = Instant::now();
-    let mut last_frame = Instant::now() - Duration::from_secs(1);
+    // When the last grab started; `None` before the first.
+    let mut last_frame: Option<Instant> = None;
     // Consecutive failed grabs: each is retried, since a static display
     // reports no damage that would ask for another.
     let mut failed_grabs = 0u32;
@@ -622,10 +623,11 @@ fn capture_loop(
                 Observed::Nothing => {}
             }
         }
-        if !damage_driven && last_frame.elapsed() >= poll_without_damage {
+        let waited = |delay| last_frame.is_none_or(|at| at.elapsed() >= delay);
+        if !damage_driven && waited(poll_without_damage) {
             dirty = true;
         }
-        let due = last_frame.elapsed() >= grab_delay(interval, failed_grabs);
+        let due = waited(grab_delay(interval, failed_grabs));
         // The geometry is read before every grab, and once a second.
         if last_geometry_check.elapsed() >= Duration::from_secs(1) || (dirty && due) {
             last_geometry_check = Instant::now();
@@ -660,7 +662,7 @@ fn capture_loop(
         }
         if dirty && due && grabber.mapped {
             dirty = false;
-            last_frame = Instant::now();
+            last_frame = Some(Instant::now());
             match grabber.grab() {
                 Ok(bgra) => {
                     failed_grabs = 0;
@@ -962,7 +964,10 @@ mod tests {
 
     #[test]
     fn a_repaint_settles_on_damage_or_a_timeout() {
-        let ago = |ms| Instant::now() - Duration::from_millis(ms);
+        let ago = |ms| {
+            let at = Instant::now().checked_sub(Duration::from_millis(ms));
+            at.expect("the clock is old enough")
+        };
         assert!(!repaint_settled(ago(10), Some(Instant::now())));
         assert!(repaint_settled(ago(60), Some(Instant::now())));
         // Damage from before the request is not the repaint.

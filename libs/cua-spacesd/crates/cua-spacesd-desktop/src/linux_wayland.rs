@@ -658,8 +658,9 @@ fn capture_loop(
     let mut last_timestamp_us = 0u64;
     let mut last_dims: Option<(u32, u32)> = None;
     // When a frame was last captured, sent or not: an unchanged frame costs as
-    // much as a changed one, so it counts against the frame rate too.
-    let mut last_capture = Instant::now() - Duration::from_secs(1);
+    // much as a changed one, so it counts against the frame rate too. `None`
+    // before the first capture, which is due at once.
+    let mut last_capture: Option<Instant> = None;
     // The last captured pixels (to skip unchanged frames) and the last frame
     // sent (resent on a keyframe request).
     let mut last_source: Option<(Arc<[u8]>, u32, u32)> = None;
@@ -732,7 +733,7 @@ fn capture_loop(
             .load(Ordering::Relaxed)
             .clamp(1, source.backend().max_fps());
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        let due = last_capture + interval;
+        let due = last_capture.map_or_else(Instant::now, |at| at + interval);
         let give_up = Instant::now().max(due) + IDLE_TICK;
         let available = match source.wait(due, give_up) {
             Ok(available) => available,
@@ -753,8 +754,9 @@ fn capture_loop(
                 continue;
             }
         };
+        let captured_at = Instant::now();
         if available {
-            last_capture = Instant::now();
+            last_capture = Some(captured_at);
         }
         // Read the placement after the frame: a window that left the screen
         // while the source waited is not what the frame shows. Hyprland busy:
@@ -821,7 +823,7 @@ fn capture_loop(
         }
 
         let capture_timestamp_us = {
-            let candidate = clock::to_media_us(last_capture);
+            let candidate = clock::to_media_us(captured_at);
             last_timestamp_us = candidate.max(last_timestamp_us.saturating_add(1));
             last_timestamp_us
         };

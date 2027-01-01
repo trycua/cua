@@ -2094,6 +2094,12 @@ mod tests {
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.0));
     }
 
+    /// The instant `age` ago.
+    fn ago(age: Duration) -> Instant {
+        let at = Instant::now().checked_sub(age);
+        at.expect("the clock is old enough")
+    }
+
     #[test]
     fn a_relayed_mesh_session_accrues_hours_while_its_packets_cross_the_relay() {
         let m = meter(fast());
@@ -2105,7 +2111,7 @@ mod tests {
         assert_eq!(m.usage(&ada).hours_used, 0.5);
         // The path went direct: relayed packets stop, and LINGER after the
         // last one so do the hours (the session stays live).
-        let long_ago = Instant::now() - LINGER - Duration::from_secs(1);
+        let long_ago = ago(LINGER + Duration::from_secs(1));
         m.state
             .lock()
             .unwrap()
@@ -2116,7 +2122,7 @@ mod tests {
             .get_mut("mach-1")
             .unwrap()
             .relay_seen = Some(long_ago);
-        m.relayed("ada", "mach-1", long_ago - Duration::from_secs(5)); // older: ignored
+        m.relayed("ada", "mach-1", ago(LINGER + Duration::from_secs(6))); // older: ignored
         m.tick(Duration::from_secs(1800), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 0.5));
@@ -2148,7 +2154,7 @@ mod tests {
             .sessions
             .get_mut("mach-1")
             .unwrap()
-            .relay_seen = Some(Instant::now() - LINGER - Duration::from_secs(1));
+            .relay_seen = Some(ago(LINGER + Duration::from_secs(1)));
         m.tick(Duration::from_secs(3600), OCT);
         let v = m.usage(&ada);
         assert_eq!((v.live_sessions, v.hours_used), (1, 1.0));

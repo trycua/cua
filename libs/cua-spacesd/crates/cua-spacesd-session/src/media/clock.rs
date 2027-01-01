@@ -31,14 +31,15 @@ pub fn to_media_us(instant: Instant) -> u64 {
     }
 }
 
-/// The monotonic instant of a media-clock value.
-pub fn from_media_us(us: u64) -> Instant {
+/// The monotonic instant of a media-clock value, or `None` when the
+/// monotonic clock cannot represent it.
+pub fn from_media_us(us: u64) -> Option<Instant> {
     let now = Instant::now();
     let now_us = now_us();
     if us <= now_us {
-        now - Duration::from_micros(now_us - us)
+        now.checked_sub(Duration::from_micros(now_us - us))
     } else {
-        now + Duration::from_micros(us - now_us)
+        now.checked_add(Duration::from_micros(us - now_us))
     }
 }
 
@@ -53,7 +54,7 @@ mod tests {
         assert!(b >= a);
         let instant = Instant::now();
         let us = to_media_us(instant);
-        let back = from_media_us(us);
+        let back = from_media_us(us).expect("a time the clock just gave");
         let skew = if back > instant {
             back - instant
         } else {

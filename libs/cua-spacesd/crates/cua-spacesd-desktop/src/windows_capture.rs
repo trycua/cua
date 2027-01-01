@@ -232,7 +232,8 @@ fn capture_thread(
     let min_frame_interval = Duration::from_millis(1000 / u64::from(max_fps.clamp(1, 60)));
     let epoch = Instant::now();
     let mut last_emit: Option<Instant> = None;
-    let mut last_monitor = Instant::now() - MONITOR_INTERVAL;
+    // When the window was last checked; `None` before the first check.
+    let mut last_monitor: Option<Instant> = None;
     let mut last_title = window_title(hwnd);
     let mut suspended = false;
 
@@ -241,8 +242,8 @@ fn capture_thread(
             return;
         }
 
-        if last_monitor.elapsed() >= MONITOR_INTERVAL {
-            last_monitor = Instant::now();
+        if last_monitor.is_none_or(|at| at.elapsed() >= MONITOR_INTERVAL) {
+            last_monitor = Some(Instant::now());
             unsafe {
                 if !IsWindow(hwnd).as_bool() {
                     sink.on_event(CaptureEvent::Closed);

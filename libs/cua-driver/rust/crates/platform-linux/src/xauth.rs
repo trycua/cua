@@ -4,10 +4,10 @@
 //! Recover a missing desktop session or the authority for an explicit X11 display.
 
 use crate::proc_fs::{effective_uid, read_proc_bytes_capped};
-use crate::wayland_display::resolve_socket_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -29,24 +29,25 @@ fn listening(path: &Path) -> bool {
     crate::wayland::connect_unix(path, std::time::Duration::from_millis(20)).is_ok()
 }
 
-fn numbered_names(dir: &Path, prefix: &str) -> BTreeSet<(u32, OsString)> {
+fn numbered(dir: &Path, prefix: &str, select: fn(&Path) -> bool) -> BTreeSet<(u32, PathBuf)> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     entries
         .filter_map(|entry| {
-            let name = entry.file_name();
-            let n = name.to_str()?.strip_prefix(prefix)?;
+            let path = entry.path();
+            select(&path).then_some(())?;
+            let n = path.file_name()?.to_str()?.strip_prefix(prefix)?;
             n.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
-            Some((n.parse().ok()?, name))
+            Some((n.parse().ok()?, path))
         })
         .collect()
 }
 
-fn is_valid_xauthority_file(path: &Path, uid: u32) -> bool {
-    path.is_absolute()
-        && path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.uid() == uid && m.mode() & 0o444 != 0)
-        && fs::File::open(path).is_ok()
+fn valid_authority(path: &Path, uid: u32, excluded: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    path.is_absolute().then_some(())?;
+    let m = path.symlink_metadata().ok()?;
+    (m.is_file() && m.uid() == uid && m.mode() & 0o444 != 0).then_some(())?;
+    let path = path.canonicalize().ok()?;
+    (!excluded.contains(&path) && fs::File::open(&path).is_ok()).then_some(path)
 }
 
 fn display_number(display: &OsStr) -> Option<u16> {
@@ -60,10 +61,10 @@ fn display_number(display: &OsStr) -> Option<u16> {
 fn discover(root: &Path, uid: u32, initial: impl Fn(&'static str) -> Option<OsString>) -> Env {
     let mut found = Env::new();
     let display = initial("DISPLAY");
-    let need_auth = initial("XAUTHORITY").is_none();
+    let inherited = initial("XAUTHORITY");
     if initial("CUA_WAYLAND_NEST").is_some()
         || initial("CUA_INJECT_SOCKET").is_some_and(|v| !v.is_empty())
-        || display.is_some() && !need_auth
+        || display.is_some() && inherited.is_some()
     {
         return found;
     }
@@ -73,16 +74,19 @@ fn discover(root: &Path, uid: u32, initial: impl Fn(&'static str) -> Option<OsSt
     let standard = root.join(format!("run/user/{uid}"));
     let base = runtime.as_deref().unwrap_or(&standard);
     let mut wayland = BTreeMap::new();
-    let mut add_wl = |dir: &Path, name: &OsStr| {
-        let socket = resolve_socket_path(false, Some(name), Some(dir.as_os_str())).ok()?;
+    let mut add_wl = |dir: Option<&Path>, name: &OsStr| {
+        let dir = dir.or_else(|| Path::new(name).is_relative().then_some(base));
+        let dir = dir.filter(|d| owned(d));
+        let socket = dir.map_or_else(|| PathBuf::from(name), |d| d.join(name));
+        socket.is_absolute().then_some(())?;
         let path = socket.canonicalize().ok()?;
-        (owned(dir) && (wayland.contains_key(&path) || listening(&socket))).then_some(())?;
-        let dir = dir.canonicalize().ok()?;
+        (wayland.contains_key(&path) || listening(&socket)).then_some(())?;
+        let dir = dir.and_then(|d| d.canonicalize().ok());
         wayland.entry(path).or_insert((dir, name.to_owned()));
         Some(())
     };
     if let Some(name) = initial("WAYLAND_DISPLAY").filter(|_| display.is_none()) {
-        if runtime.is_none() && Path::new(&name).is_relative() && add_wl(base, &name).is_some() {
+        if runtime.is_none() && Path::new(&name).is_relative() && add_wl(None, &name).is_some() {
             found.insert("XDG_RUNTIME_DIR", base.into());
         }
         return found;
@@ -102,45 +106,55 @@ fn discover(root: &Path, uid: u32, initial: impl Fn(&'static str) -> Option<OsSt
         };
         if matched {
             paths.extend(auth.map(PathBuf::from));
-        } else {
+        } else if name.is_some() {
             excluded.extend(auth.and_then(|p| Path::new(p).canonicalize().ok()));
         }
         matched
     };
-    let valid = |path: &Path, excluded: &BTreeSet<PathBuf>| {
-        let canonical = path.canonicalize().ok()?;
-        (!excluded.contains(&canonical) && is_valid_xauthority_file(path, uid)).then_some(canonical)
-    };
     let (mut servers, mut clients) = (Vec::new(), Vec::new());
     let mut excluded = BTreeSet::new();
-    let mut processes = Vec::new();
-    let proc_root = root.join("proc");
-    for (pid, name) in numbered_names(&proc_root, "") {
-        let dir = proc_root.join(name);
-        if pid == std::process::id() || !owned(&dir) {
-            continue;
+    let processes = |select: fn(&Path) -> bool| {
+        numbered(&root.join("proc"), "", select)
+            .into_iter()
+            .filter(|(pid, dir)| *pid != std::process::id() && owned(dir))
+    };
+    let is_server = |dir: &Path| {
+        let mut comm = [0; 16];
+        let file = fs::File::open(dir.join("comm"));
+        let n = file.and_then(|mut f| f.read(&mut comm)).unwrap_or(0);
+        matches!(comm[..n].trim_ascii(), b"Xwayland" | b"Xorg" | b"X")
+    };
+    let mut server_pids = BTreeSet::new();
+    let mut saw_unknown_display_server = false;
+    for (pid, dir) in processes(is_server) {
+        let cmd = read_proc_bytes_capped(dir.join("cmdline")).unwrap_or_default();
+        let args = cmd.split(|&b| b == 0).map(OsStr::from_bytes);
+        let name = args.clone().find(|s| display_number(s).is_some());
+        let auth = args.skip_while(|s| *s != "-auth").nth(1);
+        saw_unknown_display_server |= name.is_none() && auth.is_some();
+        if pair(name, auth, &mut servers, &mut excluded) {
+            server_pids.insert(pid);
         }
-        let comm = fs::read_to_string(dir.join("comm")).unwrap_or_default();
-        let mut matched = false;
-        if matches!(comm.trim(), "Xwayland" | "Xorg" | "X") {
-            let cmd = read_proc_bytes_capped(dir.join("cmdline")).unwrap_or_default();
-            let args = cmd.split(|&b| b == 0).map(OsStr::from_bytes);
-            let name = args.clone().find(|s| display_number(s).is_some());
-            let auth = args.skip_while(|s| *s != "-auth").nth(1);
-            matched = pair(name, auth, &mut servers, &mut excluded);
-        }
-        processes.push((dir, matched));
     }
+    let home = initial("HOME").map(|h| PathBuf::from(h).join(".Xauthority"));
     if display.is_some() {
-        if let Some(auth) = servers.iter().find_map(|p| valid(p, &excluded)) {
+        let eligible = |p: &PathBuf| valid_authority(p, uid, &excluded);
+        let disputed = |p: &PathBuf| p.canonicalize().is_ok_and(|p| excluded.contains(&p));
+        let auth = match servers.iter().find_map(eligible) {
+            None if saw_unknown_display_server => None,
+            None if !target.is_some_and(live) => return found,
+            None if !servers.iter().any(disputed) => home.as_ref().and_then(eligible),
+            auth => auth,
+        };
+        if let Some(auth) = auth {
             return Env::from([("XAUTHORITY", auth.into())]);
         }
     }
 
-    let mut runtimes = BTreeSet::from([base.to_owned()]);
+    let mut runtimes = BTreeSet::from([base.to_owned(), standard.clone()]);
     let mut x11_dirs = Vec::new();
     let mut linked = false;
-    for (dir, server) in processes {
+    for (pid, dir) in processes(|_| true) {
         let env = read_proc_bytes_capped(dir.join("environ")).unwrap_or_default();
         let get = |key: &[u8]| {
             env.split(|&b| b == 0)
@@ -154,37 +168,39 @@ fn discover(root: &Path, uid: u32, initial: impl Fn(&'static str) -> Option<OsSt
         if display.is_none() {
             let session = get(b"XDG_RUNTIME_DIR=").map(Path::new);
             if let Some(name) = get(b"WAYLAND_DISPLAY=") {
-                linked |= add_wl(session.unwrap_or(base), name).is_some() && client;
+                linked |= add_wl(session, name).is_some() && client;
             }
             if let Some(path) = session.filter(|p| owned(p)) {
                 runtimes.insert(path.to_owned());
-                if server || client {
+                if client || server_pids.contains(&pid) {
                     x11_dirs.extend(path.canonicalize());
                 }
             }
         }
     }
     for dir in runtimes.iter().filter(|p| display.is_none() && owned(p)) {
-        for (_, name) in numbered_names(dir, "wayland-") {
-            add_wl(dir, &name);
+        for (_, path) in numbered(dir, "wayland-", |_| true) {
+            add_wl(Some(dir), path.file_name().unwrap());
         }
     }
-    let eligible = |p: &PathBuf| valid(p, &excluded);
+    let eligible = |p: &PathBuf| valid_authority(p, uid, &excluded);
     let mut servers = servers.iter().filter_map(eligible);
-    let mixed = wayland.values().any(|(dir, _)| {
-        !x11.is_empty()
-            && !linked
-            && !x11_dirs.contains(dir)
-            && !servers.clone().any(|p| p.starts_with(dir))
-    });
-    if x11.len() > 1 || wayland.len() > 1 || mixed {
+    let shared =
+        |dir: &PathBuf| x11_dirs.contains(dir) || servers.clone().any(|p| p.starts_with(dir));
+    let wl = wayland.first_key_value();
+    let mixed = !linked && wl.is_some_and(|(_, (dir, _))| !dir.as_ref().is_some_and(shared));
+    let conflict = inherited
+        .as_ref()
+        .and_then(|p| Path::new(p).canonicalize().ok())
+        .is_some_and(|p| excluded.contains(&p) || servers.clone().any(|s| s != p));
+    if x11.len() > 1 || wayland.len() > 1 || !x11.is_empty() && (mixed || conflict) {
         tracing::warn!("ambiguous desktop sessions, leaving display environment unchanged");
         return found;
     }
     let mut session = x11_dirs.first();
-    if let Some((path, (dir, name))) = wayland.first_key_value() {
-        session = Some(dir);
-        let absolute = runtime.as_ref().is_some_and(|r| r != dir);
+    if let Some((path, (dir, name))) = wl {
+        session = dir.as_ref();
+        let absolute = runtime.is_some() && runtime.as_ref() != session;
         let socket = if absolute { path.into() } else { name.clone() };
         found.insert("WAYLAND_DISPLAY", socket);
     }
@@ -193,10 +209,10 @@ fn discover(root: &Path, uid: u32, initial: impl Fn(&'static str) -> Option<OsSt
     }
     found.extend(x11.first().map(|n| ("DISPLAY", format!(":{n}").into())));
     let mut auth = servers.next().or_else(|| clients.iter().find_map(eligible));
-    if need_auth && auth.is_none() && (!x11.is_empty() || target.is_some_and(live)) {
-        auth = initial("HOME").and_then(|h| eligible(&Path::new(&h).join(".Xauthority")));
+    if auth.is_none() && (!x11.is_empty() || target.is_some_and(live)) {
+        auth = home.as_ref().and_then(eligible);
     }
-    if let Some(path) = auth.filter(|_| need_auth) {
+    if let Some(path) = auth.filter(|_| inherited.is_none()) {
         found.insert("XAUTHORITY", path.into());
     }
     found
@@ -306,12 +322,13 @@ mod tests {
         let auth = file(s.home.join("cookie"));
         let link = s.home.join(".Xauthority");
         symlink(&auth, &link).unwrap();
-        assert!(is_valid_xauthority_file(&auth, uid));
-        assert!(!is_valid_xauthority_file(&auth, uid.wrapping_add(1)));
-        assert!(!is_valid_xauthority_file(&link, uid));
-        assert!(!is_valid_xauthority_file(&s.home, uid));
+        let valid = |p: &Path, owner| valid_authority(p, owner, &BTreeSet::new()).is_some();
+        assert!(valid(&auth, uid));
+        assert!(!valid(&auth, uid.wrapping_add(1)));
+        assert!(!valid(&link, uid));
+        assert!(!valid(&s.home, uid));
         fs::set_permissions(&auth, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(!is_valid_xauthority_file(&auth, uid));
+        assert!(!valid(&auth, uid));
     }
 
     #[test]
@@ -416,6 +433,66 @@ mod tests {
             drop(other);
             assert_eq!(s.discover(&[])["WAYLAND_DISPLAY"], "wayland-0");
         }
+    }
+
+    #[test]
+    fn nested_displays_compete_with_top_level_listeners() {
+        let s = Session::new();
+        fs::create_dir(s.runtime.join("nested")).unwrap();
+        let _nested = UnixListener::bind(s.runtime.join("nested/wayland-83")).unwrap();
+        for name in ["nested/wayland-83", "./nested/wayland-83"] {
+            s.process(20, "client", &format!("WAYLAND_DISPLAY={name}\0"));
+            assert_eq!(s.discover(&[])["WAYLAND_DISPLAY"], name);
+            let _top = UnixListener::bind(s.runtime.join("wayland-0")).unwrap();
+            assert!(s.discover(&[]).is_empty());
+            fs::remove_file(s.runtime.join("wayland-0")).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_explicit_runtime_does_not_hide_the_standard_runtime() {
+        let s = Session::new();
+        let vars = [("XDG_RUNTIME_DIR", s.home.to_str().unwrap())];
+        let path = s.runtime.join("wayland-0");
+        let _standard = UnixListener::bind(&path).unwrap();
+        let alternate = UnixListener::bind(s.home.join("wayland-0")).unwrap();
+        assert!(s.discover(&vars).is_empty());
+        drop(alternate);
+        assert_eq!(
+            s.discover(&vars),
+            Env::from([("WAYLAND_DISPLAY", path.into())])
+        );
+    }
+
+    #[test]
+    fn absolute_displays_do_not_imply_a_shared_runtime() {
+        let s = Session::new();
+        let path = s.home.join("wayland-0");
+        let _wl = UnixListener::bind(&path).unwrap();
+        let wl = format!("WAYLAND_DISPLAY={}\0", path.display());
+        s.process(20, "compositor", &wl);
+        assert_eq!(
+            s.discover(&[]),
+            Env::from([("WAYLAND_DISPLAY", path.into())])
+        );
+        let _x = UnixListener::bind(s.x11.join("X1")).unwrap();
+        s.server(21, "Xwayland", ":1", &file(s.runtime.join("cookie")));
+        s.process(
+            22,
+            "shell",
+            &format!("DISPLAY=:1\0XDG_RUNTIME_DIR={}\0", s.runtime.display()),
+        );
+        assert!(s.discover(&[]).is_empty());
+        s.process(20, "compositor", &format!("{wl}DISPLAY=:1\0"));
+        let found = s.discover(&[]);
+        assert_eq!(found["DISPLAY"], ":1");
+        assert!(!found.contains_key("XDG_RUNTIME_DIR"));
+        s.process(
+            20,
+            "compositor",
+            &format!("{wl}XDG_RUNTIME_DIR={}\0", s.runtime.display()),
+        );
+        assert_eq!(s.discover(&[])["XDG_RUNTIME_DIR"], s.runtime.as_os_str());
     }
 
     #[test]
@@ -579,7 +656,44 @@ mod tests {
     }
 
     #[test]
-    fn explicit_x11_with_server_auth_never_reads_environ() {
+    fn displayfd_authority_needs_a_matching_client() {
+        let s = Session::new();
+        let auth = file(s.home.join("cookie"));
+        s.server(10, "Xorg", "-displayfd\x003", &auth);
+        let vars = [("DISPLAY", ":1")];
+        assert!(s.discover(&vars).is_empty());
+        s.process(
+            20,
+            "editor",
+            &format!("DISPLAY=:1\0XAUTHORITY={}\0", auth.display()),
+        );
+        assert_eq!(s.discover(&vars)["XAUTHORITY"], auth.as_os_str());
+        let _x = UnixListener::bind(s.x11.join("X1")).unwrap();
+        file(s.home.join(".Xauthority"));
+        for env in [&[][..], &vars[..]] {
+            assert_eq!(s.discover(env)["XAUTHORITY"], auth.as_os_str());
+        }
+    }
+
+    #[test]
+    fn inherited_authority_must_be_compatible_with_the_discovered_display() {
+        let s = Session::new();
+        let _x = UnixListener::bind(s.x11.join("X1")).unwrap();
+        let wrong = file(s.home.join("wrong"));
+        let right = file(s.home.join("right"));
+        s.server(10, "Xorg", ":0", &wrong);
+        s.process(20, "editor", "DISPLAY=:1\0");
+        let discover = |auth: &Path| s.discover(&[("XAUTHORITY", auth.to_str().unwrap())]);
+        assert!(discover(&wrong).is_empty());
+        s.server(11, "Xorg", ":1", &right);
+        assert!(discover(&file(s.home.join("unrelated"))).is_empty());
+        let alias = s.home.join("alias");
+        symlink(&right, &alias).unwrap();
+        assert_eq!(discover(&alias), Env::from([("DISPLAY", ":1".into())]));
+    }
+
+    #[test]
+    fn explicit_x11_skips_environ_with_server_auth_home_auth_or_no_listener() {
         let s = Session::new();
         let auth = file(s.home.join("cookie"));
         s.server(20, "Xorg", ":1", &auth);
@@ -599,6 +713,20 @@ mod tests {
         }
         let found = s.discover(&[("DISPLAY", ":1.0")]);
         assert_eq!(found, Env::from([("XAUTHORITY", auth.into())]));
+        fs::write(s.proc.join("20/comm"), "shell").unwrap();
+        assert!(s.discover(&[("DISPLAY", ":1")]).is_empty());
+        let _x = UnixListener::bind(s.x11.join("X1")).unwrap();
+        let home = file(s.home.join(".Xauthority"));
+        assert_eq!(
+            s.discover(&[("DISPLAY", ":1")])["XAUTHORITY"],
+            home.as_os_str()
+        );
+        fs::write(s.proc.join("20/comm"), "Xorg").unwrap();
+        fs::remove_file(s.home.join("cookie")).unwrap();
+        assert_eq!(
+            s.discover(&[("DISPLAY", ":1")])["XAUTHORITY"],
+            home.as_os_str()
+        );
         for path in paths {
             assert_eq!(
                 fs::metadata(path).unwrap().accessed().unwrap(),

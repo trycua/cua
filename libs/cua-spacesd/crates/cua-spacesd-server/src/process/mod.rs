@@ -1100,7 +1100,9 @@ impl ProcessManager {
                         exit_code: Some(0),
                         ..Default::default()
                     },
-                    Instant::now() - ago,
+                    Instant::now()
+                        .checked_sub(ago)
+                        .expect("the clock is old enough"),
                 )
             })),
             #[cfg(unix)]

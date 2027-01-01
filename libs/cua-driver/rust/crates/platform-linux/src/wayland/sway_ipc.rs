@@ -274,7 +274,8 @@ impl WaylandCompositor for Adapter {
             };
             let windows = list_windows_with_sway(&sway)
                 .context("Sway/wlroots window enumeration unavailable")?;
-            anyhow::Ok(Some((foreign_windows(windows, pid, Backend::Sway), None)))
+            let windows = foreign_windows(windows, pid, Backend::Sway);
+            anyhow::Ok(Some(Listing::plain(windows, None)))
         };
         Outcome::optional(listing())
     }

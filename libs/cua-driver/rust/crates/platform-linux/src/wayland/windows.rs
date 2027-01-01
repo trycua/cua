@@ -4,7 +4,7 @@
 //! What a window handle resolves to: its process, geometry, class and output
 //! position.
 
-use super::compositor::{ask, owner, owner_route, Bounds};
+use super::compositor::{ask, owner, owner_route, Bounds, Listing};
 use super::compositor_peer::session;
 use super::cua_compositor::{apply_inject_geometry, inject_geometry, is_inject_mode};
 use super::gate::AimedPoint;
@@ -208,7 +208,7 @@ pub(super) fn apply_pid_filter(
 /// `Err` instead of collapsing them to an empty list, so security-critical
 /// guards (such as [`crate::security_prompt`]) fail closed.
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
-    list_windows_checked_with_note(filter_pid).map(|(windows, _)| windows)
+    list_windows_checked_with_frame(filter_pid).map(|listing| listing.windows)
 }
 
 fn check_missing_wayland_display() -> Option<String> {
@@ -274,18 +274,15 @@ fn check_missing_wayland_display() -> Option<String> {
     missing_display_message(&ctx)
 }
 
-/// Like [`list_windows_checked`], also returning an optional plain-text note
-/// (for example when native KWin enumeration falls back to the read-only KWin
-/// helper because of a desktop-entry mismatch).
-pub(crate) fn list_windows_checked_with_note(
-    filter_pid: Option<u32>,
-) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
+/// Like [`list_windows_checked`], retaining the enumeration note and the
+/// desktop origin observed alongside the windows.
+pub(crate) fn list_windows_checked_with_frame(filter_pid: Option<u32>) -> anyhow::Result<Listing> {
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
     if !is_wayland() {
         return crate::x11::list_windows_checked(filter_pid)
-            .map(|windows| (windows, None))
+            .map(|windows| Listing::plain(windows, None))
             .context("X11 window enumeration unavailable");
     }
     let full_since = filter_pid.is_none().then(std::time::Instant::now);
@@ -295,7 +292,7 @@ pub(crate) fn list_windows_checked_with_note(
     .unwrap_or_refuse(|| {
         anyhow::anyhow!("no Linux window enumeration route applies to this desktop")
     })?;
-    remember_listed_windows(&result.0, full_since);
+    remember_listed_windows(&result.windows, full_since);
     Ok(result)
 }
 

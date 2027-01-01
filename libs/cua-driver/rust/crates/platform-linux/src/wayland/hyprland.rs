@@ -710,8 +710,17 @@ pub fn single_output_transform() -> Result<u32> {
 }
 
 pub fn list_windows() -> Result<Vec<Window>> {
-    let active = active_workspaces(query("j/monitors")?);
-    windows_from_clients(query("j/clients")?, &active)
+    windows_with_monitors().map(|(windows, _)| windows)
+}
+
+/// Workspace visibility is required for enumeration. A missing or invalid
+/// display rectangle affects only callers that need the desktop frame.
+fn windows_with_monitors() -> Result<(Vec<Window>, serde_json::Value)> {
+    let monitors: serde_json::Value = query("j/monitors")?;
+    let active =
+        active_workspaces(Vec::deserialize(&monitors).context("invalid Hyprland IPC JSON")?);
+    let windows = windows_from_clients(query("j/clients")?, &active)?;
+    Ok((windows, monitors))
 }
 
 /// Workspaces whose windows are visible. Windows on an output in DPMS standby

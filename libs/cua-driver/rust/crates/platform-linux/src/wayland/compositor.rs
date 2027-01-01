@@ -33,8 +33,32 @@ use std::time::{Duration, Instant};
 /// `(x, y, width, height)` in layout coordinates.
 pub(super) type Bounds = (i32, i32, u32, u32);
 
-/// Enumerated windows, and a note for the caller when the list is degraded.
-pub(super) type Listing = (Vec<WindowInfo>, Option<String>);
+/// Windows in compositor-layout coordinates and any enumeration caveat.
+pub(crate) struct Listing {
+    pub windows: Vec<WindowInfo>,
+    pub note: Option<String>,
+    /// Desktop-frame origin from the same compositor snapshot, when this
+    /// adapter owns the session layout. `None` asks `logical_layout`.
+    pub origin: Option<Result<(i32, i32)>>,
+}
+
+impl Listing {
+    pub(super) fn plain(windows: Vec<WindowInfo>, note: Option<String>) -> Self {
+        Self {
+            windows,
+            note,
+            origin: None,
+        }
+    }
+
+    pub(super) fn with_frame(windows: Vec<WindowInfo>, frame: Result<DesktopFrame>) -> Self {
+        Self {
+            windows,
+            note: None,
+            origin: Some(frame.map(|f| (f.x, f.y))),
+        }
+    }
+}
 
 /// The input an adapter runs while it holds an input gate.
 pub(super) type Body<'a> = dyn FnMut(Request<'_>) -> Result<()> + 'a;

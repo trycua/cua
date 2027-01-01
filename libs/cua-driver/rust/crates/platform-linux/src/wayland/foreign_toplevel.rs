@@ -422,7 +422,9 @@ impl WaylandCompositor for Adapter {
     }
 
     fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
-        generic_windows(pid).map(|windows| (windows, None)).into()
+        generic_windows(pid)
+            .map(|windows| Listing::plain(windows, None))
+            .into()
     }
 
     fn activate(&self, req: Request<'_>, id: u64, _pid: Option<u32>) -> Outcome<()> {

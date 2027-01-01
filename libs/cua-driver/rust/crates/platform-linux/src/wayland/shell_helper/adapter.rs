@@ -24,7 +24,7 @@ impl WaylandCompositor for Adapter {
     }
 
     fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
-        Outcome::optional(list_windows_checked(pid)).map(|windows| (windows, None))
+        Outcome::optional(list_windows_checked(pid)).map(|windows| Listing::plain(windows, None))
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {

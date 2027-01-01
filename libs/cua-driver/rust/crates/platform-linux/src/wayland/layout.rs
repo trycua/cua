@@ -116,19 +116,13 @@ pub(super) fn desktop_frame_point(x: i32, y: i32) -> anyhow::Result<(i32, i32)> 
     Ok(current_desktop_frame()?.map_or((x, y), |frame| frame.from_layout(x, y)))
 }
 
-/// Move window geometry from compositor-layout coordinates into the desktop
-/// frame, matching `get_desktop_state`. On X11, compositors without a frame,
-/// and lists with no sized windows this is a no-op.
-pub(crate) fn rebase_windows_to_desktop_frame(
-    windows: &mut [crate::x11::WindowInfo],
-) -> anyhow::Result<()> {
-    if !windows.iter().any(|w| w.width > 0 && w.height > 0) {
-        return Ok(());
+/// An IPC owner supplies its origin alongside its windows. Only other
+/// Wayland sessions need a separate logical layout query.
+pub(crate) fn desktop_frame_origin() -> anyhow::Result<Option<(i32, i32)>> {
+    if !is_wayland() || owner().is_some() {
+        return Ok(None);
     }
-    if let Some(frame) = current_desktop_frame()? {
-        crate::os::screen::rebase_windows(windows, (frame.x, frame.y));
-    }
-    Ok(())
+    logical_layout::desktop_frame().map(|frame| frame.map(|f| (f.x, f.y)))
 }
 
 /// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as

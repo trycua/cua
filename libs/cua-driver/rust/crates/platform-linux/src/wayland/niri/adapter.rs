@@ -34,15 +34,21 @@ impl WaylandCompositor for Adapter {
 
     fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
         here(|| {
-            let windows = list_windows().context("niri window enumeration unavailable")?;
-            let windows = windows
+            let scene = ipc()
+                .scene()
+                .context("niri window enumeration unavailable")?;
+            let windows = scene
+                .windows()?
                 .into_iter()
                 .map(|w| {
                     let bounds = bounds(&w).unwrap_or_default();
                     window_info(w.id, w.pid, w.app_id, w.title, w.on_screen, bounds)
                 })
                 .collect();
-            Ok((apply_pid_filter(windows, pid), None))
+            Ok(Listing::with_frame(
+                apply_pid_filter(windows, pid),
+                screen_frame_in(&scene),
+            ))
         })
     }
 

@@ -23,37 +23,55 @@ impl From<&WindowInfo> for WindowRecord {
 }
 
 pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
-    let (mut windows, kwin) = wayland::list_windows_checked_with_note(scope.pid)
+    let listing = wayland::list_windows_checked_with_frame(scope.pid)
         .map_err(|error| Refusal::failed(format!("{error:#}")))?;
+    let mut windows = listing.windows;
     let unlisted = scope.pid.filter(|_| windows.is_empty());
     // An exited application can stay in AT-SPI and X11 as a zombie.
     windows.retain(|window| window.pid.is_none_or(crate::proc_fs::is_process_live));
     windows.retain(|window| window.is_on_screen || !scope.on_screen_only);
     windows.retain(|window| (scope.wanted)(window.pid.unwrap_or(0), &window.app_name));
+    let mut notes: Vec<_> = unlisted
+        .and_then(crate::atspi::unlisted_window_note)
+        .into_iter()
+        .chain(listing.note)
+        .collect();
     if wayland::is_wayland() {
         // Keep the cache in compositor-layout coordinates for input
         // fallbacks; only the returned geometry is rebased.
         wayland::remember_observed_window_origins(&windows);
-        wayland::rebase_windows_to_desktop_frame(&mut windows).map_err(|error| {
-            Refusal::failed(format!("Could not read the desktop frame: {error:#}"))
-        })?;
+        if windows.iter().any(|w| w.width > 0 && w.height > 0) {
+            let origin = listing
+                .origin
+                .map_or_else(wayland::desktop_frame_origin, |origin| origin.map(Some));
+            match origin {
+                Ok(Some(origin)) => crate::os::screen::rebase_windows(&mut windows, origin),
+                Ok(None) => {}
+                Err(error) => notes.push(format!(
+                    "Could not read the desktop frame ({error:#}), so window bounds are in compositor-layout coordinates."
+                )),
+            }
+        }
     }
     Ok(WindowInventory {
         windows: windows.iter().map(Into::into).collect(),
         current_space: None,
-        notes: unlisted
-            .and_then(crate::atspi::unlisted_window_note)
-            .into_iter()
-            .chain(kwin)
-            .collect(),
+        notes,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{test_env, wayland::ENABLE_WAYLAND_ENV};
+    use super::*;
+    use crate::{test_env, wayland::ENABLE_WAYLAND_ENV, wayland_display::IpcCompositor};
     use cua_driver_core::wire::Operation;
-    use serde_json::json;
+    use serde_json::{json, Value};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        path::PathBuf,
+        sync::mpsc,
+    };
 
     #[tokio::test]
     async fn an_unreachable_display_is_an_error_that_names_it() {
@@ -87,57 +105,64 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wayland_list_rebases_bounds_into_desktop_frame_and_keeps_layout_origin_cache() {
-        use crate::wayland::{
-            fake_pointer::{serve, OutputSpec},
-            niri::test_support as niri,
-        };
-        use cua_driver_core::{accessibility::Frame, os::WindowScope};
-        use std::{
-            io::{BufRead, BufReader, Write},
-            os::unix::net::UnixListener,
-            path::Path,
-            sync::{Arc, Mutex},
-        };
-
-        const CASE: &str = "CUA_TEST_LIST_WINDOWS_REBASE";
-        if std::env::var_os(CASE).is_none() {
+    /// Run each layout with its own pinned compositor and display socket.
+    fn session(
+        test: &str,
+        backend: IpcCompositor,
+        cases: &[&str],
+    ) -> Option<(UnixListener, UnixListener, String)> {
+        const CASE: &str = "CUA_TEST_WINDOW_FRAME";
+        if let Ok(case) = std::env::var(CASE) {
+            let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+            let display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
+            let socket = if backend == IpcCompositor::Hyprland {
+                let dir = runtime.join("hypr/test");
+                std::fs::create_dir_all(&dir).unwrap();
+                dir.join(".socket.sock")
+            } else {
+                runtime.join("ipc.sock")
+            };
+            return Some((display, UnixListener::bind(socket).unwrap(), case));
+        }
+        for case in cases {
             let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("niri.sock");
-            let test =
-                "os::windows::tests::wayland_list_rebases_bounds_into_desktop_frame_and_keeps_layout_origin_cache";
             let mut child = test_env::child(test, dir.path());
+            let socket = if backend == IpcCompositor::Hyprland {
+                PathBuf::from("test")
+            } else {
+                dir.path().join("ipc.sock")
+            };
             child
                 .env("WAYLAND_DISPLAY", "wayland-7")
-                .env("NIRI_SOCKET", &socket)
-                .env("DISPLAY", ":4242")
-                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+                .env(backend.socket_env_var(), socket)
                 .env(ENABLE_WAYLAND_ENV, "1")
-                .env(CASE, "1");
+                .env(CASE, case);
             test_env::assert_passes(&mut child);
-            return;
         }
+        None
+    }
 
-        let runtime = Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap()).to_path_buf();
-        let display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
-        std::thread::spawn(move || {
-            for stream in display.incoming().flatten() {
-                std::thread::spawn(move || {
-                    let output = OutputSpec {
-                        name: "DP-2",
-                        transform: 0,
-                        modes: vec![(1, 2560, 1440)],
-                    };
-                    let _ = serve(stream, vec![output], Vec::new());
-                });
-            }
-        });
+    fn inventory() -> WindowInventory {
+        list(WindowScope {
+            pid: Some(std::process::id()),
+            on_screen_only: false,
+            wanted: &|_, _| true,
+        })
+        .unwrap()
+    }
 
+    #[test]
+    fn wayland_list_rebases_bounds_into_desktop_frame_and_keeps_layout_origin_cache() {
+        use crate::wayland::niri::test_support as niri;
+        let test =
+            "os::windows::tests::wayland_list_rebases_bounds_into_desktop_frame_and_keeps_layout_origin_cache";
+        let Some((_display, ipc, _)) = session(test, IpcCompositor::Niri, &["moving"]) else {
+            return;
+        };
         let pid = std::process::id();
         let mut window = niri::floating(7, 1, (100.0, 60.0), (300, 200));
         window["pid"] = json!(pid);
-        let fake = Arc::new(Mutex::new(niri::Fake {
+        let mut fake = niri::Fake {
             windows: vec![window],
             workspaces: vec![niri::workspace(1, "DP-2", true, Some(7))],
             outputs: vec![niri::output(
@@ -149,32 +174,146 @@ mod tests {
                 "Normal",
             )],
             ..Default::default()
-        }));
-        let ipc = UnixListener::bind(runtime.join("niri.sock")).unwrap();
+        };
+        let (log, requests) = mpsc::channel();
         std::thread::spawn(move || {
             for stream in ipc.incoming().flatten() {
-                let fake = fake.clone();
-                std::thread::spawn(move || {
-                    for request in BufReader::new(&stream).lines().map_while(Result::ok) {
-                        let reply = fake.lock().unwrap().reply(&request);
-                        writeln!(&stream, "{reply}").unwrap();
+                for request in BufReader::new(&stream).lines().map_while(Result::ok) {
+                    let reply = fake.reply(&request);
+                    if request == r#""Outputs""# {
+                        fake.outputs[0]["logical"]["x"] = json!(-1280);
                     }
-                });
+                    log.send(request).unwrap();
+                    writeln!(&stream, "{reply}").unwrap();
+                }
             }
         });
 
-        let wanted = |_: u32, _: &str| true;
-        let inventory = super::list(WindowScope {
-            pid: Some(pid),
-            on_screen_only: false,
-            wanted: &wanted,
-        })
-        .unwrap();
-        assert_eq!(inventory.windows.len(), 1);
-        assert_eq!(inventory.windows[0].frame, Frame::Pixels(100, 60, 300, 200));
+        for origin in [(2020, -670), (-1180, -670)] {
+            let listed = inventory();
+            assert_eq!(listed.windows.len(), 1);
+            assert_eq!(listed.windows[0].frame, Frame::Pixels(100, 60, 300, 200));
+            assert!(listed.notes.is_empty());
+            assert_eq!(wayland::observed_window_origin(pid), Some(origin));
+            assert_eq!(
+                requests.try_iter().collect::<Vec<_>>(),
+                [
+                    r#""Windows""#,
+                    r#""Workspaces""#,
+                    r#""Outputs""#,
+                    r#""OverviewState""#
+                ]
+            );
+        }
+    }
+
+    /// Hyprland sends a command per socket, Umbriel a JSON line. Attestation
+    /// probes close the connection without sending a command.
+    fn serve_queries(
+        ipc: UnixListener,
+        replies: [(&'static str, Value); 2],
+    ) -> mpsc::Receiver<String> {
+        let (log, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in ipc.incoming().flatten() {
+                let mut reader = BufReader::new(&stream);
+                let bytes = reader.fill_buf().unwrap();
+                let request = match bytes.first() {
+                    None => continue,
+                    Some(b'{') => {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        line.trim_end().to_owned()
+                    }
+                    _ => std::str::from_utf8(bytes).unwrap().to_owned(),
+                };
+                let (_, reply) = replies.iter().find(|(name, _)| *name == request).unwrap();
+                log.send(request).unwrap();
+                writeln!(&stream, "{reply}").unwrap();
+            }
+        });
+        requests
+    }
+
+    fn check_listing(requests: &mpsc::Receiver<String>, expected: [&str; 2], error: Option<&str>) {
+        let listed = inventory();
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(listed.windows.len(), 1);
+        let window = &listed.windows[0];
+        assert!(window.on_screen);
         assert_eq!(
-            crate::wayland::observed_window_origin(pid),
+            wayland::observed_window_origin(std::process::id()),
             Some((2020, -670))
         );
+        if let Some(error) = error {
+            assert_eq!(window.frame, Frame::Pixels(2020, -670, 300, 200));
+            assert_eq!(listed.notes.len(), 1);
+            let note = &listed.notes[0];
+            assert!(
+                note.contains(error) && note.contains("compositor-layout coordinates"),
+                "{note}"
+            );
+        } else {
+            assert_eq!(window.frame, Frame::Pixels(100, 60, 300, 200));
+            assert!(listed.notes.is_empty());
+        }
+    }
+
+    #[test]
+    fn hyprland_list_uses_the_workspace_monitors_for_the_frame() {
+        let test = "os::windows::tests::hyprland_list_uses_the_workspace_monitors_for_the_frame";
+        let Some((_display, ipc, case)) =
+            session(test, IpcCompositor::Hyprland, &["offset", "malformed"])
+        else {
+            return;
+        };
+        let mut monitors = json!([{
+            "activeWorkspace": {"id": 1}, "specialWorkspace": {},
+            "name": "DP-2", "x": 1920, "y": -730, "width": 2560, "height": 1440,
+            "scale": 1.0, "transform": 0
+        }]);
+        let error = (case == "malformed").then(|| {
+            monitors[0]["width"] = Value::Null;
+            "invalid Hyprland monitor geometry"
+        });
+        let clients = json!([{
+            "address": "0x123456789", "pid": std::process::id(), "title": "Editor",
+            "mapped": true, "hidden": false, "workspace": {"id": 1},
+            "class": "app", "at": [2020, -670], "size": [300, 200]
+        }]);
+        let requests = serve_queries(ipc, [("j/monitors", monitors), ("j/clients", clients)]);
+        check_listing(&requests, ["j/monitors", "j/clients"], error);
+    }
+
+    #[test]
+    fn umbriel_list_uses_the_same_outputs_even_when_the_frame_is_unavailable() {
+        let test = "os::windows::tests::umbriel_list_uses_the_same_outputs_even_when_the_frame_is_unavailable";
+        let Some((_display, ipc, case)) = session(
+            test,
+            IpcCompositor::Umbriel,
+            &["offset", "standby", "missing"],
+        ) else {
+            return;
+        };
+        let windows = json!({"ok": [{
+            "id": "df194953e4aec9a9b0418a8b2a5f9992", "pid": std::process::id(),
+            "title": "Editor", "app_id": "app", "output": "DP-2", "visible": true,
+            "x": 2020, "y": -670, "w": 300, "h": 200
+        }]});
+        let mut outputs = json!({"ok": [{
+            "name": "DP-2", "enabled": true, "powered": case != "standby",
+            "position": {"x": 1920, "y": -730}, "logical_size": {"width": 2560, "height": 1440}
+        }]});
+        let error = match case.as_str() {
+            "standby" => Some("Umbriel has no enabled powered output"),
+            "missing" => {
+                outputs = json!({"err": "outputs unavailable"});
+                Some("outputs unavailable")
+            }
+            _ => None,
+        };
+        let commands = [r#"{"cmd":"windows"}"#, r#"{"cmd":"outputs"}"#];
+        let requests = serve_queries(ipc, [(commands[0], windows), (commands[1], outputs)]);
+        check_listing(&requests, commands, error);
     }
 }

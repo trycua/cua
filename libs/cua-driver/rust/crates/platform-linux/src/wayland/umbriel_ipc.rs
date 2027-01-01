@@ -196,12 +196,12 @@ fn layout_rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
 
 fn parse_windows_with_outputs(
     windows_val: Value,
-    outputs_val: Option<Value>,
+    outputs_val: Option<&Value>,
 ) -> Result<Vec<Window>> {
     let raw_windows: Vec<RawWindow> =
         serde_json::from_value(windows_val).context("invalid Umbriel windows payload")?;
     let outputs: HashMap<String, (Rect, f64)> = outputs_val
-        .and_then(|v| serde_json::from_value::<Vec<RawOutput>>(v).ok())
+        .and_then(|v| Vec::<RawOutput>::deserialize(v).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
@@ -325,10 +325,11 @@ pub fn screen_report() -> Result<(DesktopFrame, Vec<Monitor>)> {
     Ok((frame, monitors))
 }
 
-fn query_windows(deadline: Instant) -> Result<Vec<Window>> {
+fn query_windows(deadline: Instant) -> Result<(Vec<Window>, Result<Value>)> {
     let windows_val = request(br#"{"cmd":"windows"}"#, deadline)?;
-    let outputs_val = request(br#"{"cmd":"outputs"}"#, deadline).ok();
-    parse_windows_with_outputs(windows_val, outputs_val)
+    let outputs = request(br#"{"cmd":"outputs"}"#, deadline);
+    let windows = parse_windows_with_outputs(windows_val, outputs.as_ref().ok())?;
+    Ok((windows, outputs))
 }
 
 /// Whether the current Wayland session is attested to an Umbriel compositor.
@@ -349,7 +350,7 @@ pub fn is_session() -> bool {
 
 /// Query attested Umbriel windows using the default query deadline.
 pub fn list_windows_result() -> Result<Vec<Window>> {
-    query_windows(operation_deadline(QUERY_CAP))
+    query_windows(operation_deadline(QUERY_CAP)).map(|(windows, _)| windows)
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {
@@ -361,7 +362,8 @@ pub fn list_windows() -> Option<Vec<Window>> {
 
 /// The globally active Umbriel window's `(pid, id)` by `deadline`.
 pub fn focused(deadline: Instant) -> Result<Option<(u32, u64)>> {
-    Ok(window_tree::focused(&query_windows(deadline)?))
+    let (windows, _) = query_windows(deadline)?;
+    Ok(window_tree::focused(&windows))
 }
 
 /// Focus exact Umbriel window `id` of `pid` and read the focus back by `deadline`.
@@ -375,7 +377,8 @@ pub fn activate(window_id: u64, target_pid: Option<u32>) -> Result<()> {
 }
 
 fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
-    let window = query_windows(deadline)?
+    let (windows, _) = query_windows(deadline)?;
+    let window = windows
         .into_iter()
         .find(|w| w.id == id)
         .with_context(|| format!("Umbriel window {id} not found"))?;
@@ -425,9 +428,9 @@ impl WaylandCompositor for Adapter {
         if !is_session() {
             return Outcome::NotApplicable;
         }
-        list_windows_result()
+        query_windows(operation_deadline(QUERY_CAP))
             .context("Umbriel window enumeration unavailable")
-            .map(|windows| {
+            .map(|(windows, outputs)| {
                 let windows = windows
                     .into_iter()
                     .map(|w| {
@@ -435,7 +438,13 @@ impl WaylandCompositor for Adapter {
                         window_info(w.id, Some(w.pid), w.app_id, w.title, w.visible, bounds)
                     })
                     .collect();
-                (apply_pid_filter(windows, pid), None)
+                let frame = outputs
+                    .and_then(|value| {
+                        serde_json::from_value::<Vec<RawOutput>>(value)
+                            .context("invalid Umbriel outputs payload")
+                    })
+                    .and_then(|outputs| desktop_frame_from_outputs(&outputs));
+                Listing::with_frame(apply_pid_filter(windows, pid), frame)
             })
             .into()
     }
@@ -616,7 +625,7 @@ mod tests {
             }
         ]);
 
-        let parsed = parse_windows_with_outputs(windows, Some(outputs)).expect("parse");
+        let parsed = parse_windows_with_outputs(windows, Some(&outputs)).expect("parse");
         assert_eq!(parsed.len(), 4);
         assert!(parsed[0].focused && parsed[0].visible);
         // Scrolled past HDMI-A-1 right edge (2563 >= 2560): NOT visible even though raw visible=true
@@ -750,7 +759,7 @@ mod tests {
             "id": "c40ed41387f0e7ced340116ce3340689", "pid": 101, "output": "eDP-1",
             "x": 22, "y": 6, "w": 820, "h": 712, "visible": true
         }]);
-        let parsed = parse_windows_with_outputs(windows, Some(outputs)).expect("parse");
+        let parsed = parse_windows_with_outputs(windows, Some(&outputs)).expect("parse");
         let Surface::Umbriel { scale, .. } = parsed[0].surface else {
             panic!("not an Umbriel window");
         };

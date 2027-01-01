@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.86](https://github.com/trycua/cua/compare/bench-v0.4.85...bench-v0.4.86) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** report runs cb prune could not delete ([#11862](https://github.com/trycua/cua/issues/11862)) ([7b3da43](https://github.com/trycua/cua/commit/7b3da43f52dc920bb560d431350ce942da710af2))
+
 ## [0.4.85](https://github.com/trycua/cua/compare/bench-v0.4.84...bench-v0.4.85) (2027-01-01)
 
 

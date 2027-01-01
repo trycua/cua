@@ -7,6 +7,7 @@
 import {
   CuaDriver as NativeCuaDriver,
   type CuaDriverLike,
+  type PermissionUi,
   type DriverOptions,
   SdkClientKind,
 } from "./native/cua_driver_sdk.js"
@@ -19,10 +20,17 @@ import { createDriver } from "./daemon.js"
  */
 export type CreateOptions = Partial<DriverOptions> & { embedded?: boolean }
 
-const CuaDriver = NativeCuaDriver as typeof NativeCuaDriver & {
-  create(options?: CreateOptions): CuaDriverLike
-  connect(socketPath?: string): CuaDriverLike
+// Constructors return native clients with live permission controls. Keep
+// the released structural interface usable by existing client adapters.
+type NativeConstructors = {
+  [K in keyof typeof NativeCuaDriver]: (typeof NativeCuaDriver)[K] extends
+    (...args: infer A) => CuaDriverLike ? (...args: A) => NativeCuaDriver : (typeof NativeCuaDriver)[K]
 }
+const CuaDriver = NativeCuaDriver as {
+  create(options?: CreateOptions): NativeCuaDriver
+  connect(socketPath?: string): NativeCuaDriver
+} & NativeConstructors & typeof NativeCuaDriver
+export type PermissionUI = PermissionUi
 type CuaDriver = NativeCuaDriver
 
 // The same native library backs Python and TypeScript. The package root tags

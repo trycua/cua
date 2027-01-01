@@ -8,6 +8,16 @@ __version__ = "0.91.1"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
+    AskReply,
+    AskRequest,
+    DaemonState,
+    DaemonStatus,
+    Delivery,
+    PermissionOnboarding,
+    PermissionUi,
+    Policy,
+    PolicyDecision,
+    PolicyRule,
     CaptureFilter,
     ExcludedAppsPolicy,
     ConfiguredDriverOptions,
@@ -229,8 +239,20 @@ _NativeCuaDriver.create_configured_with_host_integrations = classmethod(
 )
 _NativeCuaDriver.create_private_worker = classmethod(_create_private_worker_python_sdk)
 CuaDriver = _NativeCuaDriver
+PermissionUI = PermissionUi
 
 __all__ = [
+    "AskReply",
+    "AskRequest",
+    "DaemonState",
+    "DaemonStatus",
+    "Delivery",
+    "PermissionOnboarding",
+    "PermissionUi",
+    "Policy",
+    "PolicyDecision",
+    "PolicyRule",
+    "PermissionUI",
     "ActiveContext",
     "ActiveContextInput",
     "BrowserEngineFamily",

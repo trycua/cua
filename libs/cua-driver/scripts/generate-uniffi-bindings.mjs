@@ -136,8 +136,103 @@ function normalizePythonBufferWrites(source) {
 `)
 }
 
+// UniFFI adds every new concrete method to both structural interfaces.
+// Existing adapters implement those interfaces. Keep optional permission
+// controls on the generated native clients without requiring new methods
+// on released Python protocols and TypeScript Like implementations.
+function preserveDriverProtocol(source, language) {
+  const python = language === "python"
+  const start = source.indexOf(python
+    ? "class CuaDriverProtocol(typing.Protocol):"
+    : "export interface CuaDriverLike {")
+  if (start < 0) throw new Error("missing generated driver protocol")
+  const end = source.indexOf(python
+    ? "class CuaDriver(CuaDriverProtocol):"
+    : "export class CuaDriver extends", start)
+  if (end < 0) throw new Error("missing generated driver class")
+  const controls = python
+    ? /^    async def (?:daemon_status|set_policy|show_onboarding_if_needed)\([\s\S]*?^        raise NotImplementedError\n/gm
+    : /^\/\*\*\n(?: \*[^\n]*\n)*? \*\/\n    (?:daemonStatus|setPolicy|showOnboardingIfNeeded)\([^\n]*\n/gm
+  const protocol = source.slice(start, end)
+  if (protocol.match(controls)?.length !== 3) {
+    throw new Error("unexpected generated permission method declarations")
+  }
+  return source.slice(0, start) + protocol.replace(controls, "") + source.slice(end)
+}
+
+// A prompt may arrive on the native executor. Bind each UI to the host's
+// event loop when it makes an async call, including for drivers constructed
+// before asyncio.run. Never switch the process-wide UniFFI event loop.
+function normalizePythonPermissionUi(source) {
+  if (!source.includes("class PermissionUi():")) return source
+  let output = source
+  for (const name of ["create_with_permission_ui", "connect_with_permission_ui"]) {
+    const start = output.indexOf("    def " + name + "(cls,")
+    const end = output.indexOf("\n    @classmethod", start)
+    if (start < 0 || end < 0) throw new Error("missing permission UI constructor")
+    const method = replaceExact(output.slice(start, end),
+      "        return cls._uniffi_make_instance(_uniffi_ffi_result)",
+      `        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver._uniffi_permission_ui = ui
+        return driver`)
+    output = output.slice(0, start) + method + output.slice(end)
+  }
+  const clone = "        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_cuadriver, self._handle)"
+  output = replaceExact(output, clone,
+    `        ui = getattr(self, "_uniffi_permission_ui", None)
+        if ui is not None:
+            try:
+                ui._uniffi_permission_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass  # Synchronous metadata accessor.
+` + clone)
+  const lower = "            return _UniffiFfiConverterTypePermissionOnboarding._handle_map.insert(value)"
+  output = replaceExact(output, lower,
+    "            value._uniffi_permission_loop = asyncio.get_running_loop()\n" + lower)
+  const marker = "def _uniffi_trait_interface_call_async(make_call,"
+  output = replaceExact(output, marker, `def _uniffi_permission_call_async(owner, make_call, dropped, success, fallback):
+    async def run():
+        try:
+            answer = await make_call()
+            if fallback is not None:
+                _UniffiFfiConverterTypeAskReply.check_lower(answer)
+        except (Exception, asyncio.CancelledError):
+            answer = fallback
+        success(answer)
+
+    loop = getattr(owner, "_uniffi_permission_loop", None)
+    coroutine = run()
+    try:
+        if loop is None or not loop.is_running():
+            raise RuntimeError("closed permission UI loop")
+        task = asyncio.run_coroutine_threadsafe(coroutine, loop)
+    except RuntimeError:
+        coroutine.close()
+        loop = task = None
+    handle = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert((loop, task))
+    dropped[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
+    if task is None:
+        success(fallback)
+
+` + marker)
+  for (const [name, fallback] of [["PermissionUi", "AskReply.DENY()"], ["PermissionOnboarding", "None"]]) {
+    const start = output.indexOf("class _UniffiTraitImpl" + name + "Impl:")
+    const end = output.indexOf("\n    @_UNIFFI_CALLBACK_INTERFACE_FREE_", start)
+    if (start < 0 || end < 0) throw new Error("missing permission callback table")
+    const callback = replaceExact(output.slice(start, end),
+      "        _uniffi_trait_interface_call_async(make_call, uniffi_out_dropped_callback, handle_success, handle_error)",
+      "        _uniffi_permission_call_async(uniffi_obj, make_call, uniffi_out_dropped_callback, handle_success, " + fallback + ")")
+    output = output.slice(0, start) + callback + output.slice(end)
+  }
+  return output
+}
+
+
 function normalizePython(source) {
-  const output = normalizePythonBufferWrites(normalizeWhitespace(source))
+  let output = normalizePythonBufferWrites(normalizeWhitespace(source))
+  if (output.includes("class CuaDriverProtocol(")) {
+    output = normalizePythonPermissionUi(preserveDriverProtocol(output, "python"))
+  }
   const unsafe = "eventloop.call_soon(_uniffi_cancel_task, task)"
   const safe = "eventloop.call_soon_threadsafe(_uniffi_cancel_task, task)"
   if (!output.includes("def _uniffi_future_dropped_callback(handle):")) return output
@@ -255,6 +350,23 @@ function normalizeTypeScript(name, source) {
     output = output.replace(needle, 'import lib from "./node-runtime.js";')
   }
   if (name === "cua_driver_sdk.ts") {
+    output = preserveDriverProtocol(output, "typescript")
+    // UBRN 0.31 writes optional foreign traits through lowerHandle(), which
+    // only accepts Rust objects. Its public lower() also registers JS hosts.
+    const marker = "const FfiConverterTypePermissionOnboarding = "
+    output = replaceExact(output, marker, `class PermissionCallback<T> extends FfiConverterObjectWithCallbacks<T> {
+    override write(value: T, into: RustBuffer): void {
+        FfiConverterUInt64.write(this.lower(value, nativeModule().rustbuffer_alloc), into);
+    }
+}
+
+` + marker)
+    for (const name of ["PermissionUI", "PermissionOnboarding"]) {
+      const assignment = "const FfiConverterType" + name + " = new "
+      output = replaceExact(output, assignment + "FfiConverterObjectWithCallbacks(",
+        assignment + "PermissionCallback(")
+    }
+
     // UBRN also emits an Interface synonym for each Like type. Publish only
     // the Like types used by the SDK and its generated implementations.
     output = output.replace(

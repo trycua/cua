@@ -72,3 +72,42 @@ test(
     )
   },
 )
+
+test(
+  "optional permission callbacks support live revocation through the native SDK",
+  { skip: !existsSync(library), timeout: 15_000 },
+  async () => {
+    const { CuaDriver, AskReply, PolicyDecision } = await import("@trycua/cua-driver")
+    const asked = []
+    const onboarded = []
+    const ui = {
+      async showPrompt(request) {
+        asked.push(request.tool)
+        return AskReply.AllowOnce.new()
+      },
+      async showOnboarding(status) {
+        onboarded.push(status.pid)
+      },
+    }
+    const driver = CuaDriver.createWithPermissionUi(ui)
+    try {
+      const status = await driver.daemonStatus()
+      assert.equal(status.pid, process.pid)
+      assert.deepEqual(onboarded, [])
+      await driver.showOnboardingIfNeeded(ui)
+      assert.deepEqual(onboarded, status.permissionsPending ? [process.pid] : [])
+      await driver.setPolicy({ rules: [{ tool: "get_config", decision: PolicyDecision.Ask }] })
+      for (let i = 0; i < 2; ++i) {
+        const result = await driver.callTool("get_config", "{}")
+        assert.equal(result.isError, false, result.text)
+      }
+      assert.deepEqual(asked, ["get_config", "get_config"])
+      await driver.setPolicy({ rules: [] })
+      const denied = await driver.callTool("get_config", "{}")
+      assert.equal(denied.errorCode, "permission_denied")
+    } finally {
+      await driver.shutdown()
+      driver.uniffiDestroy()
+    }
+  },
+)

@@ -40,6 +40,9 @@ test("the constructor calls that the SDK recommends typecheck", () => {
     "CuaDriver.create({ claudeCodeCompatibility: true })",
     "CuaDriver.create(DriverOptions.new({ claudeCodeCompatibility: true }))",
     "CuaDriver.connect()",
+    "CuaDriver.connect().daemonStatus()",
+    "CuaDriver.create().setPolicy({ rules: [] })",
+    "CuaDriver.connectWithPermissionUi(undefined, undefined).setPolicy({ rules: [] })",
     "CuaDriver.connect(undefined)",
     'CuaDriver.connect("/tmp/cua-driver.sock")',
   ]

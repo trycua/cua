@@ -496,6 +496,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_connect_with_client_kind() != 43287:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_connect_with_permission_ui() != 33052:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create() != 15191:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured() != 58596:
@@ -522,6 +524,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps() != 48973:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_permission_ui() != 51002:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file() != 28370:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context() != 56372:
@@ -535,6 +539,8 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_read() != 58238:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write() != 8399:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_daemon_status() != 56618:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps() != 25490:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -588,9 +594,13 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor() != 21868:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_policy() != 48396:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame() != 6509:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown() != 36331:
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_show_onboarding_if_needed() != 29394:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown() != 60485:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_socket_path() != 48126:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -705,6 +715,10 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_open() != 13274:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session() != 15027:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_permissiononboarding_show_onboarding() != 3963:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_permissionui_show_prompt() != 29054:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
 
 # A ctypes library to expose the extern-C FFI definitions.
@@ -1049,6 +1063,26 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_free_mcpdriverchannel.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_free_mcpdriverchannel.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_permissiononboarding.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_permissiononboarding.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_permissiononboarding.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_permissiononboarding.restype = None
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_permissionui.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_clone_permissionui.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_permissionui.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_free_permissionui.restype = None
 _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_ACTIVITY_OBSERVER_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,ctypes.c_void_p,
     ctypes.POINTER(_UniffiRustCallStatus),
 )
@@ -1143,6 +1177,38 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_foreigndriverenvelopech
     ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_foreigndriverenvelopechannel.restype = None
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETEVOID,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+)
+_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING = ctypes.CFUNCTYPE(ctypes.c_uint64,ctypes.c_uint64,
+)
+_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING = ctypes.CFUNCTYPE(None,ctypes.c_uint64,
+)
+class _UniffiVTableCallbackInterfaceCuaDriverSdkPermissionOnboarding(ctypes.Structure):
+    _fields_ = [
+        ("uniffi_free", _UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING),
+        ("uniffi_clone", _UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING),
+        ("show_onboarding", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING_METHOD0),
+    ]
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_permissiononboarding.argtypes = (
+    ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkPermissionOnboarding),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_permissiononboarding.restype = None
+_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PERMISSION_UI_METHOD0 = ctypes.CFUNCTYPE(None,ctypes.c_uint64,_UniffiRustBuffer,_UNIFFI_FOREIGN_FUTURE_COMPLETERUST_BUFFER,ctypes.c_uint64,ctypes.POINTER(_UniffiForeignFutureDroppedCallbackStruct),
+)
+_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PERMISSION_UI = ctypes.CFUNCTYPE(ctypes.c_uint64,ctypes.c_uint64,
+)
+_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PERMISSION_UI = ctypes.CFUNCTYPE(None,ctypes.c_uint64,
+)
+class _UniffiVTableCallbackInterfaceCuaDriverSdkPermissionUi(ctypes.Structure):
+    _fields_ = [
+        ("uniffi_free", _UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PERMISSION_UI),
+        ("uniffi_clone", _UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PERMISSION_UI),
+        ("show_prompt", _UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PERMISSION_UI_METHOD0),
+    ]
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_permissionui.argtypes = (
+    ctypes.POINTER(_UniffiVTableCallbackInterfaceCuaDriverSdkPermissionUi),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_permissionui.restype = None
 _UniffiLib.uniffi_cua_driver_sdk_fn_func_connect_remote_channel.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1188,6 +1254,12 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_connect_with_client_ki
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_connect_with_client_kind.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_connect_with_permission_ui.argtypes = (
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_connect_with_permission_ui.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1267,6 +1339,11 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_excluded_a
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_excluded_apps.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_permission_ui.argtypes = (
+    _UniffiRustBuffer,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_permission_ui.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_policy_file.argtypes = (
     _UniffiRustBuffer,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1303,6 +1380,10 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_write.argtypes = 
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_write.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_daemon_status.argtypes = (
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_daemon_status.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_default_apps.argtypes = (
     ctypes.c_uint64,
 )
@@ -1432,11 +1513,21 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor.argtypes =
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_policy.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_policy.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_window_frame.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_window_frame.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_show_onboarding_if_needed.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_show_onboarding_if_needed.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_shutdown.argtypes = (
     ctypes.c_uint64,
 )
@@ -1726,6 +1817,16 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_public_session.argty
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_mcpdriverchannel_public_session.restype = _UniffiRustBuffer
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_permissiononboarding_show_onboarding.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_permissiononboarding_show_onboarding.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_permissionui_show_prompt.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_permissionui_show_prompt.restype = ctypes.c_uint64
 _UniffiLib.ffi_cua_driver_sdk_uniffi_contract_version.argtypes = (
 )
 _UniffiLib.ffi_cua_driver_sdk_uniffi_contract_version.restype = ctypes.c_uint32
@@ -1756,6 +1857,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_connect.restype 
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_connect_with_client_kind.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_connect_with_client_kind.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_connect_with_permission_ui.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_connect_with_permission_ui.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create.restype = ctypes.c_uint16
@@ -1795,6 +1899,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_clie
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_permission_ui.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_permission_ui.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file.restype = ctypes.c_uint16
@@ -1816,6 +1923,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_read.restyp
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_daemon_status.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_daemon_status.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps.restype = ctypes.c_uint16
@@ -1894,9 +2004,15 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_select_browser_tab.re
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_policy.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_policy.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_show_onboarding_if_needed.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_show_onboarding_if_needed.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown.restype = ctypes.c_uint16
@@ -2071,6 +2187,12 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_open.restype =
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_permissiononboarding_show_onboarding.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_permissiononboarding_show_onboarding.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_permissionui_show_prompt.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_permissionui_show_prompt.restype = ctypes.c_uint16
 
 _uniffi_check_contract_api_version(_UniffiLib)
 # _uniffi_check_api_checksums(_UniffiLib)
@@ -2138,6 +2260,30 @@ async def _uniffi_rust_call_async(rust_future, ffi_poll, ffi_complete, ffi_free,
         )
     finally:
         ffi_free(rust_future)
+def _uniffi_permission_call_async(owner, make_call, dropped, success, fallback):
+    async def run():
+        try:
+            answer = await make_call()
+            if fallback is not None:
+                _UniffiFfiConverterTypeAskReply.check_lower(answer)
+        except (Exception, asyncio.CancelledError):
+            answer = fallback
+        success(answer)
+
+    loop = getattr(owner, "_uniffi_permission_loop", None)
+    coroutine = run()
+    try:
+        if loop is None or not loop.is_running():
+            raise RuntimeError("closed permission UI loop")
+        task = asyncio.run_coroutine_threadsafe(coroutine, loop)
+    except RuntimeError:
+        coroutine.close()
+        loop = task = None
+    handle = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert((loop, task))
+    dropped[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
+    if task is None:
+        success(fallback)
+
 def _uniffi_trait_interface_call_async(make_call, uniffi_out_dropped_callback, handle_success, handle_error):
     async def make_call_and_call_callback():
         # Note: it's important we call either `handle_success` or `handle_error` exactly once.  Each
@@ -2279,6 +2425,119 @@ class _UniffiFfiConverterString:
         with _UniffiRustBuffer.alloc_with_builder() as builder:
             builder.write(value.encode("utf-8"))
             return builder.finalize()
+
+
+
+
+
+
+class Delivery(enum.Enum):
+
+    BACKGROUND = 0
+
+    FOREGROUND = 1
+
+
+
+class _UniffiFfiConverterTypeDelivery(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return Delivery.BACKGROUND
+        if variant == 2:
+            return Delivery.FOREGROUND
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == Delivery.BACKGROUND:
+            return
+        if value == Delivery.FOREGROUND:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == Delivery.BACKGROUND:
+            buf.write_i32(1)
+        if value == Delivery.FOREGROUND:
+            buf.write_i32(2)
+
+
+
+class _UniffiFfiConverterOptionalTypeDelivery(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeDelivery.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeDelivery.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeDelivery.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class AskRequest:
+    def __init__(self, *, tool:str, summary:str, target:str, delivery:typing.Optional[Delivery]):
+        self.tool = tool
+        self.summary = summary
+        self.target = target
+        self.delivery = delivery
+
+
+
+
+    def __str__(self):
+        return "AskRequest(tool={}, summary={}, target={}, delivery={})".format(self.tool, self.summary, self.target, self.delivery)
+    def __eq__(self, other):
+        if self.tool != other.tool:
+            return False
+        if self.summary != other.summary:
+            return False
+        if self.target != other.target:
+            return False
+        if self.delivery != other.delivery:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeAskRequest(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return AskRequest(
+            tool=_UniffiFfiConverterString.read(buf),
+            summary=_UniffiFfiConverterString.read(buf),
+            target=_UniffiFfiConverterString.read(buf),
+            delivery=_UniffiFfiConverterOptionalTypeDelivery.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.tool)
+        _UniffiFfiConverterString.check_lower(value.summary)
+        _UniffiFfiConverterString.check_lower(value.target)
+        _UniffiFfiConverterOptionalTypeDelivery.check_lower(value.delivery)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.tool, buf)
+        _UniffiFfiConverterString.write(value.summary, buf)
+        _UniffiFfiConverterString.write(value.target, buf)
+        _UniffiFfiConverterOptionalTypeDelivery.write(value.delivery, buf)
 
 class _UniffiFfiConverterSequenceString(_UniffiConverterRustBuffer):
     @classmethod
@@ -2651,6 +2910,112 @@ class _UniffiFfiConverterTypeConfiguredDriverOptions(_UniffiConverterRustBuffer)
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterTypeRuntimeAuthorizationOptions.write(value.authorization, buf)
+
+
+
+
+
+
+class DaemonState(enum.Enum):
+
+    NEEDS_TCC = 0
+
+    READY = 1
+
+
+
+class _UniffiFfiConverterTypeDaemonState(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DaemonState.NEEDS_TCC
+        if variant == 2:
+            return DaemonState.READY
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == DaemonState.NEEDS_TCC:
+            return
+        if value == DaemonState.READY:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == DaemonState.NEEDS_TCC:
+            buf.write_i32(1)
+        if value == DaemonState.READY:
+            buf.write_i32(2)
+
+
+
+@dataclass
+class DaemonStatus:
+    def __init__(self, *, state:DaemonState, accessibility:bool, screen_recording:bool, permissions_pending:bool, version:str, bundle_id:typing.Optional[str], pid:int):
+        self.state = state
+        self.accessibility = accessibility
+        self.screen_recording = screen_recording
+        self.permissions_pending = permissions_pending
+        self.version = version
+        self.bundle_id = bundle_id
+        self.pid = pid
+
+
+
+
+    def __str__(self):
+        return "DaemonStatus(state={}, accessibility={}, screen_recording={}, permissions_pending={}, version={}, bundle_id={}, pid={})".format(self.state, self.accessibility, self.screen_recording, self.permissions_pending, self.version, self.bundle_id, self.pid)
+    def __eq__(self, other):
+        if self.state != other.state:
+            return False
+        if self.accessibility != other.accessibility:
+            return False
+        if self.screen_recording != other.screen_recording:
+            return False
+        if self.permissions_pending != other.permissions_pending:
+            return False
+        if self.version != other.version:
+            return False
+        if self.bundle_id != other.bundle_id:
+            return False
+        if self.pid != other.pid:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDaemonStatus(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DaemonStatus(
+            state=_UniffiFfiConverterTypeDaemonState.read(buf),
+            accessibility=_UniffiFfiConverterBoolean.read(buf),
+            screen_recording=_UniffiFfiConverterBoolean.read(buf),
+            permissions_pending=_UniffiFfiConverterBoolean.read(buf),
+            version=_UniffiFfiConverterString.read(buf),
+            bundle_id=_UniffiFfiConverterOptionalString.read(buf),
+            pid=_UniffiFfiConverterUInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeDaemonState.check_lower(value.state)
+        _UniffiFfiConverterBoolean.check_lower(value.accessibility)
+        _UniffiFfiConverterBoolean.check_lower(value.screen_recording)
+        _UniffiFfiConverterBoolean.check_lower(value.permissions_pending)
+        _UniffiFfiConverterString.check_lower(value.version)
+        _UniffiFfiConverterOptionalString.check_lower(value.bundle_id)
+        _UniffiFfiConverterUInt32.check_lower(value.pid)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeDaemonState.write(value.state, buf)
+        _UniffiFfiConverterBoolean.write(value.accessibility, buf)
+        _UniffiFfiConverterBoolean.write(value.screen_recording, buf)
+        _UniffiFfiConverterBoolean.write(value.permissions_pending, buf)
+        _UniffiFfiConverterString.write(value.version, buf)
+        _UniffiFfiConverterOptionalString.write(value.bundle_id, buf)
+        _UniffiFfiConverterUInt32.write(value.pid, buf)
 
 
 
@@ -4708,6 +5073,277 @@ class _UniffiFfiConverterTypeMacOsPermissionStatus(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.accessibility, buf)
         _UniffiFfiConverterBoolean.write(value.screen_recording, buf)
 
+
+
+
+
+
+class PolicyDecision(enum.Enum):
+
+    ALLOW = 0
+
+    ASK = 1
+
+    DENY = 2
+
+
+
+class _UniffiFfiConverterTypePolicyDecision(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return PolicyDecision.ALLOW
+        if variant == 2:
+            return PolicyDecision.ASK
+        if variant == 3:
+            return PolicyDecision.DENY
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == PolicyDecision.ALLOW:
+            return
+        if value == PolicyDecision.ASK:
+            return
+        if value == PolicyDecision.DENY:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == PolicyDecision.ALLOW:
+            buf.write_i32(1)
+        if value == PolicyDecision.ASK:
+            buf.write_i32(2)
+        if value == PolicyDecision.DENY:
+            buf.write_i32(3)
+
+
+
+class _UniffiFfiConverterOptionalUInt32(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterUInt32.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterUInt32.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterUInt32.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class PolicyRule:
+    """
+    The first matching rule wins. All specified predicates must match.
+    A wildcard tool is spelled '*'. Omit a predicate to leave it unbounded.
+"""
+    def __init__(self, *, tool:str, decision:PolicyDecision, delivery:typing.Optional[Delivery] = _DEFAULT, app:typing.Optional[str] = _DEFAULT, bundle_id:typing.Optional[str] = _DEFAULT, pid:typing.Optional[int] = _DEFAULT, window_id:typing.Optional[int] = _DEFAULT, browser:typing.Optional[str] = _DEFAULT, tab_id:typing.Optional[str] = _DEFAULT, origin:typing.Optional[str] = _DEFAULT, constraints_json:typing.Optional[str] = _DEFAULT):
+        self.tool = tool
+        self.decision = decision
+        if delivery is _DEFAULT:
+            self.delivery = None
+        else:
+            self.delivery = delivery
+        if app is _DEFAULT:
+            self.app = None
+        else:
+            self.app = app
+        if bundle_id is _DEFAULT:
+            self.bundle_id = None
+        else:
+            self.bundle_id = bundle_id
+        if pid is _DEFAULT:
+            self.pid = None
+        else:
+            self.pid = pid
+        if window_id is _DEFAULT:
+            self.window_id = None
+        else:
+            self.window_id = window_id
+        if browser is _DEFAULT:
+            self.browser = None
+        else:
+            self.browser = browser
+        if tab_id is _DEFAULT:
+            self.tab_id = None
+        else:
+            self.tab_id = tab_id
+        if origin is _DEFAULT:
+            self.origin = None
+        else:
+            self.origin = origin
+        if constraints_json is _DEFAULT:
+            self.constraints_json = None
+        else:
+            self.constraints_json = constraints_json
+
+
+
+
+    def __str__(self):
+        return "PolicyRule(tool={}, decision={}, delivery={}, app={}, bundle_id={}, pid={}, window_id={}, browser={}, tab_id={}, origin={}, constraints_json={})".format(self.tool, self.decision, self.delivery, self.app, self.bundle_id, self.pid, self.window_id, self.browser, self.tab_id, self.origin, self.constraints_json)
+    def __eq__(self, other):
+        if self.tool != other.tool:
+            return False
+        if self.decision != other.decision:
+            return False
+        if self.delivery != other.delivery:
+            return False
+        if self.app != other.app:
+            return False
+        if self.bundle_id != other.bundle_id:
+            return False
+        if self.pid != other.pid:
+            return False
+        if self.window_id != other.window_id:
+            return False
+        if self.browser != other.browser:
+            return False
+        if self.tab_id != other.tab_id:
+            return False
+        if self.origin != other.origin:
+            return False
+        if self.constraints_json != other.constraints_json:
+            return False
+        return True
+
+class _UniffiFfiConverterTypePolicyRule(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return PolicyRule(
+            tool=_UniffiFfiConverterString.read(buf),
+            decision=_UniffiFfiConverterTypePolicyDecision.read(buf),
+            delivery=_UniffiFfiConverterOptionalTypeDelivery.read(buf),
+            app=_UniffiFfiConverterOptionalString.read(buf),
+            bundle_id=_UniffiFfiConverterOptionalString.read(buf),
+            pid=_UniffiFfiConverterOptionalUInt32.read(buf),
+            window_id=_UniffiFfiConverterOptionalUInt64.read(buf),
+            browser=_UniffiFfiConverterOptionalString.read(buf),
+            tab_id=_UniffiFfiConverterOptionalString.read(buf),
+            origin=_UniffiFfiConverterOptionalString.read(buf),
+            constraints_json=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.tool)
+        _UniffiFfiConverterTypePolicyDecision.check_lower(value.decision)
+        _UniffiFfiConverterOptionalTypeDelivery.check_lower(value.delivery)
+        _UniffiFfiConverterOptionalString.check_lower(value.app)
+        _UniffiFfiConverterOptionalString.check_lower(value.bundle_id)
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.pid)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.window_id)
+        _UniffiFfiConverterOptionalString.check_lower(value.browser)
+        _UniffiFfiConverterOptionalString.check_lower(value.tab_id)
+        _UniffiFfiConverterOptionalString.check_lower(value.origin)
+        _UniffiFfiConverterOptionalString.check_lower(value.constraints_json)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.tool, buf)
+        _UniffiFfiConverterTypePolicyDecision.write(value.decision, buf)
+        _UniffiFfiConverterOptionalTypeDelivery.write(value.delivery, buf)
+        _UniffiFfiConverterOptionalString.write(value.app, buf)
+        _UniffiFfiConverterOptionalString.write(value.bundle_id, buf)
+        _UniffiFfiConverterOptionalUInt32.write(value.pid, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.window_id, buf)
+        _UniffiFfiConverterOptionalString.write(value.browser, buf)
+        _UniffiFfiConverterOptionalString.write(value.tab_id, buf)
+        _UniffiFfiConverterOptionalString.write(value.origin, buf)
+        _UniffiFfiConverterOptionalString.write(value.constraints_json, buf)
+
+class _UniffiFfiConverterSequenceTypePolicyRule(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypePolicyRule.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypePolicyRule.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypePolicyRule.read(buf) for i in range(count)
+        ]
+
+@dataclass
+class Policy:
+    """
+    A replaceable restriction on this client only. No rules means deny all.
+"""
+    def __init__(self, *, rules:typing.List[PolicyRule] = _DEFAULT, ttl_ms:typing.Optional[int] = _DEFAULT, idle_timeout_ms:typing.Optional[int] = _DEFAULT):
+        if rules is _DEFAULT:
+            self.rules = []
+        else:
+            self.rules = rules
+        if ttl_ms is _DEFAULT:
+            self.ttl_ms = None
+        else:
+            self.ttl_ms = ttl_ms
+        if idle_timeout_ms is _DEFAULT:
+            self.idle_timeout_ms = None
+        else:
+            self.idle_timeout_ms = idle_timeout_ms
+
+
+
+
+    def __str__(self):
+        return "Policy(rules={}, ttl_ms={}, idle_timeout_ms={})".format(self.rules, self.ttl_ms, self.idle_timeout_ms)
+    def __eq__(self, other):
+        if self.rules != other.rules:
+            return False
+        if self.ttl_ms != other.ttl_ms:
+            return False
+        if self.idle_timeout_ms != other.idle_timeout_ms:
+            return False
+        return True
+
+class _UniffiFfiConverterTypePolicy(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return Policy(
+            rules=_UniffiFfiConverterSequenceTypePolicyRule.read(buf),
+            ttl_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
+            idle_timeout_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterSequenceTypePolicyRule.check_lower(value.rules)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.ttl_ms)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.idle_timeout_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterSequenceTypePolicyRule.write(value.rules, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.ttl_ms, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.idle_timeout_ms, buf)
+
 @dataclass
 class PrivateWorkerOptions:
     """
@@ -4950,6 +5586,145 @@ class _UniffiFfiConverterTypeActionCompletion(_UniffiConverterRustBuffer):
         if value == ActionCompletion.COMPLETED:
             buf.write_i32(2)
         if value == ActionCompletion.UNKNOWN:
+            buf.write_i32(3)
+
+
+
+
+
+
+
+
+class AskReply:
+    def __init__(self):
+        raise RuntimeError("AskReply cannot be instantiated directly")
+
+    # Each enum variant is a nested class of the enum itself.
+    @dataclass
+    class ALLOW_ONCE:
+
+        def __init__(self, ):
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "AskReply.ALLOW_ONCE()".format()
+        def __eq__(self, other):
+            if not isinstance(other, AskReply):
+                return NotImplemented
+            if not other.is_ALLOW_ONCE():
+                return False
+            return True
+
+    @dataclass
+    class ALLOW_FOR:
+
+        def __init__(self, ttl_ms:int):
+            self.ttl_ms = ttl_ms
+
+
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "AskReply.ALLOW_FOR(ttl_ms={})".format(self.ttl_ms)
+        def __eq__(self, other):
+            if not isinstance(other, AskReply):
+                return NotImplemented
+            if not other.is_ALLOW_FOR():
+                return False
+            if self.ttl_ms != other.ttl_ms:
+                return False
+            return True
+
+    @dataclass
+    class DENY:
+
+        def __init__(self, ):
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "AskReply.DENY()".format()
+        def __eq__(self, other):
+            if not isinstance(other, AskReply):
+                return NotImplemented
+            if not other.is_DENY():
+                return False
+            return True
+
+
+
+    # For each variant, we have `is_NAME` and `is_name` methods for easily checking
+    # whether an instance is that variant.
+    def is_ALLOW_ONCE(self) -> bool:
+        return isinstance(self, AskReply.ALLOW_ONCE)
+    def is_allow_once(self) -> bool:
+        return isinstance(self, AskReply.ALLOW_ONCE)
+    def is_ALLOW_FOR(self) -> bool:
+        return isinstance(self, AskReply.ALLOW_FOR)
+    def is_allow_for(self) -> bool:
+        return isinstance(self, AskReply.ALLOW_FOR)
+    def is_DENY(self) -> bool:
+        return isinstance(self, AskReply.DENY)
+    def is_deny(self) -> bool:
+        return isinstance(self, AskReply.DENY)
+
+
+# Now, a little trick - we make each nested variant class be a subclass of the main
+# enum class, so that method calls and instance checks etc will work intuitively.
+# We might be able to do this a little more neatly with a metaclass, but this'll do.
+AskReply.ALLOW_ONCE = type("AskReply.ALLOW_ONCE", (AskReply.ALLOW_ONCE, AskReply,), {})  # type: ignore
+AskReply.ALLOW_FOR = type("AskReply.ALLOW_FOR", (AskReply.ALLOW_FOR, AskReply,), {})  # type: ignore
+AskReply.DENY = type("AskReply.DENY", (AskReply.DENY, AskReply,), {})  # type: ignore
+
+
+
+
+class _UniffiFfiConverterTypeAskReply(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return AskReply.ALLOW_ONCE(
+            )
+        if variant == 2:
+            return AskReply.ALLOW_FOR(
+                _UniffiFfiConverterUInt64.read(buf),
+            )
+        if variant == 3:
+            return AskReply.DENY(
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value.is_ALLOW_ONCE():
+            return
+        if value.is_ALLOW_FOR():
+            _UniffiFfiConverterUInt64.check_lower(value.ttl_ms)
+            return
+        if value.is_DENY():
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value.is_ALLOW_ONCE():
+            buf.write_i32(1)
+        if value.is_ALLOW_FOR():
+            buf.write_i32(2)
+            _UniffiFfiConverterUInt64.write(value.ttl_ms, buf)
+        if value.is_DENY():
             buf.write_i32(3)
 
 
@@ -5740,6 +6515,181 @@ class _UniffiFfiConverterTypeSdkClientKind(_UniffiConverterRustBuffer):
 
 
 
+class PermissionOnboarding():
+    """
+    Optional companion to PermissionUI. Keeping this a separate callback
+    lets foreign hosts implement prompts without implementing onboarding.
+"""
+
+    async def show_onboarding(self, status: DaemonStatus) -> None:
+        raise NotImplementedError
+
+class PermissionOnboardingImpl(PermissionOnboarding):
+    """
+    Optional companion to PermissionUI. Keeping this a separate callback
+    lets foreign hosts implement prompts without implementing onboarding.
+"""
+
+    _handle: ctypes.c_uint64
+
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        handle = getattr(self, "_handle", None)
+        if handle is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_permissiononboarding, handle)
+
+    def _uniffi_clone_handle(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_permissiononboarding, self._handle)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _uniffi_make_instance(cls, handle):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required handle.
+        inst = cls.__new__(cls)
+        inst._handle = handle
+        return inst
+    async def show_onboarding(self, status: DaemonStatus) -> None:
+
+        _UniffiFfiConverterTypeDaemonStatus.check_lower(status)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeDaemonStatus.lower(status),
+        )
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = None
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_permissiononboarding_show_onboarding(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+
+
+
+
+# Put all the bits inside a class to keep the top-level namespace clean
+class _UniffiTraitImplPermissionOnboardingImpl:
+    # For each method, generate a callback function to pass to Rust
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING_METHOD0
+    def show_onboarding(
+            uniffi_handle,
+            status,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypePermissionOnboarding._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeDaemonStatus.lift(status), )
+            uniffi_method = uniffi_obj.show_onboarding
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultVoid(
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultVoid(
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_permission_call_async(uniffi_obj, make_call, uniffi_out_dropped_callback, handle_success, None)
+
+    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING
+    def _uniffi_free(uniffi_handle):
+        _UniffiFfiConverterTypePermissionOnboarding._handle_map.remove(uniffi_handle)
+
+    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PERMISSION_ONBOARDING
+    def _uniffi_clone(uniffi_handle):
+        return _UniffiFfiConverterTypePermissionOnboarding._handle_map.clone(uniffi_handle)
+
+    # Generate the FFI VTable.  This has a field for each callback interface method.
+    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkPermissionOnboarding(
+        _uniffi_free,
+        _uniffi_clone,
+        show_onboarding,
+    )
+    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
+    # or else bad things will happen when Rust tries to access it.
+    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_permissiononboarding(ctypes.byref(_uniffi_vtable))
+
+class _UniffiFfiConverterTypePermissionOnboarding:
+    _handle_map = _UniffiHandleMap()
+
+    @staticmethod
+    def lift(value: int):
+        if (value & 1) == 0:
+            # Rust-generated handle, construct a new class that uses the handle to implement the
+            # interface
+            return PermissionOnboardingImpl._uniffi_make_instance(value)
+        else:
+            # Python-generated handle, get the object from the handle map
+            return _UniffiFfiConverterTypePermissionOnboarding._handle_map.remove(value)
+
+    @staticmethod
+    def check_lower(value: PermissionOnboarding):
+        if not isinstance(value, PermissionOnboarding):
+            raise TypeError("Expected PermissionOnboarding subclass, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: PermissionOnboarding):
+         if isinstance(value, PermissionOnboardingImpl):
+            # Rust-implementated object.  Clone the handle and return it
+            return value._uniffi_clone_handle()
+         else:
+            # Python-implementated object, generate a new vtable handle and return that.
+            value._uniffi_permission_loop = asyncio.get_running_loop()
+            return _UniffiFfiConverterTypePermissionOnboarding._handle_map.insert(value)
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw handle value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: PermissionOnboarding, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+
+class _UniffiFfiConverterOptionalTypePermissionOnboarding(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypePermissionOnboarding.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypePermissionOnboarding.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypePermissionOnboarding.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+
 
 
 
@@ -5848,7 +6798,7 @@ class CuaDriverProtocol(typing.Protocol):
     async def shutdown(self, ) -> None:
         """
         Stop accepting new embedded operations. Repeated calls are harmless;
-        daemon compatibility clients do not own the daemon and therefore no-op.
+        a policy client closes only its socket, leaving the shared daemon running.
 """
         raise NotImplementedError
     def socket_path(self, ) -> str:
@@ -5912,6 +6862,30 @@ class CuaDriver(CuaDriverProtocol):
             *_uniffi_lowered_args,
         )
         return cls._uniffi_make_instance(_uniffi_ffi_result)
+    @classmethod
+    def connect_with_permission_ui(cls, socket_path: typing.Optional[str],ui: typing.Optional[PermissionUi]) -> CuaDriver:
+        """
+        Connect without changing the daemon's authorization. Only set_policy
+        opts into socket-bound policy and prompts.
+"""
+
+        _UniffiFfiConverterOptionalString.check_lower(socket_path)
+
+        _UniffiFfiConverterOptionalTypePermissionUI.check_lower(ui)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterOptionalString.lower(socket_path),
+            _UniffiFfiConverterOptionalTypePermissionUI.lower(ui),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_connect_with_permission_ui,
+            *_uniffi_lowered_args,
+        )
+        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver._uniffi_permission_ui = ui
+        return driver
     @classmethod
     def create(cls, options: typing.Optional[DriverOptions]) -> CuaDriver:
         """
@@ -6205,6 +7179,26 @@ class CuaDriver(CuaDriverProtocol):
         )
         return cls._uniffi_make_instance(_uniffi_ffi_result)
     @classmethod
+    def create_with_permission_ui(cls, ui: typing.Optional[PermissionUi]) -> CuaDriver:
+        """
+        A trusted embedding application's optional UI. None leaves Ask closed.
+"""
+
+        _UniffiFfiConverterOptionalTypePermissionUI.check_lower(ui)
+        _uniffi_lowered_args = (
+            _UniffiFfiConverterOptionalTypePermissionUI.lower(ui),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeCuaDriver.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_permission_ui,
+            *_uniffi_lowered_args,
+        )
+        driver = cls._uniffi_make_instance(_uniffi_ffi_result)
+        driver._uniffi_permission_ui = ui
+        return driver
+    @classmethod
     def create_with_policy_file(cls, path: str) -> CuaDriver:
         """
         Load the same restrictions document accepted by CUA_DRIVER_POLICY_FILE.
@@ -6233,6 +7227,12 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_cuadriver, handle)
 
     def _uniffi_clone_handle(self):
+        ui = getattr(self, "_uniffi_permission_ui", None)
+        if ui is not None:
+            try:
+                ui._uniffi_permission_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass  # Synchronous metadata accessor.
         return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_cuadriver, self._handle)
 
     # Used by alternative constructors or any methods which return this type.
@@ -6353,6 +7353,23 @@ class CuaDriver(CuaDriverProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_clipboard_write(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def daemon_status(self, ) -> DaemonStatus:
+        """
+        Query the OS grants of the process doing the work, without requesting any.
+"""
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeDaemonStatus.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_daemon_status(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -6801,6 +7818,27 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
+    async def set_policy(self, policy: Policy) -> None:
+        """
+        Replace this client's policy and revoke all its prior authorizations.
+        A malformed policy also revokes grants and leaves the client denied.
+"""
+
+        _UniffiFfiConverterTypePolicy.check_lower(policy)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypePolicy.lower(policy),
+        )
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_policy(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def set_window_frame(self, input: cua_driver._native_contract.SetWindowFrameInput) -> ToolResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeSetWindowFrameInput.check_lower(input)
@@ -6818,10 +7856,30 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
+    async def show_onboarding_if_needed(self, hook: typing.Optional[PermissionOnboarding]) -> None:
+        """
+        Let a host explicitly opt into onboarding. Status alone never prompts.
+"""
+
+        _UniffiFfiConverterOptionalTypePermissionOnboarding.check_lower(hook)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterOptionalTypePermissionOnboarding.lower(hook),
+        )
+        _uniffi_lift_return = lambda val: None
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_show_onboarding_if_needed(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_void,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_void,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def shutdown(self, ) -> None:
         """
         Stop accepting new embedded operations. Repeated calls are harmless;
-        daemon compatibility clients do not own the daemon and therefore no-op.
+        a policy client closes only its socket, leaving the shared daemon running.
 """
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),
@@ -8483,6 +9541,157 @@ class _UniffiFfiConverterTypeMcpDriverChannel:
     def write(cls, value: McpDriverChannel, buf: _UniffiRustBuffer):
         buf.write_u64(cls.lower(value))
 
+
+class PermissionUi():
+    """
+    Applications choose how to display local prompts. A socket UI cannot
+    answer for a machine floor or grant access to an existing browser profile.
+"""
+
+    async def show_prompt(self, request: AskRequest) -> AskReply:
+        raise NotImplementedError
+
+class PermissionUiImpl(PermissionUi):
+    """
+    Applications choose how to display local prompts. A socket UI cannot
+    answer for a machine floor or grant access to an existing browser profile.
+"""
+
+    _handle: ctypes.c_uint64
+
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        handle = getattr(self, "_handle", None)
+        if handle is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_permissionui, handle)
+
+    def _uniffi_clone_handle(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_permissionui, self._handle)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _uniffi_make_instance(cls, handle):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required handle.
+        inst = cls.__new__(cls)
+        inst._handle = handle
+        return inst
+    async def show_prompt(self, request: AskRequest) -> AskReply:
+
+        _UniffiFfiConverterTypeAskRequest.check_lower(request)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeAskRequest.lower(request),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeAskReply.lift
+        _uniffi_error_converter = None
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_permissionui_show_prompt(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+
+
+
+
+# Put all the bits inside a class to keep the top-level namespace clean
+class _UniffiTraitImplPermissionUiImpl:
+    # For each method, generate a callback function to pass to Rust
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_PERMISSION_UI_METHOD0
+    def show_prompt(
+            uniffi_handle,
+            request,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypePermissionUI._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeAskRequest.lift(request), )
+            uniffi_method = uniffi_obj.show_prompt
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiFfiConverterTypeAskReply.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiRustBuffer.default(),
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_permission_call_async(uniffi_obj, make_call, uniffi_out_dropped_callback, handle_success, AskReply.DENY())
+
+    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_PERMISSION_UI
+    def _uniffi_free(uniffi_handle):
+        _UniffiFfiConverterTypePermissionUI._handle_map.remove(uniffi_handle)
+
+    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_PERMISSION_UI
+    def _uniffi_clone(uniffi_handle):
+        return _UniffiFfiConverterTypePermissionUI._handle_map.clone(uniffi_handle)
+
+    # Generate the FFI VTable.  This has a field for each callback interface method.
+    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkPermissionUi(
+        _uniffi_free,
+        _uniffi_clone,
+        show_prompt,
+    )
+    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
+    # or else bad things will happen when Rust tries to access it.
+    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_permissionui(ctypes.byref(_uniffi_vtable))
+
+class _UniffiFfiConverterTypePermissionUI:
+    _handle_map = _UniffiHandleMap()
+
+    @staticmethod
+    def lift(value: int):
+        if (value & 1) == 0:
+            # Rust-generated handle, construct a new class that uses the handle to implement the
+            # interface
+            return PermissionUiImpl._uniffi_make_instance(value)
+        else:
+            # Python-generated handle, get the object from the handle map
+            return _UniffiFfiConverterTypePermissionUI._handle_map.remove(value)
+
+    @staticmethod
+    def check_lower(value: PermissionUi):
+        if not isinstance(value, PermissionUi):
+            raise TypeError("Expected PermissionUi subclass, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: PermissionUi):
+         if isinstance(value, PermissionUiImpl):
+            # Rust-implementated object.  Clone the handle and return it
+            return value._uniffi_clone_handle()
+         else:
+            # Python-implementated object, generate a new vtable handle and return that.
+            return _UniffiFfiConverterTypePermissionUI._handle_map.insert(value)
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw handle value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: PermissionUi, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+
 class _UniffiFfiConverterUInt8(_UniffiConverterPrimitiveInt):
     CLASS_NAME = "u8"
     VALUE_MIN = 0
@@ -8495,6 +9704,31 @@ class _UniffiFfiConverterUInt8(_UniffiConverterPrimitiveInt):
     @staticmethod
     def write(value, buf):
         buf.write_u8(value)
+
+class _UniffiFfiConverterOptionalTypePermissionUI(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypePermissionUI.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypePermissionUI.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypePermissionUI.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
 
 class _UniffiFfiConverterOptionalTypeDriverOptions(_UniffiConverterRustBuffer):
     @classmethod
@@ -8639,12 +9873,16 @@ def request_mac_os_permissions() -> MacOsPermissionStatus:
 
 __all__ = [
     "InternalError",
+    "Delivery",
     "SessionPermissionMode",
+    "DaemonState",
     "DriverActivityKind",
     "DriverAuthorizationAction",
     "EmbeddedPermissionMode",
     "ForeignDriverChannelError",
+    "PolicyDecision",
     "ActionCompletion",
+    "AskReply",
     "DriverAuthorizationHostError",
     "DriverError",
     "DriverExecutionMode",
@@ -8652,9 +9890,11 @@ __all__ = [
     "EmbeddedDriverError",
     "EmbeddedDriverHostState",
     "SdkClientKind",
+    "AskRequest",
     "CaptureFilter",
     "RuntimeAuthorizationOptions",
     "ConfiguredDriverOptions",
+    "DaemonStatus",
     "DriverActivityEvent",
     "DriverAuthorizationDecision",
     "DriverAuthorizationRequest",
@@ -8678,6 +9918,8 @@ __all__ = [
     "ForeignDriverBoundChannel",
     "ImageContent",
     "MacOsPermissionStatus",
+    "PolicyRule",
+    "Policy",
     "PrivateWorkerOptions",
     "ToolResult",
     "connect_remote_channel",
@@ -8689,6 +9931,8 @@ __all__ = [
     "request_mac_os_permissions",
     "ForeignDriverEnvelopeChannelImpl",
     "ForeignDriverEnvelopeChannel",
+    "PermissionOnboardingImpl",
+    "PermissionOnboarding",
     "CuaDriver",
     "CuaDriverProtocol",
     "CuaDriverSession",
@@ -8703,4 +9947,6 @@ __all__ = [
     "EmbeddedCuaDriverHostProtocol",
     "McpDriverChannel",
     "McpDriverChannelProtocol",
+    "PermissionUiImpl",
+    "PermissionUi",
 ]

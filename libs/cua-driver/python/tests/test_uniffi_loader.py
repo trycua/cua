@@ -378,6 +378,54 @@ except FileNotFoundError:
         self.assertEqual(captured[4]["name"], "select_browser_tab")
         self.assertEqual(captured[4]["args"], {"pid": 42, "window_id": 123, "tab_ref": "native-tab"})
 
+    def test_live_policy_prompts_run_on_the_callers_loop(self) -> None:
+        from cua_driver import (
+            AskReply, CuaDriver, PermissionUI, PermissionOnboarding, Policy,
+            PolicyDecision, PolicyRule,
+        )
+
+        prompts = []
+        onboarded = []
+
+        class Ui(PermissionUI, PermissionOnboarding):
+            async def show_prompt(self, request):
+                prompts.append((request.tool, asyncio.get_running_loop()))
+                if len(prompts) > 1:
+                    raise RuntimeError("dismissed")
+                return AskReply.ALLOW_FOR(ttl_ms=30000)
+
+            async def show_onboarding(self, status):
+                onboarded.append(status.pid)
+
+        ui = Ui()
+        # Synchronous construction before asyncio.run must also work.
+        driver = CuaDriver.create_with_permission_ui(ui)
+
+        async def scenario() -> None:
+            try:
+                status = await driver.daemon_status()
+                self.assertEqual(status.pid, os.getpid())
+                self.assertFalse(onboarded)
+                await driver.show_onboarding_if_needed(ui)
+                self.assertEqual(onboarded, [os.getpid()] if status.permissions_pending else [])
+                policy = Policy(rules=[PolicyRule(tool="get_config", decision=PolicyDecision.ASK)])
+                await driver.set_policy(policy)
+                for _ in range(2):
+                    result = await driver.call_tool("get_config", "{}")
+                    self.assertFalse(result.is_error, result.text)
+                self.assertEqual(prompts, [("get_config", asyncio.get_running_loop())])
+                await driver.set_policy(policy)
+                refused = await driver.call_tool("get_config", "{}")
+                self.assertEqual(refused.error_code, "authorization_required")
+                self.assertEqual(len(prompts), 2)
+                await driver.set_policy(Policy())
+                refused = await driver.call_tool("get_config", "{}")
+                self.assertEqual(refused.error_code, "permission_denied")
+            finally:
+                await driver.shutdown()
+
+        asyncio.run(asyncio.wait_for(scenario(), 10), debug=True)
+
     def test_embedded_exclusion_and_lock_surface(self) -> None:
         from cua_driver import (
             ActiveContext, CaptureFilter, CuaDriver, DefaultApps, ExcludedAppsPolicy,

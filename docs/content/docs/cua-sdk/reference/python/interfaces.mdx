@@ -130,14 +130,26 @@ scrolls right.
 #### Mouse.mouse_down
 
 ```python
-async def mouse_down(x: int, y: int, button: str = 'left') -> None
+async def mouse_down(
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+    button: str = 'left',
+) -> None
 ```
+
+Press a button at (x, y), or where the pointer is without a point.
 
 #### Mouse.mouse_up
 
 ```python
-async def mouse_up(x: int, y: int, button: str = 'left') -> None
+async def mouse_up(
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+    button: str = 'left',
+) -> None
 ```
+
+Release a button at (x, y), or where the pointer is without a point.
 
 #### Mouse.drag
 

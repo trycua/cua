@@ -4,7 +4,9 @@ shell on a profile of the test's own. Also what a failed fork leaves behind."""
 from __future__ import annotations
 
 import io
+import json
 import subprocess
+import sys
 import tarfile
 import types
 
@@ -24,8 +26,29 @@ def _archive(**files):
     return data.getvalue()
 
 
+async def _started_env(envs):
+    """The environment in which the backend starts a command given `envs`."""
+    started = []
+
+    async def spawn(command):
+        started.append(command.env)
+        return types.SimpleNamespace(pid=lambda: 1)
+
+    machine = CuaMachine(None, "b", types.SimpleNamespace(spawn=spawn))
+    await machine.spawn(
+        ["/bin/bash"], env=envs or {}, cwd=None, user=None, timeout_ms=None, stdin=False
+    )
+    return started[0]
+
+
 @pytest.fixture
-def build(tmp_path, monkeypatch):
+def sdk(monkeypatch):
+    stub = types.SimpleNamespace(SpacesdCommand=lambda **kw: types.SimpleNamespace(**kw))
+    monkeypatch.setitem(sys.modules, "cua", stub)
+
+
+@pytest.fixture
+def build(tmp_path, monkeypatch, sdk):
     """Builds steps and returns `probe(command)`: what a login shell started
     in its home then prints."""
     profile, home = tmp_path / "profile.sh", tmp_path / "home"
@@ -54,7 +77,7 @@ def build(tmp_path, monkeypatch):
         )
 
     async def run(command, *, envs=None, cwd=None, **_):
-        r = shell(command, envs, cwd)
+        r = shell(command, await _started_env(envs), cwd)
         assert r.returncode == 0, (command, r.stderr)
         return r
 
@@ -85,7 +108,7 @@ def build(tmp_path, monkeypatch):
             template_id="t", build_id="b", resources={}, files=files or {}
         )
         await _engine._vm_build(record, spec, lambda *_: None)
-        return lambda command: shell(command).stdout
+        return lambda command, envs=None: shell(command, envs).stdout
 
     return go
 
@@ -111,6 +134,56 @@ async def test_env_values_never_run_a_command(build, tmp_path):
     probe = await build(("ENV", "V", value))
     assert probe('printf %s "$V"') == value.replace("$HOME", str(tmp_path / "home"))
     assert not marker.exists()
+
+
+async def test_given_variables_win_over_the_env_of_the_template(build):
+    """As in E2B (and `docker run -e`): ENV is the default, `envs=` the choice."""
+    probe = await build(("ENV", "API_URL", "https://default", "MODE", "it's\ndev", "KEEP", "k"))
+    given = await _started_env({"API_URL": "https://mine", "MODE": ""})
+    show = 'printf "%s|%s|%s" "$API_URL" "$MODE" "$KEEP"'
+    assert probe(show) == "https://default|it's\ndev|k"
+    assert probe(show, given) == "https://mine||k"
+    # a name is given as a whole: `MODE` is not `MODE_X`
+    assert probe(show, await _started_env({"MODE_X": "1"})) == probe(show)
+
+
+async def test_given_variables_win_over_the_env_of_every_parent(build):
+    await build(("ENV", "A", "1", "B", "1"))
+    probe = await build(("ENV", "A", "2"), parent="parent")
+    assert probe('echo "$A $B"').strip() == "2 1"
+    assert probe('echo "$A $B"', await _started_env({"A": "a", "B": "b"})).strip() == "a b"
+
+
+async def test_the_path_of_a_template_stays(build):
+    """A login shell sets PATH itself, so a given one never reaches the command."""
+    probe = await build(("ENV", "PATH", "/opt/tool/bin:$PATH"))
+    path = probe('printf %s "$PATH"')
+    assert path.startswith("/opt/tool/bin:")
+    assert probe('printf %s "$PATH"', await _started_env({"PATH": "/usr/bin:/bin"})) == path
+
+
+async def test_a_child_of_a_template_built_before_keeps_its_own_env(build, tmp_path):
+    """The profile of an older parent exports its values whatever was given."""
+    (tmp_path / "profile.sh").write_text("export A='1'\n")
+    out = tmp_path / "run"
+    probe = await build(
+        ("ENV", "A", "2"), ("RUN", f'printf %s "$A" > {out}'), parent="older parent"
+    )
+    assert out.read_text() == "2"
+    assert probe('printf %s "$A"') == "2"
+
+
+async def test_the_marker_of_given_variables_is_not_listed_as_one(sdk):
+    env = {"A": "1", "not a name": "x", "PATH": "/bin"}
+
+    async def list_processes(_):
+        started = await _started_env(env)
+        return json.dumps([{"pid": 7, "config": {"command": "x", "env": started}}, {"pid": 8}])
+
+    machine = CuaMachine(None, "b", types.SimpleNamespace(list_processes=list_processes))
+    first, second = await machine.list_processes()
+    assert first["config"]["env"] == env
+    assert second == {"pid": 8}
 
 
 async def test_a_child_template_keeps_the_env_and_workdir_of_its_parent(build, tmp_path):

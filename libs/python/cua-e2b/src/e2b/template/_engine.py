@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
-from e2b._backend import get_backend, vm_size
+from e2b._backend import GIVEN_ENV, get_backend, vm_size
 from e2b.exceptions import BuildException, FileUploadException, TemplateException
 from e2b.template.logger import LogEntry
 from e2b.template.types import (
@@ -624,6 +624,15 @@ async def _evaluate_env(sb, value: str, envs: Dict[str, str]) -> str:
     return out.stdout
 
 
+def _env_rule(name: str, value: str, always: bool) -> str:
+    """The line of the profile that sets an ENV value, unless the command was
+    given another one (`always`: then too)."""
+    rule = f"export {name}={shlex.quote(value)}"
+    if not always:
+        rule = f'case " ${GIVEN_ENV} " in *" {name} "*) ;; *) {rule} ;; esac'
+    return rule + "\n"
+
+
 async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
     from e2b.sandbox_async.main import AsyncSandbox
 
@@ -654,8 +663,18 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
         envs: Dict[str, str] = {}
         cwd: Optional[str] = None
         user: Optional[str] = None
+        always = False
         if spec.get("fromTemplate") is None:  # else the ENV and WORKDIR of the parent stay
             await sb.commands.run(f"sudo rm -f {PROFILE}", timeout=60)
+        else:
+            # A parent built before GIVEN_ENV always exports its values, so those of
+            # this template have to follow them every time, until it is built again.
+            old = await sb.commands.run(
+                f"if grep -q '^export ' {PROFILE} 2>/dev/null && "
+                f"! grep -q {GIVEN_ENV} {PROFILE}; then echo old; fi",
+                timeout=60,
+            )
+            always = old.stdout.strip() == "old"
         for i, step in enumerate(steps, 1):
             kind = InstructionType(step["type"])
             args = step["args"]
@@ -667,7 +686,7 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         k: await _evaluate_env(sb, v, envs) for k, v in zip(args[0::2], args[1::2])
                     }
                     envs.update(pairs)
-                    lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in pairs.items())
+                    lines = "".join(_env_rule(k, v, always) for k, v in pairs.items())
                     await sb.commands.run(
                         f"printf %s {shlex.quote(lines)} | sudo tee -a {PROFILE} >/dev/null",
                         timeout=60,

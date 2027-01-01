@@ -11,9 +11,11 @@ from e2b import (
     InvalidArgumentException,
     NotFoundException,
     SandboxException,
+    TimeoutException,
 )
 from e2b._backend import set_backend
-from fake_backend import FakeBackend
+from e2b.sandbox_async.commands import command_input_handle
+from fake_backend import Attached, FakeBackend
 
 
 @pytest.fixture
@@ -61,6 +63,73 @@ async def test_stream_input_unknown_pid_surfaces_not_found(backend):
     await asyncio.sleep(0.05)
     with pytest.raises(NotFoundException):
         await inp.close()
+
+
+async def _stall(*_args):
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("kind", ["commands", "pty"])
+async def test_stream_input_timeout_covers_a_stalled_attach(backend, kind):
+    sb = await _sb()
+    backend.machines[sb.sandbox_id].attach = _stall
+    inp = getattr(sb, kind).stream_input(1, timeout=0.05)
+    await inp.send("a")
+    with pytest.raises(TimeoutException, match="deadline_exceeded"):
+        await asyncio.wait_for(inp.close(), 5)
+    with pytest.raises(TimeoutException, match="deadline_exceeded"):
+        await inp.send("b")
+
+
+async def test_stream_input_timeout_counts_the_attach_and_the_input_together(backend):
+    sb = await _sb()
+    h = await sb.commands.run("forever", background=True, timeout=0, stdin=True)
+    m = backend.machines[sb.sandbox_id]
+    attach = m.attach
+
+    async def slow_attach(pid):
+        await asyncio.sleep(0.3)
+        return await attach(pid)
+
+    m.attach = slow_attach
+    m.procs[h.pid].write_stdin = _stall
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    inp = sb.commands.stream_input(h.pid, timeout=0.5)
+    await inp.send("a")
+    with pytest.raises(TimeoutException, match="deadline_exceeded"):
+        await asyncio.wait_for(inp.close(), 5)
+    assert loop.time() - started < 0.75  # not 0.3 for the attach and then 0.5 more
+    await h.kill()
+
+
+async def test_stream_input_close_returns_when_the_detach_stalls(backend, monkeypatch):
+    monkeypatch.setattr(command_input_handle, "DETACH_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(Attached, "detach", _stall)
+    sb = await _sb()
+    h = await sb.commands.run("forever", background=True, timeout=0, stdin=True)
+    inp = sb.commands.stream_input(h.pid)
+    await inp.send("a")
+    await asyncio.wait_for(inp.close(), 5)
+    assert backend.machines[sb.sandbox_id].procs[h.pid].stdin == [b"a"]
+    await h.kill()
+
+
+async def test_stream_input_without_a_timeout_waits_for_a_slow_attach(backend):
+    sb = await _sb()
+    h = await sb.commands.run("forever", background=True, timeout=0, stdin=True)
+    m = backend.machines[sb.sandbox_id]
+    attach = m.attach
+
+    async def slow_attach(pid):
+        await asyncio.sleep(0.1)
+        return await attach(pid)
+
+    m.attach = slow_attach
+    async with sb.commands.stream_input(h.pid, timeout=0) as inp:
+        await inp.send("a")
+    assert m.procs[h.pid].stdin == [b"a"]
+    await h.kill()
 
 
 async def test_unknown_pid_is_not_found_not_sandbox_not_found(backend):

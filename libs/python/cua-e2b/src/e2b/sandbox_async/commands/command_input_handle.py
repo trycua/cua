@@ -23,6 +23,8 @@ DEADLINE = (
     "disable the timeout."
 )
 
+DETACH_TIMEOUT_S = 5
+
 
 class _Close:
     pass
@@ -55,6 +57,7 @@ class AsyncCommandInputHandle:
         self._closing = False
         self._stopped = False
         self._failure: Optional[BaseException] = None
+        self._proc: Any = None
         self._task = asyncio.create_task(self._run())
 
     async def send(self, data: Union[str, bytes]) -> None:
@@ -87,7 +90,8 @@ class AsyncCommandInputHandle:
     async def __aexit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         await self.close()
 
-    async def _pump(self, proc) -> None:
+    async def _deliver(self) -> None:
+        self._proc = proc = await self._attach()
         while True:
             item = await self._queue.get()
             if isinstance(item, _Close):
@@ -99,11 +103,10 @@ class AsyncCommandInputHandle:
                 await proc.write_stdin(raw)
 
     async def _run(self) -> None:
-        proc = None
         try:
-            proc = await self._attach()
             try:
-                await asyncio.wait_for(self._pump(proc), self._timeout)
+                # `timeout` is the total time of the stream: finding the process counts.
+                await asyncio.wait_for(self._deliver(), self._timeout)
             except asyncio.TimeoutError:
                 raise TimeoutException(f"deadline_exceeded: {DEADLINE}") from None
         except asyncio.CancelledError:
@@ -113,9 +116,9 @@ class AsyncCommandInputHandle:
             self._discard()
         finally:
             self._stopped = True
-            if proc is not None:
+            if self._proc is not None:
                 try:
-                    await proc.detach()
+                    await asyncio.wait_for(self._proc.detach(), DETACH_TIMEOUT_S)
                 except Exception:  # noqa: BLE001
                     pass
 

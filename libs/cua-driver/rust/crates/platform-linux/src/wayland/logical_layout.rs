@@ -19,7 +19,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
 };
 
 use super::compositor_peer::wayland_connection_with_timeout;
-use super::connection::{client_state, Client, Global, Globals, RoundTripTimedOut};
+use super::connection::{client_state, Client, Global, Globals};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
 use crate::wayland_display::IpcCompositor;
@@ -483,53 +483,21 @@ pub(crate) fn desktop_layout(named: bool) -> anyhow::Result<Option<DesktopLayout
     }))
 }
 
-const DESKTOP_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
-
 enum CachedDesktopFrame {
     Unknown,
     Absent,
     Live(Compositor, Client<Report>),
 }
 
-static CACHE: LazyLock<Mutex<CachedDesktopFrame>> =
-    LazyLock::new(|| Mutex::new(CachedDesktopFrame::Unknown));
+use CachedDesktopFrame::*;
+static CACHE: LazyLock<Mutex<CachedDesktopFrame>> = LazyLock::new(|| Mutex::new(Unknown));
 
-pub(super) fn desktop_frame() -> Result<Option<DesktopFrame>> {
-    use CachedDesktopFrame::*;
+pub(crate) fn desktop_frame() -> anyhow::Result<Option<DesktopFrame>> {
     if super::is_inject_mode() || IpcCompositor::Sway.known() == Some(true) {
         return Ok(None);
     }
-    let end = operation_deadline(DESKTOP_FRAME_TIMEOUT);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(*cache, Absent) {
-        return Ok(None);
-    }
-    if let Live(kind, mut client) = std::mem::replace(&mut *cache, Unknown) {
-        if client.drain(end) {
-            let outputs = &client.state.outputs.all;
-            if outputs
-                .iter()
-                .any(|o| o.logical.is_none() || o.rect.logical_size().is_none())
-            {
-                read_logical(&mut client, kind, Some(end))?;
-            }
-            *cache = Live(kind, client);
-        }
-    }
-    if matches!(*cache, Unknown) {
-        let conn = wayland_connection_with_timeout(end.saturating_duration_since(Instant::now()))
-            .context(UNASKED)?;
-        *cache = match open_report(conn, false, Some(end))? {
-            Some((kind, client)) => Live(kind, client),
-            None => Absent,
-        };
-    }
-    let Live(kind, client) = &*cache else {
-        return Ok(None);
-    };
-    let outputs = &client.state.outputs.all;
-    let rects: Vec<_> = outputs.iter().map(|o| o.rect.clone()).collect();
-    frame_of(*kind, &rects).map(Some)
+    let layout = query(false, Some(operation_deadline(Duration::from_secs(1))))?;
+    layout.map(|(kind, all)| frame_of(kind, &all)).transpose()
 }
 
 /// The largest output scale of a KWin or Mutter desktop, which KWin also runs
@@ -564,68 +532,60 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
 const UNASKED: &str =
     "the Wayland compositor could not be asked whether it is KWin or GNOME Mutter";
 
-fn roundtrip_error(error: anyhow::Error) -> anyhow::Error {
-    error.downcast::<RoundTripTimedOut>().map_or_else(
-        |e| e,
-        |_| anyhow::anyhow!("Wayland compositor did not answer a round trip in time"),
-    )
+fn query(named: bool, deadline: Option<Instant>) -> Result<Option<(Compositor, Vec<OutputRect>)>> {
+    let mut guard = deadline.map(|_| CACHE.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut fresh = Unknown;
+    let cache = guard.as_deref_mut().unwrap_or(&mut fresh);
+    if matches!(cache, Absent) {
+        return Ok(None);
+    }
+    if let (Some(end), Live(kind, mut client)) = (deadline, std::mem::replace(cache, Unknown)) {
+        if client.drain(end) {
+            return query_on(client, named, deadline, Some(kind), cache);
+        }
+    }
+    let connection = match deadline {
+        Some(end) => wayland_connection_with_timeout(end.saturating_duration_since(Instant::now())),
+        None => Connection::connect_to_env().map_err(Into::into),
+    }
+    .context(UNASKED)?;
+    let client = Client::open(connection, Report::default(), deadline).context(UNASKED)?;
+    query_on(client, named, deadline, None, cache)
 }
 
-fn open_report(
-    connection: Connection,
+fn query_on(
+    mut client: Client<Report>,
     named: bool,
     deadline: Option<Instant>,
-) -> anyhow::Result<Option<(Compositor, Client<Report>)>> {
-    let mut client = Client::open(connection, Report::default(), deadline)
-        .map_err(roundtrip_error)
-        .context(UNASKED)?;
+    known: Option<Compositor>,
+    cache: &mut CachedDesktopFrame,
+) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+    let qh = client.qh();
     let report = &mut client.state;
     let compositor = report.announced.compositor().or_else(|| {
         (named && report.announced.screencopy && report.outputs.manager.is_some())
             .then_some(Compositor::Wlroots)
     });
-    let Some(compositor) = compositor else {
+    let Some(compositor) = known.or(compositor) else {
+        *cache = Absent;
         return Ok(None);
     };
-    read_logical(&mut client, compositor, deadline)?;
-    Ok(Some((compositor, client)))
-}
-
-fn read_logical(
-    client: &mut Client<Report>,
-    compositor: Compositor,
-    deadline: Option<Instant>,
-) -> anyhow::Result<()> {
-    let qh = client.qh();
-    let report = &mut client.state;
     let name = compositor.name();
-    report
-        .outputs
-        .ask_logical(&qh)
-        .with_context(|| format!("{name} did not announce zxdg_output_manager_v1"))?;
-    client
-        .roundtrip(deadline)
-        .map_err(roundtrip_error)
-        .with_context(|| format!("{name}'s output layout could not be read"))
-}
-
-fn query(
-    named: bool,
-    connection: Option<Connection>,
-) -> Result<Option<(Compositor, Vec<OutputRect>)>> {
-    let connection = connection
-        .map_or_else(Connection::connect_to_env, Ok)
-        .context(UNASKED)?;
-    let Some((compositor, client)) = open_report(connection, named, None)? else {
-        return Ok(None);
-    };
+    let pending = |o: &Output| o.logical.is_none() || o.rect.logical_size().is_none();
+    if known.is_none() || report.outputs.all.iter().any(pending) {
+        let missing = || format!("{name} did not announce zxdg_output_manager_v1");
+        report.outputs.ask_logical(&qh).with_context(missing)?;
+        let context = || format!("{name}'s output layout could not be read");
+        client.roundtrip(deadline).with_context(context)?;
+    }
     let mut outputs: Vec<_> = client
         .state
         .outputs
         .all
-        .into_iter()
-        .map(|o| o.rect)
+        .iter()
+        .map(|o| o.rect.clone())
         .collect();
+    *cache = Live(compositor, client);
     if compositor == Compositor::Wlroots {
         // Keep powered connectors available when another one has no current mode.
         outputs.retain(|o| o.mode_width > 0 && o.mode_height > 0);
@@ -1034,7 +994,10 @@ mod tests {
         script: Script,
         named: bool,
     ) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
-        with_compositor(script, |connection| query(named, Some(connection)))
+        with_compositor(script, |connection| {
+            let client = Client::open(connection, Report::default(), None).context(UNASKED)?;
+            query_on(client, named, None, None, &mut CachedDesktopFrame::Unknown)
+        })
     }
 
     fn with_compositor<T>(script: Script, run: impl FnOnce(Connection) -> T) -> T {
@@ -1198,7 +1161,7 @@ mod tests {
         for _ in 0..2 {
             let start = Instant::now();
             let error = desktop_frame().unwrap_err();
-            assert!(start.elapsed() < DESKTOP_FRAME_TIMEOUT + Duration::from_millis(500));
+            assert!(start.elapsed() < Duration::from_millis(1500));
             let message = format!("{error:#}");
             assert!(
                 message.contains("Wayland compositor did not answer a round trip in time"),

@@ -243,12 +243,11 @@ where
         if !poll_until(&mut self.queue, &mut self.state, deadline, true, |_| {
             answered.is_set()
         })? {
-            return Err(RoundTripTimedOut.into());
+            anyhow::bail!("Wayland compositor did not answer a round trip in time");
         }
         Ok(())
     }
 
-    /// Drain ready events without a sync. A failed connection must be replaced.
     pub(super) fn drain(&mut self, deadline: Instant) -> bool {
         poll_until(&mut self.queue, &mut self.state, deadline, false, |_| false).unwrap_or(false)
     }
@@ -303,18 +302,6 @@ const ATTESTED_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(1);
 /// An attested pointer action's deadline when its worker serves no tool call
 /// with one (see [`crate::input::action`]).
 pub(super) const ATTESTED_POINTER_TIMEOUT: Duration = Duration::from_secs(12);
-
-/// The connection may still be usable after a timeout.
-#[derive(Debug)]
-pub(super) struct RoundTripTimedOut;
-
-impl std::fmt::Display for RoundTripTimedOut {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("niri did not answer a Wayland round trip in time")
-    }
-}
-
-impl std::error::Error for RoundTripTimedOut {}
 
 /// Set when the `wl_display.sync` it was sent with is answered.
 #[derive(Clone, Default)]
@@ -596,7 +583,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             stalled.to_string(),
-            "niri did not answer a Wayland round trip in time"
+            "Wayland compositor did not answer a round trip in time"
         );
         assert!(started.elapsed() < Duration::from_secs(1));
     }

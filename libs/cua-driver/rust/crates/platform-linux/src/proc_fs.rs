@@ -289,14 +289,16 @@ const PF_KTHREAD: u64 = 0x0020_0000;
 /// threads lack), or `State: I` (idle tasks without an `mm_struct`),
 /// returning `None` when `/proc/<pid>/stat` fallback is still needed.
 fn is_kernel_thread_from_status(status: &str) -> Option<bool> {
-    if let Some(value) = status_field(status, "\nKthread:") {
-        match value {
-            "1" => return Some(true),
-            "0" => return Some(false),
-            _ => {}
+    if status.contains('K') {
+        if let Some(value) = status_field(status, "\nKthread:") {
+            match value {
+                "1" => return Some(true),
+                "0" => return Some(false),
+                _ => {}
+            }
         }
     }
-    if status.starts_with("VmSize:") || status.contains("\nVmSize:") {
+    if status.contains('V') && (status.starts_with("VmSize:") || status.contains("\nVmSize:")) {
         return Some(false);
     }
     if status_field(status, "\nState:").and_then(|state| state.chars().next()) == Some('I') {

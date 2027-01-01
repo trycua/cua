@@ -45,6 +45,25 @@ _META_KEY_MAX = 246
 _META_TOTAL_MAX = 4096
 _META_PREFIX = len("user.e2b.")
 
+# Reads the `user.e2b.*` xattrs of `sys.argv[1]` and prints them as a JSON
+# object (the `user.e2b.` prefix stripped). A `getxattr` that fails for one
+# name (an xattr removed between `listxattr` and `getxattr`, an ERANGE on a
+# value that grew) is skipped rather than aborting the whole read, so a file
+# whose metadata changes under a concurrent writer still reports what could
+# be read, as `_metadata_of` does when listing.
+_READ_METADATA_SCRIPT = (
+    "import json,os,sys\n"
+    "p=sys.argv[1]\n"
+    "try: names=os.listxattr(p)\n"
+    "except OSError: names=[]\n"
+    "m={}\n"
+    "for n in names:\n"
+    " if n.startswith('user.e2b.'):\n"
+    "  try: m[n[9:]]=os.getxattr(p,n).decode('utf-8','replace')\n"
+    "  except OSError: pass\n"
+    "print(json.dumps(m))"
+)
+
 
 def _entry(s) -> EntryInfo:
     return EntryInfo(
@@ -470,12 +489,7 @@ class Filesystem:
                 raise
 
         out = await self._py(
-            "import json,os,sys\n"
-            "p=sys.argv[1]\n"
-            "try: names=os.listxattr(p)\n"
-            "except OSError: names=[]\n"
-            "print(json.dumps({n[9:]:os.getxattr(p,n).decode('utf-8','replace') "
-            "for n in names if n.startswith('user.e2b.')}))",
+            _READ_METADATA_SCRIPT,
             path,
             request_timeout=request_timeout,
         )

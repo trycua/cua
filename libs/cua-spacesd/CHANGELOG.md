@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.20](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.19...cua-spacesd-v0.28.20) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** create new files where there are no hard links ([#11829](https://github.com/trycua/cua/issues/11829)) ([e40c9eb](https://github.com/trycua/cua/commit/e40c9ebb232c8811aeba9683c5b5702e261aba5d))
+
 ## [0.28.19](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.18...cua-spacesd-v0.28.19) (2027-01-01)
 
 

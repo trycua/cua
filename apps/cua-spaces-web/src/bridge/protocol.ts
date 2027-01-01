@@ -37,6 +37,7 @@ import type {
   AgentStartRequest,
   ConnectionReport,
   ConnectResult,
+  DisconnectResult,
   PersistentAgent,
   SpaceAgentRun,
 } from "./contracts/agents";
@@ -424,7 +425,7 @@ export interface HostOperations
   /** `driver`: also the Cua Driver the app carries (its `driver` part); a host without one reports no such part. */
   "agents.connect": { args: { agents: string[]; signIn: boolean; skills?: boolean; mcp?: boolean; driver?: boolean }; result: ConnectResult[] };
   /** Disconnect: Cua's entry out of the agent's config (the previous one back) and, with `signIn`, the copy in Keyvault (`cua connect remove --sign-in`). */
-  "agents.disconnect": { args: { agents: string[]; signIn: boolean; skills?: boolean; mcp?: boolean }; result: { removed_sign_ins: string[] } };
+  "agents.disconnect": { args: { agents: string[]; signIn: boolean; skills?: boolean; mcp?: boolean }; result: DisconnectResult };
   /** Starts an agent's device-code sign-in made for Cua (Codex: `codex login --device-auth` in a folder Cua owns): the link and the code to show. */
   "agents.signInStart": { args: { agent: string }; result: { id: string; url: string; code: string } };
   /** Waits for that sign-in to be approved and saves it in Keyvault on This Mac (as Connect's `sign_in`). */

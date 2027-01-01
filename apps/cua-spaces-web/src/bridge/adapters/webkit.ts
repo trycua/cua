@@ -37,6 +37,7 @@ import type {
   AgentStarted,
   ConnectionReport,
   ConnectResult,
+  DisconnectResult,
   PersistentAgent,
   SpaceAgentRun,
 } from "../contracts/agents";
@@ -874,7 +875,7 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
         await request("agents.connect", { agents, signIn, skills: skills ?? true, mcp: mcp ?? true, ...(driver ? { driver } : {}) }, null),
       ) as ConnectResult[],
     "agents.disconnect": ({ agents, signIn, skills, mcp }) =>
-      request<{ removed_sign_ins: string[] }>("agents.disconnect", {
+      request<DisconnectResult>("agents.disconnect", {
         agents,
         signIn,
         ...(skills === undefined ? {} : { skills }),

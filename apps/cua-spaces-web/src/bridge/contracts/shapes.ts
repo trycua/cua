@@ -30,6 +30,7 @@ import type {
   ConnectionReport,
   ConnectionRow,
   ConnectResult,
+  DisconnectResult,
   PersistentAgent,
   SpaceAgentRun,
 } from "./agents";
@@ -1087,7 +1088,8 @@ const ConnectResultsShape = list(
     }),
   ),
 );
-const DisconnectShape = object({ removed_sign_ins: list(str) });
+const AgentSetupOutcomesShape = list(obj<AgentSetupOutcome>()({ agents: strings, target: str, item: str, change: str, detail: str }));
+const DisconnectShape = obj<DisconnectResult>()({ outcomes: opt(AgentSetupOutcomesShape), removed_sign_ins: list(str) });
 const SignInStartShape = object({ id: str, url: str, code: str });
 const SignInWaitShape = object({ imported: any, refused: any, line: any });
 const AgentDetailShape = ref(
@@ -1746,7 +1748,7 @@ export const OP_SHAPES: Record<OpName, Schema> = {
   "volume.revoke": nul,
   "volume.resolve": nul,
   "volume.reveal": nul,
-  "agents.setupDriver": list(obj<AgentSetupOutcome>()({ agents: strings, target: str, item: str, change: str, detail: str })),
+  "agents.setupDriver": AgentSetupOutcomesShape,
 
   "machines.rename": nul,
   "machines.remove": nul,

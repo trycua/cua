@@ -129,7 +129,6 @@ pub struct ProcessEntry {
     end: Mutex<Option<(ProcessEnd, Instant)>>,
     /// Set as the process is reaped, which is before `end` is: its pid may
     /// belong to another process from then on.
-    #[cfg(unix)]
     reaped: Mutex<bool>,
     attached: AtomicU32,
     timed_out: AtomicBool,
@@ -271,7 +270,6 @@ impl ProcessEntry {
 
     /// Runs `wait`, which reaps the process, and sets `reaped` in the same
     /// step, so a signal is sent either before it or not at all.
-    #[cfg(unix)]
     async fn reap<T>(&self, wait: impl std::future::Future<Output = T>) -> T {
         let mut wait = std::pin::pin!(wait);
         std::future::poll_fn(|cx| {
@@ -281,6 +279,16 @@ impl ProcessEntry {
             polled
         })
         .await
+    }
+
+    /// Marks the process as timed out, unless it has ended already: its output
+    /// can still be draining then, for something it left running.
+    fn time_out(&self) -> bool {
+        let reaped = self.reaped.lock().expect("reaped lock");
+        if !*reaped {
+            self.timed_out.store(true, Ordering::SeqCst);
+        }
+        !*reaped
     }
 
     /// Sends `signal` to the process or its group. The process itself is not
@@ -879,7 +887,6 @@ impl ProcessManager {
             }),
             input: tokio::sync::Mutex::new(InputState::new(writer)),
             end: Mutex::new(None),
-            #[cfg(unix)]
             reaped: Mutex::new(false),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
@@ -922,8 +929,7 @@ impl ProcessManager {
             tokio::spawn(async move {
                 tokio::time::sleep(limit).await;
                 if let Some(entry) = weak.upgrade() {
-                    if entry.running() {
-                        entry.timed_out.store(true, Ordering::SeqCst);
+                    if entry.time_out() {
                         terminate(entry, KILL_GRACE).await;
                     }
                 }
@@ -934,22 +940,21 @@ impl ProcessManager {
         let manager = self.clone();
         let waited = entry.clone();
         tokio::spawn(async move {
+            let mut child = child;
             #[cfg(unix)]
-            let status = {
-                let mut child = child;
-                waited.reap(child.wait()).await
-            };
+            let status = waited.reap(child.wait()).await;
             #[cfg(not(unix))]
-            let status = {
-                let mut child = child;
-                tokio::select! {
-                    status = child.wait() => status,
-                    _ = kill_rx => {
-                        let _ = child.start_kill();
-                        child.wait().await
+            let status = waited
+                .reap(async {
+                    tokio::select! {
+                        status = child.wait() => status,
+                        _ = kill_rx => {
+                            let _ = child.start_kill();
+                            child.wait().await
+                        }
                     }
-                }
-            };
+                })
+                .await;
             // ConPTY keeps the output pipe open after the child exits;
             // closing the pseudo console lets the reader reach EOF.
             #[cfg(windows)]
@@ -1105,7 +1110,6 @@ impl ProcessManager {
                         .expect("the clock is old enough"),
                 )
             })),
-            #[cfg(unix)]
             reaped: Mutex::new(exited_ago.is_some()),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
@@ -2367,6 +2371,33 @@ mod tests {
         // What it left in its group can still be stopped.
         entry.send_signal(Signal::Kill, true).unwrap();
         assert_eq!(entry.ended().await.exit_code, Some(0));
+    }
+
+    /// A command that ended in time did not time out, and what it left
+    /// running is not stopped, when its limit passes while its output drains.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_limit_that_passes_after_the_exit_is_not_a_timeout() {
+        // What is left running ends once it cannot write here.
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("beat");
+        let manager = manager();
+        let mut request = shell(&format!(
+            "(i=0; while [ $i -lt 100 ]; do printf x >> \"{}\" || exit; \
+             sleep 0.1; i=$((i+1)); done) & exit 0",
+            beat.display()
+        ));
+        request.config.as_mut().unwrap().timeout =
+            Some(crate::util::proto_duration(Duration::from_secs(1)));
+        let Started::New(entry) = manager.start(&request).unwrap() else {
+            panic!("not started");
+        };
+        let end = entry.ended().await;
+        let before = testing::beats(&beat);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = testing::beats(&beat);
+        assert_eq!((end.exit_code, end.timed_out), (Some(0), false));
+        assert!(after > before, "what it left running was stopped");
     }
 
     #[cfg(unix)]

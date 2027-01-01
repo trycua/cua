@@ -41,6 +41,7 @@ class FakeEnv:
         self.windows = windows if windows is not None else []
         self.os_family = os_family
         self.processes: list[FakeProcess] = []
+        self.sh_output: Any = None  # what sh() returns, instead of its own answer
 
     def _record(self, *call: Any) -> None:
         self.calls.append(call)
@@ -111,6 +112,8 @@ class FakeEnv:
     # process
     async def sh(self, line: str, timeout_ms: Optional[int]) -> Any:
         self._record("sh", line, timeout_ms)
+        if self.sh_output is not None:
+            return self.sh_output
         code = 3 if line.startswith("false") else 0
         return SimpleNamespace(
             exit=SimpleNamespace(

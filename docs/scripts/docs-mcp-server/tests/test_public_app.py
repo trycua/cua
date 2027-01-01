@@ -1,7 +1,10 @@
 """Tests for docs/scripts/docs_mcp_public.py, the public Modal endpoint."""
 
 import asyncio
+import sqlite3
+import threading
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 from test_main_security import MCP_INIT_BODY, MCP_INIT_HEADERS, SERVER_DIR, server_env  # noqa: F401
@@ -41,37 +44,139 @@ def test_streamable_http_is_stateless_and_post_only(server_env, public):  # noqa
         for method in ("GET", "DELETE"):
             assert client.request(method, "/mcp").status_code == 405
         assert client.post("/messages/").status_code == 400  # SSE still routed
+        slash = client.post(
+            "/mcp/", headers=MCP_INIT_HEADERS, json=MCP_INIT_BODY, follow_redirects=False
+        )
+        assert slash.status_code == 200
 
 
-def test_sse_stream_still_opens(server_env, public):  # noqa: F811
+def _sse_scope(client="192.0.2.1"):
+    return {
+        "type": "http",
+        "method": "GET",
+        "path": "/sse",
+        "raw_path": b"/sse",
+        "root_path": "",
+        "scheme": "http",
+        "query_string": b"",
+        "headers": [],
+        "client": (client, 1),
+        "server": ("test", 80),
+    }
+
+
+def test_sse_tool_calls_are_bounded_after_their_post_returns(
+    server_env, public, monkeypatch  # noqa: F811
+):
+    release = threading.Event()
+
+    def slow_table():
+        release.wait(10)
+        raise RuntimeError("done")
+
+    monkeypatch.setattr(server_env.main, "get_lance_table", slow_table)
     app = public.create_public_app(server_env.main)
-    sent = []
+    calls = public.MAX_TOOL_CALLS_PER_CLIENT + 2
 
     async def run():
         inbox, outbox = asyncio.Queue(), asyncio.Queue()
         inbox.put_nowait({"type": "http.request", "body": b"", "more_body": False})
-        scope = {
-            "type": "http",
-            "method": "GET",
-            "path": "/sse",
-            "raw_path": b"/sse",
-            "root_path": "",
-            "scheme": "http",
-            "query_string": b"",
-            "headers": [],
-            "client": ("192.0.2.1", 1),
-            "server": ("test", 80),
-        }
-        stream = asyncio.create_task(app(scope, inbox.get, outbox.put))
-        while not any(b"/messages/" in message.get("body", b"") for message in sent):
-            sent.append(await asyncio.wait_for(outbox.get(), 5))
-        assert app.active == {"192.0.2.1": 1}
-        inbox.put_nowait({"type": "http.disconnect"})
-        await asyncio.wait_for(stream, 5)
-        assert app.active == {}
+        received = b""
+
+        async def read_until(done):
+            nonlocal received
+            while not done():
+                message = await asyncio.wait_for(outbox.get(), 5)
+                received += message.get("body", b"")
+
+        async with app.app.router.lifespan_context(app.app):
+            stream = asyncio.create_task(app(_sse_scope(), inbox.get, outbox.put))
+            await read_until(lambda: b"session_id=" in received)
+            session = received.split(b"session_id=")[1].split()[0].decode()
+            assert app.streams == {"192.0.2.1": 1}
+
+            transport = httpx.ASGITransport(app=app, client=("192.0.2.9", 1))
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+
+                async def post(body):
+                    response = await http.post(f"/messages/?session_id={session}", json=body)
+                    assert response.status_code == 202
+
+                await post(MCP_INIT_BODY)
+                await read_until(lambda: b"serverInfo" in received)
+                await post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                for index in range(calls):
+                    params = {"name": "query_docs_vectors", "arguments": {"query": "agent"}}
+                    await post(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 10 + index,
+                            "method": "tools/call",
+                            "params": params,
+                        }
+                    )
+                await read_until(lambda: received.count(b"Too many tool calls") == 2)
+            release.set()
+            await read_until(
+                lambda: received.count(b"Error calling tool") == public.MAX_TOOL_CALLS_PER_CLIENT
+            )
+            inbox.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(stream, 5)
+        assert app.active == {} and app.streams == {}
 
     asyncio.run(run())
-    assert sent[0]["status"] == 200
+
+
+def test_stream_limits(public, monkeypatch):
+    monkeypatch.setattr(public, "MAX_STREAMS", public.MAX_STREAMS_PER_CLIENT + 1)
+
+    async def run():
+        close = asyncio.Event()
+
+        async def hold(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await close.wait()
+
+        app = public.RequestLimits(hold)
+
+        async def open_stream(client):
+            statuses = []
+
+            async def send(message):
+                statuses.append(message.get("status"))
+
+            async def receive():
+                return {"type": "http.request", "body": b""}
+
+            task = asyncio.create_task(app(_sse_scope(client), receive, send))
+            await asyncio.sleep(0)
+            return task, statuses
+
+        held = [await open_stream("192.0.2.1") for _ in range(public.MAX_STREAMS_PER_CLIENT)]
+        assert (await open_stream("192.0.2.1"))[1][0] == 429
+        held.append(await open_stream("192.0.2.2"))
+        assert (await open_stream("192.0.2.3"))[1][0] == 503
+        close.set()
+        await asyncio.gather(*(task for task, _ in held))
+        assert app.streams == {}
+
+    asyncio.run(run())
+
+
+def test_a_reader_that_stalls_is_dropped(public, monkeypatch):
+    monkeypatch.setattr(public, "SEND_TIMEOUT_SECONDS", 0.05)
+    app = _limited(public, [0.0])
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    async def never(_message):
+        await asyncio.Event().wait()
+
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "client": ("192.0.2.1", 1)}
+    with pytest.raises(TimeoutError):
+        asyncio.run(app(scope, receive, never))
+    assert app.active == {}
 
 
 def test_tool_errors_keep_query_advice_and_hide_internals(
@@ -91,6 +196,15 @@ def test_tool_errors_keep_query_advice_and_hide_internals(
         hidden = _call(client, "query_docs_vectors", {"query": "agent"})
         assert hidden["isError"]
         assert hidden["content"][0]["text"] == "Error calling tool 'query_docs_vectors'"
+        # Raised by main.py, but about the server's files, not the query.
+        for error in (RuntimeError("CODE_DB_PATH"), sqlite3.DatabaseError("not a database")):
+
+            def broken(error=error):
+                raise error
+
+            monkeypatch.setattr(server_env.main, "get_code_sqlite_conn", broken)
+            text = _call(client, "query_code_db", {"sql": "SELECT 1"})["content"][0]["text"]
+            assert text == "Error calling tool 'query_code_db'"
 
 
 def _limited(public, now):
@@ -114,7 +228,7 @@ def test_rate_limit_is_per_client_and_ignores_forwarded_for(public):
     blocked = first.post("/mcp", headers={"X-Forwarded-For": "203.0.113.9"})
     assert (blocked.status_code, blocked.headers["retry-after"]) == (429, "40")
     assert first.get("/sse").status_code == 429
-    assert first.get("/health").status_code == 200
+    assert first.get("/health").status_code == 429
     assert second.post("/mcp").status_code == 200
     now[0] = 60.0
     assert first.post("/mcp").status_code == 200

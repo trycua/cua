@@ -74,10 +74,10 @@ object-store publication, consumer copy, and reader activation are separate step
 
 The Modal app needs no authentication. It serves Streamable HTTP at `/mcp` and
 SSE at `/sse`. `docs_mcp_public.py` limits each client address (an IPv6 /64
-counts as one) to 120 requests per minute and 10 requests in flight, caps
-request bodies at 64 KiB, and hides library error details. An open SSE stream
-counts as one request in flight. The counts are held in memory, so the app runs
-in one container.
+counts as one) to 120 requests per minute, 10 requests in flight, 5 open SSE
+streams and 4 running tool calls. It allows 150 streams and 8 tool calls in
+total, caps request bodies at 64 KiB, and hides internal error details. The
+counts are held in memory, so the app runs in one container.
 
 To serve another domain, register it in the Modal workspace, create the DNS
 record Modal asks for, then add it to `custom_domains` on `web()` in

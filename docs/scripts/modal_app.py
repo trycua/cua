@@ -55,8 +55,10 @@ image = (
         "sentence-transformers==5.7.0",
         "pyarrow==27.0.0",
         "fastapi>=0.100.0",
-        # The served app is docs-mcp-server/main.py, so this is its FastMCP range.
-        "fastmcp>=3.2.0,<4",
+        # The served app is docs-mcp-server/main.py, and docs_mcp_public.py relies
+        # on how these wrap errors and requests, so keep them in step with uv.lock.
+        "fastmcp==3.4.16",
+        "mcp==1.30.0",
         "pydantic>=2.0.0",
         "pandas>=2.0.0",
         "markdown-it-py>=3.0.0",
@@ -1160,7 +1162,7 @@ async def scheduled_code_index():
     # Rate limits and SSE sessions live in process memory, so run exactly one.
     max_containers=1,
 )
-@modal.concurrent(max_inputs=100)
+@modal.concurrent(max_inputs=200)
 @modal.asgi_app(custom_domains=["docs-mcp.cua.ai"])
 def web():
     """ASGI web endpoint: the hardened docs-mcp-server over this app's volumes.

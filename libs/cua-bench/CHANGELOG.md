@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.85](https://github.com/trycua/cua/compare/bench-v0.4.84...bench-v0.4.85) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop runs with a relative --output-dir from any directory ([#11847](https://github.com/trycua/cua/issues/11847)) ([3b15293](https://github.com/trycua/cua/commit/3b152932dea1d2866330b07586dcaf6a640a821f))
+
 ## [0.4.84](https://github.com/trycua/cua/compare/bench-v0.4.83...bench-v0.4.84) (2027-01-01)
 
 

@@ -13,6 +13,8 @@ Usage:
 Sandboxes come from the cua SDK since cua-bench 0.3 (local ones are released
 when a run ends), so ``--docker`` only prints how to find containers an older
 cua-bench left behind.
+
+Exits 1 when something could not be removed.
 """
 
 import os
@@ -20,7 +22,7 @@ import shutil
 from pathlib import Path
 from typing import Tuple
 
-from cua_bench.retention import format_size
+from cua_bench.retention import Retention, format_size
 
 from ._help import examples
 
@@ -86,10 +88,16 @@ def cmd_prune(args) -> int:
     prune_runs = getattr(args, "runs", False) or prune_all
     keep = getattr(args, "keep", None)
     older_than = getattr(args, "older_than", None)
+    failures = 0
     if prune_runs and (keep is not None or older_than is not None):
-        code = _prune_runs_retained(keep, older_than, dry_run)
-        if code or not any([prune_images, prune_overlays, prune_docker]):
-            return code
+        try:
+            policy = Retention(keep_runs=keep, max_age_days=older_than)
+        except ValueError as error:
+            print(f"{RED}Error: {error}{RESET}")
+            return 1
+        failures = _prune_runs_retained(policy, dry_run)
+        if not any([prune_images, prune_overlays, prune_docker]):
+            return 1 if failures else 0
         prune_runs = False
 
     if not any([prune_images, prune_overlays, prune_docker, prune_runs]):
@@ -108,9 +116,10 @@ def cmd_prune(args) -> int:
         (prune_runs, _prune_runs),
     ):
         if enabled:
-            freed, count = prune(dry_run, force)
+            freed, count, failed = prune(dry_run, force)
             total_freed += freed
             items_removed += count
+            failures += failed
     if prune_docker:
         _docker_notice()
 
@@ -120,31 +129,35 @@ def cmd_prune(args) -> int:
     else:
         print(f"{GREEN}Freed: {format_size(total_freed)}{RESET}")
         print(f"Items removed: {items_removed}")
-    return 0
+    return 1 if failures else 0
 
 
-def _prune_runs_retained(keep, older_than, dry_run: bool) -> int:
+def _prune_runs_retained(policy: Retention, dry_run: bool) -> int:
     """``--runs --keep N`` / ``--older-than DAYS``: delete whole old runs,
-    oldest first; never a run that is still going."""
+    oldest first; never a run that is still going. Returns how many could not
+    be removed."""
     from cua_bench import retention
     from cua_bench.sessions import list_sessions
 
-    try:
-        policy = retention.Retention(keep_runs=keep, max_age_days=older_than)
-    except ValueError as error:
-        print(f"{RED}Error: {error}{RESET}")
-        return 1
-    runs_dir = get_runs_dir()
     active = retention.active_runs(list_sessions())
-    doomed = retention.plan(runs_dir, policy, protect=active)
-    freed = sum(retention.dir_size(r) for r in doomed)
     verb = "Would remove" if dry_run else "Removed"
-    if not dry_run:
-        retention.apply(runs_dir, policy, protect=active)
-    for run in doomed:
+    freed = removed = failures = 0
+    for run in retention.plan(get_runs_dir(), policy, protect=active):
+        size = retention.dir_size(run)
+        if not dry_run:
+            if retention.must_keep(run, active):  # started since the listing
+                continue
+            error = retention.remove_tree(run)
+            if error is not None:
+                failures += 1
+                freed += size - retention.dir_size(run)
+                print(f"  {RED}Failed to remove {run}: {error}{RESET}")
+                continue
+        freed += size
+        removed += 1
         print(f"  {verb} {run}")
-    print(f"{verb} {len(doomed)} run(s), {format_size(freed)}")
-    return 0
+    print(f"{verb} {removed} run(s), {format_size(freed)}")
+    return failures
 
 
 def _docker_notice() -> None:
@@ -175,20 +188,20 @@ def _interactive_prune(args) -> int:
     return 0
 
 
-def _prune_overlays(dry_run: bool, force: bool) -> Tuple[int, int]:
-    """Remove task overlays."""
+def _prune_overlays(dry_run: bool, force: bool) -> Tuple[int, int, int]:
+    """Remove task overlays. Returns (bytes freed, items removed, failures)."""
     overlays_path = get_overlays_path()
 
     if not overlays_path.exists():
         print(f"\n{GREY}No overlays directory found{RESET}")
-        return 0, 0
+        return 0, 0, 0
 
     size = calculate_dir_size(overlays_path)
     count = len(list(overlays_path.iterdir()))
 
     if count == 0:
         print(f"\n{GREY}No overlays to remove{RESET}")
-        return 0, 0
+        return 0, 0, 0
 
     print(f"\n{CYAN}Overlays:{RESET}")
     print(f"  Path:  {overlays_path}")
@@ -197,31 +210,32 @@ def _prune_overlays(dry_run: bool, force: bool) -> Tuple[int, int]:
 
     if dry_run:
         print(f"  {YELLOW}Would remove {count} overlays{RESET}")
-        return size, count
+        return size, count, 0
 
     if not force:
         response = input(f"\n  Remove {count} overlays? [y/N] ").strip().lower()
         if response != "y":
             print("  Skipped.")
-            return 0, 0
+            return 0, 0, 0
 
     try:
         shutil.rmtree(overlays_path)
         overlays_path.mkdir(parents=True, exist_ok=True)
         print(f"  {GREEN}Removed {count} overlays{RESET}")
-        return size, count
+        return size, count, 0
     except Exception as e:
         print(f"  {RED}Failed: {e}{RESET}")
-        return 0, 0
+        return 0, 0, 1
 
 
-def _prune_images(dry_run: bool, force: bool) -> Tuple[int, int]:
-    """Remove the 0.2.x local image store and its registry file."""
+def _prune_images(dry_run: bool, force: bool) -> Tuple[int, int, int]:
+    """Remove the 0.2.x local image store and its registry file.
+    Returns (bytes freed, items removed, failures)."""
     images_path = get_images_base_path()
     registry_path = get_image_registry_path()
     if not images_path.exists() and not registry_path.exists():
         print(f"\n{GREY}No 0.2.x images found{RESET}")
-        return 0, 0
+        return 0, 0, 0
     size = calculate_dir_size(images_path)
     count = len(list(images_path.iterdir())) if images_path.exists() else 0
     print(f"\n{CYAN}0.2.x images:{RESET}")
@@ -229,34 +243,35 @@ def _prune_images(dry_run: bool, force: bool) -> Tuple[int, int]:
     print(f"  Size:  {format_size(size)}")
     if dry_run:
         print(f"  {YELLOW}Would remove {count} images{RESET}")
-        return size, count
+        return size, count, 0
     if not force:
         response = input(f"\n  Remove {count} images? [y/N] ").strip().lower()
         if response != "y":
             print("  Skipped.")
-            return 0, 0
+            return 0, 0, 0
     try:
         if images_path.exists():
             shutil.rmtree(images_path)
         if registry_path.exists():
             registry_path.unlink()
         print(f"  {GREEN}Removed {count} images{RESET}")
-        return size, count
+        return size, count, 0
     except Exception as e:
         print(f"  {RED}Failed: {e}{RESET}")
-        return 0, 0
+        return 0, 0, 1
 
 
-def _prune_runs(dry_run: bool, force: bool) -> Tuple[int, int]:
+def _prune_runs(dry_run: bool, force: bool) -> Tuple[int, int, int]:
     """Remove run logs and their runs.json entries, except those of runs that
-    are still going (``force`` only skips the question)."""
+    are still going (``force`` only skips the question).
+    Returns (bytes freed, entries removed, failures)."""
     from cua_bench import retention
     from cua_bench.sessions import list_sessions, manager, process
 
     runs_dir = get_runs_dir()
     if not runs_dir.exists() and not manager.RUNS_FILE.exists():
         print(f"\n{GREY}No runs found{RESET}")
-        return 0, 0
+        return 0, 0, 0
 
     def keep_session(session: dict) -> bool:
         output_dir = session.get("output_dir")
@@ -280,13 +295,13 @@ def _prune_runs(dry_run: bool, force: bool) -> Tuple[int, int]:
 
     if dry_run:
         print(f"\n  {YELLOW}Would remove {count} runs and {format_size(size)} of logs{RESET}")
-        return size, count
+        return size, count, 0
 
     if not force:
         response = input("\n  Remove these run logs and registry entries? [y/N] ").strip().lower()
         if response != "y":
             print("  Skipped.")
-            return 0, 0
+            return 0, 0, 0
 
     removed_size = failures = 0
     for entry in doomed:
@@ -298,7 +313,10 @@ def _prune_runs(dry_run: bool, force: bool) -> Tuple[int, int]:
                 continue
             else:
                 freed = retention.dir_size(entry)
-                shutil.rmtree(entry)
+                error = retention.remove_tree(entry)
+                if error is not None:
+                    removed_size += freed - retention.dir_size(entry)
+                    raise error
             removed_size += freed
         except OSError as e:
             failures += 1
@@ -311,8 +329,9 @@ def _prune_runs(dry_run: bool, force: bool) -> Tuple[int, int]:
         print(f"  {GREEN}Cleared runs registry{RESET}")
     except OSError as e:
         removed_count = 0
+        failures += 1
         print(f"  {RED}Failed to clear registry: {e}{RESET}")
-    return removed_size, removed_count
+    return removed_size, removed_count, failures
 
 
 def _is_run_dir(path: Path) -> bool:

@@ -224,18 +224,31 @@ def plan(
     return sorted(doomed, key=ages.__getitem__)
 
 
+def remove_tree(path: Path) -> Optional[OSError]:
+    """Deletes as much of the directory ``path`` as it can; returns why it is
+    still there, or None when it is gone. Another run may be deleting it too."""
+    errors: list[OSError] = []
+
+    def on_error(_function, _path, error: OSError) -> None:
+        if not isinstance(error, FileNotFoundError):
+            errors.append(error)
+
+    shutil.rmtree(path, onexc=on_error)
+    return errors[0] if errors and os.path.lexists(path) else None
+
+
 def apply(
     runs_dir: Path,
     policy: Retention,
     protect: Iterable[Path] = (),
     dry_run: bool = False,
 ) -> list[Path]:
-    """Deletes what :func:`plan` returns (unless ``dry_run``); returns it."""
+    """Deletes what :func:`plan` returns. Returns the runs that are gone, or
+    with ``dry_run`` the ones that would be."""
     doomed = plan(runs_dir, policy, protect)
-    if not dry_run:
-        for run in doomed:
-            shutil.rmtree(run, ignore_errors=True)
-    return doomed
+    if dry_run:
+        return doomed
+    return [run for run in doomed if remove_tree(run) is None]
 
 
 #: ``cb interact --view`` traces kept (newest first) when no --trace-out is given.

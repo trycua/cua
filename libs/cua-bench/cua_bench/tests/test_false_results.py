@@ -61,7 +61,7 @@ def test_prune_refuses_a_negative_limit(tmp_path, monkeypatch, capsys):
     (tmp_path / "run").mkdir()
     monkeypatch.setattr(prune, "get_runs_dir", lambda: tmp_path)
     monkeypatch.setattr("cua_bench.sessions.list_sessions", lambda: [])
-    assert prune._prune_runs_retained(-1, None, dry_run=False) == 1
+    assert prune.cmd_prune(types.SimpleNamespace(runs=True, keep=-1)) == 1
     assert "keep_runs must be zero or more" in capsys.readouterr().out
     assert (tmp_path / "run").exists()
 

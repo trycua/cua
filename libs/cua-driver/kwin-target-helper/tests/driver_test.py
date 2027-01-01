@@ -2,13 +2,19 @@
 # The real cua-driver (MCP over stdio) against headless KWin with the helper loaded.
 # Windows A and B (Wayland) and X (Xwayland) log every key and click they
 # receive to argv[2].
+import base64
 import dbus
+import gi
 import json
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, GLib  # noqa: E402 (after gi.require_version)
 
 BIN, LOG = sys.argv[1], sys.argv[2]
 bus = dbus.SessionBus()
@@ -87,6 +93,85 @@ def fresh():
     open(LOG, "w").close()
 
 
+def complete_png(png, width, height):
+    # A truncated PNG can still yield a correctly sized pixbuf, even with no pixels.
+    header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", width, height)
+    if not png.startswith(header) or not png.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"):
+        return None
+    # The driver emits non-interlaced PNGs. An Adam7 preview can fill the whole canvas.
+    if len(png) < 33 or png[28] != 0:
+        return None
+    rows = set()
+
+    def updated(loader, x, y, w, h):
+        if x == 0 and w == width:
+            rows.update(range(y, y + h))
+
+    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+    loader.connect("area-updated", updated)
+    try:
+        written = loader.write(png)
+    finally:
+        closed = loader.close()
+    if written and closed and len(rows) == height:
+        return loader.get_pixbuf()
+    return None
+
+
+def click_with_capture(window):
+    # A click test only exercises screenshot coordinates after a valid capture.
+    reply = d.rpc(
+        "tools/call",
+        {
+            "name": "get_window_state",
+            "arguments": {
+                "pid": window["pid"],
+                "window_id": window["window_id"],
+                "include_accessibility_tree": False,
+                "max_image_dimension": 0,
+            },
+        },
+    )
+    capture = reply.get("result") if "error" not in reply else None
+    if not isinstance(capture, dict) or capture.get("isError", False) is not False:
+        return True, "get_window_state failed", []
+    state = capture.get("structuredContent")
+    if not isinstance(state, dict) or state.get("screenshot_frame_valid") is not True:
+        return True, "get_window_state: invalid screenshot frame", []
+    for field in ("pid", "window_id"):
+        if type(state.get(field)) is not int or state[field] != window[field]:
+            return True, f"get_window_state: unexpected {field}", []
+    content = capture.get("content")
+    if not isinstance(content, list):
+        return True, "get_window_state: missing PNG", []
+    image = next(
+        (item for item in content if isinstance(item, dict) and item.get("type") == "image"), {}
+    )
+    data = image.get("data")
+    if image.get("mimeType") != "image/png" or not isinstance(data, str) or not data:
+        return True, "get_window_state: missing PNG", []
+    try:
+        png = base64.b64decode(data, validate=True)
+        pixbuf = complete_png(png, window["width"], window["height"])
+    except (ValueError, GLib.Error):
+        return True, "get_window_state: invalid PNG", []
+    if pixbuf is None:
+        return True, "get_window_state: incomplete, interlaced or wrong-sized PNG", []
+    activate("B")
+    fresh()
+    err, text = d.call(
+        "click",
+        {
+            "pid": window["pid"],
+            "window_id": window["window_id"],
+            "x": window["width"] // 2,
+            "y": window["height"] // 2,
+            **fg,
+        },
+    )
+    return err, text, log()
+
+
 results = []
 
 
@@ -121,28 +206,7 @@ check(
 
 # 2. Pixel click on A while B is active.
 # The driver takes pixel coordinates only from a screenshot it has read.
-d.call(
-    "get_window_state",
-    {
-        "pid": A["pid"],
-        "window_id": A["window_id"],
-        "include_accessibility_tree": False,
-        "max_image_dimension": 0,
-    },
-)
-activate("B")
-fresh()
-err, text = d.call(
-    "click",
-    {
-        "pid": A["pid"],
-        "window_id": A["window_id"],
-        "x": A["width"] // 2,
-        "y": A["height"] // 2,
-        **fg,
-    },
-)
-got = log()
+err, text, got = click_with_capture(A)
 check(
     "2 click on A while B active",
     not err and "A click 1" in got and not any(x.startswith("B") for x in got),
@@ -220,28 +284,7 @@ check(
 )
 
 # 7. Pixel click on the Xwayland window X while B is active.
-d.call(
-    "get_window_state",
-    {
-        "pid": X["pid"],
-        "window_id": X["window_id"],
-        "include_accessibility_tree": False,
-        "max_image_dimension": 0,
-    },
-)
-activate("B")
-fresh()
-err, text = d.call(
-    "click",
-    {
-        "pid": X["pid"],
-        "window_id": X["window_id"],
-        "x": X["width"] // 2,
-        "y": X["height"] // 2,
-        **fg,
-    },
-)
-got = log()
+err, text, got = click_with_capture(X)
 check(
     "7 click on Xwayland X while B active",
     not err and "X click 1" in got and not any(x.startswith("B") for x in got),

@@ -191,6 +191,14 @@ def _point(x: float, y: float) -> dict:
     return {"x": float(x), "y": float(y)}
 
 
+def _button_at(x: Optional[float], y: Optional[float], button: str) -> dict:
+    """A press or release. Without a position it happens where the pointer is."""
+    action: dict = {"button": _button(button)}
+    if x is not None and y is not None:
+        action["position"] = _point(x, y)
+    return action
+
+
 def _abnormal_end(exit_info: Any) -> Optional[str]:
     """Why a command did not run to its own end, or ``None`` when it did."""
     if exit_info.timed_out:
@@ -755,11 +763,23 @@ class EnvTransport(Transport):
             },
         )
 
-    async def _do_mouse_down(self, client: Any, x: float, y: float, button: str = "left") -> None:
-        await self._pointer(client, {"down": {"position": _point(x, y), "button": _button(button)}})
+    async def _do_mouse_down(
+        self,
+        client: Any,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        button: str = "left",
+    ) -> None:
+        await self._pointer(client, {"down": _button_at(x, y, button)})
 
-    async def _do_mouse_up(self, client: Any, x: float, y: float, button: str = "left") -> None:
-        await self._pointer(client, {"up": {"position": _point(x, y), "button": _button(button)}})
+    async def _do_mouse_up(
+        self,
+        client: Any,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        button: str = "left",
+    ) -> None:
+        await self._pointer(client, {"up": _button_at(x, y, button)})
 
     async def _do_drag(self, client: Any, path: list, button: str = "left", **_: Any) -> None:
         if len(path) < 2:

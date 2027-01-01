@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BridgeProvider, expiresInText, useMachines } from "@/bridge";
 import { HostError, type DataAdapter } from "@/bridge/adapter";
 import { createDemoAdapter, type DemoOptions } from "@/bridge/adapters/demo";
+import { DEMO_PAIRING_POLLS } from "@/bridge/adapters/demo/settings";
 import { unavailableCore } from "@/bridge/core";
 import type { PairingCode } from "@/bridge/contracts/devices";
 import { AddComputerSheet, agentPrompt, type AddView } from "@/components/add-computer-sheet";
@@ -43,12 +44,8 @@ function host(options: DemoOptions = {}, overrides: Override | ((base: DataAdapt
   return { adapter, calls, base };
 }
 
-/** A host whose other computer never uses the code (to look at a page while it waits). */
-const neverUsed = (base: DataAdapter): Override => ({
-  "machines.list": async () => ((await base.call("machines.list", {})) as { id: string }[]).filter((r) => r.id !== "m_pair_demo"),
-  "devices.pairingCodes": async () =>
-    ((await base.call("devices.pairingCodes", {})) as PairingCode[]).map((c) => ({ ...c, state: c.state === "used" ? "active" : c.state, machine: null })),
-});
+/** The other computer never uses the code (to look at a page while it waits). */
+const neverUsed: DemoOptions = { pairingUnused: true };
 
 function Harness(props: {
   team?: string | null;
@@ -103,7 +100,7 @@ const back = () => fireEvent.click(document.querySelector("[data-add-back]")!);
 describe("Add a machine: the methods", () => {
   // Device test 10 Nov: five equal rows, and "Enter a code" both as a row and in the footer.
   it("shows the usual way in full, the other ways one tap away, and says Enter a code only for a code made elsewhere", async () => {
-    const { adapter, calls } = host({}, neverUsed);
+    const { adapter, calls } = host(neverUsed);
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     expect(view()).toBe("pick");
@@ -141,11 +138,9 @@ describe("Add a machine: the methods", () => {
 
   it("Sign in there: the install link and this account, then waits for any new machine", async () => {
     let extra = false;
-    const { adapter } = host({}, (base) => ({
-      ...neverUsed(base),
+    const { adapter } = host(neverUsed, (base) => ({
       "machines.list": async () => {
-        // Only the computer that signs in is new (not the demo's paired one).
-        const rows = ((await base.call("machines.list", {})) as { id: string }[]).filter((r) => r.id !== "m_pair_demo");
+        const rows = await base.call("machines.list", {});
         return extra ? [...rows, { id: "m_new", name: "Office Mac", via: "relay", online: true, os: "macos", limits: [] }] : rows;
       },
     }));
@@ -165,10 +160,9 @@ describe("Add a machine: the methods", () => {
 
   it("machines listed in the first moments after opening are the account's own, not new", async () => {
     let late = false;
-    const { adapter } = host({}, (base) => ({
-      ...neverUsed(base),
+    const { adapter } = host(neverUsed, (base) => ({
       "machines.list": async () => {
-        const rows = ((await base.call("machines.list", {})) as { id: string }[]).filter((r) => r.id !== "m_pair_demo");
+        const rows = await base.call("machines.list", {});
         return late ? [...rows, { id: "m_late", name: "Late relay row", via: "relay", online: false, os: "linux", limits: [] }] : rows;
       },
     }));
@@ -185,7 +179,7 @@ describe("Add a machine: the methods", () => {
   });
 
   it("Open a link: the one-time link to copy", async () => {
-    const { adapter } = host({}, neverUsed);
+    const { adapter } = host(neverUsed);
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("link"));
@@ -195,7 +189,7 @@ describe("Add a machine: the methods", () => {
   });
 
   it("Scan a QR code: the same link, big", async () => {
-    const { adapter } = host({}, neverUsed);
+    const { adapter } = host(neverUsed);
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("qr"));
@@ -205,7 +199,7 @@ describe("Add a machine: the methods", () => {
   });
 
   it("Run a command: one command for macOS and Linux, and Windows behind a quiet switch", async () => {
-    const { adapter } = host({}, neverUsed);
+    const { adapter } = host(neverUsed);
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("command"));
@@ -220,7 +214,7 @@ describe("Add a machine: the methods", () => {
   });
 
   it("Type a code there: the code big, with how long it works", async () => {
-    const { adapter } = host({}, neverUsed);
+    const { adapter } = host(neverUsed);
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("code"));
@@ -255,8 +249,7 @@ describe("Add a machine: states", () => {
 
   it("renews the code, the link, the command and the prompt by itself when it expires", async () => {
     let made = 0;
-    const { adapter, calls } = host({}, (base) => ({
-      ...neverUsed(base),
+    const { adapter, calls } = host(neverUsed, (base) => ({
       // The first code lapses a moment after it is shown.
       "devices.createPairingCode": async (args) => {
         const code = (await base.call("devices.createPairingCode", args as never)) as PairingCode;
@@ -288,7 +281,7 @@ describe("Add a machine: states", () => {
   });
 
   it("revokes from the menu, says so, and makes a new code on request", async () => {
-    const { adapter, calls } = host({}, neverUsed);
+    const { adapter, calls } = host(neverUsed);
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("code"));
@@ -308,8 +301,7 @@ describe("Add a machine: states", () => {
 
   it("says so when the code could not be revoked, keeps it shown as working, and revokes it on another try", async () => {
     let refuse = true;
-    const { adapter, calls } = host({}, (base) => ({
-      ...neverUsed(base),
+    const { adapter, calls } = host(neverUsed, (base) => ({
       "devices.revokePairingCode": (args) =>
         refuse ? Promise.reject(new Error("the relay did not answer")) : base.call("devices.revokePairingCode", args as { id: string }),
     }));
@@ -333,6 +325,10 @@ describe("Add a machine: states", () => {
     expect(phase()).toBe("ready");
     expect(status()).not.toMatch(/revoked/);
 
+    // However long the person takes, a code nobody used can still be revoked.
+    const reads = () => calls.filter((c) => c === "devices.pairingCodes").length;
+    const before = reads();
+    await waitFor(() => expect(reads()).toBeGreaterThan(before + DEMO_PAIRING_POLLS));
     refuse = false;
     await revoke();
     await waitFor(() => expect(phase()).toBe("revoked"));
@@ -341,7 +337,7 @@ describe("Add a machine: states", () => {
   });
 
   it("Set it up by hand goes to Sign in there", async () => {
-    const { adapter } = host({}, neverUsed);
+    const { adapter } = host(neverUsed);
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("command"));
@@ -511,8 +507,7 @@ describe("Add a machine: for a team", () => {
 describe("Have a code? Enter it (this machine joins)", () => {
   it("opens from the footer, waits for a whole code, then adds this machine", async () => {
     const joined: Record<string, unknown>[] = [];
-    const { adapter } = host({}, (base) => ({
-      ...neverUsed(base),
+    const { adapter } = host(neverUsed, (base) => ({
       "host.joinWithCode": (args) => {
         joined.push(args);
         return base.call("host.joinWithCode", args as never);

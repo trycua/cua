@@ -990,30 +990,31 @@ export class AppModel {
   /**
    * Delete (after the page's confirmation): the row shows Deleting at once,
    * and goes when the SDK's delete returns; a failure restores it with the
-   * banner. `removeOnly` forgets the Space and keeps it running.
+   * banner. `removeOnly` forgets the Space and keeps it running. Resolves
+   * once it is gone and rejects with why it is not.
    */
-  delete(space: AppSpace, removeOnly = false): void {
+  async delete(space: AppSpace, removeOnly = false): Promise<void> {
     // A failed create is only removed from the list.
     if (this.native.appCreatesIsPending(space.id)) {
       this.sendCreate(new this.native.AppCreateAction.Dismiss({ id: space.id }));
       return;
     }
-    if (this.isDeleting(space.id)) return;
+    if (this.isDeleting(space.id)) throw new Error(`${space.name} is already going.`);
     this.recordFeature("space_delete");
     const detail = this.native.appSpaceDetail(space);
     this.sendCreate(new this.native.AppCreateAction.DeleteStart({ id: space.id, now: AppModel.nowMs() }));
     this.usage.delete(space.id);
     this.thumbnails.remove(space.id);
-    void (async () => {
-      try {
-        await this.backend.remove(space.id, removeOnly || detail.removeOnly);
-        this.sendCreate(new this.native.AppCreateAction.DeleteDone({ id: space.id }));
-        await this.refresh(true);
-      } catch (error) {
-        this.sendCreate(new this.native.AppCreateAction.DeleteFail({ id: space.id }));
-        this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
-      }
-    })();
+    try {
+      await this.backend.remove(space.id, removeOnly || detail.removeOnly);
+    } catch (error) {
+      this.sendCreate(new this.native.AppCreateAction.DeleteFail({ id: space.id }));
+      this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
+      throw error;
+    }
+    this.sendCreate(new this.native.AppCreateAction.DeleteDone({ id: space.id }));
+    // It is gone, whether or not the list can be read now: the poll reads it again.
+    await this.refresh(true).catch((error) => console.warn(`[cua-spaces] the list after a delete: ${words(error)}`));
   }
 
   /**

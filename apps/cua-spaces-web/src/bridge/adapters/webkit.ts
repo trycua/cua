@@ -713,7 +713,11 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     },
     "spaces.delete": async ({ spaceId, removeOnly }) => {
       // `AppModel.delete(_:removeOnly:)`: only "Remove from List" sends it.
-      await request("spaces.delete", removeOnly ? { id: spaceId, removeOnly: true } : { id: spaceId });
+      const args = removeOnly ? { id: spaceId, removeOnly: true } : { id: spaceId };
+      // The Electron shell says how the delete ended to a page that waits (a cloud's teardown takes
+      // minutes: no timeout). The SwiftUI host only answers as it starts.
+      if (electron) await request("spaces.delete", { ...args, wait: true }, null);
+      else await request("spaces.delete", args);
       return "";
     },
     // The host marks each row deleting as it goes and answers once all are done.

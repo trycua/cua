@@ -1,4 +1,4 @@
-"""``cb interact``: open a task's sandbox, run its setup and hand it to you."""
+"""``cb interact``: open a task's environment, run its setup and hand it to you."""
 
 import asyncio
 import os
@@ -138,11 +138,14 @@ async def _execute_async(args):
 async def _execute_native_interactive(
     args, env_path: Path, default_image: Optional[str] = None
 ) -> int:
-    """Open the task's sandbox, run setup and hand it to the user."""
+    """Open the task's environment, run setup and hand it to the user.
+
+    A dataset task has no sandbox: its session only shows a screenshot.
+    """
     from cua_bench import make
-    from cua_bench.computers.remote import RemoteDesktopSession
     from cua_bench.environment import call_function
-    from cua_bench.sandboxes import explain_error, open_sandbox
+    from cua_bench.runner.batch_runner import environment_for
+    from cua_bench.sandboxes import explain_error
     from cua_bench.targets import TargetError, resolve_env_spec
 
     from .run import target_from_args
@@ -172,10 +175,13 @@ async def _execute_native_interactive(
         print(f"{RED}{error}{RESET}")
         return 1
 
-    print(
-        f"{CYAN}Starting {spec.os_type} {spec.kind} on {target.on} "
-        f"({spec.backend(target.on)}): {spec.image_label}{RESET}"
-    )
+    if spec.needs_sandbox:
+        print(
+            f"{CYAN}Starting {spec.os_type} {spec.kind} on {target.on} "
+            f"({spec.backend(target.on)}): {spec.image_label}{RESET}"
+        )
+    else:
+        print(f"{CYAN}Starting {spec.image_label}{RESET}")
 
     def on_progress(event) -> None:
         if event.stage == "ready":
@@ -199,10 +205,9 @@ async def _execute_native_interactive(
         env.max_steps = int(args.max_steps)
 
     try:
-        async with open_sandbox(spec, target, on_progress=on_progress) as sandbox:
-            session = RemoteDesktopSession.attach(
-                sandbox, os_type=spec.os_type, width=spec.width, height=spec.height
-            )
+        opener, attach = environment_for(spec)
+        async with opener(spec, target, on_progress=on_progress) as sandbox:
+            session = attach(sandbox, spec)
             session.env = env
             env.session = session
             env.current_task = task_cfg
@@ -221,14 +226,25 @@ async def _execute_native_interactive(
                 await call_function(env.solve_task_fn, task_cfg, session)
                 print(f"{GREEN}✓ Oracle solution ran{RESET}")
 
-            await _show_display(sandbox, open_browser=_wants_browser(args))
+            if spec.needs_sandbox:
+                await _show_display(sandbox, open_browser=_wants_browser(args))
+            else:
+                print(
+                    f"{YELLOW}Display: not available (a dataset task is a screenshot; "
+                    f"--screenshot FILE saves it){RESET}"
+                )
 
             if getattr(args, "screenshot", None):
                 Path(args.screenshot).write_bytes(await session.screenshot())
                 print(f"{GREEN}✓ Screenshot saved to {args.screenshot}{RESET}")
 
             if not getattr(args, "no_wait", False):
-                print(f"\n{GREY}Sandbox is open. Press Enter to evaluate and release it...{RESET}")
+                prompt = (
+                    "Sandbox is open. Press Enter to evaluate and release it..."
+                    if spec.needs_sandbox
+                    else "Press Enter to evaluate..."
+                )
+                print(f"\n{GREY}{prompt}{RESET}")
                 await asyncio.get_running_loop().run_in_executor(None, input)
 
             if env.evaluate_task_fn:
@@ -236,7 +252,8 @@ async def _execute_native_interactive(
                 print(f"{YELLOW}✓ Evaluation result: {BOLD}{result}{RESET}")
                 if trace_out:
                     env.tracing.record("evaluate", {"result": result})
-        print(f"{GREEN}✓ Sandbox released{RESET}")
+        if spec.needs_sandbox:
+            print(f"{GREEN}✓ Sandbox released{RESET}")
         if trace_out:
             env.tracing.save_to_disk(str(trace_out))
             print(f"{GREEN}✓ Trace saved to: {trace_out}{RESET}")

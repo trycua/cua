@@ -169,6 +169,21 @@ def _dataset_session(sandbox: Any, spec: EnvSpec) -> Any:
     return DatasetSession(width=spec.width, height=spec.height)
 
 
+def environment_for(
+    spec: EnvSpec,
+    opener: Opener = open_sandbox,
+    attach: Callable[[Any, EnvSpec], Any] = _attach_session,
+) -> tuple[Opener, Callable[[Any, EnvSpec], Any]]:
+    """How to open ``spec``'s environment and attach a session to it.
+
+    ``opener`` and ``attach`` for a task with a sandbox. A dataset task opens
+    nothing (its opener yields ``None``) and gets a ``DatasetSession``.
+    """
+    if spec.needs_sandbox:
+        return opener, attach
+    return _no_sandbox, _dataset_session
+
+
 class BatchRunner:
     def __init__(
         self,
@@ -293,9 +308,7 @@ class BatchRunner:
         (job.output_dir / "result.json").unlink(missing_ok=True)
         self._status(job, "starting")
 
-        opener, attach = self._opener, self._attach
-        if not spec.needs_sandbox:
-            opener, attach = _no_sandbox, _dataset_session
+        opener, attach = environment_for(spec, self._opener, self._attach)
 
         def on_progress(event: Progress) -> None:
             print(f"[sandbox] {event.stage}: {event.message}")

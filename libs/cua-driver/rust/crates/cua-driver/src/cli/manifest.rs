@@ -9,9 +9,9 @@ use clap::{Arg, ArgAction, Command, CommandFactory};
 use serde_json::{json, Value};
 
 pub(super) fn build() -> Value {
-    let binary = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.to_str().map(str::to_owned))
+    let binary = crate::connect::stable_binary_path()
+        .to_str()
+        .map(str::to_owned)
         .unwrap_or_else(|| "cua-driver".to_owned());
     let mut root = super::Cli::command();
     root.build();

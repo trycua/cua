@@ -615,18 +615,12 @@ fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
     (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
 }
 
-// Qt rounds widget origins to integer logical pixels before scaling UIA bounds
-// and shrinks QWidgetPrivate::pointInsideRectAndMask by 1 logical pixel on
-// right/bottom. Return (sibling_pad, lead, trail, min_span) for safe posting.
-fn qt_hit_padding(dpi: Option<(u32, bool)>) -> Option<(i64, i64, i64, i64)> {
-    let (dpi, mixed) = dpi.filter(|&(d, _)| d >= 96)?;
-    let scale = i64::from(dpi.div_ceil(96));
-    if !mixed && dpi == 96 {
-        return Some((0, 0, 0, 2));
-    }
-    let fractional = i64::from(mixed || dpi % 96 != 0);
-    let shift = scale + fractional;
-    Some((shift, shift, shift + scale - 1, 2 * scale + fractional))
+#[derive(Clone)]
+struct QtScaleProbe {
+    j: i64,
+    left_edge: bool,
+    edge_point: (i32, i32),
+    hit_runtime_id: Vec<i32>,
 }
 
 #[derive(Clone, Default)]
@@ -663,7 +657,7 @@ fn qt_ancestor_allows_posting(role: UIA_CONTROLTYPE_ID) -> bool {
 fn evaluate_qt_cached_chain(
     root_hwnd: HWND,
     requested_point: Option<(i32, i32)>,
-    dpi: Option<(u32, bool)>,
+    probe: Option<&QtScaleProbe>,
     levels: &[QtCachedLevel],
     in_bounds: impl Fn((i32, i32)) -> bool,
     belongs_to_root: impl Fn(HWND) -> bool,
@@ -683,9 +677,42 @@ fn evaluate_qt_cached_chain(
     }) else {
         return Unreadable;
     };
-    let Some((pad, lead, trail, min_span)) = qt_hit_padding(dpi) else {
+    let Some(probe) =
+        probe.filter(|p| (1..=i64::from(i32::MAX)).contains(&p.j) && !p.hit_runtime_id.is_empty())
+    else {
         return OffscreenOrClipped;
     };
+    let probe_ok = levels.len() >= 2
+        && node.runtime_id.as_deref() != Some(probe.hit_runtime_id.as_slice())
+        && node.rect.is_some_and(|r| {
+            if probe.left_edge {
+                r.left == probe.edge_point.0 && (r.top..r.bottom).contains(&probe.edge_point.1)
+            } else {
+                r.top == probe.edge_point.1 && (r.left..r.right).contains(&probe.edge_point.0)
+            }
+        })
+        && (levels[..levels.len() - 1]
+            .iter()
+            .any(|l| l.node.runtime_id.as_deref() == Some(probe.hit_runtime_id.as_slice()))
+            || levels[levels.len() - 2].children.iter().any(|c| {
+                c.runtime_id.as_deref() == Some(probe.hit_runtime_id.as_slice())
+                    && c.offscreen != Some(true)
+                    && c.role.is_some_and(|role| {
+                        !matches!(
+                            role,
+                            UIA_CheckBoxControlTypeId | UIA_RadioButtonControlTypeId
+                        )
+                    })
+                    && c.rect
+                        .is_some_and(|sr| !point_in_rect_half_open(probe.edge_point, sr))
+            }));
+    if !probe_ok {
+        return OffscreenOrClipped;
+    }
+    // An accepted ElementFromPoint probe at `left - j` (or `top - j`) bounds Qt's
+    // effective scale factor (including QT_SCALE_FACTOR) by `s = 2*j + 2`.
+    let scale = 2 * probe.j + 2;
+    let (pad, lead, trail, min_span) = (scale + 1, scale + 1, 2 * scale, 3 * scale + 2);
     let (px, py) = (i64::from(pt.0), i64::from(pt.1));
     let hit = |r: RECT| {
         let (l, t, right, b) = (
@@ -767,15 +794,19 @@ fn evaluate_qt_cached_chain(
     Onscreen(pt)
 }
 
-unsafe fn qt_cached_hit(element: &IUIAutomationElement) -> QtCachedNode {
-    let runtime_id = element
-        .GetCachedPropertyValue(UIA_RuntimeIdPropertyId)
-        .ok()
-        .filter(|v| v.vt() == (VT_ARRAY | VT_I4))
+unsafe fn variant_runtime_id(v: windows::Win32::System::Variant::VARIANT) -> Option<Vec<i32>> {
+    (v.vt() == (VT_ARRAY | VT_I4))
         // The VARIANT owns this array.
-        .and_then(|v| super::read_i32_safearray(v.Anonymous.Anonymous.Anonymous.parray));
+        .then(|| super::read_i32_safearray(v.Anonymous.Anonymous.Anonymous.parray))
+        .flatten()
+}
+
+unsafe fn qt_cached_hit(element: &IUIAutomationElement) -> QtCachedNode {
     QtCachedNode {
-        runtime_id,
+        runtime_id: element
+            .GetCachedPropertyValue(UIA_RuntimeIdPropertyId)
+            .ok()
+            .and_then(|v| variant_runtime_id(v)),
         rect: element.CachedBoundingRectangle().ok(),
         offscreen: read_cached_bool_strict(element, UIA_IsOffscreenPropertyId),
         role: element.CachedControlType().ok(),
@@ -787,9 +818,10 @@ unsafe fn qt_cached_levels(
     uia: &IUIAutomation,
     element: &IUIAutomationElement,
     root: HWND,
+    j: i64,
     belongs: impl Fn(HWND) -> bool,
     cancelled: &AtomicBool,
-) -> Option<Vec<QtCachedLevel>> {
+) -> Option<(Vec<QtCachedLevel>, QtScaleProbe)> {
     let check = || (!cancelled.load(Ordering::Acquire)).then_some(());
     // Exclude documents and potentially huge item views before requesting any children.
     check()?;
@@ -820,14 +852,45 @@ unsafe fn qt_cached_levels(
         check()?;
         node = walker.GetParentElement(chain.last()?).ok()?;
     }
+    let j_px = i32::try_from(j).ok()?;
     check()?;
+    let root_rect = chain.last()?.CurrentBoundingRectangle().ok()?;
+    check()?;
+    let btn_rect = element.CurrentBoundingRectangle().ok()?;
+    let mid = control_center(btn_rect)?;
+    let (left_edge, probe_pt, edge_point) = if let Some(x) = btn_rect
+        .left
+        .checked_sub(j_px)
+        .filter(|&x| point_in_rect_half_open((x, mid.1), root_rect))
+    {
+        (true, (x, mid.1), (btn_rect.left, mid.1))
+    } else {
+        let y = btn_rect
+            .top
+            .checked_sub(j_px)
+            .filter(|&y| point_in_rect_half_open((mid.0, y), root_rect))?;
+        (false, (mid.0, y), (mid.0, btn_rect.top))
+    };
+    check()?;
+    let hit = uia
+        .ElementFromPoint(windows::Win32::Foundation::POINT {
+            x: probe_pt.0,
+            y: probe_pt.1,
+        })
+        .ok()?;
+    check()?;
+    let probe = QtScaleProbe {
+        j,
+        left_edge,
+        edge_point,
+        hit_runtime_id: variant_runtime_id(
+            hit.GetCurrentPropertyValue(UIA_RuntimeIdPropertyId).ok()?,
+        )?,
+    };
     let cache = uia.CreateCacheRequest().ok()?;
-    check()?;
     let filter = uia.ControlViewCondition().ok()?;
-    check()?;
     let scope = TreeScope(TreeScope_Element.0 | TreeScope_Children.0);
     cache.SetTreeScope(scope).ok()?;
-    check()?;
     cache.SetTreeFilter(&filter).ok()?;
     for id in [
         UIA_ControlTypePropertyId,
@@ -841,7 +904,6 @@ unsafe fn qt_cached_levels(
         UIA_IsSelectionItemPatternAvailablePropertyId,
         UIA_IsExpandCollapsePatternAvailablePropertyId,
     ] {
-        check()?;
         cache.AddProperty(id).ok()?;
     }
 
@@ -850,14 +912,8 @@ unsafe fn qt_cached_levels(
     for node in chain.iter().rev() {
         check()?;
         let updated = node.BuildUpdatedCache(&cache).ok()?;
-        check()?;
         let cached = super::nav::elements(updated.GetCachedChildren()).ok()?;
-        let mut children = Vec::with_capacity(cached.len());
-        for child in cached {
-            check()?;
-            children.push(qt_cached_hit(&child));
-        }
-        check()?;
+        let children = cached.iter().map(|c| qt_cached_hit(c)).collect();
         let flag = |id| read_cached_bool_strict(&updated, id);
         levels.push(QtCachedLevel {
             node: QtCachedNode {
@@ -872,7 +928,7 @@ unsafe fn qt_cached_levels(
             children,
         });
     }
-    Some(levels)
+    Some((levels, probe))
 }
 
 unsafe fn qt_native_cached_target(
@@ -883,25 +939,32 @@ unsafe fn qt_native_cached_target(
     cancelled: &AtomicBool,
 ) -> QtLiveClickTarget {
     let root = HWND(hwnd as *mut _);
-    let belongs =
-        |native| root_belongs_to_window(root, Some(native), |p, c| IsChild(p, c).as_bool());
-    let Some(levels) = qt_cached_levels(uia, element, root, belongs, cancelled) else {
-        return QtLiveClickTarget::OffscreenOrClipped;
-    };
-    let dpi = match (
+    let j = match (
         windows::Win32::UI::HiDpi::GetDpiForWindow(root),
         crate::win32::window_monitor_dpi(root),
     ) {
         (w, Some((mx, my))) if w >= 96 && mx >= 96 && my >= 96 => {
-            Some((w.max(mx).max(my), w != mx || w != my))
+            i64::from(w.max(mx).max(my).div_ceil(96)) / 2 + 1
         }
-        _ => None,
+        _ => return QtLiveClickTarget::OffscreenOrClipped,
+    };
+    let belongs =
+        |native| root_belongs_to_window(root, Some(native), |p, c| IsChild(p, c).as_bool());
+    let Some((levels, probe)) = qt_cached_levels(uia, element, root, j, belongs, cancelled) else {
+        return QtLiveClickTarget::OffscreenOrClipped;
     };
     let in_bounds = |(x, y)| {
         crate::input::point_in_window_bounds(hwnd, x, y)
             && crate::input::point_on_virtual_desktop(x, y)
     };
-    evaluate_qt_cached_chain(root, requested_point, dpi, &levels, in_bounds, belongs)
+    evaluate_qt_cached_chain(
+        root,
+        requested_point,
+        Some(&probe),
+        &levels,
+        in_bounds,
+        belongs,
+    )
 }
 
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
@@ -2008,19 +2071,36 @@ mod tests {
             levels
         }
 
-        fn evaluate(levels: &[QtCachedLevel], point: Option<(i32, i32)>) -> QtLiveClickTarget {
-            evaluate_at_dpi(levels, point, Some((96, false)))
+        fn probe_for(levels: &[QtCachedLevel], j: i64) -> Option<QtScaleProbe> {
+            let button = levels.last()?.node.rect?;
+            let mid = control_center(button)?;
+            let parent = levels
+                .len()
+                .checked_sub(2)
+                .and_then(|i| levels[i].node.runtime_id.clone())
+                .unwrap_or_else(|| vec![42, 999]);
+            Some(QtScaleProbe {
+                j,
+                left_edge: true,
+                edge_point: (button.left, mid.1),
+                hit_runtime_id: parent,
+            })
         }
 
-        fn evaluate_at_dpi(
+        fn evaluate(levels: &[QtCachedLevel], point: Option<(i32, i32)>) -> QtLiveClickTarget {
+            let probe = probe_for(levels, 1);
+            evaluate_with_probe(levels, point, probe.as_ref())
+        }
+
+        fn evaluate_with_probe(
             levels: &[QtCachedLevel],
             point: Option<(i32, i32)>,
-            dpi: Option<(u32, bool)>,
+            probe: Option<&QtScaleProbe>,
         ) -> QtLiveClickTarget {
             evaluate_qt_cached_chain(
                 ROOT,
                 point,
-                dpi,
+                probe,
                 levels,
                 |_| true,
                 |h| h == ROOT || h == CHILD,
@@ -2053,7 +2133,7 @@ mod tests {
             ] {
                 levels[1].node.role = Some(role);
                 assert_eq!(evaluate(&levels, None), Onscreen((50, 60)));
-                assert_eq!(evaluate(&levels, Some((40, 50))), Onscreen((40, 50)));
+                assert_eq!(evaluate(&levels, Some((45, 55))), Onscreen((45, 55)));
             }
         }
 
@@ -2087,15 +2167,18 @@ mod tests {
         #[test]
         fn coverage_uses_the_requested_pixel_or_the_button_center() {
             let mut levels = chain();
+            let wide = rect(40, 50, 120, 98);
+            levels[1].children[0].rect = Some(wide);
+            levels[2].node.rect = Some(wide);
             levels[1].children.push(QtCachedNode {
                 runtime_id: Some(vec![42, 99]),
-                rect: Some(rect(40, 50, 50, 70)),
+                rect: Some(rect(40, 50, 60, 98)),
                 offscreen: Some(false),
                 role: Some(UIA_ButtonControlTypeId),
                 ..Default::default()
             });
-            assert_eq!(evaluate(&levels, None), Onscreen((50, 60)));
-            assert_eq!(evaluate(&levels, Some((49, 60))), OffscreenOrClipped);
+            assert_eq!(evaluate(&levels, None), Onscreen((80, 74)));
+            assert_eq!(evaluate(&levels, Some((55, 74))), OffscreenOrClipped);
         }
 
         #[test]
@@ -2201,15 +2284,11 @@ mod tests {
         }
 
         #[test]
-        fn even_a_button_at_the_root_needs_a_runtime_id() {
+        fn root_only_button_keeps_semantic_delivery_without_probe_parent() {
             let [_, _, mut button] = chain();
             button.node.native = Some(ROOT);
-            let mut levels = [button];
-            assert_eq!(evaluate(&levels, None), Onscreen((50, 60)));
-            for id in [None, Some(vec![])] {
-                levels[0].node.runtime_id = id;
-                assert_eq!(evaluate(&levels, None), OffscreenOrClipped);
-            }
+            let levels = [button];
+            assert_eq!(evaluate(&levels, None), OffscreenOrClipped);
         }
 
         #[test]
@@ -2223,12 +2302,13 @@ mod tests {
                 semantic(|l| l[2].node.offscreen = value);
             }
             let mut levels = chain();
+            let probe = probe_for(&levels, 1);
             for point in [None, Some((50, 60))] {
                 assert_eq!(
                     evaluate_qt_cached_chain(
                         ROOT,
                         point,
-                        Some((96, false)),
+                        probe.as_ref(),
                         &levels,
                         |_| false,
                         |_| true,
@@ -2252,7 +2332,8 @@ mod tests {
         #[test]
         fn coordinates_must_remain_inside_the_last_half_open_button_rect() {
             let mut levels = chain();
-            assert_eq!(evaluate(&levels, Some((59, 69))), Onscreen((59, 69)));
+            assert_eq!(evaluate(&levels, Some((51, 61))), Onscreen((51, 61)));
+            assert_eq!(evaluate(&levels, Some((59, 69))), OffscreenOrClipped);
             for point in [(39, 60), (50, 49), (60, 60), (50, 70)] {
                 assert_eq!(evaluate(&levels, Some(point)), Unreadable);
             }
@@ -2272,8 +2353,8 @@ mod tests {
                 Some((-1, -1))
             );
             for (rect, center) in [
-                (rect(-359, -21, -356, -18), (-358, -20)),
-                (rect(i32::MIN, -2, i32::MAX, 0), (-1, -1)),
+                (rect(-373, -35, -342, -4), (-358, -20)),
+                (rect(i32::MIN, -10, i32::MAX, 10), (-1, 0)),
             ] {
                 let mut levels = chain();
                 levels[1].children[0].rect = Some(rect);
@@ -2283,7 +2364,7 @@ mod tests {
         }
 
         #[test]
-        fn scaled_edges_origin_rounding_and_thin_buttons_keep_semantic_delivery() {
+        fn scale_probe_and_padding_guard_independent_qt_scaling() {
             let mut levels = chain();
             let view = rect(0, 0, 500, 400);
             let button = rect(224, 224, 304, 272);
@@ -2293,32 +2374,93 @@ mod tests {
             levels[1].children[0].rect = Some(button);
             levels[2].node.rect = Some(button);
 
-            // 200% DPI (192): lead=2, trail=3 protects odd-origin rounding.
-            for safe in [(226, 226), (264, 248), (300, 248), (264, 268)] {
+            // j=1 (96 DPI -> S=4, pad=lead=5, trail=8, min_span=14) still guards
+            // QT_SCALE_FACTOR=2 even when the probe accepts.
+            let p1 = probe_for(&levels, 1).unwrap();
+            assert_eq!(
+                evaluate_with_probe(&levels, None, Some(&p1)),
+                Onscreen((264, 248))
+            );
+            for edge in [(228, 248), (296, 248), (302, 248), (264, 264), (264, 270)] {
                 assert_eq!(
-                    evaluate_at_dpi(&levels, Some(safe), Some((192, false))),
-                    Onscreen(safe),
-                    "safe {safe:?}"
-                );
-            }
-            for edge in [
-                (224, 248),
-                (225, 248),
-                (301, 248),
-                (302, 248),
-                (303, 248),
-                (264, 269),
-                (264, 270),
-                (264, 271),
-            ] {
-                assert_eq!(
-                    evaluate_at_dpi(&levels, Some(edge), Some((192, false))),
+                    evaluate_with_probe(&levels, Some(edge), Some(&p1)),
                     OffscreenOrClipped,
                     "edge {edge:?}"
                 );
             }
+            for safe in [(229, 248), (295, 248), (264, 263)] {
+                assert_eq!(
+                    evaluate_with_probe(&levels, Some(safe), Some(&p1)),
+                    Onscreen(safe),
+                    "safe {safe:?}"
+                );
+            }
 
-            // 200% DPI sibling exclusion pads by 2 px for odd-origin shift.
+            // Probe hitting button itself, unknown window, missing/invalid j, or
+            // stale edge keeps semantic delivery.
+            assert_eq!(evaluate_with_probe(&levels, None, None), OffscreenOrClipped);
+            for bad in [
+                QtScaleProbe {
+                    hit_runtime_id: levels[2].node.runtime_id.clone().unwrap(),
+                    ..p1.clone()
+                },
+                QtScaleProbe {
+                    hit_runtime_id: vec![99, 99],
+                    ..p1.clone()
+                },
+                QtScaleProbe {
+                    edge_point: (225, 248),
+                    ..p1.clone()
+                },
+                QtScaleProbe { j: 0, ..p1.clone() },
+            ] {
+                assert_eq!(
+                    evaluate_with_probe(&levels, None, Some(&bad)),
+                    OffscreenOrClipped
+                );
+            }
+
+            // Top-edge probe and adjacent non-overlapping sibling probe are accepted.
+            let top_probe = QtScaleProbe {
+                j: 1,
+                left_edge: false,
+                edge_point: (264, 224),
+                hit_runtime_id: levels[0].node.runtime_id.clone().unwrap(),
+            };
+            assert_eq!(
+                evaluate_with_probe(&levels, None, Some(&top_probe)),
+                Onscreen((264, 248))
+            );
+            let mut with_left_sib = chain();
+            with_left_sib[0].node.rect = Some(view);
+            with_left_sib[0].children[0].rect = Some(view);
+            with_left_sib[1].node.rect = Some(view);
+            with_left_sib[1].children[0].rect = Some(button);
+            with_left_sib[2].node.rect = Some(button);
+            with_left_sib[1].children.push(QtCachedNode {
+                runtime_id: Some(vec![42, 77]),
+                rect: Some(rect(144, 224, 224, 272)),
+                offscreen: Some(false),
+                role: Some(UIA_ButtonControlTypeId),
+                ..Default::default()
+            });
+            let sib_probe = QtScaleProbe {
+                hit_runtime_id: vec![42, 77],
+                ..p1.clone()
+            };
+            assert_eq!(
+                evaluate_with_probe(&with_left_sib, None, Some(&sib_probe)),
+                Onscreen((264, 248))
+            );
+            // Sibling overlapping the probed edge is rejected.
+            with_left_sib[1].children[1].rect = Some(rect(144, 224, 225, 272));
+            assert_eq!(
+                evaluate_with_probe(&with_left_sib, None, Some(&sib_probe)),
+                OffscreenOrClipped
+            );
+
+            // Odd-origin overlapping sibling B at 266 rejects A's midpoint (265,248)
+            // even at j=1 (96 DPI + QT_SCALE_FACTOR=2).
             let mut overlap = chain();
             let a = rect(224, 224, 306, 272);
             overlap[0].node.rect = Some(view);
@@ -2333,62 +2475,40 @@ mod tests {
                 role: Some(UIA_ButtonControlTypeId),
                 ..Default::default()
             });
+            let p_overlap = probe_for(&overlap, 1).unwrap();
             assert_eq!(
-                evaluate_at_dpi(&overlap, None, Some((192, false))),
+                evaluate_with_probe(&overlap, None, Some(&p_overlap)),
                 OffscreenOrClipped
             );
             assert_eq!(
-                evaluate_at_dpi(&overlap, Some((265, 248)), Some((192, false))),
+                evaluate_with_probe(&overlap, Some((265, 248)), Some(&p_overlap)),
                 OffscreenOrClipped
             );
             // Adjacent non-overlapping toolbar sibling still allows A's center.
             overlap[1].children[1].rect = Some(rect(306, 224, 386, 272));
             assert_eq!(
-                evaluate_at_dpi(&overlap, None, Some((192, false))),
+                evaluate_with_probe(&overlap, None, Some(&p_overlap)),
                 Onscreen((265, 248))
             );
 
-            // 125% / 150% DPI: fractional rounding adds 1 px (lead=3, trail=4).
-            for dpi in [120, 144] {
-                for edge in [(226, 248), (300, 248)] {
-                    assert_eq!(
-                        evaluate_at_dpi(&levels, Some(edge), Some((dpi, false))),
-                        OffscreenOrClipped
-                    );
-                }
-                for safe in [(227, 248), (299, 248)] {
-                    assert_eq!(
-                        evaluate_at_dpi(&levels, Some(safe), Some((dpi, false))),
-                        Onscreen(safe)
-                    );
-                }
-            }
-
-            // Unknown/invalid DPI fails closed to semantic delivery.
-            assert_eq!(evaluate_at_dpi(&levels, None, None), OffscreenOrClipped);
-            assert_eq!(
-                evaluate_at_dpi(&levels, None, Some((72, false))),
-                OffscreenOrClipped
-            );
-
-            // 1-logical-pixel buttons (and 2-logical-pixel buttons at 200% with
-            // odd-origin shift) keep semantic delivery on both routes.
-            for (thin, pt, dpi) in [
-                (rect(304, 224, 306, 272), (304, 248), (192, false)),
-                (rect(224, 224, 228, 272), (226, 248), (192, false)),
-                (rect(224, 272, 304, 274), (264, 272), (192, false)),
-                (rect(224, 224, 304, 228), (264, 226), (192, false)),
-                (rect(40, 50, 41, 70), (40, 60), (96, false)),
-                (rect(40, 50, 60, 51), (50, 50), (96, false)),
+            // 1- and 2-logical-pixel buttons at 96/200% DPI keep semantic delivery.
+            for (thin, pt, j) in [
+                (rect(304, 224, 306, 272), (304, 248), 2),
+                (rect(224, 224, 228, 272), (226, 248), 1),
+                (rect(224, 272, 304, 274), (264, 272), 2),
+                (rect(224, 224, 304, 228), (264, 226), 1),
+                (rect(40, 50, 41, 70), (40, 60), 1),
+                (rect(40, 50, 60, 51), (50, 50), 1),
             ] {
                 levels[1].children[0].rect = Some(thin);
                 levels[2].node.rect = Some(thin);
+                let pt_probe = probe_for(&levels, j);
                 assert_eq!(
-                    evaluate_at_dpi(&levels, None, Some(dpi)),
+                    evaluate_with_probe(&levels, None, pt_probe.as_ref()),
                     OffscreenOrClipped
                 );
                 assert_eq!(
-                    evaluate_at_dpi(&levels, Some(pt), Some(dpi)),
+                    evaluate_with_probe(&levels, Some(pt), pt_probe.as_ref()),
                     OffscreenOrClipped
                 );
             }

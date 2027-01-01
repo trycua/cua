@@ -8,8 +8,8 @@
 //! that find other apps (installed-app discovery, browser profiles) stay in
 //! the platform crates.
 //!
-//! Each field keeps the exact rule its old call site used, including the
-//! fallbacks, so moving a caller here changes no resolved path.
+//! An override that is set but empty counts as unset, as the installers treat
+//! it. Taken as given it would name the working directory.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -48,12 +48,10 @@ pub struct AppPaths {
     pub pid_file: String,
     /// Lock the daemon holds on [`Self::socket`] while it runs.
     pub pipe_lock: PathBuf,
-    /// Telemetry identity and markers: `CUA_DRIVER_TELEMETRY_HOME`, else
-    /// [`Self::home`].
+    /// Telemetry identity and markers: `CUA_DRIVER_TELEMETRY_HOME` when it is
+    /// not empty, else [`Self::home`].
     pub telemetry_dir: Option<PathBuf>,
-    /// Local skill-pack stage: `CUA_DRIVER_RS_HOME/skills`, else the product
-    /// home's `skills`. On Windows this product home is under `USERPROFILE`
-    /// even when `HOME` is set.
+    /// Local skill-pack stage: `<package_home>/skills`.
     pub skills_dir: Option<PathBuf>,
 }
 
@@ -76,22 +74,19 @@ impl AppPaths {
         let socket = socket(namespace, &cache_dir);
         let pid_file = pid_file(namespace, &cache_dir);
         let state_dir = state_dir(namespace, env);
-        let skills_dir = skills_home(namespace, env).map(|home| home.join("skills"));
         let package_home = package_home(namespace, env);
         Self {
             config_file: home.as_ref().map(|home| home.join("config.json")),
-            telemetry_dir: env(TELEMETRY_HOME_OVERRIDE)
-                .map(PathBuf::from)
-                .or_else(|| home.clone()),
+            telemetry_dir: override_dir(TELEMETRY_HOME_OVERRIDE, env).or_else(|| home.clone()),
             pipe_lock: pipe_lock(&socket, env),
             cache_dir: PathBuf::from(cache_dir),
             user_home,
             home,
+            skills_dir: package_home.as_ref().map(|home| home.join("skills")),
             package_home,
             state_dir,
             socket,
             pid_file,
-            skills_dir,
         }
     }
 
@@ -208,21 +203,16 @@ fn state_dir(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf
     root.join(namespace)
 }
 
-fn skills_home(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(home) = var_string(env, DRIVER_HOME_OVERRIDE) {
-        return Some(PathBuf::from(home));
-    }
-    let user_home = if cfg!(windows) {
-        var_string(env, "USERPROFILE")
-    } else {
-        var_string(env, "HOME")
-    }?;
-    Some(PathBuf::from(user_home).join(format!(".{namespace}")))
+/// The directory an override variable names, unless it is empty.
+fn override_dir(name: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    env(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn package_home(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(home) = env(DRIVER_HOME_OVERRIDE).filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(home));
+    if let Some(home) = override_dir(DRIVER_HOME_OVERRIDE, env) {
+        return Some(home);
     }
     let user_home = if cfg!(windows) {
         env("USERPROFILE")

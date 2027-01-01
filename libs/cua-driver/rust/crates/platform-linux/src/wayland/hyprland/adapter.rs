@@ -24,7 +24,10 @@ impl WaylandCompositor for Adapter {
             let (windows, monitors) =
                 windows_with_monitors().context("Hyprland window enumeration unavailable")?;
             let windows = windows.into_iter().map(listed).collect();
-            let frame = serde_json::from_value::<Vec<DisplayMonitor>>(monitors)
+            let frame = monitors
+                .into_iter()
+                .map(ListedMonitor::display)
+                .collect::<Option<Vec<_>>>()
                 .context("invalid Hyprland monitor geometry")
                 .and_then(|monitors| desktop_frame_from_monitors(&monitors));
             Ok(Listing::with_frame(apply_pid_filter(windows, pid), frame))

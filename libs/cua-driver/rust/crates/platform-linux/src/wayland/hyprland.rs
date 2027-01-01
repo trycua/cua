@@ -72,7 +72,7 @@ struct Client {
 }
 
 #[derive(Deserialize)]
-struct Monitor {
+struct ListedMonitor {
     #[serde(rename = "activeWorkspace")]
     active_workspace: Workspace,
     #[serde(rename = "specialWorkspace")]
@@ -81,6 +81,51 @@ struct Monitor {
     /// is visible to the user.
     #[serde(rename = "dpmsStatus", default = "powered_by_default")]
     dpms_status: bool,
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(rename = "mirrorOf", default)]
+    mirror_of: String,
+    width: Option<Geometry<u32>>,
+    height: Option<Geometry<u32>>,
+    scale: Option<Geometry<f64>>,
+    x: Option<Geometry<i32>>,
+    y: Option<Geometry<i32>>,
+    transform: Option<Geometry<u32>>,
+}
+
+// Malformed geometry must not discard the workspaces in this reply.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Geometry<T> {
+    Valid(T),
+    Invalid(serde::de::IgnoredAny),
+}
+
+impl ListedMonitor {
+    fn display(self) -> Option<DisplayMonitor> {
+        fn valid<T>(field: Option<Geometry<T>>) -> Option<T> {
+            match field? {
+                Geometry::Valid(value) => Some(value),
+                Geometry::Invalid(_) => None,
+            }
+        }
+        Some(DisplayMonitor {
+            id: self.id,
+            name: self.name,
+            disabled: self.disabled,
+            mirror_of: self.mirror_of,
+            dpms_status: self.dpms_status,
+            width: valid(self.width)?,
+            height: valid(self.height)?,
+            scale: valid(self.scale)?,
+            x: valid(self.x)?,
+            y: valid(self.y)?,
+            transform: valid(self.transform)?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -713,12 +758,9 @@ pub fn list_windows() -> Result<Vec<Window>> {
     windows_with_monitors().map(|(windows, _)| windows)
 }
 
-/// Workspace visibility is required for enumeration. A missing or invalid
-/// display rectangle affects only callers that need the desktop frame.
-fn windows_with_monitors() -> Result<(Vec<Window>, serde_json::Value)> {
-    let monitors: serde_json::Value = query("j/monitors")?;
-    let active =
-        active_workspaces(Vec::deserialize(&monitors).context("invalid Hyprland IPC JSON")?);
+fn windows_with_monitors() -> Result<(Vec<Window>, Vec<ListedMonitor>)> {
+    let monitors: Vec<_> = query("j/monitors")?;
+    let active = active_workspaces_of(&monitors);
     let windows = windows_from_clients(query("j/clients")?, &active)?;
     Ok((windows, monitors))
 }
@@ -727,10 +769,10 @@ fn windows_with_monitors() -> Result<(Vec<Window>, serde_json::Value)> {
 /// are not visible while another output is on. With every output in standby the
 /// display is only idle, so its workspaces stay on screen. An absent workspace
 /// id (see [`Workspace::id`]) reads as 0 and is dropped here.
-fn active_workspaces(monitors: Vec<Monitor>) -> HashSet<i64> {
+fn active_workspaces_of(monitors: &[ListedMonitor]) -> HashSet<i64> {
     let any_powered = monitors.iter().any(|m| m.dpms_status);
     monitors
-        .into_iter()
+        .iter()
         .filter(|m| m.dpms_status || !any_powered)
         .flat_map(|m| [m.active_workspace.id, m.special_workspace.id])
         .filter(|id| *id != 0)
@@ -777,7 +819,7 @@ pub fn move_cursor(x: f64, y: f64) -> Result<()> {
 /// Whether any output is in DPMS standby. The plugin refuses all isolated
 /// and foreground input then (`session_unavailable`), by design.
 pub fn any_output_asleep() -> Result<bool> {
-    let monitors: Vec<Monitor> = query("j/monitors")?;
+    let monitors: Vec<ListedMonitor> = query("j/monitors")?;
     Ok(monitors.iter().any(|monitor| !monitor.dpms_status))
 }
 
@@ -2204,7 +2246,7 @@ mod tests {
         assert!(serde_json::from_value::<DisplayMonitor>(value).is_err());
     }
 
-    // Only the fields `Monitor` reads are kept from the real `j/monitors` reply.
+    // Workspace fields from a real `j/monitors` reply.
     // Hyprland 0.57.0 omits `id` from an unused `specialWorkspace`.
     const MONITORS_WITHOUT_SPECIAL_ID: &str = r#"[
         {
@@ -2227,13 +2269,44 @@ mod tests {
 
     #[test]
     fn monitor_reply_accepts_a_special_workspace_without_an_id() {
-        let without_id: Vec<Monitor> = serde_json::from_str(MONITORS_WITHOUT_SPECIAL_ID).unwrap();
-        assert_eq!(active_workspaces(without_id), HashSet::from([1]));
+        let without_id: Vec<ListedMonitor> =
+            serde_json::from_str(MONITORS_WITHOUT_SPECIAL_ID).unwrap();
+        assert_eq!(active_workspaces_of(&without_id), HashSet::from([1]));
 
         // A reported id still decides visibility, so the tolerance above does
         // not hide windows on a special workspace.
-        let with_id: Vec<Monitor> = serde_json::from_str(MONITORS_WITH_SPECIAL_ID).unwrap();
-        assert_eq!(active_workspaces(with_id), HashSet::from([1, -99]));
+        let with_id: Vec<ListedMonitor> = serde_json::from_str(MONITORS_WITH_SPECIAL_ID).unwrap();
+        assert_eq!(active_workspaces_of(&with_id), HashSet::from([1, -99]));
+    }
+
+    #[test]
+    fn listing_requires_workspace_metadata_but_keeps_windows_with_bad_geometry() {
+        let value = serde_json::json!({
+            "activeWorkspace":{"id":7}, "specialWorkspace":{}, "width":1280, "height":720,
+            "scale":1, "x":-400, "y":300, "transform":0
+        });
+        for key in ["activeWorkspace", "specialWorkspace"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<ListedMonitor>(missing).is_err());
+        }
+        for key in ["width", "height", "scale", "x", "y", "transform"] {
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::json!("unknown"),
+                serde_json::json!({"bad":1}),
+            ] {
+                let mut malformed = value.clone();
+                malformed[key] = invalid;
+                let bytes = serde_json::to_vec(&malformed).unwrap();
+                let monitor: ListedMonitor = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    active_workspaces_of(std::slice::from_ref(&monitor)),
+                    HashSet::from([7])
+                );
+                assert!(monitor.display().is_none());
+            }
+        }
     }
 
     #[test]

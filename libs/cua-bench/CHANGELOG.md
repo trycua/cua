@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.87](https://github.com/trycua/cua/compare/bench-v0.4.86...bench-v0.4.87) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop only the run that was named, not a later one in its directory ([#11883](https://github.com/trycua/cua/issues/11883)) ([ddc3812](https://github.com/trycua/cua/commit/ddc3812efb5ef1e5c64be8af87f2522921af7c28))
+
 ## [0.4.86](https://github.com/trycua/cua/compare/bench-v0.4.85...bench-v0.4.86) (2027-01-01)
 
 

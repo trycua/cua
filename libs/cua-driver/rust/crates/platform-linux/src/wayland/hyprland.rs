@@ -81,13 +81,10 @@ struct ListedMonitor {
     /// is visible to the user.
     #[serde(rename = "dpmsStatus", default = "powered_by_default")]
     dpms_status: bool,
-    id: Option<i64>,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    disabled: bool,
-    #[serde(rename = "mirrorOf", default)]
-    mirror_of: String,
+    name: Option<String>,
+    disabled: Option<bool>,
+    #[serde(rename = "mirrorOf")]
+    mirror_of: Option<String>,
     width: Option<Geometry<u32>>,
     height: Option<Geometry<u32>>,
     scale: Option<Geometry<f64>>,
@@ -96,7 +93,6 @@ struct ListedMonitor {
     transform: Option<Geometry<u32>>,
 }
 
-// Malformed geometry must not discard the workspaces in this reply.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Geometry<T> {
@@ -104,28 +100,26 @@ enum Geometry<T> {
     Invalid(serde::de::IgnoredAny),
 }
 
-impl ListedMonitor {
-    fn display(self) -> Option<DisplayMonitor> {
-        fn valid<T>(field: Option<Geometry<T>>) -> Option<T> {
-            match field? {
-                Geometry::Valid(value) => Some(value),
-                Geometry::Invalid(_) => None,
-            }
-        }
-        Some(DisplayMonitor {
-            id: self.id,
-            name: self.name,
-            disabled: self.disabled,
-            mirror_of: self.mirror_of,
-            dpms_status: self.dpms_status,
-            width: valid(self.width)?,
-            height: valid(self.height)?,
-            scale: valid(self.scale)?,
-            x: valid(self.x)?,
-            y: valid(self.y)?,
-            transform: valid(self.transform)?,
-        })
+fn listed_display(m: ListedMonitor) -> Option<DisplayMonitor> {
+    fn valid<T>(field: Option<Geometry<T>>) -> Option<T> {
+        let Geometry::Valid(value) = field? else {
+            return None;
+        };
+        Some(value)
     }
+    Some(DisplayMonitor {
+        id: None,
+        name: m.name.unwrap_or_default(),
+        disabled: m.disabled.unwrap_or_default(),
+        mirror_of: m.mirror_of.unwrap_or_default(),
+        dpms_status: m.dpms_status,
+        width: valid(m.width)?,
+        height: valid(m.height)?,
+        scale: valid(m.scale)?,
+        x: valid(m.x)?,
+        y: valid(m.y)?,
+        transform: valid(m.transform)?,
+    })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -755,14 +749,12 @@ pub fn single_output_transform() -> Result<u32> {
 }
 
 pub fn list_windows() -> Result<Vec<Window>> {
-    windows_with_monitors().map(|(windows, _)| windows)
+    windows_on(&query::<Vec<_>>("j/monitors")?)
 }
 
-fn windows_with_monitors() -> Result<(Vec<Window>, Vec<ListedMonitor>)> {
-    let monitors: Vec<_> = query("j/monitors")?;
-    let active = active_workspaces_of(&monitors);
-    let windows = windows_from_clients(query("j/clients")?, &active)?;
-    Ok((windows, monitors))
+fn windows_on(monitors: &[ListedMonitor]) -> Result<Vec<Window>> {
+    let active = active_workspaces_of(monitors);
+    windows_from_clients(query("j/clients")?, &active)
 }
 
 /// Workspaces whose windows are visible. Windows on an output in DPMS standby
@@ -2304,7 +2296,7 @@ mod tests {
                     active_workspaces_of(std::slice::from_ref(&monitor)),
                     HashSet::from([7])
                 );
-                assert!(monitor.display().is_none());
+                assert!(listed_display(monitor).is_none());
             }
         }
     }

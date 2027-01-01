@@ -68,18 +68,18 @@ def build_image(spec: EnvSpec, image_cls: Any = None) -> Any:
     kind = spec.kind  # "container" | "vm"
     if spec.image:
         image = image_cls.from_registry(spec.image, os_type=spec.os_type, kind=kind)
-        for port in getattr(spec, "ports", ()) or ():
-            image = image.expose(port)
-        return image
-    factory = {
-        "linux": image_cls.linux,
-        "windows": image_cls.windows,
-        "macos": image_cls.macos,
-        "android": image_cls.android,
-    }[spec.os_type]
-    if spec.os_version:
-        return factory(version=spec.os_version, kind=kind)
-    return factory(kind=kind)
+    else:
+        factory = {
+            "linux": image_cls.linux,
+            "windows": image_cls.windows,
+            "macos": image_cls.macos,
+            "android": image_cls.android,
+        }[spec.os_type]
+        version = {"version": spec.os_version} if spec.os_version else {}
+        image = factory(kind=kind, **version)
+    for port in spec.ports:
+        image = image.expose(port)
+    return image
 
 
 def index_runtime(ref: str, os_type: str = "linux") -> Optional[str]:

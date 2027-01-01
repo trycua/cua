@@ -409,8 +409,9 @@ pub(super) fn plan_copy(
             }
         } else if unpack && is_archive(rel) && meta.is_file() {
             let (sha256, size) = file_sha(&abs)?;
+            let dir = join_dest(dest, "");
             out.push(CopyEntry {
-                dest: join_dest(dest, ""),
+                dest: if dir.is_empty() { "/".into() } else { dir },
                 mode: 0o755,
                 kind: EntryKind::Archive {
                     host: abs,
@@ -745,6 +746,9 @@ mod tests {
         std::fs::write(d.path().join("x.tar.gz"), b"not really").unwrap();
         let e = plan_copy(Some(d.path()), &["x.tar.gz".into()], "/opt/x", true).unwrap();
         assert!(matches!(e[0].kind, EntryKind::Archive { .. }));
+        assert_eq!(e[0].dest, "/opt/x");
+        let e = plan_copy(Some(d.path()), &["x.tar.gz".into()], "/", true).unwrap();
+        assert_eq!(e[0].dest, "/");
         // COPY never unpacks.
         let e = plan_copy(Some(d.path()), &["x.tar.gz".into()], "/opt/x/", false).unwrap();
         assert!(matches!(e[0].kind, EntryKind::File { .. }));

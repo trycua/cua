@@ -41,6 +41,8 @@ pub(super) enum Action {
     },
     Mkdir {
         path: String,
+        /// Who gets the directories it makes. Empty: root.
+        user: String,
     },
 }
 
@@ -250,6 +252,7 @@ pub(super) fn plan(
                 config.workdir = Some(workdir.clone());
                 action = Some(Action::Mkdir {
                     path: workdir.clone(),
+                    user: user.clone(),
                 });
             }
             BuildStep::User { user: u } => {
@@ -309,7 +312,7 @@ pub(super) fn plan(
                 "owner": owner,
                 "mode": mode,
             }),
-            Some(Action::Mkdir { path }) => serde_json::json!({"mkdir": path}),
+            Some(Action::Mkdir { path, user }) => serde_json::json!({"mkdir": path, "user": user}),
             Some(Action::Base) => unreachable!("steps never make a base layer"),
             None => serde_json::to_value(step)?,
         };

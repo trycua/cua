@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.46.79](https://github.com/trycua/cua/compare/cua-spaces-v0.46.78...cua-spaces-v0.46.79) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** keep standard JWT claims when extra claims collide ([#11949](https://github.com/trycua/cua/issues/11949)) ([23d1c11](https://github.com/trycua/cua/commit/23d1c11d1030dd06b994f31e5441fc808e682988))
+* **cua-python:** reset the agent-stream empty-poll watchdog when events arrive ([#11955](https://github.com/trycua/cua/issues/11955)) ([670a60f](https://github.com/trycua/cua/commit/670a60f8b56bde1479f2a4891522be9f4af9e749))
+* **cua-spaces-desktop:** reject a bad epoch in teleport.thumbnail instead of crashing ([#11954](https://github.com/trycua/cua/issues/11954)) ([f8612a3](https://github.com/trycua/cua/commit/f8612a34c09b0ae4498009745198ddb176256f5d))
+* **cua-spaces-web:** keep the port in this computer's own direct Space id ([#11958](https://github.com/trycua/cua/issues/11958)) ([2d84e14](https://github.com/trycua/cua/commit/2d84e1409680cd8c07cbb369bdf97d561e9d5e7c))
+* **cua-spaces:** refuse a bad send_file subdirectory before reading files ([#11950](https://github.com/trycua/cua/issues/11950)) ([6e652ac](https://github.com/trycua/cua/commit/6e652ac0cf2288a192b1980a1083b99d8e08d99d))
+
 ## [0.46.78](https://github.com/trycua/cua/compare/cua-spaces-v0.46.77...cua-spaces-v0.46.78) (2027-01-01)
 
 

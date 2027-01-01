@@ -80,7 +80,7 @@ pub struct RenderResult {
 }
 
 /// Render a recording directory at `input_dir` into a polished mp4 at
-/// `output_path`.
+/// `output_path`, which must not be the recording's own video.
 pub fn render(
     input_dir: &Path,
     output_path: &Path,
@@ -88,6 +88,14 @@ pub fn render(
 ) -> anyhow::Result<RenderResult> {
     let traj =
         load(input_dir).map_err(|e: LoadError| anyhow::anyhow!("load {input_dir:?}: {e}"))?;
+    // ffmpeg compares only the spelling of the two paths. Under another
+    // spelling it would empty the source while still reading it.
+    if is_same_file(&traj.metadata.video_path, output_path) {
+        anyhow::bail!(
+            "{} is the recording's own video; choose another output path",
+            output_path.display()
+        );
+    }
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
         anyhow::anyhow!(
             "ffmpeg not found on PATH. Install with: \
@@ -222,6 +230,19 @@ pub fn render(
         skipped_ms: skips.iter().sum(),
         skip_labels_drawn: skips.is_empty() || draw_labels,
     })
+}
+
+/// Whether both paths lead to one existing file, however they are spelled and
+/// through any link.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let identity = |path: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).map(|file| (file.dev(), file.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = |path: &Path| std::fs::canonicalize(path);
+    matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Makes the frame size even, as the codec needs, and ends every graph.
@@ -641,6 +662,61 @@ mod tests {
                 "{source}: {rendered_ms} ms"
             );
         }
+    }
+
+    /// With ffmpeg installed the source is a real video, which an unguarded
+    /// render would replace.
+    #[test]
+    fn a_render_never_replaces_its_own_source_video() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("demo");
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("recording.mp4");
+        if let Some(ffmpeg) = find_ffmpeg() {
+            let made = Command::new(ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc=size=160x120:rate=30:duration=1")
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        } else {
+            std::fs::write(&source, "video").unwrap();
+        }
+        std::fs::write(
+            root.join("session.json"),
+            r#"{"video":{"width":160,"height":120}}"#,
+        )
+        .unwrap();
+        let original = std::fs::read(&source).unwrap();
+
+        #[allow(unused_mut)]
+        let mut outputs = vec![root.join("../demo/recording.mp4"), source.clone()];
+        #[cfg(unix)]
+        {
+            let symlink = directory.path().join("symlink.mp4");
+            std::os::unix::fs::symlink(&source, &symlink).unwrap();
+            let hard_link = directory.path().join("hard-link.mp4");
+            std::fs::hard_link(&source, &hard_link).unwrap();
+            outputs.extend([symlink, hard_link]);
+        }
+        for output in outputs {
+            let result = render(&root, &output, &RenderOptions::default());
+            assert!(
+                std::fs::read(&source).unwrap() == original,
+                "rendering to {} changed the recording",
+                output.display()
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("the recording's own video"), "{error}");
+        }
+
+        // A copy, or a path with no file yet, is a separate output.
+        let copy = directory.path().join("copy.mp4");
+        std::fs::copy(&source, &copy).unwrap();
+        assert!(!is_same_file(&source, &copy));
+        assert!(!is_same_file(&source, &root.join("new.mp4")));
     }
 
     /// Runs the real ffmpeg. CI's Linux lane installs it.

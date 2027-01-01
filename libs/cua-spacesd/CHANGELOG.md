@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.28.18](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.17...cua-spacesd-v0.28.18) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cua-relay:** use JSON-aware assertion in forget_account test ([#11719](https://github.com/trycua/cua/issues/11719)) ([7b15444](https://github.com/trycua/cua/commit/7b154442c6de0010f0cec01abd57b87276d2a4f5))
+* **cua-spacesd-server:** preserve sub-second precision for pre-epoch timestamps ([#11711](https://github.com/trycua/cua/issues/11711)) ([9e8e2be](https://github.com/trycua/cua/commit/9e8e2be4868ec1015f921d9471f18d5dea18d94a))
+* **cua-spacesd-session:** saturate frame_samples instead of silently truncating to u16 ([#11717](https://github.com/trycua/cua/issues/11717)) ([6b38294](https://github.com/trycua/cua/commit/6b3829429f0b0b2bfb9987a338418e3d7a87b46c))
+
 ## [0.28.17](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.16...cua-spacesd-v0.28.17) (2026-12-31)
 
 

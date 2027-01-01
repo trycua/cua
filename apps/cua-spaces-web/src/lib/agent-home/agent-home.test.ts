@@ -216,6 +216,32 @@ describe("the agent's requests", () => {
     expect(covered(req!, { listAll: false, machines: ["m1-work"] }, names)).toBe(true);
   });
 
+  // Regression: before the fix, a request whose detail named a longer machine the person does not
+  // have ("mac minion", "m1-work") was auto-approved from a grant for the shorter one that is a
+  // prefix of the named token ("mac mini", "m1"), because `namedMachine` substring-matched the
+  // shorter name inside the longer one. A grant is scoped to the machine it was given for: when
+  // only the shorter machine is listed, a request naming the longer one matches no machine and is
+  // never covered.
+  it("does not let a grant for a shorter machine cover a request naming a longer one that is not listed", () => {
+    // Only the short machine is in the person's list; the agent's detail names a longer token.
+    const onlyShortName = new Map([["m-mini", "mac mini"]]);
+    const [minion] = openAbilityRequests([ask(1, "machines.use", "use the mac minion")]);
+    expect(namedMachine(minion!.detail, onlyShortName)).toBeNull();
+    expect(covered(minion!, { listAll: false, machines: ["m-mini"] }, onlyShortName)).toBe(false);
+    // Same for an id that is a prefix of a longer token in the detail.
+    const onlyShortId = new Map([["m1", "main"]]);
+    const [work] = openAbilityRequests([ask(1, "machines.use", "run it on m1-work")]);
+    expect(namedMachine(work!.detail, onlyShortId)).toBeNull();
+    expect(covered(work!, { listAll: false, machines: ["m1"] }, onlyShortId)).toBe(false);
+    // The short one still matches when the detail names it as its own token.
+    const [short] = openAbilityRequests([ask(1, "machines.use", "run it on m1")]);
+    expect(namedMachine(short!.detail, onlyShortId)?.id).toBe("m1");
+    expect(covered(short!, { listAll: false, machines: ["m1"] }, onlyShortId)).toBe(true);
+    // Trailing punctuation around the named machine is fine.
+    const [punct] = openAbilityRequests([ask(1, "machines.use", "use mac mini, please.")]);
+    expect(namedMachine(punct!.detail, onlyShortName)?.id).toBe("m-mini");
+  });
+
   it("picks the machine the agent named by the longest name or id that matches the detail", () => {
     // Used by `useAbilityAnswer` to remember the grant for the machine the person said yes to:
     // the person must not end up granting "mac mini" when they approved a "mac minion" request.

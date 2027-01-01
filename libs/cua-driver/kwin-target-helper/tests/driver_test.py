@@ -145,7 +145,7 @@ err, text = d.call(
 got = log()
 check(
     "2 click on A while B active",
-    not err and "A click 1" in got and not any(x.startswith("B") for x in got),
+    not err and got == ["A click 1"],
     (err, text[:200], got),
 )
 
@@ -244,7 +244,7 @@ err, text = d.call(
 got = log()
 check(
     "7 click on Xwayland X while B active",
-    not err and "X click 1" in got and not any(x.startswith("B") for x in got),
+    not err and got == ["X click 1"],
     (err, text[:300], got),
 )
 

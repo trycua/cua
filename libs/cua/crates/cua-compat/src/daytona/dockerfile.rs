@@ -53,6 +53,10 @@ pub enum Step {
     },
 }
 
+/// The `PATH` an image starts with (what Docker's Debian and Ubuntu images
+/// set), the value `$PATH` has until an `ENV` sets it.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// The variables a Dockerfile has set so far.
 #[derive(Default)]
 struct Scope {
@@ -92,6 +96,25 @@ fn absolute(workdir: Option<&str>, path: String) -> String {
     format!("{}/{path}", workdir.unwrap_or("/").trim_end_matches('/'))
 }
 
+/// The command that makes the directory of a `WORKDIR`, run as root. As in
+/// Docker, the directories it makes, those on the way included, belong to the
+/// `USER` in force; one that is there already, such as `/etc`, keeps its owner.
+fn make_workdir(dir: &str, user: Option<&str>) -> String {
+    let dir = shell_quote(dir);
+    let owner = match user.unwrap_or_default() {
+        "" | "root" | "0" => return format!("mkdir -p {dir}"),
+        u if u.contains(':') => u.to_string(),
+        // Without a group: the one of the same number, or the user's own.
+        u if u.bytes().all(|b| b.is_ascii_digit()) => format!("{u}:{u}"),
+        u => format!("{u}:"),
+    };
+    let owner = shell_quote(&owner);
+    // `new/..` is there once `new` is, hence the second look.
+    format!(
+        r#"set -e; make_dir() {{ if [ -d "$1" ]; then return 0; fi; make_dir "$(dirname -- "$1")"; if [ -d "$1" ]; then return 0; fi; mkdir -- "$1"; chown -h -- {owner} "$1"; }}; make_dir {dir}"#
+    )
+}
+
 /// The argv of a command, whose shell form `shell` runs (`/bin/sh` if `None`).
 fn argv(kw: &str, e: &Exec, shell: Option<&[String]>) -> Result<Vec<String>, String> {
     match e {
@@ -122,6 +145,8 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
         platform: df.from.platform.clone(),
         ..Plan::default()
     };
+    // Not in `env`: what the file does not set is the image's own to say.
+    sc.vars.insert("PATH".into(), DEFAULT_PATH.into());
     // The last SHELL: what runs the shell forms after it.
     let mut shell: Option<&[String]> = None;
     for located in &df.instructions {
@@ -135,8 +160,7 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
             }
             Instr::Workdir(w) => {
                 let w = absolute(p.workdir.as_deref(), sc.expand(w));
-                p.steps
-                    .push(Step::Run(format!("mkdir -p {}", shell_quote(&w))));
+                p.steps.push(Step::Run(make_workdir(&w, p.user.as_deref())));
                 p.workdir = Some(w);
             }
             Instr::User(u) => p.user = Some(sc.expand(u)),
@@ -511,6 +535,102 @@ mod tests {
     fn a_user_runs_the_shell_too() {
         let p = planned("FROM a\nSHELL [\"/bin/bash\", \"-c\"]\nUSER app\nRUN x\n");
         assert_eq!(last_run(&p), "su -s /bin/sh app -c '/bin/bash -c x'");
+    }
+
+    /// `$PATH` is that of the image, which only an `ENV` of the file makes a
+    /// variable of the build.
+    #[test]
+    fn path_starts_as_the_one_of_the_image() {
+        let base = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        for line in [
+            "ENV PATH=/opt/bin:$PATH",
+            "ENV PATH=\"/opt/bin:${PATH}\"",
+            "ENV PATH /opt/bin:$PATH",
+            "ENV PATH=/opt/bin${PATH:+:$PATH}",
+        ] {
+            let p = planned(&format!("FROM a\n{line}\nRUN x\n"));
+            let path = format!("/opt/bin:{base}");
+            assert_eq!(p.env["PATH"], path, "{line}");
+            assert_eq!(last_run(&p), format!("export PATH={path}; x"), "{line}");
+        }
+        let p = planned("FROM a\nENV PATH=/a:$PATH\nENV PATH=/b:$PATH\n");
+        assert_eq!(p.env["PATH"], format!("/b:/a:{base}"));
+        let p = planned("FROM a\nENV PATH=/only\n");
+        assert_eq!(p.env["PATH"], "/only");
+        let p = planned("FROM a\nRUN x\n");
+        assert_eq!((p.env.len(), last_run(&p)), (0, "x"));
+    }
+
+    /// Runs the step of a `WORKDIR dir` after `USER user` in `sh`, and gives
+    /// whether it worked and what it changed the owner of, as `owner path`.
+    /// `chown` is a stand-in that writes down what it is given, as only root
+    /// may run the real one.
+    #[cfg(unix)]
+    fn run_workdir(sh: &str, root: &std::path::Path, user: &str, dir: &str) -> (bool, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let (bin, log) = (root.join("bin"), root.join("chown.log"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let chown = "#!/bin/sh\n[ \"$1 $2\" = '-h --' ] && echo \"$3 $4\" >> \"$CHOWN_LOG\"\n";
+        std::fs::write(bin.join("chown"), chown).unwrap();
+        std::fs::set_permissions(bin.join("chown"), PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let image = format!("{}/image/", root.display());
+        let path = shell_quote(&format!("{image}{dir}"));
+        let user = shell_quote(user);
+        let p = planned(&format!("FROM a\nUSER {user}\nWORKDIR {path}\n"));
+        let out = std::process::Command::new(sh)
+            .args(["-c", last_run(&p)])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("CHOWN_LOG", &log)
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(&log).unwrap();
+        let owned = log.lines().map(|l| l.replace(&image, "")).collect();
+        (out.status.success(), owned)
+    }
+
+    /// As in Docker, the directories a `WORKDIR` makes are those of the `USER`
+    /// in force, and one the image has, such as `/etc`, keeps its owner.
+    #[cfg(unix)]
+    #[test]
+    fn a_workdir_gives_the_directories_it_makes_to_the_user() {
+        let shells = ["/bin/sh", "/bin/dash", "/bin/bash"];
+        for sh in shells.iter().filter(|s| std::path::Path::new(s).exists()) {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let image = root.join("image");
+            std::fs::create_dir_all(image.join("etc/sub")).unwrap();
+            std::fs::write(image.join("etc/shadow"), "secret").unwrap();
+            std::os::unix::fs::symlink("etc", image.join("conf")).unwrap();
+            for (user, dir, made) in [
+                ("app", "etc", vec![]),
+                ("app", "etc/sub/..", vec![]),
+                ("app", "conf", vec![]),
+                ("app", "etc/a/b", vec!["app: etc/a", "app: etc/a/b"]),
+                ("other", "etc/a/b", vec![]),
+                ("app", "conf/linked", vec!["app: conf/linked"]),
+                ("app", "etc/x/../y", vec!["app: etc/x", "app: etc/x/../y"]),
+                ("1000", "etc/n", vec!["1000:1000 etc/n"]),
+                ("app:staff", "etc/g", vec!["app:staff etc/g"]),
+                ("root", "etc/r/s", vec![]),
+                ("0", "etc/z", vec![]),
+                // Nothing in a path or a user is for the shell to run.
+                (
+                    "u;false",
+                    "it's/$(id) \"*\"",
+                    vec!["u;false: it's", "u;false: it's/$(id) \"*\""],
+                ),
+            ] {
+                let (ok, owned) = run_workdir(sh, &root, user, dir);
+                assert!(ok && image.join(dir).is_dir(), "{sh}: {user} {dir}");
+                assert_eq!(owned, made, "{sh}: {user} {dir}");
+            }
+            // A file in the way fails the build.
+            for dir in ["etc/shadow", "etc/shadow/sub"] {
+                let (ok, owned) = run_workdir(sh, &root, "app", dir);
+                assert!(!ok && owned.is_empty(), "{sh}: {dir}: {owned:?}");
+            }
+        }
     }
 
     /// The steps are run by the `sh` of the image: every one there is here

@@ -342,7 +342,7 @@ async fn build_info_becomes_an_image_or_layers() {
     assert!(g.mock.extras.lock().await.last().unwrap().build.is_none());
     // Layers build, in the background: pending_build, then started.
     let sb = g
-        .create(json!({"buildInfo": {"dockerfileContent": "FROM python:3.12\nRUN pip install x\nENV A=b PASSWORD='pa$word'\nWORKDIR '/my app'\nSHELL [\"/bin/bash\", \"-c\"]\nRUN source env\nCMD serve $A\n"}}))
+        .create(json!({"buildInfo": {"dockerfileContent": "FROM python:3.12\nRUN pip install x\nENV A=b PASSWORD='pa$word' PATH=/opt/bin:$PATH\nWORKDIR '/my app'\nSHELL [\"/bin/bash\", \"-c\"]\nRUN source env\nCMD serve $A\n"}}))
         .await;
     assert_eq!(sb["state"], "pending_build");
     let id = sb["id"].as_str().unwrap().to_string();
@@ -370,6 +370,10 @@ async fn build_info_becomes_an_image_or_layers() {
         .unwrap();
     assert_eq!(b.env["A"], "b");
     assert_eq!(b.env["PASSWORD"], "pa$word");
+    assert_eq!(
+        b.env["PATH"],
+        "/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    );
     assert!(b.layers.len() >= 2);
     // SHELL runs what comes after it, in the build and in the sandbox.
     let Some(cua_sdk::ImageLayer::Run { command }) = b.layers.last() else {

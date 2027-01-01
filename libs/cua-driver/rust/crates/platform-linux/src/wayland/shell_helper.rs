@@ -563,7 +563,16 @@ pub(crate) fn session_has_helper() -> bool {
 /// fails or returns malformed data, or when a previously verified helper
 /// becomes unreachable.
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Vec<WindowInfo>>> {
-    let deadline = operation_deadline(CALL_CAP);
+    list_windows_checked_within(filter_pid, operation_deadline(CALL_CAP))
+}
+
+fn list_windows_checked_within(
+    filter_pid: Option<u32>,
+    deadline: Instant,
+) -> anyhow::Result<Option<Vec<WindowInfo>>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
     let Some(owner) = shell_owner(false, deadline) else {
         if session_has_helper() {
             anyhow::bail!("GNOME Shell helper became unavailable");
@@ -587,6 +596,16 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Ve
 /// title, and PID, so use that metadata directly for `list_windows`.
 pub fn list_windows(filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
     list_windows_checked(filter_pid).ok().flatten()
+}
+
+/// Share the caller's deadline across owner verification and `GetRects`.
+pub(crate) fn list_windows_within(
+    filter_pid: Option<u32>,
+    deadline: Instant,
+) -> Option<Vec<WindowInfo>> {
+    list_windows_checked_within(filter_pid, deadline)
+        .ok()
+        .flatten()
 }
 
 /// Shell stable sequences are u32. Wider values, such as the AT-SPI fallback
@@ -1004,6 +1023,21 @@ pub fn hide_cursor() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_window_list_deadline_skips_the_session_lock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = crate::wayland::compositor_peer::session();
+        let deadline = Instant::now();
+        let reader = std::thread::spawn(move || {
+            tx.send(list_windows_within(None, deadline).is_none())
+                .unwrap();
+        });
+        let result = rx.recv_timeout(CALL_CAP / 2);
+        drop(session);
+        reader.join().unwrap();
+        assert_eq!(result, Ok(true));
+    }
 
     #[test]
     fn a_shell_whose_binary_was_replaced_is_judged_by_its_running_image() {

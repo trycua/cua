@@ -15,7 +15,7 @@ use cua_driver_core::{
     desktop_state::{desktop, foreground::operation_deadline},
     os::{whole_pixels, FrameReadback, Rect, Refusal, RefusalCode},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the window manager may take to apply the frame, and the gap
 /// between two reads while no event reports a move.
@@ -105,9 +105,9 @@ pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
         ));
     }
     let to = whole_pixels(to)?;
-    let read = || {
+    let read = |deadline: Option<Instant>| {
         let windows = if on_wayland {
-            wayland::shell_helper::list_windows(Some(pid)).unwrap_or_default()
+            wayland::shell_helper::list_windows_within(Some(pid), deadline?)?
         } else {
             x11::list_windows(Some(pid))
         };
@@ -124,22 +124,19 @@ pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
             .map_err(|failure| map_wayland_frame_failure(pid, id, failure))?;
         (Some(before), None)
     } else {
-        let before = read();
+        let before = read(None);
         let lost = x11::request_window_frame(id, pid, to).map_err(|error| {
             Refusal::failed(error.to_string()).reason("set_window_frame_failed")
         })?;
         (before, lost)
     };
     let requested = to.map(f64::from);
-    let mut after = None;
-    if lost.is_some() {
-        after = read();
+    let after = if lost.is_some() {
+        read(None)
     } else {
-        desktop().await_fact(operation_deadline(SETTLE), READ_GAP, READ_GAP, || {
-            after = read().or(after);
-            (after == Some(requested)).then_some(())
-        });
-    }
+        let settle_deadline = operation_deadline(SETTLE);
+        settle_after(settle_deadline, requested, || read(Some(settle_deadline)))
+    };
     Ok(FrameReadback {
         requested,
         before,
@@ -149,10 +146,72 @@ pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
     })
 }
 
+fn settle_after(
+    deadline: Instant,
+    requested: Rect,
+    mut read: impl FnMut() -> Option<Rect>,
+) -> Option<Rect> {
+    let mut after = None;
+    desktop().await_fact(deadline, READ_GAP, READ_GAP, || {
+        if Instant::now() > deadline {
+            return None;
+        }
+        let observed = read();
+        if Instant::now() > deadline {
+            return None;
+        }
+        after = observed.or(after);
+        (after == Some(requested)).then_some(())
+    });
+    after
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cua_driver_core::{os::Effect, protocol::ToolResult};
+
+    #[test]
+    fn late_matches_preserve_the_last_in_budget_frame() {
+        let requested = [10.0, 20.0, 800.0, 600.0];
+        for prior in [None, Some([0.0, 0.0, 640.0, 480.0])] {
+            let mut reads = 0;
+            let deadline = Instant::now() + SETTLE;
+            let after = settle_after(deadline, requested, || {
+                reads += 1;
+                if reads == 1 && prior.is_some() {
+                    return prior;
+                }
+                std::thread::sleep(SETTLE);
+                Some(requested)
+            });
+            assert_eq!(after, prior);
+            assert_eq!(reads, 1 + usize::from(prior.is_some()));
+        }
+    }
+
+    #[test]
+    fn matching_frame_finishes_on_the_first_in_budget_read() {
+        let requested = [10.0, 20.0, 800.0, 600.0];
+        let mut reads = 0;
+        let deadline = Instant::now() + SETTLE;
+        let after = settle_after(deadline, requested, || {
+            reads += 1;
+            Some(requested)
+        });
+        assert_eq!(after, Some(requested));
+        assert_eq!(reads, 1);
+        assert!(Instant::now() < deadline);
+    }
+
+    #[test]
+    fn expired_settle_deadline_never_starts_a_read() {
+        let expired = Instant::now() - Duration::from_millis(1);
+        let after = settle_after(expired, [10.0, 20.0, 800.0, 600.0], || {
+            panic!("started a frame read past the deadline")
+        });
+        assert_eq!(after, None);
+    }
 
     #[test]
     fn frame_route_distinguishes_wayland_from_x11() {

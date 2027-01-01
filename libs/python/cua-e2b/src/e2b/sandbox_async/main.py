@@ -405,7 +405,7 @@ class AsyncSandbox(SandboxApi):
             if self._killed:
                 raise _not_found(self.sandbox_id)
             try:
-                abs_path = await self._filesystem._abs(path, user)
+                abs_path = await self._filesystem._abs(path, user, 0)
                 return await self._m.signed_url(abs_path, method, int(ttl), guest_user(user))
             except Exception as e:  # noqa: BLE001
                 if self._killed or await self._unreachable(e):

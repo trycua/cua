@@ -24,7 +24,9 @@ from e2b import (
     FileNotFoundException,
     FileType,
     InvalidArgumentException,
+    Sandbox,
     SandboxException,
+    TimeoutException,
 )
 from e2b._backend import CuaMachine, FileStat, set_backend
 from e2b.exceptions import AuthenticationException
@@ -906,3 +908,143 @@ async def test_a_link_to_nothing_has_info_and_can_be_renamed(backend):
     assert (await sb.files.get_info("/tmp/ln")).type == FileType.SYMLINK
     assert (await sb.files.rename("/tmp/ln", "/tmp/moved")).path == "/tmp/moved"
     assert list(m.files) == ["/tmp/moved"]
+
+
+# ── request_timeout and the lookups around a call ──────────────────────────
+
+
+async def _stalled(*_, **__):
+    await asyncio.sleep(3600)
+
+
+_T = {"request_timeout": 0.05}
+_FILE_CALLS = {
+    "read": lambda f, p, **k: f.read(p, **k),
+    "read-stream": lambda f, p, **k: f.read(p, format="stream", **k),
+    "write": lambda f, p, **k: f.write(p, "new", **k),
+    "write_files": lambda f, p, **k: f.write_files([{"path": p, "data": "new"}], **k),
+    "list": lambda f, p, **k: f.list(p, **k),
+    "exists": lambda f, p, **k: f.exists(p, **k),
+    "get_info": lambda f, p, **k: f.get_info(p, **k),
+    "remove": lambda f, p, **k: f.remove(p, **k),
+    "rename": lambda f, p, **k: f.rename(p, p + ".new", **k),
+    "make_dir": lambda f, p, **k: f.make_dir(p, **k),
+    "watch_dir": lambda f, p, **k: f.watch_dir(p, lambda _: None, **k),
+}
+
+
+async def _times_out(call):
+    """`call` ends at its own request_timeout: the outer limit, which only
+    keeps a hang from blocking the suite, raises a different error."""
+    with pytest.raises(TimeoutException, match="Request timed out"):
+        await asyncio.wait_for(call, 2)
+
+
+@pytest.mark.parametrize("call", _FILE_CALLS)
+async def test_request_timeout_bounds_the_lookup_of_the_home(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/home/cua/a"] = b"old"
+    m.spawn = _stalled  # the home directory is asked of a shell in the sandbox
+    await _times_out(_FILE_CALLS[call](sb.files, "a", **_T))
+    assert m.files == {"/home/cua/a": b"old"}
+
+
+@pytest.mark.parametrize("call", [c for c in _FILE_CALLS if c != "watch_dir"])
+async def test_request_timeout_bounds_the_lookup_of_the_user(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/a"] = b"old"
+    m.has_user = _stalled
+    await _times_out(_FILE_CALLS[call](sb.files, "/a", user="root", **_T))
+    assert m.files == {"/a": b"old"}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda f: f.get_info("/d/a", **_T),
+        lambda f: f.list("/d", **_T),
+        lambda f: f.rename("/d/a", "/d/b", **_T),
+        lambda f: f.rename("/d/a", "/d/a", **_T),
+        lambda f: f.write("/d/b", "x", metadata={"k": "v"}, **_T),
+    ],
+    ids=["get_info", "list", "rename", "rename-to-itself", "write"],
+)
+async def test_request_timeout_bounds_the_metadata_of_an_older_agent(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/d/a"] = b"old"
+    m.spawn = _stalled  # the metadata is read and set by a script in the sandbox
+    await _times_out(call(sb.files))
+
+
+async def test_request_timeout_bounds_the_metadata_of_a_current_agent(backend):
+    backend.features = frozenset({"fs.xattr"})
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/d/a"] = b"old"
+    stat, entries = m.stat, await m.list_dir("/d", 1)
+
+    async def stat_of_the_link_only(path, user=None, *, follow=False):
+        return await (_stalled() if follow else stat(path, user))
+
+    async def list_dir(*_):
+        return entries
+
+    m.stat, m.list_dir = stat_of_the_link_only, list_dir
+    await _times_out(sb.files.get_info("/d/a", **_T))
+    m.xattr_native = _stalled
+    await _times_out(sb.files.list("/d", **_T))
+    await _times_out(sb.files.write("/d/b", "x", metadata={"k": "v"}, **_T))
+    assert "/d/b" not in m.files
+
+
+@pytest.mark.parametrize("call", ["read", "write", "list"])
+async def test_a_stalled_look_at_a_failed_path_reports_the_failure(backend, call):
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+
+    class Internal(CuaError):
+        pass
+
+    async def fails(*_, **__):
+        raise Internal("open /d/a: not a directory")
+
+    m.download = m.upload = m.list_dir = fails
+    m.stat = _stalled
+    with pytest.raises(SandboxException, match="Internal: open /d/a: not a directory"):
+        await asyncio.wait_for(_FILE_CALLS[call](sb.files, "/d/a", **_T), 2)
+
+
+async def test_request_timeout_zero_does_not_limit_the_lookups(backend, monkeypatch):
+    monkeypatch.setattr("e2b.sandbox_async.utils.DEFAULT_REQUEST_TIMEOUT", 0.05)
+    sb = await AsyncSandbox.create()
+    m = backend.machines[sb.sandbox_id]
+    m.files["/a"] = b"old"
+
+    async def slow(_):
+        await asyncio.sleep(0.2)
+        return True
+
+    m.has_user = slow
+    await _times_out(sb.files.read("/a", user="root"))  # the default applies
+    assert await sb.files.read("/a", user="root", request_timeout=0) == "old"
+
+
+def test_sync_watch_dir_ends_at_its_request_timeout(backend):
+    sb = Sandbox.create()
+    backend.machines[sb.sandbox_id].spawn = _stalled
+    raised = []
+
+    def work():
+        try:
+            sb.files.watch_dir("rel", **_T)
+        except Exception as e:  # noqa: BLE001
+            raised.append(e)
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(3)
+    assert not t.is_alive(), "the call ignored request_timeout"
+    assert isinstance(raised[0], TimeoutException)

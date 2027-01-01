@@ -742,11 +742,13 @@ unsafe fn qt_native_target_clear(
 ) -> bool {
     let alive = || !cancelled.load(Ordering::Acquire);
     let onscreen = || alive() && read_current_offscreen(element) == Some(false);
+    let clear = || qt_native_ancestry(uia, hwnd, element, point, cancelled).is_some();
     alive()
         && crate::input::point_in_window_bounds(hwnd, point.0, point.1)
         && crate::input::point_on_virtual_desktop(point.0, point.1)
         && onscreen()
-        && qt_native_ancestry(uia, hwnd, element, point, cancelled).is_some()
+        && clear()
+        && clear()
         && onscreen()
         && live_plain_button(element, cancelled)
 }
@@ -811,7 +813,7 @@ unsafe fn qt_native_ancestry(
         true => walker.GetFirstChildElement(n),
         false => walker.GetNextSiblingElement(n),
     };
-    let (mut node, mut came_from, mut ancestors) = (element.clone(), None, Vec::new());
+    let (mut node, mut came_from) = (element.clone(), None);
     for _ in 0..64 {
         let ok = if came_from.is_none() {
             live_plain_button(&node, cancelled)
@@ -838,38 +840,17 @@ unsafe fn qt_native_ancestry(
             qt_overlap_clear(same, || (!stop()).then(|| read_current_offscreen(c))?)
         })?;
         if native == root {
-            return ancestors_contain_point(
-                point,
-                &ancestors,
-                &stop,
-                |a: &IUIAutomationElement| a.CurrentBoundingRectangle().ok(),
-            );
+            return (!stop()).then_some(());
         }
         let parent = (!stop()).then(|| walker.GetParentElement(&node).ok())??;
         let rect = (!stop()).then(|| parent.CurrentBoundingRectangle().ok())??;
         if !point_in_rect_half_open(point, rect) {
             return None;
         }
-        ancestors.push(parent.clone());
         came_from = Some(node);
         node = parent;
     }
     None
-}
-
-fn ancestors_contain_point<T>(
-    point: (i32, i32),
-    ancestors: &[T],
-    stop: &impl Fn() -> bool,
-    rect_of: impl Fn(&T) -> Option<RECT>,
-) -> Option<()> {
-    for ancestor in ancestors {
-        let rect = (!stop()).then(|| rect_of(ancestor))??;
-        if !point_in_rect_half_open(point, rect) {
-            return None;
-        }
-    }
-    (!stop()).then_some(())
 }
 
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
@@ -1995,14 +1976,11 @@ mod tests {
         assert!(point_in_rect_half_open((50, 10), viewport));
         viewport.right = 10;
         assert!(!point_in_rect_half_open((10, 10), viewport));
-        // A viewport that shrinks during traversal must fail post-walk
-        // ancestor revalidation on both token and coordinate paths.
-        let root = RECT {
-            left: 0,
-            top: 0,
-            right: 400,
-            bottom: 300,
-        };
+        // Second-pass revalidation rejects an ancestor viewport shrink, a
+        // checkable QGroupBox ancestor, or a sibling moving over the button
+        // during the first pass.
+        use windows::Win32::UI::Accessibility::UIA_GroupControlTypeId;
+        let point = (50, 60);
         let initial_vp = RECT {
             left: 10,
             top: 10,
@@ -2013,20 +1991,16 @@ mod tests {
             bottom: 40,
             ..initial_vp
         };
+        assert!(point_in_rect_half_open(point, initial_vp));
+        assert!(!point_in_rect_half_open(point, shrunk_vp));
+        assert!(qt_ancestor_allows_posting(UIA_GroupControlTypeId, |_| true));
+        assert!(!qt_ancestor_allows_posting(UIA_GroupControlTypeId, |id| {
+            id != UIA_TogglePatternId
+        }));
+        assert_eq!(qt_overlap_clear(Some(false), || Some(false)), None);
         assert_eq!(
-            ancestors_contain_point((50, 60), &[initial_vp, root], &|| false, |&r| Some(r)),
-            Some(())
-        );
-        let clear = ancestors_contain_point((50, 60), &[shrunk_vp, root], &|| false, |&r| Some(r))
-            .is_some();
-        assert!(!clear);
-        assert_eq!(
-            classify_qt_live_target(Some(true), Some((50, 60)), None, clear),
+            classify_qt_live_target(Some(true), Some(point), None, false),
             QtLiveClickTarget::OffscreenOrClipped
-        );
-        assert_eq!(
-            ancestors_contain_point((50, 60), &[initial_vp, root], &|| true, |&r| Some(r)),
-            None
         );
     }
 

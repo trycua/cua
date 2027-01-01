@@ -23,6 +23,7 @@ import { Menu, type MenuItem } from "@/components/ui/menu";
 import { toast, toastError } from "@/components/ui/toast";
 import { useNewSpace } from "@/hooks/use-new-space";
 import { t, useT } from "@/i18n";
+import { isImeKey } from "@/lib/ime";
 import { THIS_COMPUTER, computerParam } from "@/lib/machines";
 import type { ComputersSearch } from "@/lib/old-links";
 import { descendants, foldOffline, treeSummary, type TreeNode } from "@/lib/spaces-tree";
@@ -321,6 +322,7 @@ export function SpacesTreePage({ search = {}, onSearchDone }: { search?: Compute
               maxLength={64}
               onChange={(e) => setEditing({ key: n.key, name: e.currentTarget.value })}
               onKeyDown={(e) => {
+                if (isImeKey(e.nativeEvent)) return;
                 if (e.key === "Enter") saveRename(n, editing.name);
                 if (e.key === "Escape") setEditing(null);
               }}

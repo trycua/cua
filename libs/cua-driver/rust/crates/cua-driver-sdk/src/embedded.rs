@@ -1785,6 +1785,8 @@ mod tests {
             capture_warmup_ms: None,
             display_frame_handoff: None,
             display_frame_info_version: None,
+            window_frame_handoff: None,
+            window_frame_info_version: None,
         };
         assert!(validate_metadata(&metadata, 42, "com.example.host").is_ok());
         assert!(validate_metadata(&metadata, 43, "com.example.host").is_err());

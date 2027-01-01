@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use cua_spacesd_server::services::volume::unescape_mountinfo;
+
 /// Largest file or command output the doctor reads.
 pub const MAX_READ_BYTES: usize = 1024 * 1024;
 
@@ -249,21 +251,17 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|line| {
             let (left, right) = line.split_once(" - ")?;
-            let point = left.split_whitespace().nth(4)?.to_owned();
+            let point = left.split_whitespace().nth(4)?;
             let mut right = right.split_whitespace();
             let fstype = right.next()?.to_owned();
             let source = right.next().unwrap_or_default().to_owned();
             Some(Mount {
-                point: unescape_mount(&point),
+                point: unescape_mountinfo(point),
                 fstype,
                 source,
             })
         })
         .collect()
-}
-
-fn unescape_mount(point: &str) -> String {
-    point.replace("\\040", " ")
 }
 
 /// The visible mount at exactly `point`, if any.
@@ -613,6 +611,17 @@ mod tests {
         // The last mount at a point is the visible one.
         let visible = mounts.iter().rev().find(|m| m.point == "/run/cua").unwrap();
         assert_eq!(visible.fstype, "tmpfs");
+    }
+
+    #[test]
+    fn mountinfo_points_are_fully_unescaped() {
+        let text = "\
+40 1 0:50 / /mnt/a\\134b rw - ext4 /dev/vda1 rw
+41 1 0:51 / /mnt/a\\011b\\012c rw - ext4 /dev/vda2 rw
+42 1 0:52 / /mnt/a\\134040b rw - ext4 /dev/vda3 rw
+";
+        let points: Vec<String> = parse_mountinfo(text).into_iter().map(|m| m.point).collect();
+        assert_eq!(points, ["/mnt/a\\b", "/mnt/a\tb\nc", "/mnt/a\\040b"]);
     }
 
     #[cfg(unix)]

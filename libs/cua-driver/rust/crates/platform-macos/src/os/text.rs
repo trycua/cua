@@ -48,8 +48,8 @@ use cua_driver_core::{
     background_input::BackgroundAction,
     os::{notes, Aimed, Attempt, DeliveryOutcome, ElementName, Input, Refusal, RefusalCode, Text},
     typed_text::{
-        appends_prefix, await_typed_delivery, ax_insert_progress, reported_delivery, retype_from,
-        TypedProgress, DELIVERY_DRAIN_TIMEOUT,
+        appends_prefix, await_typed_delivery, ax_insert_progress, normalize_newlines,
+        reported_delivery, retype_from, TypedProgress, DELIVERY_DRAIN_TIMEOUT,
     },
 };
 use std::{
@@ -79,7 +79,10 @@ pub(crate) struct TextAim {
 type Act = Aimed<Native, Text, TextAim>;
 
 impl Native {
-    pub(super) async fn send_text(&self, input: Input<Self, Text>) -> Sent {
+    pub(super) async fn send_text(&self, mut input: Input<Self, Text>) -> Sent {
+        // A field keeps a line break as one character. Inserting and looking
+        // for "\r\n" would miss text that landed and type it a second time.
+        input.action.text = normalize_newlines(&input.action.text);
         if input.desktop {
             return self.text_screen(input).await;
         }

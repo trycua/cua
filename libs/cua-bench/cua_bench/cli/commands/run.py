@@ -420,12 +420,21 @@ def _cmd_execute(args, kind: str) -> int:
     if getattr(args, "dry_run", False):
         return _print_dry_run(target, jobs)
 
+    # A detached run's directory already names the process that started it, or this one.
+    if not getattr(args, "already_detached", False) and process.active(output_dir):
+        print(
+            f"{RED}Error: another run is still using {output_dir}; its results would be "
+            f"overwritten.{RESET}\n  Use another --output-dir, or stop that run first. "
+            f"If it is over, delete {output_dir / process.PID_FILE}."
+        )
+        return 1
+
     agent_display = opts.label
     output_dir.mkdir(parents=True, exist_ok=True)
     # From an earlier run in the same --output-dir.
     (output_dir / "summary.json").unlink(missing_ok=True)
     # Before the run is listed anywhere, so `cb prune` never sees it unowned.
-    process.record(output_dir)
+    process.record(output_dir, run_id=run_id)
     for job in jobs:
         manager.add_session(
             {
@@ -699,7 +708,7 @@ def _spawn_detached(args, run_id: str, output_dir: Path, jobs) -> int:
         proc = subprocess.Popen(
             cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
         )
-    process.record(output_dir, proc.pid)
+    process.record(output_dir, proc.pid, run_id)
     print(f"\n{GREEN}✓ Started {len(jobs)} variant(s) in the background (pid {proc.pid}){RESET}")
     print(f"\n  cb run watch {run_id}   {GREY}# live status{RESET}")
     print(f"  cb run logs {run_id}    {GREY}# logs{RESET}")
@@ -878,7 +887,14 @@ def cmd_stop(args) -> int:
             f"a process id.{RESET}\n  If the run is over, delete that file and stop it again."
         )
         return 1
-    if recorded is not None and state is not State.GONE:
+    if recorded is not None and not any(
+        process.runs_session(recorded, session) for session in sessions or [{"run_id": run_id}]
+    ):
+        print(
+            f"{GREY}The process of run {run_id} is already gone; {run_dir} now belongs to "
+            f"another run, which was not signalled.{RESET}"
+        )
+    elif recorded is not None and state is not State.GONE:
         pid = recorded.pid
         if pid <= 1 or state is not State.RUNNING:
             print(

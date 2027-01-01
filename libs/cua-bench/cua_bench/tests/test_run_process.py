@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from cua_bench.cli.commands import run as run_cmd
-from cua_bench.sessions import manager, process
+from cua_bench.sessions import manager, process, session_status
 from cua_bench.sessions.process import RunProcess, State
 
 from .test_cli_golden import HELLO, cli_env, run_cb  # noqa: F401 - cli_env is a fixture
@@ -317,6 +317,39 @@ def test_stop_reports_a_run_that_does_not_exit(runs, kills, child, monkeypatch):
     assert kills == [(child.pid, signal.SIGTERM)] and status("r1") == "running"
 
 
+def test_stop_does_not_signal_a_later_run_in_the_same_output_dir(runs, kills, child, capsys):
+    shared = add_run(runs, "shared", status="completed")
+    for run_id, state in (("first", "running"), ("queued", "queued"), ("second", "running")):
+        manager.add_session(
+            {
+                "session_id": f"s-{run_id}",
+                "run_id": run_id,
+                "status": state,
+                "output_dir": str(shared / "task_v0"),
+            }
+        )
+    process.record(shared, child.pid, "second")
+    result = {"session_id": "s-second", "status": "completed", "reward": 1.0}
+    (shared / "task_v0" / "result.json").write_text(json.dumps(result))
+
+    for run_id in ("first", "queued"):
+        assert session_status(manager.get_session(f"s-{run_id}"))["status"] == "failed"
+        assert run_cb(["run", "stop", run_id]) == 0
+        # The second run's result is not taken for this one's.
+        assert status(run_id) == "cancelled"
+    assert kills == [] and child.poll() is None
+    assert "another run" in capsys.readouterr().out
+    assert status("second") == "running"
+
+
+def test_stop_tells_runs_apart_by_pid_without_a_recorded_run_id(runs, kills, child):
+    run = add_run(runs, "r1")  # cua-bench 0.4.86 and older record no run id
+    manager.update_session("s-r1", {"pid": child.pid + 1})
+    process.record(run, child.pid)
+    assert run_cb(["run", "stop", "r1"]) == 0
+    assert kills == [] and status("r1") == "cancelled"
+
+
 def leave_relative_run(tmp_path, monkeypatch, child):
     """A live run started with ``--output-dir results``, seen from another directory."""
     for name in ("started-here", "elsewhere"):
@@ -425,6 +458,22 @@ def test_a_run_is_recorded_before_it_is_listed_and_cleared_after(cli_env, tmp_pa
     assert process.check(out) == (State.ABSENT, None)
 
 
+def test_a_run_does_not_start_in_the_directory_of_a_live_run(cli_env, tmp_path, child, capsys):  # noqa: F811
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "summary.json").write_text("{}")
+    process.record(out, child.pid, "first")
+    argv = ["run", str(HELLO), "--run-id", "second", "--output-dir", str(out)]
+    assert run_cb(argv) == 1
+    assert "still using" in capsys.readouterr().out
+    assert process.check(out)[1].run_id == "first"
+    assert (out / "summary.json").exists() and manager.list_sessions() == []
+
+    child.terminate()
+    child.wait()
+    assert run_cb(argv) == 0
+
+
 def test_logs_from_another_directory(cli_env, tmp_path, monkeypatch, capsys):  # noqa: F811
     monkeypatch.chdir(tmp_path)
     assert run_cb(["run", str(HELLO), "--run-id", "r1", "--output-dir", "results"]) == 0
@@ -441,4 +490,6 @@ def test_a_detached_run_records_the_child(cli_env, tmp_path, child, monkeypatch)
     # process.identify runs `ps` through the same subprocess module.
     monkeypatch.setattr(process, "identify", lambda pid: RunProcess(pid, "t", "c"))
     assert run_cb(["run", str(HELLO), "--detach", "--output-dir", str(out)]) == 0
-    assert process.check(out) == (State.RUNNING, RunProcess(child.pid, "t", "c"))
+    state, recorded = process.check(out)
+    assert (state, recorded) == (State.RUNNING, RunProcess(child.pid, "t", "c"))
+    assert recorded.run_id == manager.list_sessions()[0]["run_id"]

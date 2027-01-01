@@ -615,6 +615,29 @@ fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
     (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
 }
 
+// Qt's QWidgetPrivate::pointInsideRectAndMask shrinks logical bounds by 1 px on
+// right/bottom, rejecting 1-logical-px widgets and the trailing scaled edge.
+fn point_in_qt_hit_rect((x, y): (i32, i32), rect: RECT, dpi: Option<(u32, bool)>) -> bool {
+    let Some((dpi, mixed)) = dpi.filter(|&(d, _)| d >= 96) else {
+        return false;
+    };
+    let scale = i64::from(dpi.div_ceil(96));
+    let fractional = mixed || dpi % 96 != 0;
+    let lead = i64::from(fractional);
+    let trail = if fractional { scale } else { scale - 1 };
+    let min_span = 2 * scale + lead;
+    let (l, t, r, b) = (
+        i64::from(rect.left),
+        i64::from(rect.top),
+        i64::from(rect.right),
+        i64::from(rect.bottom),
+    );
+    r - l >= min_span
+        && b - t >= min_span
+        && (l + lead..r - trail).contains(&i64::from(x))
+        && (t + lead..b - trail).contains(&i64::from(y))
+}
+
 #[derive(Clone, Default)]
 struct QtCachedNode {
     runtime_id: Option<Vec<i32>>,
@@ -649,6 +672,7 @@ fn qt_ancestor_allows_posting(role: UIA_CONTROLTYPE_ID) -> bool {
 fn evaluate_qt_cached_chain(
     root_hwnd: HWND,
     requested_point: Option<(i32, i32)>,
+    dpi: Option<(u32, bool)>,
     levels: &[QtCachedLevel],
     in_bounds: impl Fn((i32, i32)) -> bool,
     belongs_to_root: impl Fn(HWND) -> bool,
@@ -668,6 +692,7 @@ fn evaluate_qt_cached_chain(
     }) else {
         return Unreadable;
     };
+    let hit = |r| point_in_qt_hit_rect(pt, r, dpi);
 
     // QWidget containers can expose Invoke even when they have no primary action.
     let plain = |n: &QtCachedNode| {
@@ -692,6 +717,7 @@ fn evaluate_qt_cached_chain(
     if !in_bounds(pt)
         || root_hwnd.0.is_null()
         || levels[0].node.native != Some(root_hwnd)
+        || !node.rect.is_some_and(hit)
         || !plain(node)
         || node.enabled != Some(true)
         || node.offscreen != Some(false)
@@ -706,7 +732,7 @@ fn evaluate_qt_cached_chain(
         let parent = &level.node;
         if !plain(parent)
             || !parent.role.is_some_and(qt_ancestor_allows_posting)
-            || !parent.rect.is_some_and(|r| point_in_rect_half_open(pt, r))
+            || !parent.rect.is_some_and(hit)
         {
             return OffscreenOrClipped;
         }
@@ -716,7 +742,7 @@ fn evaluate_qt_cached_chain(
                 return OffscreenOrClipped;
             }
             if child.runtime_id == next.node.runtime_id {
-                if !child.rect.is_some_and(|r| point_in_rect_half_open(pt, r)) {
+                if !child.rect.is_some_and(hit) {
                     return OffscreenOrClipped;
                 }
                 found = true;
@@ -852,11 +878,20 @@ unsafe fn qt_native_cached_target(
     let Some(levels) = qt_cached_levels(uia, element, root, belongs, cancelled) else {
         return QtLiveClickTarget::OffscreenOrClipped;
     };
+    let dpi = match (
+        windows::Win32::UI::HiDpi::GetDpiForWindow(root),
+        crate::win32::window_monitor_dpi(root),
+    ) {
+        (w, Some((mx, my))) if w >= 96 && mx >= 96 && my >= 96 => {
+            Some((w.max(mx).max(my), w != mx || w != my))
+        }
+        _ => None,
+    };
     let in_bounds = |(x, y)| {
         crate::input::point_in_window_bounds(hwnd, x, y)
             && crate::input::point_on_virtual_desktop(x, y)
     };
-    evaluate_qt_cached_chain(root, requested_point, &levels, in_bounds, belongs)
+    evaluate_qt_cached_chain(root, requested_point, dpi, &levels, in_bounds, belongs)
 }
 
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
@@ -1964,7 +1999,22 @@ mod tests {
         }
 
         fn evaluate(levels: &[QtCachedLevel], point: Option<(i32, i32)>) -> QtLiveClickTarget {
-            evaluate_qt_cached_chain(ROOT, point, levels, |_| true, |h| h == ROOT || h == CHILD)
+            evaluate_at_dpi(levels, point, Some((96, false)))
+        }
+
+        fn evaluate_at_dpi(
+            levels: &[QtCachedLevel],
+            point: Option<(i32, i32)>,
+            dpi: Option<(u32, bool)>,
+        ) -> QtLiveClickTarget {
+            evaluate_qt_cached_chain(
+                ROOT,
+                point,
+                dpi,
+                levels,
+                |_| true,
+                |h| h == ROOT || h == CHILD,
+            )
         }
 
         #[track_caller]
@@ -2165,7 +2215,14 @@ mod tests {
             let mut levels = chain();
             for point in [None, Some((50, 60))] {
                 assert_eq!(
-                    evaluate_qt_cached_chain(ROOT, point, &levels, |_| false, |_| true),
+                    evaluate_qt_cached_chain(
+                        ROOT,
+                        point,
+                        Some((96, false)),
+                        &levels,
+                        |_| false,
+                        |_| true,
+                    ),
                     OffscreenOrClipped
                 );
             }
@@ -2196,14 +2253,102 @@ mod tests {
 
         #[test]
         fn token_midpoint_rounds_down_without_overflow() {
+            assert_eq!(
+                control_center(rect(-358, -20, -357, -19)),
+                Some((-358, -20))
+            );
+            assert_eq!(
+                control_center(rect(i32::MIN, -1, i32::MAX, 0)),
+                Some((-1, -1))
+            );
             for (rect, center) in [
-                (rect(-358, -20, -357, -19), (-358, -20)),
-                (rect(i32::MIN, -1, i32::MAX, 0), (-1, -1)),
+                (rect(-359, -21, -356, -18), (-358, -20)),
+                (rect(i32::MIN, -2, i32::MAX, 0), (-1, -1)),
             ] {
                 let mut levels = chain();
                 levels[1].children[0].rect = Some(rect);
                 levels[2].node.rect = Some(rect);
                 assert_eq!(evaluate(&levels, None), Onscreen(center));
+            }
+        }
+
+        #[test]
+        fn scaled_edges_and_one_logical_pixel_buttons_keep_semantic_delivery() {
+            let mut levels = chain();
+            let view = rect(0, 0, 500, 400);
+            let button = rect(224, 224, 304, 272);
+            levels[0].node.rect = Some(view);
+            levels[0].children[0].rect = Some(view);
+            levels[1].node.rect = Some(view);
+            levels[1].children[0].rect = Some(button);
+            levels[2].node.rect = Some(button);
+
+            // 200% DPI (192): trailing 1 px inside right/bottom edges misses in Qt.
+            assert_eq!(
+                evaluate_at_dpi(&levels, Some((302, 248)), Some((192, false))),
+                Onscreen((302, 248))
+            );
+            assert_eq!(
+                evaluate_at_dpi(&levels, Some((303, 248)), Some((192, false))),
+                OffscreenOrClipped
+            );
+            assert_eq!(
+                evaluate_at_dpi(&levels, Some((264, 270)), Some((192, false))),
+                Onscreen((264, 270))
+            );
+            assert_eq!(
+                evaluate_at_dpi(&levels, Some((264, 271)), Some((192, false))),
+                OffscreenOrClipped
+            );
+            assert_eq!(
+                evaluate_at_dpi(&levels, Some((224, 224)), Some((192, false))),
+                Onscreen((224, 224))
+            );
+
+            // 125% / 150% DPI: fractional rounding makes lead/trail edges ambiguous.
+            for dpi in [120, 144] {
+                assert_eq!(
+                    evaluate_at_dpi(&levels, Some((224, 248)), Some((dpi, false))),
+                    OffscreenOrClipped
+                );
+                assert_eq!(
+                    evaluate_at_dpi(&levels, Some((225, 248)), Some((dpi, false))),
+                    Onscreen((225, 248))
+                );
+                assert_eq!(
+                    evaluate_at_dpi(&levels, Some((302, 248)), Some((dpi, false))),
+                    OffscreenOrClipped
+                );
+                assert_eq!(
+                    evaluate_at_dpi(&levels, Some((301, 248)), Some((dpi, false))),
+                    Onscreen((301, 248))
+                );
+            }
+
+            // Unknown/invalid DPI fails closed to semantic delivery.
+            assert_eq!(evaluate_at_dpi(&levels, None, None), OffscreenOrClipped);
+            assert_eq!(
+                evaluate_at_dpi(&levels, None, Some((72, false))),
+                OffscreenOrClipped
+            );
+
+            // 1-logical-pixel buttons miss Qt's hit test at both 100% and 200% DPI.
+            for (thin, pt, dpi) in [
+                (rect(304, 224, 306, 272), (304, 248), (192, false)),
+                (rect(224, 272, 304, 274), (264, 272), (192, false)),
+                (rect(40, 50, 41, 70), (40, 60), (96, false)),
+                (rect(40, 50, 60, 51), (50, 50), (96, false)),
+            ] {
+                levels[1].children[0].rect = Some(thin);
+                levels[2].node.rect = Some(thin);
+                assert_eq!(
+                    evaluate_at_dpi(&levels, None, Some(dpi)),
+                    OffscreenOrClipped
+                );
+                assert_eq!(
+                    evaluate_at_dpi(&levels, Some(pt), Some(dpi)),
+                    OffscreenOrClipped
+                );
             }
         }
     }

@@ -47,7 +47,7 @@ By default MCP lists `apps`, `browser`, and `computer`. For a trajectory, use
 
 | Intent | Action in the list |
 | --- | --- |
-| Activate a row, named control or screenshot position | `{"click":4}`, `{"double_click":"Report"}`, `{"right_click":[120,45]}` |
+| Activate a row, named control or screenshot position | `{"click":4}`, `{"double_click":"Report"}`, `{"triple_click":[80,32]}`, `{"right_click":[120,45]}` |
 | Replace a field or select a combo option | `{"set":{"name":"Quantity","value":"2"}}` |
 | Insert text into a target | `{"type":{"row":3,"value":"Ada"}}` |
 | Type at an already verified insertion point | `{"insert":"Ada"}` |
@@ -81,7 +81,7 @@ Use one setting at a time. When entering a block of text containing tabs, line b
 
 ## Follow a change
 
-Between steps, Driver checks the app’s window IDs and the selected window’s bounds. On X11, before a click or double-click immediately following `set`, `type` or `insert`, it watches for a delayed prompt for up to 300 ms from the start of the edit. A shorter host window-change timeout applies. A dialog can still appear later. If the next action depends on the outcome of an edit, end the batch and inspect the returned view.
+Between steps, Driver checks the app’s window IDs and the selected window’s bounds. On X11, before a click, double-click or triple-click immediately following `set`, `type` or `insert`, it watches for a delayed prompt for up to 300 ms from the start of the edit. A shorter host window-change timeout applies. A dialog can still appear later. If the next action depends on the outcome of an edit, end the batch and inspect the returned view.
 
 - Use `{"view":2,"actions":[{"click":"Review"}],"wait_for":"window"}` to catch a delayed dialog in the same reply. A window change need not repaint its parent.
 - `{"wait_for":"change"}` also accepts visual changes since the last view, including a sampled transition that has already reverted. Both waits default to 1,500 ms. Override with `wait_ms` up to 3,000 ms. A timeout returns a new observation. Use an explicit check for a required outcome.

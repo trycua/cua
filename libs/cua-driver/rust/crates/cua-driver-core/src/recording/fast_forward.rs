@@ -163,7 +163,7 @@ fn push(segments: &mut Vec<Segment>, start: f64, end: f64, kind: SegmentKind) {
 /// Label drawn over a skipped stretch, such as `+18 s` or `+2.5 s`.
 pub fn skip_label(skipped_ms: f64) -> String {
     let secs = skipped_ms / 1000.0;
-    if secs < 10.0 {
+    if secs < 9.95 {
         format!("+{secs:.1} s")
     } else {
         format!("+{:.0} s", secs.round())
@@ -260,5 +260,21 @@ mod tests {
     fn labels_show_the_real_length() {
         assert_eq!(skip_label(2500.0), "+2.5 s");
         assert_eq!(skip_label(18_400.0), "+18 s");
+    }
+
+    #[test]
+    fn labels_near_the_ten_second_boundary_never_show_a_redundant_decimal() {
+        assert_eq!(skip_label(9000.0), "+9.0 s");
+        assert_eq!(skip_label(9940.0), "+9.9 s");
+        assert_eq!(skip_label(9950.0), "+10 s");
+        assert_eq!(
+            skip_label(9951.0),
+            "+10 s",
+            "9.951 rounds to 10.0 at one decimal place; the label must not show +10.0 s"
+        );
+        assert_eq!(skip_label(9999.0), "+10 s");
+        assert_eq!(skip_label(10_000.0), "+10 s");
+        assert_eq!(skip_label(10_499.0), "+10 s");
+        assert_eq!(skip_label(10_500.0), "+11 s");
     }
 }

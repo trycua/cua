@@ -143,3 +143,88 @@ async fn disk_floor_reaches_open_sdk_clients_before_the_next_call() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+/// A coding agent keeps the same stdio process and daemon socket while the
+/// operator changes the floor. A machine Ask keeps the probe off the desktop.
+#[test]
+fn legacy_mcp_proxy_and_grant_cli_observe_the_same_running_daemon() {
+    use cua_driver_testkit::{IsolatedStateRoot, RawDriver};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.json");
+    let pid = 2_000_000_002u32;
+    let update = |excluded| {
+        let document = json!({
+            "rules":[{"tool":"list_windows","decision":"ask"}],
+            "excluded_apps":{"exclude_pids":[excluded]}
+        });
+        std::fs::write(&path, document.to_string()).unwrap();
+    };
+    update(pid + 1);
+    let cli = CliDriver::with_daemon_env(&[("CUA_DRIVER_POLICY_FILE", path.to_str().unwrap())]);
+    let socket = cli.daemon_socket().expect("test-owned endpoint");
+    let metadata = || {
+        send_request(socket, &DaemonRequest::metadata())
+            .unwrap()
+            .result
+            .unwrap()
+    };
+    let original = metadata();
+    let mut mcp = RawDriver::spawn_mcp(&["--legacy-mcp", "--socket", socket]).unwrap();
+    mcp.send(
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"fixture","version":"1"}
+        }}),
+    );
+    assert!(mcp.recv()["result"]["protocolVersion"].is_string());
+    mcp.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    mcp.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    let list = mcp.recv();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "get_config"));
+    assert!(tools.iter().all(|t| !matches!(
+        t["name"].as_str(),
+        Some("set_policy" | "answer_prompt" | "status")
+    )));
+    let mut id = 2;
+    let mut call = |name: &str, arguments: Value| {
+        id += 1;
+        mcp.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+        let response = mcp.recv();
+        assert_eq!(response["id"], id, "{response}");
+        response["result"].clone()
+    };
+    let config = call("get_config", json!({}));
+    assert_ne!(config["isError"], true, "{config}");
+    assert!(config["content"].is_array());
+    let pending = call("list_windows", json!({"pid":pid}));
+    assert_eq!(
+        pending["structuredContent"]["refusal"]["code"], "authorization_required",
+        "{pending}"
+    );
+    update(pid);
+    let blocked = call("list_windows", json!({"pid":pid}));
+    assert_eq!(
+        blocked["structuredContent"]["reason"], "app_excluded",
+        "{blocked}"
+    );
+    assert_eq!(metadata()["pid"], original["pid"]);
+
+    let root = IsolatedStateRoot::new().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .args(["grant", "--socket", socket, "--json"])
+        .envs(root.env())
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let grants: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let status = send_request(socket, &DaemonRequest::authorization_status())
+        .unwrap()
+        .result
+        .unwrap();
+    for key in ["permission_mode", "launch_grants", "active_grants"] {
+        assert_eq!(grants[key], status[key], "{key}");
+        assert!(grants.get(key).is_some(), "{key}");
+    }
+}

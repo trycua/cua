@@ -2187,6 +2187,32 @@ mod tests {
             .contains("chrome://inspect/#remote-debugging"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_grant_report_agrees_with_the_same_daemons_authorization_status() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _) = crate::probe_sdk().await;
+        let daemon = crate::test_support::TestDaemon::start(sdk).await;
+        let socket = daemon.socket();
+        let status = daemon
+            .send(cua_driver_core::daemon::DaemonRequest::authorization_status())
+            .await
+            .result
+            .unwrap();
+        let report = tokio::task::spawn_blocking(move || {
+            probe_browser_grant(&read_browser_grant_state(socket.to_str().unwrap()))
+        })
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+        assert_eq!(report["daemon_running"], true);
+        for key in ["permission_mode", "active_grants", "launch_grants"] {
+            assert!(status.get(key).is_some());
+            assert_eq!(report[key], status[key], "{key}");
+        }
+        daemon.stop().await;
+    }
+
     #[test]
     fn browser_grant_probe_stays_read_only_when_daemon_absent() {
         let dir = tempfile::tempdir().unwrap();

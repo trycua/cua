@@ -41,7 +41,11 @@ impl Signer {
         self.mint_with(scope, subject, ttl_s, serde_json::Value::Null)
     }
 
-    /// [`Signer::mint`] with extra claims (an object).
+    /// [`Signer::mint`] with extra claims (an object). The `scope`, `subject`
+    /// and `ttl_s` of the arguments always win: a collision in `extra`
+    /// (`iss`, `scope`, `sub`, `iat`, `exp`) is dropped instead of silently
+    /// shadowing the standard claim, so a caller cannot mint a token whose
+    /// scope or expiry does not match what the named parameters asked for.
     pub fn mint_with(
         &self,
         scope: &str,
@@ -51,19 +55,18 @@ impl Signer {
     ) -> String {
         let head = B64.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
         let now = now_s();
-        let mut claims = json!({
-            "iss": "cua-compat-modal",
-            "scope": scope,
-            "sub": subject,
-            "iat": now,
-            "exp": now + ttl_s,
-        });
-        if let (Some(c), Some(e)) = (claims.as_object_mut(), extra.as_object()) {
+        let mut claims = serde_json::Map::new();
+        if let serde_json::Value::Object(e) = extra {
             for (k, v) in e {
-                c.insert(k.clone(), v.clone());
+                claims.insert(k, v);
             }
         }
-        let body = B64.encode(claims.to_string());
+        claims.insert("iss".into(), json!("cua-compat-modal"));
+        claims.insert("scope".into(), json!(scope));
+        claims.insert("sub".into(), json!(subject));
+        claims.insert("iat".into(), json!(now));
+        claims.insert("exp".into(), json!(now + ttl_s));
+        let body = B64.encode(serde_json::Value::Object(claims).to_string());
         let sig = self.sign(&format!("{head}.{body}"));
         format!("{head}.{body}.{sig}")
     }
@@ -118,5 +121,48 @@ mod tests {
             s.verify(&s.mint("tcr", "x", 0), "tcr"),
             Err("token expired")
         );
+    }
+
+    #[test]
+    fn extra_claims_cannot_shadow_standard_ones() {
+        let s = Signer::new("k");
+        // Extras that name the standard claims must not override the
+        // arguments: a minted token must verify under the real scope, carry
+        // the real subject, and outlive a bogus `exp` the extras tried to
+        // inject.
+        let extra = serde_json::json!({
+            "iss": "impostor",
+            "scope": "api",
+            "sub": "ta-evil",
+            "iat": 1u64,
+            "exp": 1u64,
+            "kid": "k-1",
+        });
+        let t = s.mint_with("tcr", "ta-1", 3600, extra);
+        let c = s.verify(&t, "tcr").expect("standard scope verifies");
+        assert!(
+            s.verify(&t, "api").is_err(),
+            "extras must not move the token to the `api` scope"
+        );
+        assert_eq!(c["scope"], "tcr");
+        assert_eq!(c["sub"], "ta-1");
+        assert_eq!(c["iss"], "cua-compat-modal");
+        assert!(
+            c["exp"].as_u64().unwrap() > now_s() + 3500,
+            "standard exp (ttl_s away) must win over the extras' exp=1"
+        );
+        assert!(c["iat"].as_u64().unwrap() >= now_s() - 5);
+        // Non-colliding extras still flow through.
+        assert_eq!(c["kid"], "k-1");
+    }
+
+    #[test]
+    fn a_non_object_extra_leaves_only_the_standard_claims() {
+        let s = Signer::new("k");
+        let t = s.mint_with("api", "u-1", 60, serde_json::Value::Null);
+        let c = s.verify(&t, "api").unwrap();
+        assert_eq!(c["sub"], "u-1");
+        assert_eq!(c["scope"], "api");
+        assert_eq!(c.as_object().unwrap().len(), 5);
     }
 }

@@ -31,6 +31,7 @@ pub mod copymark;
 pub mod detector;
 mod election;
 pub mod era;
+mod every;
 pub mod link;
 pub mod merge;
 pub mod migrate;

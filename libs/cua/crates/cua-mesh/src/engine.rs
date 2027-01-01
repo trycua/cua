@@ -42,6 +42,10 @@ pub const PING_INTERVAL: Duration = Duration::from_millis(2500);
 const CMM_INTERVAL: Duration = Duration::from_secs(5);
 /// A peer is active while traffic flowed within this window.
 const ACTIVE: Duration = Duration::from_secs(45);
+/// How long traffic stays off a relay that said it forwards nothing. The next
+/// packet after that asks it again, and it repeats itself if it still does
+/// not; longer than it waits between two such notices.
+const RELAY_HOLD: Duration = Duration::from_secs(45);
 /// Largest datagram handled.
 const MAX_DATAGRAM: usize = 65_535;
 
@@ -347,6 +351,9 @@ pub(crate) struct Engine {
     disco_kick: Notify,
     /// Never use direct paths (tests and `CUA_MESH_RELAY_ONLY`).
     relay_only: AtomicBool,
+    /// The relay said that it forwards nothing: no traffic goes to it until
+    /// then. See [`Self::hold_relay`].
+    relay_held: Mutex<Option<Instant>>,
     /// [`Prefer`], as its `u8`.
     prefer: AtomicU8,
     /// Whether the local network may be used at all (default). Off for a node
@@ -380,6 +387,7 @@ impl Engine {
             local_endpoints: RwLock::new(Vec::new()),
             disco_kick: Notify::new(),
             relay_only: AtomicBool::new(relay_only),
+            relay_held: Mutex::new(None),
             prefer: AtomicU8::new(Prefer::Auto.to_u8()),
             lan_allowed: AtomicBool::new(true),
             peers_changed,
@@ -531,9 +539,41 @@ impl Engine {
         self.lan_allowed.load(Ordering::Relaxed) || !is_lan(addr)
     }
 
-    /// Whether relay-only is on (a pin or `CUA_MESH_RELAY_ONLY`).
+    /// Whether traffic is kept on the relay (a pin or
+    /// `CUA_MESH_RELAY_ONLY`). Not while the relay forwards nothing: a pinned
+    /// path that goes away falls back to the next one ([`Prefer`]).
     pub(crate) fn relay_only(&self) -> bool {
-        self.relay_only.load(Ordering::Relaxed)
+        self.relay_only.load(Ordering::Relaxed) && !self.relay_held()
+    }
+
+    /// The relay forwards nothing for now: keeps traffic off it for
+    /// [`RELAY_HOLD`] and looks for direct paths at once. Discovery packets
+    /// still go through it.
+    pub(crate) fn hold_relay(&self) {
+        let held = self
+            .relay_held
+            .lock()
+            .expect("relay held")
+            .replace(Instant::now() + RELAY_HOLD);
+        if held.is_none() {
+            self.disco_kick.notify_one();
+        }
+    }
+
+    /// Ends the hold: what a relay said before this connection to it is not
+    /// what it says now (it may have been restarted with another limit). One
+    /// that still forwards nothing says so again at once.
+    pub(crate) fn release_relay(&self) {
+        *self.relay_held.lock().expect("relay held") = None;
+    }
+
+    /// Whether the relay said lately that it forwards nothing.
+    pub(crate) fn relay_held(&self) -> bool {
+        let mut held = self.relay_held.lock().expect("relay held");
+        if held.is_some_and(|until| Instant::now() >= until) {
+            *held = None;
+        }
+        held.is_some()
     }
 
     pub(crate) fn set_local_endpoints(&self, mut endpoints: Vec<SocketAddr>) {
@@ -725,6 +765,9 @@ impl Engine {
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
                 self.send_udp(addr, data)
             }
+            // Lost like any packet on a path that is gone: the sessions wait
+            // for a direct path instead of filling a relay that drops them.
+            Path::Relay if self.relay_held() => Ok(()),
             Path::Relay => {
                 peer.counters
                     .tx_relay
@@ -735,7 +778,7 @@ impl Engine {
     }
 
     fn send_to_peer(&self, peer: &Peer, data: &[u8]) -> io::Result<()> {
-        let path = if self.relay_only.load(Ordering::Relaxed) {
+        let path = if self.relay_only() {
             Path::Relay
         } else {
             peer.path()
@@ -908,7 +951,7 @@ impl Engine {
                     Path::Relay => self.send_relay(peer.key(), &pong),
                 };
                 if let Path::Direct(a) = path
-                    && !self.relay_only.load(Ordering::Relaxed)
+                    && !self.relay_only()
                     && self.may_use(&a)
                 {
                     let mut ps = peer.path.lock().expect("path");
@@ -980,7 +1023,7 @@ impl Engine {
                 }
             }
             Message::CallMeMaybe { endpoints } => {
-                if self.relay_only.load(Ordering::Relaxed) {
+                if self.relay_only() {
                     return;
                 }
                 // Ping what it sent and what the map says, all at once: the
@@ -1040,7 +1083,7 @@ impl Engine {
 
     /// One discovery round for every active peer.
     fn discover(&self) {
-        if self.relay_only.load(Ordering::Relaxed) {
+        if self.relay_only() {
             return;
         }
         let now = Instant::now();

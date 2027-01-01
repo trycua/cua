@@ -544,7 +544,7 @@ async fn forged_reports(w: &World, ada: &Mesh, bob: &Mesh) {
         kind: NodeKind::Machine,
         node_key: node.public(),
         disco_key: cua_mesh::SecretKey::generate().public(),
-        quic_pin: "00".into(),
+        quic_pin: "0".repeat(64),
         name: "dan box".into(),
         endpoints: vec![],
         proof: cua_mesh::proto::hello_proof(&node, &server_key, &nonce),

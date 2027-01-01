@@ -22,6 +22,7 @@
 //! - [`pool`]: the account's machine pool: the lease that elects which
 //!   device coordinates batch work, the job log it appends under its epoch,
 //!   and the mailbox clients reach it through.
+//! - [`egress`]: the monthly cap on the traffic this relay forwards.
 //! - [`storage`]: the state volume's health: write failures per store,
 //!   the pool write budget, the `/readyz` write probe and `/metrics`.
 //!
@@ -41,7 +42,9 @@ pub mod connector;
 pub mod device_api;
 pub mod devices;
 pub mod directory;
+pub mod egress;
 pub mod erasure;
+mod fair;
 pub mod grants;
 pub mod handover;
 pub mod ident;

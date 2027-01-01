@@ -8,8 +8,11 @@
 // menu bar item shows. Polled while the app runs.
 import type { AppDriveSyncInput, AppNotificationInput, AppSystemNote } from "../native/generated/index";
 import type { Native } from "../native/load";
+import { words } from "./errors";
+import { DroppedError, SharedRead } from "./shared-read";
+import { TimeoutError, type Outcome } from "./time";
 
-type Tool = (name: string, args?: Record<string, unknown>) => Promise<unknown>;
+type Tool = (name: string, args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
 
 const rows = (v: unknown, key: string): Record<string, unknown>[] => {
   const list = v && typeof v === "object" ? (v as Record<string, unknown>)[key] : null;
@@ -17,6 +20,8 @@ const rows = (v: unknown, key: string): Record<string, unknown>[] => {
 };
 
 export class NotificationsModel {
+  /** How long a read is waited for (s): the SDK sets no limit, and a read that never returns must not end the polling. */
+  static readTimeout = 10;
   feed: AppNotificationInput[] = [];
   /** The Space each entry is about, by id (the core's input has no Space;
    * the web page's Open Space reads it). */
@@ -25,9 +30,15 @@ export class NotificationsModel {
   driveSync: AppDriveSyncInput | null = null;
   /** `volume_storage`'s backend (the menu hides sync on this machine's store with no other device). */
   driveBackend: string | null = null;
-  /** Polls overlap (the timer, one after each change): one asked before the newest answer is dropped. */
-  private pollsAsked = 0;
+  private readonly feedRead = this.shared("notifications_list");
+  private readonly storageRead = this.shared("volume_storage");
+  private readonly syncRead = this.shared("volume_sync_status");
+  /** Polls overlap (the timer, one after each change): an answer to a call made before the one shown is dropped. */
   private pollShown = 0;
+  /** The marker the last plan went by: an entry is posted once, even when the marker could not be saved. */
+  private planned = 0n;
+  /** The polling was stopped (the app is quitting). */
+  private stopped = false;
   /** Posts one system notification. */
   post: ((note: AppSystemNote) => void) | null = null;
   /** Told when the feed or the sync line changed. */
@@ -41,21 +52,30 @@ export class NotificationsModel {
     private readonly seen: { get(): bigint; set(ms: bigint): void },
   ) {}
 
-  private call(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
+  private call(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<unknown> {
     const tool = this.tool();
     if (!tool) return Promise.reject(new Error("Notifications need the cua daemon"));
-    return tool(name, args);
+    return tool(name, args, signal);
   }
 
-  /** One poll of the feed: post what the core says, save the marker. */
-  async poll(): Promise<void> {
-    const read = ++this.pollsAsked;
-    let r: unknown;
-    try {
-      r = await this.call("notifications_list");
-    } catch {
+  private shared(name: string): SharedRead<unknown> {
+    return new SharedRead(
+      (signal) => this.call(name, {}, signal),
+      () => NotificationsModel.readTimeout,
+    );
+  }
+
+  /** One poll of the feed: save the marker, post what the core says. `fresh` after a change this app made: the feed is read from now. */
+  async poll(fresh = false): Promise<void> {
+    if (this.stopped) return;
+    const { at, answer } = await this.feedRead.read(fresh);
+    if (this.stopped) return;
+    if (!answer.ok) {
+      // The connection was replaced under this read: the new one answers it.
+      if (answer.error instanceof DroppedError) await this.poll();
       return;
     }
+    const r = answer.value;
     const list = rows(r, "notifications").map((n) => ({
       id: n.id ?? "",
       atMs: n.at_ms ?? 0,
@@ -71,16 +91,32 @@ export class NotificationsModel {
     } catch {
       return;
     }
-    if (read < this.pollShown) return;
-    this.pollShown = read;
+    if (at < this.pollShown) return;
+    this.pollShown = at;
     this.feed = typed;
     this.spaces = new Map(
       rows(r, "notifications").flatMap((n) => (typeof n.id === "string" && typeof n.space === "string" && n.space ? [[n.id, n.space] as const] : [])),
     );
-    const before = this.seen.get();
-    const plan = this.native.appNotificationsPlan(typed, before);
-    for (const note of plan.post) this.post?.(note);
-    if (plan.seenMs !== before) this.seen.set(plan.seenMs);
+    const saved = this.seen.get();
+    const plan = this.native.appNotificationsPlan(typed, saved > this.planned ? saved : this.planned);
+    // The marker moves before anything is posted, and each entry fails alone: none is posted again.
+    this.planned = plan.seenMs;
+    if (plan.seenMs !== saved) {
+      try {
+        this.seen.set(plan.seenMs);
+      } catch (error) {
+        console.warn(`[cua-spaces] the notifications' marker was not saved: ${words(error)}`);
+      }
+    }
+    for (const note of plan.post) {
+      if (this.stopped) return;
+      try {
+        this.post?.(note);
+      } catch (error) {
+        console.warn(`[cua-spaces] a notification was not posted: ${words(error)}`);
+      }
+    }
+    if (this.stopped) return;
     this.onChange?.();
   }
 
@@ -88,7 +124,7 @@ export class NotificationsModel {
 
   async markAllRead(): Promise<void> {
     await this.call("notifications_ack", { ids: [] });
-    await this.poll();
+    await this.poll(true);
   }
 
   /** Marks these entries read (one was opened); none marks nothing, never
@@ -96,20 +132,20 @@ export class NotificationsModel {
   async markRead(ids: string[]): Promise<void> {
     if (!ids.length) return;
     await this.call("notifications_ack", { ids });
-    await this.poll();
+    await this.poll(true);
   }
 
   /** Deletes these entries for good (every app that reads the feed loses them). */
   async deleteEntries(ids: string[]): Promise<void> {
     if (!ids.length) return;
     await this.call("notifications_delete", { ids });
-    await this.poll();
+    await this.poll(true);
   }
 
   /** Deletes every entry. */
   async deleteAll(): Promise<void> {
     await this.call("notifications_delete", { ids: [], all: true });
-    await this.poll();
+    await this.poll(true);
   }
 
   /** The Space entry `id` is about, if any (the daemon's `space`). */
@@ -117,34 +153,58 @@ export class NotificationsModel {
     return this.spaces.get(id) ?? null;
   }
 
-  /** The Volume's backend and sync status (the menu bar item polls them). */
+  /** The Volume's backend and sync status (the menu bar item polls them). One that did not answer in time stays as last read. */
   async refreshSync(): Promise<void> {
-    const storage = await this.call("volume_storage").catch(() => null);
-    const backend = storage && typeof storage === "object" ? (storage as Record<string, unknown>).backend : null;
-    this.driveBackend = typeof backend === "string" ? backend : null;
-    const sync = await this.call("volume_sync_status").catch(() => null);
-    let next: AppDriveSyncInput | null = null;
-    try {
-      next = sync ? this.native.appDriveSyncFromJson(JSON.stringify(sync)) : null;
-    } catch {
-      next = null;
+    if (this.stopped) return;
+    const [{ answer: storage }, { answer: sync }] = await Promise.all([this.storageRead.read(), this.syncRead.read()]);
+    if (this.stopped) return;
+    const unanswered = (o: Outcome<unknown>) => !o.ok && (o.error instanceof TimeoutError || o.error instanceof DroppedError);
+    if (!unanswered(storage)) {
+      const value = storage.ok ? storage.value : null;
+      const backend = value && typeof value === "object" ? (value as Record<string, unknown>).backend : null;
+      this.driveBackend = typeof backend === "string" ? backend : null;
     }
-    this.driveSync = next;
+    if (!unanswered(sync)) {
+      let next: AppDriveSyncInput | null = null;
+      try {
+        next = sync.ok && sync.value ? this.native.appDriveSyncFromJson(JSON.stringify(sync.value)) : null;
+      } catch {
+        next = null;
+      }
+      this.driveSync = next;
+    }
     this.onChange?.();
   }
 
-  /** Polls every `ms` while the app runs; returns the stop. */
+  /** The app has a new connection to the daemon: a call on the old one may never answer. */
+  reconnected(): void {
+    for (const read of [this.feedRead, this.storageRead, this.syncRead]) read.reset();
+  }
+
+  /** Polls every `ms` while the app runs; returns the stop, after which nothing is read, posted or told. */
   startPolling(ms = 5000): () => void {
-    let stopped = false;
-    void (async () => {
-      while (!stopped) {
+    let ended = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    this.stopped = false;
+    const round = async () => {
+      try {
         await this.poll();
-        await this.refreshSync();
-        await new Promise((r) => setTimeout(r, ms).unref?.());
+        if (!ended) await this.refreshSync();
+      } catch (error) {
+        // One failed round never ends the polling: nothing else posts the agents' notifications.
+        console.warn(`[cua-spaces] the notifications poll: ${words(error)}`);
       }
-    })();
+      if (ended) return;
+      timer = setTimeout(() => void round(), ms);
+      timer.unref?.();
+    };
+    void round();
     return () => {
-      stopped = true;
+      if (ended) return;
+      ended = true;
+      this.stopped = true;
+      clearTimeout(timer);
+      this.reconnected();
     };
   }
 }

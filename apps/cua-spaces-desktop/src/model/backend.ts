@@ -327,8 +327,8 @@ export interface SpacesBackend {
   removeShareEdge?(): Promise<string[]>;
   /** Stops one link, or every link for `"all"`; the ids stopped. */
   stopLink(id: string): Promise<string[]>;
-  /** One of the daemon's Spaces tools (`agent_*`, `volume_*`, `cloud_*`), its JSON answer. */
-  tool(tool: string, args: Record<string, unknown>): Promise<unknown>;
+  /** One of the daemon's Spaces tools (`agent_*`, `volume_*`, `cloud_*`), its JSON answer. `signal` lets go of the call (the daemon may still finish it). */
+  tool(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   /** The SDK's teleport handle and the Space handle, for "Teleport an app"; null without a live SDK. Throws when the Space is unreachable. */
   teleportContext(id: string): Promise<{ teleport: TeleportLike; space: SpaceLike } | null>;
   /** The SDK's teleport handle, for drops (no Space needed). */
@@ -1095,8 +1095,8 @@ export class LiveSpacesBackend implements SpacesBackend {
     return id === "all" ? this.cua.stopAllShares() : this.cua.stopShare(id);
   }
 
-  async tool(tool: string, args: Record<string, unknown>): Promise<unknown> {
-    const r = await this.cua.spaces().callToolJson(tool, JSON.stringify(args));
+  async tool(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    const r = await this.cua.spaces().callToolJson(tool, JSON.stringify(args), signal && { signal });
     if (r.isError) throw new ToolError(r.text.startsWith("error: ") ? r.text.slice(7) : r.text);
     try {
       return JSON.parse(r.text) as unknown;

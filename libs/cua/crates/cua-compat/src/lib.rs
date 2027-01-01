@@ -30,6 +30,7 @@ pub mod lifetime;
 pub mod modal;
 mod spool;
 pub mod state;
+mod statefile;
 pub mod tls;
 
 #[cfg(test)]
@@ -212,6 +213,35 @@ impl Gateway {
         )?;
         let api_key = keys.keys[0].key.clone();
         let keys = Arc::new(RwLock::new(keys));
+        // Before the state is opened: a start that finds its port taken must
+        // not take the files from the gateway that runs there.
+        let api_listener = TcpListener::bind(opts.listen).await?;
+        let api_addr = api_listener.local_addr()?;
+        let lan = !opts.listen.ip().is_loopback();
+        let host_ips: Vec<std::net::IpAddr> = if lan {
+            vec![opts.listen.ip()]
+        } else {
+            vec![[127, 0, 0, 1].into(), std::net::Ipv6Addr::LOCALHOST.into()]
+        };
+        let mut host_listeners = Vec::new();
+        let mut host_port = opts.host_port;
+        for ip in host_ips {
+            match TcpListener::bind(SocketAddr::new(ip, host_port)).await {
+                Ok(l) => {
+                    host_port = l.local_addr()?.port();
+                    host_listeners.push(l);
+                }
+                // No IPv6 loopback on this host: IPv4 serves.
+                Err(e) if ip.is_ipv6() && !host_listeners.is_empty() => {
+                    tracing::debug!("compat: no [::1]:{host_port} listener: {e}");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let host_addrs = host_listeners
+            .iter()
+            .map(|l| l.local_addr())
+            .collect::<Result<Vec<_>, _>>()?;
         let store = Store::open(Some(dir.join("state.json")))?;
         let backend: Arc<dyn Backend> =
             backend.unwrap_or_else(|| Arc::new(CuaBackend::new(opts.defaults.clone())));
@@ -248,33 +278,6 @@ impl Gateway {
         let journaled = journal::Journaled::new(backend, journal, recorded);
         let backend: Arc<dyn Backend> = journaled.clone();
 
-        let api_listener = TcpListener::bind(opts.listen).await?;
-        let api_addr = api_listener.local_addr()?;
-        let lan = !opts.listen.ip().is_loopback();
-        let host_ips: Vec<std::net::IpAddr> = if lan {
-            vec![opts.listen.ip()]
-        } else {
-            vec![[127, 0, 0, 1].into(), std::net::Ipv6Addr::LOCALHOST.into()]
-        };
-        let mut host_listeners = Vec::new();
-        let mut host_port = opts.host_port;
-        for ip in host_ips {
-            match TcpListener::bind(SocketAddr::new(ip, host_port)).await {
-                Ok(l) => {
-                    host_port = l.local_addr()?.port();
-                    host_listeners.push(l);
-                }
-                // No IPv6 loopback on this host: IPv4 serves.
-                Err(e) if ip.is_ipv6() && !host_listeners.is_empty() => {
-                    tracing::debug!("compat: no [::1]:{host_port} listener: {e}");
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let host_addrs = host_listeners
-            .iter()
-            .map(|l| l.local_addr())
-            .collect::<Result<Vec<_>, _>>()?;
         let domain = opts.client_domain(host_port);
         let tls_files = tls::TlsFiles::new(dir.join("tls"));
         let tls_config = tls::ensure(&tls_files, &opts.domain)?;

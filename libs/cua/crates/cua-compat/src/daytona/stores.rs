@@ -1,13 +1,14 @@
 //! Small persisted collections of the Daytona gateway: volumes, secrets.
 //! Files are written 0600 next to the gateway's other state.
 
+use crate::statefile::StateFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::PathBuf;
 use tokio::sync::Mutex;
 
 /// A list kept in memory and saved to a JSON file after every change.
 pub struct Persist<T> {
-    path: Option<PathBuf>,
+    file: Option<StateFile>,
     pub items: Mutex<Vec<T>>,
     /// Held from reading the list to having written it, so an older list is
     /// never written over a newer one.
@@ -17,27 +18,26 @@ pub struct Persist<T> {
 impl<T: Serialize + DeserializeOwned + Clone> Persist<T> {
     /// Loads `path` (missing, or `None`: empty).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Self> {
-        let items: Vec<T> = match &path {
-            Some(p) => crate::tls::read_json(p)?,
-            None => Vec::new(),
+        let (file, items) = match &path {
+            Some(p) => {
+                let (f, items) = StateFile::open::<Vec<T>>(p)?;
+                (Some(f), items)
+            }
+            None => (None, Vec::new()),
         };
         Ok(Self {
-            path,
+            file,
             items: Mutex::new(items),
             saving: Mutex::new(()),
         })
     }
 
     pub async fn save(&self) {
-        let Some(p) = &self.path else { return };
+        let Some(f) = &self.file else { return };
         let _saving = self.saving.lock().await;
         let list = self.items.lock().await.clone();
-        if let Err(e) = crate::tls::write_file(
-            p,
-            &serde_json::to_vec_pretty(&list).expect("serialize"),
-            0o600,
-        ) {
-            tracing::warn!("compat: saving {}: {e}", p.display());
+        if let Err(e) = f.write(&serde_json::to_vec_pretty(&list).expect("serialize")) {
+            tracing::warn!("compat: saving {}: {e}", f.path().display());
         }
     }
 }

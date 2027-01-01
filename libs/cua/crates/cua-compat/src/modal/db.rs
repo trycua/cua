@@ -3,6 +3,7 @@
 //! (`$CUA_HOME/compat/modal/objects.json`). Every object is owned by the
 //! API key that made it; a key sees only its own.
 
+use crate::statefile::StateFile;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -234,7 +235,7 @@ pub struct Data {
 /// saves it at most every 25 ms (and once more when the `Db` is dropped), so
 /// a burst of writes costs one save however large the state has grown.
 pub struct Db {
-    path: Option<PathBuf>,
+    file: Option<std::sync::Arc<StateFile>>,
     data: std::sync::Arc<Mutex<Data>>,
     flush: std::sync::Arc<Flush>,
     flusher: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -253,7 +254,7 @@ struct Flush {
 const SAVE_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether the state is saved; when not, it still counts as unsaved.
-fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty: bool) -> bool {
+fn save(file: &StateFile, data: &Mutex<Data>, flush: &Flush, only_if_dirty: bool) -> bool {
     let _saving = flush.saving.lock().unwrap_or_else(|e| e.into_inner());
     // Cleared under `saving`: whoever holds that lock and finds the state
     // clean knows that no save is still to come.
@@ -262,11 +263,8 @@ fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty
         return true;
     }
     let body = serde_json::to_vec(&*data.lock().expect("db lock")).expect("objects");
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = crate::tls::write_file(path, &body, 0o600) {
-        tracing::warn!("compat: saving {}: {e}", path.display());
+    if let Err(e) = file.write(&body) {
+        tracing::warn!("compat: saving {}: {e}", file.path().display());
         flush.state.lock().expect("flush").0 = true;
         flush.cv.notify_one();
         return false;
@@ -277,13 +275,16 @@ fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty
 impl Db {
     /// Loads `path` (missing: empty). `None`: in memory (tests).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Db> {
-        let data = match &path {
-            Some(p) => crate::tls::read_json(p)?,
-            None => Data::default(),
+        let (file, data) = match &path {
+            Some(p) => {
+                let (f, data) = StateFile::open::<Data>(p)?;
+                (Some(std::sync::Arc::new(f)), data)
+            }
+            None => (None, Data::default()),
         };
         let data = std::sync::Arc::new(Mutex::new(data));
         let flush = std::sync::Arc::new(Flush::default());
-        let flusher = path.clone().map(|p| {
+        let flusher = file.clone().map(|f| {
             let (data, flush) = (data.clone(), flush.clone());
             std::thread::spawn(move || {
                 loop {
@@ -298,7 +299,7 @@ impl Db {
                         // Let a burst of writes land before saving.
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    let saved = save(&p, &data, &flush, true);
+                    let saved = save(&f, &data, &flush, true);
                     if stop {
                         return;
                     }
@@ -310,7 +311,7 @@ impl Db {
             })
         });
         Ok(Db {
-            path,
+            file,
             data,
             flush,
             flusher: Mutex::new(flusher),
@@ -324,7 +325,7 @@ impl Db {
     /// Mutates; the save follows shortly.
     pub fn write<R>(&self, f: impl FnOnce(&mut Data) -> R) -> R {
         let r = f(&mut self.data.lock().expect("db lock"));
-        if self.path.is_some() {
+        if self.file.is_some() {
             self.flush.state.lock().expect("flush").0 = true;
             self.flush.cv.notify_one();
         }
@@ -333,8 +334,8 @@ impl Db {
 
     /// Saves now (what a graceful stop and the tests use).
     pub fn flush(&self) {
-        if let Some(p) = &self.path {
-            save(p, &self.data, &self.flush, false);
+        if let Some(f) = &self.file {
+            save(f, &self.data, &self.flush, false);
         }
     }
 
@@ -342,8 +343,8 @@ impl Db {
     /// was none: no save follows until the next write.
     #[cfg(test)]
     pub fn settle(&self) {
-        if let Some(p) = &self.path {
-            save(p, &self.data, &self.flush, true);
+        if let Some(f) = &self.file {
+            save(f, &self.data, &self.flush, true);
         }
     }
 }
@@ -445,6 +446,27 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         panic!("the change was never saved");
+    }
+
+    /// Its saver runs once more when it is dropped.
+    #[test]
+    fn a_stopped_gateway_does_not_save_over_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.json");
+        let old = Db::open(Some(path.clone())).unwrap();
+        let new = Db::open(Some(path.clone())).unwrap();
+        new.write(|d| {
+            d.environments.insert("k/new".into(), env("new"));
+        });
+        new.flush();
+        old.write(|d| {
+            d.environments.insert("k/old".into(), env("old"));
+        });
+        drop(old);
+        drop(new);
+        let saved = Db::open(Some(path)).unwrap();
+        let names = saved.read(|d| d.environments.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(names, ["k/new"]);
     }
 
     #[test]

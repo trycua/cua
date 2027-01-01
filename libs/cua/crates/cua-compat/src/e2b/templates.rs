@@ -97,7 +97,7 @@ const MAX_CONTEXT: u64 = 4 << 30;
 
 /// The templates the gateway built.
 pub struct Templates {
-    path: Option<PathBuf>,
+    state: Option<crate::statefile::StateFile>,
     /// Uploaded `COPY` contexts: `<dir>/<template>/<hash>`.
     pub uploads: PathBuf,
     inner: Mutex<BTreeMap<String, Tpl>>,
@@ -125,9 +125,12 @@ fn uuid() -> String {
 
 impl Templates {
     pub fn open(path: Option<PathBuf>, uploads: PathBuf) -> std::io::Result<Arc<Self>> {
-        let file: File = match &path {
-            Some(p) => crate::tls::read_json(p)?,
-            None => File::default(),
+        let (state, file) = match &path {
+            Some(p) => {
+                let (s, file) = crate::statefile::StateFile::open::<File>(p)?;
+                (Some(s), file)
+            }
+            None => (None, File::default()),
         };
         let mut map: BTreeMap<String, Tpl> = file
             .templates
@@ -144,22 +147,19 @@ impl Templates {
             }
         }
         Ok(Arc::new(Self {
-            path,
+            state,
             uploads,
             inner: Mutex::new(map),
         }))
     }
 
     fn persist(&self, map: &BTreeMap<String, Tpl>) {
-        let Some(p) = &self.path else { return };
+        let Some(s) = &self.state else { return };
         let body = serde_json::to_vec_pretty(&File {
             templates: map.values().cloned().collect(),
         })
         .expect("templates");
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        if let Err(e) = crate::tls::write_file(p, &body, 0o600) {
+        if let Err(e) = s.write(&body) {
             tracing::warn!("compat: saving templates: {e}");
         }
     }

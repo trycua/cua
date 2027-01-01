@@ -527,6 +527,36 @@ async fn path_like_sandbox_ids_are_a_400_not_a_lookup() {
     assert_eq!(r.status(), 404);
 }
 
+/// A second gateway that cannot start (its port is taken) leaves the files to
+/// the one that runs: its sandboxes are still saved.
+#[tokio::test]
+async fn a_start_that_finds_its_port_taken_does_not_stop_the_saves() {
+    let g = start(&[]).await;
+    let mut o = GatewayOptions::new(Provider::E2b);
+    o.listen = g.gw.api_addr;
+    o.host_port = 0;
+    o.dir = Some(g.gw.dir.clone());
+    assert!(Gateway::start(o, Some(g.mock.clone())).await.is_err());
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/sandboxes", g.gw.api_addr))
+        .header("x-api-key", &g.gw.api_key)
+        .json(&json!({"templateID": "base"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let v: Value = r.json().await.unwrap();
+    let id = v["sandboxID"].as_str().unwrap();
+    let state = g.gw.dir.join("state.json");
+    for _ in 0..100 {
+        if std::fs::read_to_string(&state).is_ok_and(|s| s.contains(id)) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the sandbox was never saved");
+}
+
 /// Creates fork a booted, prepared base instead of booting each: one boot
 /// for the shape however many creates (and however concurrent), the base is
 /// not a snapshot a client can see, and a base that cannot be forked falls

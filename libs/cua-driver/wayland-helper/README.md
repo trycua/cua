@@ -41,6 +41,9 @@ It exposes `org.cua.WinRects` on the session bus:
   top-level window frame in stage pixels (`{ok: true, id, x, y, w, h}` or
   `{ok: false, error, message}`). Atomically verifies `window.get_pid() === pid`
   when `pid > 0` (`owner_mismatch`) and refuses fullscreen or minimized windows.
+  An exact frame match leaves the window untouched, including its maximized
+  state. To move a maximized window at its current size, the helper waits up
+  to 250 ms for the client to restore its saved size before applying the frame.
   Before unmaximizing, it checks `allows_move()` and the `resizeable` property
   because Mutter's `allows_resize()` returns false while maximized. For other
   windows it checks `allows_move()` for moves and `allows_resize()` for resizes.

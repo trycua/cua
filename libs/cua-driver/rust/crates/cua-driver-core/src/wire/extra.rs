@@ -31,7 +31,7 @@ pub(crate) fn parse(
 ) -> Result<Extra, ToolResult> {
     let command = match operation {
         Operation::AgentDisplay => Extra::AgentDisplay(agent_display::parse(args, session)?),
-        Operation::ParallelDrag => Extra::ParallelDrag(parallel_drag::parse(args)?),
+        Operation::ParallelDrag => Extra::ParallelDrag(parallel_drag::parse(args, session)?),
         _ => Extra::WindowReport {
             pid: window_report::parse(args)?,
         },

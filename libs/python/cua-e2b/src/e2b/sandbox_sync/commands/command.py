@@ -110,7 +110,9 @@ class Commands:
         timeout: Optional[float] = 60,
         request_timeout: Optional[float] = None,
     ) -> CommandHandle:
-        """Attaches to a running command (new output only)."""
+        """Attaches to a running command (new output only). `timeout` seconds
+        (0: none) end the connection, not the command: reading the handle then
+        raises `TimeoutException`."""
 
         async def attach():
             try:
@@ -118,7 +120,7 @@ class Commands:
             except Exception as e:  # noqa: BLE001
                 raise map_error(e, process=pid)
 
-        return CommandHandle._attach(attach())
+        return CommandHandle._attach(attach(), timeout=timeout)
 
     def stream_input(
         self,

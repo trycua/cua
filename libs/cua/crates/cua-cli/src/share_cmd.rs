@@ -228,7 +228,8 @@ pub(crate) fn parse_cap(s: &str) -> Result<u64, String> {
     if v.is_nan() || v <= 0.0 || v * mult as f64 > (1u64 << 30) as f64 {
         return Err(format!("{s:?}: use a size like 2GB or 500MB, or off"));
     }
-    Ok((v * mult as f64).round() as u64)
+    // A cap too small for a whole MiB is 1, never the 0 that means no cap.
+    Ok(((v * mult as f64).round() as u64).max(1))
 }
 
 fn secs(t: SystemTime) -> i64 {
@@ -829,5 +830,15 @@ mod cap_tests {
         assert_eq!(parse_cap("off"), Ok(0));
         assert!(parse_cap("lots").is_err());
         assert!(parse_cap("-1GB").is_err());
+    }
+
+    /// 0 means no cap, so only `off` (and its synonyms) may read as 0.
+    #[test]
+    fn a_cap_under_half_a_mib_is_still_a_cap() {
+        for small in ["0.4", "0.4MB", "0.49m", "0.0001GB", "0.0004g"] {
+            assert_eq!(parse_cap(small), Ok(1), "{small}");
+        }
+        assert_eq!(parse_cap("none"), Ok(0));
+        assert_eq!(parse_cap("0"), Ok(0));
     }
 }

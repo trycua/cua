@@ -48,6 +48,8 @@ SPACESD_SERVICES = ("env", "viewer")
 #: cua-spacesd.
 DISPLAY_SERVICES = ("novnc", "display", "web")
 
+_U64_MAX = 2**64 - 1
+
 
 def display_service_name(services: Mapping[str, Optional[int]]) -> Optional[str]:
     """The first legacy web display service in ``services`` (name to guest
@@ -888,6 +890,20 @@ class EnvTransport(Transport):
 
     @staticmethod
     async def _download(client: Any, path: str, offset: int, length: Optional[int]) -> bytes:
+        # Older cua releases have no download_range. A negative bound counts from
+        # the end: cut from one whole read, it cannot mix two versions of the file.
+        read_range = getattr(client, "download_range", None)
+        bounds = (offset, 0 if length is None else length)
+        if (
+            read_range is not None
+            and (offset, length) != (0, None)
+            and all(isinstance(n, int) and n >= 0 for n in bounds)
+        ):
+            # The binding takes u64: a range that ends past the largest one
+            # ends there, where no file reaches.
+            offset = min(offset, _U64_MAX)
+            length = None if length is None else min(length, _U64_MAX - offset)
+            return bytes(await read_range(path, offset, length))
         data = bytes(await client.download(path))
         return data[offset : None if length is None else offset + length]
 

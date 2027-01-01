@@ -1431,9 +1431,11 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_sdk_checksum_method_spacesdclient_double_click() != 10956:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_sdk_checksum_method_spacesdclient_download() != 8616:
+    if lib.uniffi_cua_sdk_checksum_method_spacesdclient_download() != 200:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_sdk_checksum_method_spacesdclient_download_file() != 30168:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_sdk_checksum_method_spacesdclient_download_range() != 52254:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_sdk_checksum_method_spacesdclient_drag() != 32232:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -4829,6 +4831,14 @@ _UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_download_file.argtypes = (
     _UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_download_file.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_download_range.argtypes = (
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_download_range.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_drag.argtypes = (
     ctypes.c_uint64,
     ctypes.c_double,
@@ -6547,6 +6557,9 @@ _UniffiLib.uniffi_cua_sdk_checksum_method_spacesdclient_download.restype = ctype
 _UniffiLib.uniffi_cua_sdk_checksum_method_spacesdclient_download_file.argtypes = (
 )
 _UniffiLib.uniffi_cua_sdk_checksum_method_spacesdclient_download_file.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_sdk_checksum_method_spacesdclient_download_range.argtypes = (
+)
+_UniffiLib.uniffi_cua_sdk_checksum_method_spacesdclient_download_range.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_sdk_checksum_method_spacesdclient_drag.argtypes = (
 )
 _UniffiLib.uniffi_cua_sdk_checksum_method_spacesdclient_drag.restype = ctypes.c_uint16
@@ -36574,12 +36587,21 @@ class SpacesdClientProtocol(typing.Protocol):
     async def download(self, path: str,user: typing.Union[object, typing.Optional[str]] = _DEFAULT) -> bytes:
         """
         Downloads `path` into memory. `user` reads as that guest user (see
-        `UploadOptions.user`).
+        `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+        `open_download`, or use `download_file`.
 """
         raise NotImplementedError
     async def download_file(self, path: str,local_path: str,user: typing.Union[object, typing.Optional[str]] = _DEFAULT) -> TransferResult:
         """
         Downloads `path` to a local file. `user` reads as that guest user.
+"""
+        raise NotImplementedError
+    async def download_range(self, path: str,offset: int,length: typing.Union[object, typing.Optional[int]] = _DEFAULT,user: typing.Union[object, typing.Optional[str]] = _DEFAULT) -> bytes:
+        """
+        Downloads `length` bytes of `path` from byte `offset` into memory
+        (`None`: to the end), and only those: a range past the end of the file
+        is cut short there, or empty. More than 1 GiB is an error. `user`
+        reads as that guest user.
 """
         raise NotImplementedError
     async def drag(self, from_x: float,from_y: float,to_x: float,to_y: float) -> None:
@@ -37062,7 +37084,8 @@ class SpacesdClient(SpacesdClientProtocol):
     async def download(self, path: str,user: typing.Union[object, typing.Optional[str]] = _DEFAULT) -> bytes:
         """
         Downloads `path` into memory. `user` reads as that guest user (see
-        `UploadOptions.user`).
+        `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+        `open_download`, or use `download_file`.
 """
 
         _UniffiFfiConverterString.check_lower(path)
@@ -37107,6 +37130,42 @@ class SpacesdClient(SpacesdClientProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeCuaError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_download_file(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def download_range(self, path: str,offset: int,length: typing.Union[object, typing.Optional[int]] = _DEFAULT,user: typing.Union[object, typing.Optional[str]] = _DEFAULT) -> bytes:
+        """
+        Downloads `length` bytes of `path` from byte `offset` into memory
+        (`None`: to the end), and only those: a range past the end of the file
+        is cut short there, or empty. More than 1 GiB is an error. `user`
+        reads as that guest user.
+"""
+
+        _UniffiFfiConverterString.check_lower(path)
+
+        _UniffiFfiConverterUInt64.check_lower(offset)
+
+        if length is _DEFAULT:
+            length = None
+        _UniffiFfiConverterOptionalUInt64.check_lower(length)
+
+        if user is _DEFAULT:
+            user = None
+        _UniffiFfiConverterOptionalString.check_lower(user)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterString.lower(path),
+            _UniffiFfiConverterUInt64.lower(offset),
+            _UniffiFfiConverterOptionalUInt64.lower(length),
+            _UniffiFfiConverterOptionalString.lower(user),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterBytes.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeCuaError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_download_range(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_sdk_rust_future_free_rust_buffer,

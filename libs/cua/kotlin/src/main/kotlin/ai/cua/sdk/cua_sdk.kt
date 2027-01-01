@@ -1749,6 +1749,8 @@ external fun uniffi_cua_sdk_checksum_method_spacesdclient_download(
 ): Short
 external fun uniffi_cua_sdk_checksum_method_spacesdclient_download_file(
 ): Short
+external fun uniffi_cua_sdk_checksum_method_spacesdclient_download_range(
+): Short
 external fun uniffi_cua_sdk_checksum_method_spacesdclient_drag(
 ): Short
 external fun uniffi_cua_sdk_checksum_method_spacesdclient_endpoint(
@@ -2885,6 +2887,8 @@ external fun uniffi_cua_sdk_fn_method_spacesdclient_double_click(`ptr`: Long,`x`
 external fun uniffi_cua_sdk_fn_method_spacesdclient_download(`ptr`: Long,`path`: RustBuffer.ByValue,`user`: RustBuffer.ByValue,
 ): Long
 external fun uniffi_cua_sdk_fn_method_spacesdclient_download_file(`ptr`: Long,`path`: RustBuffer.ByValue,`localPath`: RustBuffer.ByValue,`user`: RustBuffer.ByValue,
+): Long
+external fun uniffi_cua_sdk_fn_method_spacesdclient_download_range(`ptr`: Long,`path`: RustBuffer.ByValue,`offset`: Long,`length`: RustBuffer.ByValue,`user`: RustBuffer.ByValue,
 ): Long
 external fun uniffi_cua_sdk_fn_method_spacesdclient_drag(`ptr`: Long,`fromX`: Double,`fromY`: Double,`toX`: Double,`toY`: Double,
 ): Long
@@ -4642,10 +4646,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_cua_sdk_checksum_method_spacesdclient_double_click() != 10956.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_cua_sdk_checksum_method_spacesdclient_download() != 8616.toShort()) {
+    if (lib.uniffi_cua_sdk_checksum_method_spacesdclient_download() != 200.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cua_sdk_checksum_method_spacesdclient_download_file() != 30168.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_cua_sdk_checksum_method_spacesdclient_download_range() != 52254.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_cua_sdk_checksum_method_spacesdclient_drag() != 32232.toShort()) {
@@ -25815,7 +25822,8 @@ public interface SpacesdClientInterface {
 
     /**
      * Downloads `path` into memory. `user` reads as that guest user (see
-     * `UploadOptions.user`).
+     * `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+     * `open_download`, or use `download_file`.
      */
     suspend fun `download`(`path`: kotlin.String, `user`: kotlin.String? = null): kotlin.ByteArray
 
@@ -25823,6 +25831,14 @@ public interface SpacesdClientInterface {
      * Downloads `path` to a local file. `user` reads as that guest user.
      */
     suspend fun `downloadFile`(`path`: kotlin.String, `localPath`: kotlin.String, `user`: kotlin.String? = null): TransferResult
+
+    /**
+     * Downloads `length` bytes of `path` from byte `offset` into memory
+     * (`None`: to the end), and only those: a range past the end of the file
+     * is cut short there, or empty. More than 1 GiB is an error. `user`
+     * reads as that guest user.
+     */
+    suspend fun `downloadRange`(`path`: kotlin.String, `offset`: kotlin.ULong, `length`: kotlin.ULong? = null, `user`: kotlin.String? = null): kotlin.ByteArray
 
     /**
      * Drags with the left button.
@@ -26391,7 +26407,8 @@ open class SpacesdClient: Disposable, AutoCloseable, SpacesdClientInterface
 
     /**
      * Downloads `path` into memory. `user` reads as that guest user (see
-     * `UploadOptions.user`).
+     * `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+     * `open_download`, or use `download_file`.
      */
     @Throws(CuaException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -26432,6 +26449,33 @@ open class SpacesdClient: Disposable, AutoCloseable, SpacesdClientInterface
         { future -> UniffiLib.ffi_cua_sdk_rust_future_free_rust_buffer(future) },
         // lift function
         { FfiConverterTypeTransferResult.lift(it) },
+        // Error FFI converter
+        CuaException.ErrorHandler,
+    )
+    }
+
+
+    /**
+     * Downloads `length` bytes of `path` from byte `offset` into memory
+     * (`None`: to the end), and only those: a range past the end of the file
+     * is cut short there, or empty. More than 1 GiB is an error. `user`
+     * reads as that guest user.
+     */
+    @Throws(CuaException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `downloadRange`(`path`: kotlin.String, `offset`: kotlin.ULong, `length`: kotlin.ULong?, `user`: kotlin.String?) : kotlin.ByteArray {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_cua_sdk_fn_method_spacesdclient_download_range(
+                uniffiHandle,
+                FfiConverterString.lower(`path`),FfiConverterULong.lower(`offset`),FfiConverterOptionalULong.lower(`length`),FfiConverterOptionalString.lower(`user`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_cua_sdk_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_cua_sdk_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_cua_sdk_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterByteArray.lift(it) },
         // Error FFI converter
         CuaException.ErrorHandler,
     )

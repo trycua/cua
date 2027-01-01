@@ -33732,13 +33732,21 @@ export interface SpacesdClientLike {
     doubleClick(x: number, y: number, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<void>;
 /**
  * Downloads `path` into memory. `user` reads as that guest user (see
- * `UploadOptions.user`).
+ * `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+ * `open_download`, or use `download_file`.
  */
     download(path: string, user: string | undefined, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ArrayBuffer>;
 /**
  * Downloads `path` to a local file. `user` reads as that guest user.
  */
     downloadFile(path: string, localPath: string, user: string | undefined, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<TransferResult>;
+/**
+ * Downloads `length` bytes of `path` from byte `offset` into memory
+ * (`None`: to the end), and only those: a range past the end of the file
+ * is cut short there, or empty. More than 1 GiB is an error. `user`
+ * reads as that guest user.
+ */
+    downloadRange(path: string, offset: bigint, length: bigint | undefined, user: string | undefined, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ArrayBuffer>;
 /**
  * Drags with the left button.
  */
@@ -34292,7 +34300,8 @@ private constructor(pointer: UniffiHandle) {
 
 /**
  * Downloads `path` into memory. `user` reads as that guest user (see
- * `UploadOptions.user`).
+ * `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+ * `open_download`, or use `download_file`.
  */
     async download(path: string, user: string | undefined = undefined, asyncOpts_?: { signal: AbortSignal }): Promise<ArrayBuffer> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
@@ -34349,6 +34358,44 @@ private constructor(pointer: UniffiHandle) {
             // export. The bytes the runtime hands back must be deserialized
             // here using the per-callable return-type converter.
             /*liftFunc:*/ FfiConverterTypeTransferResult.lift.bind(FfiConverterTypeTransferResult),
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeCuaError.lift.bind(FfiConverterTypeCuaError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * Downloads `length` bytes of `path` from byte `offset` into memory
+ * (`None`: to the end), and only those: a range past the end of the file
+ * is cut short there, or empty. More than 1 GiB is an error. `user`
+ * reads as that guest user.
+ */
+    async downloadRange(path: string, offset: bigint, length: bigint | undefined = undefined, user: string | undefined = undefined, asyncOpts_?: { signal: AbortSignal }): Promise<ArrayBuffer> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().uniffi_cua_sdk_fn_method_spacesdclient_download_range(
+                    uniffiTypeSpacesdClientObjectFactory.clonePointer(this),FfiConverterString.lower(path, nativeModule().rustbuffer_alloc),FfiConverterUInt64.lower(offset, nativeModule().rustbuffer_alloc),FfiConverterOptionalUInt64.lower(length, nativeModule().rustbuffer_alloc),FfiConverterOptionalString.lower(user, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ffi_cua_sdk_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ffi_cua_sdk_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ffi_cua_sdk_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ffi_cua_sdk_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // FFI symbol returns the future handle (u64), and the user-level
+            // RustBuffer comes back via the shared `rust_future_complete_*`
+            // export. The bytes the runtime hands back must be deserialized
+            // here using the per-callable return-type converter.
+            /*liftFunc:*/ FfiConverterArrayBuffer.lift.bind(FfiConverterArrayBuffer),
             /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
             /*asyncOpts:*/ asyncOpts_,
             /*errorHandler:*/ FfiConverterTypeCuaError.lift.bind(FfiConverterTypeCuaError)
@@ -51028,11 +51075,14 @@ function uniffiEnsureInitialized() {
     if (nativeModule().uniffi_cua_sdk_checksum_method_spacesdclient_double_click() !== 10956) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_spacesdclient_double_click");
     }
-    if (nativeModule().uniffi_cua_sdk_checksum_method_spacesdclient_download() !== 8616) {
+    if (nativeModule().uniffi_cua_sdk_checksum_method_spacesdclient_download() !== 200) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_spacesdclient_download");
     }
     if (nativeModule().uniffi_cua_sdk_checksum_method_spacesdclient_download_file() !== 30168) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_spacesdclient_download_file");
+    }
+    if (nativeModule().uniffi_cua_sdk_checksum_method_spacesdclient_download_range() !== 52254) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_spacesdclient_download_range");
     }
     if (nativeModule().uniffi_cua_sdk_checksum_method_spacesdclient_drag() !== 32232) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_sdk_checksum_method_spacesdclient_drag");

@@ -652,6 +652,37 @@ impl Job {
                 return Err(Error::Timeout(format!("{} is still starting", p.id)));
             }
         };
+        // A home's id comes from its name, and a name is free again once its
+        // Space is deleted: `agent-home/grants.json` still keyed on that id
+        // would let a new home with a reused name inherit the deleted home's
+        // approvals (see `cua-daemon/src/children/home.rs`). The desktop app
+        // clears it in `spaces.create`; the daemon does the same for the
+        // phone path so a task started from a phone is covered too. Fail
+        // closed: if clearing the stale entry fails, no agent sees the
+        // Space. Runs in `spawn_blocking` because `forget_grants` waits on
+        // an OS file lock (up to 5 s with a 20 ms sleep between tries) and
+        // would otherwise stall the async worker it was called on.
+        let home_dir = self.spaces.home_dir().to_path_buf();
+        let space_id = info.id.clone();
+        let cleared = tokio::task::spawn_blocking(move || {
+            cua_daemon::children::home::forget_grants(&home_dir, &space_id)
+        })
+        .await;
+        let outcome = match cleared {
+            Ok(r) => r,
+            Err(e) => Err(std::io::Error::other(format!(
+                "agent-home grants task did not finish: {e}"
+            ))),
+        };
+        if let Err(e) = outcome {
+            return Err(Error::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "could not clear stale agent-home grants for {}: {e}",
+                    info.id
+                ),
+            )));
+        }
         // The spawn capability, when this machine runs the Space: the agent
         // makes its children from here.
         if info.id.starts_with("local:")

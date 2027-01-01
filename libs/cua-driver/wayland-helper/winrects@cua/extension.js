@@ -1147,12 +1147,33 @@ export default class WinRectsExtension extends Extension {
         if (timer) GLib.source_remove(timer);
         return true;
       };
-      const resume = timedOut => {
+      const stillMaximized = () =>
+        typeof window.is_maximized === 'function'
+          ? Boolean(window.is_maximized())
+          : Boolean(window.get_maximized?.());
+      const resume = () => {
         if (!pending.has(cancel)) return;
         try {
-          if (!timedOut && !restored()) return;
+          if (!restored()) return;
           cleanup();
-          if (timedOut && this._windowForId(id) !== window) return missing();
+          if (this._windowForId(id) !== window || (pid > 0 && window.get_pid() !== pid)) {
+            return invocation.return_dbus_error(
+              'org.cua.WinRects.WindowLost',
+              `Window ${id} is no longer the verified target after unmaximize`,
+            );
+          }
+          if (
+            window.is_fullscreen() ||
+            window.minimized ||
+            stillMaximized() ||
+            (typeof window.allows_resize === 'function' && !window.allows_resize()) ||
+            (typeof window.allows_move === 'function' && !window.allows_move())
+          ) {
+            return invocation.return_dbus_error(
+              'org.cua.WinRects.StateChanged',
+              `Window ${id} changed state while restoring after unmaximize`,
+            );
+          }
           apply();
         } catch (error) {
           fail(error);
@@ -1160,15 +1181,26 @@ export default class WinRectsExtension extends Extension {
       };
       pending.add(cancel);
       if (typeof window.connect === 'function') {
-        sizeId = window.connect('size-changed', () => resume(false));
+        sizeId = window.connect('size-changed', () => resume());
         unmanagedId = window.connect('unmanaged', () => {
-          if (cleanup()) missing();
+          if (cleanup()) {
+            invocation.return_dbus_error(
+              'org.cua.WinRects.WindowLost',
+              `Window ${id} closed while restoring after unmaximize`,
+            );
+          }
         });
       }
-      // No size change is emitted when the saved size matches the maximized one.
+      // Do not apply if restoration is still unproven: a late client restore
+      // commit would otherwise shrink the window after readback confirmed it.
       timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
         timer = 0;
-        resume(true);
+        if (cleanup()) {
+          invocation.return_dbus_error(
+            'org.cua.WinRects.RestorePending',
+            `Window ${id} did not restore before MoveResize timeout`,
+          );
+        }
         return GLib.SOURCE_REMOVE;
       });
     } catch (error) {

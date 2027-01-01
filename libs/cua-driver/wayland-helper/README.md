@@ -43,7 +43,10 @@ It exposes `org.cua.WinRects` on the session bus:
   when `pid > 0` (`owner_mismatch`) and refuses fullscreen or minimized windows.
   An exact frame match leaves the window untouched, including its maximized
   state. To move a maximized window at its current size, the helper waits up
-  to 250 ms for the client to restore its saved size before applying the frame.
+  to 250 ms for the client to restore its saved size and revalidates window
+  state before applying the frame; if restoration times out or the window
+  closes or changes state after unmaximizing, it returns a D-Bus error so the
+  driver reports an uncertain effect.
   Before unmaximizing, it checks `allows_move()` and the `resizeable` property
   because Mutter's `allows_resize()` returns false while maximized. For other
   windows it checks `allows_move()` for moves and `allows_resize()` for resizes.

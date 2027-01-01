@@ -440,28 +440,66 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   assert.deepEqual(normal.state.calls, [['unmaximize'], resize]);
   assertClean();
 
-  const sameSavedSize = moveMax();
+  const delayedRestore = moveMax();
   fireTimeout();
-  assert.deepEqual(legacyMax.state.calls, [unmaximize, resize]);
-  assert.deepEqual(sameSavedSize, [moved]);
+  assert.deepEqual(legacyMax.state.calls, [unmaximize]);
+  assert.deepEqual(delayedRestore, [
+    {
+      error: 'org.cua.WinRects.RestorePending',
+      message: 'Window 12 did not restore before MoveResize timeout',
+    },
+  ]);
   assertClean();
 
   const unmanaged = moveMax();
   legacyMax.emit('unmanaged');
-  assert.equal(unmanaged.length, 1);
-  assert.equal(unmanaged[0].ok, false);
-  assert.equal(unmanaged[0].error, 'window_not_found');
+  assert.deepEqual(unmanaged, [
+    {
+      error: 'org.cua.WinRects.WindowLost',
+      message: 'Window 12 closed while restoring after unmaximize',
+    },
+  ]);
   assert.deepEqual(legacyMax.state.calls, [unmaximize]);
   assertClean();
 
   const replaced = moveMax();
   windows[1] = makeWindow(12, { pid: 102 });
-  fireTimeout();
-  assert.equal(replaced[0].error, 'window_not_found');
+  Object.assign(legacyMax.state, restoredSize);
+  legacyMax.emit('size-changed');
+  assert.deepEqual(replaced, [
+    {
+      error: 'org.cua.WinRects.WindowLost',
+      message: 'Window 12 is no longer the verified target after unmaximize',
+    },
+  ]);
   assert.deepEqual(windows[1].state.calls, []);
   assert.deepEqual(legacyMax.state.calls, [unmaximize]);
   windows[1] = legacyMax;
   assertClean();
+
+  for (const mutate of [
+    state => { state.minimized = true; },
+    state => { state.fullscreen = true; },
+    state => { state.maximized = true; },
+    state => { state.resizable = false; },
+    state => { state.movable = false; },
+  ]) {
+    const changed = moveMax();
+    Object.assign(legacyMax.state, restoredSize);
+    mutate(legacyMax.state);
+    legacyMax.emit('size-changed');
+    assert.deepEqual(changed, [
+      {
+        error: 'org.cua.WinRects.StateChanged',
+        message: 'Window 12 changed state while restoring after unmaximize',
+      },
+    ]);
+    assert.deepEqual(legacyMax.state.calls, [unmaximize]);
+    Object.assign(legacyMax.state, {
+      minimized: false, fullscreen: false, maximized: false, resizable: true, movable: true,
+    });
+    assertClean();
+  }
 
   const failed = moveMax();
   const apply = legacyMax.move_resize_frame;

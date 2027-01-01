@@ -685,6 +685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         join_burst: args.join_burst,
         max_streams_per_machine: args.max_streams_per_machine,
         max_global_streams,
+        client_keepalive: RelayConfig::default().client_keepalive,
         machine_max_streams: args.machine_max_streams,
         machine_window_bytes: args.machine_window_bytes,
         machine_idle_timeout: Duration::from_secs(args.idle_secs.max(5)),

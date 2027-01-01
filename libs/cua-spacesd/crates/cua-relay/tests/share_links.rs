@@ -27,6 +27,8 @@ const SID: &str = "0123456789abcdef";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
 /// A TCP share whose computer answers with one message of 1 MiB.
 const FLOOD_TOKEN: &str = "f100df100df100df100df100df100df100df100d";
+/// A TCP share whose computer stops reading.
+const DEAF_TOKEN: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
 /// Reads the non-zero port assigned by `POST /v1/machines/{id}/tcp-shares`.
 fn allocated_port(v: &Value) -> u16 {
@@ -144,6 +146,9 @@ async fn app() -> std::net::SocketAddr {
         ws.on_upgrade(move |mut socket| async move {
             while let Some(Ok(msg)) = socket.recv().await {
                 if let axum::extract::ws::Message::Binary(mut b) = msg {
+                    if token == DEAF_TOKEN {
+                        return std::future::pending().await;
+                    }
                     if token == FLOOD_TOKEN {
                         b = vec![1; 1 << 20].into();
                     }
@@ -1909,6 +1914,63 @@ async fn a_tcp_share_ends_a_connection_whose_computer_sends_an_oversized_message
         .expect("ended in time")
         .unwrap_or(0);
     assert_eq!(n, 0, "nothing of the message was carried");
+}
+
+/// The client is gone and the computer takes nothing, so the copy between them
+/// waits for ever. The computer's place in the stream budget used to wait
+/// with it, until the computer left.
+#[tokio::test]
+async fn a_tcp_share_lets_go_of_a_client_that_left_while_its_computer_reads_nothing() {
+    use tokio::io::AsyncWriteExt as _;
+    let env = Env::start(Opts {
+        web: false,
+        tcp_ports: Some((0, 0)),
+        tcp_caps: Some((8, 64 << 20)),
+        ..Opts::default()
+    })
+    .await;
+    let r = env
+        .http
+        .post(format!(
+            "{}/v1/machines/{}/tcp-shares",
+            env.base, env.machine
+        ))
+        .bearer_auth(env.token("ada"))
+        .json(&json!({"token": DEAF_TOKEN, "target_port": 25565}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
+    let streams = async || {
+        let url = format!("{}/metrics", env.base);
+        let text = env.http.get(url).send().await.unwrap().text().await;
+        let text = text.unwrap();
+        text.lines()
+            .find_map(|l| l.strip_prefix("cua_relay_client_streams "))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let pause = Duration::from_secs(1);
+    while let Ok(sent) = tokio::time::timeout(pause, client.write_all(&[7; 16 << 10])).await {
+        sent.unwrap();
+    }
+    assert_eq!(streams().await, 1);
+    // Resets the connection.
+    socket2::SockRef::from(&client)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(client);
+    let begun = std::time::Instant::now();
+    while streams().await > 0 {
+        assert!(begun.elapsed() < Duration::from_secs(40), "still held");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(env.relay.machine_ids().contains(&env.machine));
 }
 
 #[tokio::test]

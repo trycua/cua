@@ -36,6 +36,7 @@ pub mod api;
 pub mod assertion;
 pub mod auth_log;
 pub mod client;
+mod client_socket;
 pub mod clock;
 mod conn_metrics;
 pub mod connector;

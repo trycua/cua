@@ -65,14 +65,15 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::{error, Caller};
+use crate::client_socket::ClientSocket;
 use crate::devices::AuditEvent;
 use crate::erasure::Holds;
 use crate::persist::Durable;
-use crate::server::{Registrant, Relay};
+use crate::server::{ClientConnection, Registrant, Relay};
 use crate::viewer::Recent;
 
 /// How often the reconcile sweep runs.
@@ -85,12 +86,6 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 pub const REFUSED_TARGET_PORTS: &[u16] = &[
     22, 23, 2375, 2376, 3306, 3389, 5432, 5900, 5901, 6379, 6443, 10250, 25575, 27017,
 ];
-
-/// A connection that carries nothing is probed after this long, then every
-/// [`KEEPALIVE_INTERVAL`]: a client that vanished without closing (its network
-/// is gone) must not hold one of the share's connections until the share ends.
-const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Once one side of a connection closed it, the other one has this long to
 /// finish.
@@ -883,10 +878,6 @@ fn spawn_listener(
             let Some(guard) = ConnGuard::take(&conns2, tcp2.config.max_conns_per_share) else {
                 continue;
             };
-            let _ = stream.set_nodelay(true);
-            if let Err(e) = keep_alive(&stream) {
-                tracing::debug!(port, error = %e, "tcp shares: no keep-alive on a connection");
-            }
             let (relay, tcp, bytes, cut) =
                 (relay2.clone(), tcp2.clone(), bytes2.clone(), cut2.clone());
             tokio::spawn(async move {
@@ -1069,15 +1060,6 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Has the system probe an idle connection and end it when the client is gone.
-fn keep_alive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
-    socket2::SockRef::from(stream).set_tcp_keepalive(
-        &socket2::TcpKeepalive::new()
-            .with_time(KEEPALIVE_IDLE)
-            .with_interval(KEEPALIVE_INTERVAL),
-    )
-}
-
 /// What the connection rate counts a client as: an IPv4 address (also when
 /// written as IPv4-mapped IPv6), or the /64 of an IPv6 one, all of which a
 /// single host can use.
@@ -1160,14 +1142,22 @@ async fn serve_connection(
             _ => return,
         }
     }
-    let ws = match open_machine_socket(&relay, &a, client).await {
+    // Ends the relay's side of it with this function: the copy to the computer
+    // would wait for one that does not read, and never see its client go.
+    let connection = tokio_util::sync::CancellationToken::new();
+    let _ends = connection.clone().drop_guard();
+    let ws = match open_machine_socket(&relay, &a, client, ClientConnection(connection)).await {
         Ok(ws) => ws,
         Err(e) => {
             tracing::debug!(port, error = %e, "tcp shares: could not reach the share");
             return;
         }
     };
-    splice(stream, ws, bytes, cut, first, a.max_bytes, CLOSE_LINGER).await;
+    let (io, gone) = ClientSocket::watch(stream, relay.config.client_keepalive);
+    tokio::select! {
+        () = splice(io, ws, bytes, cut, first, a.max_bytes, CLOSE_LINGER) => {}
+        () = gone.cancelled() => {}
+    }
 }
 
 /// Whether `ip` is in `cidr` (`a.b.c.d/n`, IPv6 too).
@@ -1272,19 +1262,25 @@ async fn open_machine_socket(
     relay: &Relay,
     a: &Allocation,
     client: SocketAddr,
+    connection: ClientConnection,
 ) -> Result<MachineSocket, String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
     let (ours, theirs) = tokio::io::duplex(256 * 1024);
+    let ended = connection.0.clone().cancelled_owned();
     let router = relay
         .router()
-        .layer(axum::Extension(axum::extract::ConnectInfo(client)));
+        .layer(axum::Extension(axum::extract::ConnectInfo(client)))
+        .layer(axum::Extension(connection));
     tokio::spawn(async move {
         let service = hyper_util::service::TowerToHyperService::new(router);
-        let _ = hyper::server::conn::http1::Builder::new()
+        let served = hyper::server::conn::http1::Builder::new()
             .serve_connection(hyper_util::rt::TokioIo::new(theirs), service)
-            .with_upgrades()
-            .await;
+            .with_upgrades();
+        tokio::select! {
+            _ = served => {}
+            () = ended => {}
+        }
     });
     // The computer's own origin when the relay has a host domain (path mode
     // on the main origin would be redirected for a request without an
@@ -1326,7 +1322,7 @@ async fn open_machine_socket(
 /// finish. Cancels `cut` when the share reaches its data cap; the caller ends
 /// every connection on it.
 async fn splice(
-    stream: tokio::net::TcpStream,
+    stream: impl AsyncRead + AsyncWrite,
     ws: MachineSocket,
     bytes: Arc<ByteBucket>,
     cut: &tokio_util::sync::CancellationToken,
@@ -1334,7 +1330,7 @@ async fn splice(
     max_bytes: u64,
     linger: Duration,
 ) {
-    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let (mut tcp_read, mut tcp_write) = tokio::io::split(stream);
     let (mut ws_write, mut ws_read) = ws.split();
     let up_bytes = bytes.clone();
     let from_client = &mut tcp_read;
@@ -2397,19 +2393,70 @@ mod tests {
         assert_eq!(b.moved(), CAP, "the share counts as full");
     }
 
-    #[cfg(unix)]
+    /// A computer that never answers, and a relay that still holds its own end
+    /// of the in-process connection: only the token says that it is over.
     #[tokio::test]
-    async fn an_idle_connection_is_probed_for_a_client_that_is_gone() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (_client, accepted) =
-            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
-        let stream = accepted.unwrap().0;
-        keep_alive(&stream).unwrap();
-        let socket = socket2::SockRef::from(&stream);
-        assert!(socket.keepalive().unwrap());
-        assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);
-        assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
+    async fn ending_the_connection_ends_its_request_to_the_computer() {
+        const ID: &str = "machine-0001";
+        let relay = Relay::new(crate::server::RelayConfig {
+            tokens: vec!["static-token".into()],
+            tcp_shares: Some(TcpShareConfig {
+                listen: IpAddr::from([127, 0, 0, 1]),
+                edge: true,
+                ..TcpShareConfig::default()
+            }),
+            ..crate::server::RelayConfig::default()
+        });
+        let listen = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (listener, silent) = (listen().await.unwrap(), listen().await.unwrap());
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let serving = relay.clone();
+        tokio::spawn(async move {
+            let _ = serving.serve(listener, std::future::pending()).await;
+        });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _stops = stop.clone().drop_guard();
+        let local = silent.local_addr().unwrap();
+        let join = crate::client::JoinConfig::new(url, "static-token".into(), ID.into(), local);
+        tokio::spawn(crate::client::run(join, stop));
+        let eventually = async |what: &str, ok: &dyn Fn() -> bool| {
+            for _ in 0..1000 {
+                if ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never: {what}");
+        };
+        eventually("the computer is in", &|| relay.machine(ID).is_some()).await;
+
+        let share = Allocation {
+            port: 1,
+            machine: ID.into(),
+            owner: String::new(),
+            token: "a".repeat(40),
+            target_port: 25565,
+            service: None,
+            srv_name: None,
+            name: None,
+            created: 0,
+            lease_until: u64::MAX,
+            ends: u64::MAX,
+            allow: Vec::new(),
+            check_host: false,
+            max_bytes: 0,
+        };
+        let connection = tokio_util::sync::CancellationToken::new();
+        let client = "127.0.0.1:1".parse().unwrap();
+        let token = ClientConnection(connection.clone());
+        let mut socket = Box::pin(open_machine_socket(&relay, &share, client, token));
+        let open = || relay.streams.open() == 1;
+        tokio::select! {
+            answer = &mut socket => panic!("nobody answers: {:?}", answer.err()),
+            () = eventually("the request is open", &open) => {}
+        }
+        connection.cancel();
+        eventually("its place is given back", &|| relay.streams.open() == 0).await;
     }
 
     /// The sweep and an owner's close act on what they looked up. By then the

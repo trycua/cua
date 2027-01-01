@@ -49,6 +49,11 @@ pub const COMPUTER_WINDOW_BYTES: usize = COMPUTER_MAX_STREAMS * 256 * 1024;
 /// allowed to grow past what a frame can be.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024 + 12;
 
+/// The relay's WebSocket read buffer per tunnel: a few yamux frames of the
+/// usual 16 KiB (a larger one grows it for that read). The library's default
+/// of 128 KiB is allocated for every connected computer.
+pub const READ_BUFFER_BYTES: usize = 32 * 1024;
+
 /// Most streams this end opens on a connection capped at `max_streams`. The
 /// rest are the peer's (its heartbeats).
 pub fn max_outbound(max_streams: usize) -> usize {

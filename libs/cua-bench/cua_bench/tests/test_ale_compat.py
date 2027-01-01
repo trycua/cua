@@ -19,6 +19,7 @@ import asyncio
 
 import pytest
 from cua_bench.computers.remote import RemoteDesktopSession, resolve_transport
+from cua_bench.types import MiddleClickAction
 
 from .fake_computer_server import FakeComputerServer
 from .fakes import FakeSandbox
@@ -87,6 +88,17 @@ async def test_client_only_session_speaks_computer_server(server):
     assert (await session.screenshot()).startswith(b"\x89PNG")
     assert await session.check_status() is True
     assert await session.wait_until_ready(timeout=5) is True
+    await session.close()
+
+
+async def test_a_middle_click_presses_the_middle_button(server):
+    """The server has no middle_click command, so the button is pressed and released."""
+    session = RemoteDesktopSession(api_url=server.url)
+    await session.check_status()
+    server.commands.clear()
+    await session.execute_action(MiddleClickAction(x=30, y=40))
+    at = {"x": 30, "y": 40, "button": "middle"}
+    assert server.commands == [("mouse_down", at), ("mouse_up", at)]
     await session.close()
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.84](https://github.com/trycua/cua/compare/bench-v0.4.83...bench-v0.4.84) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** press the middle button on computer-server sessions ([#11832](https://github.com/trycua/cua/issues/11832)) ([0b762df](https://github.com/trycua/cua/commit/0b762df3a8229924c685c2eeff1623431e54b7ee))
+
 ## [0.4.83](https://github.com/trycua/cua/compare/bench-v0.4.82...bench-v0.4.83) (2027-01-01)
 
 

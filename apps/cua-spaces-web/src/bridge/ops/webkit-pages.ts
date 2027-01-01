@@ -26,6 +26,7 @@ import type { CatalogEntry, KvInventory, KvReadiness, RunEvent, TeleportPlan } f
 import type { HostEvent, OpArgs, OpName, OpResult } from "../protocol";
 import type { WebkitMethod, WkHostState, WkSpace } from "../webkit-protocol";
 import { isSettingsPane } from "./host-setup";
+import type { SentFileInfo } from "./space-detail";
 import { sanitizeSignals } from "./telemetry";
 
 /** `wait`: how long to wait for the answer (ms); null for as long as it takes. */
@@ -315,7 +316,10 @@ export function webkitPageOps(request: Request, toHostStatus: (h: WkHostState) =
     // A person browsing files can take longer than the normal bridge timeout.
     "spaces.chooseFiles": async (args) => arr(await request("spaces.chooseFiles", { ...args }, null)) as string[],
     "spaces.droppedFiles": list("spaces.droppedFiles"),
-    "spaces.sendFiles": list("spaces.sendFiles"),
+    // The host answers once every file is in the Space and verified: as long
+    // as the transfer takes, or a large file reads as failed while it is
+    // still being sent.
+    "spaces.sendFiles": async (args) => arr(await request("spaces.sendFiles", { ...args }, null)) as SentFileInfo[],
     "windows.chooseIso": (args) => request("windows.chooseIso", { ...args }, null),
 
     "host.setUp": host("host.setUp"),

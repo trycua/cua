@@ -3174,7 +3174,7 @@ pub(crate) fn is_window_still_activated(pid: pid_t, wid: u32) -> bool {
 /// Whether `pid` counts itself active (its `NSApp.isActive`) with `wid` as its
 /// focused window.
 fn counts_itself_active_on(pid: pid_t, wid: u32) -> bool {
-    ax_frontmost_of_pid(pid) == Some(true)
+    counts_itself_active(pid)
         && crate::ax::bindings::focused_window_id_of_pid(pid)
             .is_some_and(|window| window.own == wid)
 }
@@ -3693,6 +3693,24 @@ impl ForegroundTarget {
         }
     }
 
+    /// Refuse unless the window can take the input now (see [`in_front`]). An
+    /// app that names no focused window still gets input addressed to its pid.
+    fn prove_in_front(self, psn: Psn) -> anyhow::Result<()> {
+        let Self {
+            pid, window, hid, ..
+        } = self;
+        let key = focused_window(pid, window);
+        anyhow::ensure!(
+            front_psn() == Some(psn) && key.map_or(!hid, |w| w.is(window)),
+            not_focused(focus_failure_hint(pid, window))
+        );
+        anyhow::ensure!(
+            !hid || counts_itself_active(pid),
+            not_focused(": its app has not become active".to_owned())
+        );
+        Ok(())
+    }
+
     /// The window comes forward to take global HID input.
     pub(crate) fn hid(pid: pid_t, window: u32) -> Self {
         Self {
@@ -3722,6 +3740,37 @@ enum Held {
         psn: Psn,
         _turn: Option<Turn>,
     },
+}
+
+/// Tell a front app that has not taken its activation that it is active, with
+/// AppKit's own event (see [`app_activation_record`]).
+fn tell_active(pid: pid_t, psn: Psn, wid: u32) {
+    if counts_itself_active(pid) {
+        return;
+    }
+    invalidate_primed_key_windows_for_pid(pid);
+    post_records_to_psn(&psn, &[app_activation_record(wid, true)]);
+    invalidate_primed_key_windows_for_pid(pid);
+}
+
+/// Whether the target can take the input now. WindowServer names a front process
+/// as soon as it is asked to, and an app that is still inactive already names
+/// its main window as the focused one, so neither shows that the app took the
+/// activation. Until it did, AppKit spends a mouse-down on activating it and the
+/// view under the pointer never gets the press. Global input therefore also
+/// needs the app to count itself active.
+fn in_front(
+    process: bool,
+    focused: impl FnOnce() -> bool,
+    hid: bool,
+    active: impl FnOnce() -> bool,
+) -> bool {
+    process && focused() && (!hid || active())
+}
+
+/// Whether `pid` counts itself active (its `NSApp.isActive`).
+fn counts_itself_active(pid: pid_t) -> bool {
+    ax_frontmost_of_pid(pid) == Some(true)
 }
 
 fn focused_window(pid: pid_t, wid: u32) -> Option<crate::ax::exact_target::AxWindowId> {
@@ -3787,17 +3836,35 @@ impl ForegroundHold {
         };
         let current_key = focused_window(pid, wid);
         let exact = keeps_exact_focus(previous, psn, current_key, wid);
+        // When an attached sheet already holds key focus on `wid`, make/raise
+        // the sheet itself so we don't steal key status back to the blocked
+        // parent window.
+        let key_wid = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
+        let fronted = || {
+            in_front(
+                front_psn() == Some(psn),
+                || window_focused(pid, wid),
+                hid,
+                || counts_itself_active(pid),
+            )
+        };
+        // Nothing to bring forward, unless global input would find the app
+        // still inactive.
+        let ready = exact && (!hid || counts_itself_active(pid));
         if direct {
-            // No handback, process inventory, previous key-window query or
-            // polling. A global HID event still needs an exact destination.
-            if !exact {
-                let key = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
+            // No handback, process inventory or previous key-window query. A
+            // global HID event still needs an exact destination that takes it.
+            if !ready {
                 anyhow::ensure!(
-                    return_key_to(pid, key),
+                    return_key_to(pid, key_wid),
                     "WindowServer rejected foreground activation"
                 );
+                if hid && !settles(activation_end(), fronted) {
+                    tell_active(pid, psn, key_wid);
+                    settles(activation_end(), fronted);
+                }
             }
-            return Ok(hold(Held::Direct { exact, psn }));
+            return Ok(hold(Held::Direct { exact: ready, psn }));
         }
         if turn.as_ref().is_some_and(|turn| turn.nested) {
             anyhow::ensure!(exact, "nested foreground action changed window");
@@ -3861,16 +3928,12 @@ impl ForegroundHold {
                 Ok(())
             },
         )?;
-        if !exact && worker.first {
+        if !ready && worker.first {
             context.check()?;
             anyhow::ensure!(
                 front_psn() == Some(previous),
                 "focus changed before activation"
             );
-            // When an attached sheet already holds key focus on `wid`, make/raise
-            // the sheet itself so we don't steal key status back to the blocked
-            // parent window.
-            let key_wid = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
             let front = || {
                 invalidate_primed_key_windows();
                 let status = unsafe { set(&psn, key_wid, 0x400) };
@@ -3880,7 +3943,6 @@ impl ForegroundHold {
                 crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
                 status == 0
             };
-            let fronted = || front_psn() == Some(psn) && window_focused(pid, wid);
             if let Some(activate) = activate {
                 activate(pid, wid);
             } else {
@@ -3891,6 +3953,9 @@ impl ForegroundHold {
                     check_window_owner_from(pid, wid, owner_of())?;
                 }
                 front();
+                if hid {
+                    tell_active(pid, psn, key_wid);
+                }
                 settles(activation_end(), fronted);
             }
         }
@@ -3902,6 +3967,19 @@ impl ForegroundHold {
         }))
     }
 
+    /// The window that was brought forward, and its process.
+    pub(crate) fn window(&self) -> (pid_t, u32) {
+        (self.target.pid, self.target.window)
+    }
+
+    /// Order the window to the front again. One that had the focus already was
+    /// not raised for this delivery, and another app's window can lie over it.
+    pub(crate) fn raise(&self) {
+        let (pid, wid) = self.window();
+        let key = focused_window(pid, wid).filter(|w| w.is(wid));
+        crate::ax::bindings::raise_exact_window_of_pid(pid, key.map_or(wid, |w| w.own));
+    }
+
     /// Whether the window was fronted. `false` leaves the delivery to the pid.
     pub(crate) fn assisted(&self) -> bool {
         !matches!(self.held, Held::Unassisted)
@@ -3911,20 +3989,13 @@ impl ForegroundHold {
     /// the target needs first (enablement, element focus, a settle) belongs
     /// before this call, while the loan is still being acquired.
     pub(crate) fn send<T>(&self, action: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-        let ForegroundTarget {
-            pid, window, hid, ..
-        } = self.target;
         let context = Dispatch::current();
         match &self.held {
             Held::Unassisted => action(),
             Held::Direct { exact, psn } => {
                 context.admit()?;
-                if !exact && hid {
-                    anyhow::ensure!(
-                        front_psn() == Some(*psn)
-                            && focused_window(pid, window).is_some_and(|w| w.is(window)),
-                        not_focused(String::new())
-                    );
+                if !exact && self.target.hid {
+                    self.target.prove_in_front(*psn)?;
                 }
                 deliver_then_repin_overlay(action)
             }
@@ -3936,14 +4007,7 @@ impl ForegroundHold {
                 context.check()?;
                 deliver_then_repin_overlay(|| {
                     worker
-                        .validate(|| {
-                            let key = focused_window(pid, window);
-                            anyhow::ensure!(
-                                front_psn() == Some(*psn) && key.map_or(!hid, |w| w.is(window)),
-                                not_focused(focus_failure_hint(pid, window))
-                            );
-                            Ok(())
-                        })
+                        .validate(|| self.target.prove_in_front(*psn))
                         .and_then(|()| worker.run(action))
                 })
             }
@@ -3988,6 +4052,21 @@ mod tests {
             Some(AxWindowId::window(42)),
             42
         ));
+    }
+
+    /// A click was sent as soon as WindowServer had named the front process,
+    /// while Chrome was still inactive and dropped the press.
+    #[test]
+    fn global_input_waits_for_an_app_that_counts_itself_active() {
+        let unread = || -> bool { panic!("one fact already decides") };
+        assert!(!in_front(true, || true, true, || false));
+        assert!(in_front(true, || true, true, || true));
+        assert!(!in_front(true, || false, true, unread));
+        assert!(!in_front(false, unread, true, unread));
+        assert!(
+            in_front(true, || true, false, unread),
+            "input addressed to a pid does not depend on it"
+        );
     }
 
     #[test]

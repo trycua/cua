@@ -17,8 +17,8 @@ use crate::{apps, input, windows};
 use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
-    desktop_state::{spawn_blocking, Window},
-    os::{notes, Aimed, DeliveryOutcome, Hover, Input, PixelPoint, Refusal, RefusalCode},
+    desktop_state::spawn_blocking,
+    os::{notes, Aimed, DeliveryOutcome, Hover, Input, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 
@@ -176,7 +176,7 @@ impl Native {
         };
         let (pid, (x, y)) = (input.pid as i32, *screen);
         let cover = windows::window_covering(*id, x, y);
-        uncovered((pid, *id, bounds), *screen, *local, cover, app_of)?;
+        cover::uncovered((pid, *id, bounds), *screen, *local, cover, cover::app_of)?;
         input::mouse::move_cursor_desktop(x, y).map_err(failed)?;
         self.draw_cursor(&resolve_cursor_key(&input.call), Some(*id), *screen);
         let mode = input.call.delivery;
@@ -209,39 +209,6 @@ fn failed(error: anyhow::Error) -> Refusal {
     Refusal::failed(format!("the pointer did not move: {error}"))
 }
 
-fn app_of(window: Window) -> Option<String> {
-    let id = u32::try_from(window.id).ok()?;
-    windows::describe_window(id).map(|window| window.app_name)
-}
-
-/// Whether the real pointer reaches window `id` at `screen`. The `cover` was
-/// read just now; `app_of` names the app of the window on top.
-fn uncovered(
-    (pid, id, bounds): (i32, u32, &windows::WindowBounds),
-    screen: (f64, f64),
-    local: (f64, f64),
-    cover: windows::Cover,
-    app_of: impl FnOnce(Window) -> Option<String>,
-) -> Result<(), Refusal> {
-    let refusal = match cover {
-        windows::Cover::Uncovered => return Ok(()),
-        // Closed, minimized, hidden or on another Space.
-        windows::Cover::TargetMissing => windows::gone(id),
-        windows::Cover::PointOutsideTarget => px_frame::outside(id, local, bounds),
-        windows::Cover::Covered(by) => {
-            let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
-            let app = app_of(by).filter(|name| !name.is_empty() && by.pid != pid as u32);
-            let owner = app.unwrap_or_else(|| "the same app".into());
-            let detail = format!("window {} of {owner} lies over the point", by.id);
-            Refusal::new(RefusalCode::TargetOccluded, detail).at(PixelPoint {
-                window: whole(local),
-                screen: Some(whole(screen)),
-            })
-        }
-    };
-    Err(refusal.target(pid as u32, u64::from(id)))
-}
-
 /// Hover tracking reaches an inactive app, but AppKit shows native tooltips
 /// only in the active one (VM check: 3/3 with the app active, 0/3 without).
 fn no_tooltip(x: f64, y: f64) -> Option<String> {
@@ -258,43 +225,9 @@ fn no_tooltip(x: f64, y: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{os::State, windows::Cover};
+    use crate::os::State;
     use cua_driver_core::desktop_state::DesktopMode;
     use std::sync::Arc;
-
-    #[test]
-    fn the_real_pointer_moves_only_to_a_point_the_window_shows() {
-        let bounds = windows::WindowBounds {
-            x: 100.0,
-            y: 200.0,
-            width: 300.0,
-            height: 200.0,
-        };
-        let check = |cover, app: Option<&str>| {
-            let target = (42, 7, &bounds);
-            uncovered(target, (120.0, 240.0), (20.0, 40.0), cover, |_| {
-                app.map(str::to_owned)
-            })
-        };
-        assert!(check(Cover::Uncovered, None).is_ok());
-        let over = |pid, id| Cover::Covered(Window { pid, id });
-        for (cover, app, code, said) in [
-            (Cover::TargetMissing, None, "window_not_found", "closed"),
-            (
-                Cover::PointOutsideTarget,
-                None,
-                "invalid_arguments",
-                "outside window 7",
-            ),
-            (over(99, 55), Some("Finder"), "target_occluded", "Finder"),
-            (over(99, 55), Some("Finder"), "target_occluded", "window 55"),
-            (over(42, 9), Some(""), "target_occluded", "the same app"),
-        ] {
-            let refusal = check(cover, app).expect_err("the point does not show the window");
-            assert_eq!(refusal.code(), code, "{cover:?}");
-            assert!(refusal.to_string().contains(said), "{refusal}");
-        }
-    }
 
     #[tokio::test]
     async fn the_cursor_is_drawn_only_with_an_overlay_and_a_key() {

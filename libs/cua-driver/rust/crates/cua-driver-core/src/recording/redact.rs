@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::typed_text::normalize_newlines;
+
 /// Secret values given to `start_recording` that must never reach the
 /// recording's files. They live only in memory for the recording's lifetime
 /// and are replaced with [`REDACTED`] in every text artifact of a turn
@@ -24,10 +26,24 @@ fn quoted(literal: &str) -> String {
     literal[1..literal.len() - 1].to_owned()
 }
 
+/// The spellings of `value` a recording can hold. An app stores a line break its
+/// own way, whichever way it was sent: a Windows edit control keeps CRLF. A break
+/// at either end is an Enter key, which a field need not keep at all.
+fn spellings(value: String) -> Vec<String> {
+    let lines = normalize_newlines(&value);
+    let lines = lines.trim_matches('\n');
+    let mut spellings = ["\n", "\r\n", "\r"]
+        .map(|line_break| lines.replace('\n', line_break))
+        .to_vec();
+    spellings.push(value);
+    spellings
+}
+
 impl Redactions {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
         let mut values: Vec<String> = values
             .into_iter()
+            .flat_map(spellings)
             .filter(|v| !v.is_empty())
             .flat_map(|v| [quoted(&format!("{v:?}")), quoted(&json!(v).to_string()), v])
             .collect();
@@ -297,6 +313,53 @@ mod tests {
         let mut text = b"typed abcdefghi".to_vec();
         assert!(redactions.scrub_bytes(&mut text));
         assert_eq!(text, b"typed [redacted]");
+    }
+
+    #[test]
+    fn a_multi_line_value_is_scrubbed_however_its_lines_end() {
+        let breaks = ["\n", "\r\n", "\r"];
+        for sent in breaks {
+            let secret = ["-----BEGIN KEY-----", "c2VjcmV0", "-----END KEY-----"].join(sent);
+            let redactions = Redactions::new([secret.clone()]);
+            for stored in breaks {
+                let shown = normalize_newlines(&secret).replace('\n', stored);
+                let state = json!({
+                    "value": shown,
+                    "tree_markdown": format!("- [1] Edit \"Key\" [value=\"{shown}\"]\n"),
+                    "evidence": format!("the edit control reads {shown:?}"),
+                });
+                let mut bytes = serde_json::to_vec(&state).unwrap();
+                assert!(
+                    redactions.scrub_bytes(&mut bytes),
+                    "sent with {sent:?}, stored with {stored:?}"
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                    json!({
+                        "value": REDACTED,
+                        "tree_markdown": "- [1] Edit \"Key\" [value=\"[redacted]\"]\n",
+                        "evidence": "the edit control reads \"[redacted]\"",
+                    }),
+                    "sent with {sent:?}, stored with {stored:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_ending_in_enter_is_scrubbed_from_a_field_that_drops_it() {
+        for secret in ["hunter2\n", "hunter2\r\n", "\nhunter2\n"] {
+            let redactions = Redactions::new([secret.to_owned()]);
+            assert_eq!(
+                redactions.scrub_str("value=\"hunter2\"").as_deref(),
+                Some("value=\"[redacted]\""),
+                "{secret:?}"
+            );
+            assert_eq!(redactions.scrub_str(secret).as_deref(), Some(REDACTED));
+        }
+        // Only line breaks: there is no text to look for without them.
+        let redactions = Redactions::new(["\n".to_owned()]);
+        assert!(redactions.scrub_str("plain text").is_none());
     }
 
     #[test]

@@ -1708,6 +1708,15 @@ fn a_secret_echoed_in_quotes_is_redacted() {
 }
 
 #[test]
+fn a_multi_line_secret_is_redacted_when_the_app_changes_its_line_breaks() {
+    let (sent, stored) = ("first\nsecond", "first\r\nsecond");
+    let result = format!("It now reads {stored:?}.");
+    let action = recorded_set_value(sent, serde_json::json!(sent), &result);
+    assert_eq!(action["arguments"]["value"], REDACTED);
+    assert_eq!(action["result_summary"], "It now reads \"[redacted]\".");
+}
+
+#[test]
 fn redactions_replace_longest_value_first_and_ignore_empty() {
     let redactions = Redactions::new(["abc".to_owned(), "abcdef".to_owned(), String::new()]);
     let mut value = serde_json::json!({"text": "xabcdefx abc"});

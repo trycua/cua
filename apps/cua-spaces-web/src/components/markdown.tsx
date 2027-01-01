@@ -23,39 +23,46 @@ export function Markdown({ text, onOpenLink, className }: { text: string; onOpen
 
 const MarkdownBlock = memo(
   function MarkdownBlock({ block, onOpenLink }: { source: string; block: Block; onOpenLink?: (url: string) => void }) {
-    const inline = (t: string) => <Inlines nodes={parseInline(t)} onOpenLink={onOpenLink} />;
-    switch (block.type) {
-      case "paragraph":
-        return <p className="my-2 first:mt-0 last:mb-0">{inline(block.text)}</p>;
-      case "heading": {
-        const size = block.level <= 1 ? "text-[15px]" : block.level === 2 ? "text-[14px]" : "text-[13px]";
-        return <p className={cn("mt-4 mb-1.5 font-semibold first:mt-0", size)}>{inline(block.text)}</p>;
-      }
-      case "rule":
-        return <hr className="my-4 border-border" />;
-      case "quote":
-        return <blockquote className="my-2 border-l-2 pl-3 text-muted-foreground">{inline(block.text)}</blockquote>;
-      case "list": {
-        const List = block.ordered ? "ol" : "ul";
-        return (
-          <List
-            start={block.ordered && block.start !== 1 ? block.start : undefined}
-            className={cn("my-2 space-y-1 pl-5 first:mt-0 last:mb-0", block.ordered ? "list-decimal" : "list-disc", "marker:text-muted-foreground")}
-          >
-            {block.items.map((item, i) => (
-              <li key={i} className="pl-0.5">
-                {inline(item)}
-              </li>
-            ))}
-          </List>
-        );
-      }
-      case "code":
-        return <CodeBlock lang={block.lang} code={block.code} />;
-    }
+    return <BlockView block={block} onOpenLink={onOpenLink} />;
   },
   (a, b) => a.source === b.source && a.onOpenLink === b.onOpenLink,
 );
+
+/** One block; a list's items hold blocks of their own. */
+function BlockView({ block, onOpenLink }: { block: Block; onOpenLink?: (url: string) => void }) {
+  const inline = (t: string) => <Inlines nodes={parseInline(t)} onOpenLink={onOpenLink} />;
+  switch (block.type) {
+    case "paragraph":
+      return <p className="my-2 first:mt-0 last:mb-0">{inline(block.text)}</p>;
+    case "heading": {
+      const size = block.level <= 1 ? "text-[15px]" : block.level === 2 ? "text-[14px]" : "text-[13px]";
+      return <p className={cn("mt-4 mb-1.5 font-semibold first:mt-0", size)}>{inline(block.text)}</p>;
+    }
+    case "rule":
+      return <hr className="my-4 border-border" />;
+    case "quote":
+      return <blockquote className="my-2 border-l-2 pl-3 text-muted-foreground">{inline(block.text)}</blockquote>;
+    case "list": {
+      const List = block.ordered ? "ol" : "ul";
+      return (
+        <List
+          start={block.ordered && block.start !== 1 ? block.start : undefined}
+          className={cn("my-2 space-y-1 pl-5 first:mt-0 last:mb-0", block.ordered ? "list-decimal" : "list-disc", "marker:text-muted-foreground")}
+        >
+          {block.items.map((item, i) => (
+            <li key={i} className="pl-0.5">
+              {item.length === 1 && item[0]!.type === "paragraph"
+                ? inline(item[0]!.text)
+                : item.map((b, j) => <BlockView key={j} block={b} onOpenLink={onOpenLink} />)}
+            </li>
+          ))}
+        </List>
+      );
+    }
+    case "code":
+      return <CodeBlock lang={block.lang} code={block.code} />;
+  }
+}
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const diff = lang === "diff";

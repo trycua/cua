@@ -677,13 +677,32 @@ fn evaluate_qt_cached_chain(
     }) else {
         return Unreadable;
     };
+    let Some(parent) = levels.len().checked_sub(2).map(|i| &levels[i]) else {
+        return OffscreenOrClipped;
+    };
     let Some(probe) =
         probe.filter(|p| (1..=i64::from(i32::MAX)).contains(&p.j) && !p.hit_runtime_id.is_empty())
     else {
         return OffscreenOrClipped;
     };
-    let probe_ok = levels.len() >= 2
-        && node.runtime_id.as_deref() != Some(probe.hit_runtime_id.as_slice())
+    let Some(probe_point) = i32::try_from(probe.j).ok().and_then(|j| {
+        if probe.left_edge {
+            probe
+                .edge_point
+                .0
+                .checked_sub(j)
+                .map(|x| (x, probe.edge_point.1))
+        } else {
+            probe
+                .edge_point
+                .1
+                .checked_sub(j)
+                .map(|y| (probe.edge_point.0, y))
+        }
+    }) else {
+        return OffscreenOrClipped;
+    };
+    let probe_ok = node.runtime_id.as_deref() != Some(probe.hit_runtime_id.as_slice())
         && node.rect.is_some_and(|r| {
             if probe.left_edge {
                 r.left == probe.edge_point.0 && (r.top..r.bottom).contains(&probe.edge_point.1)
@@ -691,10 +710,14 @@ fn evaluate_qt_cached_chain(
                 r.top == probe.edge_point.1 && (r.left..r.right).contains(&probe.edge_point.0)
             }
         })
-        && (levels[..levels.len() - 1]
-            .iter()
-            .any(|l| l.node.runtime_id.as_deref() == Some(probe.hit_runtime_id.as_slice()))
-            || levels[levels.len() - 2].children.iter().any(|c| {
+        && levels[..levels.len() - 1].iter().all(|l| {
+            l.node.rect.is_some_and(|r| {
+                point_in_rect_half_open(probe_point, r)
+                    && point_in_rect_half_open(probe.edge_point, r)
+            })
+        })
+        && (parent.node.runtime_id.as_deref() == Some(probe.hit_runtime_id.as_slice())
+            || parent.children.iter().any(|c| {
                 c.runtime_id.as_deref() == Some(probe.hit_runtime_id.as_slice())
                     && c.offscreen != Some(true)
                     && c.role.is_some_and(|role| {
@@ -853,22 +876,23 @@ unsafe fn qt_cached_levels(
         node = walker.GetParentElement(chain.last()?).ok()?;
     }
     let j_px = i32::try_from(j).ok()?;
+    let parent = chain.get(1)?;
     check()?;
-    let root_rect = chain.last()?.CurrentBoundingRectangle().ok()?;
+    let parent_rect = parent.CurrentBoundingRectangle().ok()?;
     check()?;
     let btn_rect = element.CurrentBoundingRectangle().ok()?;
     let mid = control_center(btn_rect)?;
     let (left_edge, probe_pt, edge_point) = if let Some(x) = btn_rect
         .left
         .checked_sub(j_px)
-        .filter(|&x| point_in_rect_half_open((x, mid.1), root_rect))
+        .filter(|&x| point_in_rect_half_open((x, mid.1), parent_rect))
     {
         (true, (x, mid.1), (btn_rect.left, mid.1))
     } else {
         let y = btn_rect
             .top
             .checked_sub(j_px)
-            .filter(|&y| point_in_rect_half_open((mid.0, y), root_rect))?;
+            .filter(|&y| point_in_rect_half_open((mid.0, y), parent_rect))?;
         (false, (mid.0, y), (mid.0, btn_rect.top))
     };
     check()?;
@@ -2420,16 +2444,39 @@ mod tests {
                 );
             }
 
-            // Top-edge probe and adjacent non-overlapping sibling probe are accepted.
+            // Top-edge probe on immediate parent is accepted; outer container
+            // (e.g. from a partly clipped button) is rejected.
+            let outer_probe = QtScaleProbe {
+                j: 1,
+                left_edge: true,
+                edge_point: (224, 248),
+                hit_runtime_id: levels[0].node.runtime_id.clone().unwrap(),
+            };
+            assert_eq!(
+                evaluate_with_probe(&levels, None, Some(&outer_probe)),
+                OffscreenOrClipped
+            );
             let top_probe = QtScaleProbe {
                 j: 1,
                 left_edge: false,
                 edge_point: (264, 224),
-                hit_runtime_id: levels[0].node.runtime_id.clone().unwrap(),
+                hit_runtime_id: levels[1].node.runtime_id.clone().unwrap(),
             };
             assert_eq!(
                 evaluate_with_probe(&levels, None, Some(&top_probe)),
                 Onscreen((264, 248))
+            );
+            // Probe point clipped by an intermediate ancestor is rejected even
+            // if hit_runtime_id matches the immediate parent.
+            let mut clipped = chain();
+            clipped[0].node.rect = Some(view);
+            clipped[0].children[0].rect = Some(rect(224, 200, 500, 400));
+            clipped[1].node.rect = Some(rect(224, 200, 500, 400));
+            clipped[1].children[0].rect = Some(button);
+            clipped[2].node.rect = Some(button);
+            assert_eq!(
+                evaluate_with_probe(&clipped, None, Some(&p1)),
+                OffscreenOrClipped
             );
             let mut with_left_sib = chain();
             with_left_sib[0].node.rect = Some(view);

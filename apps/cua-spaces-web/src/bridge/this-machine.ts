@@ -90,6 +90,9 @@ export interface ThisMachineState {
 
 const IDLE: ThisMachineState = { form: null, busy: false, error: null, setupError: null };
 
+/** Why a button or a limit was refused while another one runs: nothing was asked of the host. */
+const STILL_CHANGING = "Another change to this computer is still running. Try again when it's done.";
+
 /** A thrown error as the page shows it. */
 export function hostFailure(e: unknown): HostFailure {
   const message = e instanceof Error ? e.message : String(e);
@@ -222,10 +225,11 @@ export class ThisMachineStore {
     }
   }
 
-  /** Runs a page button (Stop sharing, Remove, a switch, Sign In). `set-up` opens the form. */
+  /** Runs a page button (Stop sharing, Remove, a switch, Sign In). `set-up` opens the form.
+   * Rejects when it did not happen, so a caller never says it did; the host's failure also stays in `error`, for Retry. */
   async run(action: HostActionId): Promise<void> {
     if (action === "set-up") return this.openForm();
-    if (this.state.busy) return;
+    if (this.state.busy) throw new Error(STILL_CHANGING);
     this.set({ busy: true });
     try {
       await this.adapter.call("host.action", { action: action as HostRunAction });
@@ -234,6 +238,7 @@ export class ThisMachineStore {
     } catch (e) {
       this.failedAction = action as HostRunAction;
       this.set({ error: hostFailure(e) });
+      throw e;
     } finally {
       this.set({ busy: false });
       await this.changed();
@@ -242,7 +247,7 @@ export class ThisMachineStore {
 
   /** Changes the limits on the Spaces other machines create here (0 is no limit); a failure shows as a toast where it was asked. */
   async setLimits(limits: HostLimits): Promise<void> {
-    if (this.state.busy) return;
+    if (this.state.busy) throw new Error(STILL_CHANGING);
     this.set({ busy: true });
     try {
       await this.adapter.call("host.limits", limits);
@@ -252,9 +257,9 @@ export class ThisMachineStore {
     }
   }
 
-  /** Retry on a failed button: the same button again. */
-  retry(): Promise<void> {
-    return this.failedAction ? this.run(this.failedAction) : Promise.resolve();
+  /** Retry on a failed button: the same button again. Another failure replaces the one shown (`error`). */
+  async retry(): Promise<void> {
+    if (this.failedAction) await this.run(this.failedAction).catch(() => {});
   }
 
   openSettings(url: string): Promise<null> {
@@ -281,6 +286,7 @@ export interface ThisMachineHook extends ThisMachineState {
   quickSetUp(): Promise<boolean>;
   /** Sends the failed setup's request again. */
   retrySetUp(): Promise<boolean>;
+  /** Runs a page button; rejects with the failure, which `error` keeps for Retry. */
   run(action: HostActionId): Promise<void>;
   /** Changes the limits on Spaces other machines create here (0 is no limit); rejects with the failure. */
   setLimits(limits: HostLimits): Promise<void>;

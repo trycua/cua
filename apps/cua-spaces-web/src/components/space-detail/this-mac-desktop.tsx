@@ -69,7 +69,7 @@ export function DesktopStage({ shared, serviceStopped = false, nudge }: { shared
       </div>
       {serviceStopped ? (
         <>
-          <Button variant="default" disabled={host.busy} onClick={() => void host.run("resume-sharing")} data-desktop-restart-button="">
+          <Button variant="default" disabled={host.busy} onClick={() => void host.run("resume-sharing").catch(() => {})} data-desktop-restart-button="">
             Restart service
           </Button>
           {host.error ? <p className="text-xs text-destructive">{host.error.message}</p> : null}

@@ -141,6 +141,9 @@ def add_session(session_data: Dict[str, Any]) -> None:
     # Add timestamp if not present
     if "created_at" not in session_data:
         session_data["created_at"] = time.time()
+    # Later commands read this from any directory, not only the one the run started in.
+    if session_data.get("output_dir"):
+        session_data["output_dir"] = os.path.abspath(session_data["output_dir"])
 
     with _locked():
         runs = _load_runs()

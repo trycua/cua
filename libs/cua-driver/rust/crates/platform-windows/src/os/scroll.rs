@@ -122,7 +122,7 @@ impl Native {
             None
         };
         let (hwnd, action) = (target.hwnd, &act.input.action);
-        let (direction, amount) = (action.direction.as_str(), action.amount as u32);
+        let (direction, by, amount) = (action.direction, action.by, action.amount as u32);
         let scrolled = spawn_blocking(move || {
             let _still = still;
             // Its release gives the front back if the host took it all the same.
@@ -140,6 +140,7 @@ impl Native {
                 crate::uia::scroll::scroll_element(
                     element.as_ptr(),
                     direction,
+                    by,
                     amount,
                     shield,
                     settle,

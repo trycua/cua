@@ -93,6 +93,11 @@ pub fn install_pointer_shape_backend() -> bool {
 #[cfg(any(target_os = "windows", test))]
 mod process_selection;
 
+// Pure choice of the UIA scroll amount for a line or a page; cfg-independent
+// so its tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod scroll_amount;
+
 // Pure target-aware Chromium classification for hybrid native windows (e.g.
 // Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
 // its unit tests run on any host.

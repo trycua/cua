@@ -94,6 +94,47 @@ describe("parseInline", () => {
   });
 });
 
+describe("URLs with parentheses", () => {
+  const text = (t: string) => ({ type: "text", text: t });
+  const link = (href: string, words = href) => ({ type: "link", href, children: [text(words)] });
+  const RUST = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+
+  it("keeps balanced parentheses in a link's target", () => {
+    expect(parseInline(`See [Rust](${RUST}).`)).toEqual([text("See "), link(RUST, "Rust"), text(".")]);
+    expect(parseInline(`([Rust](${RUST}#History))`)).toEqual([text("("), link(`${RUST}#History`, "Rust"), text(")")]);
+    expect(parseInline("[a](https://cua.ai/f(g(x))) [b](https://cua.ai)(c)")).toEqual([
+      link("https://cua.ai/f(g(x))", "a"),
+      text(" "),
+      link("https://cua.ai", "b"),
+      text("(c)"),
+    ]);
+  });
+
+  it("keeps balanced parentheses in a bare URL, and leaves out those around it", () => {
+    expect(parseInline(`See ${RUST}.`)).toEqual([text("See "), link(RUST), text(".")]);
+    expect(parseInline(`(see ${RUST}#History)`)).toEqual([text("(see "), link(`${RUST}#History`), text(")")]);
+    expect(parseInline("(https://cua.ai/f(g(x)))")).toEqual([text("("), link("https://cua.ai/f(g(x))"), text(")")]);
+    expect(parseInline("(https://cua.ai/docs).")).toEqual([text("("), link("https://cua.ai/docs"), text(").")]);
+  });
+
+  it("ends a URL at a parenthesis nothing closes", () => {
+    expect(parseInline("https://cua.ai/docs(see below)")).toEqual([link("https://cua.ai/docs"), text("(see below)")]);
+    expect(parseInline("[a](https://cua.ai/f(x) b")).toEqual([link("https://cua.ai/f(x", "a"), text(" b")]);
+  });
+
+  it.each(["(", "(https://a", "[x](https://a(", "https://a(b) ", "(https://,"])("reads 32 KiB of %s in linear time", (unit) => {
+    const open = unit.repeat(Math.ceil((32 * 1024) / unit.length));
+    for (const t of [open, open + ")".repeat(32 * 1024)]) {
+      const times = Array.from({ length: 5 }, () => {
+        const start = performance.now();
+        parseInline(t);
+        return performance.now() - start;
+      });
+      expect(Math.min(...times)).toBeLessThan(50);
+    }
+  });
+});
+
 describe("hostile and half-typed text", () => {
   const SIZE = 32 * 1024;
   const fill = (unit: string) => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);

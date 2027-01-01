@@ -254,11 +254,12 @@ impl Cursors {
     /// Seconds until the first resting cursor starts to fade. `None` when no
     /// cursor will change by itself, so the host needs no timer at all.
     pub fn next_fade(&self) -> Option<f64> {
+        if !self.idle_hide_ms.is_finite() || self.idle_hide_ms <= 0.0 {
+            return None;
+        }
         self.map
             .values()
-            .filter(|cursor| {
-                self.idle_hide_ms > 0.0 && cursor.alpha(self.idle_hide_ms) > 0.0 && !cursor.pressed
-            })
+            .filter(|cursor| cursor.alpha(self.idle_hide_ms) > 0.0 && !cursor.pressed)
             .map(|cursor| (self.idle_hide_ms / 1000.0 - cursor.idle.idle_secs()).max(0.0))
             .min_by(f64::total_cmp)
     }
@@ -440,5 +441,16 @@ mod tests {
         );
         cursors.step(f64::NAN);
         assert_eq!(at(&cursors, "a"), (3.0, 4.0));
+    }
+
+    #[test]
+    fn an_endless_idle_time_never_schedules_a_fade() {
+        for hide in [0.0, f64::INFINITY] {
+            let mut cursors = Cursors::new(false, hide);
+            cursors.apply("a", SnapTo { x: 1.0, y: 1.0 });
+            cursors.step(1e9);
+            assert_eq!(cursors.visible().len(), 1, "{hide}");
+            assert_eq!(cursors.next_fade(), None, "{hide}");
+        }
     }
 }

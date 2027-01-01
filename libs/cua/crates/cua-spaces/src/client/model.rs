@@ -349,16 +349,13 @@ impl StreamEndpoint {
             .unwrap_or_default();
 
         if let Some(url) = any_string(row, &["ws", "url", "ws_url"]) {
-            if let Some(rest) = url.split("://").nth(1) {
-                let authority = rest.split('/').next().unwrap_or("");
-                if let Some((parsed_host, parsed_port)) = authority.rsplit_once(':') {
-                    if let Ok(parsed) = parsed_port.parse::<u16>() {
-                        host = parsed_host.to_string();
-                        port = parsed;
-                    }
-                } else if !authority.is_empty() {
-                    host = authority.to_string();
-                }
+            // A URL without a port names its scheme's: a Space behind TLS
+            // answers `wss://host/media?ticket=…`, which is port 443.
+            if let Ok(parsed) = url::Url::parse(&url)
+                && let Some(parsed_host) = parsed.host_str().filter(|h| !h.is_empty())
+            {
+                host = parsed_host.to_string();
+                port = parsed.port_or_known_default().unwrap_or(port);
             }
             if token.is_empty()
                 && let Some((_, query)) = url
@@ -1332,6 +1329,40 @@ mod tests {
             (structured.host.as_str(), structured.port),
             ("10.0.0.1", 9000)
         );
+    }
+
+    #[test]
+    fn a_stream_url_without_a_port_is_on_the_port_of_its_scheme() {
+        for (url, host, port) in [
+            (
+                "wss://env.example.com/media?ticket=t",
+                "env.example.com",
+                443,
+            ),
+            ("ws://env.example.com/media?ticket=t", "env.example.com", 80),
+            (
+                "wss://env.example.com:8443/media?ticket=t",
+                "env.example.com",
+                8443,
+            ),
+            ("wss://[2001:db8::7]/media?ticket=t", "[2001:db8::7]", 443),
+            // The query may follow the authority with no path between.
+            ("ws://10.0.0.1:9000?ticket=t", "10.0.0.1", 9000),
+        ] {
+            let endpoint = StreamEndpoint::from_row(
+                &object(json!({ "ws_url": url, "ticket": "t" })),
+                Some("192.168.64.7"),
+            );
+            assert_eq!(
+                (
+                    endpoint.host.as_str(),
+                    endpoint.port,
+                    endpoint.token.as_str()
+                ),
+                (host, port, "t"),
+                "{url}"
+            );
+        }
     }
 
     /// The honesty booleans, as one test, so a refactor cannot quietly flip

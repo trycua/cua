@@ -215,16 +215,21 @@ impl DragPath {
             };
             if let Some(lead) = lead {
                 out.push(lerp(from, to, lead));
-            }
-            for step in 1..=seg_steps {
-                let part = step as f64 / seg_steps as f64;
-                if lead.is_some_and(|lead| part <= lead) {
-                    continue;
-                }
-                if step == seg_steps {
-                    out.push(to);
-                } else {
+                let remaining = seg_steps - 1;
+                for step in 1..remaining {
+                    let part = lead + (1.0 - lead) * step as f64 / remaining as f64;
                     out.push(lerp(from, to, part));
+                }
+                if remaining > 0 {
+                    out.push(to);
+                }
+            } else {
+                for step in 1..=seg_steps {
+                    if step == seg_steps {
+                        out.push(to);
+                    } else {
+                        out.push(lerp(from, to, step as f64 / seg_steps as f64));
+                    }
                 }
             }
         }
@@ -279,6 +284,30 @@ mod tests {
         assert_eq!(points(&fast.clone().past((4.0, 4.0))), points(&fast));
         let short = DragPath::new((0.0, 0.0), (3.0, 3.0), 3);
         assert_eq!(points(&short.clone().past((4.0, 4.0))), points(&short));
+    }
+
+    #[test]
+    fn a_lead_past_multiple_steps_keeps_the_full_step_count() {
+        let path = DragPath::new((0.0, 0.0), (100.0, 60.0), 50).past((4.0, 4.0));
+        let emitted = points(&path);
+        assert_eq!(
+            emitted.len(),
+            path.step_count(),
+            "slop lead must not drop motion steps"
+        );
+        assert_eq!(emitted.last(), Some(&(100.0, 60.0)));
+        assert!(emitted.windows(2).all(|pair| pair[0].0 < pair[1].0));
+
+        for steps in [4, 10, 20, 100] {
+            let path = DragPath::new((0.0, 0.0), (10.0, 0.0), steps).past((4.0, 4.0));
+            let emitted = points(&path);
+            assert_eq!(
+                emitted.len(),
+                path.step_count(),
+                "steps={steps}: slop lead must preserve step count"
+            );
+            assert_eq!(emitted.last(), Some(&(10.0, 0.0)));
+        }
     }
 
     #[test]

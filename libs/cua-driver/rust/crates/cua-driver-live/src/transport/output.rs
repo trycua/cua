@@ -21,7 +21,6 @@ use tokio::sync::{mpsc, oneshot};
 // actor enqueues lines. Bound both small bursts and outstanding image
 // bytes, allowing one large replay to cross the high-water mark.
 const HIGH_WATER: usize = 8 * 1024 * 1024;
-const OUTPUT_QUEUE_CAPACITY: usize = 256;
 
 enum Line {
     Ready(Vec<u8>),
@@ -59,7 +58,7 @@ pub(super) struct Raw {
 
 impl Raw {
     pub(super) fn open(mut writer: impl Write + Send + 'static) -> Result<Self> {
-        let (lines, mut rx) = mpsc::channel::<Line>(OUTPUT_QUEUE_CAPACITY);
+        let (lines, mut rx) = mpsc::channel::<Line>(16);
         let (done, drained) = oneshot::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let count = pending.clone();
@@ -89,7 +88,7 @@ impl Raw {
     }
 
     pub(super) fn open_async(mut writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        let (lines, mut rx) = mpsc::channel::<Line>(OUTPUT_QUEUE_CAPACITY);
+        let (lines, mut rx) = mpsc::channel::<Line>(16);
         let (done, drained) = oneshot::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let count = pending.clone();
@@ -184,7 +183,7 @@ impl Output {
         let Some(frames) = frames else {
             return Self::Raw(Raw::open_async(writer));
         };
-        let (control, mut rx) = mpsc::channel(OUTPUT_QUEUE_CAPACITY);
+        let (control, mut rx) = mpsc::channel(16);
         let (mut done, drained) = oneshot::channel();
         let media = Media::start(frames, control.clone());
         tokio::spawn(async move {

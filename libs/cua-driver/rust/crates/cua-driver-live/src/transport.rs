@@ -365,7 +365,7 @@ fn read_message(input: &mut impl BufRead) -> Result<Option<Message>> {
 }
 
 fn read_stdin() -> mpsc::Receiver<Message> {
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel(1);
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
         while let Ok(Some(message)) = read_message(&mut input) {
@@ -378,7 +378,7 @@ fn read_stdin() -> mpsc::Receiver<Message> {
 }
 
 fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(input: R) -> mpsc::Receiver<Message> {
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
         let mut input = Lines::new(input, MAX_COMMAND);
         loop {

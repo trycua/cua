@@ -25,7 +25,7 @@ type Output = (Message, Option<Arc<FrameReader>>);
 /// reference stays with each queued descriptor across a reconnect.
 fn stdout() -> Result<(mpsc::Sender<Output>, oneshot::Receiver<Result<()>>)> {
     let protocol_out = crate::stdio_guard::protocol_stdout()?;
-    let (tx, mut rx) = mpsc::channel::<Output>(256);
+    let (tx, mut rx) = mpsc::channel::<Output>(16);
     let (done, drained) = oneshot::channel();
     std::thread::Builder::new()
         .name("cua-mcp-output".into())
@@ -277,7 +277,7 @@ pub async fn proxy(
                     }
                 }
             }
-            ensure!(pending.len() < 256, "too many outstanding MCP requests");
+            ensure!(pending.len() < 32, "too many outstanding MCP requests");
             pending.push((id.clone(), req.method == "initialize"));
         } else if req.method == "notifications/cancelled" {
             if let Some(id) = req.params.as_ref().and_then(|p| p.get("requestId")) {

@@ -264,6 +264,7 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
     SOURCE_REMOVE: glib.SOURCE_REMOVE,
     hasSourceContinueConst: Object.hasOwn(glib, 'SOURCE_CONTINUE'),
     SOURCE_CONTINUE: glib.SOURCE_CONTINUE,
+    get_monotonic_time: glib.get_monotonic_time,
     timeout_add: glib.timeout_add,
     source_remove: glib.source_remove,
     overviewVisible: main.overview.visible,
@@ -497,6 +498,48 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
       helper = null;
     }
 
+    // 4c. Exact 360_000 us boundary from a fractional-second monotonic start rejects late dismissal.
+    {
+      timers.clear();
+      let nowUs = 3_600_000_002;
+      glib.get_monotonic_time = () => nowUs;
+      try {
+        main.overview.visible = true;
+        main.overview.hide = () => {};
+        helper = new Extension();
+        helper.enable();
+        const target = {
+          get_stable_sequence: () => 45,
+          activate() {
+            globalThis.global.display.focus_window = target;
+          },
+        };
+        globalThis.global = {
+          get_current_time: () => 1234,
+          get_window_actors: () => [{ meta_window: target, visible: true }],
+          display: { focus_window: null },
+        };
+        const inv = makeInvocation();
+        helper.ActivateAsync([45], inv);
+        const [[settleId, settleTimer]] = activationTimers();
+        nowUs = 3_600_100_002;
+        assert.equal(settleTimer.cb(), false);
+        timers.delete(settleId);
+        const [[, pollTimer]] = activationTimers();
+
+        // Exactly 360_000 us after start: expired even with overview closed and target focused.
+        main.overview.visible = false;
+        nowUs = 3_600_360_002;
+        assert.equal(pollTimer.cb(), false);
+        assert.deepEqual(inv.replies.map(r => r.val), [[false]]);
+        assert.equal(helper._pendingActivations.size, 0);
+        helper.disable();
+        helper = null;
+      } finally {
+        glib.get_monotonic_time = saved.get_monotonic_time;
+      }
+    }
+
     // 5. Overlapping A then B: each activates once, A returns [false] without stealing focus from B.
     {
       timers.clear();
@@ -704,6 +747,7 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
     else delete glib.SOURCE_REMOVE;
     if (saved.hasSourceContinueConst) glib.SOURCE_CONTINUE = saved.SOURCE_CONTINUE;
     else delete glib.SOURCE_CONTINUE;
+    glib.get_monotonic_time = saved.get_monotonic_time;
     glib.timeout_add = saved.timeout_add;
     glib.source_remove = saved.source_remove;
     main.overview.visible = saved.overviewVisible;

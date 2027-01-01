@@ -102,7 +102,7 @@ const MAX_PATH_SAMPLES = 2000;
 const PATH_FRAME_MS = 16;
 const ACTIVATE_SETTLE_MS = 100;
 const ACTIVATE_OVERVIEW_POLL_MS = 20;
-const ACTIVATE_OVERVIEW_BUDGET_SECONDS = 0.36;
+const ACTIVATE_OVERVIEW_BUDGET_US = 360_000;
 
 function finiteWithin(value, limit) {
   return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= limit;
@@ -1066,7 +1066,7 @@ export default class WinRectsExtension extends Extension {
       return GLib.SOURCE_REMOVE;
     };
     let target;
-    let deadline;
+    let deadlineUs;
     try {
       target = this._windowForId(id);
       if (!target) {
@@ -1076,7 +1076,7 @@ export default class WinRectsExtension extends Extension {
       target.activate(global.get_current_time());
       if (Main.overview?.visible && typeof Main.overview.hide === 'function')
         Main.overview.hide();
-      deadline = nowSeconds() + ACTIVATE_OVERVIEW_BUDGET_SECONDS;
+      deadlineUs = GLib.get_monotonic_time() + ACTIVATE_OVERVIEW_BUDGET_US;
     } catch (_error) {
       reply(false);
       return;
@@ -1085,7 +1085,7 @@ export default class WinRectsExtension extends Extension {
       if (settled || !this._pendingActivations.has(timerId)) return GLib.SOURCE_REMOVE;
       try {
         if (this._windowForId(id) !== target) return reply(false);
-        if (nowSeconds() >= deadline) return reply(false);
+        if (GLib.get_monotonic_time() >= deadlineUs) return reply(false);
         const overviewVisible = Boolean(Main.overview?.visible);
         if (!overviewVisible) return reply(global.display.focus_window === target);
         if (pollingOverview) return GLib.SOURCE_CONTINUE;

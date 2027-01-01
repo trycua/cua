@@ -23,10 +23,20 @@
 //! A grant the person gives while the home runs (list all, use a machine)
 //! is written by the app to `<cua home>/agent-home/grants.json`, outside
 //! the home, and read with [`read_grants`] each time the home asks, so it
-//! takes effect at once ([`HomeScope::with_grants`]). Only the app, on this
-//! machine, writes it: the agent in the home cannot. A Space or machine the
-//! person @mentions in a later request to the same home is written there as
-//! a `mentions` entry: an @mention counts as the grant, with no card.
+//! takes effect at once ([`HomeScope::with_grants`]). The app on this
+//! machine writes new entries; the agent in the home cannot. The daemon
+//! also drops a Space's entry with [`forget_grants`] when a new home is
+//! made (a home's id comes from its name, and a name is free again once
+//! its Space is deleted, so a new home with a reused name would otherwise
+//! inherit the deleted home's approvals); the two writers cooperate
+//! through an exclusive OS lock on `grants.json.lock` (`flock` on Unix,
+//! `FILE_SHARE_NONE` open on Windows, matching the app's `home-grants.ts`)
+//! and replace the file atomically through a unique sibling temp name
+//! (`cua_home::write_private`: each call picks a fresh `.grants.json.<pid>.
+//! <nanos>.<counter>.tmp` rather than a shared `grants.json.tmp`, so a
+//! crashed attempt cannot block the next writer). A Space or machine the
+//! person @mentions in a later request to the same home is written there
+//! as a `mentions` entry: an @mention counts as the grant, with no card.
 //!
 //! [`HomeScope`] is the whole decision, pure and free of the runtime, so a
 //! different home (a wasm module, say) answers the same abilities with the
@@ -34,7 +44,9 @@
 //! `lib/agent-home` for the interface the agent sees.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Marks a Space as an agent home.
 pub const LABEL_HOME: &str = "cua.home";
@@ -106,6 +118,159 @@ pub fn read_grants(cua_home: &Path, space: &str) -> Grants {
         machines: string_set(entry.get("machines")),
         mentions: string_set(entry.get("mentions")),
     }
+}
+
+/// How long [`forget_grants`] waits for the lock before giving up, and how
+/// often it tries inside that window. Matches the app writer's values in
+/// `apps/cua-spaces-desktop/src/model/home-grants.ts` so a slow writer on
+/// either side still lets the other through.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// Drops `space`'s entry from the grants file, keeping every other home's
+/// entries. Writes nothing (and errors nothing) when there is no file, no
+/// entry for `space`, or the file cannot be parsed as a JSON object: those
+/// are the states the app writer already treats as "grants nothing", so a
+/// reused name picks up the same empty scope either way. Use it just after
+/// a new home's id is known and before any agent sees the Space, so the id
+/// of a Space that came and went before carries no approval into its
+/// namesake.
+pub fn forget_grants(cua_home: &Path, space: &str) -> io::Result<()> {
+    let file = grants_path(cua_home);
+    let Some(dir) = file.parent() else {
+        return Ok(());
+    };
+    cua_home::create_private_dir(dir)?;
+    let lock_path = dir.join("grants.json.lock");
+    let _lock = acquire_lock(&lock_path)?;
+    let all = match read_grants_file(&file) {
+        Ok(v) => v,
+        Err(ReadErr::Absent) => return Ok(()),
+        // The daemon's reader treats a malformed file as "no grants for
+        // anyone", so there is nothing to drop and nothing to fix; a
+        // rewrite would only paper over the damage.
+        Err(ReadErr::Malformed) => return Ok(()),
+        Err(ReadErr::Io(e)) => return Err(e),
+    };
+    let serde_json::Value::Object(mut map) = all else {
+        return Ok(());
+    };
+    if map.remove(space).is_none() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(map))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    cua_home::write_private(&file, &bytes)
+}
+
+enum ReadErr {
+    Absent,
+    Malformed,
+    Io(io::Error),
+}
+
+fn read_grants_file(path: &Path) -> Result<serde_json::Value, ReadErr> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let file = match cua_home::open_private(path, &mut opts) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ReadErr::Absent),
+        Err(e) => return Err(ReadErr::Io(e)),
+    };
+    serde_json::from_reader(file).map_err(|_| ReadErr::Malformed)
+}
+
+/// Opens `path` (creating it 0600 if it is not there), takes an exclusive
+/// lock on it, and returns a guard whose drop releases the lock. Waits up
+/// to [`LOCK_WAIT`] on [`LOCK_POLL`] intervals. The app writer takes the
+/// same lock the same way.
+fn acquire_lock(path: &Path) -> io::Result<LockGuard> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match try_lock(path) {
+            Ok(Some(g)) => return Ok(g),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("{} is locked by another writer", path.display()),
+                    ));
+                }
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+struct LockGuard {
+    /// Held so the `flock` is released when this guard is dropped.
+    #[allow(dead_code)]
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+fn try_lock(path: &Path) -> io::Result<Option<LockGuard>> {
+    use std::os::unix::io::AsRawFd as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    let file = cua_home::open_private(path, &mut opts)?;
+    // SAFETY: `file` owns the descriptor for the call's duration.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(Some(LockGuard { file }));
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // A signal between opens is not someone else holding the lock: let
+        // `acquire_lock` try again inside its deadline.
+        Some(libc::EWOULDBLOCK) | Some(libc::EINTR) => Ok(None),
+        _ => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn try_lock(path: &Path) -> io::Result<Option<LockGuard>> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // A symlink or reparse point at the lock's path is refused so it never
+    // redirects the open onto another file. An absent path opens below.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        // `share_mode(0)` is FILE_SHARE_NONE: exclusive-by-open, the same
+        // handling Node's `UV_FS_O_EXLOCK` uses on Windows in the app writer.
+        .share_mode(0);
+    match opts.open(path) {
+        Ok(file) => Ok(Some(LockGuard { file })),
+        Err(e) => match e.raw_os_error() {
+            // ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33):
+            // another writer holds it, so `acquire_lock` keeps trying.
+            Some(32) | Some(33) => Ok(None),
+            _ => Err(e),
+        },
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_lock(_path: &Path) -> io::Result<Option<LockGuard>> {
+    // Neither the daemon nor the app writer ships to exotic targets.
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "agent-home grants are not managed on this platform",
+    ))
 }
 
 /// What an agent home can ask for.
@@ -320,6 +485,114 @@ mod tests {
         assert!(!s.may_list("other", "other") && !s.has(Ability::ListSpaces));
         // A mention never lists everything.
         assert!(!s.list_all);
+    }
+
+    #[test]
+    fn forgetting_grants_writes_nothing_when_there_is_no_file_or_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        // No file at all: silent success and no file appears.
+        forget_grants(dir.path(), "local:h").unwrap();
+        assert!(!grants_path(dir.path()).exists());
+
+        std::fs::create_dir_all(grants_path(dir.path()).parent().unwrap()).unwrap();
+        std::fs::write(
+            grants_path(dir.path()),
+            r#"{"local:other":{"list_all":true}}"#,
+        )
+        .unwrap();
+        let before = std::fs::metadata(grants_path(dir.path()))
+            .unwrap()
+            .modified()
+            .unwrap();
+        // Give the mtime room to change on filesystems whose resolution is coarse.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // No entry for the Space: no rewrite.
+        forget_grants(dir.path(), "local:none").unwrap();
+        let after = std::fs::metadata(grants_path(dir.path()))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before, after, "the file was rewritten unnecessarily");
+        assert_eq!(
+            std::fs::read_to_string(grants_path(dir.path())).unwrap(),
+            r#"{"local:other":{"list_all":true}}"#
+        );
+    }
+
+    #[test]
+    fn forgetting_grants_drops_only_that_spaces_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(grants_path(dir.path()).parent().unwrap()).unwrap();
+        std::fs::write(
+            grants_path(dir.path()),
+            r#"{"local:h":{"list_all":true,"machines":["m-air"]},
+                 "local:keep":{"list_all":false,"machines":["m-keep"]}}"#,
+        )
+        .unwrap();
+        forget_grants(dir.path(), "local:h").unwrap();
+        // The deleted home's scope is gone; the other home's is unchanged.
+        assert_eq!(read_grants(dir.path(), "local:h"), Grants::default());
+        let kept = read_grants(dir.path(), "local:keep");
+        assert!(!kept.list_all);
+        assert_eq!(kept.machines, BTreeSet::from(["m-keep".to_owned()]));
+        // Parsed as JSON, the file holds one key: the survivor.
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(grants_path(dir.path())).unwrap())
+                .unwrap();
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, vec!["local:keep".to_owned()]);
+    }
+
+    #[test]
+    fn forgetting_grants_leaves_a_malformed_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(grants_path(dir.path()).parent().unwrap()).unwrap();
+        std::fs::write(grants_path(dir.path()), "not json").unwrap();
+        forget_grants(dir.path(), "local:h").unwrap();
+        // The damaged bytes are still there: the daemon already reads them as
+        // "grants nothing" and a silent rewrite would hide the damage.
+        assert_eq!(
+            std::fs::read_to_string(grants_path(dir.path())).unwrap(),
+            "not json"
+        );
+        // An array is valid JSON but not the object the writer makes: also
+        // left alone.
+        std::fs::write(grants_path(dir.path()), "[]").unwrap();
+        forget_grants(dir.path(), "local:h").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(grants_path(dir.path())).unwrap(),
+            "[]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forgetting_grants_makes_the_agent_home_dir_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        forget_grants(dir.path(), "local:h").unwrap();
+        let home_dir = dir.path().join("agent-home");
+        assert!(home_dir.is_dir());
+        let mode = std::fs::metadata(&home_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forgetting_grants_refuses_a_grants_file_that_is_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(grants_path(dir.path()).parent().unwrap()).unwrap();
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&outside, r#"{"local:h":{"list_all":true}}"#).unwrap();
+        std::os::unix::fs::symlink(&outside, grants_path(dir.path())).unwrap();
+        // A symlink at the last component is refused (`O_NOFOLLOW`), so the
+        // write does not escape the agent-home directory.
+        assert!(forget_grants(dir.path(), "local:h").is_err());
+        // The target is untouched.
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            r#"{"local:h":{"list_all":true}}"#
+        );
     }
 
     #[test]

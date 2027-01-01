@@ -9,7 +9,7 @@
 // Electron APIs.
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 import { ELECTRON_BRIDGE_CHANNEL, ELECTRON_EVENT_CHANNEL, PRELOAD_INIT_CHANNEL, type PreloadInit } from "./channels";
-import { withDroppedPaths } from "./drop";
+import { consumesDroppedPaths, withDroppedPaths } from "./drop";
 import { KEYBOARD_CHANNEL, viewerHasKeyboard } from "./keyboard";
 import { DIM_ATTRIBUTE, DIM_CHANNEL, SURFACE_ATTRIBUTE, SURFACE_CHANNEL } from "./overlay";
 
@@ -19,6 +19,10 @@ const init = ipcRenderer.sendSync(PRELOAD_INIT_CHANNEL) as PreloadInit;
 // drop's paths are kept here (read before the page's own handler runs) and
 // go to `spaces.droppedFiles` in place of anything the page put there. The
 // page can never name a path the person did not drop (bridge/files.ts).
+// The drop is handed over once, as the notch drop is (`takeNotchDrop`):
+// after `spaces.droppedFiles` reads it, the paths are cleared, so a later
+// request (on this window, whatever Space it is for now) without a new
+// drop can never send the stale one along.
 let droppedPaths: string[] = [];
 window.addEventListener(
   "drop",
@@ -33,7 +37,9 @@ function invoke(channel: string, request?: unknown): Promise<unknown> {
   if (channel !== ELECTRON_BRIDGE_CHANNEL) {
     return Promise.resolve({ ok: false, error: { message: `unknown channel: ${channel}`, code: "forbidden" } });
   }
-  return ipcRenderer.invoke(channel, withDroppedPaths(request, droppedPaths));
+  const outgoing = withDroppedPaths(request, droppedPaths);
+  if (consumesDroppedPaths(request)) droppedPaths = [];
+  return ipcRenderer.invoke(channel, outgoing);
 }
 
 function on(channel: string, listener: (payload: unknown) => void): () => void {

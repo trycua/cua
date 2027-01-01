@@ -11,3 +11,13 @@ export function withDroppedPaths(request: unknown, paths: readonly string[]): un
   const args = r.args && typeof r.args === "object" && !Array.isArray(r.args) ? (r.args as Record<string, unknown>) : {};
   return { ...r, args: { ...args, paths: [...paths] } };
 }
+
+/**
+ * Whether a bridge request reads the last drop's paths. The preload clears
+ * the paths after such a request, so the drop goes out once, as the notch
+ * drop does (`FileOffers.takeNotchDrop`): a later request without a new
+ * drop never re-offers a stale path from an earlier one.
+ */
+export function consumesDroppedPaths(request: unknown): boolean {
+  return !!request && typeof request === "object" && (request as { method?: unknown }).method === "spaces.droppedFiles";
+}

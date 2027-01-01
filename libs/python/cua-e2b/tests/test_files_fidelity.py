@@ -890,6 +890,86 @@ def test_read_metadata_script_tolerates_a_getxattr_that_fails_after_listxattr():
     assert _run({"user.e2b.kind", "user.e2b.owner"}) == {}
 
 
+def test_list_metadata_script_keeps_paths_when_one_getxattr_races_out():
+    """The fallback script that reads `user.e2b.*` xattrs for every entry of
+    a directory listing must not drop a whole path's metadata when one of its
+    `getxattr` calls fails after `listxattr` named it. The sibling single-file
+    script already reports what could be read; before this fix, a racy xattr
+    on one file of a `list()` result wiped out every `user.e2b.*` attribute of
+    that file from the returned metadata, leaving `get_info()` and `list()`
+    inconsistent on the same path."""
+    from unittest import mock
+
+    from e2b.sandbox_async.filesystem.filesystem import _LIST_METADATA_SCRIPT
+
+    names_by_path = {
+        "/d/a": ["user.e2b.kind", "user.e2b.owner", "trusted.x"],
+        "/d/b": ["user.e2b.kind", "user.other"],
+        "/d/c": ["user.e2b.kind"],
+    }
+    values = {
+        ("/d/a", "user.e2b.kind"): b"in",
+        ("/d/a", "user.e2b.owner"): b"me",
+        ("/d/b", "user.e2b.kind"): b"out",
+        ("/d/c", "user.e2b.kind"): b"last",
+    }
+
+    def _run(fail_get, fail_list=frozenset()):
+        def listxattr(path, *, follow_symlinks=True):
+            if path in fail_list:
+                raise OSError(5, f"listxattr failed on {path}")
+            return list(names_by_path[path])
+
+        def getxattr(path, name, *, follow_symlinks=True):
+            if (path, name) in fail_get:
+                raise OSError(61, f"attribute {name} of {path} not found")
+            return values[(path, name)]
+
+        buf = io.StringIO()
+        argv = sys.argv
+        stdout = sys.stdout
+        sys.argv = ["script", "/d/a", "/d/b", "/d/c"]
+        sys.stdout = buf
+        try:
+            with (
+                mock.patch.object(os, "listxattr", listxattr, create=True),
+                mock.patch.object(os, "getxattr", getxattr, create=True),
+            ):
+                exec(  # noqa: S102
+                    compile(_LIST_METADATA_SCRIPT, "<list_metadata>", "exec"),
+                    {"__name__": "__main__"},
+                )
+        finally:
+            sys.argv = argv
+            sys.stdout = stdout
+        return json.loads(buf.getvalue())
+
+    assert _run(set()) == {
+        "/d/a": {"kind": "in", "owner": "me"},
+        "/d/b": {"kind": "out"},
+        "/d/c": {"kind": "last"},
+    }
+    # One racy getxattr on /d/a drops only that attribute, not every `user.e2b.*`
+    # attribute of the file; /d/b and /d/c are untouched.
+    assert _run({("/d/a", "user.e2b.owner")}) == {
+        "/d/a": {"kind": "in"},
+        "/d/b": {"kind": "out"},
+        "/d/c": {"kind": "last"},
+    }
+    # Every user.e2b attribute of /d/a racing out leaves the file absent from
+    # the result (no metadata to report) without touching the other paths.
+    assert _run({("/d/a", "user.e2b.kind"), ("/d/a", "user.e2b.owner")}) == {
+        "/d/b": {"kind": "out"},
+        "/d/c": {"kind": "last"},
+    }
+    # A listxattr failure still skips the whole path (nothing to iterate
+    # over), as it did before, matching the single-file script.
+    assert _run(set(), fail_list={"/d/b"}) == {
+        "/d/a": {"kind": "in", "owner": "me"},
+        "/d/c": {"kind": "last"},
+    }
+
+
 async def test_metadata_round_trips_on_both_agents(backend, agent):
     sb = await _sb(backend)
     m = backend.machines[sb.sandbox_id]

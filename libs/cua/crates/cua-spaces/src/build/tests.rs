@@ -857,6 +857,33 @@ fn dockerfiles_become_recipes() {
     );
 }
 
+/// Quotes around a path, a user or a flag's value are the Dockerfile's, not
+/// the value's: the build works in `/srv/my app`, not in `/"/srv/my app"`.
+#[test]
+fn quoted_dockerfile_values_reach_the_recipe_without_their_quotes() {
+    let text = "FROM linux\nARG APP=app\nWORKDIR \"/srv/my $APP\"\nCOPY --chown=\"${APP}:${APP}\" --chmod='644' a.txt ./\nUSER \"$APP\"\nSTOPSIGNAL 'SIGINT'";
+    let r = BuildRecipe::from_dockerfile(text, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        r.steps,
+        [
+            BuildStep::Workdir {
+                path: "/srv/my app".into()
+            },
+            BuildStep::Copy {
+                sources: vec!["a.txt".into()],
+                dest: "./".into(),
+                owner: Some("app:app".into()),
+                mode: Some("644".into()),
+                unpack: false,
+            },
+            BuildStep::User { user: "app".into() },
+            BuildStep::StopSignal {
+                signal: "SIGINT".into()
+            },
+        ]
+    );
+}
+
 #[test]
 fn bases_map_to_cua_images_or_say_what_works() {
     use super::classify_base;

@@ -9,6 +9,7 @@ import { SettingsGroup } from "@/components/settings-group";
 import { Button } from "@/components/ui/button";
 import { GroupedRow } from "@/components/ui/grouped";
 import { Input } from "@/components/ui/input";
+import { toastError } from "@/components/ui/toast";
 import { useT } from "@/i18n";
 import type { Connectors } from "@/hooks/use-connectors";
 import { isImeKey } from "@/lib/ime";
@@ -40,8 +41,11 @@ export function AgentSignIns({ agent, c }: { agent: string; c: Pick<Connectors, 
   if (!group) return null;
   const actions: AccountActions = {
     onUse: (g, a) => void c.useCredential(g.app, { env: a.env, slot: a.slot }),
-    onRemove: (_g, a) => void (a.slot ? keys.remove(a.env, { slot: a.slot }) : keys.remove(a.env, { keepOthers: true })).catch(() => {}),
-    onRename: (_g, a, name) => void keys.rename(a.env, a.slot, name).catch(() => {}),
+    onRemove: (_g, a) =>
+      void (a.slot ? keys.remove(a.env, { slot: a.slot }) : keys.remove(a.env, { keepOthers: true })).catch(
+        toastError(t("settings.connections.sign_ins.remove_failed")),
+      ),
+    onRename: (_g, a, name) => void keys.rename(a.env, a.slot, name).catch(toastError(t("settings.connections.sign_ins.rename_failed"))),
     // Claude Code's takes a token, the others the key of their provider.
     onAdd: (g, name, value) =>
       keys.save(

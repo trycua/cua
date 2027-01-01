@@ -158,6 +158,8 @@
   "settings.connections.sign_ins.name": "Name",
   "settings.connections.sign_ins.in_use": "In use",
   "settings.connections.sign_ins.remove_confirm": "Remove this sign-in?",
+  "settings.connections.sign_ins.remove_failed": "Couldn't remove the sign-in",
+  "settings.connections.sign_ins.rename_failed": "Couldn't rename the sign-in",
   "settings.connections.remove": "Remove",
   "settings.connections.cancel": "Cancel",
   "settings.connections.sign_ins.use_this": "Use this one",

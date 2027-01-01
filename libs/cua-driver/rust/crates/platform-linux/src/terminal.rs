@@ -73,6 +73,14 @@ pub(crate) fn window_pty(windows: &[u64], xid: u64, ptys: &[u32]) -> Option<u32>
     (opened.len() == windows.len()).then(|| opened[at])
 }
 
+/// What a terminal writes to its pty when `text` is typed: one carriage return
+/// for each Enter, however the caller spells the line break. A shell reads
+/// that as a line feed. A program in raw mode reads the key itself, where a
+/// line feed is Ctrl+J and `"\r\n"` is two keys.
+pub(crate) fn pty_input(text: &str) -> String {
+    text.replace("\r\n", "\r").replace('\n', "\r")
+}
+
 /// Returns `true` if either the instance or class field of `WM_CLASS`
 /// contains (case-insensitively) one of the known terminal-emulator
 /// substrings.
@@ -147,6 +155,23 @@ mod tests {
                 !is_terminal_process_name(n),
                 "non-terminal {n:?} must not match"
             );
+        }
+    }
+
+    #[test]
+    fn every_line_break_reaches_the_pty_as_one_enter_key() {
+        for (text, sent) in [
+            // `press_key` Enter.
+            ("\n", "\r"),
+            ("ls -la\n", "ls -la\r"),
+            ("dir\r\n", "dir\r"),
+            ("y\r", "y\r"),
+            ("a\n\nb\r\n\r\nc\r\r", "a\r\rb\r\rc\r\r"),
+            // Nothing else changes.
+            ("caf\u{e9}\t\u{65e5}\u{672c}", "caf\u{e9}\t\u{65e5}\u{672c}"),
+            ("", ""),
+        ] {
+            assert_eq!(pty_input(text), sent, "{text:?}");
         }
     }
 

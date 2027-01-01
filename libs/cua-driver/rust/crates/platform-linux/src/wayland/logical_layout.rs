@@ -117,11 +117,6 @@ pub(super) struct Output {
     logical: Option<ZxdgOutputV1>,
     pub(super) rect: OutputRect,
     pending: OutputRect,
-    committed: bool,
-}
-
-fn commit(output: &mut Output) {
-    (output.rect, output.committed) = (output.pending.clone(), true);
 }
 
 /// Every output of one client, whose state delegates their events here.
@@ -145,7 +140,6 @@ impl Outputs {
                 logical: None,
                 rect: OutputRect::default(),
                 pending: OutputRect::default(),
-                committed: false,
             });
         }
     }
@@ -177,11 +171,13 @@ impl Outputs {
         Some(())
     }
 
-    fn rect(&mut self, id: u32, done: bool) -> Option<&mut OutputRect> {
+    fn rect(&mut self, id: u32, done: Option<bool>) -> Option<&mut OutputRect> {
         let output = self.all.iter_mut().find(|output| output.id == id)?;
         if self.staged {
-            if done {
-                commit(output);
+            let legacy = output.logical.as_ref().is_some_and(|l| l.version() < 3);
+            // Physical fields wait too since desktop_frame callers only use (x, y).
+            if done == Some(legacy) {
+                output.rect = output.pending.clone();
             }
             return Some(&mut output.pending);
         }
@@ -201,7 +197,7 @@ where
         _: &Connection,
         _: &QueueHandle<S>,
     ) {
-        let done = matches!(event, wl_output::Event::Done);
+        let done = matches!(event, wl_output::Event::Done).then_some(false);
         let Some(rect) = state.as_mut().rect(*id, done) else {
             return;
         };
@@ -235,13 +231,13 @@ where
 {
     fn event(
         state: &mut S,
-        xdg: &ZxdgOutputV1,
+        _: &ZxdgOutputV1,
         event: zxdg_output_v1::Event,
         id: &u32,
         _: &Connection,
         _: &QueueHandle<S>,
     ) {
-        let done = matches!(event, zxdg_output_v1::Event::Done) && xdg.version() < 3;
+        let done = matches!(event, zxdg_output_v1::Event::Done).then_some(true);
         let Some(rect) = state.as_mut().rect(*id, done) else {
             return;
         };
@@ -579,7 +575,7 @@ fn query_on(
         return Ok(None);
     };
     let name = compositor.name();
-    let ready = |o: &Output| o.logical.is_some() && o.committed && o.rect.logical_size().is_some();
+    let ready = |o: &Output| o.rect.logical_size().is_some();
     if report.known.replace(compositor).is_none() || !report.outputs.all.iter().all(ready) {
         let missing = || format!("{name} did not announce zxdg_output_manager_v1");
         report.outputs.ask_logical(&qh).with_context(missing)?;
@@ -587,8 +583,8 @@ fn query_on(
         client.roundtrip(deadline).with_context(context)?;
         // Only the initial layout can use a round trip in place of a missing done.
         for output in &mut client.state.outputs.all {
-            if !output.committed && output.pending.logical_size().is_some() {
-                commit(output);
+            if output.rect.logical_size().is_none() && output.pending.logical_size().is_some() {
+                output.rect = output.pending.clone();
             }
         }
     }
@@ -1351,6 +1347,10 @@ mod tests {
             let position = [(-400i32).to_ne_bytes(), 120i32.to_ne_bytes()].concat();
             socket.write_all(&message(xdg, 0, &position)).unwrap();
             assert_eq!(frame(), initial);
+            if version == 2 {
+                socket.write_all(&message(wl, 2, &[])).unwrap();
+                assert_eq!(frame(), initial);
+            }
             let size = [640i32.to_ne_bytes(), 360i32.to_ne_bytes()].concat();
             socket.write_all(&message(xdg, 1, &size)).unwrap();
             assert_eq!(frame(), initial);

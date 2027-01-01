@@ -3,15 +3,18 @@
 
 /**
  * One join code while "Connect your own agent" is open (CUA-2264): made
- * with the sheet's settings, made again when they change (the unused one
- * is cancelled), and watched every 2 s for the agent joining or the code
- * expiring. A code that was never copied is cancelled when the sheet
- * closes; one that was copied stays valid until it is used or expires.
+ * with the sheet's settings, made again when they change (the one before is
+ * cancelled, copied or not: it would let an agent in on the old settings),
+ * and watched every 2 s for the agent joining or the code expiring. A code
+ * that was never copied is cancelled when the sheet closes; one that was
+ * copied stays valid until it is used or expires. A cancel the host refused
+ * is said, with Try again: the code may still let an agent in.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { useBridge, type JoinCode, type JoinCodeState } from "@/bridge";
+import { useBridge, type DataAdapter, type JoinCode, type JoinCodeState } from "@/bridge";
+import { toast } from "@/components/ui/toast";
 
 export interface JoinSettings {
   ttlS: number;
@@ -33,28 +36,50 @@ export const JOIN_POLL_MS = 2_000;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** Cancels a code; when that fails, a toast says so (it outlives the sheet) and can try again. */
+function cancelCode(data: DataAdapter, spaceId: string, id: string, again = false): void {
+  const group = `join-code:${id}`;
+  data.call("thread.joinCodeCancel", { spaceId, id }).then(
+    () => again && toast("Join code cancelled", { type: "success", group }),
+    (e: unknown) =>
+      toast("Couldn't cancel the join code", {
+        description: `It may still let an agent in until it expires: ${message(e)}`,
+        type: "error",
+        group,
+        action: { label: "Try again", onClick: () => cancelCode(data, spaceId, id, true) },
+      }),
+  );
+}
+
 export function useJoinCode(spaceId: string | null, settings: JoinSettings, active: boolean) {
   const { data } = useBridge();
   const [watch, setWatch] = useState<JoinWatch>({ kind: "making" });
   const current = useRef<{ id: string; copied: boolean } | null>(null);
   const [round, setRound] = useState(0);
 
-  const cancelUnused = useCallback(() => {
+  /** Cancels the current code, copied or not. */
+  const cancel = useCallback(() => {
     const c = current.current;
     current.current = null;
-    if (c && !c.copied && data && spaceId) void data.call("thread.joinCodeCancel", { spaceId, id: c.id }).catch(() => {});
+    if (c && data && spaceId) cancelCode(data, spaceId, c.id);
   }, [data, spaceId]);
 
-  // Make a code for these settings; a new one replaces the last (unused) one.
+  /** Lets go of the current code: one that was copied stays valid. */
+  const release = useCallback(() => {
+    if (current.current?.copied) current.current = null;
+    cancel();
+  }, [cancel]);
+
+  // Make a code for these settings; a new one replaces the last one.
   useEffect(() => {
     if (!active || !data || !spaceId) return;
     let alive = true;
-    cancelUnused();
+    cancel();
     setWatch({ kind: "making" });
     data.call("thread.joinCodeCreate", { spaceId, ttlS: settings.ttlS, canTask: settings.canTask, askBeforeJoin: settings.askBeforeJoin }).then(
       (code) => {
         if (!alive) {
-          void data.call("thread.joinCodeCancel", { spaceId, id: code.id }).catch(() => {});
+          cancelCode(data, spaceId, code.id);
           return;
         }
         current.current = { id: code.id, copied: false };
@@ -65,13 +90,13 @@ export function useJoinCode(spaceId: string | null, settings: JoinSettings, acti
     return () => {
       alive = false;
     };
-  }, [active, data, spaceId, settings.ttlS, settings.canTask, settings.askBeforeJoin, round, cancelUnused]);
+  }, [active, data, spaceId, settings.ttlS, settings.canTask, settings.askBeforeJoin, round, cancel]);
 
   // The sheet closed (or this unmounts): an uncopied code goes.
   useEffect(() => {
-    if (!active) cancelUnused();
-    return () => cancelUnused();
-  }, [active, cancelUnused]);
+    if (!active) release();
+    return () => release();
+  }, [active, release]);
 
   // Watch the code: joined, waiting to be let in, or expired.
   const code = watch.kind === "ready" || watch.kind === "waiting" ? watch.code : null;
@@ -113,11 +138,7 @@ export function useJoinCode(spaceId: string | null, settings: JoinSettings, acti
     renew() {
       setRound((r) => r + 1);
     },
-    /** Cancel the current code (used or not) and stop. */
-    cancel() {
-      const c = current.current;
-      current.current = null;
-      if (c && data && spaceId) void data.call("thread.joinCodeCancel", { spaceId, id: c.id }).catch(() => {});
-    },
+    /** Cancel the current code (copied or not) and stop. */
+    cancel,
   };
 }

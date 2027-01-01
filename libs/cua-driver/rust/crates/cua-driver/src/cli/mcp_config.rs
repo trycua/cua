@@ -34,9 +34,9 @@ fn hermes_mcp_config_snippet(binary: &str) -> String {
 /// failure to print the config exits nonzero: a skill pack that cannot be
 /// installed is reported and does not fail the command.
 pub(super) fn run(client: Option<&str>, no_skills: bool) {
-    let binary = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
+    let binary = crate::connect::stable_binary_path()
+        .to_str()
+        .map(str::to_owned)
         .unwrap_or_else(|| "cua-driver".to_owned());
     // Quoted and escaped: a Windows path has backslashes.
     let json_binary = serde_json::to_string(&binary).expect("a string serializes");

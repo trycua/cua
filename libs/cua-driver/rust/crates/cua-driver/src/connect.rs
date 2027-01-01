@@ -719,15 +719,32 @@ pub fn exit_failed(results: &[AgentResult]) -> bool {
     found && !results.iter().any(AgentResult::ok)
 }
 
-fn stable_binary_path() -> String {
-    // Prefer the path we were started by (the `~/.local/bin` link), which
-    // survives upgrades, over the resolved per-version file.
-    let argv0 = std::env::args().next().map(PathBuf::from);
+/// The path other programs save to launch this driver, one that an update
+/// keeps valid.
+///
+/// Prefers the path we were started by (the `~/.local/bin` link). A shell that
+/// found us on `PATH` passes only a name, and Linux then reports the file
+/// behind every link: `packages/releases/<version>/cua-driver`, which updates
+/// leave behind and later delete. `packages/current` is the link they move.
+pub(crate) fn stable_binary_path() -> PathBuf {
+    let argv0 = std::env::args_os().next().map(PathBuf::from);
     let path = match argv0 {
         Some(p) if p.is_absolute() && p.is_file() => p,
         _ => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cua-driver")),
     };
-    path.to_string_lossy().replace('\\', "/")
+    through_current_release(&path).unwrap_or(path)
+}
+
+/// `packages/current/<file>` for a `packages/releases/<version>/<file>` that
+/// is the active release; `None` for any other path.
+fn through_current_release(path: &Path) -> Option<PathBuf> {
+    let releases = path.parent()?.parent()?;
+    if releases.file_name()? != "releases" {
+        return None;
+    }
+    let stable = releases.parent()?.join("current").join(path.file_name()?);
+    let same = std::fs::canonicalize(&stable).ok()? == std::fs::canonicalize(path).ok()?;
+    same.then_some(stable)
 }
 
 pub fn run_connect(
@@ -755,7 +772,7 @@ pub fn run_connect(
         eprintln!("cua-driver connect: could not find your home folder.");
         crate::cli::exit(1);
     };
-    let bin = stable_binary_path();
+    let bin = stable_binary_path().to_string_lossy().replace('\\', "/");
     let results = connect_agents(&env, &agents, &bin, tools, dry_run, replace);
 
     // Skill pack, for every agent that is now connected to this driver.

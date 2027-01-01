@@ -101,12 +101,18 @@ pub(super) fn tool_request(tool: &str, args: Value) -> DaemonRequest {
     }
 }
 
-/// A tool's JSON arguments, from the positional word or else piped stdin. A
-/// word that is not JSON exits instead of falling back to stdin, which would
-/// surface later as a misleading missing-field error.
+/// A tool's JSON arguments, from the positional word or else piped stdin.
+/// Input that is not JSON exits: the call would otherwise run without the
+/// arguments the caller gave.
 fn json_argument(word: Option<&str>, tool: &str) -> Option<Value> {
     let Some(word) = word else {
-        return read_stdin_json();
+        return read_stdin_json().unwrap_or_else(|error| {
+            eprintln!(
+                "error: the JSON arguments on stdin for 'cua-driver call {tool}' could not be \
+                 read, so the tool was not run: {error}"
+            );
+            exit(2);
+        });
     };
     match serde_json::from_str(word) {
         Ok(value) => Some(value),
@@ -301,29 +307,29 @@ fn render_call_stdout(
     Some(format!("{structured:#}"))
 }
 
-/// Read JSON from stdin when stdin is a pipe (non-interactive). Returns `None`
-/// when stdin is a terminal or the input isn't valid JSON.
-/// Matches Swift's "If omitted, reads from stdin when stdin is a pipe."
-///
-/// Strips a leading UTF-8 BOM (`U+FEFF`, bytes `EF BB BF`) before parsing.
-/// Without this, payloads written via PowerShell 5.1's
-/// `Set-Content -Encoding utf8` (which silently prepends a BOM) parse as
-/// invalid JSON and the call falls through to default-args, producing
-/// confusing "Missing required integer field" errors despite the caller
-/// having sent a valid-looking payload. See the 2026-05-23 dogfood journal.
-fn read_stdin_json() -> Option<serde_json::Value> {
+/// The JSON piped on stdin. `None` when stdin is a terminal or holds nothing,
+/// which both mean a call without arguments.
+fn read_stdin_json() -> Result<Option<Value>, String> {
     use std::io::{self, IsTerminal, Read};
     let stdin = io::stdin();
     if stdin.is_terminal() {
-        return None;
+        return Ok(None);
     }
-    let mut buf = String::new();
-    stdin.lock().read_to_string(&mut buf).ok()?;
-    let trimmed = buf.trim();
-    // U+FEFF is one character (3 bytes UTF-8) — `str::strip_prefix` matches by
-    // chars, so a single `'\u{feff}'` is the right comparand.
-    let stripped = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
-    serde_json::from_str(stripped).ok()
+    let mut input = Vec::new();
+    stdin
+        .lock()
+        .read_to_end(&mut input)
+        .map_err(|error| error.to_string())?;
+    let text = std::str::from_utf8(&input).map_err(|_| "it is not UTF-8 text".to_owned())?;
+    // PowerShell 5.1's `Set-Content -Encoding utf8` prepends a byte order mark.
+    let text = text.trim();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(text)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn first_sentence(text: &str) -> String {

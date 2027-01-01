@@ -56,6 +56,8 @@ export function parseToml(text: string): TomlTable {
   const root: TomlTable = new Map();
   /** Tables that are complete, which a later header may not open again. */
   const defined = new Set<TomlTable>();
+  /** Inline tables: no new keys or sub-tables may be added after their closing brace. */
+  const sealed = new Set<TomlTable>();
   let position = 0;
 
   const take = (pattern: RegExp): RegExpExecArray | null => {
@@ -89,6 +91,7 @@ export function parseToml(text: string): TomlTable {
   const openTable = (from: TomlTable, path: string[]): TomlTable => {
     let table = from;
     for (const key of path) {
+      if (sealed.has(table)) return fail();
       if (!table.has(key)) table.set(key, new Map());
       const value = table.get(key);
       const next = Array.isArray(value) ? value.at(-1) : value;
@@ -105,6 +108,7 @@ export function parseToml(text: string): TomlTable {
     const value = parseValue();
     const name = path.pop() as string;
     const target = openTable(table, path);
+    if (sealed.has(target)) fail();
     if (target.has(name)) fail();
     target.set(name, value);
   };
@@ -133,6 +137,7 @@ export function parseToml(text: string): TomlTable {
       const table: TomlTable = new Map();
       parseItems('}', () => parsePair(table));
       defined.add(table);
+      sealed.add(table);
       return table;
     }
     const longBasic = take(LONG_BASIC);
@@ -158,6 +163,7 @@ export function parseToml(text: string): TomlTable {
     if (isArrayItem) {
       const name = path.pop() as string;
       const parent = openTable(root, path);
+      if (sealed.has(parent)) fail();
       if (!parent.has(name)) parent.set(name, []);
       const items = parent.get(name);
       if (!Array.isArray(items)) return fail();

@@ -228,3 +228,38 @@ def test_a_valid_empty_netlist_still_matches_another_empty_netlist():
     assert compare_kicad_netlists(_VALID_NETLIST, empty) == 0.0
     # A malformed candidate cannot pass off as the empty netlist either.
     assert compare_kicad_netlists("(export)", empty) == 0.0
+
+
+# A file whose outer s-expression is not (export ...) but that wraps the same
+# (components ...) and (nets ...) a real netlist would have. The grader used
+# to strip off the wrapper and credit the inner nodes, so an agent could write
+# anything at all (a .kicad_pcb, a made-up root) and still score 1.0.
+_NETLIST_WRONG_ROOT = (
+    '(random_root (version "E")'
+    ' (components (comp (ref "R1") (value "1k")'
+    ' (libsource (lib "Device") (part "R"))))'
+    ' (nets (net (code 1) (name "/GND")'
+    ' (node (ref "R1") (pin "1")))))'
+)
+
+
+def test_a_candidate_that_is_not_a_netlist_does_not_pass():
+    """Only a file whose outermost s-expression is (export ...) is a KiCad
+    netlist. A candidate with any other root must score 0.0, even when it
+    wraps the reference's components and nets verbatim."""
+    assert compare_kicad_netlists(_NETLIST_WRONG_ROOT, _VALID_NETLIST) == 0.0
+
+
+# Same contents as a valid schematic but wrapped in (kicad_pcb ...). A .kicad_pcb
+# file is not a schematic: grading it with compare_schematic_to_netlist used to
+# credit its top-level (symbol ...) nodes the same way.
+_SCHEMATIC_WRONG_ROOT = (
+    '(kicad_pcb (symbol (lib_id "Device:R") (property "Reference" "R1") (property "Value" "1k")))'
+)
+
+
+def test_a_candidate_that_is_not_a_schematic_does_not_pass():
+    """Only a file whose outermost s-expression is (kicad_sch ...) is a KiCad
+    schematic. A candidate with any other root must score 0.0, even when it
+    wraps matching top-level (symbol ...) nodes."""
+    assert compare_schematic_to_netlist(_SCHEMATIC_WRONG_ROOT, _VALID_NETLIST) == 0.0

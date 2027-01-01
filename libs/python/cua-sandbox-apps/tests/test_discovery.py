@@ -161,13 +161,117 @@ def test_the_search_key_does_not_follow_a_redirect(monkeypatch):
                     assert url.startswith("https://api.search.brave.com/")
                     return session.get(api_url, **kwargs)
 
-            results = await batch_enrich._brave_search("q", "secret", Session())
+            with pytest.raises(batch_enrich.SearchError, match="302"):
+                await batch_enrich._brave_search("q", "secret", Session())
         await api.cleanup()
         await other.cleanup()
-        return results
 
-    assert asyncio.run(run()) == []
+    asyncio.run(run())
     assert keys == []
+
+
+@pytest.fixture
+def search(tmp_path):
+    """``discover search`` for apps against a SearXNG that gives these answers."""
+    pytest.importorskip("aiohttp")
+    from aiohttp import web
+    from click.testing import CliRunner
+    from cua_sandbox_apps import cli
+
+    def run(monkeypatch, answers):
+        async def answer(request):
+            app = request.query["q"].split('"')[1]
+            reply = answers[app]
+            if callable(reply):
+                reply = reply(request.query["q"])
+            if isinstance(reply, int):
+                return web.Response(status=reply)
+            return web.json_response({"results": reply})
+
+        real = batch_enrich.run_search
+
+        async def run_search(*args, **kwargs):
+            app = web.Application()
+            app.router.add_get("/search", answer)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            try:
+                await web.TCPSite(runner, "127.0.0.1", 0).start()
+                kwargs["searxng_url"] = f"http://127.0.0.1:{runner.addresses[0][1]}"
+                await real(*args, **kwargs)
+            finally:
+                await runner.cleanup()
+
+        monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+        monkeypatch.setattr(cli, "DEFAULT_DATA_DIR", tmp_path)
+        with monkeypatch.context() as patch:
+            patch.setattr(batch_enrich, "run_search", run_search)
+            (tmp_path / "raw_software.jsonl").write_text(
+                "".join(json.dumps({"name": name}) + "\n" for name in answers), encoding="utf-8"
+            )
+            result = CliRunner().invoke(cli.cli, ["discover", "search"])
+        return result, onet.read_jsonl(tmp_path / "search_results.jsonl")
+
+    return run
+
+
+_FOUND = [{"title": "Site", "content": "About", "url": "https://example.com"}]
+
+
+def test_an_app_whose_searches_failed_is_searched_again(monkeypatch, search):
+    """Saved without results, it would be enriched as an app that does not exist."""
+    result, saved = search(monkeypatch, {"App": 429, "Found": _FOUND, "Unknown": []})
+    assert result.exit_code == 0, result.output
+    assert sorted(entry["name"] for entry in saved) == ["Found", "Unknown"]
+
+    result, saved = search(monkeypatch, {"App": _FOUND, "Found": 500, "Unknown": []})
+    assert result.exit_code == 0, result.output
+    assert {e["name"]: batch_enrich._result_count(e) for e in saved}["App"] == 3
+
+
+def test_a_partly_failed_search_is_kept_only_with_results(monkeypatch, search):
+    def first(reply):
+        return lambda query: reply if query.endswith(" software") else 503
+
+    _, saved = search(monkeypatch, {"Some": first(_FOUND), "None": first([])})
+    assert [entry["name"] for entry in saved] == ["Some"]
+    assert batch_enrich._result_count(saved[0]) == 1
+
+
+def test_a_search_engine_that_refuses_every_search_is_an_error(monkeypatch, search):
+    # SearXNG answers 403 unless its settings allow the JSON format.
+    result, saved = search(monkeypatch, {"App": 403, "Other": 403})
+    assert result.exit_code == 1 and "403" in result.output
+    assert "written to" not in result.output
+    assert saved == []
+
+
+def test_a_brave_rate_limit_is_not_an_empty_result():
+    class Limited:
+        status = 429
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+    session = SimpleNamespace(get=lambda url, **kwargs: Limited())
+    with pytest.raises(batch_enrich.SearchError, match="429"):
+        asyncio.run(
+            batch_enrich._search_one(
+                {"name": "App"}, 3, asyncio.Semaphore(1), brave_api_key="key", session=session
+            )
+        )
+
+
+def test_a_missing_duckduckgo_package_is_an_error(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "duckduckgo_search", None)
+    apps, path = tmp_path / "apps.jsonl", tmp_path / "searched.jsonl"
+    onet.write_jsonl([{"name": "App"}], apps)
+    with pytest.raises(batch_enrich.SearchError, match="duckduckgo_search"):
+        asyncio.run(batch_enrich.run_search(apps, path))
+    assert not path.exists()
 
 
 # -- batch results -------------------------------------------------------------

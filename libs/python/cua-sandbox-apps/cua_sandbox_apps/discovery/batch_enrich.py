@@ -15,7 +15,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +132,10 @@ def _search_queries(name: str, website: str, n: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+class SearchError(RuntimeError):
+    """A search that got no answer, which is not the same as no results."""
+
+
 async def _searxng_search(
     query: str,
     searxng_url: str,
@@ -139,24 +143,19 @@ async def _searxng_search(
     max_results: int = 5,
 ) -> list[dict]:
     """Single SearXNG JSON search — hits all configured engines in parallel."""
-    try:
-        params = {"q": query, "format": "json"}
-        async with session.get(f"{searxng_url.rstrip('/')}/search", params=params) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json(content_type=None)
-            results = data.get("results", [])[:max_results]
-            return [
-                {
-                    "title": r.get("title", ""),
-                    "body": r.get("content", ""),
-                    "href": r.get("url", ""),
-                }
-                for r in results
-            ]
-    except Exception as e:
-        logger.debug("SearXNG search failed for %r: %s", query, e)
-        return []
+    params = {"q": query, "format": "json"}
+    async with session.get(f"{searxng_url.rstrip('/')}/search", params=params) as resp:
+        if resp.status != 200:
+            raise SearchError(f"SearXNG answered with status {resp.status}")
+        data = await resp.json(content_type=None)
+    return [
+        {
+            "title": r.get("title", ""),
+            "body": r.get("content", ""),
+            "href": r.get("url", ""),
+        }
+        for r in data.get("results", [])[:max_results]
+    ]
 
 
 class _TokenBucket:
@@ -190,39 +189,30 @@ async def _brave_search(
     """Brave Search API — high quality, rate-limited via token bucket."""
     if bucket:
         await bucket.acquire()
-    try:
-        headers = {
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip",
-            "X-Subscription-Token": api_key,
+    headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "X-Subscription-Token": api_key,
+    }
+    params = {"q": query, "count": max_results}
+    # A redirect to another host would take the API key along.
+    async with session.get(
+        "https://api.search.brave.com/res/v1/web/search",
+        headers=headers,
+        params=params,
+        allow_redirects=False,
+    ) as resp:
+        if resp.status != 200:
+            raise SearchError(f"the Brave API answered with status {resp.status}")
+        data = await resp.json(content_type=None)
+    return [
+        {
+            "title": r.get("title", ""),
+            "body": r.get("description", ""),
+            "href": r.get("url", ""),
         }
-        params = {"q": query, "count": max_results}
-        # A redirect to another host would take the API key along.
-        async with session.get(
-            "https://api.search.brave.com/res/v1/web/search",
-            headers=headers,
-            params=params,
-            allow_redirects=False,
-        ) as resp:
-            if resp.status == 429:
-                logger.warning("Brave API rate limit hit for %r", query)
-                return []
-            if resp.status != 200:
-                logger.debug("Brave API %d for %r", resp.status, query)
-                return []
-            data = await resp.json(content_type=None)
-            results = data.get("web", {}).get("results", [])[:max_results]
-            return [
-                {
-                    "title": r.get("title", ""),
-                    "body": r.get("description", ""),
-                    "href": r.get("url", ""),
-                }
-                for r in results
-            ]
-    except Exception as e:
-        logger.debug("Brave API search failed for %r: %s", query, e)
-        return []
+        for r in data.get("web", {}).get("results", [])[:max_results]
+    ]
 
 
 async def _search_one(
@@ -236,42 +226,47 @@ async def _search_one(
     delay: float = 0.05,
     session: Any = None,
 ) -> dict:
+    """``entry`` with what its searches found.
+
+    ``SearchError`` when nothing was found and a search failed: the next phase
+    takes an app without results for one that does not exist.
+    """
     name = entry.get("name", "")
     website = entry.get("website", "")
     queries = _search_queries(name, website, n)
     search_results: dict[str, list] = {}
+    error: Exception | None = None
+
+    async def search_all(search: Callable[[str], Awaitable[list]], pause: float) -> None:
+        nonlocal error
+        for q in queries:
+            try:
+                search_results[q] = await search(q) or []
+            except Exception as e:
+                logger.debug("Search failed for %r: %r", q, e)
+                error = e
+            if pause:
+                await asyncio.sleep(pause)
 
     async with semaphore:
         if brave_api_key and session is not None:
             # Sequential queries per app — keeps total req/s = concurrency (not concurrency*n)
-            results_list = []
-            for q in queries:
-                results_list.append(
-                    await _brave_search(q, brave_api_key, session, bucket=brave_bucket)
-                )
-            for q, results in zip(queries, results_list):
-                search_results[q] = results
+            await search_all(
+                lambda q: _brave_search(q, brave_api_key, session, bucket=brave_bucket), 0
+            )
         elif searxng_url and session is not None:
-            for q in queries:
-                search_results[q] = await _searxng_search(q, searxng_url, session)
-                if delay:
-                    await asyncio.sleep(delay)
+            await search_all(lambda q: _searxng_search(q, searxng_url, session), delay)
         else:
             try:
                 from duckduckgo_search import AsyncDDGS
 
                 async with AsyncDDGS() as ddgs:
-                    for q in queries:
-                        try:
-                            results = await ddgs.atext(q, max_results=5)
-                            search_results[q] = results or []
-                        except Exception as e:
-                            logger.debug("Search failed for %r: %s", q, e)
-                            search_results[q] = []
-                        await asyncio.sleep(0.5)
+                    await search_all(lambda q: ddgs.atext(q, max_results=5), 0.5)
             except Exception as e:
-                logger.warning("Search error for %s: %s", name, e)
+                error = e
 
+    if error is not None and not any(search_results.values()):
+        raise SearchError(f"no answer for {name}: {error!r}") from error
     return {**entry, "_search_results": search_results}
 
 
@@ -285,7 +280,11 @@ async def run_search(
     searxng_url: str | None = None,
     brave_api_key: str | None = None,
 ) -> None:
-    """Phase 1: gather N web searches per app entry."""
+    """Phase 1: gather N web searches per app entry.
+
+    An app whose searches failed is not written, so the next run searches it
+    again. ``SearchError`` when that is every app.
+    """
     from .onet import read_jsonl, write_jsonl
 
     raw_entries = read_jsonl(input_path)
@@ -316,6 +315,18 @@ async def run_search(
         provider = "duckduckgo"
     logger.info("Search provider: %s", provider)
 
+    failures: list[SearchError] = []
+
+    async def _run_one(entry: dict, **options: Any) -> None:
+        try:
+            result = await _search_one(entry, n, sem, **options)
+        except SearchError as e:
+            logger.warning("Search failed: %s", e)
+            failures.append(e)
+            return
+        write_jsonl([result], output_path)
+        logger.info("Searched: %s", entry.get("name"))
+
     if brave_api_key or searxng_url:
         import aiohttp
 
@@ -325,30 +336,24 @@ async def run_search(
         headers = {"X-Forwarded-For": "127.0.0.1"}
         brave_bucket = _TokenBucket(45) if brave_api_key else None  # 45 req/s < 50/s limit
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
-
-            async def _run_one(entry: dict) -> None:
-                result = await _search_one(
-                    entry,
-                    n,
-                    sem,
-                    searxng_url=searxng_url,
-                    brave_api_key=brave_api_key,
-                    brave_bucket=brave_bucket,
-                    session=session,
-                )
-                write_jsonl([result], output_path)
-                logger.info("Searched: %s", entry.get("name"))
-
-            await asyncio.gather(*[_run_one(e) for e in remaining])
+            options = {
+                "searxng_url": searxng_url,
+                "brave_api_key": brave_api_key,
+                "brave_bucket": brave_bucket,
+                "session": session,
+            }
+            await asyncio.gather(*[_run_one(e, **options) for e in remaining])
     else:
-
-        async def _run_one(entry: dict) -> None:  # type: ignore[no-redef]
-            result = await _search_one(entry, n, sem)
-            write_jsonl([result], output_path)
-            logger.info("Searched: %s", entry.get("name"))
-
         await asyncio.gather(*[_run_one(e) for e in remaining])
 
+    if failures:
+        message = (
+            f"{len(failures)} of {len(remaining)} apps could not be searched and were not "
+            f"saved; run the search again ({failures[-1]})"
+        )
+        if len(failures) == len(remaining):
+            raise SearchError(message)
+        logger.warning(message)
     logger.info("Search complete. Results in %s", output_path)
 
 

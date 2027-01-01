@@ -145,7 +145,7 @@ def discover_search(
     input_path: str | None, output: str | None, n: int, concurrency: int, searxng_url: str
 ) -> None:
     """Phase 1 of batch enrichment: gather N web searches per app via SearXNG."""
-    from .discovery.batch_enrich import run_search
+    from .discovery.batch_enrich import SearchError, run_search
 
     inp = Path(input_path) if input_path else DEFAULT_DATA_DIR / "raw_software.jsonl"
     out = Path(output) if output else DEFAULT_DATA_DIR / "search_results.jsonl"
@@ -160,17 +160,20 @@ def discover_search(
     click.echo(
         f"Gathering {n} searches per app from {inp} (concurrency={concurrency}, provider={provider})"
     )
-    asyncio.run(
-        run_search(
-            inp,
-            out,
-            n=n,
-            concurrency=concurrency,
-            enriched_path=enriched,
-            searxng_url=searxng_url or None,
-            brave_api_key=brave_key,
+    try:
+        asyncio.run(
+            run_search(
+                inp,
+                out,
+                n=n,
+                concurrency=concurrency,
+                enriched_path=enriched,
+                searxng_url=searxng_url or None,
+                brave_api_key=brave_key,
+            )
         )
-    )
+    except SearchError as error:
+        raise click.ClickException(str(error)) from error
     click.echo(f"Search results written to {out}")
 
 

@@ -169,8 +169,16 @@ fn sha256_of_prefix(path: &Path) -> std::io::Result<Sha256> {
     }
 }
 
+/// How a download identifies itself. reqwest sends no `User-Agent` unless one
+/// is set, and some hosts answer that with an HTML bot-check page and status
+/// 200 instead of the file (fedorapeople.org's Anubis check, for the
+/// virtio-win disc). A product token is enough for them; a browser token like
+/// [`BROWSER_UA`] is not, so this is not reused for downloads.
+pub const DOWNLOAD_UA: &str = concat!("cua/", env!("CARGO_PKG_VERSION"));
+
 fn client(p: &Policy) -> Result<reqwest::Client, FetchError> {
     reqwest::Client::builder()
+        .user_agent(DOWNLOAD_UA)
         .connect_timeout(p.connect_timeout)
         .read_timeout(p.read_timeout)
         .build()
@@ -501,10 +509,12 @@ mod tests {
 
     /// A tiny HTTP server: serves `blob` with Range, and for each of its
     /// first requests drops the connection after sending `cut[i]` bytes of
-    /// the body (usize::MAX: no cut). Records each request's Range header.
+    /// the body (usize::MAX: no cut). Records each request's Range header
+    /// and its `User-Agent` (empty when the request had none).
     struct Server {
         url: String,
         ranges: Arc<Mutex<Vec<Option<String>>>>,
+        agents: Arc<Mutex<Vec<String>>>,
     }
 
     async fn serve(blob: Vec<u8>, cut: Vec<usize>, honour_range: bool) -> Server {
@@ -512,6 +522,8 @@ mod tests {
         let url = format!("http://{}/blob", listener.local_addr().unwrap());
         let ranges = Arc::new(Mutex::new(Vec::new()));
         let seen = ranges.clone();
+        let agents = Arc::new(Mutex::new(Vec::new()));
+        let seen_agents = agents.clone();
         tokio::spawn(async move {
             let mut n = 0usize;
             loop {
@@ -519,6 +531,12 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let k = s.read(&mut buf).await.unwrap();
                 let head = String::from_utf8_lossy(&buf[..k]).to_string();
+                let agent = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+                seen_agents.lock().unwrap().push(agent);
                 let range = head
                     .lines()
                     .find(|l| l.to_ascii_lowercase().starts_with("range:"))
@@ -559,7 +577,11 @@ mod tests {
                 drop(s);
             }
         });
-        Server { url, ranges }
+        Server {
+            url,
+            ranges,
+            agents,
+        }
     }
 
     fn blob(n: usize) -> (Vec<u8>, String) {
@@ -876,6 +898,43 @@ mod tests {
             .await
             .unwrap();
         assert!(std::fs::read(&to).unwrap() == b, "not two files in one");
+    }
+
+    /// A host that only serves the file to a request that names itself (fedorapeople.org's
+    /// bot check answers a missing `User-Agent` with an HTML page and status 200, which the
+    /// virtio-win download then saved and failed to match its pin). Every download request
+    /// must carry a product `User-Agent`, and not the browser one the page helpers use.
+    #[tokio::test]
+    async fn a_download_names_itself_to_the_server() {
+        let (b, sha) = blob(100_000);
+        let srv = serve(b.clone(), vec![], true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("f.bin");
+        fetch(
+            &Fetch {
+                url: &srv.url,
+                bearer: None,
+                size: Some(b.len() as u64),
+                sha256: &sha,
+            },
+            &to,
+            &fast(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let agents = srv.agents.lock().unwrap().clone();
+        assert!(!agents.is_empty());
+        for agent in &agents {
+            assert!(
+                agent.starts_with("cua/"),
+                "a download must name itself as cua: {agent:?}"
+            );
+            assert_ne!(
+                agent, BROWSER_UA,
+                "the page helper's browser UA is not a product UA"
+            );
+        }
     }
 
     #[tokio::test]

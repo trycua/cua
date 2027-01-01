@@ -200,7 +200,7 @@ fn standalone_route_change_html() -> String {
   };
   document.getElementById('route-hash').addEventListener('click', event => {
     timeClick(event);
-    event.currentTarget.hash = `route-${routes + 1}`;
+    event.currentTarget.setAttribute('href', `#route-${routes + 1}`);
   });
   window.addEventListener('hashchange', () => reached('hash'));
   document.getElementById('route-push').addEventListener('click', event => {

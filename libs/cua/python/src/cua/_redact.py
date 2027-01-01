@@ -36,6 +36,7 @@ SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     "RegistrySecret.BASIC": ("password",),
     "SandboxCreateOptions": ("token", "env"),
     "ServiceEndpoint": ("headers",),
+    "Share": ("url",),
     "SpaceAgentOptions": ("env",),
     "SpaceCreateOptions": ("env",),
     "SpaceServiceDef": ("env",),

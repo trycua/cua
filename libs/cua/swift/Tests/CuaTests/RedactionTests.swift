@@ -31,6 +31,10 @@ import Testing
             pairing,
             DeviceEnrollment(device: device, enrolled: false, code: secret),
             PublicUrl(id: "1", url: "https://\(secret).example", expiresAtUnix: 1, service: "web", providerDetails: [:]),
+            Share(
+                id: "share-1", url: "https://cua.sh/s/\(secret)", name: "demo", access: .`public`, kind: "port",
+                target: "port 3000", owner: "acct", createdAtUnix: 1, expiresAtUnix: 2, notices: [], tcpConnectWith: nil,
+                tcpAddress: nil, route: nil, routeLine: nil, allow: [], waiting: nil, waitingText: nil),
             ViewerLink(url: "https://viewer.example/?t=\(secret)", expiresAtUnix: 1),
             BuildOptions(buildArgs: ["NPM_TOKEN": secret]),
         ]

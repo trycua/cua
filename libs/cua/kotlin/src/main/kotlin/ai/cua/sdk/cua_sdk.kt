@@ -44052,6 +44052,26 @@ data class Share (
     var `waitingText`: kotlin.String?
 
 ){
+    // Masks secrets (cua post-process, libs/cua/scripts/uniffi-kotlin-postprocess.mjs).
+    override fun toString(): kotlin.String =
+        "Share(" +
+        "id=${`id`}, " +
+        "url=${"***"}, " +
+        "name=${`name`}, " +
+        "access=${`access`}, " +
+        "kind=${`kind`}, " +
+        "target=${`target`}, " +
+        "owner=${`owner`}, " +
+        "createdAtUnix=${`createdAtUnix`}, " +
+        "expiresAtUnix=${`expiresAtUnix`}, " +
+        "notices=${`notices`}, " +
+        "tcpConnectWith=${`tcpConnectWith`}, " +
+        "tcpAddress=${`tcpAddress`}, " +
+        "route=${`route`}, " +
+        "routeLine=${`routeLine`}, " +
+        "allow=${`allow`}, " +
+        "waiting=${`waiting`}, " +
+        "waitingText=${`waitingText`})"
 
 
 

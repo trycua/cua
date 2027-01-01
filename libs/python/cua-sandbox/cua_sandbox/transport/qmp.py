@@ -108,6 +108,10 @@ _TEXT_KEYS: Dict[str, Tuple[str, bool]] = {
 #: Seconds QEMU may take to answer a command.
 _REPLY_TIMEOUT = 30.0
 
+#: Makes QEMU's JSON parser drop incomplete input ("Forcing the JSON parser into
+#: known-good state" in QEMU's qmp-spec). It answers with an error without an id.
+_RESET_PARSER = b"\xff\n"
+
 _BUTTONS = ("left", "middle", "right")
 
 
@@ -147,6 +151,12 @@ class QMPTransport(Transport):
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._lock = asyncio.Lock()  # one command at a time, so replies cannot be mixed up
+        # Whether everything QEMU sent for earlier commands has been read. If not
+        # (an error without an id, of which one request can cause several, a
+        # timeout, a cancelled caller), the next command resyncs first. It does not
+        # reconnect: only the owner calls connect(), and the button release after a
+        # failed drag needs this connection.
+        self._in_step = True
 
     # ── Connection lifecycle ──────────────────────────────────────────────
 
@@ -157,6 +167,7 @@ class QMPTransport(Transport):
             reader, writer = await _qmp.open_port(self._host, self._port, remote=True)
         await _qmp.read_greeting(reader, writer, timeout=10)
         self._reader, self._writer = reader, writer
+        self._in_step = True
         # Negotiate capabilities
         try:
             await self._execute("qmp_capabilities")
@@ -181,28 +192,45 @@ class QMPTransport(Transport):
     async def _execute(self, command: str, arguments: Optional[Dict] = None) -> Dict:
         """Send a QMP command and return the response."""
         assert self._writer and self._reader, "QMP not connected"
-        # QEMU repeats the id in its reply. The reply to a command whose caller
-        # was cancelled or timed out is still to come, and must not answer the next one.
         command_id = uuid.uuid4().hex
         msg: Dict[str, Any] = {"execute": command, "id": command_id}
         if arguments:
             msg["arguments"] = arguments
-        payload = json.dumps(msg).encode() + b"\n"
+        payload = _encode(msg)
         async with self._lock:
             assert self._writer, "QMP not connected"
+            sync_id = None if self._in_step else uuid.uuid4().hex
+            if sync_id is not None:
+                payload = (
+                    _RESET_PARSER + _encode({"execute": "query-version", "id": sync_id}) + payload
+                )
+            # Until the reply to this command is read, there may be more to come for it.
+            self._in_step = False
             try:
                 async with asyncio.timeout(_REPLY_TIMEOUT):
+                    # In one write: QEMU gets the command even if it answers the sync too late.
                     self._writer.write(payload)
                     await self._writer.drain()
-                    return await self._read_response(command_id)
+                    if sync_id is not None:
+                        while (await self._read_response(sync_id)).get("id") != sync_id:
+                            pass  # an error without an id, from before the sync
+                    reply = await self._read_response(command_id)
             except TimeoutError as exc:
                 raise TimeoutError(
                     f"QEMU did not answer {command} within {_REPLY_TIMEOUT:g}s"
                 ) from exc
+            self._in_step = reply.get("id") == command_id
+        if "error" in reply:
+            raise RuntimeError(f"QMP error: {reply['error']}")
+        return reply
 
-    async def _read_response(self, command_id: Optional[str] = None) -> Dict:
-        """Read a single QMP JSON response, skipping async events and the
-        replies to other commands than ``command_id``."""
+    async def _read_response(self, command_id: str) -> Dict:
+        """Read the reply to ``command_id``, or an error that has no id.
+
+        QEMU repeats the id of a command in its reply, except in an error from
+        before it read the id: input that is not JSON, or not an object. Skips
+        events, replies to other commands, and anything else without an id.
+        """
         assert self._reader
         while True:
             line = await self._reader.readline()
@@ -212,10 +240,9 @@ class QMPTransport(Transport):
                 data = json.loads(line)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise RuntimeError(f"Invalid QMP JSON response: {line!r}") from exc
-            # Skip async events ({"event": ...}), return commands/greetings
-            if "event" not in data and data.get("id", command_id) == command_id:
-                if "error" in data:
-                    raise RuntimeError(f"QMP error: {data['error']}")
+            if "event" in data:
+                continue
+            if data.get("id") == command_id or ("error" in data and "id" not in data):
                 return data
 
     # ── Transport interface ───────────────────────────────────────────────
@@ -562,6 +589,11 @@ def _ppm_to_png(ppm_data: bytes) -> bytes:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
+
+
+def _encode(message: Dict[str, Any]) -> bytes:
+    """``message`` as a line of JSON. ``ValueError`` for NaN and infinity, which JSON lacks."""
+    return json.dumps(message, allow_nan=False).encode() + b"\n"
 
 
 def _coerce_coord(value: Any, label: str) -> int:

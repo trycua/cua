@@ -40,7 +40,7 @@ def test_qmp_read_response_raises_runtime_error_on_invalid_json():
     qmp._reader = _FakeReader()
 
     with pytest.raises(RuntimeError, match="Invalid QMP JSON response"):
-        asyncio.run(qmp._read_response())
+        asyncio.run(qmp._read_response("id"))
 
 
 async def test_starting_the_adb_server_is_bounded_and_off_the_event_loop(monkeypatch):

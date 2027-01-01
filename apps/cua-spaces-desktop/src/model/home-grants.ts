@@ -15,6 +15,9 @@
 //     Linux, no sharing on Windows). The kernel drops it when its holder dies.
 //     The lock file stays: deleting it would let two writers hold "the" lock.
 //  3. Read `grants.json`, write `grants.json.tmp` (0600), fsync, rename.
+// A Space's id comes from its name, and a name is free again once its Space is
+// deleted: a new home starts with no entry (`forgetHomeGrants`), whatever an
+// earlier home of that name was allowed.
 // A symlink at any of these paths is refused. The daemon reads without the
 // lock: a rename shows it the old file or the new one, never a part.
 import { spawn } from "node:child_process";
@@ -153,7 +156,7 @@ async function readAll(file: string): Promise<GrantsFile> {
     throw e;
   }
   const parsed = JSON.parse(text) as unknown;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object`);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new SyntaxError(`${file} is not a JSON object`);
   return parsed as GrantsFile;
 }
 
@@ -178,18 +181,18 @@ async function replace(file: string, text: string, dir: FileHandle | null): Prom
   await dir?.sync().catch(() => {});
 }
 
-async function update(cuaHome: string, space: string, g: HomeGrantsArg): Promise<void> {
-  const dir = path.join(cuaHome, "agent-home");
-  const file = path.join(dir, "grants.json");
+const grantsFile = (cuaHome: string) => path.join(cuaHome, "agent-home", "grants.json");
+
+/** Changes the file's entries while holding the lock. */
+async function update(cuaHome: string, edit: (all: GrantsFile) => void): Promise<void> {
+  const file = grantsFile(cuaHome);
+  const dir = path.dirname(file);
   const dirHandle = await openPrivateDir(dir);
   try {
     const held = await lock(`${file}.lock`);
     try {
       const all = await readAll(file);
-      const prev = all[space] ?? {};
-      // Mentions only accumulate: a later request never forgets what an earlier one named.
-      const mentions = [...new Set([...(prev.mentions ?? []), ...(g.mentions ?? [])])].sort();
-      all[space] = { list_all: g.listAll ?? prev.list_all ?? false, machines: g.machines ?? prev.machines ?? [], ...(mentions.length ? { mentions } : {}) };
+      edit(all);
       await replace(file, JSON.stringify(all), dirHandle);
     } finally {
       await held.close();
@@ -201,9 +204,39 @@ async function update(cuaHome: string, space: string, g: HomeGrantsArg): Promise
 
 let last: Promise<void> = Promise.resolve();
 
-/** Sets `space`'s grants in the file, keeping the other homes'. This app's calls apply in the order they were made. */
+/** This app's changes apply in the order they were made. */
+function inOrder(change: () => Promise<void>): Promise<void> {
+  const done = last.then(change);
+  last = done.catch(() => {});
+  return done;
+}
+
+/** Sets `space`'s grants in the file, keeping the other homes'. */
 export function writeHomeGrants(cuaHome: string, space: string, g: HomeGrantsArg): Promise<void> {
-  const write = last.then(() => update(cuaHome, space, g));
-  last = write.catch(() => {});
-  return write;
+  return inOrder(() =>
+    update(cuaHome, (all) => {
+      const prev = all[space] ?? {};
+      // Mentions only accumulate: a later request never forgets what an earlier one named.
+      const mentions = [...new Set([...(prev.mentions ?? []), ...(g.mentions ?? [])])].sort();
+      all[space] = { list_all: g.listAll ?? prev.list_all ?? false, machines: g.machines ?? prev.machines ?? [], ...(mentions.length ? { mentions } : {}) };
+    }),
+  );
+}
+
+/** Drops `space`'s grants, keeping the other homes'. Nothing is written when it has none. */
+export function forgetHomeGrants(cuaHome: string, space: string): Promise<void> {
+  return inOrder(async () => {
+    let all: GrantsFile;
+    try {
+      all = await readAll(grantsFile(cuaHome));
+    } catch (e) {
+      // The daemon reads a damaged file as no grants for anyone: there is nothing to drop.
+      if (e instanceof SyntaxError) return;
+      throw e;
+    }
+    if (!Object.hasOwn(all, space)) return;
+    await update(cuaHome, (now) => {
+      delete now[space];
+    });
+  });
 }

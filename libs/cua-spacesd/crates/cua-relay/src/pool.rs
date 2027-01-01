@@ -84,7 +84,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -183,9 +183,12 @@ const _: () = assert!(BODIES_RELAY_BYTES >= BODIES_ACCOUNT_BYTES);
 /// is opened again when asked for. Longer than any lease.
 const IDLE_MAX: Duration = Duration::from_secs(600);
 const _: () = assert!(IDLE_MAX.as_secs() > TTL_MAX.as_secs());
-/// How long the rest of a refused body is read for, and no more of it than
-/// [`BODY_LIMIT`].
-const REFUSED_BODY_TIME: Duration = Duration::from_secs(30);
+/// How long the rest of a body that is too large is read for, before it is
+/// refused all the same ([`PoolState::read_rest`]).
+const REST_TIME: Duration = Duration::from_secs(20);
+/// Bodies whose rest is being read, of one account and of all.
+const RESTS_ACCOUNT: usize = 2;
+const RESTS_RELAY: usize = 16;
 /// How often idle pools are looked for.
 const IDLE_SWEEP: Duration = Duration::from_secs(60);
 /// Mailbox bytes are handed to the connection in pieces of this size, so
@@ -441,6 +444,8 @@ struct Held {
     charges: Option<[Charge; 2]>,
     /// The limit it did not fit.
     full: Option<Full>,
+    /// What its reader left of it.
+    rest: Body,
 }
 
 impl BodyBytes {
@@ -479,36 +484,20 @@ impl BodyBytes {
 }
 
 /// A request body counted in `bytes`.
-///
-/// One that is refused while its client still sends is read to its end, and
-/// thrown away. An HTTP/1 connection is closed otherwise, and closing one with
-/// bytes unread resets it: the client may lose the answer that says why
-/// (Windows drops what it has received), and sends it all again.
 struct CountedBody {
     body: Body,
     bytes: Arc<BodyBytes>,
-    /// HTTP/2 ends one stream without the connection.
-    http1: bool,
-    /// Some of it has arrived, and not all.
-    partly: bool,
 }
 
 impl Drop for CountedBody {
     fn drop(&mut self) {
-        if !(self.http1 && self.partly) {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let rest = http_body_util::Limited::new(std::mem::take(&mut self.body), BODY_LIMIT);
-        runtime.spawn(tokio::time::timeout(REFUSED_BODY_TIME, async move {
-            use http_body_util::BodyExt as _;
-            let mut rest = std::pin::pin!(rest);
-            while let Some(Ok(_)) = rest.frame().await {}
-        }));
+        self.bytes.held().rest = std::mem::take(&mut self.body);
     }
 }
+
+/// The largest body a route takes, for [`PoolJson`].
+#[derive(Clone, Copy)]
+struct BodyLimit(usize);
 
 impl http_body::Body for CountedBody {
     type Data = Bytes;
@@ -519,7 +508,6 @@ impl http_body::Body for CountedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
-        self.partly = matches!(frame, Some(Ok(_))) && !self.body.is_end_stream();
         if let Some(Ok(data)) = frame.as_ref().map(|f| f.as_ref().map(|f| f.data_ref())) {
             if self.bytes.add(data.map_or(0, Bytes::len)).is_err() {
                 return Poll::Ready(Some(Err(axum::Error::new("no room for the body"))));
@@ -553,22 +541,30 @@ impl<T: serde::de::DeserializeOwned> FromRequest<Relay> for PoolJson<T> {
             budgets: relay.pool.bodies(&account),
             held: Mutex::default(),
         });
+        // HTTP/2 ends one stream without the connection.
         let http1 = request.version() < axum::http::Version::HTTP_2;
+        let limit = request.extensions().get::<BodyLimit>().copied();
         let counted = request.map(|body| {
             Body::new(CountedBody {
                 body,
                 bytes: bytes.clone(),
-                http1,
-                partly: false,
             })
         });
-        match Json::<T>::from_request(counted, relay).await {
-            Ok(Json(body)) => Ok(Self(body, bytes)),
-            Err(rejection) => Err(match bytes.held().full {
-                Some(full) => full.into_response(),
-                None => rejection.into_response(),
-            }),
+        let rejection = match Json::<T>::from_request(counted, relay).await {
+            Ok(Json(body)) => return Ok(Self(body, bytes)),
+            Err(rejection) => rejection.into_response(),
+        };
+        // Nothing of it is in memory any more: this gives its bytes back.
+        let Held { full, rest, .. } = std::mem::take(&mut *bytes.held());
+        if let Some(full) = full {
+            return Err(full.into_response());
         }
+        if let (true, StatusCode::PAYLOAD_TOO_LARGE, Some(limit)) =
+            (http1, rejection.status(), limit)
+        {
+            relay.pool.read_rest(&account, rest, limit).await;
+        }
+        Err(rejection)
     }
 }
 
@@ -1325,6 +1321,8 @@ struct Open {
     pool: Arc<tokio::sync::OnceCell<AccountRef>>,
     /// The request bodies being read for it.
     bodies: Arc<Budget>,
+    /// See [`RESTS_ACCOUNT`].
+    rests: Arc<tokio::sync::Semaphore>,
     used: Instant,
 }
 
@@ -1364,6 +1362,8 @@ pub struct PoolState {
     read_bytes: Arc<Budget>,
     /// Every account's request bodies.
     body_bytes: Arc<Budget>,
+    /// See [`RESTS_RELAY`].
+    rests: tokio::sync::Semaphore,
 }
 
 impl PoolState {
@@ -1389,6 +1389,7 @@ impl PoolState {
             answer_bytes: Budget::new(MAILBOX_RELAY_BYTES),
             read_bytes: Budget::new(READS_RELAY_BYTES),
             body_bytes: Budget::new(BODIES_RELAY_BYTES),
+            rests: tokio::sync::Semaphore::new(RESTS_RELAY),
         })
     }
 
@@ -1409,6 +1410,7 @@ impl PoolState {
         let open = accounts.entry(id.to_string()).or_insert_with(|| Open {
             pool: Arc::default(),
             bodies: Budget::new(BODIES_ACCOUNT_BYTES),
+            rests: Arc::new(tokio::sync::Semaphore::new(RESTS_ACCOUNT)),
             used: Instant::now(),
         });
         open.used = Instant::now();
@@ -1420,6 +1422,26 @@ impl PoolState {
             account: self.open_pool(id, |open| open.bodies.clone()),
             relay: self.body_bytes.clone(),
         }
+    }
+
+    /// Reads the rest of a body that is too large, and throws it away, so that
+    /// its client gets the answer (413) and does not send it all again: an
+    /// HTTP/1 connection closes after a refusal, and closing one with bytes
+    /// unread resets it, which can lose the answer.
+    ///
+    /// Only for so long ([`REST_TIME`]), only as much again as the route takes,
+    /// and only a few at a time: past any of these the connection just closes.
+    /// The request is open meanwhile, and a client that leaves ends it.
+    async fn read_rest(&self, id: &str, rest: Body, limit: BodyLimit) {
+        use http_body_util::BodyExt as _;
+        let of_account = self.open_pool(id, |open| open.rests.clone());
+        let (Ok(_account), Ok(_relay)) = (of_account.try_acquire(), self.rests.try_acquire())
+        else {
+            return;
+        };
+        let mut rest = http_body_util::Limited::new(rest, limit.0);
+        let read = async { while let Some(Ok(_)) = rest.frame().await {} };
+        let _ = tokio::time::timeout(REST_TIME, read).await;
     }
 
     /// Takes the pools nobody uses out of memory. Only those with files: one
@@ -1574,7 +1596,7 @@ async fn metered(relay: &Relay, status: StatusCode, parts: JsonParts) -> Respons
 }
 
 pub(crate) fn routes() -> Router<Relay> {
-    let limit = DefaultBodyLimit::max;
+    let limit = |bytes| (DefaultBodyLimit::max(bytes), Extension(BodyLimit(bytes)));
     Router::new()
         .route("/v1/pool", get(status))
         .route("/v1/pool/lease", post(lease).layer(limit(SMALL_BODY_LIMIT)))

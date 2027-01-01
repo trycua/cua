@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { spacesMethods } from "../src/bridge/spaces";
-import { homeGrantsOf, writeHomeGrants } from "../src/model/home-grants";
+import { forgetHomeGrants, homeGrantsOf, writeHomeGrants } from "../src/model/home-grants";
 
 const dir = mkdtempSync(path.join(tmpdir(), "cua-home-grants-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -60,6 +60,86 @@ describe("a home's grants file", () => {
     expect(spacesIn(path.join(home, ".cua"))).toEqual([]);
     await write({ HOME: home }, "local:production");
     expect(spacesIn(path.join(home, ".cua"))).toEqual(["local:production"]);
+  });
+});
+
+describe("a new home with a deleted home's name", () => {
+  const HOME = { "cua.home": "1", "cua.home.agent": "helper" };
+  const fresh = () => {
+    const cua = mkdtempSync(path.join(dir, "reused-"));
+    return { cua, file: path.join(cua, "agent-home", "grants.json") };
+  };
+  /** `spaces.create` whose Space gets the id `id`; `during` runs while it is made. */
+  const create = (cua: string, id: string, labels: Record<string, string>, during: () => Promise<unknown> = async () => {}) => {
+    const methods = spacesMethods({
+      model: {
+        native: {
+          appCreatesIsPending: () => true,
+          AppSpaceKind: { Container: "container" },
+          AppSpaceOs: { Linux: "linux", Unknown: "unknown" },
+          AppRuntime: { Auto: class {} },
+        },
+        spaces: [],
+        runCreate: async () => {
+          await during();
+          return id;
+        },
+      },
+      events: { emit: () => {} },
+      env: { CUA_HOME: cua },
+    } as unknown as Parameters<typeof spacesMethods>[0]);
+    const config = { image: "linux", kind: "container", name: id.slice("local:".length), labels };
+    return methods["spaces.create"]!({ pendingId: "pending:1", os: "linux", config }, {} as never) as Promise<{ id: string }>;
+  };
+
+  it("starts without what the person approved for the deleted one", async () => {
+    const { cua, file } = fresh();
+    await writeHomeGrants(cua, "local:brave-otter", { listAll: true, machines: ["m-mini"], mentions: ["payroll"] });
+    await writeHomeGrants(cua, "local:calm-fox", { machines: ["m-air"] });
+    const others = { "local:calm-fox": { list_all: false, machines: ["m-air"] } };
+
+    expect((await create(cua, "local:brave-otter", HOME)).id).toBe("local:brave-otter");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(others);
+
+    // What is approved for the new one counts, and only that.
+    await writeHomeGrants(cua, "local:brave-otter", { mentions: ["ci"] });
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ ...others, "local:brave-otter": { list_all: false, machines: [], mentions: ["ci"] } });
+  });
+
+  it("drops an approval that came for the old one while the new one was made", async () => {
+    const { cua, file } = fresh();
+    await create(cua, "local:brave-otter", HOME, () => writeHomeGrants(cua, "local:brave-otter", { listAll: true }));
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({});
+  });
+
+  it("writes nothing when there is nothing to drop, or the Space is no home", async () => {
+    const { cua, file } = fresh();
+    await create(cua, "local:brave-otter", HOME);
+    expect(existsSync(path.dirname(file))).toBe(false);
+    await writeHomeGrants(cua, "local:brave-otter", { listAll: true });
+    const before = readFileSync(file, "utf8");
+    await create(cua, "local:calm-fox", HOME);
+    await create(cua, "local:brave-otter", { team: "web" });
+    expect(readFileSync(file, "utf8")).toBe(before);
+  });
+
+  it("leaves a damaged file, which grants nobody anything, as it is", async () => {
+    for (const raw of ["{bad", "[]"]) {
+      const { cua, file } = fresh();
+      mkdirSync(path.dirname(file));
+      writeFileSync(file, raw);
+      await forgetHomeGrants(cua, "local:brave-otter");
+      expect(readFileSync(file, "utf8")).toBe(raw);
+    }
+  });
+
+  it("fails the create when the old grants can't be dropped, so no agent starts with them", async () => {
+    const { cua, file } = fresh();
+    mkdirSync(path.join(file), { recursive: true });
+    await expect(create(cua, "local:brave-otter", HOME)).rejects.toMatchObject({
+      code: "failed",
+      message: expect.stringMatching(/was made, but .* could not be cleared: .*not a regular file/),
+    });
   });
 });
 

@@ -12,12 +12,13 @@
  * page (the app core wasm loads everywhere the app runs).
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { isUnsupported } from "./adapter";
 import type { CoreClient } from "./core";
 import type { CiAction, CiConnectAnswer, CiGoal, CiLogLine, CiOverview, CiState, CiView } from "./contracts/ci-runners";
 import { useBridge, useSession } from "./hooks";
+import { Reads } from "./reads";
 
 /** The page's first state (the core's). */
 export function ciInitial(core: CoreClient): CiState | null {
@@ -88,48 +89,53 @@ export function useCiRunners(): CiRunnersHook {
   }, [core, core.status, state]);
   const current = useRef(state);
   current.current = state;
-  // Stale answers (a poll that finishes after a newer one) never replace newer data.
-  const seq = useRef(0);
+  const source = useRef(data);
+  source.current = data;
   // An answer that lands after the page is gone changes nothing.
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
-      seq.current += 1;
     };
   }, []);
 
-  const load = useCallback(
-    async (live: boolean) => {
+  // `local` is the records on this computer, `live` also asks the service. One live read at a time: it can take
+  // longer than the time between polls, and its answer still counts unless something changed since it was asked.
+  const reads = useMemo(() => {
+    let answered = false;
+    const reads: Reads<"local" | "live"> = new Reads(async (name) => {
       if (!data) return;
-      const mine = ++seq.current;
+      const live = name === "live";
+      const stale = () => !alive.current || source.current !== data || (live ? reads.overtaken("live") : answered);
       try {
         const o = await data.call("ci.overview", { live });
-        if (mine === seq.current) {
-          setOverview(o);
-          setError(null);
-        }
+        if (stale()) return;
+        if (live) answered = true;
+        setOverview(o);
+        setError(null);
       } catch (e) {
         if (!alive.current) return;
         if (isUnsupported(e)) setUnsupported(true);
-        else if (mine === seq.current) setError(message(e));
+        else if (!stale()) setError(message(e));
       }
-    },
-    [data],
-  );
+    });
+    return reads;
+  }, [data]);
+  /** Reads again after a change: never an answer from before it. */
+  const reload = useCallback(() => void reads.fresh("live"), [reads]);
 
   // First the local records at once, then the same with the service's repositories.
   useEffect(() => {
-    void load(false).then(() => load(true));
-  }, [load]);
+    void reads.join("local").then(() => reads.join("live"));
+  }, [reads]);
 
   const busy = overview?.jobs.some((j) => j.state === "queued" || j.state === "running") ?? false;
   useEffect(() => {
     if (!data || unsupported) return;
-    const id = setInterval(() => void load(true), busy ? ciTiming.busyPollMs : ciTiming.pollMs);
+    const id = setInterval(() => void reads.join("live"), busy ? ciTiming.busyPollMs : ciTiming.pollMs);
     return () => clearInterval(id);
-  }, [data, unsupported, busy, load]);
+  }, [data, unsupported, busy, reads]);
 
   const reduce = useCallback(
     (action: CiAction): CiState | null => {
@@ -160,9 +166,9 @@ export function useCiRunners(): CiRunnersHook {
       reduce({ type: "connectAnswer", answer });
       if (answer.state === "waiting" && answer.url && (first || answer.url !== before)) open(answer.url);
       if (answer.state === "sign_in") void session.signIn().catch(() => {});
-      if (answer.state === "connected") void load(true);
+      if (answer.state === "connected") reload();
     },
-    [data, reduce, open, session, load],
+    [data, reduce, open, session, reload],
   );
 
   // While the person is on GitHub, the page carries on by itself.
@@ -193,7 +199,7 @@ export function useCiRunners(): CiRunnersHook {
               if (!alive.current) return;
               const ok = a.state === "connected";
               reduce({ type: "tokenDone", ok, message: ok ? null : (a.message ?? null) });
-              if (ok) void load(true);
+              if (ok) reload();
             },
             (e: unknown) => {
               if (alive.current) reduce({ type: "tokenDone", ok: false, message: message(e) });
@@ -205,7 +211,7 @@ export function useCiRunners(): CiRunnersHook {
           break;
       }
     },
-    [reduce, connectStep, data, load],
+    [reduce, connectStep, data, reload],
   );
 
   const setRepository = useCallback(
@@ -216,15 +222,15 @@ export function useCiRunners(): CiRunnersHook {
         o?.repositories.all ? { ...o, repositories: { ...o.repositories, all: o.repositories.all.map((r) => (r.name === name ? { ...r, allowed } : r)) } } : o,
       );
       data.call("ci.repositories", allowed ? { allow: [name] } : { remove: [name] }).then(
-        () => void load(true),
+        () => reload(),
         (e: unknown) => {
           if (!alive.current) return;
           setNotice(message(e));
-          void load(true);
+          reload();
         },
       );
     },
-    [data, load],
+    [data, reload],
   );
 
   const setGoal = useCallback(
@@ -235,16 +241,16 @@ export function useCiRunners(): CiRunnersHook {
         (r) => {
           if (!alive.current) return;
           setNotice(r.applied ? null : "Saved. It applies when the running jobs end and the service restarts.");
-          void load(true);
+          reload();
         },
         (e: unknown) => {
           if (!alive.current) return;
           setNotice(message(e));
-          void load(true);
+          reload();
         },
       );
     },
-    [data, load],
+    [data, reload],
   );
 
   const showLog = useCallback(

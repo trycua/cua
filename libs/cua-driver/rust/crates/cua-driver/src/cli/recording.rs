@@ -7,6 +7,7 @@
 use super::args::{RecordingCommand, RenderArgs};
 use super::{exit, tools};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 pub(super) fn run(socket_path: &str, command: RecordingCommand) {
     if !matches!(command, RecordingCommand::Render(_)) {
@@ -49,7 +50,15 @@ pub(super) fn run(socket_path: &str, command: RecordingCommand) {
 /// Call one recording tool; a failure exits the process.
 fn call(socket_path: &str, verb: &str, tool: &str, args: Value) -> Option<Value> {
     match crate::serve::send_request(socket_path, &tools::tool_request(tool, args)) {
-        Ok(response) if response.ok => return response.result,
+        // A tool that failed or was refused still answers, with an error result.
+        Ok(response) if response.ok => match response.result {
+            Some(result) if result["isError"] == true => {
+                let content = result["content"].as_array().into_iter().flatten();
+                let message = content.filter_map(|item| item["text"].as_str()).next();
+                eprintln!("{}", message.unwrap_or("the daemon reported an error"));
+            }
+            result => return result,
+        },
         Ok(response) => {
             if let Some(error) = response.error {
                 eprintln!("{error}");
@@ -66,12 +75,35 @@ fn structured(result: &Value) -> Option<&Value> {
         .or_else(|| result.get("structured_content"))
 }
 
+/// `dir` as the daemon must be told it. The daemon runs in another working
+/// directory, so a relative path would name a different place there.
+fn absolute_output_dir(dir: &str, home: Option<&Path>) -> Result<String, String> {
+    let in_home = match dir.strip_prefix('~') {
+        Some("") => Some(""),
+        Some(rest) => rest.strip_prefix(std::path::is_separator),
+        None => None,
+    };
+    let path = match in_home {
+        Some(rest) => home
+            .ok_or("the home directory is unknown; pass an absolute path")?
+            .join(rest.trim_start_matches(std::path::is_separator)),
+        None => PathBuf::from(dir),
+    };
+    std::path::absolute(path)
+        .map_err(|error| error.to_string())?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "its full path is not valid Unicode".to_owned())
+}
+
 fn start(socket_path: &str, output_dir: &str, video: bool) {
-    let output_dir = if output_dir.starts_with('~') {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        output_dir.replacen('~', &home, 1)
-    } else {
-        output_dir.to_owned()
+    let home = crate::bundle::app_paths().user_home;
+    let output_dir = match absolute_output_dir(output_dir, home.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Cannot record to {output_dir}: {error}");
+            exit(1);
+        }
     };
     if let Err(error) = std::fs::create_dir_all(&output_dir) {
         eprintln!("Failed to create output directory {output_dir}: {error}");
@@ -173,6 +205,27 @@ fn render(args: RenderArgs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_output_directory_is_absolute_before_it_reaches_the_daemon() {
+        let cwd = std::env::current_dir().unwrap();
+        let home = cwd.join("home");
+        for (named, expected) in [
+            ("demo", cwd.join("demo")),
+            ("./runs/demo", cwd.join("runs").join("demo")),
+            ("~", home.clone()),
+            ("~/demo", home.join("demo")),
+            ("~//demo", home.join("demo")),
+            // Only the shell knows other users' homes.
+            ("~other/demo", cwd.join("~other").join("demo")),
+            (cwd.to_str().unwrap(), cwd.clone()),
+        ] {
+            let resolved = absolute_output_dir(named, Some(&home)).unwrap();
+            assert_eq!(Path::new(&resolved), expected, "{named}");
+        }
+        assert!(absolute_output_dir("~/demo", None).is_err());
+        assert!(absolute_output_dir("", Some(&home)).is_err());
+    }
 
     #[test]
     fn start_reports_video_that_did_not_start() {

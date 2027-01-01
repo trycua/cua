@@ -135,6 +135,10 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// agent 3 seconds to stop and exits by itself about a second later.
 const RUNNER_EXIT_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a runner may take to read a message. It looks every 200 ms,
+/// during a turn too.
+const MESSAGE_TAKEN_WAIT: Duration = Duration::from_secs(5);
+
 /// The most of an install's line that is kept; a longer one is no progress
 /// report.
 const LINE_MAX: usize = 64 * 1024;
@@ -1844,8 +1848,26 @@ impl Agents {
         model: Option<&str>,
     ) -> Result<RunInfo> {
         let before = self.status(run_id).await?;
-        self.send_after(run_id, text, files, &before, model).await?;
-        self.status(run_id).await
+        let message = self.deliver(run_id, text, files, &before, model).await?;
+        let sent = self.status(run_id).await?;
+        // A runner that installs or starts reads its inbox before it says it
+        // is idle.
+        if matches!(sent.phase.as_str(), "waiting" | "working") {
+            self.taken(&message).await;
+        }
+        Ok(sent)
+    }
+
+    /// Waits until the runner has read `message`. Until then the run's state
+    /// is that of the turn before, and [`Agents::wait`] would return its
+    /// result as the answer.
+    async fn taken(&self, message: &str) {
+        let deadline = tokio::time::Instant::now() + MESSAGE_TAKEN_WAIT;
+        while !matches!(self.read(message, 0, 1).await, Ok(None))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// [`Self::send_with_model`] for a caller that read the run's status
@@ -1860,6 +1882,19 @@ impl Agents {
         before: &RunInfo,
         model: Option<&str>,
     ) -> Result<()> {
+        self.deliver(run_id, text, files, before, model).await?;
+        Ok(())
+    }
+
+    /// [`Self::send_after`], with the path of the message in the inbox.
+    async fn deliver(
+        &self,
+        run_id: &str,
+        text: &str,
+        files: Vec<Attachment>,
+        before: &RunInfo,
+        model: Option<&str>,
+    ) -> Result<String> {
         if matches!(before.status, RunStatus::Unknown) {
             return Err(Error::Guest(before.reason.clone()));
         }
@@ -1897,7 +1932,7 @@ impl Agents {
                 return Err(e);
             }
         }
-        Ok(())
+        Ok(message)
     }
 
     /// Interrupts the turn in flight (ACP `session/cancel`); the session

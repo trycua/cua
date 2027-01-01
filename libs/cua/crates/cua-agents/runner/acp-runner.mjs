@@ -971,10 +971,14 @@ function endAgentSessions() {
   return Promise.allSettled(ends);
 }
 
+// Between turns. A prompt that waits starts the next turn at once: a client
+// that waits for the run to be idle would take the turn before for its answer.
+const restingStatus = () => (queue.some((q) => q.op === "prompt") ? "starting" : "idle");
+
 function endTurn(stopReason, usage = null) {
   if (exiting || state.status !== "running") return;
   flush();
-  save({ status: "idle", stopReason, queued: queue.length });
+  save({ status: restingStatus(), stopReason, queued: queue.length });
   emit("turn_ended", { stopReason, usage });
 }
 
@@ -1162,8 +1166,10 @@ function drainInbox() {
         emit("prompt_queued", { msgId: msg.msgId, text: msg.text, files: msg.files ?? [], ...(msg.model ? { model: msg.model } : {}) });
       } else msg = null;
     }
-    fs.renameSync(f, path.join(inbox, "done", n));
     if (msg) queue.push(msg);
+    // Before the file goes: `Agents::send` takes that as the run having it.
+    if (msg?.op === "prompt" && state.status === "idle") save({ status: "starting", queued: queue.length });
+    fs.renameSync(f, path.join(inbox, "done", n));
   }
 }
 
@@ -1334,7 +1340,8 @@ async function drive(a) {
       const first = queue.find((q) => q.first);
       if (first) first.text = withResumeContext(first.text, cfg.resume.context);
     }
-    save({ sessionId, status: "idle", ...(durable ? { degraded: state.degraded || degraded } : {}) });
+    drainInbox();
+    save({ sessionId, status: restingStatus(), ...(durable ? { degraded: state.degraded || degraded } : {}) });
     emit("session", { sessionId, resumed, modes });
 
     // What the journal says happened before this agent process (re-read: an

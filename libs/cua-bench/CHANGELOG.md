@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.83](https://github.com/trycua/cua/compare/bench-v0.4.82...bench-v0.4.83) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** size sandboxes from a task's cpu and memory ([#11814](https://github.com/trycua/cua/issues/11814)) ([9499359](https://github.com/trycua/cua/commit/9499359af22420ff51ddec0ac8f0f7dfca53e14f))
+
 ## [0.4.82](https://github.com/trycua/cua/compare/bench-v0.4.81...bench-v0.4.82) (2027-01-01)
 
 

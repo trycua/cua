@@ -150,27 +150,8 @@ impl WaylandCompositor for Adapter {
         )?)
     }
 
-    fn aim(&self, id: u64, local: Option<(i32, i32)>) -> Outcome<AimedPoint> {
-        let (x, y) = match local {
-            Some(point) => point,
-            None => match window_for_id(id).ok().as_ref().and_then(bounds) {
-                Some((_, _, width, height)) => ((width / 2) as i32, (height / 2) as i32),
-                None => {
-                    return Outcome::Refused(anyhow!(
-                        "foreground_unavailable: niri reports no on-screen place for window {id}; pass a point inside a floating window"
-                    ))
-                }
-            },
-        };
-        aim(id, x, y).into()
-    }
-
-    fn aim_with_frame(
-        &self,
-        id: u64,
-        (x, y): (i32, i32),
-    ) -> Outcome<(AimedPoint, Option<(i32, i32)>)> {
-        aim_with_frame_point(id, x, y).into()
+    fn aim(&self, id: u64, local: Option<(i32, i32)>) -> Outcome<(AimedPoint, Option<(i32, i32)>)> {
+        aim(id, local).into()
     }
 
     /// The pointer gate focuses the window once the action is admitted.

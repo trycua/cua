@@ -31,7 +31,7 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
         owner.aim(window_id, Some((x, y)))
     });
     match aimed {
-        Outcome::Done(point) => Ok(point),
+        Outcome::Done((point, _)) => Ok(point),
         Outcome::Refused(error) => Err(error),
         Outcome::NotApplicable => Ok(window_geometry(window_id)
             .map_or((x, y), |(window_x, window_y, _, _)| {
@@ -50,7 +50,7 @@ pub(crate) fn window_local_to_output_with_frame(
 ) -> anyhow::Result<(AimedPoint, Option<(i32, i32)>)> {
     let in_frame = |(x, y): (i32, i32), (ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy));
     if let Some((backend, owner)) = owner_route() {
-        match owner.aim_with_frame(window_id, (x, y)) {
+        match owner.aim(window_id, Some((x, y))) {
             Outcome::Done(points) => return Ok(points),
             Outcome::Refused(error) => return Err(error),
             Outcome::NotApplicable => {}

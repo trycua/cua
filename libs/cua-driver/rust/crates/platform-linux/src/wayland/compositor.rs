@@ -255,17 +255,11 @@ pub(super) trait WaylandCompositor: Sync {
         Ok(wayland_client::Connection::connect_to_env()?)
     }
 
-    /// Layout point of window-local `(x, y)`; `None` aims at the centre.
-    fn aim(&self, _id: u64, _local: Option<(i32, i32)>) -> Outcome<AimedPoint> {
-        Outcome::NotApplicable
-    }
-
-    /// Layout point and, when available, the desktop-frame point from the
-    /// same compositor snapshot.
-    fn aim_with_frame(
+    /// Layout and desktop-frame points from one snapshot. `None` aims at the centre.
+    fn aim(
         &self,
         _id: u64,
-        _local: (i32, i32),
+        _local: Option<(i32, i32)>,
     ) -> Outcome<(AimedPoint, Option<(i32, i32)>)> {
         Outcome::NotApplicable
     }

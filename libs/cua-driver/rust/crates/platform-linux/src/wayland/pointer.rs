@@ -735,7 +735,7 @@ fn scroll_vptr(
     // than whatever is under the pointer.
     let point = match (point, window_id, owner()) {
         (None, Some(id), Some(owner)) => match owner.aim(id, None) {
-            Outcome::Done(centre) => Some(centre),
+            Outcome::Done((centre, _)) => Some(centre),
             Outcome::Refused(error) => return Err(error),
             Outcome::NotApplicable => None,
         },

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure comparison of absolute local drive paths.
+//! Pure conversion and comparison of absolute Windows paths.
 
 /// Convert a Windows path to its plain Win32 form.
 ///
@@ -37,6 +37,21 @@ pub(crate) fn plain_windows_path(path: &str) -> Option<String> {
         && bytes[1] == b':'
         && (bytes.len() == 2 || bytes[2] == b'\\');
     is_drive.then(|| rest.to_owned())
+}
+
+/// The form of a canonical path that File Explorer and other shell programs
+/// accept.
+///
+/// `std::fs::canonicalize` returns `\\?\` paths, which the shell rejects, for
+/// example in the `CF_HDROP` list of a pasted file. Win32 also rewrites plain
+/// paths (it drops a trailing dot or space), so the plain form is returned only
+/// if `is_same_file` confirms it still names the canonical file.
+pub(crate) fn shell_path(
+    canonical: &str,
+    is_same_file: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    let plain = plain_windows_path(canonical)?;
+    is_same_file(&plain).then_some(plain)
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -132,6 +147,28 @@ mod tests {
         ] {
             assert_eq!(plain_windows_path(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn shell_path_drops_the_verbatim_prefix_of_a_canonical_path() {
+        for (canonical, plain) in [
+            (r"\\?\C:\Users\me\report.pdf", r"C:\Users\me\report.pdf"),
+            (
+                r"\\?\UNC\server\share\report.pdf",
+                r"\\server\share\report.pdf",
+            ),
+        ] {
+            let shell = shell_path(canonical, |path| path == plain);
+            assert_eq!(shell.as_deref(), Some(plain), "{canonical}");
+        }
+    }
+
+    #[test]
+    fn shell_path_refuses_a_file_without_an_equivalent_plain_path() {
+        // Win32 opens `C:\x\report` for the plain `C:\x\report.`.
+        assert_eq!(shell_path(r"\\?\C:\x\report.", |_| false), None);
+        let volume = r"\\?\Volume{0b1f7c33-5a3c-4c1e-9d7a-3f1d2a6b8c11}\report.pdf";
+        assert_eq!(shell_path(volume, |_| true), None);
     }
 
     #[test]

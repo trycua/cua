@@ -6,6 +6,8 @@ use std::{path::Path, sync::Mutex};
 use clipboard_rs::{common::RustImage, Clipboard, ClipboardContext, ContentFormat};
 use cua_driver_core::clipboard::ClipboardBackend;
 
+use crate::drive_path::shell_path;
+
 pub struct WindowsClipboard {
     context: Result<Mutex<ClipboardContext>, String>,
 }
@@ -40,6 +42,17 @@ fn absolute_existing_file(path: &str) -> Result<String, String> {
     Ok(canonical.to_string_lossy().into_owned())
 }
 
+/// The path to put in the clipboard's file list, which other programs read.
+fn pasteable_file(path: &str) -> Result<String, String> {
+    let canonical = absolute_existing_file(path)?;
+    shell_path(&canonical, |plain| {
+        Path::new(plain)
+            .canonicalize()
+            .is_ok_and(|resolved| resolved.as_os_str() == canonical.as_str())
+    })
+    .ok_or_else(|| "clipboard file has no path that other programs can open".into())
+}
+
 impl ClipboardBackend for WindowsClipboard {
     fn available_formats(&self) -> Result<Vec<String>, String> {
         self.context()?
@@ -67,7 +80,7 @@ impl ClipboardBackend for WindowsClipboard {
     }
 
     fn write_file_url(&self, absolute_path: &str) -> Result<(), String> {
-        let path = absolute_existing_file(absolute_path)?;
+        let path = pasteable_file(absolute_path)?;
         self.context()?
             .set_files(vec![path])
             .map_err(|e| e.to_string())
@@ -94,7 +107,33 @@ mod tests {
     }
 
     #[test]
-    fn native_clipboard_round_trips_text_when_opted_in() {
+    fn pasteable_file_is_a_plain_path_to_the_same_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("report.txt");
+        std::fs::write(&file, "report").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        for input in [&file, &canonical] {
+            let path = pasteable_file(input.to_str().unwrap()).unwrap();
+            assert!(!path.starts_with(r"\\?"), "{path}");
+            assert_eq!(Path::new(&path).canonicalize().unwrap(), canonical);
+        }
+    }
+
+    #[test]
+    fn pasteable_file_refuses_a_name_that_plain_paths_cannot_express() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("report"), "another file").unwrap();
+        let dotted = root.join("report.");
+        std::fs::write(&dotted, "report").unwrap();
+        let result = pasteable_file(dotted.to_str().unwrap());
+        // Plain paths cannot delete it either, so remove it before asserting.
+        std::fs::remove_file(&dotted).unwrap();
+        assert!(result.unwrap_err().contains("no path"));
+    }
+
+    #[test]
+    fn native_clipboard_round_trips_text_and_file_when_opted_in() {
         // Overwrites the system clipboard, so it runs only where a job opts
         // in explicitly. `CI` alone is not enough: developers export it too.
         if std::env::var_os("CUA_TEST_ALLOW_CLIPBOARD").as_deref()
@@ -109,6 +148,18 @@ mod tests {
         assert_eq!(
             backend.read_text().unwrap().as_deref(),
             Some("cua-driver clipboard test")
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("report.txt");
+        std::fs::write(&file, "report").unwrap();
+        backend.write_file_url(file.to_str().unwrap()).unwrap();
+        let files = backend.context().unwrap().get_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(!files[0].starts_with(r"\\?"), "{}", files[0]);
+        assert_eq!(
+            Path::new(&files[0]).canonicalize().unwrap(),
+            file.canonicalize().unwrap()
         );
     }
 }

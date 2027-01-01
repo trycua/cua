@@ -6,7 +6,7 @@
 //! Lock order for publication and snapshot construction is floor, client,
 //! then session. No lock crosses a prompt, an OS call or a disk read.
 
-use super::{Life, Phase, Refusal, Session};
+use super::{Life, Phase, Refusal, Session, SessionState};
 use crate::{
     browser::ProcessFingerprint,
     os::{Os, Pid},
@@ -37,12 +37,95 @@ impl GrantSet {
     }
 }
 
+/// At most one task per session, even with several prompt grants. The
+/// timer only holds a weak reference. Admission checks the clocks as well.
+pub(super) struct Alarm {
+    wake: Instant,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for Alarm {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Life {
+    fn session_deadline(&self, state: &SessionState) -> Option<Instant> {
+        self.expires
+            .into_iter()
+            .chain(self.idle.and_then(|ttl| state.last.checked_add(ttl)))
+            .min()
+    }
+
+    pub(super) fn authorization_expired(&self, state: &SessionState) -> bool {
+        state.expired
+            || self
+                .session_deadline(state)
+                .is_some_and(|end| end <= Instant::now())
+            || state
+                .access
+                .as_ref()
+                .is_some_and(|a| a.effective.is_expired())
+    }
+
+    pub(super) fn arm(self: &Arc<Self>, state: &mut SessionState) {
+        if state.phase != Phase::Open || state.expired {
+            return;
+        }
+        let manifest = state
+            .access
+            .as_ref()
+            .and_then(|a| a.effective.manifest_remaining())
+            .and_then(|remaining| Instant::now().checked_add(remaining));
+        let Some(wake) = self
+            .session_deadline(state)
+            .into_iter()
+            .chain(manifest)
+            .chain(state.grants.approvals.values().copied())
+            .min()
+        else {
+            state.alarm = None;
+            return;
+        };
+        if state.alarm.as_ref().is_some_and(|a| a.wake <= wake) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let owner = Arc::downgrade(self);
+        let task = runtime.spawn(async move {
+            tokio::time::sleep_until(wake.into()).await;
+            let Some(life) = owner.upgrade() else { return };
+            let mut state = life.state.lock().unwrap();
+            if state.alarm.as_ref().is_none_or(|a| a.wake != wake) {
+                return;
+            }
+            state.alarm = None;
+            if life.authorization_expired(&state) {
+                state.expire();
+            } else {
+                state
+                    .grants
+                    .approvals
+                    .retain(|_, end| *end > Instant::now());
+                life.arm(&mut state);
+            }
+        });
+        state.alarm = Some(Alarm {
+            wake,
+            task: task.abort_handle(),
+        });
+    }
+}
+
 #[derive(Default)]
 struct State {
     rules: Restrictions,
     subscribers: Vec<Weak<Life>>,
     expiry: Option<Expiry>,
-    timer: Option<tokio::task::AbortHandle>,
+    timer: Option<Alarm>,
 }
 
 struct Expiry {
@@ -62,9 +145,7 @@ impl Expiry {
 
 impl State {
     fn publish(&mut self, rules: Restrictions, expiry: Option<Expiry>) {
-        if let Some(timer) = self.timer.take() {
-            timer.abort();
-        }
+        self.timer = None;
         self.rules = rules;
         self.expiry = expiry;
         self.subscribers.retain(|weak| {
@@ -98,28 +179,17 @@ pub(crate) struct LivePolicy {
     pub(crate) provider: Option<Arc<dyn ProtectedConsentProvider>>,
 }
 
-impl Drop for LivePolicy {
-    fn drop(&mut self) {
-        if let Ok(state) = self.state.get_mut() {
-            if let Some(timer) = state.timer.take() {
-                timer.abort();
-            }
-        }
-    }
-}
-
 impl LivePolicy {
     pub(crate) fn new(
         rules: Restrictions,
         provider: Option<Arc<dyn ProtectedConsentProvider>>,
-    ) -> Self {
-        Self {
-            state: Mutex::new(State {
-                rules,
-                ..State::default()
-            }),
+    ) -> Arc<Self> {
+        let client = Arc::new(Self {
             provider,
-        }
+            ..Self::default()
+        });
+        client.install(rules);
+        client
     }
 
     pub(crate) fn subscribe(&self, life: &Arc<Life>) {
@@ -139,20 +209,26 @@ impl LivePolicy {
     }
 
     pub(crate) fn replace(self: &Arc<Self>, policy: Policy) {
+        self.install(policy.into());
+    }
+
+    fn install(self: &Arc<Self>, rules: Restrictions) {
         let now = Instant::now();
-        let expiry = (policy.ttl.is_some() || policy.idle_timeout.is_some()).then(|| Expiry {
-            deadline: policy.ttl.map(|ttl| now.checked_add(ttl).unwrap_or(now)),
-            idle: policy.idle_timeout,
+        let (ttl, idle) = (rules.ttl(), rules.idle_timeout());
+        let expiry = (ttl.is_some() || idle.is_some()).then(|| Expiry {
+            deadline: ttl.map(|ttl| now.checked_add(ttl).unwrap_or(now)),
+            idle,
             last: now,
         });
         let when = expiry.as_ref().and_then(Expiry::next);
         let mut state = self.state.lock().unwrap();
-        state.publish(policy.into(), expiry);
+        state.publish(rules, expiry);
         // Admission also checks the clock, including outside a Tokio runtime.
         if let (Some(when), Ok(runtime)) = (when, tokio::runtime::Handle::try_current()) {
             let owner = Arc::downgrade(self);
-            state.timer = Some(
-                runtime
+            state.timer = Some(Alarm {
+                wake: when,
+                task: runtime
                     .spawn(async move {
                         let mut wake = when;
                         loop {
@@ -167,7 +243,7 @@ impl LivePolicy {
                         }
                     })
                     .abort_handle(),
-            );
+            });
         }
     }
 
@@ -210,7 +286,7 @@ impl<O: Os> Session<O> {
         let client = self.client.state.lock().unwrap();
         let mut state = self.life.state.lock().unwrap();
         let generation = state.generation;
-        state
+        let access = state
             .access
             .get_or_insert_with(|| {
                 let base = self.driver.managed_floor.intersect(&user.rules);
@@ -226,7 +302,9 @@ impl<O: Os> Session<O> {
                     exclusions,
                 })
             })
-            .clone()
+            .clone();
+        self.life.arm(&mut state);
+        access
     }
 
     pub(crate) async fn refresh_access(&self) -> Arc<Access> {

@@ -21,6 +21,7 @@ struct Host {
     entered: Notify,
     answer: Notify,
     once: bool,
+    ttl_ms: Option<u64>,
 }
 
 #[async_trait::async_trait]
@@ -37,7 +38,9 @@ impl ProtectedConsentProvider for Host {
             action: if self.once {
                 ConsentAction::AllowOnce
             } else {
-                ConsentAction::AllowFor { ttl_ms: 60_000 }
+                ConsentAction::AllowFor {
+                    ttl_ms: self.ttl_ms.unwrap_or(60_000),
+                }
             },
             request_digest: request.request_digest.clone(),
         })
@@ -187,4 +190,42 @@ async fn allow_once_never_enters_the_cache_and_live_idle_expiry_clears_it_withou
         assert_eq!(grants(&session), 0);
         denied(invoke(&session).await);
     }
+}
+
+#[tokio::test]
+async fn grant_expiry_evicts_only_the_approval_and_initial_policy_expiry_revokes_the_session() {
+    let host = Arc::new(Host {
+        ttl_ms: Some(100),
+        ..Default::default()
+    });
+    let driver = driver(host.clone(), UserFloor::default());
+    let session = driver.session(policy(Decision::Ask).into());
+    host.answer.notify_one();
+    assert_ne!(invoke(&session).await.is_error, Some(true));
+    assert_eq!(grants(&session), 1);
+    // No more calls until the timer has removed the cached decision.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while grants(&session) != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.answer.notify_one();
+    assert_ne!(invoke(&session).await.is_error, Some(true));
+    assert_eq!(host.prompts.load(SeqCst), 2);
+
+    let mut initially_timed = policy(Decision::Ask);
+    initially_timed.ttl = Some(Duration::from_millis(100));
+    let timed = driver.session(initially_timed.into());
+    let mut revoked = timed.life.state.lock().unwrap().grants.revocation();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), revoked.changed())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    denied(invoke(&timed).await);
+    assert_eq!(host.prompts.load(SeqCst), 2);
+    assert_eq!(host.dispatched.load(SeqCst), 2);
 }

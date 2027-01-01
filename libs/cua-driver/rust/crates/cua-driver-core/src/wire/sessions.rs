@@ -140,7 +140,7 @@ impl Wire {
         provider: Option<Arc<dyn ProtectedConsentProvider>>,
     ) -> PolicyLease {
         let owner = format!("__cua_policy_{}", uuid::Uuid::new_v4());
-        let client = Arc::new(LivePolicy::new(Policy::default().into(), provider));
+        let client = LivePolicy::new(Policy::default().into(), provider);
         self.clients
             .lock()
             .unwrap()

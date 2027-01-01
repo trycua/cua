@@ -63,7 +63,7 @@ impl<O: Os> Driver<O> {
             Life::new(id.clone(), id, None, None, None),
             Restrictions::default(),
             PermissionMode::Standard,
-            Arc::new(LivePolicy::new(restrictions, None)),
+            LivePolicy::new(restrictions, None),
         );
         session::track(&(session.clone() as Arc<dyn crate::wire::Bound>));
         session
@@ -116,6 +116,8 @@ struct SessionState {
     phase: Phase,
     in_flight: usize,
     last: Instant,
+    expired: bool,
+    alarm: Option<permissions::Alarm>,
     grants: GrantSet,
     generation: u64,
     access: Option<Arc<Access>>,
@@ -124,7 +126,14 @@ struct SessionState {
     failures: Vec<session::SessionCleanupFailure>,
 }
 impl SessionState {
+    fn expire(&mut self) {
+        self.expired = true;
+        self.invalidate();
+    }
     fn invalidate(&mut self) {
+        if self.phase != Phase::Open || self.expired {
+            self.alarm = None;
+        }
         self.grants = GrantSet::default();
         self.generation = self.generation.wrapping_add(1);
         self.access = None;
@@ -164,6 +173,8 @@ impl Life {
                 phase: Phase::Open,
                 in_flight: 0,
                 last: now,
+                expired: false,
+                alarm: None,
                 grants: Default::default(),
                 generation: 1,
                 access: None,
@@ -199,8 +210,7 @@ impl Life {
     }
     pub fn expired(&self) -> bool {
         let state = self.state.lock().unwrap();
-        self.expires.is_some_and(|t| Instant::now() >= t)
-            || self.idle.is_some_and(|ttl| state.last.elapsed() >= ttl)
+        self.authorization_expired(&state)
     }
     pub fn snapshot(&self, ttl: Duration) -> Option<session::LifecycleSessionSnapshot> {
         let state = self.state.lock().unwrap();
@@ -499,17 +509,8 @@ impl<O: Os> Session<O> {
         if state.phase != Phase::Open {
             return Err(Refusal::SessionEnded);
         }
-        if self.life.expires.is_some_and(|end| end <= Instant::now())
-            || self
-                .life
-                .idle
-                .is_some_and(|ttl| state.last.elapsed() >= ttl)
-            || state
-                .access
-                .as_ref()
-                .is_some_and(|a| a.effective.is_expired())
-        {
-            state.invalidate();
+        if self.life.authorization_expired(&state) {
+            state.expire();
             return Err(Refusal::Denied("session authorization expired".into()));
         }
         if g.session != self.life.generation
@@ -524,6 +525,7 @@ impl<O: Os> Session<O> {
             .approvals
             .retain(|_, expiration| *expiration > Instant::now());
         state.grants.approvals.insert(g.key, g.expires);
+        self.life.arm(&mut state);
         Ok(())
     }
     pub(crate) fn retain_call(&self) -> bool {
@@ -539,17 +541,8 @@ impl<O: Os> Session<O> {
         if state.phase != Phase::Open {
             return Err(Refusal::SessionEnded);
         }
-        if self.life.expires.is_some_and(|end| end <= Instant::now())
-            || self
-                .life
-                .idle
-                .is_some_and(|ttl| state.last.elapsed() >= ttl)
-            || state
-                .access
-                .as_ref()
-                .is_some_and(|a| a.effective.is_expired())
-        {
-            state.invalidate();
+        if self.life.authorization_expired(&state) {
+            state.expire();
             return Err(
                 protected_refusal("permission_denied", "session authorization expired").into(),
             );
@@ -568,14 +561,8 @@ impl<O: Os> Session<O> {
                 "session policy changed during the call".into(),
             ));
         }
-        if self.life.expires.is_some_and(|e| Instant::now() >= e)
-            || self
-                .life
-                .idle
-                .is_some_and(|idle| state.last.elapsed() >= idle)
-            || access.effective.is_expired()
-        {
-            state.invalidate();
+        if self.life.authorization_expired(&state) {
+            state.expire();
             return Err(Refusal::Denied("session authorization expired".into()));
         }
         if approval.is_some_and(|until| Instant::now() >= until) {

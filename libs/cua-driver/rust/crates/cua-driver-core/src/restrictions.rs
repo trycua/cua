@@ -591,6 +591,15 @@ impl Restrictions {
             Err("browser origin is outside the capability manifest".into())
         }
     }
+    pub(crate) fn ttl(&self) -> Option<Duration> {
+        self.0.iter().filter_map(|p| p.ttl).min()
+    }
+    pub(crate) fn manifest_remaining(&self) -> Option<Duration> {
+        self.manifests()
+            .filter_map(|m| m.expires)
+            .min()
+            .map(|end| Duration::from_millis(end.saturating_sub(now_unix_ms()) as u64))
+    }
     pub fn idle_timeout(&self) -> Option<Duration> {
         self.0.iter().filter_map(|p| p.idle_timeout).min()
     }

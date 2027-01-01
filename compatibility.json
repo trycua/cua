@@ -19,8 +19,8 @@
       }
     },
     "omarchy-edge": {
-      "abi_key": "c52ff0b962e4adb1",
-      "hyprland": "0.57.2-35",
+      "abi_key": "d4a1c7c68c6cbbd9",
+      "hyprland": "0.57.2-36",
       "omarchy_driver": {
         "version": "0.47.5-1"
       },
@@ -28,15 +28,15 @@
         "broken_pins": {},
         "installable": true,
         "pins": {},
-        "version": "0.47.8-49"
+        "version": "0.47.8-51"
       },
       "packages": {
-        "aquamarine": "0.16.0-2.4",
+        "aquamarine": "0.16.0-2.5",
         "gcc": "16.2.1+r23+gd564253eb6c8-1",
         "glibc": "2.44+r118+gac9a357efef1-1",
         "hyprcursor": "0.1.14-1",
         "hyprgraphics": "0.9.0-1",
-        "hyprland": "0.57.2-35",
+        "hyprland": "0.57.2-36",
         "hyprlang": "0.6.8-5",
         "hyprutils": "0.14.5-1",
         "libgcc": "16.2.1+r23+gd564253eb6c8-1",
@@ -120,17 +120,17 @@
     },
     "omarchy-edge": {
       "cua-driver-rs-v0.47.8": {
-        "checked_at": "2026-12-31T02:48:13Z",
+        "checked_at": "2027-01-01T14:48:10Z",
         "status": "pass",
         "tree": "99899b60460b955125c4a4d52a00b60206fe1b3a"
       },
-      "cua-driver-rs-v0.90.0": {
-        "checked_at": "2026-12-31T02:48:11Z",
+      "cua-driver-rs-v0.91.1": {
+        "checked_at": "2027-01-01T14:48:01Z",
         "status": "pass",
-        "tree": "4b8f3ad7755ba059428ad3c0965b01f670befaab"
+        "tree": "26e188d79b17c8f544e75be3af7b215b43a6b16b"
       },
       "main": {
-        "checked_at": "2026-12-31T06:52:36Z",
+        "checked_at": "2027-01-01T14:48:01Z",
         "status": "pass",
         "tree": "26e188d79b17c8f544e75be3af7b215b43a6b16b"
       }
@@ -172,6 +172,355 @@
   },
   "detection_errors": {},
   "entries": [
+    {
+      "abi_key": "d4a1c7c68c6cbbd9",
+      "built_from_channel": "omarchy-edge",
+      "channels": [
+        "omarchy-edge"
+      ],
+      "checked_at": "2027-01-01T14:48:10Z",
+      "checks": {
+        "build": {
+          "status": "pass"
+        },
+        "ctest": {
+          "failed": 0,
+          "failures": [],
+          "status": "pass",
+          "total": 21
+        },
+        "load": {
+          "checks": {
+            "abi_match": true,
+            "compositor_epoch": true,
+            "input_v3_state": true,
+            "keyboard_layout_independent": true,
+            "transport_ready": true
+          },
+          "status": "pass"
+        },
+        "smoke": {
+          "checks": {
+            "application_received_click": true,
+            "application_received_text": true,
+            "claim": true,
+            "click_acknowledged": true,
+            "driver_click": true,
+            "driver_list_windows": true,
+            "driver_screenshot": true,
+            "driver_type_text": true,
+            "hello_protocol_3": true,
+            "keys_acknowledged": true,
+            "primary_focus_unchanged": true
+          },
+          "status": "pass"
+        }
+      },
+      "compiler": {
+        "sha256": "f04191f6a7b2cd7d9a62e1745872b8a6088791e5af6955488c69c9b2c4668bc9",
+        "version": "16.2.1 20260810"
+      },
+      "detection_drift": {},
+      "error": null,
+      "hyprland": {
+        "header_version": "0.57.2",
+        "headers_sha256": "1430df9829622b146287530ae023d8a0858d0ad492294f8e34bf11521277c0cd",
+        "package_version": "0.57.2-36",
+        "sha256": "1fb6fecc19d4c14197daa1d758215426bd96a37367255da904b5530a242d4a1e"
+      },
+      "plugin": {
+        "driver_version": "0.47.8",
+        "module_sha256": "2347d8eebb1ac71f16a0a9d1858e65d789914971fbb6c22b938d8c9c70b30fde",
+        "options": {
+          "CUA_HYPRLAND_INPUT": "ON",
+          "CUA_HYPRLAND_INPUT_TRACE": "OFF",
+          "CUA_HYPRLAND_TEST_INPUT": "OFF"
+        },
+        "refs": [
+          "cua-driver-rs-v0.47.8"
+        ],
+        "tree": "99899b60460b955125c4a4d52a00b60206fe1b3a"
+      },
+      "run_url": "https://github.com/trycua/cua/actions/runs/53153760203",
+      "runtime": {
+        "basename": "libstdc++.so.6.0.36",
+        "packages": {
+          "abseil-cpp": "20260817.0-2",
+          "aquamarine": "0.16.0-2.5",
+          "brotli": "1.2.1-1",
+          "bzip2": "1.0.8-6",
+          "cairo": "1.18.6-1",
+          "dav1d": "1.6.0-1",
+          "expat": "2.11.0-1",
+          "file": "5.48-1",
+          "fontconfig": "2:2.19.0-1",
+          "freetype2": "2.15.0-1",
+          "fribidi": "1.0.18-1",
+          "gdk-pixbuf2": "2.44.8-1",
+          "giflib": "6.1.3-2",
+          "glib2": "2.90.3-1",
+          "glibc": "2.44+r118+gac9a357efef1-1",
+          "glslang": "1:1.4.370.0-1",
+          "glycin": "2.2.6-2",
+          "graphite": "1:1.3.15-1",
+          "harfbuzz": "15.2.0-1",
+          "highway": "1.4.0-1",
+          "hyprcursor": "0.1.14-1",
+          "hyprgraphics": "0.9.0-1",
+          "hyprlang": "0.6.8-5",
+          "hyprutils": "0.14.5-1",
+          "icu": "78.3-1",
+          "lcms2": "2.20-1",
+          "libcanberra": "1:0.30+r2+gc0620e4-6",
+          "libdatrie": "0.2.14-1",
+          "libdisplay-info": "0.4.0-1",
+          "libdrm": "2.4.134-1",
+          "libei": "1.6.0-2",
+          "libevdev": "1.14.0-1",
+          "libffi": "3.8.3-1",
+          "libgcc": "16.2.1+r23+gd564253eb6c8-1",
+          "libglvnd": "1.7.1-1",
+          "libgomp": "16.2.1+r23+gd564253eb6c8-1",
+          "libgudev": "238-4",
+          "libinput": "1.33.1-1",
+          "libjpeg-turbo": "3.2.2-1",
+          "libjxl": "0.13.0-1",
+          "libogg": "1.3.6-1",
+          "libpng": "1.6.59-1",
+          "librsvg": "2:2.63.5-1",
+          "libseccomp": "2.6.2-1",
+          "libstdc++": "16.2.1+r23+gd564253eb6c8-1",
+          "libthai": "0.1.30-1",
+          "libtool": "2.6.2-5",
+          "libvorbis": "1.3.7-4",
+          "libwacom": "2.20.1-1",
+          "libwebp": "1.6.0-2",
+          "libx11": "1.8.14-1",
+          "libxau": "1.0.12-1",
+          "libxcb": "1.17.0-1",
+          "libxcursor": "1.2.3-1",
+          "libxdmcp": "1.1.5-2",
+          "libxext": "1.3.7-1",
+          "libxfixes": "6.0.2-1",
+          "libxkbcommon": "1.13.3-1",
+          "libxml2": "2.15.4-1",
+          "libxrender": "0.9.13-1",
+          "libzip": "1.12.1-1",
+          "lua": "5.5.1-1",
+          "mesa": "1:26.3.3-1",
+          "mtdev": "1.1.7-1",
+          "muparser": "2.3.5-2",
+          "openssl": "4.1.1-1",
+          "pango": "1:1.59.0-1",
+          "pcre2": "10.50-1",
+          "pixman": "0.46.4-1",
+          "re2": "2:2026.12.08-1",
+          "seatd": "0.9.3-2",
+          "spirv-tools": "1:1.4.370.0-1",
+          "systemd-libs": "263-2",
+          "tdb": "1.4.16-1",
+          "tomlplusplus": "3.5.3-1",
+          "util-linux-libs": "2.42.4-1",
+          "wayland": "1.26.0-1",
+          "xcb-util-errors": "1.0.1-2",
+          "xcb-util-wm": "0.4.2-2",
+          "xz": "5.8.5-1",
+          "zlib": "1:1.4-1",
+          "zstd": "1.6.0-1"
+        },
+        "sha256": "f5fc7380f2ae46fa4053a64be04e7b98109f1066a4bbfff3c37042488aa0be0e"
+      },
+      "status": "pass",
+      "tracked_packages": {
+        "aquamarine": "0.16.0-2.5",
+        "gcc": "16.2.1+r23+gd564253eb6c8-1",
+        "glibc": "2.44+r118+gac9a357efef1-1",
+        "hyprcursor": "0.1.14-1",
+        "hyprgraphics": "0.9.0-1",
+        "hyprland": "0.57.2-36",
+        "hyprlang": "0.6.8-5",
+        "hyprutils": "0.14.5-1",
+        "libgcc": "16.2.1+r23+gd564253eb6c8-1",
+        "libstdc++": "16.2.1+r23+gd564253eb6c8-1",
+        "libxkbcommon": "1.13.3-1",
+        "wayland": "1.26.0-1"
+      }
+    },
+    {
+      "abi_key": "d4a1c7c68c6cbbd9",
+      "built_from_channel": "omarchy-edge",
+      "channels": [
+        "omarchy-edge"
+      ],
+      "checked_at": "2027-01-01T14:48:01Z",
+      "checks": {
+        "build": {
+          "status": "pass"
+        },
+        "ctest": {
+          "failed": 0,
+          "failures": [],
+          "status": "pass",
+          "total": 27
+        },
+        "load": {
+          "checks": {
+            "abi_match": true,
+            "compositor_epoch": true,
+            "input_v3_state": true,
+            "keyboard_layout_independent": true,
+            "transport_ready": true
+          },
+          "status": "pass"
+        },
+        "smoke": {
+          "checks": {
+            "application_received_click": true,
+            "application_received_text": true,
+            "claim": true,
+            "click_acknowledged": true,
+            "driver_click": true,
+            "driver_list_windows": true,
+            "driver_screenshot": true,
+            "driver_type_text": true,
+            "hello_protocol_3": true,
+            "keys_acknowledged": true,
+            "primary_focus_unchanged": true
+          },
+          "status": "pass"
+        }
+      },
+      "compiler": {
+        "sha256": "f04191f6a7b2cd7d9a62e1745872b8a6088791e5af6955488c69c9b2c4668bc9",
+        "version": "16.2.1 20260810"
+      },
+      "detection_drift": {},
+      "error": null,
+      "hyprland": {
+        "header_version": "0.57.2",
+        "headers_sha256": "1430df9829622b146287530ae023d8a0858d0ad492294f8e34bf11521277c0cd",
+        "package_version": "0.57.2-36",
+        "sha256": "1fb6fecc19d4c14197daa1d758215426bd96a37367255da904b5530a242d4a1e"
+      },
+      "plugin": {
+        "driver_version": "",
+        "module_sha256": "1bedca029e48db78c2fa4fbfb089d2dc98d9cfabbb8e9cec1005d344dcf9d362",
+        "options": {
+          "CUA_HYPRLAND_INPUT": "ON",
+          "CUA_HYPRLAND_INPUT_TRACE": "OFF",
+          "CUA_HYPRLAND_TEST_INPUT": "OFF"
+        },
+        "refs": [
+          "main",
+          "cua-driver-rs-v0.91.1"
+        ],
+        "tree": "26e188d79b17c8f544e75be3af7b215b43a6b16b"
+      },
+      "run_url": "https://github.com/trycua/cua/actions/runs/53153760203",
+      "runtime": {
+        "basename": "libstdc++.so.6.0.36",
+        "packages": {
+          "abseil-cpp": "20260817.0-2",
+          "aquamarine": "0.16.0-2.5",
+          "brotli": "1.2.1-1",
+          "bzip2": "1.0.8-6",
+          "cairo": "1.18.6-1",
+          "dav1d": "1.6.0-1",
+          "expat": "2.11.0-1",
+          "file": "5.48-1",
+          "fontconfig": "2:2.19.0-1",
+          "freetype2": "2.15.0-1",
+          "fribidi": "1.0.18-1",
+          "gdk-pixbuf2": "2.44.8-1",
+          "giflib": "6.1.3-2",
+          "glib2": "2.90.3-1",
+          "glibc": "2.44+r118+gac9a357efef1-1",
+          "glslang": "1:1.4.370.0-1",
+          "glycin": "2.2.6-2",
+          "graphite": "1:1.3.15-1",
+          "harfbuzz": "15.2.0-1",
+          "highway": "1.4.0-1",
+          "hyprcursor": "0.1.14-1",
+          "hyprgraphics": "0.9.0-1",
+          "hyprlang": "0.6.8-5",
+          "hyprutils": "0.14.5-1",
+          "icu": "78.3-1",
+          "lcms2": "2.20-1",
+          "libcanberra": "1:0.30+r2+gc0620e4-6",
+          "libdatrie": "0.2.14-1",
+          "libdisplay-info": "0.4.0-1",
+          "libdrm": "2.4.134-1",
+          "libei": "1.6.0-2",
+          "libevdev": "1.14.0-1",
+          "libffi": "3.8.3-1",
+          "libgcc": "16.2.1+r23+gd564253eb6c8-1",
+          "libglvnd": "1.7.1-1",
+          "libgomp": "16.2.1+r23+gd564253eb6c8-1",
+          "libgudev": "238-4",
+          "libinput": "1.33.1-1",
+          "libjpeg-turbo": "3.2.2-1",
+          "libjxl": "0.13.0-1",
+          "libogg": "1.3.6-1",
+          "libpng": "1.6.59-1",
+          "librsvg": "2:2.63.5-1",
+          "libseccomp": "2.6.2-1",
+          "libstdc++": "16.2.1+r23+gd564253eb6c8-1",
+          "libthai": "0.1.30-1",
+          "libtool": "2.6.2-5",
+          "libvorbis": "1.3.7-4",
+          "libwacom": "2.20.1-1",
+          "libwebp": "1.6.0-2",
+          "libx11": "1.8.14-1",
+          "libxau": "1.0.12-1",
+          "libxcb": "1.17.0-1",
+          "libxcursor": "1.2.3-1",
+          "libxdmcp": "1.1.5-2",
+          "libxext": "1.3.7-1",
+          "libxfixes": "6.0.2-1",
+          "libxkbcommon": "1.13.3-1",
+          "libxml2": "2.15.4-1",
+          "libxrender": "0.9.13-1",
+          "libzip": "1.12.1-1",
+          "lua": "5.5.1-1",
+          "mesa": "1:26.3.3-1",
+          "mtdev": "1.1.7-1",
+          "muparser": "2.3.5-2",
+          "openssl": "4.1.1-1",
+          "pango": "1:1.59.0-1",
+          "pcre2": "10.50-1",
+          "pixman": "0.46.4-1",
+          "re2": "2:2026.12.08-1",
+          "seatd": "0.9.3-2",
+          "spirv-tools": "1:1.4.370.0-1",
+          "systemd-libs": "263-2",
+          "tdb": "1.4.16-1",
+          "tomlplusplus": "3.5.3-1",
+          "util-linux-libs": "2.42.4-1",
+          "wayland": "1.26.0-1",
+          "xcb-util-errors": "1.0.1-2",
+          "xcb-util-wm": "0.4.2-2",
+          "xz": "5.8.5-1",
+          "zlib": "1:1.4-1",
+          "zstd": "1.6.0-1"
+        },
+        "sha256": "f5fc7380f2ae46fa4053a64be04e7b98109f1066a4bbfff3c37042488aa0be0e"
+      },
+      "status": "pass",
+      "tracked_packages": {
+        "aquamarine": "0.16.0-2.5",
+        "gcc": "16.2.1+r23+gd564253eb6c8-1",
+        "glibc": "2.44+r118+gac9a357efef1-1",
+        "hyprcursor": "0.1.14-1",
+        "hyprgraphics": "0.9.0-1",
+        "hyprland": "0.57.2-36",
+        "hyprlang": "0.6.8-5",
+        "hyprutils": "0.14.5-1",
+        "libgcc": "16.2.1+r23+gd564253eb6c8-1",
+        "libstdc++": "16.2.1+r23+gd564253eb6c8-1",
+        "libxkbcommon": "1.13.3-1",
+        "wayland": "1.26.0-1"
+      }
+    },
     {
       "abi_key": "dc67d8bd59a1a670",
       "built_from_channel": "arch",
@@ -33853,9 +34202,9 @@
       }
     }
   ],
-  "generated_at": "2026-12-31T06:53:05Z",
+  "generated_at": "2027-01-01T14:48:38Z",
   "note": "CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.",
-  "run_url": "https://github.com/trycua/cua/actions/runs/52918576829",
+  "run_url": "https://github.com/trycua/cua/actions/runs/53153760203",
   "schema": 1,
   "tracked_packages": [
     "hyprland",

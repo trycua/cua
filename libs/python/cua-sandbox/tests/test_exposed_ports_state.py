@@ -51,24 +51,49 @@ class TestTunnelErrorNamesEverySupportedTransport:
     tunnel — contradicting the documented path."""
 
     def test_message_lists_exactly_the_transports_that_implement_it(self):
-        import importlib
-        import inspect
-        import pkgutil
-
-        import cua_sandbox.transport as pkg
         from cua_sandbox.transport.base import Transport
 
-        for mod in pkgutil.iter_modules(pkg.__path__):
-            importlib.import_module(f"cua_sandbox.transport.{mod.name}")
-
-        implementers = {
-            cls.__name__ for cls in _subclasses(Transport) if "forward_tunnel" in vars(cls)
-        }
+        implementers = _tunnelling_transports()
         assert implementers, "no transport implements forward_tunnel"
 
         message = inspect.getsource(Transport.forward_tunnel)
         missing = sorted(n for n in implementers if n not in message)
         assert not missing, f"error message omits transports that support tunnelling: {missing}"
+
+    def test_transports_defined_outside_the_package_are_not_required(self):
+        """A fake from another test stays in __subclasses__() until it is
+        garbage-collected, and the message has no reason to name it."""
+        from cua_sandbox.transport.base import Transport
+
+        class FakeTunnelTransport(Transport):
+            async def forward_tunnel(self, sandbox_port):
+                raise NotImplementedError
+
+        assert FakeTunnelTransport in _subclasses(Transport)
+        assert _tunnelling_transports() == {
+            "ADBTransport",
+            "EnvTransport",
+            "GRPCEmulatorTransport",
+            "SSHTransport",
+        }
+
+
+def _tunnelling_transports():
+    """Names of the package's own transports that implement forward_tunnel."""
+    import importlib
+    import pkgutil
+
+    import cua_sandbox.transport as pkg
+    from cua_sandbox.transport.base import Transport
+
+    for mod in pkgutil.iter_modules(pkg.__path__):
+        importlib.import_module(f"{pkg.__name__}.{mod.name}")
+
+    return {
+        cls.__name__
+        for cls in _subclasses(Transport)
+        if cls.__module__.startswith(f"{pkg.__name__}.") and "forward_tunnel" in vars(cls)
+    }
 
 
 def _subclasses(cls):

@@ -135,7 +135,48 @@ fn local_refusal(req: &Request) -> Option<Response> {
     })
 }
 
-/// Serve MCP stdio through the daemon on `path` until either side closes. The
+/// A partial write is just as ambiguous as losing a reply. Include the
+/// current request in the failures and tell the caller to retire the link.
+async fn forward_command(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    line: &[u8],
+    pending: &mut Vec<(Value, bool)>,
+    output: &mpsc::Sender<Output>,
+) -> Result<bool> {
+    if writer.write_all(line).await.is_ok() {
+        return Ok(true);
+    }
+    fail_pending("write_error", pending, output).await?;
+    Ok(false)
+}
+
+async fn fail_pending(
+    reason: &'static str,
+    pending: &mut Vec<(Value, bool)>,
+    output: &mpsc::Sender<Output>,
+) -> Result<()> {
+    tracing::warn!(reason, pending = pending.len(), "MCP daemon disconnected");
+    // There can be more outstanding commands than slots in the output
+    // queue. Allow the stdout worker to drain, with one deadline per loss.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        for (id, _) in pending.drain(..) {
+            let reply = Response::error(
+                id,
+                -32603,
+                "Daemon disconnected. Earlier actions may have run. Do not replay.",
+            );
+            output
+                .send((Message::Reply(serde_json::to_value(reply)?), None))
+                .await
+                .context("MCP output closed")?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("MCP output stalled")?
+}
+
+/// Serve MCP stdio through the daemon on `path` until stdin closes. The
 /// registry surface comes back after a daemon restart: `ensure_daemon` blocks
 /// until one listens again. A live session ends with its daemon.
 pub async fn proxy(
@@ -176,7 +217,10 @@ pub async fn proxy(
         }
         let line = tokio::select! {
             biased;
-            _ = output.closed() => break,
+            _ = output.closed() => {
+                tracing::warn!(pending = pending.len(), "MCP output closed");
+                break;
+            }
             event = async { client.as_mut().unwrap().reader.receive().await }, if client.is_some() => {
                 match event {
                     Ok(Some(record)) => {
@@ -192,12 +236,11 @@ pub async fn proxy(
                         }
                         output.try_send((record.message, frames.clone())).context("MCP output stalled")?;
                     }
-                    Ok(None) | Err(_) => {
+                    loss => {
+                        let reason = if loss.is_err() { "read_error" } else { "eof" };
                         client = None;
                         frames = None;
-                        for (id, _) in pending.drain(..) {
-                            error(Response::error(id, -32603, "Daemon disconnected. Earlier actions may have run. Do not replay."))?;
-                        }
+                        fail_pending(reason, &mut pending, &output).await?;
                         if !tools { break; }
                     }
                 }
@@ -212,6 +255,7 @@ pub async fn proxy(
                 continue;
             }
             None => {
+                tracing::info!(pending = pending.len(), "MCP stdin closed");
                 eof = true;
                 continue;
             }
@@ -265,8 +309,10 @@ pub async fn proxy(
                     Ok(mut fresh) => {
                         frames = fresh.frames.take().map(Arc::new);
                         client = Some(fresh);
+                        tracing::info!("MCP daemon reconnected");
                     }
                     Err(e) => {
+                        tracing::warn!("MCP daemon reconnect failed");
                         error(Response::error(
                             id.clone(),
                             -32603,
@@ -285,10 +331,57 @@ pub async fn proxy(
         } else {
             continue;
         }
-        if let Some(c) = &mut client {
-            c.writer.write_all(&line).await?;
+        let Some(c) = &mut client else { continue };
+        if !forward_command(&mut c.writer, &line, &mut pending, &output).await? {
+            client = None;
+            frames = None;
+            if !tools {
+                break;
+            }
         }
     }
     drop((client, output));
     tokio::time::timeout(std::time::Duration::from_secs(2), drained).await??
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn partial_write_fails_all_pending_requests_even_with_one_output_slot() {
+        let (output, mut replies) = mpsc::channel(1);
+        let mut pending = vec![(json!(1), false), (json!("two"), false)];
+        let (mut writer, mut peer) = tokio::io::duplex(1);
+        let drain = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            assert_eq!(peer.read_u8().await.unwrap(), b'{');
+            drop(peer);
+            for id in [json!(1), json!("two")] {
+                let (Message::Reply(reply), None) = replies.recv().await.unwrap() else {
+                    panic!("expected a disconnect reply");
+                };
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["error"]["code"], -32603);
+            }
+            assert!(replies.recv().await.is_none());
+        });
+        let sent = forward_command(&mut writer, b"{}\n", &mut pending, &output)
+            .await
+            .unwrap();
+        assert!(!sent);
+        assert!(pending.is_empty());
+        drop(output);
+        drain.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_does_not_wait_indefinitely_for_stalled_output() {
+        let (output, _replies) = mpsc::channel(1);
+        let mut pending = vec![(json!(1), false), (json!(2), false)];
+        let error = fail_pending("eof", &mut pending, &output)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "MCP output stalled");
+    }
 }

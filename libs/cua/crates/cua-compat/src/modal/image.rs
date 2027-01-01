@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Bump to invalidate every cached layer when the build logic changes.
-pub const RECIPE_VERSION: u32 = 4;
+pub const RECIPE_VERSION: u32 = 5;
 
 pub type BuildFuture = Shared<BoxFuture<'static, Result<Arc<Built>, String>>>;
 
@@ -1076,6 +1076,70 @@ fn argv_of(e: &Exec, shell: &[String]) -> Vec<String> {
     }
 }
 
+/// Puts the files of a `COPY` in place: `$1` the uploaded tar, `$2` the
+/// destination, `$3` the owner and `$4` the mode (or empty), `$5` the name of
+/// the one file that may land at the destination itself (else empty), `$6` not
+/// empty when a directory was copied. Runs as root.
+///
+/// The owner and mode are for what is copied. They are set on the unpacked
+/// files before those are put in place, so a directory that is there already
+/// keeps its own, at any depth, and so does all else in it. Directories made
+/// on the way to the destination get the owner. A link at the path of a copied
+/// file is replaced, not written through; a link to a directory (`/bin`) stays
+/// and is copied into.
+const COPY_SCRIPT: &str = r#"
+set -e
+tar="$1"; dest="$2"; owner="$3"; mode="$4"; name="$5"; dir="$6"
+tmp=$(mktemp -d /tmp/.cua-copy.XXXXXX)
+trap 'rm -rf "$tmp" "$tar"' EXIT
+umask 022
+new="$tmp/new"
+mkdir "$new"
+tar -xpof "$tar" -C "$new"
+rm -f "$tar"
+# Without a group: the user's own, or the one of the same number.
+case "$owner" in
+  ''|*:*) ;;
+  *[!0-9]*) owner="$owner:";;
+  *) owner="$owner:$owner";;
+esac
+if [ -n "$owner" ]; then chown -R -- "$owner" "$new"; fi
+if [ -n "$mode" ]; then find "$new" -mindepth 1 -exec chmod -- "$mode" {} +; fi
+make_dir() {
+  if [ -d "$1" ]; then return 0; fi
+  make_dir "$(dirname -- "$1")"
+  if [ -d "$1" ]; then return 0; fi
+  mkdir -- "$1"
+  if [ -n "$owner" ]; then chown -- "$owner" "$1"; fi
+}
+place() {
+  if [ -d "$1" ] && [ -d "$2" ]; then
+    for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      if [ -e "$f" ]; then place "$f" "${2%/}/${f##*/}"; fi
+    done
+  elif [ -d "$2" ]; then
+    echo "COPY: $2 is a directory" >&2; exit 1
+  elif [ -d "$1" ] && { [ -e "$2" ] || [ -L "$2" ]; }; then
+    echo "COPY: $2 is not a directory" >&2; exit 1
+  else
+    mv -f -- "$1" "$2"
+  fi
+}
+if [ -d "$dest" ]; then
+  place "$new" "$dest"
+elif [ -n "$name" ]; then
+  make_dir "$(dirname -- "$dest")"
+  place "$new/$name" "$dest"
+else
+  make_dir "$dest"
+  place "$new" "$dest"
+  if [ -n "$dir" ] && [ -n "$mode" ]; then chmod -- "$mode" "$dest"; fi
+fi
+"#;
+
+/// A file to copy: its path below the destination, its SHA-256 and its mode.
+type CopyFile = (String, String, u32);
+
 /// A Space an image layer is being built in.
 pub struct BuildSpace {
     /// Hermetic tests over mock Spaces: commands are logged, not run.
@@ -1345,10 +1409,31 @@ impl Modal {
         .await
     }
 
+    /// The tar of `files`, for [`COPY_SCRIPT`]. Blocking.
+    fn pack(&self, files: &[CopyFile]) -> Result<tempfile::TempPath, String> {
+        let io = |e: std::io::Error| format!("packing the files to copy: {e}");
+        let (file, path) = tempfile::NamedTempFile::new().map_err(io)?.into_parts();
+        let mut tar = tar::Builder::new(std::io::BufWriter::new(file));
+        for (rel, sha, mode) in files {
+            let data = self
+                .blobs
+                .get_sha(sha)
+                .ok_or_else(|| format!("context file {rel} is missing from the gateway's store"))?;
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(*mode);
+            h.set_mtime(now_s() as u64);
+            tar.append_data(&mut h, rel, data.as_slice()).map_err(io)?;
+        }
+        let file = tar.into_inner().map_err(io)?;
+        file.into_inner().map_err(|e| io(e.into_error()))?;
+        Ok(path)
+    }
+
     /// `COPY` / `ADD` of context files and mount files into the build Space.
     #[allow(clippy::too_many_arguments)]
     async fn copy_into(
-        &self,
+        self: &Arc<Self>,
         sp: &BuildSpace,
         spec: &Spec,
         c: &dockerfile::Copy,
@@ -1414,8 +1499,10 @@ impl Modal {
                 )
             }));
         }
-        let mut copied = 0usize;
-        let multi = c.sources.len() > 1;
+        let into_dir =
+            c.sources.len() > 1 || matches!(dest_abs.rsplit('/').next(), Some("" | "." | ".."));
+        let mut copied: Vec<CopyFile> = Vec::new();
+        let (mut file_name, mut copies_dir) = (String::new(), false);
         for src in &c.sources {
             let src = dockerfile::expand(src, &sc);
             let pat = src
@@ -1448,61 +1535,60 @@ impl Modal {
             // contents into `dest`; a single file lands at `dest`.
             let single_file = hits.len() == 1 && hits[0].0 == pat;
             for (name, sha, mode) in hits {
-                let target = if single_file && !dest.ends_with('/') && !multi {
-                    dest_abs.clone()
-                } else if single_file {
-                    format!(
-                        "{}/{}",
-                        dest_abs.trim_end_matches('/'),
-                        name.rsplit('/').next().unwrap_or(name)
-                    )
+                let rel = if single_file {
+                    name.rsplit('/').next().unwrap_or(name)
                 } else {
-                    let rel = if pat.is_empty() {
-                        name.as_str()
-                    } else {
-                        name.strip_prefix(pat.trim_end_matches('/'))
-                            .map(|r| r.trim_start_matches('/'))
-                            .unwrap_or(name.as_str())
-                    };
-                    format!("{}/{}", dest_abs.trim_end_matches('/'), rel)
+                    let dir = pat.trim_end_matches('/');
+                    let below = name.strip_prefix(dir);
+                    copies_dir |= below.is_some();
+                    below.map_or(name.as_str(), |r| r.trim_start_matches('/'))
                 };
-                let data = self.blobs.get_sha(sha).ok_or_else(|| {
-                    format!("context file {name} is missing from the gateway's store")
-                })?;
-                let perms = mode.unwrap_or(0o644) & 0o7777;
-                sp.client
-                    .upload(
-                        &target,
-                        data,
-                        cua_spacesd_client::UploadOptions {
-                            create_parents: true,
-                            permissions: perms,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| format!("COPY to {target} failed: {e}"))?;
-                copied += 1;
+                if rel.split('/').any(|part| part == "..") {
+                    return Err(format!("COPY source {name:?} leaves the build context"));
+                }
+                if single_file && !into_dir {
+                    file_name = rel.to_string();
+                }
+                copied.push((rel.to_string(), sha.clone(), mode.unwrap_or(0o644) & 0o7777));
             }
         }
-        if let Some(own) = &c.chown {
-            let own = dockerfile::expand(own, &sc);
-            let _ = sp
-                .run(
-                    &[
-                        "/bin/sh".into(),
-                        "-c".into(),
-                        format!("chown -R {own} '{}'", dest_abs.replace('\'', "'\\''")),
-                    ],
-                    &BTreeMap::new(),
-                    "/",
-                    "root",
-                    log,
-                )
-                .await;
-        }
-        log.push(format!("Copied {copied} file(s)"));
-        let _ = now_s;
+        let n = copied.len();
+        let m = self.clone();
+        let tar = tokio::task::spawn_blocking(move || m.pack(&copied))
+            .await
+            .map_err(|e| e.to_string())??;
+        let staged = format!("/tmp/.cua-copy-{:016x}.tar", rand::random::<u64>());
+        sp.client
+            .upload(
+                &staged,
+                &*tar,
+                cua_spacesd_client::UploadOptions {
+                    permissions: 0o600,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("COPY to {dest_abs} failed: {e}"))?;
+        let flag = |f: &Option<String>| {
+            f.as_ref()
+                .map_or_else(String::new, |v| dockerfile::expand(v, &sc))
+        };
+        let argv = [
+            "/bin/sh".into(),
+            "-c".into(),
+            COPY_SCRIPT.into(),
+            "sh".into(),
+            staged,
+            dest_abs.clone(),
+            flag(&c.chown),
+            flag(&c.chmod),
+            file_name,
+            if copies_dir { "dir" } else { "" }.into(),
+        ];
+        sp.run(&argv, &BTreeMap::new(), "/", "root", log)
+            .await
+            .map_err(|code| format!("COPY to {dest_abs} failed ({code})\n{}", log.tail()))?;
+        log.push(format!("Copied {n} file(s)"));
         Ok(())
     }
 }
@@ -1708,5 +1794,333 @@ mod tests {
         t.build_args.insert("X".into(), "1".into());
         assert_ne!(a, spec_hash(&t, &["p1".into()], &[]));
         assert_ne!(a, spec_hash(&s, &["p1".into()], &["secret:x".into()]));
+    }
+}
+
+/// `COPY` into an image: a directory of this computer stands in for the
+/// build Space, where what the build uploads is written and what it runs is
+/// run.
+#[cfg(all(test, unix))]
+mod copy_tests {
+    use super::*;
+    use crate::modal::db::{MountFileRec, MountRec};
+    use std::collections::HashSet;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// An image with an `etc` that has files in it, and a build context.
+    struct Image {
+        root: Arc<tempfile::TempDir>,
+        context: Vec<(&'static str, u32)>,
+    }
+
+    /// Writes what was uploaded since the last time, as cua-spacesd does: a
+    /// link at the path of a file is replaced.
+    fn write_uploads(files: Vec<(String, Vec<u8>)>, done: &Mutex<HashSet<String>>, root: &Path) {
+        for (p, data) in files {
+            let path = PathBuf::from(&p);
+            assert!(path.starts_with(root) || p.starts_with("/tmp/.cua-"), "{p}");
+            if done.lock().unwrap().insert(p) {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let _ = std::fs::remove_file(&path);
+                std::fs::write(&path, data).unwrap();
+            }
+        }
+    }
+
+    impl Image {
+        fn new() -> Self {
+            let image = Self {
+                root: Arc::new(tempfile::tempdir().unwrap()),
+                context: vec![
+                    ("app.conf", 0o640),
+                    ("conf/.hidden", 0o640),
+                    ("conf/sub/new", 0o750),
+                ],
+            };
+            for d in ["bin", "image/etc/sub"] {
+                std::fs::create_dir_all(image.path(d)).unwrap();
+            }
+            for f in ["etc/shadow", "etc/sub/key"] {
+                std::fs::write(image.at(f), "secret").unwrap();
+                image.set_mode(f, 0o600);
+            }
+            image.set_mode("etc", 0o711);
+            image.set_mode("etc/sub", 0o710);
+            // Only root may run the real one: this writes down the owner and
+            // the path it is given, and knows no user `nobody-here`.
+            let chown = "#!/bin/sh\n\
+                case \"$*\" in *nobody-here*) echo 'invalid user' >&2; exit 1;; esac\n\
+                for a; do case \"$a\" in -*) ;; *) break;; esac; done\n\
+                for path; do :; done\n\
+                echo \"$a $path\" >> \"$CHOWN_LOG\"\n";
+            std::fs::write(image.path("bin/chown"), chown).unwrap();
+            std::fs::set_permissions(image.path("bin/chown"), PermissionsExt::from_mode(0o755))
+                .unwrap();
+            image
+        }
+
+        fn path(&self, p: &str) -> PathBuf {
+            self.root.path().join(p)
+        }
+
+        /// A path of the image.
+        fn at(&self, p: &str) -> PathBuf {
+            self.path("image").join(p)
+        }
+
+        fn mode(&self, p: &str) -> u32 {
+            let m = std::fs::metadata(self.at(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+            m.permissions().mode() & 0o7777
+        }
+
+        fn set_mode(&self, p: &str, mode: u32) {
+            std::fs::set_permissions(self.at(p), PermissionsExt::from_mode(mode)).unwrap();
+        }
+
+        fn read(&self, p: &str) -> String {
+            std::fs::read_to_string(self.at(p)).unwrap_or_else(|e| panic!("{p}: {e}"))
+        }
+
+        /// Builds `line`, in which `@` is the image's root, and gives what it
+        /// changed the owner of, as `owner path`.
+        async fn copy(&self, line: &str) -> Result<Vec<String>, String> {
+            let mock = Arc::new(crate::backend::mock::MockBackend::new());
+            let (m, _dir) = Modal::for_tests(mock.clone()).unwrap();
+            let files = self.context.iter().map(|(name, mode)| MountFileRec {
+                filename: name.to_string(),
+                sha256: m.blobs.put_sha(None, name.as_bytes()).unwrap(),
+                size: name.len() as u64,
+                mode: Some(*mode),
+            });
+            let mount = MountRec {
+                id: "mo-1".into(),
+                key_id: "k".into(),
+                name: None,
+                created_at: 0.0,
+                files: files.collect(),
+            };
+            m.db.write(|d| d.mounts.insert("mo-1".into(), mount));
+            let spec = Spec {
+                context_mount_id: "mo-1".into(),
+                ..Default::default()
+            };
+            let sp = m
+                .open_build_space("k", "im-1", Source::Image(None))
+                .await
+                .unwrap();
+            let state = mock.state(&sp.name).await.unwrap();
+            let before = state.started_processes().len();
+            let (root, log) = (self.root.clone(), self.path("chown.log"));
+            let done = Arc::new(Mutex::new(HashSet::new()));
+            let seen = done.clone();
+            *state.script_handler.lock().unwrap() = Some(Arc::new(move |state, _| {
+                write_uploads(state.files(), &seen, root.path());
+                let run = state.started_processes().pop()?.config?;
+                assert_eq!(run.user, "root");
+                let out = Command::new(&run.command)
+                    .args(&run.args)
+                    .env(
+                        "PATH",
+                        format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+                    )
+                    .env("CHOWN_LOG", root.path().join("chown.log"))
+                    .output()
+                    .unwrap();
+                Some((out.status.code()?, out.stdout, out.stderr))
+            }));
+            let _ = std::fs::remove_file(&log);
+            let image = self.path("image").display().to_string();
+            let text = format!("FROM x\n{}", line.replace('@', &image));
+            let instrs = dockerfile::parse(&text).unwrap();
+            let Instr::Copy(c) = &instrs[1] else {
+                panic!("{line}")
+            };
+            let envs = [("UID".to_string(), "1000".to_string())].into();
+            let build_log = BuildLog::new();
+            let none = BTreeMap::new();
+            let r = m
+                .copy_into(&sp, &spec, c, &envs, &none, &image, &build_log)
+                .await;
+            write_uploads(state.files(), &done, self.root.path());
+            assert!(state.started_processes().len() <= before + 1, "{line}");
+            for p in done.lock().unwrap().iter() {
+                assert!(!p.starts_with("/tmp/.cua-") || !Path::new(p).exists());
+            }
+            r?;
+            Ok(std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| match l.split_once(&format!("{image}/")) {
+                    Some((owner, path)) => format!("{owner}{path}"),
+                    None => format!("{} (staged)", l.rsplit_once(' ').unwrap().0),
+                })
+                .collect())
+        }
+
+        /// What was in the image is as it was.
+        fn assert_untouched(&self, case: &str) {
+            for (p, mode) in [
+                ("etc", 0o711),
+                ("etc/shadow", 0o600),
+                ("etc/sub", 0o710),
+                ("etc/sub/key", 0o600),
+            ] {
+                assert_eq!(self.mode(p), mode, "{case}: {p}");
+            }
+            for p in ["etc/shadow", "etc/sub/key"] {
+                assert_eq!(self.read(p), "secret", "{case}: {p}");
+            }
+        }
+    }
+
+    /// `COPY --chown=app app.conf /etc/` is about `app.conf`: the directory it
+    /// lands in and the files beside it keep their owner and mode.
+    #[tokio::test]
+    async fn owner_and_mode_are_set_on_what_is_copied_alone() {
+        for dest in ["@/etc/", "@/etc", "@/etc/app.conf", "etc/"] {
+            let image = Image::new();
+            let owned = image
+                .copy(&format!("COPY --chown=app:app --chmod=644 app.conf {dest}"))
+                .await
+                .unwrap();
+            assert_eq!(owned, ["app:app (staged)"], "{dest}");
+            assert_eq!(image.mode("etc/app.conf"), 0o644, "{dest}");
+            assert_eq!(image.read("etc/app.conf"), "app.conf", "{dest}");
+            image.assert_untouched(dest);
+        }
+        // `COPY --chmod=755 entrypoint.sh /`, and a mode the client sent.
+        let image = Image::new();
+        image.copy("COPY --chmod=755 app.conf @/").await.unwrap();
+        assert_eq!(image.mode("app.conf"), 0o755);
+        image.copy("COPY app.conf @/plain").await.unwrap();
+        assert_eq!(image.mode("plain"), 0o640);
+        image.assert_untouched("/");
+    }
+
+    #[tokio::test]
+    async fn a_copied_directory_leaves_the_ones_it_goes_into_alone() {
+        for (flags, modes) in [("--chmod=755", [0o755, 0o755]), ("", [0o640, 0o750])] {
+            let image = Image::new();
+            let owned = image
+                .copy(&format!("COPY --chown=app:app {flags} conf @/etc"))
+                .await
+                .unwrap();
+            assert_eq!(owned, ["app:app (staged)"], "{flags}");
+            assert_eq!(image.mode("etc/.hidden"), modes[0], "{flags}");
+            assert_eq!(image.mode("etc/sub/new"), modes[1], "{flags}");
+            image.assert_untouched(flags);
+        }
+    }
+
+    /// As in Docker, a directory made for the copy is the new owner's too; the
+    /// mode is for what is copied.
+    #[tokio::test]
+    async fn directories_made_for_a_copy_get_its_owner() {
+        let image = Image::new();
+        let owned = image
+            .copy("COPY --chown=a:b --chmod=600 app.conf @/etc/x/y/")
+            .await
+            .unwrap();
+        assert_eq!(owned, ["a:b (staged)", "a:b etc/x", "a:b etc/x/y/"]);
+        assert_eq!(image.mode("etc/x/y/app.conf"), 0o600);
+        assert_eq!(image.mode("etc/x/y"), 0o755);
+
+        let owned = image
+            .copy("COPY --chown=a:b --chmod=750 conf @/srv/app")
+            .await
+            .unwrap();
+        assert_eq!(owned, ["a:b (staged)", "a:b srv", "a:b srv/app"]);
+        assert_eq!(image.mode("srv"), 0o755);
+        for p in ["srv/app", "srv/app/sub", "srv/app/sub/new"] {
+            assert_eq!(image.mode(p), 0o750, "{p}");
+        }
+
+        image.copy("COPY app.conf conf @/opt/all").await.unwrap();
+        assert_eq!(image.read("opt/all/app.conf"), "app.conf");
+        assert_eq!(image.read("opt/all/sub/new"), "conf/sub/new");
+        image.assert_untouched("made directories");
+    }
+
+    /// A link at the path of a copied file is replaced; one to a directory, as
+    /// `/bin` is, stays and is copied into.
+    #[tokio::test]
+    async fn links_in_the_image() {
+        for dest in ["@/srv/", "@/srv/app.conf"] {
+            let image = Image::new();
+            std::fs::create_dir(image.at("srv")).unwrap();
+            symlink(image.at("etc/shadow"), image.at("srv/app.conf")).unwrap();
+            image
+                .copy(&format!("COPY --chown=app:app --chmod=644 app.conf {dest}"))
+                .await
+                .unwrap();
+            assert!(!image.at("srv/app.conf").is_symlink(), "{dest}");
+            assert_eq!(image.read("srv/app.conf"), "app.conf", "{dest}");
+            image.assert_untouched(dest);
+        }
+
+        let mut image = Image::new();
+        image.context = vec![("root/bin/tool", 0o755), ("bin", 0o644)];
+        std::fs::create_dir_all(image.at("usr/bin")).unwrap();
+        symlink("usr/bin", image.at("bin")).unwrap();
+        image.set_mode("usr/bin", 0o711);
+        for line in [
+            "COPY --chown=a:b root @/",
+            "COPY --chown=a:b root/bin @/bin",
+        ] {
+            let owned = image.copy(line).await.unwrap();
+            assert_eq!(owned, ["a:b (staged)"], "{line}");
+            assert_eq!(image.read("usr/bin/tool"), "root/bin/tool", "{line}");
+            std::fs::remove_file(image.at("usr/bin/tool")).unwrap();
+        }
+        // A file does not take the place of a directory.
+        let e = image.copy("COPY bin @/").await.unwrap_err();
+        assert!(e.contains("is a directory"), "{e}");
+        assert_eq!(
+            std::fs::read_link(image.at("bin")).unwrap(),
+            Path::new("usr/bin")
+        );
+        assert_eq!(image.mode("usr/bin"), 0o711);
+    }
+
+    #[tokio::test]
+    async fn a_source_does_not_leave_the_context() {
+        for name in ["../etc/shadow", "conf/../../etc/shadow"] {
+            let mut image = Image::new();
+            image.context = vec![(name, 0o644)];
+            let e = image.copy("COPY . @/srv/").await.unwrap_err();
+            assert!(e.contains("leaves the build context"), "{e}");
+            image.assert_untouched(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn owners_are_read_as_docker_reads_them() {
+        let image = Image::new();
+        for (flag, owner) in [
+            ("app", "app:"),
+            ("$UID", "1000:1000"),
+            ("1:2", "1:2"),
+            (":staff", ":staff"),
+            ("a;false", "a;false:"),
+        ] {
+            let line = format!("COPY --chown={flag} app.conf @/etc/");
+            let owned = image.copy(&line).await.unwrap();
+            assert_eq!(owned, [format!("{owner} (staged)")], "{flag}");
+        }
+        let owned = image
+            .copy("COPY --chown=$UNSET app.conf @/etc/")
+            .await
+            .unwrap();
+        assert!(owned.is_empty(), "{owned:?}");
+
+        // An owner that could not be set fails the build and copies nothing.
+        let e = image
+            .copy("COPY --chown=nobody-here app.conf @/new/")
+            .await
+            .unwrap_err();
+        assert!(e.contains("invalid user"), "{e}");
+        assert!(!image.at("new").exists());
     }
 }

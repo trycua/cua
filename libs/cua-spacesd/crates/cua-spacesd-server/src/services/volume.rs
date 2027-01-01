@@ -383,6 +383,28 @@ fn stale_candidates() -> Vec<PathBuf> {
     v
 }
 
+/// A path field of `/proc/self/mountinfo` as the path it names: the kernel
+/// writes a space, tab, newline and backslash as `\040`, `\011`, `\012` and
+/// `\134`. Each escape is decoded once, so a `\040` in a folder's own name
+/// (`\134040` in the table) stays as it is.
+pub fn unescape_mountinfo(field: &str) -> String {
+    let mut rest = field.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&first, tail)) = rest.split_first() {
+        match rest {
+            [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', after @ ..] => {
+                out.push(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'));
+                rest = after;
+            }
+            _ => {
+                out.push(first);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Whether `table` (macOS `mount` output or Linux `/proc/self/mountinfo`)
 /// lists `path` as a mount point. Compares text only: stat-ing a dead mount
 /// is what hangs.
@@ -394,7 +416,7 @@ fn listed_in_mount_table(table: &str, path: &Path, linux: bool) -> bool {
         if linux {
             l.split(' ')
                 .nth(4)
-                .is_some_and(|m| m.replace("\\040", " ") == raw)
+                .is_some_and(|m| unescape_mountinfo(m) == raw)
         } else {
             [&raw, &private]
                 .iter()
@@ -497,13 +519,7 @@ pub fn is_mounted(path: &Path) -> bool {
         .to_string();
     if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/self/mountinfo")
-            .map(|info| {
-                info.lines().any(|l| {
-                    l.split(' ')
-                        .nth(4)
-                        .is_some_and(|m| m.replace("\\040", " ") == want)
-                })
-            })
+            .map(|info| listed_in_mount_table(&info, Path::new(&want), true))
             .unwrap_or(false)
     } else {
         std::process::Command::new("/sbin/mount")
@@ -1078,6 +1094,21 @@ mod tests {
         assert!(listed_in_mount_table(linux, Path::new("/volume"), true));
         assert!(listed_in_mount_table(linux, Path::new("/mnt/my vol"), true));
         assert!(!listed_in_mount_table(linux, Path::new("/vol"), true));
+    }
+
+    #[test]
+    fn a_linux_mount_is_found_by_every_character_the_kernel_escapes() {
+        let linux = "36 25 0:32 / /mnt/a\\134b rw - fuse none rw\n\
+                     37 25 0:33 / /mnt/a\\011b\\012c rw - fuse none rw\n\
+                     38 25 0:34 / /mnt/a\\134040b rw - fuse none rw\n\
+                     39 25 0:35 / /mnt/\u{e9}t\u{e9}\\040x rw - fuse none rw";
+        let listed = |p: &str| listed_in_mount_table(linux, Path::new(p), true);
+        assert!(listed("/mnt/a\\b"));
+        assert!(listed("/mnt/a\tb\nc"));
+        // A folder whose own name reads like an escape is decoded once.
+        assert!(listed("/mnt/a\\040b"));
+        assert!(!listed("/mnt/a b"));
+        assert!(listed("/mnt/\u{e9}t\u{e9} x"));
     }
 
     #[cfg(unix)]

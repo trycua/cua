@@ -9,6 +9,8 @@ use super::logical_layout::{track_outputs, Outputs};
 use super::primary_seat;
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::WlCallback;
@@ -311,6 +313,44 @@ impl std::fmt::Display for RoundTripTimedOut {
 
 impl std::error::Error for RoundTripTimedOut {}
 
+#[derive(Debug)]
+pub(crate) enum DisplayLivenessError {
+    Unavailable,
+    Stalled(String),
+}
+
+struct LivenessState;
+client_state!(LivenessState);
+
+impl Globals for LivenessState {
+    fn global(&mut self, _: Global<'_, Self>) {}
+}
+
+/// Bound the initial handshake without requiring a particular clipboard protocol.
+pub(crate) fn probe_display_liveness(
+    socket: &Path,
+    timeout: Duration,
+) -> Result<(), DisplayLivenessError> {
+    use DisplayLivenessError::{Stalled, Unavailable};
+    let deadline = Instant::now() + timeout;
+    let stream =
+        super::compositor_peer::connect_unix(socket, timeout).map_err(|e| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => Unavailable,
+            _ => Stalled(format!("Wayland clipboard probe could not connect: {e}")),
+        })?;
+    let conn = Connection::from_socket(stream)
+        .map_err(|e| Stalled(format!("Wayland clipboard probe failed: {e}")))?;
+    Client::open(conn, LivenessState, Some(deadline))
+        .map(|_| ())
+        .map_err(|e| {
+            if e.is::<RoundTripTimedOut>() {
+                Stalled("Wayland clipboard probe timed out waiting for the compositor".into())
+            } else {
+                Stalled(format!("Wayland clipboard probe failed: {e:#}"))
+            }
+        })
+}
+
 /// Set when the `wl_display.sync` it was sent with is answered.
 #[derive(Clone, Default)]
 pub(super) struct Answered(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -573,6 +613,32 @@ pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn missing_and_refused_displays_allow_clipboard_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wayland-0");
+        let probe = || probe_display_liveness(&path, Duration::from_millis(100));
+        assert!(matches!(probe(), Err(DisplayLivenessError::Unavailable)));
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(matches!(probe(), Err(DisplayLivenessError::Unavailable)));
+    }
+
+    #[test]
+    fn full_display_backlog_is_a_bounded_clipboard_error() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wayland-0");
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
+        listener.listen(0).unwrap();
+        let _queued = UnixStream::connect(&path).unwrap();
+        let started = Instant::now();
+        let result = probe_display_liveness(&path, Duration::from_millis(100));
+        assert!(matches!(result, Err(DisplayLivenessError::Stalled(_))));
+        assert!(started.elapsed() < Duration::from_millis(800));
+    }
 
     #[test]
     fn a_niri_that_stops_answering_ends_the_round_trip_at_its_deadline() {

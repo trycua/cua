@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.89](https://github.com/trycua/cua/compare/bench-v0.4.88...bench-v0.4.89) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** reject candidates that are not a KiCad netlist or schematic ([#11956](https://github.com/trycua/cua/issues/11956)) ([c6da41a](https://github.com/trycua/cua/commit/c6da41a8cb3ee728d561af85de184da6c9fd7dc7))
+
 ## [0.4.88](https://github.com/trycua/cua/compare/bench-v0.4.87...bench-v0.4.88) (2027-01-01)
 
 

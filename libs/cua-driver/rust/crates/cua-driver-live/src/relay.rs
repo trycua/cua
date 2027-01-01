@@ -203,11 +203,18 @@ pub async fn proxy(
                 }
                 continue;
             }
-            line = input.next(), if !eof => line?,
+            line = input.next_input(), if !eof => line?,
         };
-        let Some(line) = line else {
-            eof = true;
-            continue;
+        let line = match line {
+            Some(lanes::Input::Line(line)) => line,
+            Some(lanes::Input::TooLong) => {
+                error(lanes::too_long())?;
+                continue;
+            }
+            None => {
+                eof = true;
+                continue;
+            }
         };
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;

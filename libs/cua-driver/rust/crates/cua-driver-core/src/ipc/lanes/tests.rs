@@ -23,6 +23,34 @@ async fn cancelled_partial_reads_resume_and_incomplete_commands_never_run() {
     assert!(line(&json!("12345"), 7).is_err());
 }
 
+#[tokio::test]
+async fn a_line_over_the_limit_is_skipped_whole() {
+    // The second line fills the buffer several times before it ends.
+    let sent = b"first\n12345678901234567890123\n1234567\n12345678\nlast\n";
+    let mut input = Lines::new(&sent[..], 8);
+    for expected in [
+        Input::Line(b"first\n".into()),
+        Input::TooLong,
+        Input::Line(b"1234567\n".into()),
+        Input::TooLong,
+        Input::Line(b"last\n".into()),
+    ] {
+        assert_eq!(input.next_input().await.unwrap(), Some(expected));
+    }
+    assert_eq!(input.next_input().await.unwrap(), None);
+
+    // It is reported before it ends, and a cancelled read resumes inside it.
+    let (mut tx, rx) = tokio::io::duplex(100);
+    let mut input = Lines::new(BufReader::new(rx), 8);
+    tx.write_all(b"123456789").await.unwrap();
+    assert_eq!(input.next_input().await.unwrap(), Some(Input::TooLong));
+    let rest = tokio::time::timeout(Duration::from_millis(10), input.next_input());
+    assert!(rest.await.is_err());
+    tx.write_all(b"0\nok\n").await.unwrap();
+    let next = input.next_input().await.unwrap();
+    assert_eq!(next, Some(Input::Line(b"ok\n".into())));
+}
+
 #[test]
 fn malformed_or_duplicate_commands_neither_initialize_nor_interrupt_the_actor() {
     let mut commands = Commands::default();

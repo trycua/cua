@@ -150,6 +150,25 @@ pub struct Lines<R> {
     reader: R,
     partial: Vec<u8>,
     limit: usize,
+    /// The next bytes still belong to a line already reported as too long.
+    skipping: bool,
+}
+
+/// What a client sent on one line.
+#[derive(Debug, PartialEq)]
+pub enum Input {
+    Line(Vec<u8>),
+    /// The line reached the limit. None of it is kept.
+    TooLong,
+}
+
+/// The reply to [`Input::TooLong`]. The id is in the line nobody kept.
+pub fn too_long() -> Response {
+    Response::error(
+        Value::Null,
+        -32600,
+        format!("Request exceeds {MAX_COMMAND} bytes. Nothing was run. Send it in smaller parts."),
+    )
 }
 
 impl<R: AsyncBufRead + Unpin> Lines<R> {
@@ -158,6 +177,7 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
             reader,
             partial: Vec::new(),
             limit,
+            skipping: false,
         }
     }
 
@@ -165,20 +185,39 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
         self.reader
     }
 
+    /// The next line from a peer that keeps to the limit.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>> {
-        let room = self.limit - self.partial.len();
-        let n = (&mut self.reader)
-            .take(room as u64)
-            .read_until(b'\n', &mut self.partial)
-            .await?;
-        if n == 0 && self.partial.is_empty() {
-            return Ok(None);
+        Ok(match self.next_input().await? {
+            Some(Input::Line(line)) => Some(line),
+            Some(Input::TooLong) => bail!("oversized control line"),
+            None => None,
+        })
+    }
+
+    /// The next line from a client that may exceed the limit. The line after
+    /// one that is too long is read from its start.
+    pub async fn next_input(&mut self) -> Result<Option<Input>> {
+        loop {
+            let room = self.limit - self.partial.len();
+            (&mut self.reader)
+                .take(room as u64)
+                .read_until(b'\n', &mut self.partial)
+                .await?;
+            let ended = self.partial.last() == Some(&b'\n');
+            if !ended && self.partial.len() < self.limit {
+                ensure!(self.partial.is_empty(), "truncated control line");
+                return Ok(None);
+            }
+            let line = std::mem::take(&mut self.partial);
+            if std::mem::replace(&mut self.skipping, !ended) {
+                continue;
+            }
+            return Ok(Some(if ended {
+                Input::Line(line)
+            } else {
+                Input::TooLong
+            }));
         }
-        ensure!(
-            self.partial.last() == Some(&b'\n'),
-            "truncated or oversized control line"
-        );
-        Ok(Some(std::mem::take(&mut self.partial)))
     }
 }
 

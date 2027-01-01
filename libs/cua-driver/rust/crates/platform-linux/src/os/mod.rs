@@ -365,14 +365,13 @@ fn bring_to_front(pid: u32, named: Option<u64>) -> Result<Activation, Refusal> {
         crate::wayland::activate_window(window, Some(pid)).map_err(input_refusal)?;
         return Ok(done);
     }
-    let was_focused = foreground::is_active_and_focused(window);
     done.path = "x11_net_active_window";
     let activation = crate::input::x11_activate_window_persistent(window).map_err(input_refusal)?;
     done.previous = activation.previous;
     done.restored = foreground::confirm_persistent_activation(
         window,
         done.previous,
-        was_focused,
+        activation.was_focused,
         activation.was_minimized,
     )
     .map_err(input_refusal)?;

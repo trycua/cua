@@ -428,10 +428,14 @@ impl X {
         let _ = self.conn.flush();
     }
 
-    /// Pipeline the prior active window and the target's minimized state in one
-    /// round trip. Map a minimized target (ICCCM §4.1.4) before requesting
-    /// `_NET_ACTIVE_WINDOW`, then return both pre-activation observations.
-    pub(super) fn activate_for_bring_to_front(&self, target: Window) -> (Option<Window>, bool) {
+    /// Pipeline the prior active window, core input focus, and the target's
+    /// minimized state in one round trip. Map a minimized target (ICCCM §4.1.4)
+    /// before requesting `_NET_ACTIVE_WINDOW`, then return `(prior, was_focused,
+    /// was_minimized)`.
+    pub(super) fn activate_for_bring_to_front(
+        &self,
+        target: Window,
+    ) -> (Option<Window>, bool, bool) {
         let active = self.conn.get_property(
             false,
             self.root,
@@ -440,17 +444,29 @@ impl X {
             0,
             1,
         );
+        let focus = self.conn.get_input_focus();
         let was_minimized = self.is_minimized(target) == Some(true);
         let prior = active
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .and_then(|reply| reply.value32()?.next())
             .filter(|v| *v != 0);
+        let focused = focus
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+            .filter(|&w| w > 1);
+        let active_matches = match prior {
+            Some(window) => window == target,
+            None => self.window_manager().is_none(),
+        };
+        let was_focused =
+            active_matches && focused.is_some_and(|window| self.is_within(window, target));
         if was_minimized {
             let _ = self.conn.map_window(target);
         }
         self.activate(target, prior.unwrap_or_default());
-        (prior, was_minimized)
+        (prior, was_focused, was_minimized)
     }
 
     /// `IconicState` can also mean shaded or on another desktop, and Mutter

@@ -395,7 +395,7 @@ impl X11 {
     }
 
     /// Whether `focused` is `target` or one of its descendants.
-    fn is_within(&self, focused: Window, target: Window) -> bool {
+    pub(super) fn is_within(&self, focused: Window, target: Window) -> bool {
         self.ancestors(focused).any(|w| w == target)
     }
 
@@ -1148,20 +1148,6 @@ pub fn activate(
     })
 }
 
-/// Whether `xid` currently holds core input focus (and `_NET_ACTIVE_WINDOW`
-/// when an EWMH window manager is present). Returns `false` if the display
-/// cannot be reached or `xid` is out of range.
-pub fn is_active_and_focused(xid: u64) -> bool {
-    let Ok(target) = Window::try_from(xid) else {
-        return false;
-    };
-    let Ok(x) = X11::open() else {
-        return false;
-    };
-    let require_active = x.window_manager().is_some() || x.active_window().is_some();
-    (!require_active || x.active_window() == Some(target)) && x.focus_is_within(target)
-}
-
 /// Wait for a persistent X11 activation (`bring_to_front`) to take focus and
 /// for the target client to finish processing the focus change before
 /// returning. When no EWMH window manager is present, confirms only core input
@@ -1709,16 +1695,15 @@ mod persistent_activation_tests {
 
     fn activate(target: Window, expected_minimized: bool) -> Result<bool> {
         let xid = u64::from(target);
-        let was_focused = is_active_and_focused(xid);
         let activation = x11_activate_window_persistent(xid).unwrap();
         assert_eq!(activation.was_minimized, expected_minimized);
-        if was_focused {
+        if activation.was_focused && activation.previous.is_some() {
             assert_eq!(activation.previous, Some(xid));
         }
         confirm_persistent_activation(
             xid,
             activation.previous,
-            was_focused,
+            activation.was_focused,
             activation.was_minimized,
         )
     }

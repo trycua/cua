@@ -1763,6 +1763,7 @@ fn thaw_device(display: *mut x11::xlib::Display, device_id: i32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PersistentActivation {
     pub previous: Option<u64>,
+    pub was_focused: bool,
     pub was_minimized: bool,
 }
 
@@ -1771,10 +1772,11 @@ pub struct PersistentActivation {
 pub fn x11_activate_window_persistent(xid: u64) -> Result<PersistentActivation> {
     let x = focus_guard::X::open()?;
     let target = Window::try_from(xid)?;
-    let (prior, was_minimized) = x.activate_for_bring_to_front(target);
+    let (prior, was_focused, was_minimized) = x.activate_for_bring_to_front(target);
     x.set_focus(target, InputFocus::PARENT);
     Ok(PersistentActivation {
         previous: prior.map(u64::from),
+        was_focused,
         was_minimized,
     })
 }

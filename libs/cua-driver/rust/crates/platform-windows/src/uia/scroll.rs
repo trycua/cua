@@ -40,10 +40,12 @@ use std::mem::ManuallyDrop;
 use std::thread::sleep;
 use std::time::Duration;
 
+use crate::scroll_amount::{step_amounts, Amount};
+use cua_driver_contract::{ScrollBy, ScrollDirection};
 use windows::core::Interface;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomationElement, IUIAutomationScrollItemPattern, IUIAutomationScrollPattern,
+    IUIAutomationElement, IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, ScrollAmount,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
     ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ScrollItemPatternId,
     UIA_ScrollPatternId,
@@ -127,7 +129,18 @@ pub unsafe fn scroll_into_view_and_recenter(
         .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable))
 }
 
-/// Scroll a cached UIA scroll container in the requested direction.
+fn native_amount(amount: Amount) -> ScrollAmount {
+    match amount {
+        Amount::LargeDecrement => ScrollAmount_LargeDecrement,
+        Amount::SmallDecrement => ScrollAmount_SmallDecrement,
+        Amount::None => ScrollAmount_NoAmount,
+        Amount::LargeIncrement => ScrollAmount_LargeIncrement,
+        Amount::SmallIncrement => ScrollAmount_SmallIncrement,
+    }
+}
+
+/// Scroll a cached UIA scroll container by `amount` lines or pages in the
+/// requested direction.
 ///
 /// WebView2/Tauri content can expose a real `ScrollPattern` even though its
 /// top-level host HWND ignores `WM_VSCROLL`. Keeping this on the UIA channel
@@ -147,7 +160,8 @@ pub unsafe fn scroll_into_view_and_recenter(
 /// covers `settle`, because the renderer handles the scroll on a later turn.
 pub unsafe fn scroll_element(
     element_ptr: usize,
-    direction: &str,
+    direction: ScrollDirection,
+    by: ScrollBy,
     amount: u32,
     shield_hwnd: isize,
     settle: Duration,
@@ -163,22 +177,13 @@ pub unsafe fn scroll_element(
     let scroll = pattern
         .cast::<IUIAutomationScrollPattern>()
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern cast failed: {e}"))?;
-    let vertical = match direction {
-        "up" => ScrollAmount_LargeDecrement,
-        "down" => ScrollAmount_LargeIncrement,
-        "left" => ScrollAmount_LargeDecrement,
-        "right" => ScrollAmount_LargeIncrement,
-        other => anyhow::bail!("unknown scroll direction {other:?}"),
-    };
-    let horizontal = matches!(direction, "left" | "right");
+    let (horizontal, vertical) = step_amounts(direction, by);
+    let (horizontal, vertical) = (native_amount(horizontal), native_amount(vertical));
     crate::uia::fg_bypass::run_with_uwp_bypass(shield_hwnd, || {
         for _ in 0..amount.max(1) {
-            let result = if horizontal {
-                scroll.Scroll(vertical, ScrollAmount_NoAmount)
-            } else {
-                scroll.Scroll(ScrollAmount_NoAmount, vertical)
-            };
-            result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
+            scroll
+                .Scroll(horizontal, vertical)
+                .map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
         }
         // Keep the shield up while the host handles the queued scroll.
         sleep(settle);

@@ -533,8 +533,16 @@ fn a_scroll_the_element_does_not_support_keeps_its_reference() {
     let hits = Box::leak(Box::new(AtomicUsize::new(0)));
     let ptr = make_fake(hits);
     let snapshot = snapshot_with(vec![ptr]);
-    let scrolled =
-        unsafe { crate::uia::scroll::scroll_element(ptr, "down", 1, 0, std::time::Duration::ZERO) };
+    let scrolled = unsafe {
+        crate::uia::scroll::scroll_element(
+            ptr,
+            cua_driver_contract::ScrollDirection::Down,
+            cua_driver_contract::ScrollBy::Line,
+            1,
+            0,
+            std::time::Duration::ZERO,
+        )
+    };
     assert!(scrolled.is_err());
     assert_eq!(refcount(ptr), 1);
     drop(snapshot);

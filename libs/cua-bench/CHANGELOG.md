@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.82](https://github.com/trycua/cua/compare/bench-v0.4.81...bench-v0.4.82) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-bench:** score OSWorld refusals given in the agent's answer ([#11807](https://github.com/trycua/cua/issues/11807)) ([5b284d6](https://github.com/trycua/cua/commit/5b284d6a0f5e14d2af889b3c8374b00044660696))
+
 ## [0.4.81](https://github.com/trycua/cua/compare/bench-v0.4.80...bench-v0.4.81) (2027-01-01)
 
 

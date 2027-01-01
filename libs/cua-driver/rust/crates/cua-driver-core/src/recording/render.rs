@@ -126,7 +126,8 @@ pub fn render(
         //         expressions from `build_xy_expressions`
         //   - d=1: produce one output frame per input frame (zoompan's
         //         default is 90 which is a slideshow assumption)
-        //   - fps=30: target frame rate
+        //   - fps=30: target frame rate, which `zoomed_source` gives the
+        //         input too
         //   - s=WxH: output size matches input
         let video_w = traj.metadata.video_width as f64;
         let video_h = traj.metadata.video_height as f64;
@@ -226,14 +227,24 @@ pub fn render(
 /// Makes the frame size even, as the codec needs, and ends every graph.
 const GRAPH_TAIL: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]";
 
+/// The start of a graph: the source video, zoomed when there is a zoom chain.
+///
+/// zoompan emits one frame at its own fixed rate for every input frame, so
+/// the recording has to be at that rate going in. Otherwise a recording that
+/// holds frames only for screen changes (ScreenCaptureKit) plays too fast, and
+/// the zooms miss their clicks.
+fn zoomed_source(zoom_chain: &str) -> String {
+    if zoom_chain.is_empty() {
+        "[0:v]".to_owned()
+    } else {
+        format!("[0:v]fps=30,{zoom_chain},")
+    }
+}
+
 /// Build the filter graph that (optionally) zooms the stream and leaves its
 /// timeline alone.
 fn build_zoom_graph(zoom_chain: &str) -> String {
-    if zoom_chain.is_empty() {
-        format!("[0:v]{GRAPH_TAIL}")
-    } else {
-        format!("[0:v]{zoom_chain},{GRAPH_TAIL}")
-    }
+    format!("{}{GRAPH_TAIL}", zoomed_source(zoom_chain))
 }
 
 /// Build the filter graph that cuts the (optionally zoomed) stream into
@@ -251,15 +262,7 @@ fn build_fast_forward_graph(
     label_height: Option<u32>,
 ) -> String {
     let n = segments.len();
-    let mut graph = String::from("[0:v]");
-    if !zoom_chain.is_empty() {
-        // zoompan emits one frame per input frame at its own fixed rate, so
-        // a variable-rate recording has to be constant-rate going in, or
-        // its output timestamps drift away from the turn times.
-        graph.push_str("fps=30,");
-        graph.push_str(zoom_chain);
-        graph.push(',');
-    }
+    let mut graph = zoomed_source(zoom_chain);
     graph.push_str(&format!("fps=30,settb=AVTB,split={n}"));
     for i in 0..n {
         graph.push_str(&format!("[s{i}]"));
@@ -578,6 +581,66 @@ mod tests {
             select_by_time(&branches).unwrap(),
             "if(lt(time,2),if(lt(time,1),b0,b1),if(lt(time,3),b2,if(lt(time,4),b3,b4)))"
         );
+    }
+
+    #[test]
+    fn only_a_zoomed_graph_changes_the_frame_rate() {
+        assert_eq!(
+            build_zoom_graph("zoompan=z='1'"),
+            "[0:v]fps=30,zoompan=z='1',pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        );
+        assert_eq!(
+            build_zoom_graph(""),
+            "[0:v]pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p[out]"
+        );
+    }
+
+    /// Runs the real ffmpeg. ScreenCaptureKit records no frames while the
+    /// screen is still, and a recording can also be faster than 30 fps.
+    #[test]
+    fn a_zoomed_recording_keeps_its_length_at_any_frame_rate() {
+        let Some(ffmpeg) = find_ffmpeg().filter(|_| find_ffprobe().is_some()) else {
+            eprintln!("skipping: ffmpeg and ffprobe are not installed");
+            return;
+        };
+        for source in [
+            // Six seconds with no frames between the first and the last.
+            "testsrc=size=160x120:rate=30:duration=6,select='lt(t,1)+gt(t,5)'",
+            "testsrc=size=160x120:rate=60:duration=6",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let made = Command::new(&ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", source])
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                // Older ffmpeg fills gaps with repeated frames for MP4.
+                .args(["-f", "matroska"])
+                .arg(root.join("recording.mp4"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            std::fs::write(
+                root.join("session.json"),
+                r#"{"video":{"width":160,"height":120}}"#,
+            )
+            .unwrap();
+            let turn = root.join("turn-00001");
+            std::fs::create_dir(&turn).unwrap();
+            std::fs::write(
+                turn.join("action.json"),
+                r#"{"tool":"click","arguments":{"x":40,"y":30},"t_ms_from_session_start":5200}"#,
+            )
+            .unwrap();
+
+            let output = root.join("rendered.mp4");
+            let done = render(root, &output, &RenderOptions::default()).unwrap();
+            assert_eq!(done.zoom_region_count, 1);
+            let rendered_ms = probe_duration_ms(&output).unwrap();
+            assert!(
+                (rendered_ms - 6000.0).abs() < 150.0,
+                "{source}: {rendered_ms} ms"
+            );
+        }
     }
 
     /// Runs the real ffmpeg. CI's Linux lane installs it.

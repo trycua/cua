@@ -143,6 +143,12 @@ export function readExperiments(raw: string | undefined): Experiments {
 export function tauriVolumeOps(invoke: Invoke, win: HostWindow): Handlers {
   const tool = <T>(name: string, args: Record<string, unknown> = {}) => invoke<T>("agents_tool", { tool: name, args });
   const maybe = <T>(name: string) => tool<unknown>(name).then(object<T>, () => null);
+  /** A failed read of who has access, or who asks for it, says so: an empty list means nobody. */
+  const access = <T>(name: string, key: string) =>
+    tool<unknown>(name).then(
+      (v) => ({ rows: list<T>(v, key), error: undefined }),
+      (e: unknown) => ({ rows: [] as T[], error: e instanceof Error ? e.message : String(e) }),
+    );
   const done = async (p: Promise<unknown>) => {
     await p;
     return null;
@@ -151,8 +157,8 @@ export function tauriVolumeOps(invoke: Invoke, win: HostWindow): Handlers {
   return {
     "volume.overview": async () => {
       const [requests, grants, mount, sync, env, homeDir] = await Promise.all([
-        tool<unknown>("volume_requests").catch(() => null),
-        tool<unknown>("volume_grants").catch(() => null),
+        access<DriveRequestInput>("volume_requests", "requests"),
+        access<DriveGrantInput>("volume_grants", "grants"),
         maybe<DriveMountInput>("volume_mount_status"),
         maybe<DriveSyncInput>("volume_sync_status"),
         invoke<{ platform?: string } | null>("get_environment").catch(() => null),
@@ -163,8 +169,10 @@ export function tauriVolumeOps(invoke: Invoke, win: HostWindow): Handlers {
       return {
         os,
         home: homeDir,
-        requests: list<DriveRequestInput>(requests, "requests"),
-        grants: list<DriveGrantInput>(grants, "grants"),
+        requests: requests.rows,
+        requestsError: requests.error,
+        grants: grants.rows,
+        grantsError: grants.error,
         mount,
         sync,
       };

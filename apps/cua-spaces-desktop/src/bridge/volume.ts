@@ -45,17 +45,25 @@ export function volumeMethods(ctx: BridgeContext): Handlers {
     "volume.overview": async () => {
       const t = tool("Cua Volume");
       const quiet = (name: string) => t(name).catch(() => null);
+      // A failed read of who has access, or who asks for it, says so: an empty list means nobody.
+      const access = (name: string, key: string) =>
+        t(name).then(
+          (v) => ({ rows: list(v, key), error: undefined }),
+          (e: unknown) => ({ rows: [], error: e instanceof Error ? e.message : String(e) }),
+        );
       const [requests, grants, mount, sync] = await Promise.all([
-        quiet("volume_requests"),
-        quiet("volume_grants"),
+        access("volume_requests", "requests"),
+        access("volume_grants", "grants"),
         quiet("volume_mount_status"),
         quiet("volume_sync_status"),
       ]);
       return {
         os: osWord(ctx.platform),
         home: hostParts(ctx).storage.answers.home,
-        requests: list(requests, "requests"),
-        grants: list(grants, "grants"),
+        requests: requests.rows,
+        requestsError: requests.error,
+        grants: grants.rows,
+        grantsError: grants.error,
         mount: obj(mount),
         sync: obj(sync),
       };

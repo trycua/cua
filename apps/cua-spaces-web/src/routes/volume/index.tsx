@@ -39,19 +39,29 @@ function VolumePage() {
 }
 
 function VolumeBody() {
-  const { view, unsupported, act, spaceErrors } = useVolume();
+  const { view, error, requestsError, grantsError, retry, act, spaceErrors } = useVolume();
 
-  if (!view) return <div className="h-full" aria-busy="true" />;
-  if (unsupported) {
+  if (!view && error !== null) {
     return (
       <Page className="max-w-3xl">
-        <PageHeader title={view.title} />
-        <EmptyState icon={<HardDriveIcon />} title="Not available here">
-          This window can't reach Cua Volume yet. Open it from the Cua Spaces app.
-        </EmptyState>
+        <PageHeader title="Volume" />
+        <div role="alert" data-drive-read-error="">
+          <EmptyState
+            icon={<HardDriveIcon />}
+            title="Couldn't load Cua Volume"
+            action={
+              <Button variant="secondary" onClick={retry}>
+                Try again
+              </Button>
+            }
+          >
+            {error}
+          </EmptyState>
+        </div>
       </Page>
     );
   }
+  if (!view) return <div className="h-full" aria-busy="true" />;
 
   const send = (a: DriveAction) => act(a);
   return (
@@ -80,7 +90,11 @@ function VolumeBody() {
           </Section>
         ) : null}
 
-        {view.requests.length > 0 ? (
+        {requestsError !== null ? (
+          <Section title={view.requestsTitle} kind="requests">
+            <ReadFailed what="Couldn't load who is asking for access." why={requestsError} onRetry={retry} />
+          </Section>
+        ) : view.requests.length > 0 ? (
           <Section title={view.requestsTitle} kind="requests">
             {view.requests.map((l) => (
               <Line
@@ -96,7 +110,9 @@ function VolumeBody() {
         ) : null}
 
         <Section title={view.grantsTitle} kind="grants">
-          {view.grants.length === 0 ? (
+          {grantsError !== null ? (
+            <ReadFailed what="Couldn't load who has access." why={grantsError} onRetry={retry} />
+          ) : view.grants.length === 0 ? (
             <p className="px-4 py-3 text-[13px] text-muted-foreground" data-drive-grants-empty="">
               {view.grantsEmpty}
             </p>
@@ -168,6 +184,21 @@ function Section({ title, kind, children }: { title?: string; kind?: string; chi
       {title ? <SectionHeading data-drive-section-title="">{title}</SectionHeading> : null}
       <GroupedSection>{children}</GroupedSection>
     </section>
+  );
+}
+
+/** In place of a list that could not be read, so it never looks empty. */
+function ReadFailed({ what, why, onRetry }: { what: string; why: string; onRetry: () => void }) {
+  return (
+    <div className="flex items-center gap-3 px-4 py-3 text-[13px]" role="alert" data-drive-list-error="">
+      <div className="min-w-0 flex-1">
+        <p>{what}</p>
+        <p className="mt-0.5 text-xs break-words text-muted-foreground">{why}</p>
+      </div>
+      <Button size="sm" variant="secondary" onClick={onRetry}>
+        Try again
+      </Button>
+    </div>
   );
 }
 

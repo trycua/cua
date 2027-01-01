@@ -202,7 +202,11 @@ export interface VolumeOverview {
   os: SpaceOs;
   home: string | null;
   requests: DriveRequestInput[];
+  /** Why `requests` could not be read (it is empty then); absent once read. */
+  requestsError?: string;
   grants: DriveGrantInput[];
+  /** Why `grants` could not be read (it is empty then); absent once read. */
+  grantsError?: string;
   /** Null when the daemon could not answer. */
   mount: DriveMountInput | null;
   sync: DriveSyncInput | null;

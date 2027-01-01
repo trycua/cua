@@ -17,7 +17,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
-import { isUnsupported } from "./adapter";
 import type { CoreClient } from "./core";
 import type { OnboardingFlowState } from "./contracts/onboarding";
 import {
@@ -43,6 +42,7 @@ import {
   type StorageAction,
   type StorageRequest,
 } from "./contracts/volume";
+import { stripInternalPrefixes } from "./friendly-errors";
 import { useBridge } from "./hooks";
 import { Reads } from "./reads";
 
@@ -269,8 +269,13 @@ export function useExperimentFlags(): Experiments | null {
 export interface VolumeHook {
   /** The page as the core draws it; null until the first read. */
   view: DriveView | null;
-  /** The host can't read the volume (no daemon tools here). */
-  unsupported: boolean;
+  /** Why nothing could be read yet, while `view` is null; null otherwise. */
+  error: string | null;
+  /** Why the requests, or the grants, in `view` could not be read: an empty list means nobody only when null. */
+  requestsError: string | null;
+  grantsError: string | null;
+  /** Reads the page again, after a failed read. */
+  retry(): void;
   /** Sends a page action; runs the command the core asks for. */
   act(action: DriveAction): void;
   /** The Spaces the daemon reports without a Cua Volume, and why. */
@@ -280,13 +285,19 @@ export interface VolumeHook {
 /** How often the sync status is read while the page shows (the native app's 5 s). */
 export const VOLUME_SYNC_POLL_MS = 5_000;
 
+const NO_ACCESS_ERRORS = { requestsError: null, grantsError: null };
+
+/** A failed read's reason in plain words (null: it was read). */
+const readError = (raw: string | undefined): string | null => (raw === undefined ? null : stripInternalPrefixes(raw) || "No reason was given.");
+
 /** The Volume page (`PersistentModel.sendDrive`). */
 export function useVolume(now: () => number = Date.now): VolumeHook {
   const { core, data } = useBridge();
   const pinned = useVolumePins().volume;
   const [input, setInput] = useState<DriveInput | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [accessErrors, setAccessErrors] = useState<Pick<VolumeHook, "requestsError" | "grantsError">>(NO_ACCESS_ERRORS);
   const [state, setState] = useState<DriveState>(() => driveInitial(core));
-  const [unsupported, setUnsupported] = useState(false);
   const current = useRef(state);
   current.current = state;
 
@@ -295,8 +306,17 @@ export function useVolume(now: () => number = Date.now): VolumeHook {
     () =>
       new Reads<"overview">(async () => {
         if (!data) return;
-        const o = await data.call("volume.overview", {});
-        setInput({ requests: o.requests, grants: o.grants, mount: o.mount, sync: o.sync, home: o.home });
+        await data.call("volume.overview", {}).then(
+          (o) => {
+            setInput({ requests: o.requests, grants: o.grants, mount: o.mount, sync: o.sync, home: o.home });
+            setAccessErrors({ requestsError: readError(o.requestsError), grantsError: readError(o.grantsError) });
+            setError(null);
+          },
+          (e: unknown) => {
+            setError(readError(message(e)));
+            throw e;
+          },
+        );
       }),
     [data],
   );
@@ -315,14 +335,9 @@ export function useVolume(now: () => number = Date.now): VolumeHook {
   useEffect(() => {
     if (!data || pinned) return;
     let live = true;
-    reads.fresh("overview").then(
-      () => live && reduce({ type: "done" }),
-      (e: unknown) => {
-        if (!live) return;
-        if (isUnsupported(e)) setUnsupported(true);
-        reduce({ type: "failed", error: message(e) });
-      },
-    );
+    // A failed first read is `error`, not the core's: the next good read clears it.
+    const loaded = () => live && reduce({ type: "done" });
+    reads.fresh("overview").then(loaded, loaded);
     const id = setInterval(() => void reads.join("overview").catch(() => {}), VOLUME_SYNC_POLL_MS);
     return () => {
       live = false;
@@ -373,13 +388,17 @@ export function useVolume(now: () => number = Date.now): VolumeHook {
   if (pinned)
     return {
       view: driveView(core, pinned.input, pinned.state),
-      unsupported: false,
+      error: null,
+      ...NO_ACCESS_ERRORS,
+      retry: () => {},
       act,
       spaceErrors: spaceVolumeErrors(pinned.input.sync, pinned.input.mount),
     };
   return {
     view: input ? driveView(core, { ...input, nowMs: now() }, state) : null,
-    unsupported,
+    error: input ? null : error,
+    ...accessErrors,
+    retry: () => void reads.fresh("overview").catch(() => {}),
     act,
     spaceErrors: spaceVolumeErrors(input?.sync, input?.mount),
   };

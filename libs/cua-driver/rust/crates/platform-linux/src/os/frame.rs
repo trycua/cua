@@ -6,6 +6,7 @@
 
 use super::observe::Window;
 use crate::{
+    desktop::{Compositor, Desktop},
     wayland::{self, shell_helper::WindowFrameFailure},
     x11,
 };
@@ -31,6 +32,11 @@ fn route_for_session(on_wayland: bool) -> ActionTransport {
     } else {
         ActionTransport::LinuxX11ConfigureWindow
     }
+}
+
+fn wayland_frame_supported(desktop: Desktop, session_has_helper: bool) -> bool {
+    session_has_helper
+        && matches!(desktop, Desktop::Wayland(compositor) if compositor != Compositor::Injected)
 }
 
 fn map_wayland_frame_failure(pid: u32, id: u64, failure: WindowFrameFailure) -> Refusal {
@@ -76,14 +82,29 @@ fn map_wayland_frame_failure(pid: u32, id: u64, failure: WindowFrameFailure) -> 
         WindowFrameFailure::Failed(detail) => {
             Refusal::failed(detail).reason("set_window_frame_failed")
         }
+        WindowFrameFailure::Uncertain(detail) => {
+            Refusal::uncertain(detail).reason("set_window_frame_failed")
+        }
     }
 }
 
 pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
-    let to = whole_pixels(to)?;
     let target = window.target();
     let (pid, id) = (target.pid.0, target.window.0);
     let on_wayland = wayland::is_wayland();
+    if on_wayland
+        && !wayland_frame_supported(
+            crate::desktop::desktop(),
+            wayland::shell_helper::session_has_helper(),
+        )
+    {
+        return Err(map_wayland_frame_failure(
+            pid,
+            id,
+            WindowFrameFailure::HelperUnavailable,
+        ));
+    }
+    let to = whole_pixels(to)?;
     let read = || {
         let windows = if on_wayland {
             wayland::shell_helper::list_windows(Some(pid)).unwrap_or_default()
@@ -98,14 +119,16 @@ pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
             f64::from(seen.height),
         ])
     };
-    let before = read();
-    let lost = if on_wayland {
-        wayland::shell_helper::request_window_frame(id, pid, to)
+    let (before, lost) = if on_wayland {
+        let before = wayland::shell_helper::request_window_frame(id, pid, to)
             .map_err(|failure| map_wayland_frame_failure(pid, id, failure))?;
-        None
+        (Some(before), None)
     } else {
-        x11::request_window_frame(id, pid, to)
-            .map_err(|error| Refusal::failed(error.to_string()).reason("set_window_frame_failed"))?
+        let before = read();
+        let lost = x11::request_window_frame(id, pid, to).map_err(|error| {
+            Refusal::failed(error.to_string()).reason("set_window_frame_failed")
+        })?;
+        (before, lost)
     };
     let requested = to.map(f64::from);
     let mut after = None;
@@ -129,7 +152,7 @@ pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::protocol::ToolResult;
+    use cua_driver_core::{os::Effect, protocol::ToolResult};
 
     #[test]
     fn frame_route_distinguishes_wayland_from_x11() {
@@ -141,6 +164,34 @@ mod tests {
             route_for_session(false),
             ActionTransport::LinuxX11ConfigureWindow
         );
+    }
+
+    #[test]
+    fn wayland_frames_require_an_observed_helper_outside_injected_sessions() {
+        assert!(!wayland_frame_supported(
+            Desktop::Wayland(Compositor::Injected),
+            true
+        ));
+        for compositor in [Compositor::Other, Compositor::Hyprland, Compositor::Niri] {
+            let desktop = Desktop::Wayland(compositor);
+            assert!(!wayland_frame_supported(desktop, false));
+            assert!(wayland_frame_supported(desktop, true));
+        }
+    }
+
+    #[test]
+    fn an_uncertain_wayland_write_reports_an_unknown_effect() {
+        let refusal = map_wayland_frame_failure(
+            42,
+            7,
+            WindowFrameFailure::Uncertain("MoveResize reply was lost".into()),
+        );
+        assert_eq!(refusal.fault().unwrap().effect, Effect::Uncertain);
+        let result: ToolResult = refusal.into();
+        let fields = result.structured_content.unwrap();
+        assert_eq!(fields["code"], "operation_failed");
+        assert_eq!(fields["reason"], "set_window_frame_failed");
+        assert_eq!(fields["effect"], "unknown");
     }
 
     #[test]

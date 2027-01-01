@@ -550,6 +550,11 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
     sole(windows.into_iter().filter(wanted))
 }
 
+/// Whether window enumeration has already verified a helper in this session.
+pub(crate) fn session_has_helper() -> bool {
+    super::compositor_peer::session().shell
+}
+
 /// Fallible GNOME Shell window enumeration via the verified WinRects helper.
 ///
 /// Returns `Ok(None)` when the helper has not been observed on this session
@@ -560,7 +565,7 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let deadline = operation_deadline(CALL_CAP);
     let Some(owner) = shell_owner(false, deadline) else {
-        if super::compositor_peer::session().shell {
+        if session_has_helper() {
             anyhow::bail!("GNOME Shell helper became unavailable");
         }
         return Ok(None);
@@ -743,6 +748,7 @@ pub(crate) enum WindowFrameFailure {
         detail: String,
     },
     Failed(String),
+    Uncertain(String),
 }
 
 fn window_frame_owner<P: ShellOwnerProbe>(probe: &P) -> Result<String, WindowFrameFailure> {
@@ -753,11 +759,20 @@ fn window_frame_owner<P: ShellOwnerProbe>(probe: &P) -> Result<String, WindowFra
     }
 }
 
+fn resolve_frame_owner_and_id<P: ShellOwnerProbe>(
+    probe: &P,
+    window_id: u64,
+) -> Result<(String, u32), WindowFrameFailure> {
+    let owner = window_frame_owner(probe)?;
+    let id = shell_sequence_id(window_id).ok_or(WindowFrameFailure::WindowNotFound)?;
+    Ok((owner, id))
+}
+
 fn verify_frame_target_owner(
     windows: &[ShellWindow],
     window_id: u32,
     expected_pid: u32,
-) -> Result<(), WindowFrameFailure> {
+) -> Result<[f64; 4], WindowFrameFailure> {
     let Some(window) = sole(
         windows
             .iter()
@@ -781,17 +796,29 @@ fn verify_frame_target_owner(
             detail: "popup window cannot be moved or resized".into(),
         });
     }
-    Ok(())
+    let info = &window.info;
+    Ok([
+        f64::from(info.x),
+        f64::from(info.y),
+        f64::from(info.width),
+        f64::from(info.height),
+    ])
 }
 
 fn parse_move_resize_reply(raw: &str) -> Result<(), WindowFrameFailure> {
     let reply: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
-        WindowFrameFailure::Failed(format!(
+        WindowFrameFailure::Uncertain(format!(
             "WinRects MoveResize returned invalid JSON: {error}"
         ))
     })?;
-    if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-        return Ok(());
+    match reply.get("ok").and_then(serde_json::Value::as_bool) {
+        Some(true) => return Ok(()),
+        Some(false) => {}
+        None => {
+            return Err(WindowFrameFailure::Uncertain(
+                "WinRects MoveResize reply lacks a boolean ok field".into(),
+            ));
+        }
     }
     let code = reply
         .get("error")
@@ -832,21 +859,20 @@ fn parse_move_resize_reply(raw: &str) -> Result<(), WindowFrameFailure> {
 /// Move and resize one exact top-level window frame through the verified GNOME
 /// Shell WinRects helper (`org.cua.WinRects.MoveResize`).
 ///
-/// Pre-checks the attested `GetRects` snapshot (rejecting popups and owner
-/// mismatches) and passes `pid` to `MoveResize` so GNOME Shell re-verifies
-/// ownership atomically before mutating the window.
+/// Returns the frame from the attested `GetRects` snapshot used to reject
+/// popups and owner mismatches. GNOME Shell re-verifies `pid` atomically
+/// before mutating the window.
 pub(crate) fn request_window_frame(
     window_id: u64,
     pid: u32,
     [x, y, width, height]: [i32; 4],
-) -> Result<(), WindowFrameFailure> {
-    let id = shell_sequence_id(window_id).ok_or(WindowFrameFailure::WindowNotFound)?;
+) -> Result<[f64; 4], WindowFrameFailure> {
     let deadline = operation_deadline(CALL_CAP);
     let probe = SessionShellProbe {
         deadline,
         recheck_after_version_timeout: true,
     };
-    let owner = window_frame_owner(&probe)?;
+    let (owner, id) = resolve_frame_owner_and_id(&probe, window_id)?;
     let rects_raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)
         .ok_or_else(|| {
             WindowFrameFailure::Failed("GNOME Shell helper GetRects call failed".into())
@@ -854,7 +880,7 @@ pub(crate) fn request_window_frame(
     let windows = parse_shell_windows(&rects_raw, None).ok_or_else(|| {
         WindowFrameFailure::Failed("GNOME Shell helper GetRects returned invalid data".into())
     })?;
-    verify_frame_target_owner(&windows, id, pid)?;
+    let before = verify_frame_target_owner(&windows, id, pid)?;
     let args = [
         id.to_string(),
         pid.to_string(),
@@ -863,6 +889,11 @@ pub(crate) fn request_window_frame(
         width.to_string(),
         height.to_string(),
     ];
+    if Instant::now() >= deadline {
+        return Err(WindowFrameFailure::Failed(
+            "GNOME Shell helper MoveResize timed out before dispatch".into(),
+        ));
+    }
     let reply = transport::call(
         &owner,
         PATH,
@@ -871,9 +902,12 @@ pub(crate) fn request_window_frame(
         deadline,
     )
     .ok_or_else(|| {
-        WindowFrameFailure::Failed("GNOME Shell helper MoveResize call failed".into())
+        WindowFrameFailure::Uncertain(
+            "GNOME Shell helper MoveResize reply was lost or failed after dispatch".into(),
+        )
     })?;
-    parse_move_resize_reply(&reply)
+    parse_move_resize_reply(&reply)?;
+    Ok(before)
 }
 
 fn parse_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
@@ -1473,31 +1507,42 @@ mod tests {
     }
 
     #[test]
-    fn window_frame_needs_a_verified_helper_at_api_15_and_exact_owner() {
+    fn window_frame_checks_helper_support_before_narrowing_the_id() {
         let with_api = |version| FakeShellBus {
             version,
             ..FakeShellBus::genuine()
         };
         assert_eq!(
-            window_frame_owner(&with_api(Some(MOVE_RESIZE_API_VERSION))).as_deref(),
-            Ok(":1.97")
+            resolve_frame_owner_and_id(&with_api(Some(MOVE_RESIZE_API_VERSION)), 438),
+            Ok((":1.97".into(), 438))
+        );
+        let wide_id = u64::from(u32::MAX) + 1;
+        let no_helper = FakeShellBus::genuine().with_names(vec![], vec![":1.97"]);
+        assert_eq!(
+            resolve_frame_owner_and_id(&no_helper, wide_id),
+            Err(WindowFrameFailure::HelperUnavailable)
         );
         assert_eq!(
-            window_frame_owner(&with_api(Some(14))),
+            resolve_frame_owner_and_id(&with_api(Some(14)), wide_id),
             Err(WindowFrameFailure::HelperTooOld { api: Some(14) })
         );
         assert_eq!(
-            window_frame_owner(&with_api(None)),
+            resolve_frame_owner_and_id(&with_api(None), wide_id),
             Err(WindowFrameFailure::HelperTooOld { api: None })
         );
-        let no_helper = FakeShellBus::genuine().with_names(vec![], vec![":1.97"]);
         assert_eq!(
-            window_frame_owner(&no_helper),
-            Err(WindowFrameFailure::HelperUnavailable)
+            resolve_frame_owner_and_id(&with_api(Some(15)), wide_id),
+            Err(WindowFrameFailure::WindowNotFound)
         );
+    }
 
+    #[test]
+    fn window_frame_returns_geometry_only_for_the_verified_top_level() {
         let windows = parse_shell_windows(SIBLINGS, None).unwrap();
-        assert_eq!(verify_frame_target_owner(&windows, 438, 6079), Ok(()));
+        assert_eq!(
+            verify_frame_target_owner(&windows, 438, 6079),
+            Ok([600.0, 0.0, 400.0, 300.0])
+        );
         assert_eq!(
             verify_frame_target_owner(&windows, 47, 6079),
             Err(WindowFrameFailure::WindowPidMismatch {
@@ -1511,7 +1556,10 @@ mod tests {
         );
         let popup_raw = r#"[{"id":21,"pid":275,"title":"Main","x":0,"y":0,"w":640,"h":480,"popup":false},{"id":22,"pid":275,"title":"","x":10,"y":20,"w":140,"h":26,"popup":true}]"#;
         let with_popup = parse_shell_windows(popup_raw, None).unwrap();
-        assert_eq!(verify_frame_target_owner(&with_popup, 21, 275), Ok(()));
+        assert_eq!(
+            verify_frame_target_owner(&with_popup, 21, 275),
+            Ok([0.0, 0.0, 640.0, 480.0])
+        );
         assert_eq!(
             verify_frame_target_owner(&with_popup, 22, 275),
             Err(WindowFrameFailure::FrameNotSettable {
@@ -1519,7 +1567,10 @@ mod tests {
                 detail: "popup window cannot be moved or resized".into(),
             })
         );
+    }
 
+    #[test]
+    fn move_resize_maps_explicit_success_and_refusals() {
         assert_eq!(
             parse_move_resize_reply(r#"{"ok":true,"id":438,"x":-120,"y":-40,"w":760,"h":560}"#),
             Ok(())
@@ -1592,10 +1643,28 @@ mod tests {
                     .into()
             ))
         );
-        assert!(matches!(
-            parse_move_resize_reply("not json"),
-            Err(WindowFrameFailure::Failed(_))
-        ));
+        assert_eq!(
+            parse_move_resize_reply(r#"{"ok":false,"error":"unexpected"}"#),
+            Err(WindowFrameFailure::Failed("unexpected".into()))
+        );
+    }
+
+    #[test]
+    fn move_resize_without_a_boolean_status_has_an_uncertain_effect() {
+        for raw in [
+            "not json",
+            "{}",
+            r#"{"error":"minimized"}"#,
+            r#"{"ok":"false","error":"minimized"}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_move_resize_reply(raw),
+                    Err(WindowFrameFailure::Uncertain(_))
+                ),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

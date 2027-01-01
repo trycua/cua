@@ -20,7 +20,7 @@ use cua_driver_core::single_flight::{run_within, Claim, Refusal, SingleFlight, U
 
 use anyhow::{bail, Context};
 use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, RECT, TRUE};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -29,9 +29,10 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationTogglePattern, TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_IsOffscreenPropertyId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID, UIA_PATTERN_ID,
     UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::IsChild;
@@ -566,7 +567,7 @@ fn try_invoke_in_window_at_point_unbounded(
                 Ok(r) => r,
                 Err(_) => return Unavailable,
             };
-            if !rect_contains_point_inclusive(rect, sx, sy) {
+            if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
                 continue;
             }
             // Accept elements that support EITHER InvokePattern OR
@@ -641,21 +642,20 @@ fn try_invoke_in_window_at_point_unbounded(
             Ok(available) => available,
             Err(outcome) => return outcome,
         };
-        // Qt Invoke can block in a modal event loop (#11784). Recheck the
-        // winner before posting since the layout may have shifted during FindAll.
+        // Qt Invoke can block in a modal loop (#11784). Recheck the hit after the walk.
         let qt = !winner_has_expand && crate::input::delivery::is_qt_native_window(hwnd as u64);
-        let in_document =
-            qt && qt_native_ancestry(&uia, hwnd as u64, &winner, None, Some(cancelled)).is_none();
+        let absent = |id| point_pattern_available(winner.GetCurrentPattern(id)) == Ok(false);
+        let plain = qt && plain_button(winner.CurrentControlType().ok(), absent);
+        let clear = plain
+            && read_current_offscreen(&winner) == Some(false)
+            && qt_native_ancestry(&uia, hwnd as u64, &winner, (sx, sy), Some(cancelled)).is_some();
+        let recheck = should_skip_qt_point_invoke(winner_has_expand, qt, plain, clear)
+            .then(|| winner.CurrentBoundingRectangle());
         if cancelled.load(Ordering::Acquire) {
             return Timeout;
         }
-        if should_skip_qt_point_invoke(winner_has_expand, qt, in_document) {
-            let still_hit = winner.CurrentBoundingRectangle().is_ok_and(|r| {
-                r.right > r.left && r.bottom > r.top && rect_contains_point_inclusive(r, sx, sy)
-            });
-            if cancelled.load(Ordering::Acquire) {
-                return Timeout;
-            }
+        if let Some(bounds) = recheck {
+            let still_hit = bounds.is_ok_and(|r| point_in_rect_half_open((sx, sy), r));
             if !still_hit || !crate::input::point_in_window_bounds(hwnd as u64, sx, sy) {
                 return Unavailable;
             }
@@ -707,47 +707,73 @@ fn try_invoke_in_window_at_point_unbounded(
     }
 }
 
-fn should_skip_qt_point_invoke(has_expand: bool, native_qt: bool, in_document: bool) -> bool {
-    !has_expand && native_qt && !in_document
+fn plain_button(role: Option<UIA_CONTROLTYPE_ID>, absent: impl Fn(UIA_PATTERN_ID) -> bool) -> bool {
+    role == Some(UIA_ButtonControlTypeId)
+        && absent(UIA_TogglePatternId)
+        && absent(UIA_SelectionItemPatternId)
 }
 
-fn rect_contains_point_inclusive(rect: RECT, x: i32, y: i32) -> bool {
-    (rect.left..=rect.right).contains(&x) && (rect.top..=rect.bottom).contains(&y)
+fn should_skip_qt_point_invoke(expand: bool, qt: bool, plain_button: bool, clear: bool) -> bool {
+    !expand && qt && plain_button && clear
 }
 
 fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
     (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
 }
 
-/// Reach the native root without crossing a Document or clipping the button center.
+unsafe fn read_current_offscreen(element: &IUIAutomationElement) -> Option<bool> {
+    // Suppress UIA's default false for unsupported properties.
+    let value = element.GetCurrentPropertyValueEx(UIA_IsOffscreenPropertyId, true);
+    super::variant_bool(&value.ok()?)
+}
+
+fn sibling_covers(point: (i32, i32), rect: RECT, offscreen: impl FnOnce() -> Option<bool>) -> bool {
+    point_in_rect_half_open(point, rect) && offscreen() != Some(true)
+}
+
+/// Qt lists raised windowless overlays after the siblings they cover.
 unsafe fn qt_native_ancestry(
     uia: &IUIAutomation,
     hwnd: u64,
     element: &IUIAutomationElement,
-    center: Option<(i32, i32)>,
+    point: (i32, i32),
     cancelled: Option<&AtomicBool>,
 ) -> Option<()> {
     use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId;
     let root = HWND(hwnd as *mut _);
     let walker = uia.ControlViewWalker().ok()?;
     let mut node = element.clone();
+    let cancelled = || cancelled.is_some_and(|c| c.load(Ordering::Acquire));
+    let mut sibling_budget = 256u16;
     for _ in 0..64 {
         let native = node.CurrentNativeWindowHandle().ok()?;
-        if cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+        if cancelled()
             || node.CurrentControlType().ok()? == UIA_DocumentControlTypeId
             || native_handle_in_other_window(root, Some(native), |p, c| IsChild(p, c).as_bool())
         {
             return None;
         }
         if native == root {
-            return Some(());
+            return (!cancelled()).then_some(());
         }
-        node = walker.GetParentElement(&node).ok()?;
-        if let Some(point) = center {
-            let r = node.CurrentBoundingRectangle().ok()?;
-            if r.right > r.left && r.bottom > r.top && !point_in_rect_half_open(point, r) {
+        let mut sibling = node.clone();
+        loop {
+            sibling = match walker.GetNextSiblingElement(&sibling) {
+                _ if cancelled() => return None,
+                Ok(next) => next,
+                Err(e) if e.code().is_ok() => break,
+                Err(_) => return None,
+            };
+            sibling_budget = sibling_budget.checked_sub(1)?;
+            let rect = sibling.CurrentBoundingRectangle().ok()?;
+            if sibling_covers(point, rect, || read_current_offscreen(&sibling)) {
                 return None;
             }
+        }
+        node = walker.GetParentElement(&node).ok()?;
+        let r = node.CurrentBoundingRectangle().ok()?;
+        if r.right > r.left && r.bottom > r.top && !point_in_rect_half_open(point, r) {
+            return None;
         }
     }
     None
@@ -1160,14 +1186,19 @@ pub(crate) enum QtLiveClickTarget {
 fn classify_qt_live_target(
     enabled: Option<bool>,
     center: Option<(i32, i32)>,
+    rechecked_center: Option<(i32, i32)>,
+    in_window: bool,
     offscreen: Option<bool>,
-    ancestors_ok: bool,
+    ancestors_clear: bool,
 ) -> QtLiveClickTarget {
-    match (enabled, center, offscreen, ancestors_ok) {
-        (Some(false), ..) => QtLiveClickTarget::Disabled,
-        (_, None, ..) => QtLiveClickTarget::Unreadable,
-        (Some(true), Some(point), Some(false), true) => QtLiveClickTarget::Onscreen(point),
-        _ => QtLiveClickTarget::OffscreenOrClipped,
+    use QtLiveClickTarget::*;
+    let clear = in_window && offscreen == Some(false) && ancestors_clear;
+    match (enabled, center, clear) {
+        (Some(false), ..) => Disabled,
+        (_, None, _) => Unreadable,
+        (Some(true), Some(point), true) if rechecked_center == center => Onscreen(point),
+        (Some(true), _, true) => Unreadable,
+        _ => OffscreenOrClipped,
     }
 }
 
@@ -1176,28 +1207,24 @@ pub(crate) fn qt_native_live_click_target_bounded(
     hwnd: u64,
     target: &RetainedElement,
 ) -> Result<QtLiveClickTarget, ()> {
-    use windows::Win32::UI::Accessibility::UIA_IsOffscreenPropertyId;
     let read = move |retained: &RetainedElement| unsafe {
         // The worker owns the reference for the duration of this read.
         let raw = retained.as_ptr() as *mut _;
         let element = IUIAutomationElement::from_raw_borrowed(&raw)?;
         let enabled = retained.element_is_enabled();
-        let center = (enabled != Some(false))
-            .then(|| center_in_window(hwnd, element))
-            .flatten();
-        let offscreen = center.and_then(|_| {
-            // Suppress UIA's default false for unsupported properties.
-            let value = element
-                .GetCurrentPropertyValueEx(UIA_IsOffscreenPropertyId, TRUE.as_bool())
-                .ok()?;
-            super::variant_bool(&value)
+        let read_center = || control_center(element.CurrentBoundingRectangle().ok()?);
+        let center = (enabled != Some(false)).then(read_center).flatten();
+        let in_window = center.is_some_and(|(x, y)| {
+            crate::input::point_in_window_bounds(hwnd, x, y)
+                && crate::input::point_on_virtual_desktop(x, y)
         });
-        let clear = offscreen == Some(false)
-            && center.is_some_and(|(x, y)| crate::input::point_on_virtual_desktop(x, y))
-            && get_uia()
-                .and_then(|uia| qt_native_ancestry(&uia, hwnd, element, center, None))
-                .is_some();
-        Some(classify_qt_live_target(enabled, center, offscreen, clear))
+        let offscreen = in_window.then(|| read_current_offscreen(element)).flatten();
+        let ancestry = || qt_native_ancestry(&get_uia()?, hwnd, element, center?, None);
+        let clear = enabled == Some(true) && offscreen == Some(false) && ancestry().is_some();
+        let recheck = clear.then(read_center).flatten();
+        Some(classify_qt_live_target(
+            enabled, center, recheck, in_window, offscreen, clear,
+        ))
     };
     read_element_bounded(pid, target, "Qt button read", ELEMENT_READ_TIMEOUT, read)
         .map(|read| read.unwrap_or(QtLiveClickTarget::Unreadable))
@@ -1834,49 +1861,116 @@ mod tests {
     }
 
     #[test]
-    fn qt_point_invoke_preserves_webengine_and_expand_collapse() {
-        assert!(should_skip_qt_point_invoke(false, true, false));
-        assert!(!should_skip_qt_point_invoke(false, true, true));
-        assert!(!should_skip_qt_point_invoke(true, true, false));
-        assert!(!should_skip_qt_point_invoke(false, false, false));
+    fn qt_point_invoke_bypass_requires_a_plain_button() {
+        let button = Some(UIA_ButtonControlTypeId);
+        let plain = plain_button(button, |_| true);
+        assert!(should_skip_qt_point_invoke(false, true, plain, true));
+        assert!(!should_skip_qt_point_invoke(false, false, plain, true));
+        assert!(
+            !should_skip_qt_point_invoke(true, true, plain, true),
+            "ExpandCollapse"
+        );
+        for role in [
+            Some(UIA_CheckBoxControlTypeId),
+            Some(UIA_MenuItemControlTypeId),
+            None,
+        ] {
+            let plain = plain_button(role, |_| true);
+            assert!(!should_skip_qt_point_invoke(false, true, plain, true));
+        }
+        for pattern in [UIA_TogglePatternId, UIA_SelectionItemPatternId] {
+            let plain = plain_button(button, |id| id != pattern);
+            assert!(!should_skip_qt_point_invoke(false, true, plain, true));
+        }
     }
 
     #[test]
-    fn qt_posts_only_a_live_visible_center() {
-        use QtLiveClickTarget::*;
-        let initial = RECT {
+    fn qt_point_invoke_preserves_webengine_and_clipped_buttons() {
+        let viewport = RECT {
             left: 10,
             top: 10,
             right: 70,
-            bottom: 30,
+            bottom: 60,
         };
-        let moved = RECT {
-            top: 50,
-            bottom: 70,
-            ..initial
+        let skip = |clear| should_skip_qt_point_invoke(false, true, true, clear);
+        assert!(!skip(false), "WebEngine Document ancestor");
+        assert!(!skip(point_in_rect_half_open((50, 65), viewport)));
+        assert!(skip(point_in_rect_half_open((50, 59), viewport)));
+    }
+
+    #[test]
+    fn raised_qt_sibling_blocks_posting_unless_known_offscreen() {
+        use QtLiveClickTarget::*;
+        let point = (50, 60);
+        let center = Some(point);
+        let overlay = RECT {
+            left: 20,
+            top: 30,
+            right: 80,
+            bottom: 90,
         };
-        let center = control_center(moved);
-        assert_ne!(center, control_center(initial));
+        let classify = classify_qt_live_target;
+        for (offscreen, expected) in [
+            (Some(false), OffscreenOrClipped),
+            (None, OffscreenOrClipped),
+            (Some(true), Onscreen(point)),
+        ] {
+            let clear = !sibling_covers(point, overlay, || offscreen);
+            assert_eq!(
+                should_skip_qt_point_invoke(false, true, true, clear),
+                offscreen == Some(true)
+            );
+            assert_eq!(
+                classify(Some(true), center, center, true, Some(false), clear),
+                expected
+            );
+        }
+        assert!(!sibling_covers((80, 60), overlay, || unreachable!()));
+    }
+
+    #[test]
+    fn qt_posts_only_a_stable_live_center() {
+        use QtLiveClickTarget::*;
+        let center = Some((50, 60));
+        let moved = Some((50, 120));
+        let classify =
+            |first, last| classify_qt_live_target(Some(true), first, last, true, Some(false), true);
+        assert_eq!(classify(center, center), Onscreen((50, 60)));
+        assert_eq!(classify(center, moved), Unreadable);
+        assert_eq!(classify(center, None), Unreadable);
+        assert_eq!(classify(moved, moved), Onscreen((50, 120)));
+    }
+
+    #[test]
+    fn qt_readable_but_hidden_buttons_keep_semantic_delivery() {
+        use QtLiveClickTarget::*;
+        let center = Some((50, 60));
         let classify = classify_qt_live_target;
         assert_eq!(
-            classify(Some(true), center, Some(false), true),
-            Onscreen((40, 60))
+            classify(Some(false), None, None, false, None, false),
+            Disabled
         );
-        assert_eq!(classify(Some(false), None, None, false), Disabled);
-        assert_eq!(classify(Some(true), None, None, false), Unreadable);
+        let empty = control_center(RECT::default());
         assert_eq!(
-            classify(None, center, Some(false), true),
+            classify(Some(true), empty, None, false, None, false),
+            Unreadable
+        );
+        assert_eq!(
+            classify(Some(true), center, None, false, Some(false), true),
+            OffscreenOrClipped
+        );
+        assert_eq!(
+            classify(None, center, None, true, Some(false), true),
             OffscreenOrClipped
         );
         for offscreen in [Some(true), None] {
             assert_eq!(
-                classify(Some(true), center, offscreen, true),
+                classify(Some(true), center, None, true, offscreen, true),
                 OffscreenOrClipped
             );
         }
-        let inside = point_in_rect_half_open(center.unwrap(), initial);
         assert_eq!(
-            classify(Some(true), center, Some(false), inside),
+            classify(Some(true), center, None, true, Some(false), false),
             OffscreenOrClipped
         );
     }
@@ -1893,13 +1987,12 @@ mod tests {
         assert!(!point_in_rect_half_open((40, 30), rect));
         assert!(!point_in_rect_half_open((-10, 60), rect));
         assert!(!point_in_rect_half_open((0, 0), RECT::default()));
-        assert!(rect_contains_point_inclusive(rect, 40, 60));
-        assert!(rect_contains_point_inclusive(rect, -20, 10));
+        assert!(point_in_rect_half_open((39, 59), rect));
         let moved = RECT {
             left: 41,
             right: 101,
             ..rect
         };
-        assert!(!rect_contains_point_inclusive(moved, 40, 60));
+        assert!(!point_in_rect_half_open((39, 59), moved));
     }
 }

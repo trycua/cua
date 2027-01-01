@@ -309,7 +309,8 @@ function repetitiveOverlapLength(before: string, after: string): number {
   return matched;
 }
 
-const URL_PATTERN = /\bhttps?:\/\/[^\s<>"')\]]+/g;
+/** Agents print Markdown: a backtick closes the code span around a URL and is never part of one. */
+const URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`)\]]+/g;
 /** Characters a reported path is made of, slashes between non-empty names. */
 const PATH_RUN = /\/?[\w.@+-]+(?:\/[\w.@+-]+)*/g;
 const PATH_START = /(?<![\w:/])\//;
@@ -360,9 +361,10 @@ function unique(values: string[]): string[] {
   return [...new Set(values)];
 }
 
+/** `value` without the punctuation, or the `*` of Markdown emphasis, that follows it in a sentence. */
 function trimTrailingPunctuation(value: string): string {
   let end = value.length;
-  while (end > 0 && `).,;:'"]`.includes(value.charAt(end - 1))) end--;
+  while (end > 0 && `).,;:'"]*`.includes(value.charAt(end - 1))) end--;
   return value.slice(0, end);
 }
 

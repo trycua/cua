@@ -232,6 +232,17 @@ test("a link or file cut by a poll is reported whole by the next one", () => {
   assert.deepEqual(scrolled.filter((e) => e.kind === "image").map((e) => e.path), ["/workspace/chart.png"])
 })
 
+test("a link in Markdown code or emphasis is reported without the markers", () => {
+  const links = (...tails) => lastPoll(...tails).filter((e) => e.kind === "link").map((e) => e.url)
+  const url = "http://localhost:3000"
+  for (const text of [`\`${url}\``, `**${url}**`, `*${url}*.`, `**\`${url}\`**`, `\`${url}\`, then`, `**${url}.**`]) {
+    assert.deepEqual(links(`Running at ${text}\n`), [url], text)
+  }
+  assert.deepEqual(links("see https://example.com/a*b?q=*&r=1\n"), ["https://example.com/a*b?q=*&r=1"], "a * inside a URL is part of it")
+  // The closing marker can arrive in the next poll: the link was reported already.
+  for (const marker of ["`", "**"]) assert.deepEqual(links(`${marker}${url}`, `${marker}${url}${marker}\n`), [], marker)
+})
+
 test("a link or file reported by one poll is not repeated by the next", () => {
   for (const rest of ["\n", ".\n", " done\n", ")\n"]) {
     const events = lastPoll("https://example.com/x", `https://example.com/x${rest}`)

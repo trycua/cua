@@ -227,9 +227,7 @@ pub(crate) fn send_gtk3_drag(
     drag: &VirtualPointerDrag,
 ) -> Result<PointerEffect> {
     let mut pool = mpx();
-    if req.abandoned().is_some() {
-        return Err(action::out_of_time());
-    }
+    pool.track(req, std::iter::once(cursor_id))?;
     let x = focus_guard::X::open()?;
     let target = drag.target_window;
     if drag.path.len() < 2
@@ -343,6 +341,17 @@ mod tests {
         drop(pool);
         let error = worker.join().unwrap().unwrap_err();
         assert_eq!(error.to_string(), action::out_of_time().to_string());
+        assert!(!lock(&HELD_MPX_KEYS).contains("cancelled"));
+    }
+
+    #[test]
+    fn gtk3_drag_publishes_key_until_pool_guard_drops() {
+        let id = "__cua_runtime_gtk3_pub:default";
+        let mut pool = mpx();
+        pool.track(Request::default(), std::iter::once(id)).unwrap();
+        assert!(lock(&HELD_MPX_KEYS).contains(id));
+        drop(pool);
+        assert!(!lock(&HELD_MPX_KEYS).contains(id));
     }
 
     fn devices() -> (ClaimedPair, Vec<XIDeviceInfo>) {

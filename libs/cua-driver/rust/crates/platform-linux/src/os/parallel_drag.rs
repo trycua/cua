@@ -101,20 +101,20 @@ fn cursor_key<'a>(caller: Option<&str>, id: &'a str) -> Option<&'a str> {
 }
 
 fn x11(req: Request<'_>, state: &State, caller: Option<&str>, drags: &[ScreenDrag]) -> Result<()> {
-    let cursors = drags
+    let cursors: Vec<_> = drags
         .iter()
-        .filter_map(|(id, drag)| Some((cursor_key(caller, id)?, drag)));
+        .filter_map(|(id, drag)| Some((id.as_str(), cursor_key(caller, id)?, drag)))
+        .collect();
     let float = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
-    for (session, drag) in cursors.clone() {
+    for &(_, session, drag) in &cursors {
         let (x, y) = float(drag.path[0]);
         OVERLAY.send(session, OverlayCommand::PinAbove(drag.target_window));
         state.cursor_registry.follow(session, x, y);
         OVERLAY.send(session, OverlayCommand::SetPressed(true));
     }
-    let sent = guarded(req, None, || {
-        send_parallel_drags(req, drags, |id| cursor_key(caller, id))
-    });
-    for (session, drag) in cursors {
+    let key = |id: &str| cursors.iter().find_map(|&(d, k, _)| (d == id).then_some(k));
+    let sent = guarded(req, None, || send_parallel_drags(req, drags, key));
+    for &(_, session, drag) in &cursors {
         OVERLAY.send(session, OverlayCommand::SetPressed(false));
         if let (Ok(_), Some(&end)) = (&sent, drag.path.last()) {
             let (x, y) = float(end);

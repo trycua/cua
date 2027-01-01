@@ -2002,13 +2002,13 @@ pub fn send_parallel_virtual_pointer_drags(
     req: Request<'_>,
     drags: &[(String, VirtualPointerDrag)],
 ) -> Result<()> {
-    send_parallel_drags(req, drags, |id| Some(id))
+    send_parallel_drags(req, drags, Some)
 }
 
-pub(crate) fn send_parallel_drags(
+pub(crate) fn send_parallel_drags<'a>(
     req: Request<'_>,
-    drags: &[(String, VirtualPointerDrag)],
-    cursor_key: impl Fn(&str) -> Option<&str>,
+    drags: &'a [(String, VirtualPointerDrag)],
+    cursor_key: impl Fn(&'a str) -> Option<&'a str>,
 ) -> Result<()> {
     let Some((first, _)) = drags.first() else {
         return Ok(());

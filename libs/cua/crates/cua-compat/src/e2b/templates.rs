@@ -1023,6 +1023,85 @@ async fn run_logged(
     Ok(code)
 }
 
+/// Puts the files of a `COPY` in place: `$1` the uploaded tar, `$2` the source
+/// pattern, `$3` the destination, `$4` the owner, `$5` the mode (or empty),
+/// `$6` the working directory. Runs as root.
+///
+/// The owner and mode are for what is copied. They are set on the unpacked
+/// files before those are put in place, so a directory that is there already
+/// keeps its own, at any depth, and so does all else in it. Directories made
+/// on the way to the destination get the owner. A link at the path of a copied
+/// file is replaced, not written through.
+const COPY_SCRIPT: &str = r#"
+set -e
+tar="$1"; src="$2"; dest="$3"; owner="$4"; mode="$5"; wd="$6"
+tmp=$(mktemp -d /tmp/.cua-ctx.XXXXXX)
+trap 'rm -rf "$tmp" "$tar"' EXIT
+case "$dest" in /*) ;; *) dest="$wd/$dest";; esac
+mkdir -m 755 "$tmp/ctx"
+cd "$tmp/ctx"
+ctx=$(pwd -P)
+if tar -tzf "$tar" >/dev/null 2>&1; then tar -xzof "$tar"; else tar -xof "$tar"; fi
+if [ -n "$owner" ]; then
+  case "$owner" in
+    *:*) other="${owner%%:*}:";;
+    *) other="$owner"; owner="$owner:";;
+  esac
+  chown -hR -- "$owner" . 2>/dev/null || { owner="$other"; chown -hR -- "$owner" .; }
+fi
+make_dir() {
+  if [ -d "$1" ]; then return 0; fi
+  make_dir "$(dirname -- "$1")"
+  if [ -d "$1" ]; then return 0; fi
+  mkdir -- "$1"
+  if [ -n "$owner" ]; then chown -- "$owner" "$1"; fi
+}
+is_dir() { [ -d "$1" ] && [ ! -L "$1" ]; }
+put() {
+  if is_dir "$1"; then
+    if is_dir "$2"; then merge "$1" "$2"; return 0; fi
+    if [ -e "$2" ] || [ -L "$2" ]; then echo "COPY $src: $2 is not a directory" >&2; exit 1; fi
+  elif is_dir "$2"; then
+    echo "COPY $src: $2 is a directory" >&2; exit 1
+  else
+    # A mount point cannot be removed, only written to.
+    rm -f -- "$2" || [ ! -L "$2" ]
+  fi
+  cp -a -- "$1" "$2"
+}
+merge() {
+  for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ -e "$f" ] || [ -L "$f" ]; then put "$f" "${2%/}/${f##*/}"; fi
+  done
+}
+found=0
+for m in $src; do
+  [ -e "$m" ] || [ -L "$m" ] || continue
+  found=1
+  if is_dir "$m"; then from="$m"; else from=$(dirname -- "$m"); fi
+  case "$(cd -- "$from" && pwd -P)/" in
+    "$ctx"/*) ;;
+    *) echo "COPY $src: $m is outside the build context" >&2; exit 1;;
+  esac
+  if [ -n "$mode" ]; then find "./$m" ! -type l -exec chmod -- "$mode" {} +; fi
+  if is_dir "$m"; then
+    if [ -d "$dest" ]; then
+      merge "$m" "$dest"
+    else
+      make_dir "$dest"
+      cp -a -- "$m"/. "$dest"/
+    fi
+  elif [ "${dest%/}" != "$dest" ] || [ -d "$dest" ]; then
+    make_dir "$dest"
+    put "$m" "${dest%/}/${m##*/}"
+  else
+    make_dir "$(dirname -- "$dest")"
+    put "$m" "$dest"
+  fi
+done
+[ "$found" = 1 ] || { echo "COPY $src: no files matched" >&2; exit 2; }
+"#;
+
 /// `COPY src dest [user [mode]]`: unpacks the uploaded context and copies
 /// the matches the way a Dockerfile `COPY` does.
 async fn copy_step(
@@ -1076,35 +1155,11 @@ async fn copy_step(
             .map_err(|f| f.1)?;
     }
     w.finish().await.map_err(|f| f.1)?;
-    let script = r#"
-set -e
-ctx=$(mktemp -d /tmp/.cua-ctx.XXXXXX)
-trap 'rm -rf "$ctx" "$1"' EXIT
-if tar -tzf "$1" >/dev/null 2>&1; then tar -xzf "$1" -C "$ctx"; else tar -xf "$1" -C "$ctx"; fi
-src="$2"; dest="$3"; owner="$4"; mode="$5"; wd="$6"
-case "$dest" in /*) ;; *) dest="$wd/$dest";; esac
-cd "$ctx"
-found=0
-for m in $src; do
-  [ -e "$m" ] || [ -L "$m" ] || continue
-  found=1
-  if [ -d "$m" ] && [ ! -L "$m" ]; then
-    mkdir -p -- "$dest"; cp -a -- "$m"/. "$dest"/
-  elif [ "${dest%/}" != "$dest" ] || [ -d "$dest" ]; then
-    mkdir -p -- "$dest"; cp -a -- "$m" "$dest"/
-  else
-    mkdir -p -- "$(dirname "$dest")"; cp -a -- "$m" "$dest"
-  fi
-done
-[ "$found" = 1 ] || { echo "COPY $src: no files matched" >&2; exit 2; }
-if [ -n "$owner" ] && [ -e "$dest" ]; then chown -R "$owner" "$dest" 2>/dev/null || chown -R "${owner%%:*}:" "$dest"; fi
-if [ -n "$mode" ] && [ -e "$dest" ]; then chmod -R "$mode" "$dest"; fi
-"#;
     let o = crate::guest::run_as(
         c,
         driver,
         "root",
-        script,
+        COPY_SCRIPT,
         &[&staged, &src, &dest, &owner, &mode, workdir],
     )
     .await?;
@@ -1465,4 +1520,242 @@ pub async fn remove_tags(
     }
     e.templates.persist(&g);
     empty(StatusCode::NO_CONTENT)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::COPY_SCRIPT;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+
+    /// An image to copy into, with an `etc` that has files in it, and a build
+    /// context. `chown` is a stand-in that writes down what it is given, as
+    /// only root may run the real one.
+    struct Image(tempfile::TempDir);
+
+    impl Image {
+        fn new() -> Self {
+            let image = Self(tempfile::tempdir().unwrap());
+            for d in ["ctx/conf/sub", "bin", "image/etc/sub"] {
+                std::fs::create_dir_all(image.path(d)).unwrap();
+            }
+            for f in ["ctx/app.conf", "ctx/conf/.hidden", "ctx/conf/sub/new"] {
+                std::fs::write(image.path(f), f).unwrap();
+                image.set_mode(f, 0o640);
+            }
+            for f in ["image/etc/shadow", "image/etc/sub/key"] {
+                std::fs::write(image.path(f), "secret").unwrap();
+                image.set_mode(f, 0o600);
+            }
+            image.set_mode("image/etc", 0o711);
+            image.set_mode("image/etc/sub", 0o710);
+            // `nogroup` is a group the image does not have.
+            let chown = "#!/bin/sh\n\
+                case \"$*\" in *:nogroup*) exit 1;; esac\n\
+                for path; do case \"$path\" in -*) ;; *) break;; esac; done\n\
+                owner=$path\n\
+                for path; do :; done\n\
+                echo \"$owner $path\" >> \"$CHOWN_LOG\"\n";
+            std::fs::write(image.path("bin/chown"), chown).unwrap();
+            image.set_mode("bin/chown", 0o755);
+            image
+        }
+
+        fn path(&self, p: &str) -> PathBuf {
+            self.0.path().join(p)
+        }
+
+        fn mode(&self, p: &str) -> u32 {
+            let m = std::fs::metadata(self.path(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+            m.permissions().mode() & 0o7777
+        }
+
+        fn set_mode(&self, p: &str, mode: u32) {
+            std::fs::set_permissions(self.path(p), PermissionsExt::from_mode(mode)).unwrap();
+        }
+
+        fn read(&self, p: &str) -> String {
+            std::fs::read_to_string(self.path(p)).unwrap_or_else(|e| panic!("{p}: {e}"))
+        }
+
+        fn run(&self, src: &str, dest: &str, owner: &str, mode: &str) -> Output {
+            let tar = self.path("ctx.tar");
+            let mut b = tar::Builder::new(std::fs::File::create(&tar).unwrap());
+            b.follow_symlinks(false);
+            for e in std::fs::read_dir(self.path("ctx")).unwrap() {
+                let e = e.unwrap();
+                if e.file_type().unwrap().is_dir() {
+                    b.append_dir_all(e.file_name(), e.path()).unwrap();
+                } else {
+                    b.append_path_with_name(e.path(), e.file_name()).unwrap();
+                }
+            }
+            b.finish().unwrap();
+            let _ = std::fs::remove_file(self.path("chown.log"));
+            let out = Command::new("/bin/sh")
+                .args(["-c", COPY_SCRIPT, "sh"])
+                .arg(&tar)
+                .args([src, &format!("{}/{dest}", self.path("image").display())])
+                .args([owner, mode, "/"])
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.path("bin").display()),
+                )
+                .env("CHOWN_LOG", self.path("chown.log"))
+                .output()
+                .unwrap();
+            assert!(!tar.exists(), "the uploaded context is removed");
+            out
+        }
+
+        /// Runs the script of `COPY src dest` and gives what it changed the
+        /// owner of, as `owner path`.
+        fn copy(&self, src: &str, dest: &str, owner: &str, mode: &str) -> Vec<String> {
+            let out = self.run(src, dest, owner, mode);
+            assert!(out.status.success(), "COPY {src} {dest}: {out:?}");
+            let image = format!("{}/", self.path("image").display());
+            std::fs::read_to_string(self.path("chown.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.replace(&image, ""))
+                .collect()
+        }
+
+        /// What was in the image is as it was.
+        fn assert_untouched(&self, case: &str) {
+            for (p, mode) in [
+                ("image/etc", 0o711),
+                ("image/etc/shadow", 0o600),
+                ("image/etc/sub", 0o710),
+                ("image/etc/sub/key", 0o600),
+            ] {
+                assert_eq!(self.mode(p), mode, "{case}: {p}");
+            }
+            assert_eq!(self.read("image/etc/shadow"), "secret", "{case}");
+        }
+    }
+
+    /// `COPY --chmod=644 app.conf /etc/` is about `app.conf`: the directory it
+    /// lands in and the files beside it keep their owner and mode.
+    #[test]
+    fn owner_and_mode_are_set_on_what_is_copied_alone() {
+        for dest in ["etc/", "etc", "etc/app.conf"] {
+            let image = Image::new();
+            let owned = image.copy("app.conf", dest, "app:app", "644");
+            image.assert_untouched(dest);
+            assert_eq!(image.mode("image/etc/app.conf"), 0o644, "{dest}");
+            assert_eq!(owned, ["app:app ."], "{dest}");
+        }
+        // `COPY --chmod=755 entrypoint.sh /`.
+        let image = Image::new();
+        assert_eq!(image.copy("app.conf", "", "app", "755"), ["app: ."]);
+        assert_eq!(image.mode("image/app.conf"), 0o755);
+        image.assert_untouched("/");
+    }
+
+    #[test]
+    fn a_copied_directory_leaves_the_ones_it_goes_into_alone() {
+        let image = Image::new();
+        image.set_mode("ctx/conf", 0o700);
+        let owned = image.copy("conf", "etc", "app", "755");
+        image.assert_untouched("with a mode");
+        assert_eq!(owned, ["app: ."]);
+        for f in ["image/etc/.hidden", "image/etc/sub/new"] {
+            assert_eq!(image.mode(f), 0o755, "{f}");
+        }
+        image.copy("conf", "etc/", "app", "");
+        assert_eq!(image.mode("image/etc/.hidden"), 0o640);
+        image.assert_untouched("without a mode");
+    }
+
+    /// As in Docker, a directory made for the copy is the new owner's too; the
+    /// mode is for what is copied.
+    #[test]
+    fn directories_made_for_a_copy_get_its_owner() {
+        let image = Image::new();
+        let owned = image.copy("app.conf", "etc/a b/c/", "app", "600");
+        assert_eq!(owned, ["app: .", "app: etc/a b", "app: etc/a b/c/"]);
+        assert_eq!(image.mode("image/etc/a b/c/app.conf"), 0o600);
+        assert_ne!(image.mode("image/etc/a b/c"), 0o600);
+        let owned = image.copy("conf", "srv/app", "app", "750");
+        assert_eq!(owned, ["app: .", "app: srv", "app: srv/app"]);
+        for f in ["image/srv/app", "image/srv/app/sub/new"] {
+            assert_eq!(image.mode(f), 0o750, "{f}");
+        }
+        // `etc/x/..` is `etc`, which was there.
+        let owned = image.copy("app.conf", "etc/x/../y/", "app", "");
+        assert_eq!(owned, ["app: .", "app: etc/x", "app: etc/x/../y/"]);
+        image.assert_untouched("made directories");
+    }
+
+    /// The whole context goes to a new directory that others can enter.
+    #[test]
+    fn the_whole_context_is_copied() {
+        let image = Image::new();
+        image.copy(".", "srv", "app", "");
+        assert_eq!(image.mode("image/srv"), 0o755);
+        assert_eq!(image.read("image/srv/conf/.hidden"), "ctx/conf/.hidden");
+        image.copy("*", "etc", "app", "");
+        assert_eq!(image.read("image/etc/sub/new"), "ctx/conf/sub/new");
+        image.assert_untouched("a pattern");
+    }
+
+    #[test]
+    fn an_unknown_group_falls_back_to_the_users_own() {
+        let image = Image::new();
+        let owned = image.copy("app.conf", "new/", "app:nogroup", "");
+        assert_eq!(owned, ["app: .", "app: new/"]);
+    }
+
+    /// Neither a link in the context nor one in the image leads the owner, the
+    /// mode or the content to the file it names.
+    #[test]
+    fn links_are_not_followed() {
+        let image = Image::new();
+        let shadow = image.path("image/etc/shadow");
+        symlink(&shadow, image.path("ctx/link")).unwrap();
+        symlink(&shadow, image.path("ctx/conf/link")).unwrap();
+        image.copy("link", "srv/first", "app", "644");
+        image.copy("conf", "srv", "app", "755");
+        for l in ["image/srv/first", "image/srv/link"] {
+            assert_eq!(std::fs::read_link(image.path(l)).unwrap(), shadow);
+        }
+        image.assert_untouched("links in the context");
+
+        symlink(&shadow, image.path("image/srv/app.conf")).unwrap();
+        image.copy("app.conf", "srv/", "app", "644");
+        assert_eq!(image.read("image/srv/app.conf"), "ctx/app.conf");
+        image.assert_untouched("a link in the image");
+
+        symlink(image.path("image/etc"), image.path("image/opt")).unwrap();
+        std::fs::create_dir(image.path("ctx/opt")).unwrap();
+        std::fs::write(image.path("ctx/opt/shadow"), "mine").unwrap();
+        let out = image.run(".", "", "app", "");
+        assert!(!out.status.success(), "{out:?}");
+        image.assert_untouched("a linked directory in the image");
+    }
+
+    /// A source that leads out of the context would have the image's own files
+    /// change.
+    #[test]
+    fn a_source_outside_the_context_is_refused() {
+        let image = Image::new();
+        let etc = image.path("image/etc");
+        symlink(&etc, image.path("ctx/out")).unwrap();
+        for src in ["out/shadow", "*/shadow", "..", etc.to_str().unwrap()] {
+            let out = image.run(src, "srv/", "app", "644");
+            assert_eq!(out.status.code(), Some(1), "{src}: {out:?}");
+            assert!(!image.path("image/srv").exists(), "{src}");
+            image.assert_untouched(src);
+        }
+    }
+
+    #[test]
+    fn a_copy_that_matches_nothing_fails() {
+        let image = Image::new();
+        let out = image.run("nope*", "etc/", "app", "644");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        image.assert_untouched("no match");
+    }
 }

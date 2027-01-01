@@ -42,13 +42,28 @@ pub enum Delivery {
     Foreground,
 }
 
+/// New rules constrain the actual route. Existing file policies described
+/// the requested mode, even when desktop coordinates imply foreground input.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(from = "Delivery")]
+pub enum DeliveryMatch {
+    Effective(Delivery),
+    Requested(Delivery),
+}
+
+impl From<Delivery> for DeliveryMatch {
+    fn from(value: Delivery) -> Self {
+        Self::Effective(value)
+    }
+}
+
 /// Fields in a rule are conjunctive. Native identity and live browser origins
 /// come from the adapter. They cannot be supplied as evidence by a caller.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Match {
     pub tool: ToolId,
-    pub delivery: Option<Delivery>,
+    pub delivery: Option<DeliveryMatch>,
     pub app: Option<String>,
     #[serde(alias = "bundle")]
     pub bundle_id: Option<String>,
@@ -220,16 +235,20 @@ pub(crate) struct Evidence<'a> {
 
 impl Arguments<'_> {
     pub(crate) fn delivery(self, tool: &str) -> Option<Delivery> {
-        let requested = match self {
-            Self::Wire(args, mode) => {
-                if crate::lanes::is_physical_desktop_action(tool)
-                    && crate::screen_lock::scope_for_args(args)
-                        == crate::screen_lock::LockScope::DesktopInput
-                {
-                    return Some(Delivery::Foreground);
-                }
-                mode
+        if let Self::Wire(args, _) = self {
+            if crate::lanes::is_physical_desktop_action(tool)
+                && crate::screen_lock::scope_for_args(args)
+                    == crate::screen_lock::LockScope::DesktopInput
+            {
+                return Some(Delivery::Foreground);
             }
+        }
+        self.requested_delivery(tool)
+    }
+
+    fn requested_delivery(self, tool: &str) -> Option<Delivery> {
+        let requested = match self {
+            Self::Wire(_, mode) => mode,
             _ => None,
         };
         if matches!(tool, "bring_to_front" | "select_browser_tab")
@@ -274,10 +293,10 @@ impl Match {
         if !self.conditional() {
             return true;
         }
-        if self
-            .delivery
-            .is_some_and(|d| Some(d) != args.delivery(tool))
-            || self.native.is_some_and(|predicate| !predicate(facts))
+        if self.delivery.is_some_and(|predicate| match predicate {
+            DeliveryMatch::Effective(d) => Some(d) != args.delivery(tool),
+            DeliveryMatch::Requested(d) => Some(d) != args.requested_delivery(tool),
+        }) || self.native.is_some_and(|predicate| !predicate(facts))
             || !args.satisfies(&self.constraints)
         {
             return false;
@@ -391,14 +410,25 @@ impl Policy {
         }
         // serde's Option treats explicit null as omission. In a live
         // policy that could turn a missing window pin into a wildcard.
+        fn invalid_constraint(value: &Value) -> bool {
+            value
+                .as_object()
+                .is_some_and(|fields| fields.values().any(Value::is_null))
+                || value.get("items").is_some_and(invalid_constraint)
+        }
         let has_null = |v: &Value| {
             v.as_object()
                 .is_some_and(|fields| fields.values().any(Value::is_null))
         };
         if has_null(&value)
-            || value["rules"]
-                .as_array()
-                .is_some_and(|rules| rules.iter().any(has_null))
+            || value["rules"].as_array().is_some_and(|rules| {
+                rules.iter().any(|rule| {
+                    has_null(rule)
+                        || rule["constraints"]
+                            .as_object()
+                            .is_some_and(|c| c.values().any(invalid_constraint))
+                })
+            })
         {
             return Err("null is not a policy predicate or lifetime".into());
         }
@@ -496,12 +526,11 @@ impl Restrictions {
         // Legacy singleton delivery sets with an empty intersection denied
         // even tools without a delivery mode and advertised an empty roster.
         let blocked = |r: &Self| {
-            r.0.iter().find_map(|p| {
-                let first = p.rules.first()?;
-                (first.when.tool == "*" && first.decision == Decision::Deny && !first.when.scoped())
-                    .then_some(first.when.delivery)
-                    .flatten()
-            })
+            r.0.iter()
+                .find_map(|p| match p.rules.first()?.when.delivery {
+                    Some(DeliveryMatch::Requested(d)) => Some(d),
+                    _ => None,
+                })
         };
         if blocked(self)
             .zip(blocked(other))
@@ -659,6 +688,7 @@ mod tests {
             json!({"rules":[{"tool":"*","decision":"allow","delivery":"both"}]}),
             json!({"rules":[{"tool":"*","decision":"allow","constraints":{"x":{"min":2,"max":1}}}]}),
             json!({"rules":[],"ttl_ms":0}),
+            json!({"rules":[{"tool":"*","decision":"allow","constraints":{"x":{"items":{"min":null,"max":5}}}}]}),
             json!({"rules":[{"tool":"*","decision":"allow","pid":null}]}),
             json!({"rules":[{"tool":"*","decision":"allow","origin":"https://example.org/private"}]}),
             json!({"rules":[{"tool":"*","decision":"allow","origin":"https://example.org/#one"}]}),
@@ -752,6 +782,35 @@ mod tests {
         ] {
             assert_eq!(policy.decision(tool, &args), decision, "{tool} {args}");
         }
+    }
+
+    #[test]
+    fn legacy_mode_filters_and_live_delivery_predicates_compose() {
+        let desktop = json!({"scope":"desktop"});
+        let background = Restrictions::parse("delivery: background_only").unwrap();
+        let foreground = Restrictions::parse("delivery: foreground_only").unwrap();
+        assert_eq!(background.decision("click", &desktop), Decision::Allow);
+        assert_eq!(foreground.decision("click", &desktop), Decision::Deny);
+        let live = Restrictions::from(
+            Policy::from_json(json!({"rules":[
+                {"tool":"*","delivery":"background","decision":"deny"},
+                {"tool":"*","decision":"allow"}
+            ]}))
+            .unwrap(),
+        );
+        // Neither predicate applies to a tool without any delivery mode.
+        assert_eq!(
+            background
+                .intersect(&live)
+                .decision("list_apps", &json!({})),
+            Decision::Allow
+        );
+        assert_eq!(
+            background
+                .intersect(&foreground)
+                .decision("list_apps", &json!({})),
+            Decision::Deny
+        );
     }
 
     #[tokio::test]

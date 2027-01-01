@@ -53,7 +53,7 @@ impl Document {
         };
         if deny.is_some() {
             let mut rule = Rule::new("*", Decision::Deny);
-            rule.when.delivery = deny;
+            rule.when.delivery = deny.map(DeliveryMatch::Requested);
             rules.push(rule);
         }
         rules.extend(

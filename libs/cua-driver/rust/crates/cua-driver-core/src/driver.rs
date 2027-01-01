@@ -667,16 +667,18 @@ impl<O: Os> Session<O> {
         // protected browser attachment can only go to a trusted host.
         let mut trusted_only = attach;
         let mut evaluate = |args: Arguments<'_>| -> Result<bool, Refusal> {
-            let floor = access
-                .floor
+            let decision = access
+                .effective
                 .check_under(&access.base, name, args, &facts)
                 .map_err(Refusal::Denied)?;
-            let client = access
-                .client
-                .check_under(&access.base, name, args, &facts)
-                .map_err(Refusal::Denied)?;
-            trusted_only |= floor == Decision::Ask;
-            Ok(floor.max(client) == Decision::Ask)
+            if decision == Decision::Ask && !trusted_only {
+                trusted_only = access
+                    .floor
+                    .check_under(&access.base, name, args, &facts)
+                    .map_err(Refusal::Denied)?
+                    == Decision::Ask;
+            }
+            Ok(decision == Decision::Ask)
         };
         let mut ask = evaluate(cmd.arguments())?;
         // The original request must pass all rules (including the manifest's

@@ -264,7 +264,6 @@ pub(crate) struct Access {
     pub(crate) generation: u64,
     pub(crate) base: Restrictions,
     pub(crate) floor: Restrictions,
-    pub(crate) client: Restrictions,
     pub(crate) effective: Restrictions,
     pub(crate) exclusions: Option<Arc<Exclusions>>,
 }
@@ -297,7 +296,6 @@ impl<O: Os> Session<O> {
                     generation,
                     base,
                     floor,
-                    client: client.rules.clone(),
                     effective,
                     exclusions,
                 })

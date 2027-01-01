@@ -605,7 +605,7 @@ fn an_exclusion_client_requires_every_document_from_the_serving_process() {
 #[tokio::test]
 async fn rapid_burst_blank_lines_and_content_length_frames_decode_cleanly() {
     let (mut tx, rx) = tokio::io::duplex(32 * 1024);
-    let mut input = Lines::new(BufReader::new(rx), MAX_COMMAND);
+    let mut input = Lines::new_stdio(BufReader::new(rx), MAX_COMMAND);
 
     let writer = tokio::spawn(async move {
         tx.write_all(b"\n\r\n   \t\r\n").await.unwrap();
@@ -651,210 +651,201 @@ async fn rapid_burst_blank_lines_and_content_length_frames_decode_cleanly() {
     assert!(input.next().await.unwrap().is_none());
 }
 
-#[test]
-fn sync_frame_reader_handles_blank_lines_and_content_length() {
-    let body = br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
-    let stream = format!(
-        "\r\n\nContent-Length: {}\r\n\r\n{}\n{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}}\n   \n",
-        body.len(),
-        std::str::from_utf8(body).unwrap()
+#[tokio::test]
+async fn daemon_lines_stay_strict_jsonl() {
+    let mut input = Lines::new(&b"Content-Length: 2\r\n\r\n{}\n \t\nlast"[..], MAX_COMMAND);
+    for line in [
+        b"Content-Length: 2\r\n".as_slice(),
+        b"\r\n",
+        b"{}\n",
+        b" \t\n",
+    ] {
+        assert_eq!(input.next().await.unwrap().unwrap(), line);
+    }
+    assert_eq!(
+        input.next().await.unwrap_err().to_string(),
+        "truncated control line"
     );
-    let mut cursor = std::io::Cursor::new(stream.into_bytes());
-    let first: Value =
-        serde_json::from_slice(&read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().unwrap())
-            .unwrap();
-    let second: Value =
-        serde_json::from_slice(&read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().unwrap())
-            .unwrap();
-    assert_eq!(first["id"], 7);
-    assert_eq!(second["id"], 8);
-    assert!(read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().is_none());
+}
+
+// Split the same bytes at different boundaries in each reader.
+async fn assert_stdio(stream: &[u8], limit: usize, expected: &[Input]) {
+    let mut sync = SyncLines::new_stdio(std::io::BufReader::with_capacity(3, stream), limit);
+    let mut input = Lines::new_stdio(BufReader::with_capacity(5, stream), limit);
+    for frame in expected {
+        assert_eq!(sync.next_input().unwrap().as_ref(), Some(frame));
+        assert_eq!(input.next_input().await.unwrap().as_ref(), Some(frame));
+    }
+    assert_eq!(sync.next_input().unwrap(), None);
+    assert_eq!(input.next_input().await.unwrap(), None);
 }
 
 #[tokio::test]
 async fn content_type_before_content_length_decodes_in_sync_and_async() {
-    let body = br#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#;
+    let body = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 22,\n  \"method\": \"ping\"\n}";
     let stream = format!(
-        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nX-Custom-Header: ok\r\ncontent-length: {}\r\n\r\n{}",
-        body.len(),
-        std::str::from_utf8(body).unwrap()
+        "\n \t\r\nCONtent-TYpe: application/vscode-jsonrpc; charset=utf-8\r\nX-Custom-Header: ok\r\ncontent-length: {}\r\n\r\n{body}\r\nContent-Length: 0\n\nContent-Length: 2\n\n \t{{}}\n",
+        body.len()
     );
-
-    let mut cursor = std::io::Cursor::new(stream.as_bytes());
-    let sync_frame = read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().unwrap();
-    let parsed_sync: Value = serde_json::from_slice(&sync_frame).unwrap();
-    assert_eq!(parsed_sync["id"], 11);
-    assert!(read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().is_none());
-
-    let mut async_input = Lines::new_stdio(stream.as_bytes(), MAX_COMMAND);
-    let async_frame = async_input.next().await.unwrap().unwrap();
-    let parsed_async: Value = serde_json::from_slice(&async_frame).unwrap();
-    assert_eq!(parsed_async["id"], 11);
-    assert!(async_input.next().await.unwrap().is_none());
+    assert_stdio(
+        stream.as_bytes(),
+        MAX_COMMAND,
+        &[Input::Line(body.into()), Input::Line(b"{}\n".into())],
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn multiline_pretty_printed_content_length_json_decodes_in_sync_and_async() {
-    let body = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 22,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"press_key\"\n  }\n}";
-    let stream = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-
-    let mut cursor = std::io::Cursor::new(stream.as_bytes());
-    let sync_frame = read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().unwrap();
-    let parsed_sync: Value = serde_json::from_slice(&sync_frame).unwrap();
-    assert_eq!(parsed_sync["id"], 22);
-    assert_eq!(parsed_sync["params"]["name"], "press_key");
-
-    let mut async_input = Lines::new_stdio(stream.as_bytes(), MAX_COMMAND);
-    let async_frame = async_input.next().await.unwrap().unwrap();
-    let parsed_async: Value = serde_json::from_slice(&async_frame).unwrap();
-    assert_eq!(parsed_async["id"], 22);
-    assert_eq!(parsed_async["params"]["name"], "press_key");
+async fn non_headers_and_a_final_line_at_eof_reach_the_stdio_parser() {
+    assert_stdio(
+        b"foo: bar\nhttp://example.com\nContent-Lengthy: 3\n\"\xff\"\n{}",
+        MAX_COMMAND,
+        &[
+            Input::Line(b"foo: bar\n".into()),
+            Input::Line(b"http://example.com\n".into()),
+            Input::Line(b"Content-Lengthy: 3\n".into()),
+            Input::Line(b"\"\xff\"\n".into()),
+            Input::Line(b"{}".into()),
+        ],
+    )
+    .await;
+    assert_stdio(b" \t\r\n \t", MAX_COMMAND, &[]).await;
 }
 
 #[tokio::test]
-async fn oversized_content_length_is_rejected_in_sync_and_async() {
-    let stream = b"Content-Length: 129\r\n\r\n{}";
-    let mut cursor = std::io::Cursor::new(&stream[..]);
-    assert!(read_sync_frame(&mut cursor, 128).is_err());
+async fn content_length_reserves_room_for_a_daemon_newline_and_recovers() {
+    const LIMIT: usize = 64;
+    for len in [LIMIT - 1, LIMIT, LIMIT + 1] {
+        // Include embedded newlines and no delimiter before the next header.
+        let body = format!("{}\n{{}}\n", "x".repeat(len - 4));
+        let stream = format!("Content-Length: {len}\r\n\r\n{body}Content-Length: 2\n\n{{}}ok\n");
+        let first = if len < LIMIT {
+            Input::Line(body.into())
+        } else {
+            Input::TooLong
+        };
+        assert_stdio(
+            stream.as_bytes(),
+            LIMIT,
+            &[
+                first,
+                Input::Line(b"{}".into()),
+                Input::Line(b"ok\n".into()),
+            ],
+        )
+        .await;
+    }
+    let truncated = b"Content-Length: 1000000000\n\n{}";
+    assert_stdio(truncated, LIMIT, &[Input::TooLong]).await;
+    let mut input = Lines::new_stdio(&truncated[..], LIMIT);
+    assert_eq!(
+        input.next().await.unwrap_err().to_string(),
+        "oversized control line"
+    );
+    assert!(input.next().await.unwrap().is_none());
+}
 
-    let mut async_input = Lines::new_stdio(&stream[..], 128);
-    assert!(async_input.next().await.is_err());
+#[tokio::test]
+async fn cancelled_reads_resume_in_headers_payload_and_oversized_payload() {
+    async fn cancel_read(input: &mut Lines<impl AsyncBufRead + Unpin>) {
+        // Poll through the available bytes, then cancel as soon as the pipe blocks.
+        tokio::select! {
+            biased;
+            result = input.next_input() => panic!("unexpected input: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    let (mut tx, rx) = tokio::io::duplex(256);
+    let mut input = Lines::new_stdio(BufReader::new(rx), 64);
+    tx.write_all(b"Content-Type: application/json\r\nContent-Le")
+        .await
+        .unwrap();
+    cancel_read(&mut input).await;
+    tx.write_all(b"ngth: 6\r\n\r\nab\n").await.unwrap();
+    cancel_read(&mut input).await;
+    tx.write_all(b"cdeContent-Length: 67\r\nX-Pad: ok\r\n")
+        .await
+        .unwrap();
+    assert_eq!(input.next().await.unwrap().unwrap(), b"ab\ncde");
+    cancel_read(&mut input).await;
+    tx.write_all(b"\r\n").await.unwrap();
+    // Report the error before the client sends a single payload byte.
+    assert_eq!(
+        input.next_input().now_or_never().unwrap().unwrap(),
+        Some(Input::TooLong)
+    );
+    tx.write_all(b"ab\n").await.unwrap();
+    cancel_read(&mut input).await;
+    tx.write_all(&[b'x'; 64]).await.unwrap();
+    tx.write_all(b"ok\n").await.unwrap();
+    drop(tx);
+    assert_eq!(input.next().await.unwrap().unwrap(), b"ok\n");
+    assert!(input.next().await.unwrap().is_none());
+}
+
+async fn assert_framing_error(stream: &[u8]) {
+    let mut sync = SyncLines::new_stdio(stream, MAX_COMMAND);
+    let mut input = Lines::new_stdio(stream, MAX_COMMAND);
+    assert!(sync.next_input().is_err(), "sync accepted {stream:?}");
+    assert!(
+        input.next_input().await.is_err(),
+        "async accepted {stream:?}"
+    );
 }
 
 #[tokio::test]
 async fn too_many_headers_is_rejected_in_sync_and_async() {
-    let mut stream = String::new();
+    let mut stream = String::from("Content-Type: application/json\r\n");
     for i in 0..MAX_HEADERS {
         stream.push_str(&format!("X-Pad-{i}: value\r\n"));
     }
     stream.push_str("Content-Length: 2\r\n\r\n{}");
+    assert_framing_error(stream.as_bytes()).await;
 
-    let mut cursor = std::io::Cursor::new(stream.as_bytes());
-    assert!(read_sync_frame(&mut cursor, MAX_COMMAND).is_err());
-
-    let mut async_input = Lines::new_stdio(stream.as_bytes(), MAX_COMMAND);
-    assert!(async_input.next().await.is_err());
+    let padding = "X-Pad: ok\n".repeat(MAX_HEADERS - 1);
+    let exact = format!("Content-Length: 2\n{padding}\n{{}}");
+    assert_stdio(exact.as_bytes(), MAX_COMMAND, &[Input::Line(b"{}".into())]).await;
 }
 
 #[tokio::test]
 async fn invalid_or_truncated_headers_and_body_fail_in_sync_and_async() {
-    let cases: &[&[u8]] = &[
-        // Missing Content-Length header before blank line.
-        b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}",
-        // Duplicate Content-Length header.
-        b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
-        // Truncated header block (no blank separator line).
-        b"Content-Length: 2\r\n",
-        // Truncated header line at EOF without newline.
-        b"Content-Type: application/vscode-jsonrpc; charset=utf-8",
-        // Truncated body shorter than Content-Length.
-        b"Content-Length: 10\r\n\r\n{\"id\":1}",
-    ];
-
-    for case in cases {
-        let mut cursor = std::io::Cursor::new(*case);
-        assert!(
-            read_sync_frame(&mut cursor, MAX_COMMAND).is_err(),
-            "sync reader should reject {:?}",
-            String::from_utf8_lossy(case)
-        );
-
-        let mut async_input = Lines::new_stdio(*case, MAX_COMMAND);
-        assert!(
-            async_input.next().await.is_err(),
-            "async reader should reject {:?}",
-            String::from_utf8_lossy(case)
-        );
+    for case in [
+        "Content-Type: application/json\r\n\r\n{}",
+        "Content-Length: 2\r\nCONTENT-LENGTH: 2\r\n\r\n{}",
+        "Content-Length: 2\r\nBad Header: value\r\n\r\n{}",
+        "Content-Length: 2\r\nnot-a-header\r\n\r\n{}",
+        "Content-Length: 2\r\n",
+        "Content-Type: application/json",
+        "Content-Length: 2\r\nX: truncated",
+        "Content-Length: 10\r\n\r\n{\"id\":1}",
+        "Content-Length: \r\n\r\n",
+        "Content-Length: -1\r\n\r\n",
+        "Content-Length: +2\r\n\r\n{}",
+        "Content-Length: 2.0\r\n\r\n{}",
+        "Content-Length: 18446744073709551616\r\n\r\n",
+    ] {
+        assert_framing_error(case.as_bytes()).await;
     }
 }
 
 #[tokio::test]
-async fn jsonl_frame_at_eof_without_trailing_newline_decodes_in_sync_and_async_stdio() {
-    let payload = br#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#;
-
-    let mut cursor = std::io::Cursor::new(&payload[..]);
-    let sync_frame = read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().unwrap();
-    assert_eq!(sync_frame, payload);
-    assert!(read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().is_none());
-
-    let mut async_input = Lines::new_stdio(&payload[..], MAX_COMMAND);
-    let async_frame = async_input.next().await.unwrap().unwrap();
-    assert_eq!(async_frame, payload);
-    assert!(async_input.next().await.unwrap().is_none());
-
-    // Trailing whitespace at EOF without newline is ignored cleanly.
-    let mut ws_sync = std::io::Cursor::new(&b"   \t"[..]);
-    assert!(read_sync_frame(&mut ws_sync, MAX_COMMAND)
-        .unwrap()
-        .is_none());
-    let mut ws_async = Lines::new_stdio(&b"   \t"[..], MAX_COMMAND);
-    assert!(ws_async.next().await.unwrap().is_none());
-
-    // Oversized line without trailing newline is still rejected.
-    let mut oversized_sync = std::io::Cursor::new(&b"12345678"[..]);
-    assert!(read_sync_frame(&mut oversized_sync, 8).is_err());
-    let mut oversized_async = Lines::new_stdio(&b"12345678"[..], 8);
-    assert!(oversized_async.next().await.is_err());
-}
-
-#[tokio::test]
 async fn oversized_jsonl_line_recovers_before_subsequent_content_length_frame_in_sync_and_async() {
-    let first = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-    let second = br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
-    let limit = 64;
-
-    let mut stream = Vec::new();
-    stream.extend_from_slice(format!("Content-Length: {}\r\n\r\n", first.len()).as_bytes());
-    stream.extend_from_slice(first);
-    stream.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"padding\":\"");
-    stream.extend(std::iter::repeat_n(b'x', limit + 25));
-    stream.extend_from_slice(b"\"}\n");
-    stream.extend_from_slice(
-        format!(
-            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
-            second.len()
-        )
-        .as_bytes(),
+    let stream = format!(
+        "Content-Length: 2\n\n{{}}{}\nContent-Length: 2\n\n[]{}",
+        "x".repeat(128),
+        "y".repeat(74)
     );
-    stream.extend_from_slice(second);
-    // Oversized JSONL line terminated at EOF without trailing newline must be skipped cleanly.
-    stream.extend(std::iter::repeat_n(b'y', limit + 10));
-
-    let mut sync_reader = std::io::Cursor::new(&stream[..]);
-    assert_eq!(
-        read_sync_input(&mut sync_reader, limit).unwrap(),
-        Some(Input::Line(first.to_vec()))
-    );
-    assert_eq!(
-        read_sync_input(&mut sync_reader, limit).unwrap(),
-        Some(Input::TooLong)
-    );
-    assert_eq!(
-        read_sync_input(&mut sync_reader, limit).unwrap(),
-        Some(Input::Line(second.to_vec()))
-    );
-    assert_eq!(
-        read_sync_input(&mut sync_reader, limit).unwrap(),
-        Some(Input::TooLong)
-    );
-    assert_eq!(read_sync_input(&mut sync_reader, limit).unwrap(), None);
-
-    let mut async_reader = Lines::new_stdio(&stream[..], limit);
-    assert_eq!(
-        async_reader.next_input().await.unwrap(),
-        Some(Input::Line(first.to_vec()))
-    );
-    assert_eq!(
-        async_reader.next_input().await.unwrap(),
-        Some(Input::TooLong)
-    );
-    assert_eq!(
-        async_reader.next_input().await.unwrap(),
-        Some(Input::Line(second.to_vec()))
-    );
-    assert_eq!(
-        async_reader.next_input().await.unwrap(),
-        Some(Input::TooLong)
-    );
-    assert_eq!(async_reader.next_input().await.unwrap(), None);
+    assert_stdio(
+        stream.as_bytes(),
+        64,
+        &[
+            Input::Line(b"{}".into()),
+            Input::TooLong,
+            Input::Line(b"[]".into()),
+            Input::TooLong,
+        ],
+    )
+    .await;
+    assert_stdio(b"12345678", 8, &[Input::TooLong]).await;
 }

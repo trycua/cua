@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.77](https://github.com/trycua/cua/compare/cua-spaces-v0.46.76...cua-spaces-v0.46.77) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** resolve numeric USER uids from /etc/passwd before su ([#11939](https://github.com/trycua/cua/issues/11939)) ([e8237bc](https://github.com/trycua/cua/commit/e8237bcac2cfee1cb52ea117192e39a5ea7ac2d5))
+
 ## [0.46.76](https://github.com/trycua/cua/compare/cua-spaces-v0.46.75...cua-spaces-v0.46.76) (2027-01-01)
 
 

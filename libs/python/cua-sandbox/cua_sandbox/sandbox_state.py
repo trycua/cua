@@ -7,12 +7,13 @@ restarts.
 
 Ephemeral sandboxes never write state files.
 
-A record can hold secrets: the cua-spacesd token (``env_token``) and whatever
-the image dict carries, such as ``env`` values or a ``keystore_password``. So
-the directory is ``0700`` and every file ``0600``, a file is replaced whole or
-not at all, and neither may be a symlink. Writers hold the same ``.lock`` file
-as the Rust core (``cua-sandbox-core``'s ``StateStore``), which writes these
-files too; readers need no lock.
+A record can hold secrets: the cua-spacesd token (``env_token``), the SSH and
+VNC passwords of a VM driven over those, and whatever the image dict carries,
+such as ``env`` values or a ``keystore_password``. So the directory is ``0700``
+and every file ``0600``, a file is replaced whole or not at all, and neither may
+be a symlink. Writers hold the same ``.lock`` file as the Rust core
+(``cua-sandbox-core``'s ``StateStore``), which writes these files too; readers
+need no lock.
 """
 
 from __future__ import annotations
@@ -189,6 +190,14 @@ def save(
     arch: Optional[str] = None,
     network: Optional[str] = None,
     owned_files: Optional[list[str]] = None,
+    environment: Optional[str] = None,
+    ssh_port: Optional[int] = None,
+    ssh_username: Optional[str] = None,
+    ssh_password: Optional[str] = None,
+    ssh_key_filename: Optional[str] = None,
+    ssh_host_key_file: Optional[str] = None,
+    vnc_host: Optional[str] = None,
+    vnc_password: Optional[str] = None,
     status: str = "running",
 ) -> None:
     """Write or overwrite the state file for a local sandbox."""
@@ -214,6 +223,14 @@ def save(
         "arch": arch,
         "network": network,
         "owned_files": owned_files,
+        "environment": environment,
+        "ssh_port": ssh_port,
+        "ssh_username": ssh_username,
+        "ssh_password": ssh_password,
+        "ssh_key_filename": ssh_key_filename,
+        "ssh_host_key_file": ssh_host_key_file,
+        "vnc_host": vnc_host,
+        "vnc_password": vnc_password,
         "status": status,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }

@@ -97,9 +97,10 @@ enables the password-manager preset in an embedded runtime. Add app identifiers
 to `exclude_bundle_ids` or OS process IDs to `exclude_pids`. A host can instead
 use `create_with_policy_file` to load the same YAML or JSON document as the
 daemon. An `excluded_apps` section augments the host's tool restrictions.
-Invalid configuration fails at creation. Changing a loaded exclusion file
-blocks image and input operations until the original file is restored or
-the runtime is restarted.
+Invalid configuration fails at creation. An embedded policy loaded with
+`create_with_policy_file` stays pinned. Changing that file blocks image and
+input operations until the host restores the original or recreates the runtime.
+The daemon's `CUA_DRIVER_POLICY_FILE` is a separate, live user policy.
 
 ```rust
 use cua_driver_sdk::{CaptureFilter, CuaDriver, DriverError, ExcludedAppsPolicy};
@@ -214,22 +215,17 @@ again before retrying. A native reference cannot be used as a CDP target.
 
 ## Permission Policies
 
-Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce restrictions on all
-tool calls from MCP and CLI clients. An allowlist denies unlisted tools.
-Supported paths include the following.
+Set `CUA_DRIVER_MANAGED_POLICY_FILE` for a machine policy fixed at startup
+and `CUA_DRIVER_POLICY_FILE` for a user policy that follows edits on disk.
+Each names one YAML or JSON document. The daemon applies both policies to
+all clients. An unset variable adds no restrictions. An invalid configured
+file prevents startup. A missing or malformed live file denies calls until
+the user restores a valid document.
 
-- `.yaml` / `.yml` / `.json` for a single policy document.
-- `.rego`: a single Rego policy file.
-- A directory: all top-level `.rego` files are loaded in sorted order.
-
-If `CUA_DRIVER_POLICY_FILE` is **unset**, the driver keeps its
-backward-compatible behavior with no policy enforcement. If it is **set to a
-path that does not exist, or that fails to load**, startup is a hard error: the
-daemon refuses to expose an action endpoint rather than silently running
-unconstrained.
-
-YAML policies allow unconstrained tools through `allow.tools`, constrained
-calls through `allow.rules`, and explicit overrides through `deny.tools`:
+See [live permissions](../docs/live-permissions.md) for `set_policy`, OS
+permission status, and host callbacks. The file format keeps its original
+precedence. In this example `allow.tools` permits unqualified calls,
+`allow.rules` constrains arguments, and `deny.tools` overrides allows.
 
 ```yaml
 allow:
@@ -249,7 +245,3 @@ allow:
 deny:
   tools: [kill_app, browser_cdp]
 ```
-
-Rego policies must expose a boolean rule at `data.cua.policy.allow`. The input
-shape is `{ "server": "cua-driver", "tool": <name>, "arguments": <object> }`.
-Regorus evaluates policies inside the daemon; no OPA service is required.

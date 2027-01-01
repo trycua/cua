@@ -94,14 +94,19 @@ windows matched the filters.
 only the tools and resources in a reviewed manifest. `unrestricted` requires
 `--dangerously-bypass-approvals`.
 
-The mode belongs to the process that owns the runtime and is fixed at launch:
+The process that owns the runtime chooses its mode at launch.
 `cua-driver serve` takes the flags, while `cua-driver mcp` and embedding hosts
 use the matching `CUA_DRIVER_PERMISSION_MODE`,
 `CUA_DRIVER_CAPABILITY_MANIFEST_FILE`, and
-`CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED` variables. Choose it before starting
-the daemon; a running daemon must be restarted to change it.
+`CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED` variables. Changing that mode requires
+a restart.
 
-Attaching to an existing logged-in Chromium profile remains explicit:
+For changes during a session, use [live permissions](docs/live-permissions.md).
+A local SDK client can pin a window, switch between asking and allowing, or
+require background delivery. The daemon also reloads the user policy file for
+all clients, including MCP proxies. Neither operation restarts the daemon.
+
+Attaching to an existing logged-in Chromium profile requires explicit approval.
 
 ```bash
 cua-driver mcp --grant existing-profile

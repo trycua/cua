@@ -182,6 +182,11 @@ fn tar_source(
     Ok((out, is_dir))
 }
 
+/// The script that puts a COPY's files, in `tar`, at `dest`. As in Docker they
+/// belong to root unless `chown` says otherwise, and `chown` and `chmod` are
+/// for what is copied: they are applied before it is put in place, so that a
+/// directory the image already has, and the rest of what is in it, stay as
+/// they are. Directories made on the way to `dest` get the owner too.
 #[allow(clippy::too_many_arguments)]
 fn place_script(
     i: usize,
@@ -195,28 +200,47 @@ fn place_script(
 ) -> String {
     let s = format!("/tmp/.cua-ctx-{i}");
     let d = shell_quote(dest);
-    let mut sc = format!("set -e; mkdir -p {s}; tar -xf {tar} -C {s}; ");
-    if is_dir {
-        sc.push_str(&format!("mkdir -p {d}; cp -a {s}/. {d}/; "));
-    } else {
-        let base = shell_quote(source.rsplit('/').next().unwrap_or("f"));
-        let is_archive = unpack
-            && [".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2"]
-                .iter()
-                .any(|e| source.ends_with(e));
-        if is_archive {
-            sc.push_str(&format!("mkdir -p {d}; tar -xf {s}/f -C {d}; "));
-        } else {
-            sc.push_str(&format!(
-                "case {d} in */) mkdir -p {d}; cp -a {s}/f {d}{base};; *) if [ -d {d} ]; then cp -a {s}/f {d}/{base}; else mkdir -p \"$(dirname {d})\"; cp -a {s}/f {d}; fi;; esac; "
-            ));
-        }
+    let mut sc = format!("set -e; mkdir -p {s}; tar -xof {tar} -C {s}; ");
+    let is_archive = !is_dir
+        && unpack
+        && [".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2"]
+            .iter()
+            .any(|e| source.ends_with(e));
+    let copied = match (is_dir, is_archive) {
+        (true, _) => s.clone(),
+        (_, true) => format!("{s}/x"),
+        _ => format!("{s}/f"),
+    };
+    let as_is = chown.is_none() && chmod.is_none();
+    // An archive's files keep their owner and mode if it says nothing of them.
+    if is_archive && !as_is {
+        sc.push_str(&format!("mkdir {copied}; tar -xf {s}/f -C {copied}; "));
     }
+    let mut mkdir = "mkdir -p";
     if let Some(c) = chown {
-        sc.push_str(&format!("chown -R {} {d}; ", shell_quote(c)));
+        let c = shell_quote(c);
+        mkdir = "make_dir";
+        sc.push_str(&format!(
+            "make_dir() {{ if [ ! -d \"$1\" ]; then make_dir \"$(dirname \"$1\")\"; mkdir -p \"$1\"; chown {c} \"$1\"; fi; }}; "
+        ));
+        // A link's owner is its own, not that of what it names.
+        sc.push_str(&format!("chown -hR {c} {copied}; "));
     }
     if let Some(m) = chmod {
-        sc.push_str(&format!("chmod -R {} {d}; ", shell_quote(m)));
+        sc.push_str(&format!("chmod -R {} {copied}; ", shell_quote(m)));
+    }
+    if is_archive && as_is {
+        sc.push_str(&format!("mkdir -p {d}; tar -xf {s}/f -C {d}; "));
+    } else if is_dir || is_archive {
+        // `cp -a dir/. there` also gives `there` the owner and mode of `dir`.
+        sc.push_str(&format!(
+            "if [ -d {d} ]; then for f in {copied}/* {copied}/.[!.]* {copied}/..?*; do if [ -e \"$f\" ] || [ -L \"$f\" ]; then cp -a \"$f\" {d}/; fi; done; else {mkdir} {d}; cp -a {copied}/. {d}/; fi; "
+        ));
+    } else {
+        let base = shell_quote(source.rsplit('/').next().unwrap_or("f"));
+        sc.push_str(&format!(
+            "case {d} in */) {mkdir} {d}; cp -a {copied} {d}{base};; *) if [ -d {d} ]; then cp -a {copied} {d}/{base}; else {mkdir} \"$(dirname {d})\"; cp -a {copied} {d}; fi;; esac; "
+        ));
     }
     sc.push_str(&format!("rm -rf {s} {tar}"));
     sc
@@ -289,13 +313,173 @@ mod tests {
             &Some("755".into()),
         );
         assert!(
-            d.contains("cp -a /tmp/.cua-ctx-1/. /w/")
-                && d.contains("chown -R u:g /w")
-                && d.contains("chmod -R 755 /w"),
+            d.contains("cp -a /tmp/.cua-ctx-1/. /w/") && d.contains("u:g") && d.contains("755"),
             "{d}"
         );
         let a = place_script(2, "/t.tar", "/x", false, true, "p.tar.gz", &None, &None);
         assert!(a.contains("tar -xf /tmp/.cua-ctx-2/f -C /x"), "{a}");
+    }
+
+    /// An image to copy into: `etc` is there already, with a file in it. `chown`
+    /// is a stand-in that writes down what it is given, as only root may run
+    /// the real one.
+    #[cfg(unix)]
+    struct Image {
+        dir: TempDir,
+        steps: usize,
+    }
+
+    #[cfg(unix)]
+    impl Image {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            for d in ["ctx/conf/sub", "stage", "bin", "image/etc/sub"] {
+                std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            }
+            let image = Self { dir, steps: 0 };
+            for f in ["ctx/app.conf", "ctx/conf/.hidden", "ctx/conf/sub/new"] {
+                std::fs::write(image.path(f), f).unwrap();
+            }
+            std::fs::write(image.path("image/etc/shadow"), "secret").unwrap();
+            std::fs::write(
+                image.path("bin/chown"),
+                "#!/bin/sh\nfor path; do :; done\necho \"$path\" >> \"$CHOWN_LOG\"\n",
+            )
+            .unwrap();
+            image.set_mode("bin/chown", 0o755);
+            image.set_mode("image/etc/shadow", 0o600);
+            image.set_mode("image/etc", 0o711);
+            image
+        }
+
+        fn path(&self, p: &str) -> PathBuf {
+            self.dir.path().join(p)
+        }
+
+        fn mode(&self, p: &str) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(self.path(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+            m.permissions().mode() & 0o7777
+        }
+
+        fn set_mode(&self, p: &str, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.path(p), PermissionsExt::from_mode(mode)).unwrap();
+        }
+
+        /// Runs the script of `COPY source dest` (`ADD` with `unpack`) and
+        /// gives the paths it changed the owner of.
+        fn copy(
+            &mut self,
+            source: &str,
+            dest: &str,
+            unpack: bool,
+            chown: Option<&str>,
+            chmod: Option<&str>,
+        ) -> Vec<String> {
+            let i = self.steps;
+            self.steps += 1;
+            let (tar, is_dir) =
+                tar_source(&self.path("ctx"), source, &self.path("stage"), i).unwrap();
+            let dest = format!("{}/{dest}", self.path("image").display());
+            let script = place_script(
+                i,
+                &tar.display().to_string(),
+                &dest,
+                is_dir,
+                unpack,
+                source,
+                &chown.map(Into::into),
+                &chmod.map(Into::into),
+            )
+            .replace(
+                "/tmp/.cua-ctx-",
+                &format!("{}/work-", self.dir.path().display()),
+            );
+            let log = self.path(&format!("chown-{i}.log"));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.path("bin").display()),
+                )
+                .env("CHOWN_LOG", &log)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{script}\n{out:?}");
+            assert!(!self.path(&format!("work-{i}")).exists(), "{script}");
+            let image = format!("{}/", self.path("image").display());
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .map(|p| p.strip_prefix(&image).unwrap_or("(staged)").to_string())
+                .collect()
+        }
+    }
+
+    /// `COPY --chmod=644 app.conf /etc/` is about `app.conf`: the directory it
+    /// lands in and the files beside it keep their owner and mode.
+    #[cfg(unix)]
+    #[test]
+    fn owner_and_mode_are_set_on_what_is_copied_alone() {
+        for dest in ["etc/", "etc", "etc/app.conf"] {
+            let mut image = Image::new();
+            let owned = image.copy("app.conf", dest, false, Some("app:app"), Some("644"));
+            assert_eq!(owned, ["(staged)"], "{dest}");
+            assert_eq!(image.mode("image/etc/app.conf"), 0o644, "{dest}");
+            assert_eq!(image.mode("image/etc/shadow"), 0o600, "{dest}");
+            assert_eq!(image.mode("image/etc"), 0o711, "{dest}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_directory_leaves_the_one_it_goes_into_alone() {
+        let mut image = Image::new();
+        image.set_mode("ctx/conf", 0o700);
+        let owned = image.copy("conf", "etc", false, Some("app:app"), Some("755"));
+        assert_eq!(owned, ["(staged)"]);
+        for f in ["image/etc/.hidden", "image/etc/sub", "image/etc/sub/new"] {
+            assert_eq!(image.mode(f), 0o755, "{f}");
+        }
+        assert_eq!(image.mode("image/etc/shadow"), 0o600);
+        assert_eq!(image.mode("image/etc"), 0o711);
+
+        // Nor does it pass on the mode of its own top directory.
+        image.copy("conf", "etc", false, None, None);
+        assert_eq!(image.mode("image/etc"), 0o711);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unpacked_archive_leaves_the_directory_it_goes_into_alone() {
+        let mut image = Image::new();
+        let mut tar = tar::Builder::new(std::fs::File::create(image.path("ctx/a.tar")).unwrap());
+        tar.append_dir_all("conf", image.path("ctx/conf")).unwrap();
+        tar.finish().unwrap();
+        let owned = image.copy("a.tar", "etc/", true, Some("app"), Some("750"));
+        assert_eq!(owned, ["(staged)"]);
+        assert_eq!(image.mode("image/etc/conf/sub/new"), 0o750);
+        assert_eq!(image.mode("image/etc/shadow"), 0o600);
+        assert_eq!(image.mode("image/etc"), 0o711);
+    }
+
+    /// As in Docker, a directory made for the copy is the new owner's too; the
+    /// mode is for the copied files only.
+    #[cfg(unix)]
+    #[test]
+    fn directories_made_for_a_copy_get_its_owner() {
+        let mut image = Image::new();
+        let owned = image.copy("app.conf", "etc/a b/c/", false, Some("app"), Some("600"));
+        assert_eq!(owned.len(), 3, "{owned:?}");
+        assert!(!owned.contains(&"etc".to_string()), "{owned:?}");
+        assert_eq!(image.mode("image/etc/a b/c/app.conf"), 0o600);
+        assert_ne!(image.mode("image/etc/a b/c"), 0o600);
+        let owned = image.copy("conf", "srv/app", false, Some("app"), None);
+        assert!(owned.contains(&"srv".to_string()), "{owned:?}");
+        assert!(image.path("image/srv/app/sub/new").exists());
+        image.copy("app.conf", "opt/./x/../y/", false, Some("app"), None);
+        assert!(image.path("image/opt/y/app.conf").exists());
     }
 
     #[test]

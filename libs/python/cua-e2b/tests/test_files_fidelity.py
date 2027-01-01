@@ -836,6 +836,60 @@ def agent(request, backend):
     return request.param
 
 
+def test_read_metadata_script_tolerates_a_getxattr_that_fails_after_listxattr():
+    """The fallback script that reads `user.e2b.*` xattrs must not abort when
+    one `getxattr` fails after `listxattr` named it: an xattr can be removed
+    between the two calls (a concurrent writer), or a value can outgrow its
+    buffer (ERANGE), and e2b's server-side reader reports what it could read
+    rather than failing the whole lookup. The sibling script in `_metadata_of`
+    already skips a path whose xattrs fail; before this fix a single failed
+    xattr of a single path crashed the whole `get_info` / `rename` call with a
+    SandboxException carrying the python3 exit code."""
+    from unittest import mock
+
+    from e2b.sandbox_async.filesystem.filesystem import _READ_METADATA_SCRIPT
+
+    names = ["user.e2b.kind", "user.e2b.owner", "user.other", "trusted.x"]
+    values = {"user.e2b.kind": b"in", "user.e2b.owner": b"me"}
+
+    def _run(fail):
+        def listxattr(path):
+            assert path == "/d/a"
+            return list(names)
+
+        def getxattr(path, name):
+            if name in fail:
+                raise OSError(61, f"attribute {name} not found")
+            return values[name]
+
+        buf = io.StringIO()
+        argv = sys.argv
+        stdout = sys.stdout
+        sys.argv = ["script", "/d/a"]
+        sys.stdout = buf
+        try:
+            with (
+                mock.patch.object(os, "listxattr", listxattr, create=True),
+                mock.patch.object(os, "getxattr", getxattr, create=True),
+            ):
+                exec(  # noqa: S102
+                    compile(_READ_METADATA_SCRIPT, "<read_metadata>", "exec"),
+                    {"__name__": "__main__"},
+                )
+        finally:
+            sys.argv = argv
+            sys.stdout = stdout
+        return json.loads(buf.getvalue())
+
+    assert _run(set()) == {"kind": "in", "owner": "me"}
+    # A single racy getxattr does not crash the script; the other xattrs come
+    # through (and the attribute outside `user.e2b.*` is still filtered out).
+    assert _run({"user.e2b.owner"}) == {"kind": "in"}
+    # Even when every `user.e2b.*` getxattr fails, the script produces valid
+    # JSON so `_metadata` can decode it and return `None`.
+    assert _run({"user.e2b.kind", "user.e2b.owner"}) == {}
+
+
 async def test_metadata_round_trips_on_both_agents(backend, agent):
     sb = await _sb(backend)
     m = backend.machines[sb.sandbox_id]

@@ -19,13 +19,8 @@
 //!
 //! Reading the prompt (window state, screenshots) stays allowed.
 //!
-//! The refusal is the `os_security_prompt` enforcement adapter in
-//! [`crate::restrictions`]. It holds in every permission mode except
-//! `unrestricted`, which a trusted host enables at launch for a disposable
-//! machine; there input may answer the prompt (an unattended VM seed, say).
-//! The dispatch boundary decides once per call ([`PromptInput::for_mode`],
-//! then [`PromptInput::for_key`] or [`PromptInput::for_press`]) and hands the
-//! platform the decision as a reserved argument that callers cannot set.
+//! The dispatch boundary only admits a dismissal. Tool arguments cannot
+//! override the native proof required for a press.
 //!
 //! The platform supplies the owner's identity; this module decides.
 //!
@@ -44,10 +39,7 @@
 //!   modal dialog and Wayland layer-shell prompts are not yet enumerated and
 //!   are therefore not detected by this guard.
 
-use crate::{
-    os::{Click, Refusal, RefusalCode},
-    restrictions::PermissionMode,
-};
+use crate::os::{Click, Refusal, RefusalCode};
 /// The enforcement adapter that owns this refusal.
 pub const ADAPTER_ID: &str = "os_security_prompt";
 
@@ -67,15 +59,6 @@ pub enum PromptInput {
 }
 
 impl PromptInput {
-    /// The `os_security_prompt` adapter's decision for `mode`.
-    pub fn for_mode(mode: PermissionMode) -> Self {
-        if mode == PermissionMode::Unrestricted {
-            Self::Allow
-        } else {
-            Self::Refuse
-        }
-    }
-
     /// The decision for one press of `key` with `modifiers`.
     pub(crate) fn for_key(self, key: &str, modifiers: &[String]) -> Self {
         if is_dismissal_key(key, modifiers) {
@@ -701,22 +684,6 @@ mod tests {
         let ignore = alert(&["Ignore", "Report…"], false);
         assert!(!is_crash_alert(Some(&ignore), &[], &report, &help));
         assert!(!is_crash_alert(Some(&ignore), &consent, &[], &help));
-    }
-
-    #[test]
-    fn only_unrestricted_mode_lets_input_reach_a_prompt() {
-        assert_eq!(
-            PromptInput::for_mode(PermissionMode::Standard),
-            PromptInput::Refuse
-        );
-        assert_eq!(
-            PromptInput::for_mode(PermissionMode::Bounded),
-            PromptInput::Refuse
-        );
-        assert_eq!(
-            PromptInput::for_mode(PermissionMode::Unrestricted),
-            PromptInput::Allow
-        );
     }
 
     #[test]

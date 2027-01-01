@@ -94,8 +94,7 @@ def main():
         endpoint = str(root / ("daemon-" + str(serial) + ".sock"))
         log = (root / ("daemon-" + str(serial) + ".log")).open("w")
         handles.append(log)
-        process = subprocess.Popen([driver, "serve", "--socket", endpoint,
-                                    "--dangerously-bypass-approvals"],
+        process = subprocess.Popen([driver, "serve", "--socket", endpoint],
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         daemons.append((process, endpoint))
         deadline = time.monotonic() + 15

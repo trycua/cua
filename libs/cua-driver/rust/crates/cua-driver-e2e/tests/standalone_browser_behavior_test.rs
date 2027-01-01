@@ -3018,8 +3018,8 @@ fn run_existing_profile_standard_refusal(spec: &BrowserSpec) {
                     refused.raw
                 );
                 assert_eq!(
-                    refused.structured()["refusal"]["detail"]["permission_mode"],
-                    "standard",
+                    refused.structured()["refusal"]["detail"]["reason"],
+                    "launch_grant_required",
                     "{}",
                     refused.raw
                 );

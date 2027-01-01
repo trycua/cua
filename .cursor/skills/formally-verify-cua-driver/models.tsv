@@ -209,3 +209,11 @@ exclusion.tla	exclusion_scope.cfg	IncludedOnly
 exclusion.tla	exclusion_target.cfg	AllowedRecipient
 exclusion.tla	exclusion_redact.cfg	PrivateContext
 exclusion.tla	exclusion_replay.cfg	SafeReplay
+policy_session.tla	policy_session.cfg	pass
+policy_session.tla	policy_session_override.cfg	Monotone
+policy_session.tla	policy_session_launch.cfg	Monotone
+policy_session.tla	policy_session_fallthrough.cfg	FailClosed
+policy_session.tla	policy_session_late.cfg	CurrentAsk
+policy_session.tla	policy_session_replace.cfg	ReplaceClears
+policy_session.tla	policy_session_eof.cfg	EndClears
+policy_session.tla	policy_session_shared.cfg	Isolated

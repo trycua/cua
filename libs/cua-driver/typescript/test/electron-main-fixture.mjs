@@ -25,6 +25,7 @@ const server = net.createServer(socket => {
     buffer += chunk;
     if (!buffer.includes("\\n")) return;
     const request = JSON.parse(buffer.split("\\n", 1)[0]);
+    buffer = buffer.slice(buffer.indexOf("\\n") + 1);
     const result = request.method === "metadata" ? {
       driver_version: ${JSON.stringify(packageVersion)},
       contract_version: hostBundleId.endsWith(".failure") ? "incompatible" : "0.12.0",
@@ -35,7 +36,7 @@ const server = net.createServer(socket => {
       embedded: true,
       host_bundle_id: hostBundleId,
     } : { tools: [{ name: "electron_fixture" }] };
-    socket.end(JSON.stringify({ ok: true, result }) + "\\n");
+    socket.write(JSON.stringify({ ok: true, result }) + "\\n");
   });
 });
 server.listen(socketPath, () => fs.chmodSync(socketPath, 0o600));

@@ -36,7 +36,10 @@
     "EmbeddedDriverHostState",
     "EmbeddedEnvironmentVariable",
     "EmbeddedMcpConfiguration",
-    "EmbeddedPermissionMode",
+    "AskReply",
+    "AskRequest",
+    "DaemonStatus",
+    "PermissionUi",
     "EndSessionInput",
     "EndSessionOutput",
     "GetAgentCursorStateInput",
@@ -81,7 +84,7 @@
       "EmbeddedCuaDriverHost",
       "EmbeddedDriverConnection",
       "EmbeddedDriverDiagnostics",
-      "EmbeddedPermissionMode"
+      "DaemonStatus"
     ],
     "electron.d.ts": [
       "MacOSPermissionStatus",

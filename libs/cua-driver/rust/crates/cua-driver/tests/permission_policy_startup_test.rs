@@ -76,7 +76,7 @@ fn direct_mcp_refuses_invalid_authorization_before_requests() {
         ),
         (
             &[("CUA_DRIVER_POLICY_FILE", "/nonexistent/cua-policy.yaml")],
-            "configured permission policy path does not exist",
+            "read policy",
         ),
     ];
     for (env, reason) in cases {
@@ -113,7 +113,7 @@ fn serve_refuses_invalid_authorization_before_bind() {
         "version: 3\nexpires_after: 1h\nidle_timeout: 10m\nresources:\n  files:\n    deny: /data/secrets\nallow:\n  tools: [start_session]\n",
     );
     let missing = directory.path().join("missing.yaml").display().to_string();
-    let missing_policy = "configured permission policy path does not exist";
+    let missing_policy = "read policy";
     let cases: [(&[&str], Env, &str); 11] = [
         (&[], &[("CUA_DRIVER_POLICY_FILE", &missing)], missing_policy),
         (
@@ -177,7 +177,7 @@ fn serve_refuses_invalid_authorization_before_bind() {
                 "--approve-capability-manifest",
             ],
             &[],
-            "resources.files.deny",
+            "expected a list for files.deny",
         ),
         (
             &[

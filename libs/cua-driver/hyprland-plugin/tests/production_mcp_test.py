@@ -62,7 +62,7 @@ class RuntimeTests(unittest.TestCase):
                 patch('driver_input_live.MCP.rpc', side_effect=TimeoutError('unknown')):
             with self.assertRaises(TimeoutError):
                 DirectMCP(Path('/synthetic/driver'), Path(directory), {'mode': 'standard'})
-            self.assertEqual(spawn.call_args.args[0], ['/synthetic/driver', 'mcp', '--direct'])
+            self.assertEqual(spawn.call_args.args[0], ['/synthetic/driver', 'mcp', '--direct', '--legacy-mcp'])
             process.wait.assert_called_once()
 
     def test_timeout_poison_prevents_replay(self):
@@ -85,7 +85,7 @@ class RuntimeTests(unittest.TestCase):
                             {'mode': 'unrestricted', 'acknowledge_unrestricted': True})
             mcp.close()
             self.assertEqual(spawn.call_args.args[0], [
-                '/synthetic/driver', 'mcp', '--direct'])
+                '/synthetic/driver', 'mcp', '--direct', '--legacy-mcp'])
             self.assertEqual(spawn.call_args.kwargs['env']['CUA_DRIVER_PERMISSION_MODE'], 'unrestricted')
             self.assertEqual(spawn.call_args.kwargs['env']['CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS'], '1')
 

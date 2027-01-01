@@ -68,3 +68,8 @@ and `diagnose` aliases of `doctor` and the MCP HTTP endpoint, and options must
 follow the command. 0.88.0 also dropped `connect`, `mcp-config`, `skills`,
 `update`, `check-update`, `channel`, `manifest` and `doctor --fix`; 0.88.1
 restores them.
+
+The flat policy API retires `EmbeddedPermissionMode` from the two language
+packages. The package fixtures now require the prompt request, reply, UI
+and status types. The embedded subpath exposes `DaemonStatus`. The released
+CLI flags, MCP schemas, example applications and C ABI signatures stay fixed.

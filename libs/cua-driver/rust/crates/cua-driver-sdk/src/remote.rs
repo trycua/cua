@@ -393,7 +393,6 @@ fn now_unix_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SessionPermissionMode;
     use std::sync::atomic::AtomicUsize;
 
     struct BindingCarrier {
@@ -466,10 +465,7 @@ mod tests {
             let result = client
                 .bind_session(TrustedSessionOptions {
                     public_session: "test".into(),
-                    mode: SessionPermissionMode::Standard,
-                    ttl_seconds: 60,
-                    idle_ttl_seconds: 30,
-                    capability_manifest_path: None,
+                    policy: None,
                 })
                 .await;
             assert!(result.is_err());

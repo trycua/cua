@@ -51,6 +51,7 @@ const server = net.createServer(socket => {
     buffer += chunk;
     if (!buffer.includes("\\n")) return;
     const request = JSON.parse(buffer.split("\\n", 1)[0]);
+    buffer = buffer.slice(buffer.indexOf("\\n") + 1);
     const result = request.method === "metadata" ? {
       driver_version: "0.10.0",
       contract_version: "0.12.0",
@@ -61,7 +62,7 @@ const server = net.createServer(socket => {
       embedded: true,
       host_bundle_id: hostBundleId,
     } : { tools: [{ name: "embedded_fixture" }] };
-    socket.end(JSON.stringify({ ok: true, result }) + "\\n");
+    socket.write(JSON.stringify({ ok: true, result }) + "\\n");
   });
 });
 server.listen(socketPath, () => fs.chmodSync(socketPath, 0o600));
@@ -327,9 +328,15 @@ test(
     const sdk = await import("@trycua/cua-driver")
     assert.deepEqual(sdk.CaptureFilter.new({}).includeWindowIds, [])
     assert.equal(sdk.CaptureFilter.new({}).includeMenuBar, false)
-    const policy = sdk.ExcludedAppsPolicy.new({ passwordManagers: true })
-    const driver = sdk.CuaDriver.createWithExcludedApps(policy)
+    const driver = sdk.CuaDriver.create({ embedded: true })
     try {
+      await driver.setPolicy(JSON.stringify({
+        rules: [{ tool: "*", decision: "allow" }],
+        excluded_apps: { password_managers: true },
+      }))
+      const gate = await driver.daemonStatus()
+      assert.equal(gate.permissionsPending, false)
+      assert.equal(gate.grantCount, 0n)
       const defaults = await driver.defaultApps()
       assert.ok(Object.hasOwn(defaults, "browser"))
       if (defaults.browser) {
@@ -346,6 +353,38 @@ test(
       }
     } finally {
       await driver.shutdown()
+    }
+  },
+)
+
+test(
+  "a timed permission UI approval is scoped to the current policy",
+  { skip: !existsSync(library), timeout: 10_000 },
+  async () => {
+    const { CuaDriver, AskReply } = await import("@trycua/cua-driver")
+    const prompts = []
+    const driver = CuaDriver.createWithPermissionUi({
+      async showPrompt(request) {
+        prompts.push(request.tool)
+        if (prompts.length > 1) throw new Error("prompt dismissed")
+        return new AskReply.AllowFor({ ttlMs: 30_000n })
+      },
+    })
+    try {
+      const policy = JSON.stringify({ rules: [{ tool: "health_report", decision: "ask" }] })
+      await driver.setPolicy(policy)
+      for (let i = 0; i < 2; i++) {
+        assert.equal((await driver.callTool("health_report", "{}")).isError, false)
+      }
+      assert.deepEqual(prompts, ["health_report"])
+      assert.equal((await driver.daemonStatus()).grantCount, 1n)
+      await driver.setPolicy(policy)
+      assert.equal((await driver.daemonStatus()).grantCount, 0n)
+      assert.equal((await driver.callTool("health_report", "{}")).errorCode, "authorization_required")
+      assert.equal((await driver.daemonStatus()).grantCount, 0n)
+    } finally {
+      await driver.shutdown()
+      driver.uniffiDestroy()
     }
   },
 )

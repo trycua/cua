@@ -103,22 +103,19 @@ See the [migration guide](../docs/native-window-sdk-migration.md) for input and
 return-type changes, and the [complete Python and TypeScript examples](https://cua.ai/docs/cua-driver/guides/use-the-sdk)
 for discovery, token selection, verification, and shutdown.
 
-## Authorization integrations
+## Policies and prompts
 
-`standard` is promptless for normal automation. An application that needs to
-authorize attachment to an existing logged-in Chromium profile can construct a
-configured runtime with
-`CuaDriver.create_configured_with_authorization_host(options, host)`.
-Implement `DriverAuthorizationHost.authorize()` in trusted application code
-and return the request's exact digest with `ALLOW`, `DENY`, or `CANCEL`.
+Pass a [JSON policy](https://cua.ai/docs/cua-driver/guides/permissions)
+string to `set_policy` on an embedded driver or a connected daemon client.
+Replacing a policy clears the client's grants. `daemon_status` reports the OS
+permission gate and grant count without running an action.
 
-`CuaDriver.create_configured_with_activity_observer(options, observer)` emits
-content-free action, refusal, grant, and session events. The observer cannot
-change authorization or tool results. Use
-`create_configured_with_host_integrations` when the application needs both.
-
-See the [SDK reference](https://cua.ai/docs/cua-driver/guides/use-the-sdk#constructors)
-for complete examples and the callback trust rules.
+Use `create_with_permission_ui(ui, observer)` to install optional callbacks in an embedded runtime.
+Implement `show_prompt(request)` in a trusted `PermissionUI`. The request carries
+the tool, summary, target and requested delivery. Return
+`AskReply.ALLOW_ONCE()`, `AskReply.ALLOW_FOR(ttl_ms=30_000)` or `AskReply.DENY()`. The activity observer receives content-free events and cannot
+change a decision.
+Create the UI host inside its running asyncio event loop.
 
 `CuaDriver.connect(socket_path)` remains available while existing applications
 migrate. It exposes the same methods over the installed daemon, but it does not

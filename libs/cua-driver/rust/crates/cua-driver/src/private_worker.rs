@@ -122,18 +122,21 @@ async fn run_async(
     // takes the embedded default (off unless the host allows it; #5938).
     #[cfg(target_os = "macos")]
     cua_driver_core::treat_as_host_owned();
-    let driver = match CuaDriver::try_create_configured_for_host(
-        initialization.configured_driver,
-        DriverHostOptions {
-            cursor: cursor_overlay::CursorConfig::default(),
-            host_owns_permission_ux: true,
-            host_bundle_id: Some(initialization.host_bundle_id.clone()),
-            prepare_desktop_environment: true,
-            register_host_tools: Some(crate::check_update_tool::register_into),
-            authorization_host: None,
-            activity_observer: None,
-        },
-    ) {
+    let driver = match CuaDriver::try_create_for_host(DriverHostOptions {
+        cursor: cursor_overlay::CursorConfig::default(),
+        host_owns_permission_ux: true,
+        host_bundle_id: Some(initialization.host_bundle_id.clone()),
+        prepare_desktop_environment: true,
+        register_host_tools: Some(crate::check_update_tool::register_into),
+        permission_ui: None,
+        managed_floor: initialization
+            .policy
+            .as_deref()
+            .map(cua_driver_core::Policy::parse)
+            .transpose()
+            .map_err(anyhow::Error::msg)?,
+        activity_observer: None,
+    }) {
         Ok(driver) => driver,
         Err(error) => {
             write_response(

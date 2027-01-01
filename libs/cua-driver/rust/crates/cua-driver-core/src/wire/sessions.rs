@@ -4,9 +4,9 @@
 use super::*;
 use crate::{
     command::Pixels,
-    driver::Life,
+    driver::{Client, Life},
+    policy::Decision,
     protocol::ToolResult,
-    restrictions::{Decision, PermissionMode, Restrictions},
     session::{self, SessionEndReason, DEFAULT_SESSION_IDLE_TTL},
     tool_args::parse_typed_input,
 };
@@ -57,7 +57,7 @@ pub(crate) trait Bound: Send + Sync {
     fn end(&self, reason: SessionEndReason);
     fn end_idle(&self, ttl: Duration);
     fn recording_active(&self) -> bool;
-    fn permits_lifecycle(&self, name: &str, args: &Value) -> bool;
+    fn expired(&self) -> bool;
     async fn invoke(&self, name: &str, args: Value, pixels: Pixels, view: bool) -> ToolResult;
 }
 fn failure(code: &str, reason: &str) -> ToolResult {
@@ -170,9 +170,10 @@ impl Wire {
             name,
             "start_session" | "get_session" | "list_sessions" | "end_session"
         );
-        if lifecycle
-            && (self.driver.base().decision(name, &args) != Decision::Allow
-                || delegated.is_some_and(|s| !s.permits_lifecycle(name, &args)))
+        let client = delegated
+            .map(|d| d.life().client.clone())
+            .unwrap_or_else(|| self.permissions.client(transport));
+        if lifecycle && self.permissions.policies(&client).decision(name, &args) != Decision::Allow
         {
             return protected_refusal("permission_denied", "session operation denied");
         }
@@ -214,7 +215,7 @@ impl Wire {
             });
             if let Some(binding) = delegated {
                 if binding.life().closed()
-                    || binding.life().expired()
+                    || binding.expired()
                     || !existing.is_some_and(|s| Arc::ptr_eq(s, binding))
                 {
                     return protected_refusal(
@@ -275,17 +276,13 @@ impl Wire {
                 (s.clone(), false)
             } else {
                 let revived = existing.is_some();
-                let s = self.driver.clone().session(
-                    Life::new(
-                        id.clone(),
-                        owner,
-                        label.clone(),
-                        None,
-                        self.driver.base().idle_timeout(),
-                    ),
-                    Restrictions::default(),
-                    self.mode,
-                );
+                let s = self.driver.clone().session(Life::new(
+                    id.clone(),
+                    owner,
+                    label.clone(),
+                    client,
+                    false,
+                ));
                 session::track(&s);
                 map.insert(id.clone(), s.clone());
                 (s, revived)
@@ -362,11 +359,7 @@ impl Wire {
             if session.life().closed() {
                 continue;
             }
-            if session.life().expired() {
-                session.end(SessionEndReason::IdleTimeout)
-            } else {
-                session.end_idle(ttl)
-            }
+            session.end_idle(ttl);
             if session.life().closed() {
                 ended.push(session.life().id.clone())
             }
@@ -378,29 +371,6 @@ impl Wire {
         r: DelegatedSessionRequest,
     ) -> Result<BoundSession, SessionAuthorizationError> {
         use SessionAuthorizationError::*;
-        let ceiling = self.ceiling.as_ref().ok_or(DelegationDisabled)?;
-        if !ceiling.modes.contains(&r.mode) {
-            return Err(ModeOutsideCeiling);
-        }
-        if r.ttl.is_zero()
-            || r.idle_ttl.is_zero()
-            || r.ttl > ceiling.ttl
-            || r.idle_ttl > ceiling.idle
-            || r.idle_ttl > r.ttl
-        {
-            return Err(InvalidTtl);
-        }
-        let restrictions = r
-            .capability_manifest
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
-        if r.mode == PermissionMode::Bounded && !restrictions.bounded() {
-            return Err(MissingBoundedManifest);
-        }
-        restrictions
-            .validate_for_mode(r.mode)
-            .map_err(|_| InvalidManifest)?;
         let mut sessions = self.sessions.lock().unwrap();
         if !self.is_running() {
             return Err(RuntimeUnavailable);
@@ -415,17 +385,14 @@ impl Wire {
         {
             return Err(SessionAlreadyBound);
         }
-        let session = self.driver.clone().session(
-            Life::new(
-                id.clone(),
-                owner,
-                Some(r.public_session),
-                Some(r.ttl),
-                Some(r.idle_ttl),
-            ),
-            restrictions,
-            r.mode,
-        );
+        let client = Client::new(r.policy, self.browser.as_ref());
+        let session = self.driver.clone().session(Life::new(
+            id.clone(),
+            owner,
+            Some(r.public_session),
+            client,
+            true,
+        ));
         session::track(&session);
         sessions.insert(id, session.clone());
         Ok(BoundSession {

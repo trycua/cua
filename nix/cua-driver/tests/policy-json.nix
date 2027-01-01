@@ -1,4 +1,4 @@
-# NixOS VM integration test for YAML permission-policy enforcement.
+# NixOS VM integration test for JSON permission-policy enforcement.
 {
   pkgs,
   cuaDriver,
@@ -8,23 +8,17 @@
 let
   testCommand = ''
     set -euo pipefail
-    cat > /tmp/policy.yaml <<'POLICY'
-    allow:
-      tools:
-        - get_config
-      rules:
-        - tool: click
-          constraints:
-            x: { min: 0, max: 1920 }
-            y: { min: 0, max: 1080 }
-    deny:
-      tools:
-        - type_text
+    cat > /tmp/policy.json <<'POLICY'
+    {"rules":[
+      {"tool":"get_config","decision":"allow"},
+      {"tool":"click","decision":"allow","constraints":{"x":{"min":0,"max":1920},"y":{"min":0,"max":1080}}},
+      {"tool":"type_text","decision":"deny"}
+    ]}
     POLICY
 
-    socket=/tmp/cua-driver-policy-yaml.sock
+    socket=/tmp/cua-driver-policy-json.sock
     env \
-      CUA_DRIVER_POLICY_FILE=/tmp/policy.yaml \
+      CUA_DRIVER_POLICY_FILE=/tmp/policy.json \
       CUA_DRIVER_RS_TELEMETRY_ENABLED=false \
       cua-driver serve --socket "$socket" --no-permissions-gate --no-overlay \
       >/tmp/daemon.log 2>&1 &
@@ -38,7 +32,7 @@ let
 
     coproc DRIVER {
       env CUA_DRIVER_RS_TELEMETRY_ENABLED=false \
-        cua-driver mcp --socket "$socket" 2>/tmp/driver.log
+        cua-driver mcp --legacy-mcp --socket "$socket" 2>/tmp/driver.log
     }
     exec 3>&"''${DRIVER[1]}"
     exec 4<&"''${DRIVER[0]}"
@@ -62,7 +56,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "cua-driver-policy-yaml";
+  name = "cua-driver-policy-json";
 
   nodes.machine = {
     environment.systemPackages = [

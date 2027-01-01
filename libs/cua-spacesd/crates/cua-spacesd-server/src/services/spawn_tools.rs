@@ -505,16 +505,15 @@ mod tests {
     }
 
     #[test]
-    fn disabled_child_tools_respect_the_driver_ceiling() {
+    fn a_deny_rule_hides_child_tools_before_a_wildcard_allow() {
+        use cua_driver_core::{Decision, Policy, Rule};
         for tool in TOOLS {
-            let mut base = cua_driver_core::Restrictions::default();
-            base.disabled_tools.insert(tool.to_string());
-            let session = base.intersect(&Default::default());
-            assert!(!session.listable(tool));
-            assert_eq!(
-                session.decision(tool, &json!({})),
-                cua_driver_core::Decision::Deny
-            );
+            let policy = Policy::new(vec![
+                Rule::new(*tool, Decision::Deny),
+                Rule::new("*", Decision::Allow),
+            ]);
+            assert!(!policy.listable(tool));
+            assert_eq!(policy.decision(tool, &json!({})), Decision::Deny);
         }
     }
 }

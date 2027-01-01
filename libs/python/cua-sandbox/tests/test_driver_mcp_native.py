@@ -69,10 +69,7 @@ async def test_actual_driver_does_not_gain_trusted_session_binding(sdk, records)
         async with sb.driver.connect() as driver:
             options = sdk.TrustedSessionOptions(
                 public_session="another-session",
-                mode=sdk.SessionPermissionMode.STANDARD,
-                ttl_seconds=60,
-                idle_ttl_seconds=30,
-                capability_manifest_path=None,
+                policy='{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}',
             )
             before = len(transport.events)
             with pytest.raises(sdk.DriverError.Remote, match="rebinding is unsupported"):

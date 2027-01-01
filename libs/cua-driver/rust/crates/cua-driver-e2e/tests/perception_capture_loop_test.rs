@@ -410,13 +410,7 @@ impl MacosDaemon {
             .arg(&app)
             .args(["--args", "serve"])
             .args(["--socket", &socket, "--pid-file", &pid_file])
-            .args([
-                "--permission-mode",
-                "unrestricted",
-                "--dangerously-bypass-approvals",
-                "--no-permissions-gate",
-                "--no-overlay",
-            ])
+            .args(["--no-permissions-gate", "--no-overlay"])
             .status()
             .expect("launch dedicated installed Driver instance");
         assert!(status.success(), "open failed for {app:?}: {status}");
@@ -433,8 +427,7 @@ impl MacosDaemon {
                 .output();
             if output.as_ref().is_ok_and(|output| {
                 output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .contains("permission mode: unrestricted")
+                    && String::from_utf8_lossy(&output.stdout).contains("tool calls: open")
             }) {
                 return daemon;
             }

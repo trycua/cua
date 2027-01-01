@@ -33,8 +33,8 @@ mod transport;
 
 pub use cua_driver_sdk::{
     ActiveContext, BrowserEngineFamily, BrowserPage, BrowserTab, BrowserTabSelection,
-    BrowserTabsStatus, BrowserWindowTabs, CaptureFilter, DefaultApps, ExcludedAppsPolicy,
-    PreferredApp, PreferredAppSource, ScreenLockState, ScreenLockStatus,
+    BrowserTabsStatus, BrowserWindowTabs, CaptureFilter, DefaultApps, PreferredApp,
+    PreferredAppSource, ScreenLockState, ScreenLockStatus,
 };
 pub use direct::serve_registry;
 pub use dispatch::invoke_daemon_tool;

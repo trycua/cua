@@ -13,7 +13,7 @@ Init == /\ held = {}
         /\ approved = FALSE /\ pid = 1 /\ launched = 0 /\ token = 0
         /\ last = "none" /\ sweep = "idle"
 
-\* The session would allow "base". The driver disabled "disabled".
+\* The host denies "base". No client rule matches "disabled".
 Admit == /\ (phase = "open" \/ Fault = "late_admit") /\ busy < 2
          /\ busy' = busy + 1
          /\ last' = IF phase # "open" THEN "late" ELSE last

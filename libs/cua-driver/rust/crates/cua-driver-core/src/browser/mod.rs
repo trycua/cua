@@ -5,7 +5,6 @@
 //! isolated one, bind a native window to its tabs, and send tab commands.
 
 pub mod cdp;
-pub mod grants;
 mod observe;
 pub mod platform;
 mod products;

@@ -20,7 +20,7 @@ use cua_driver_core::browser::BrowserProduct;
 use cua_driver_core::daemon::{
     request_authorization_status, send_request_with_timeout, DaemonRequest,
 };
-use cua_driver_core::restrictions::{
+use cua_driver_core::policy::{
     active_grants_from_status, launch_grant_cli_name, launch_grants_from_status,
     normalize_launch_grant, parse_grant_ttl, GrantScope, GrantSource, GrantStatus,
 };
@@ -194,7 +194,6 @@ fn run_grant_status(socket_path: &str, json_out: bool) {
     };
     if json_out {
         let payload = json!({
-            "permission_mode": status.get("permission_mode").cloned().unwrap_or(Value::Null),
             "active_grants": status.get("active_grants").cloned().unwrap_or(Value::Null),
             "launch_grants": status.get("launch_grants").cloned().unwrap_or(Value::Null),
         });

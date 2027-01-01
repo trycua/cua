@@ -101,9 +101,6 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
     if !known_tool {
         return fail(observation, format!("Unknown tool: {tool_name}"), 64);
     }
-    if let Err(error) = cua_driver_core::restrictions::authorize_tool_call(&tool_name, &args) {
-        return fail(observation, error.to_string(), 1);
-    }
     // Only `start_session` brings an ended session back.
     let agent_call = observed_as
         .zip(effective_session.filter(|_| !ended || tool_name == "start_session"))

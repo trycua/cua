@@ -32,7 +32,7 @@ pub struct DriverActivityEvent {
 ///
 /// Observations are informational and cannot grant authority or change a tool
 /// result. Implementations should return quickly and hand off expensive work.
-#[uniffi::export(with_foreign)]
+#[uniffi::export(callback_interface)]
 pub trait DriverActivityObserver: Send + Sync {
     fn on_activity(&self, event: DriverActivityEvent);
 }

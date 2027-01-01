@@ -25,7 +25,7 @@ Run from a logged-in macOS desktop after install-local and TCC authorization.
 The testkit proxies MCP calls through the installed CuaDriver daemon.
 The installed daemon must embed the same CUA_DRIVER_SOURCE_SHA as this source.
 Because this is a disposable behavior-test desktop, that daemon must have been
-started with --permission-mode unrestricted --dangerously-bypass-approvals.
+started with --grant existing-profile.
 Maintainers should use libs/cua-driver/tests/runners/macos-lume/run-all.sh.
 The contributor-facing command always runs the complete matrix.
 EOF
@@ -342,10 +342,10 @@ if [[ ! -x "${CUA_TEST_DRIVER_BIN}" ]]; then
 fi
 MACOS_DAEMON_SOCKET="${CUA_E2E_MACOS_DAEMON_SOCKET:-${HOME}/Library/Caches/cua-driver/cua-driver.sock}"
 MACOS_DAEMON_BIN="${CUA_E2E_INSTALLED_DRIVER_BIN:-${CUA_TEST_DRIVER_BIN}}"
-if ! output_contains "permission mode: unrestricted" \
+if ! output_contains "active grants: existing-profile (all, startup, no expiry)" \
     "${MACOS_DAEMON_BIN}" status --socket "${MACOS_DAEMON_SOCKET}"; then
   printf '%s\n' "${CAPTURED_OUTPUT}" >&2
-  echo "macOS canonical E2E requires an explicitly unrestricted disposable worker daemon" >&2
+  echo "macOS canonical E2E requires a disposable worker daemon with --grant existing-profile" >&2
   echo "Use tests/runners/macos-lume/run-all.sh, which restores standard mode afterward" >&2
   exit 1
 fi

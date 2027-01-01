@@ -3,11 +3,10 @@
 
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::{io::Write, time::Duration};
+use std::time::Duration;
 
 use crate::{
     protocol::ToolResult,
-    restrictions::PermissionMode,
     wire::{ToolDef, Wire},
 };
 
@@ -122,7 +121,7 @@ impl Harness {
                 async move { p.invoke(args).await }
             });
         }
-        registry.mode = PermissionMode::Unrestricted;
+
         registry.register_session_tools();
         let registry = Arc::new(registry);
         Self {
@@ -151,12 +150,8 @@ impl Harness {
 }
 
 async fn restricted(harness: &Harness, tool: &str, args: Value, source: &str) -> ToolResult {
-    let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(source.as_bytes()).unwrap();
-    let manifest = crate::restrictions::load_manifest(file.path()).unwrap();
     let mut wire = Wire::new();
-    wire.mode = PermissionMode::Bounded;
-    wire.narrow(&manifest);
+    wire.set_policy(crate::Policy::parse(source).unwrap());
     wire.register_session_tools();
     for (name, log) in &harness.calls {
         let def = harness.registry.get_def(name).unwrap().clone();
@@ -509,11 +504,10 @@ async fn every_step_runs_in_the_batch_session() {
     }
 }
 
-#[cfg(feature = "yaml")]
 #[tokio::test]
-async fn each_step_is_held_to_the_capability_manifest() {
+async fn each_step_is_held_to_the_policy() {
     let harness = Harness::new();
-    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
+    let policy = r#"{"rules":[{"tool":"run_steps","decision":"allow"},{"tool":"click","constraints":{"pid":{"allowed":[7]}},"decision":"allow"}]}"#;
     let result = restricted(
         &harness,
         super::RUN_STEPS_TOOL,
@@ -522,51 +516,46 @@ async fn each_step_is_held_to_the_capability_manifest() {
             {"tool": "set_value", "args": {"pid": 42, "text": "secret"}},
             {"tool": "click", "args": {"pid": 42}},
         ]}),
-        manifest,
+        policy,
     )
     .await;
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
     let structured = result.structured_content.unwrap();
-    // The manifest scopes pid-targeted input to declared applications, and
-    // none is declared: the very first step is refused by the same gate a
-    // direct call meets, so nothing reaches any tool.
+    // The PID is outside the permitted set. No later step may run.
     assert_eq!(structured["failed_step"], 0, "{message}");
-    assert!(message.contains("capability manifest"), "{message}");
+    assert!(message.contains("denied by policy"), "{message}");
     assert_eq!(harness.hits("click"), 0);
     assert_eq!(harness.hits("set_value"), 0, "later steps never run");
 }
 
-#[cfg(feature = "yaml")]
 #[tokio::test]
-async fn the_batch_itself_needs_the_manifest_to_allow_it() {
+async fn the_batch_itself_needs_the_policy_to_allow_it() {
     let harness = Harness::new();
-    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [click]\n";
+    let policy = r#"{"rules":[{"tool":"click","decision":"allow"}]}"#;
     let result = restricted(
         &harness,
         super::RUN_STEPS_TOOL,
         json!({"steps": [{"tool": "click", "args": {"pid": 42}}]}),
-        manifest,
+        policy,
     )
     .await;
     assert_eq!(result.is_error, Some(true));
     assert_eq!(harness.hits("click"), 0);
 }
 
-#[cfg(feature = "yaml")]
 #[tokio::test]
-async fn a_manifest_that_allows_a_batch_still_checks_each_step() {
+async fn a_policy_that_allows_a_batch_still_checks_each_step() {
     let harness = Harness::new();
-    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
+    let policy = r#"{"rules":[{"tool":"run_steps","decision":"allow"},{"tool":"click","constraints":{"pid":{"allowed":[7]}},"decision":"allow"}]}"#;
     let result = restricted(
         &harness,
         super::RUN_STEPS_TOOL,
         json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
-        manifest,
+        policy,
     )
     .await;
-    // The batch itself is allowed: the refusal comes from its first step,
-    // whose pid the manifest does not declare.
+    // The window argument does not bypass the PID rule.
     let message = text(&result);
     assert_eq!(
         result.structured_content.unwrap()["failed_step"],

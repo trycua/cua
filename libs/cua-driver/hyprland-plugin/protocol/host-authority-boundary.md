@@ -8,13 +8,9 @@ not a release announcement. The default plugin build remains discovery-only.
 ## One permission system
 
 Driver's common tool registry admits every action before invoking the Linux
-adapter. Standard and explicitly acknowledged unrestricted mode without a
-manifest do not require per-window protected grants. Bounded mode requires an
-approved capability manifest. Manifests, managed policy, user policy, and
-shared hard invariants remain binding in every applicable mode.
-
-The plugin does not add an Omarchy-specific permission mode, approval panel,
-per-window prompt, indicator-owned authorization, or signing service. Existing
+adapter. Each action must pass the managed, user and client policies.
+Rules can bind the operation to background delivery, a PID and a window.
+The plugin delegates approval to the driver. Existing
 Driver activity and lifecycle behavior still applies. A cached native
 connection, public session label, environment switch, or target token never
 bypasses the common registry on a later call.

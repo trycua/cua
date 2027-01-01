@@ -546,7 +546,7 @@ fn mcp_with_explicit_socket_serves_packed_surface_by_default_and_legacy_when_opt
 }
 
 #[test]
-fn packed_browser_denies_isolated_profiles_outside_capability_manifest() {
+fn packed_browser_denies_isolated_profiles_outside_policy() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
@@ -555,45 +555,30 @@ fn packed_browser_denies_isolated_profiles_outside_capability_manifest() {
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
 
-    for (label, browser_yaml, denied_profiles) in [
+    for (label, selector, denied_profiles) in [
         (
             "existing-only",
-            "    existing_profiles: [{pid: 42, window_id: 7}]",
-            vec!["isolated", "isolated:work"],
-        ),
-        (
-            "existing-kind-only",
-            "    profiles:\n      - kind: existing_profile",
+            json!({"strategy":{"allowed":[{"kind":"existing_profile"}]}, "pid":{"allowed":[42]},"window_id":{"allowed":[7]}}),
             vec!["isolated", "isolated:work"],
         ),
         (
             "isolated-new-only",
-            "    profiles:\n      - kind: isolated_new",
+            json!({"profile":{"allowed":[{"mode":"isolated_new"}]}}),
             vec!["isolated:work"],
         ),
         (
             "isolated-named-only",
-            "    profiles:\n      - kind: isolated_named",
+            json!({"profile":{"allowed":[{"mode":"isolated_named","name":"work"}]}}),
             vec!["isolated"],
         ),
     ] {
-        let manifest_path = tmp.path().join(format!("{label}.yaml"));
-        std::fs::write(
-            &manifest_path,
-            format!(
-                r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-{browser_yaml}
-allow:
-  tools: [browser_prepare, get_browser_state, browser_cdp]
-"#
-            ),
-        )
-        .unwrap();
+        let path = tmp.path().join(format!("{label}.json"));
+        let policy = json!({"rules":[
+            {"tool":"browser_prepare","decision":"allow","constraints":selector},
+            {"tool":"get_browser_state","decision":"allow"},
+            {"tool":"browser_cdp","decision":"allow"}
+        ]});
+        std::fs::write(&path, policy.to_string()).unwrap();
         let mut child = Command::new(driver)
             .args(["mcp", "--direct"])
             .env("HOME", &home)
@@ -603,9 +588,7 @@ allow:
             )
             .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
             .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-            .env("CUA_DRIVER_PERMISSION_MODE", "bounded")
-            .env("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &manifest_path)
-            .env("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1")
+            .env("CUA_DRIVER_MANAGED_POLICY_FILE", &path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -628,7 +611,7 @@ allow:
             json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "manifest-isolated-test", "version": "0"}
+                "clientInfo": {"name": "policy-isolated-test", "version": "0"}
             }),
         );
         assert_eq!(
@@ -645,10 +628,8 @@ allow:
                 reply["result"]["isError"], true,
                 "{label} / {profile}: {reply}"
             );
-            let body = text(&reply);
-            assert!(
-                body.contains("outside the capability manifest")
-                    || body.contains("permission_denied"),
+            assert_eq!(
+                reply["result"]["_meta"]["ai.cua/live"]["error"]["code"], "permission_denied",
                 "{label} / {profile}: {reply}"
             );
         }

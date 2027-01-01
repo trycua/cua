@@ -255,7 +255,7 @@ fn verify_running_daemon_grants(
     requested: &[String],
     read_active: impl FnOnce() -> anyhow::Result<Option<std::collections::BTreeSet<String>>>,
 ) -> anyhow::Result<()> {
-    use cua_driver_core::restrictions::{launch_grant_cli_name, normalize_launch_grant};
+    use cua_driver_core::policy::{launch_grant_cli_name, normalize_launch_grant};
 
     let mut needed = std::collections::BTreeSet::new();
     for grant in requested {
@@ -301,7 +301,7 @@ fn verify_running_daemon_grants(
 /// macOS. Start-up and recovery share these rules.
 fn ensure_mcp_daemon(socket_path: &str, grants: &[String]) -> anyhow::Result<()> {
     for grant in grants {
-        cua_driver_core::restrictions::normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
+        cua_driver_core::policy::normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
     }
     if is_daemon_listening(socket_path) {
         if grants.is_empty() {
@@ -309,7 +309,7 @@ fn ensure_mcp_daemon(socket_path: &str, grants: &[String]) -> anyhow::Result<()>
         }
         return verify_running_daemon_grants(socket_path, grants, || {
             cua_driver_core::daemon::request_authorization_status(socket_path)
-                .map(|status| cua_driver_core::restrictions::launch_grants_from_status(&status))
+                .map(|status| cua_driver_core::policy::launch_grants_from_status(&status))
         });
     }
     // Never replace an embedded host's TCC identity by launching the

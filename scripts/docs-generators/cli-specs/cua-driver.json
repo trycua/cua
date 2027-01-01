@@ -333,13 +333,13 @@
   },
   {
    "abstract": "Run Cua Driver as a long-running daemon",
-   "after_help": "Examples:\n  # Run the daemon in the foreground\n  cua-driver serve\n  # Start a bounded daemon with a reviewed capability manifest\n  cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest\n  # Run without the agent cursor overlay\n  cua-driver serve --no-overlay",
+   "after_help": "Examples:\n  # Run the daemon in the foreground\n  cua-driver serve\n  # Read a live user policy\n  CUA_DRIVER_POLICY_FILE=./policy.json cua-driver serve\n  # Run without the agent cursor overlay\n  cua-driver serve --no-overlay",
    "arguments": [],
    "discussion": "The daemon owns per-process state such as accessibility snapshots, recording state, and cursor overlay state.",
    "flags": [
     {
      "default_value": false,
-     "help": "Select unrestricted mode and acknowledge its risk",
+     "help": "Acknowledge an older unrestricted launch. Managed and user policy still apply",
      "hidden": false,
      "name": "dangerously-bypass-approvals",
      "short_name": null
@@ -414,7 +414,7 @@
     },
     {
      "default_value": null,
-     "help": "Immutable agent authorization mode: standard (the default), bounded, or unrestricted",
+     "help": "Compatibility setting for older launchers. Accepts standard, bounded, or unrestricted",
      "hidden": false,
      "is_optional": true,
      "name": "permission-mode",
@@ -425,7 +425,7 @@
     },
     {
      "default_value": null,
-     "help": "Narrow-only tool and resource ceiling; required in bounded mode",
+     "help": "Path to a flat policy or a legacy capability manifest. Required for bounded launches",
      "hidden": false,
      "is_optional": true,
      "name": "capability-manifest",
@@ -436,7 +436,7 @@
     },
     {
      "default_value": null,
-     "help": "Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile",
+     "help": "Grant existing-profile access to each new client at startup",
      "hidden": false,
      "is_optional": true,
      "name": "grant",
@@ -727,7 +727,7 @@
    "abstract": "Manage live, in-memory runtime grants on a running daemon",
    "after_help": "Examples:\n  # Show active startup and live grants\n  cua-driver grant",
    "arguments": [],
-   "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.",
+   "discussion": "A live grant belongs to one connected client. Granting requires an interactive terminal and daemon-enforced confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.",
    "flags": [
     {
      "default_value": false,
@@ -788,9 +788,9 @@
     },
     {
      "abstract": "Grant attachment to existing logged-in Chromium browser profiles",
-     "after_help": "Examples:\n  # Grant Chrome for 30 minutes\n  cua-driver grant existing-profile --browser chrome --ttl 30m\n  # Grant every Chromium browser until exit or revoke\n  cua-driver grant existing-profile",
+     "after_help": "Examples:\n  # Grant Chrome for 30 minutes\n  cua-driver grant existing-profile --browser chrome --ttl 30m\n  # Grant every Chromium browser to the connected client\n  cua-driver grant existing-profile",
      "arguments": [],
-     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
+     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. All policy rules still apply.",
      "flags": [
       {
        "default_value": false,
@@ -816,7 +816,7 @@
       },
       {
        "default_value": null,
-       "help": "Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until daemon exit or revoke",
+       "help": "Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until revocation, policy replacement or disconnect",
        "hidden": false,
        "is_optional": true,
        "name": "ttl",

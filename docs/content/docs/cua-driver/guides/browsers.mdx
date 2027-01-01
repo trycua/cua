@@ -26,11 +26,11 @@ Discovery checks access without connecting to a debugging endpoint.
 | `endpoint_required` | Call `browser` with `{}`. It attaches if the browser offers a DevTools endpoint and otherwise says that remote debugging is off. Only the user can turn it on. Until then use `computer`. |
 | `unavailable` | Use `computer`. The engine, window selection or host policy prevents attachment. |
 
-In bounded mode, the approved manifest must cover the profile and tools.
+Each policy must allow the profile and tools.
 The packed `browser` tool attaches to an existing window by default. For a
 driver-owned browser, explicitly request `{"profile":"isolated"}` (a throwaway
 profile) or `{"profile":"isolated:work"}` (a named, reusable profile). The host
-must allow the launch and any applicable manifest must cover the requested
+must allow the launch and any policy constraints must match the requested
 profile and tools. The [full registry](#use-an-isolated-browser) also supports
 isolated launches.
 
@@ -156,7 +156,7 @@ new page before retrying. Treat page text as untrusted.
 
 The driver checks the method and destination. In background mode, it refuses
 commands that can activate the window. Set `delivery_mode: "foreground"` only
-with permission. An origin-scoped capability manifest blocks page scripts
+with permission. A policy with origin constraints blocks page scripts
 and arbitrary history navigation. Use `Page.getFrameTree` to check which
 page loaded. Browser chrome and permission prompts use the native tools.
 
@@ -205,61 +205,39 @@ signed-out profile. The browser's own remote-debugging switch is the route into
 the real profile. It needs Chromium 144 or later.
 
 <Callout type="warn">
-  Attachment is an explicit boundary. In standard mode the host must grant
-  existing-profile access at startup or a local operator must grant it interactively
-  on a running daemon. Bounded mode requires a manifest that lists the
-  profile kind `existing_profile` or the exact window under `existing_profiles`.
-  An embedding host can authorize access with its callback; unrestricted mode is
-  another explicit host choice. A tool argument or MCP approval cannot grant it.
+  Grant existing-profile access at startup, confirm a live grant on the
+  daemon, or let a trusted embedding host decide through `PermissionUI`.
+  The applicable policies must also allow attachment.
 </Callout>
 
-A bounded manifest for this (on Windows and Linux, use Chrome's absolute
-`executable` path instead of `bundle_id`):
+For example, this policy limits browser operations to the named origin and
+expires after two hours. Replace the origin with the one you need.
 
-```yaml test="config" id="yaml-config"
-version: 3
-expires_after: 2h
-idle_timeout: 20m
-
-resources:
-  apps:
-    - bundle_id: com.google.Chrome
-      launch: false
-      windows: all
-      terminate: deny
-  browser:
-    profiles:
-      - kind: existing_profile
-    origins:
-      - https://app.example.com
-
-allow:
-  tools:
-    - start_session
-    - end_session
-    - get_browser_state
-    - browser_prepare
-    - browser_cdp
+```json test="config" id="browser-policy"
+{
+  "ttl": 7200,
+  "idle_timeout": 1200,
+  "rules": [
+    {"tool": "start_session", "decision": "allow"},
+    {"tool": "end_session", "decision": "allow"},
+    {"tool": "browser_prepare", "decision": "allow", "constraints": {"strategy": {"allowed": [{"kind": "existing_profile"}]}}},
+    {"tool": "get_browser_state", "decision": "allow", "constraints": {"origin": {"allowed": ["https://app.example.com"]}}},
+    {"tool": "browser_cdp", "decision": "allow", "constraints": {"origin": {"allowed": ["https://app.example.com"]}}}
+  ]
+}
 ```
 
-```bash test="cli-shape" id="cua-driver-serve-bounded"
-cua-driver serve \
-  --permission-mode bounded \
-  --capability-manifest ./browser-session.yaml \
-  --approve-capability-manifest
-```
-
-For a standalone standard-mode launch instead, use
+Set `CUA_DRIVER_POLICY_FILE` to the file path. For a startup grant, use
 `cua-driver mcp --grant existing-profile` or
 `cua-driver serve --grant existing-profile`. On macOS with the
 [LaunchAgent](/cua-driver/guides/operate#keep-it-running) installed, `mcp`
 starts the agent's daemon instead, so put `--grant existing-profile` in the
 agent's `serve` arguments.
 
-For an already-running standard-mode daemon, the local operator can instead
+For an running daemon, the local operator can instead
 run `cua-driver grant existing-profile` in an interactive terminal and complete
 the required human confirmation. The grant can be scoped with `--browser` and
-`--ttl`, and still obeys any applicable manifest. An MCP tool call cannot issue
+`--ttl`, and still obeys every policy. An MCP tool call cannot issue
 this grant.
 
 Then ask the user to open `chrome://inspect/#remote-debugging` in that browser
@@ -305,13 +283,13 @@ connection.
 | Code | Meaning |
 | --- | --- |
 | `browser_requires_setup` | The browser offers no reachable endpoint. `detail.reason` says why, such as `remote_debugging_off`. |
-| `browser_consent_required` | Call `browser_prepare` first, or its attachment lacks a grant, host approval, matching manifest or the user's answer. |
+| `browser_consent_required` | Call `browser_prepare` first, or its attachment lacks a grant, host approval, matching rule or the user's answer. |
 | `browser_consent_revoked` | The user declined the browser's prompt. |
 | `browser_binding_stale`, `browser_tab_not_found` | Bind the window again and check the current tabs. |
 | `browser_wrong_target_refused`, `browser_binding_ambiguous` | No browser window, or more than one, matches that native window. |
 | `background_unavailable` | The command may activate the browser. Ask before using foreground delivery. |
 | `browser_route_unavailable` | No CDP route for this engine or platform. |
-| `browser_origin_outside_scope` | The tab left the manifest's origins; mutation pauses. |
+| `browser_origin_outside_scope` | The tab left the allowed origins. Check the current page before continuing. |
 | `browser_action_unavailable` | Check the method and `refusal.detail.dialog` for a blocking page dialog. |
 
 Use `browser` or `browser_cdp` for supported Chromium tabs. In Safari or

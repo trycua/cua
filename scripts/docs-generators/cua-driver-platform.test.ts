@@ -51,7 +51,7 @@ test('documentation extraction isolates both policy layers only in its metadata 
   const environment = Object.freeze({
     Path: 'native-toolchain',
     CARGO: 'cargo.exe',
-    CUA_DRIVER_POLICY_FILE: 'restricted.yaml',
+    CUA_DRIVER_POLICY_FILE: 'restricted.json',
     cua_driver_policy_file: 'another-case.yaml',
     CuA_DrIvEr_MaNaGeD_PoLiCy_FiLe: 'managed.yaml',
   });
@@ -67,7 +67,7 @@ test('documentation extraction isolates both policy layers only in its metadata 
   });
   assert.equal(calls, 1);
   assert.deepEqual(actual, expected);
-  assert.equal(environment.CUA_DRIVER_POLICY_FILE, 'restricted.yaml');
+  assert.equal(environment.CUA_DRIVER_POLICY_FILE, 'restricted.json');
   assert.equal(environment.CuA_DrIvEr_MaNaGeD_PoLiCy_FiLe, 'managed.yaml');
 });
 

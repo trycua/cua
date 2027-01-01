@@ -701,6 +701,69 @@ mod tests {
     }
 
     #[test]
+    fn approved_launcher_lists_compile_to_the_same_flat_rules_as_json() {
+        use cua_driver_core::Decision::{Allow, Ask, Deny};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy");
+        let start = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let (cli, _) = parse(vec![
+                "serve".into(),
+                "--permission-mode".into(),
+                "bounded".into(),
+                "--capability-manifest".into(),
+                file.display().to_string(),
+                "--approve-capability-manifest".into(),
+            ])
+            .unwrap();
+            let Some(Cmd::Serve(options)) = cli.command else {
+                unreachable!()
+            };
+            options.launch_policy().map(|(p, grant)| {
+                assert!(!grant);
+                p.unwrap()
+            })
+        };
+        let lists = "expires_after: 1h\nidle_timeout: 10m\nresources: {desktop: {display: true}}\ndeny: [click]\nask: [hover]\nallow:\n  tools: [click, hover, list_apps]\n";
+        for version in [
+            "version: 1\nmode: bounded",
+            "version: 2\nmode: bounded",
+            "version: 3",
+        ] {
+            let p = start(&format!("{version}\n{lists}")).unwrap();
+            assert_eq!((p.ttl, p.idle_timeout), (Some(3600), Some(600)));
+            for (tool, decision) in [
+                ("click", Deny),
+                ("hover", Ask),
+                ("list_apps", Allow),
+                ("kill_app", Deny),
+            ] {
+                assert_eq!(p.decision(tool, &serde_json::json!({})), decision);
+            }
+        }
+        for (doc, reason) in [
+            (format!("version: 3\n{lists}deny: []"), "duplicate entry"),
+            (
+                format!("version: 1\n{lists}"),
+                "unsupported capability manifest version or mode",
+            ),
+            (
+                format!("version: 3\n{lists}").replace("10m", "2h"),
+                "invalid manifest lifetime",
+            ),
+        ] {
+            let e = start(&doc).unwrap_err().to_string();
+            assert!(e.contains(reason), "{e}");
+        }
+        let p = start(
+            r#"{"rules":[{"tool":"list_apps","decision":"allow"}],"ttl":12,"idle_timeout":6}"#,
+        )
+        .unwrap();
+        assert_eq!(p.decision("list_apps", &serde_json::json!({})), Allow);
+        assert_eq!((p.ttl, p.idle_timeout), (Some(12), Some(6)));
+    }
+
+    #[test]
     fn mcp_explains_where_authorization_options_belong() {
         for flag in ["--permission-mode", "--no-automation-prompts"] {
             let error = parse_line(&format!("mcp {flag}")).unwrap_err();

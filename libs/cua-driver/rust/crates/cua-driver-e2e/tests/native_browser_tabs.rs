@@ -7,9 +7,7 @@
 //! `cargo test --locked -p cua-driver-e2e --test native_browser_tabs -- --ignored --test-threads=1`.
 #![cfg(all(target_os = "linux", not(target_env = "musl")))]
 
-use cua_driver_sdk::{
-    BrowserEngineFamily, BrowserTabsStatus, BrowserWindowTabs, CuaDriver, ExcludedAppsPolicy,
-};
+use cua_driver_sdk::{BrowserEngineFamily, BrowserTabsStatus, BrowserWindowTabs, CuaDriver};
 use cua_driver_testkit::{spawn_in_job, BrowserFixtureServer, ChildReaper};
 use std::{
     process::{Command, Stdio},
@@ -134,11 +132,8 @@ async fn native_tab_inspection_and_selection_respect_window_privacy() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let excluded = CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy {
-            exclude_pids: vec![pid],
-            ..Default::default()
-        })
-        .unwrap();
+        let excluded = CuaDriver::create(None).unwrap();
+        excluded.set_policy(serde_json::json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_pids":[pid]}}).to_string()).await.unwrap();
         for (tool, args) in [
             (
                 "browser_window_tabs",

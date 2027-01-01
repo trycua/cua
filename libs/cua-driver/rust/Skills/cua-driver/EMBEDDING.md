@@ -106,35 +106,14 @@ in `check_permissions` output and logs: it is **not** a trust signal; trust
 comes from the OS responsibility chain, so there is nothing to spoof by
 setting it.
 
-## Choosing the agent permission mode
+## Setting an agent policy
 
-Embedded hosts own their user-facing permission experience, but they must
-select Cua Driver's immutable runtime mode at trusted launch. The choices are:
-
-- `standard`: promptless routine automation, with explicit host authorization
-  only for residual boundaries such as an existing logged-in Chromium profile.
-- `bounded`: unattended work inside an approved tool and resource manifest.
-- `unrestricted`: no Cua runtime approvals; use only when the host accepts the
-  consequences of prompt injection and unintended actions.
-
-Direct SDK hosts may install `DriverAuthorizationHost` for residual
-standard-mode decisions and `DriverActivityObserver` for content-free action
-events. Cua Driver does not render its own authorization modal or banner.
-
-For unrestricted embedding, use the explicit two-part environment contract:
-
-```sh
-CUA_DRIVER_EMBEDDED=1 \
-CUA_DRIVER_PERMISSION_MODE=unrestricted \
-CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1 \
-  cua-driver serve --embedded --socket /tmp/yourapp-cua.sock
-```
-
-Both values are required and contradictory values fail before the daemon
-binds. They belong in trusted launcher configuration; never expose either as
-an agent-settable MCP or raw-socket argument. Interactive operators can use
-the equivalent single CLI shortcut, `--dangerously-bypass-approvals`, which
-selects unrestricted mode and records the acknowledgement.
+Set `CUA_DRIVER_MANAGED_POLICY_FILE` for immutable host limits and
+`CUA_DRIVER_POLICY_FILE` for a user-editable JSON document. The daemon
+reads user edits before the next call. A connected SDK can narrow its
+own access with `set_policy` and inspect the gate with `daemon_status`.
+A direct host can supply `PermissionUI` for asks and `DriverActivityObserver`
+for content-free events. Keep these controls out of the agent's tool list.
 
 ### Node and Electron daemon hosts
 

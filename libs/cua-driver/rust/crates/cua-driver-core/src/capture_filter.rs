@@ -284,7 +284,7 @@ fn checked(frame: Frame) -> Result<[f64; 4], Refusal> {
 #[derive(Default, Clone)]
 pub(crate) struct CaptureAccess {
     request: Option<Box<CaptureFilter>>,
-    policy: Option<std::sync::Arc<crate::restrictions::Exclusions>>,
+    policy: Option<std::sync::Arc<crate::policy::Exclusions>>,
 }
 
 impl CaptureAccess {
@@ -307,7 +307,7 @@ impl CaptureAccess {
         })
     }
 
-    pub fn narrow(&mut self, policy: &std::sync::Arc<crate::restrictions::Exclusions>) {
+    pub fn narrow(&mut self, policy: &std::sync::Arc<crate::policy::Exclusions>) {
         if let Some(request) = &mut self.request {
             request.add_exclusions(&policy.filter);
         }
@@ -338,7 +338,7 @@ impl CaptureAccess {
         if self.filter().is_some_and(|filter| {
             filter.excludes_target(os, pid, Some(window)) || os.window_owner(window) != Some(pid)
         }) {
-            return Err(crate::restrictions::excluded_target());
+            return Err(crate::policy::excluded_target());
         }
         Ok(())
     }
@@ -441,11 +441,11 @@ mod tests {
             exclude_pids: vec![2],
             ..Default::default()
         };
-        let policy = crate::ExcludedAppsPolicy {
+        let policy = CaptureFilter {
             exclude_bundle_ids: vec!["app3".into()],
             ..Default::default()
         };
-        filter.add_exclusions(&policy.capture_filter().unwrap());
+        filter.add_exclusions(&policy);
         let mut unknown = window(4, 6., 1.);
         unknown.pid = None;
         let protected = [window(2, 1., 2.), window(3, 4., 1.), unknown];
@@ -580,13 +580,14 @@ mod tests {
             access.filter().is_none(),
             "nothing to filter without a policy"
         );
-        let policy = |section: &str| {
-            crate::Restrictions::parse(section)
-                .unwrap()
-                .exclusions()
-                .unwrap()
-        };
-        let rule = policy("excluded_apps: {exclude_pids: [7]}");
+        let rule =
+            crate::Policy::parse(r#"{"rules":[],"excluded_apps":{"exclude_pids":[7]}}"#).unwrap();
+        let permissions = crate::driver::Permissions::default();
+        permissions.local.set_policy(rule);
+        let rule = permissions
+            .policies(&permissions.local)
+            .exclusions()
+            .unwrap();
         access.narrow(&rule);
         let filter = access.filter().unwrap();
         assert!(filter.include_menu_bar);
@@ -599,8 +600,8 @@ mod tests {
             assert!(!access.filter().unwrap().include_menu_bar);
         }
         assert!(
-            crate::Restrictions::parse(
-                "excluded_apps: {exclude_pids: [7], include_menu_bar: true}"
+            crate::Policy::parse(
+                r#"{"rules":[],"excluded_apps":{"exclude_pids":[7],"include_menu_bar":true}}"#
             )
             .is_err(),
             "a policy can only exclude"

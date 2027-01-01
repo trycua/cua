@@ -914,12 +914,6 @@ impl RecordingSession {
                 None,
                 true,
             ),
-            Err(Refusal::NeedsConsent(_)) => self.finish_turn_with_outcome(
-                turn,
-                "this operation requires host approval",
-                None,
-                true,
-            ),
             Ok(_) => self.finish_turn(turn, ""),
         }
     }

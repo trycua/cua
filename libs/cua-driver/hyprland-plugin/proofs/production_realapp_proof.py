@@ -46,9 +46,7 @@ SMOKE_STEPS = {
 
 
 def manifest_tool_messages(tool):
-    # authorization.rs -> AuthorizationError::Denied -> permission_denied_result.
-    return {f"Permission denied: capability manifest denies tool '{tool}'",
-            f"Permission denied: tool '{tool}' is outside the capability manifest"}
+    return {f"Permission denied: tool '{tool}' denied by policy"}
 
 
 def validate_plan(plan):

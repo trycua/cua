@@ -38,10 +38,7 @@ fn isolated_driver_host(
         socket_path: None,
         startup_timeout_ms: None,
         shutdown_timeout_ms: None,
-        permission_mode: None,
-        capability_manifest_path: None,
-        approve_capability_manifest: false,
-        dangerously_bypass_approvals: false,
+        policy_file: None,
         environment: state
             .env()
             .into_iter()
@@ -129,10 +126,7 @@ fn capturing_host(
         socket_path: None,
         startup_timeout_ms: None,
         shutdown_timeout_ms: None,
-        permission_mode: None,
-        capability_manifest_path: None,
-        approve_capability_manifest: false,
-        dangerously_bypass_approvals: false,
+        policy_file: None,
         environment: Vec::new(),
         inherit_stderr: false,
         no_overlay: false,

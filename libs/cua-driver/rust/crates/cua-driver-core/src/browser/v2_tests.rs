@@ -9,7 +9,11 @@ use super::platform::*;
 use super::session::BrowserEngine;
 use super::tools::Kind;
 use crate::protocol::ToolResult;
-use crate::wire::{ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision};
+use crate::{
+    driver::{AskReply, AskRequest, PermissionUI},
+    policy::{GrantScope, GrantSource},
+    Policy,
+};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -292,21 +296,15 @@ struct Host {
 }
 
 #[async_trait]
-impl ProtectedConsentProvider for Host {
-    fn provider_id(&self) -> &'static str {
-        "test.host"
-    }
-
-    async fn request_consent(&self, request: &ConsentRequest) -> Result<ProviderDecision, String> {
+impl PermissionUI for Host {
+    async fn show_prompt(&self, request: AskRequest) -> AskReply {
+        assert_eq!(request.tool, "browser_prepare.existing_profile");
         self.asked.store(true, Ordering::SeqCst);
-        Ok(ProviderDecision {
-            action: if self.declines {
-                ConsentAction::Decline
-            } else {
-                ConsentAction::Accept
-            },
-            request_digest: request.request_digest.clone(),
-        })
+        if self.declines {
+            AskReply::Deny
+        } else {
+            AskReply::AllowOnce
+        }
     }
 }
 
@@ -330,22 +328,12 @@ impl std::ops::Deref for TestBrowser {
     }
 }
 impl TestBrowser {
-    fn new(
-        inner: Arc<BrowserEngine>,
-        host: Option<Arc<dyn ProtectedConsentProvider>>,
-    ) -> Arc<Self> {
+    fn new(inner: Arc<BrowserEngine>, host: Option<Arc<dyn PermissionUI>>) -> Arc<Self> {
         let wire = Wire::for_browser(inner.clone(), host, true);
         Arc::new(Self { inner, wire })
     }
-    fn new_with_grants(
-        os: Arc<Os>,
-        host: Option<Arc<dyn ProtectedConsentProvider>>,
-        grants: Arc<crate::restrictions::TestGrantRegistry>,
-    ) -> Arc<Self> {
-        Self::new(BrowserEngine::new_with_grants(os, None, grants), host)
-    }
     fn fresh(&self) -> Wire {
-        Wire::for_browser(self.inner.clone(), self.wire.provider.clone(), false)
+        Wire::for_browser(self.inner.clone(), self.wire.ui.clone(), false)
     }
 }
 struct Probe(Kind, Arc<TestBrowser>);
@@ -369,7 +357,7 @@ impl Probe {
 fn engine(os: Arc<Os>, host: Option<Arc<Host>>) -> Arc<TestBrowser> {
     TestBrowser::new(
         BrowserEngine::new(os),
-        host.map(|h| h as Arc<dyn ProtectedConsentProvider>),
+        host.map(|h| h as Arc<dyn PermissionUI>),
     )
 }
 
@@ -927,7 +915,7 @@ async fn commands_use_one_attachment_and_one_round_trip_each() {
         assert_eq!(reply["result"]["result"]["value"], expression);
     }
     assert_eq!(f.calls("Target.attachToTarget"), 1);
-    // Without a manifest no command asks for the page's address.
+    // Without a policy no command asks for the page's address.
     assert_eq!(f.calls("Page.getFrameTree"), 0);
     let calls = f.browser.lock().unwrap().calls.clone();
     let evaluated: Vec<_> = calls.iter().rev().take(3).map(|c| c.0.as_str()).collect();
@@ -1085,41 +1073,35 @@ async fn an_approval_covers_one_tab_and_origin_without_its_address() {
     assert!(scope(args).await.is_err());
 }
 
-/// Browser calls through the dispatcher of a runtime with a manifest.
-struct Bounded {
-    registry: crate::wire::Wire,
+/// The operator grant permits attachment. The policy confines it to one
+/// window, and only the selected origin may receive tab commands.
+struct Scoped {
+    registry: Wire,
     session: String,
 }
 
-impl Bounded {
+impl Scoped {
     fn new(f: &Fixture) -> Self {
-        Self::with_manifest(
+        Self::with_policy(
             f,
-            r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-    existing_profiles: [{pid: 41, window_id: 7}]
-    origins: ["https://a.test"]
-allow:
-  tools: [get_browser_state, browser_prepare, browser_cdp]
-"#,
+            r#"{"rules":[
+            {"tool":"browser_prepare","decision":"allow","constraints":{"pid":{"allowed":[41]},"window_id":{"allowed":[7]}}},
+            {"tool":"get_browser_state","decision":"allow","constraints":{"pid":{"allowed":[41]},"window_id":{"allowed":[7]}}},
+            {"tool":"browser_cdp","decision":"allow","constraints":{"origin":{"allowed":["https://a.test"]}}}
+        ]}"#,
         )
     }
-
-    fn with_manifest(f: &Fixture, manifest: &str) -> Self {
-        use crate::restrictions::PermissionMode::Bounded;
-        let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
-        std::fs::write(file.path(), manifest).unwrap();
-        let manifest = crate::restrictions::load_manifest(file.path()).unwrap();
-        let mut registry = f.engine.fresh();
-        registry.mode = Bounded;
-        registry.narrow(&manifest);
+    fn with_policy(f: &Fixture, policy: &str) -> Self {
+        let registry = Wire::for_browser(f.engine.inner.clone(), None, false);
+        registry.set_policy(Policy::parse(policy).unwrap());
+        registry
+            .permissions
+            .local
+            .grant(GrantScope::All, None, GrantSource::Live)
+            .unwrap();
         Self {
             registry,
-            session: session("manifest"),
+            session: session("scoped"),
         }
     }
 
@@ -1146,38 +1128,81 @@ allow:
 }
 
 #[tokio::test]
-async fn a_manifest_confines_the_window_and_the_origins() {
+async fn a_policy_confines_the_window_and_the_origins() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let bounded = Bounded::new(&f);
-    let outside = bounded.prepare(8).await;
+    let scoped = Scoped::new(&f);
+    let outside = scoped.prepare(8).await;
     assert_ne!(outside["status"], "ok", "{outside}");
     assert_eq!(f.server.accepted_connections(), 0);
 
-    let read = bounded.read().await;
+    let read = scoped.read().await;
     assert!(
         !f.host.asked.load(Ordering::SeqCst),
-        "the manifest approved it"
+        "the operator grant covers it"
     );
-    let allowed = bounded.call("browser_cdp", read.clone()).await;
+    let allowed = scoped.call("browser_cdp", read.clone()).await;
     assert_eq!(allowed["status"], "ok", "{allowed}");
-    // The page navigated somewhere the manifest does not name.
+    // The page navigated somewhere the policy does not name.
     f.browser.lock().unwrap().url = "https://bank.test/".into();
-    let refused = bounded.call("browser_cdp", read).await;
-    assert_eq!(
-        refused["refusal"]["code"],
-        "bounded_resource_outside_manifest"
-    );
+    let refused = scoped.call("browser_cdp", read).await;
+    assert_eq!(refused["refusal"]["code"], "permission_denied");
     assert_eq!(f.calls("Accessibility.getFullAXTree"), 1);
+}
+
+#[tokio::test]
+async fn translated_origins_check_the_live_tab_and_destination() {
+    let nested = r#"
+version: 3
+allow: [browser_prepare, get_browser_state, browser_cdp]
+resources:
+  browser:
+    existing_profiles: [{pid: 41, window_id: 7}]
+    origins: [https://a.test]
+  desktop: {display: false}
+"#;
+    for source in [
+        nested.to_owned(),
+        nested.replace("    origins:", "  origins:"),
+    ] {
+        let f = fixture(CHROME, |_, _| {}).await;
+        let scoped = Scoped::new(&f);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), source).unwrap();
+        scoped
+            .registry
+            .set_policy(Policy::from_file(file.path()).unwrap());
+        scoped
+            .registry
+            .permissions
+            .local
+            .grant(GrantScope::All, None, GrantSource::Live)
+            .unwrap();
+        let refused = scoped.prepare(8).await;
+        assert_eq!(refused["refusal"]["code"], "permission_denied", "{refused}");
+        let read = scoped.read().await;
+        let ok = scoped.call("browser_cdp", read.clone()).await;
+        assert_eq!(ok["status"], "ok", "{ok}");
+        let mut navigate = read.clone();
+        navigate["method"] = json!("Page.navigate");
+        navigate["params"] = json!({"url":"https://a.test.evil.example/"});
+        let refused = scoped.call("browser_cdp", navigate).await;
+        assert_eq!(refused["refusal"]["code"], "permission_denied", "{refused}");
+        assert_eq!(f.calls("Page.navigate"), 0);
+        f.browser.lock().unwrap().url = "https://outside.test/".into();
+        let refused = scoped.call("browser_cdp", read).await;
+        assert_eq!(refused["refusal"]["code"], "permission_denied", "{refused}");
+        assert_eq!(f.calls("Accessibility.getFullAXTree"), 1);
+    }
 }
 
 /// The dispatcher approves a command before the command's turn comes.
 #[tokio::test]
 async fn a_tab_that_left_its_origins_while_a_command_waited_is_refused() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let bounded = Bounded::new(&f);
-    let read = bounded.read().await;
+    let scoped = Scoped::new(&f);
+    let read = scoped.read().await;
     let id = |name: &str| read[name].as_str().unwrap().to_owned();
-    let run = bounded.registry.runtime_session_key(&bounded.session);
+    let run = scoped.registry.runtime_session_key(&scoped.session);
     let (target, tab) = f.engine.tab(&run, &id("target_id"), &id("tab_id")).unwrap();
     let page = target.cdp.page(&tab.target).await.unwrap();
     let turn = page.turn.lock().await;
@@ -1192,7 +1217,7 @@ async fn a_tab_that_left_its_origins_while_a_command_waited_is_refused() {
         f.browser.lock().unwrap().url = "https://bank.test/".into();
         drop(turn);
     };
-    let (refused, ()) = tokio::join!(bounded.call("browser_cdp", read.clone()), navigate);
+    let (refused, ()) = tokio::join!(scoped.call("browser_cdp", read.clone()), navigate);
     assert_eq!(refused["refusal"]["code"], "browser_origin_outside_scope");
     assert_eq!(f.calls("Accessibility.getFullAXTree"), 0);
 }
@@ -1219,8 +1244,11 @@ async fn malformed_existing_profile_arguments_return_invalid_arguments() {
             &args,
             "test",
             "test",
-            crate::restrictions::PermissionMode::Standard,
-            Default::default(),
+            f.engine.wire.permissions.local.clone(),
+            f.engine
+                .wire
+                .permissions
+                .policies(&f.engine.wire.permissions.local),
             true,
         )
         .err()
@@ -1256,7 +1284,7 @@ async fn not_attached_without_grant_is_gate_aware_and_omits_existing_profile_nex
     let message = refusal["message"].as_str().unwrap();
     for expected in [
         "--grant existing-profile",
-        "embedding authorization host",
+        "embedding permission UI",
         "edge://inspect/#remote-debugging",
         "isolated_new",
         "computer",
@@ -1271,47 +1299,6 @@ async fn not_attached_without_grant_is_gate_aware_and_omits_existing_profile_nex
     );
     assert_eq!(alternatives[1]["tool"], "get_window_state");
     assert_eq!(f.server.accepted_connections(), 0);
-}
-
-#[tokio::test]
-async fn not_attached_outside_bounded_manifest_omits_existing_profile_next_call() {
-    let f = fixture(CHROME, |os, _| {
-        os.windows.lock().unwrap().push(NativeWindow {
-            id: 8,
-            title: "Other - Browser".into(),
-            bounds: AT,
-        });
-    })
-    .await;
-    // Allow observing window 8 via desktop.windows while limiting existing_profiles to window 7.
-    let bounded = Bounded::with_manifest(
-        &f,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  desktop:
-    windows: [{pid: 41, window_id: 8}]
-  browser:
-    existing_profiles: [{pid: 41, window_id: 7}]
-allow:
-  tools: [get_browser_state, browser_prepare]
-"#,
-    );
-    let refused = bounded
-        .call("get_browser_state", json!({"pid":PID, "window_id":8}))
-        .await;
-    let detail = &refused["refusal"]["detail"];
-    assert_eq!(
-        refused["refusal"]["code"], "browser_consent_required",
-        "{refused}"
-    );
-    assert_eq!(
-        detail["reason"], "existing_profile_not_authorized",
-        "{refused}"
-    );
-    assert!(detail.get("next_call").is_none(), "{detail}");
 }
 
 #[tokio::test]
@@ -1375,7 +1362,7 @@ async fn duplicate_tab_titles_in_one_window_resolve_active_tab_by_visibility() {
 }
 
 #[tokio::test]
-async fn bounded_manifest_skips_visibility_probing_on_same_bounds_windows() {
+async fn scoped_policy_skips_visibility_probing_on_same_bounds_windows() {
     let f = fixture(CHROME, |os, _| {
         os.windows.lock().unwrap()[0].title = "Inbox - Google Chrome".into();
         let mut browser = os.browser.lock().unwrap();
@@ -1391,11 +1378,11 @@ async fn bounded_manifest_skips_visibility_probing_on_same_bounds_windows() {
         browser.visible.insert("b2", true);
     })
     .await;
-    let bounded = Bounded::new(&f);
-    let attached = bounded.prepare(7).await;
+    let scoped = Scoped::new(&f);
+    let attached = scoped.prepare(7).await;
     assert_eq!(attached["status"], "ok", "{attached}");
 
-    let state = bounded
+    let state = scoped
         .call("get_browser_state", json!({"pid":PID, "window_id":7}))
         .await;
     assert_eq!(
@@ -1410,7 +1397,7 @@ async fn bounded_manifest_skips_visibility_probing_on_same_bounds_windows() {
         ("a1", "Inbox", Some((1, AT))),
         ("a2", "Inbox", Some((1, AT))),
     ];
-    let state = bounded
+    let state = scoped
         .call("get_browser_state", json!({"pid":PID, "window_id":7}))
         .await;
     assert_eq!(state["status"], "ok", "{state}");
@@ -1422,14 +1409,14 @@ async fn bounded_manifest_skips_visibility_probing_on_same_bounds_windows() {
 
 #[tokio::test]
 async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
-    use crate::restrictions::PermissionMode::Unrestricted;
-
     let f = fixture(CHROME, |_, _| {}).await;
-    // 1. Without a consent broker (unrestricted, no manifest), attaching an
-    //    existing browser emits additive target_id and tabs.
     let engine = engine(f.os.clone(), None);
-    let mut registry = engine.fresh();
-    registry.mode = Unrestricted;
+    let registry = engine.fresh();
+    registry
+        .permissions
+        .local
+        .grant(GrantScope::All, None, GrantSource::Startup)
+        .unwrap();
     let run = session("prepare-ready");
     let attached = data(
         &registry
@@ -1465,24 +1452,24 @@ async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
     );
     assert_eq!(state["target_id"], target_id);
 
-    // 2. Under a manifest allowing get_browser_state + private_observation
+    // 2. Under a policy allowing get_browser_state + private_observation
     //    (existing_profiles covers window 7), target_id/tabs are emitted even
     //    when a consent broker is installed.
-    let bounded = Bounded::new(&f);
-    let manifest_attached = bounded.prepare(7).await;
-    assert_eq!(manifest_attached["status"], "ok", "{manifest_attached}");
-    assert_eq!(manifest_attached["window_id"], 7, "{manifest_attached}");
+    let scoped = Scoped::new(&f);
+    let policy_attached = scoped.prepare(7).await;
+    assert_eq!(policy_attached["status"], "ok", "{policy_attached}");
+    assert_eq!(policy_attached["window_id"], 7, "{policy_attached}");
     assert!(
-        manifest_attached["target_id"].as_str().is_some(),
-        "{manifest_attached}"
+        policy_attached["target_id"].as_str().is_some(),
+        "{policy_attached}"
     );
     assert_eq!(
-        manifest_attached["tabs"].as_array().map(Vec::len),
+        policy_attached["tabs"].as_array().map(Vec::len),
         Some(2),
-        "{manifest_attached}"
+        "{policy_attached}"
     );
 
-    // 3. Launching a driver-owned isolated browser without a manifest emits
+    // 3. Launching a driver-owned isolated browser without a policy emits
     //    target/tabs even when a consent broker is installed.
     let iso_run = session("prepare-iso-ready");
     let iso = f
@@ -1499,13 +1486,10 @@ async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
 }
 
 #[tokio::test]
-async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
-    use crate::restrictions::PermissionMode::Standard;
-
+async fn browser_prepare_omits_target_under_consent_broker_without_policy() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let mut registry = f.engine.fresh();
-    registry.mode = Standard;
-    let run = session("broker-no-manifest");
+    let registry = f.engine.fresh();
+    let run = session("broker-no-policy");
 
     // Fresh attach_existing must not bind or emit target_id/tabs under a broker.
     let attached = data(
@@ -1576,22 +1560,12 @@ async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
 }
 
 #[tokio::test]
-async fn manifest_omits_prepare_target_when_get_browser_state_is_not_allowed() {
+async fn policy_omits_prepare_target_when_get_browser_state_is_not_allowed() {
     let f = fixture(CHROME, |_, _| {}).await;
 
-    // 1. Manifest omits get_browser_state (even though existing_profiles covers window 7).
-    let no_state = Bounded::with_manifest(
+    let no_state = Scoped::with_policy(
         &f,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-    existing_profiles: [{pid: 41, window_id: 7}]
-allow:
-  tools: [browser_prepare]
-"#,
+        r#"{"rules":[{"tool":"browser_prepare","decision":"allow"}]}"#,
     );
     let attached = no_state.prepare(7).await;
     assert_eq!(attached["status"], "ok", "{attached}");
@@ -1607,8 +1581,13 @@ allow:
             &super::session::Caller {
                 session: runtime_session,
                 transport: None,
-                mode: crate::restrictions::PermissionMode::Standard,
-                restrictions: Default::default(),
+                client: no_state.registry.permissions.local.clone(),
+                policies: no_state
+                    .registry
+                    .permissions
+                    .policies(&no_state.registry.permissions.local),
+                origin: None,
+                until: None,
                 approved: false,
                 host: false
             },
@@ -1626,286 +1605,48 @@ allow:
     assert!(repeat.get("target_id").is_none(), "{repeat}");
     assert!(repeat.get("tabs").is_none(), "{repeat}");
 
-    // 2. Manifest allows get_browser_state and existing_profile kind, without
-    //    private_observation window/app scope.
-    let no_obs = Bounded::with_manifest(
-        &f,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-    profiles:
-      - kind: existing_profile
-allow:
-  tools: [browser_prepare, get_browser_state]
-"#,
-    );
-    let attached = no_obs.prepare(7).await;
-    assert_eq!(attached["status"], "ok", "{attached}");
-    assert!(attached.get("target_id").is_none(), "{attached}");
-    assert!(attached.get("tabs").is_none(), "{attached}");
-    let runtime_session = no_obs.registry.runtime_session_key(&no_obs.session);
-    assert!(f
-        .engine
-        .bind(
-            &super::session::Caller {
-                session: runtime_session,
-                transport: None,
-                mode: crate::restrictions::PermissionMode::Standard,
-                restrictions: Default::default(),
-                approved: false,
-                host: false
-            },
-            PID,
-            7,
-            None
-        )
-        .await
-        .is_ok());
-    let already = no_obs.call("browser_prepare", json!({"pid": PID})).await;
-    assert_eq!(already["action"], "already_prepared", "{already}");
-    assert!(already.get("target_id").is_none(), "{already}");
-    assert!(already.get("tabs").is_none(), "{already}");
-
-    // 3. Driver-owned isolated launch under a manifest also enforces
-    //    private_observation (matching Wire).
-    let iso_no_obs = Bounded::with_manifest(
-        &f,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-    profiles:
-      - kind: isolated_new
-allow:
-  tools: [browser_prepare, get_browser_state]
-"#,
-    );
-    let launched = iso_no_obs
+    let isolated = no_state
         .call(
             "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
+            json!({"allow_launch":true,"profile":{"mode":"isolated_new"}}),
+        )
+        .await;
+    assert_eq!(isolated["status"], "ok", "{isolated}");
+    assert!(isolated.get("tabs").is_none());
+}
+
+#[tokio::test]
+async fn profile_constraints_gate_isolated_browser_prepare() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let scoped = Scoped::with_policy(
+        &f,
+        r#"{"rules":[{"tool":"browser_prepare","decision":"allow","constraints":{"profile":{"allowed":[{"mode":"isolated_new"}]}}}]}"#,
+    );
+    let refused = scoped
+        .call(
+            "browser_prepare",
+            json!({"allow_launch":true,"profile":{"mode":"isolated_named","name":"work"}}),
+        )
+        .await;
+    assert_eq!(refused["refusal"]["code"], "permission_denied", "{refused}");
+    assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
+    let launched = scoped
+        .call(
+            "browser_prepare",
+            json!({"allow_launch":true,"profile":{"mode":"isolated_new"}}),
         )
         .await;
     assert_eq!(
         launched["action"], "launched_isolated_browser",
         "{launched}"
     );
-    assert!(launched.get("target_id").is_none(), "{launched}");
-    assert!(launched.get("tabs").is_none(), "{launched}");
-    let iso_pid = launched["prepared_pid"].as_i64().unwrap();
-    let iso_already = iso_no_obs
-        .call("browser_prepare", json!({"pid": iso_pid}))
-        .await;
-    assert_eq!(iso_already["action"], "already_prepared", "{iso_already}");
-    assert!(iso_already.get("target_id").is_none(), "{iso_already}");
-    assert!(iso_already.get("tabs").is_none(), "{iso_already}");
-    crate::session::fire_session_end(&iso_no_obs.registry.runtime_session_key(&iso_no_obs.session));
-
-    // 4. When the manifest grants both get_browser_state and private_observation
-    //    for the launched pid/window, the driver-owned isolated launch emits target/tabs.
-    let next_pid = f.browser.lock().unwrap().pid + 1;
-    let iso_with_obs = Bounded::with_manifest(
-        &f,
-        &format!(
-            r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  desktop:
-    windows: [{{pid: {next_pid}, window_id: 7}}]
-  browser:
-    profiles:
-      - kind: isolated_new
-allow:
-  tools: [browser_prepare, get_browser_state]
-"#
-        ),
-    );
-    let launched = iso_with_obs
-        .call(
-            "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
-        )
-        .await;
-    assert_eq!(
-        launched["action"], "launched_isolated_browser",
-        "{launched}"
-    );
-    assert_eq!(launched["prepared_pid"], next_pid, "{launched}");
-    assert!(launched["target_id"].as_str().is_some(), "{launched}");
-    assert_eq!(
-        launched["tabs"].as_array().map(Vec::len),
-        Some(2),
-        "{launched}"
-    );
-    crate::session::fire_session_end(
-        &iso_with_obs
-            .registry
-            .runtime_session_key(&iso_with_obs.session),
-    );
 }
 
 #[tokio::test]
-async fn manifest_profiles_gate_isolated_browser_prepare() {
+async fn policy_allows_trusted_internal_view_on_approved_origin_but_blocks_caller_eval() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let named_work = session("work");
-    let named_both = session("both");
-    let named_only_profile = session("only");
-    let root = PathBuf::from(std::env::var_os("CUA_DRIVER_BROWSER_PROFILE_ROOT").unwrap());
-
-    // Manifest with only existing_profiles or existing_profile kind denies all isolated calls.
-    for browser_yaml in [
-        "    existing_profiles: [{pid: 41, window_id: 7}]",
-        "    profiles:\n      - kind: existing_profile",
-    ] {
-        let bounded = Bounded::with_manifest(
-            &f,
-            &format!(
-                r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-{browser_yaml}
-allow:
-  tools: [browser_prepare, get_browser_state, browser_cdp]
-"#
-            ),
-        );
-        for req in [
-            json!({"allow_launch": true}),
-            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
-            json!({"allow_launch": true, "profile": {"mode": "isolated_named", "name": named_work}}),
-            json!({"pid": PID, "profile": {"mode": "isolated_new"}}),
-        ] {
-            let refused = bounded.call("browser_prepare", req.clone()).await;
-            assert_eq!(
-                refused["refusal"]["code"], "permission_denied",
-                "{browser_yaml} / {req}: {refused}"
-            );
-        }
-        assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
-    }
-
-    // `isolated_new` permits isolated_new and denies isolated_named.
-    let new_only = Bounded::with_manifest(
-        &f,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-    profiles:
-      - kind: isolated_new
-allow:
-  tools: [browser_prepare, get_browser_state, browser_cdp]
-"#,
-    );
-    let ok = new_only
-        .call(
-            "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
-        )
-        .await;
-    assert_eq!(ok["action"], "launched_isolated_browser", "{ok}");
-    let denied = new_only
-        .call(
-            "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_named", "name": named_work}}),
-        )
-        .await;
-    assert_eq!(denied["refusal"]["code"], "permission_denied", "{denied}");
-    crate::session::fire_session_end(&new_only.registry.runtime_session_key(&new_only.session));
-    assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
-
-    // `isolated_named` denies isolated_new and permits isolated_named.
-    let named_only = Bounded::with_manifest(
-        &f,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-    profiles:
-      - kind: isolated_named
-allow:
-  tools: [browser_prepare, get_browser_state, browser_cdp]
-"#,
-    );
-    let denied = named_only
-        .call(
-            "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
-        )
-        .await;
-    assert_eq!(denied["refusal"]["code"], "permission_denied", "{denied}");
-    let ok = named_only
-        .call(
-            "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_named", "name": named_only_profile}}),
-        )
-        .await;
-    assert_eq!(ok["action"], "launched_isolated_browser", "{ok}");
-    crate::session::fire_session_end(&named_only.registry.runtime_session_key(&named_only.session));
-    assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
-
-    // `isolated` permits both isolated_new and isolated_named.
-    let both = Bounded::with_manifest(
-        &f,
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-    profiles:
-      - kind: isolated
-allow:
-  tools: [browser_prepare, get_browser_state, browser_cdp]
-"#,
-    );
-    let ok_new = both
-        .call(
-            "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
-        )
-        .await;
-    assert_eq!(ok_new["action"], "launched_isolated_browser", "{ok_new}");
-    let ok_named = both
-        .call(
-            "browser_prepare",
-            json!({"allow_launch": true, "profile": {"mode": "isolated_named", "name": named_both}}),
-        )
-        .await;
-    assert_eq!(
-        ok_named["action"], "launched_isolated_browser",
-        "{ok_named}"
-    );
-    crate::session::fire_session_end(&both.registry.runtime_session_key(&both.session));
-    assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
-
-    for name in [named_only_profile, named_both] {
-        let dir = root.join(name);
-        if dir.exists() {
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-}
-
-#[tokio::test]
-async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_caller_eval() {
-    let f = fixture(CHROME, |_, _| {}).await;
-    let bounded = Bounded::new(&f);
-    let read = bounded.read().await;
+    let scoped = Scoped::new(&f);
+    let read = scoped.read().await;
     let target_id = read["target_id"].as_str().unwrap().to_owned();
     let tab_id = read["tab_id"].as_str().unwrap().to_owned();
     let view = super::view_params(Some("Save"));
@@ -1915,7 +1656,7 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
         json!({"expression": "document.cookie", "returnByValue": true}),
         view.clone(),
     ] {
-        let refused = bounded
+        let refused = scoped
             .call(
                 "browser_cdp",
                 json!({
@@ -1933,11 +1674,11 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
 
     // 2. Trusted internal view succeeds on the approved origin (https://a.test).
     let ok = data(
-        &bounded
+        &scoped
             .registry
             .invoke_browser_view(
                 json!({
-                    "session": bounded.session,
+                    "session": scoped.session,
                     "target_id": target_id,
                     "tab_id": tab_id,
                     "method": "Runtime.evaluate",
@@ -1955,11 +1696,11 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
 
     // 3. Trusted internal view still rejects arbitrary expressions.
     let bad_expr = data(
-        &bounded
+        &scoped
             .registry
             .invoke_browser_view(
                 json!({
-                    "session": bounded.session,
+                    "session": scoped.session,
                     "target_id": target_id,
                     "tab_id": tab_id,
                     "method": "Runtime.evaluate",
@@ -1975,11 +1716,11 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
     // 4. Trusted internal view is still refused when the tab is on an unapproved origin.
     f.browser.lock().unwrap().url = "https://bank.test/".into();
     let wrong_origin = data(
-        &bounded
+        &scoped
             .registry
             .invoke_browser_view(
                 json!({
-                    "session": bounded.session,
+                    "session": scoped.session,
                     "target_id": target_id,
                     "tab_id": tab_id,
                     "method": "Runtime.evaluate",
@@ -1990,7 +1731,7 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
             .await,
     );
     assert_eq!(
-        wrong_origin["refusal"]["code"], "bounded_resource_outside_manifest",
+        wrong_origin["refusal"]["code"], "permission_denied",
         "{wrong_origin}"
     );
     assert_eq!(f.calls("Runtime.evaluate"), 1);
@@ -1998,24 +1739,24 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
 
 #[tokio::test]
 async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately() {
-    use crate::restrictions::{GrantScope, TestGrantRegistry};
     use std::collections::BTreeSet;
 
-    let grants = TestGrantRegistry::new();
     let chrome = fixture(CHROME, |_, _| {}).await;
     let edge = fixture("Microsoft Edge com.microsoft.edgemac", |_, _| {}).await;
 
-    let chrome_engine = TestBrowser::new_with_grants(chrome.os.clone(), None, grants.clone());
-    let edge_engine = TestBrowser::new_with_grants(edge.os.clone(), None, grants.clone());
-
+    let chrome_engine = engine(chrome.os.clone(), None);
+    let edge_engine = engine(edge.os.clone(), None);
+    let grants = chrome_engine.wire.permissions.local.clone();
     let chrome_set = BTreeSet::from([BrowserProduct::GoogleChrome]);
-    grants
-        .grant_live(
-            "existing-profile",
-            GrantScope::Products(chrome_set.clone()),
-            None,
-        )
-        .unwrap();
+    for client in [&grants, &edge_engine.wire.permissions.local] {
+        client
+            .grant(
+                GrantScope::Products(chrome_set.clone()),
+                None,
+                GrantSource::Live,
+            )
+            .unwrap();
+    }
 
     // Edge is refused by both browser_prepare and get_browser_state (not_attached).
     let edge_run = session("edge");
@@ -2102,10 +1843,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
 
     // Revoking a different browser (brave) leaves Chrome attached.
     let brave_set = BTreeSet::from([BrowserProduct::Brave]);
-    assert_eq!(
-        grants.revoke("existing-profile", Some(&brave_set)).unwrap(),
-        0
-    );
+    assert_eq!(grants.revoke(Some(&brave_set)).unwrap(), 0);
     let ok_cdp = data(
         &Probe::new(Kind::Cdp, chrome_engine.clone())
             .invoke(json!({
@@ -2120,12 +1858,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     assert_eq!(ok_cdp["status"], "ok", "{ok_cdp}");
 
     // Revoking Chrome immediately evicts the existing-profile session & closes its WS.
-    assert_eq!(
-        grants
-            .revoke("existing-profile", Some(&chrome_set))
-            .unwrap(),
-        1
-    );
+    assert_eq!(grants.revoke(Some(&chrome_set)).unwrap(), 1);
     let stale = data(
         &Probe::new(Kind::Cdp, chrome_engine.clone())
             .invoke(json!({
@@ -2175,12 +1908,8 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
 
 #[tokio::test]
 async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_expires_lazily() {
-    use crate::restrictions::{GrantScope, TestGrantRegistry};
-
-    let grants = TestGrantRegistry::new();
     let f = fixture(CHROME, |_, _| {}).await;
-    let host_engine =
-        TestBrowser::new_with_grants(f.os.clone(), Some(f.host.clone()), grants.clone());
+    let host_engine = engine(f.os.clone(), Some(f.host.clone()));
 
     // 1. Attach via ApprovalHost while no grant is active.
     let host_run = session("host");
@@ -2206,9 +1935,10 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
 
     // 2. Grant live `all` on a separate grant-only engine (distinct mock server so WS count is isolated).
     let g = fixture(CHROME, |_, _| {}).await;
-    let grant_engine = TestBrowser::new_with_grants(g.os.clone(), None, grants.clone());
+    let grant_engine = engine(g.os.clone(), None);
+    let grants = grant_engine.wire.permissions.local.clone();
     grants
-        .grant_live("existing-profile", GrantScope::All, None)
+        .grant(GrantScope::All, None, GrantSource::Live)
         .unwrap();
     let grant_run = session("grant");
     assert_eq!(
@@ -2227,7 +1957,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
     assert_eq!(g.server.active_connections(), 1);
 
     // 3. Revoke `all`: grant-backed WS closes immediately, ApprovalHost target still works.
-    assert_eq!(grants.revoke("existing-profile", None).unwrap(), 1);
+    assert_eq!(grants.revoke(None).unwrap(), 1);
     for _ in 0..40 {
         if g.server.active_connections() == 0 {
             break;
@@ -2258,7 +1988,11 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
     // 4. Expire the grant only after binding, without calling revoke.
     let exp_run = session("exp");
     grants
-        .grant_live("existing-profile", GrantScope::All, None)
+        .grant(
+            GrantScope::All,
+            Some(std::time::Duration::from_secs(1)),
+            GrantSource::Live,
+        )
         .unwrap();
     assert_eq!(
         data(
@@ -2279,7 +2013,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
             .await,
     );
     assert_eq!(exp_state["status"], "ok", "{exp_state}");
-    grants.expire_only_grant();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let expired_cdp = data(
         &Probe::new(Kind::Cdp, grant_engine.clone())
             .invoke(json!({
@@ -2324,25 +2058,26 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
     use super::session::{
         BrowserRefusalCode, Caller, EndpointAccessClass, ExistingProfileAuthSource,
     };
-    use crate::restrictions::{GrantScope, TestGrantRegistry};
     use futures_util::StreamExt;
     use std::sync::Barrier;
 
     // 1. Direct try_add guard rejects a revoked grant and drops/closes the WebSocket.
-    let grants = TestGrantRegistry::new();
     let f = fixture(CHROME, |_, _| {}).await;
-    let engine = TestBrowser::new_with_grants(f.os.clone(), None, grants.clone());
+    let engine = engine(f.os.clone(), None);
+    let grants = engine.wire.permissions.local.clone();
     let run = session("toctou-direct");
     let caller = Caller {
         session: run.clone(),
         transport: None,
-        mode: crate::restrictions::PermissionMode::Standard,
-        restrictions: Default::default(),
+        client: grants.clone(),
+        policies: engine.wire.permissions.policies(&grants),
+        origin: None,
+        until: None,
         approved: false,
         host: false,
     };
     grants
-        .grant_live("existing-profile", GrantScope::All, None)
+        .grant(GrantScope::All, None, GrantSource::Live)
         .unwrap();
     let conn = Arc::new(CdpConnection::connect(&f.server.ws_url()).await.unwrap());
     for _ in 0..40 {
@@ -2352,14 +2087,14 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(f.server.active_connections(), 1);
-    assert_eq!(grants.revoke("existing-profile", None).unwrap(), 1);
+    assert_eq!(grants.revoke(None).unwrap(), 1);
     let err = engine
         .try_add(
             &caller,
             PID,
             EndpointAccessClass::ExistingProfileApproved,
             Some(BrowserProduct::GoogleChrome),
-            ExistingProfileAuthSource::LaunchGrant,
+            ExistingProfileAuthSource::Operator(grants.clone(), grants.policy()),
             f.server.ws_url(),
             conn,
         )
@@ -2389,7 +2124,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
     // 2. Concurrent try_add vs revoke never deadlocks and never leaves a surviving session.
     for round in 0..25 {
         grants
-            .grant_live("existing-profile", GrantScope::All, None)
+            .grant(GrantScope::All, None, GrantSource::Live)
             .unwrap();
         let conn = Arc::new(CdpConnection::connect(&f.server.ws_url()).await.unwrap());
         let barrier = Arc::new(Barrier::new(2));
@@ -2402,8 +2137,10 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         let round_caller = Caller {
             session: round_session.clone(),
             transport: None,
-            mode: crate::restrictions::PermissionMode::Standard,
-            restrictions: Default::default(),
+            client: grants.clone(),
+            policies: engine.wire.permissions.policies(&grants),
+            origin: None,
+            until: None,
             approved: false,
             host: false,
         };
@@ -2414,14 +2151,17 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
                 PID,
                 EndpointAccessClass::ExistingProfileApproved,
                 Some(BrowserProduct::GoogleChrome),
-                ExistingProfileAuthSource::LaunchGrant,
+                ExistingProfileAuthSource::Operator(
+                    round_caller.client.clone(),
+                    round_caller.client.policy(),
+                ),
                 url,
                 conn,
             )
         });
         let revoke_task = tokio::task::spawn_blocking(move || {
             b2.wait();
-            g2.revoke("existing-profile", None).unwrap()
+            g2.revoke(None).unwrap()
         });
         let (add_res, revoke_res) = tokio::join!(add_task, revoke_task);
         assert_eq!(revoke_res.unwrap(), 1);
@@ -2450,9 +2190,16 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let ws_url = format!("ws://{addr}/devtools/browser/race");
-    let grants_handshake = TestGrantRegistry::new();
+    let f_e2e = fixture(CHROME, |os, _| {
+        os.ports = vec![addr.port()];
+        os.url = ws_url.clone();
+        write_active_port(os.profile.path(), &ws_url);
+    })
+    .await;
+    let e2e_engine = TestBrowser::new(BrowserEngine::new(f_e2e.os.clone()), None);
+    let grants_handshake = e2e_engine.wire.permissions.local.clone();
     grants_handshake
-        .grant_live("existing-profile", GrantScope::All, None)
+        .grant(GrantScope::All, None, GrantSource::Live)
         .unwrap();
     let revoke_on_accept = grants_handshake.clone();
     let closed = Arc::new(tokio::sync::Notify::new());
@@ -2460,22 +2207,12 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         // Revoke after authorize_existing passed and while attach_existing is dialing.
-        assert_eq!(
-            revoke_on_accept.revoke("existing-profile", None).unwrap(),
-            1
-        );
+        assert_eq!(revoke_on_accept.revoke(None).unwrap(), 1);
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         while let Some(Ok(_)) = ws.next().await {}
         closed_srv.notify_one();
     });
 
-    let f_e2e = fixture(CHROME, |os, _| {
-        os.ports = vec![addr.port()];
-        os.url = ws_url.clone();
-        write_active_port(os.profile.path(), &ws_url);
-    })
-    .await;
-    let e2e_engine = TestBrowser::new_with_grants(f_e2e.os.clone(), None, grants_handshake.clone());
     let e2e_run = session("toctou-e2e");
     let prepared = data(
         &Probe::new(Kind::Prepare, e2e_engine.clone())
@@ -2507,9 +2244,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
 }
 
 #[tokio::test]
-async fn standard_mode_manifest_with_active_grant_refuses_out_of_manifest_window() {
-    use crate::restrictions::{GrantScope, TestGrantRegistry};
-
+async fn profile_grant_cannot_open_a_window_outside_policy() {
     let f = fixture(CHROME, |os, _| {
         os.windows.lock().unwrap().push(NativeWindow {
             id: 8,
@@ -2518,36 +2253,16 @@ async fn standard_mode_manifest_with_active_grant_refuses_out_of_manifest_window
         });
     })
     .await;
-    let grants = TestGrantRegistry::new();
-    grants
-        .grant_live("existing-profile", GrantScope::All, None)
-        .unwrap();
-    let engine = TestBrowser::new_with_grants(f.os.clone(), None, grants);
-
-    let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
-    std::fs::write(
-        file.path(),
-        r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  desktop:
-    windows: [{pid: 41, window_id: 7}, {pid: 41, window_id: 8}]
-  browser:
-    existing_profiles: [{pid: 41, window_id: 7}]
-allow:
-  tools: [get_browser_state, browser_prepare]
-"#,
-    )
-    .unwrap();
-    let manifest = crate::restrictions::load_manifest(file.path()).unwrap();
-    let mut registry = engine.fresh();
-    registry.narrow(&manifest);
-    let run = session("std-manifest");
-
-    // Out-of-manifest window 8 must not receive detail.next_call: browser_prepare even
-    // when an active Standard-mode live grant covers existing_profile.
+    let scoped = Scoped::with_policy(
+        &f,
+        r#"{"rules":[
+        {"tool":"get_browser_state","decision":"allow"},
+        {"tool":"browser_prepare","decision":"allow","constraints":{"window_id":{"allowed":[7]}}}
+    ]}"#,
+    );
+    let registry = scoped.registry;
+    let run = scoped.session;
+    // A profile grant cannot widen the window rule.
     let refused_state = data(
         &registry
             .invoke(
@@ -2583,7 +2298,7 @@ allow:
     assert_ne!(refused_prepare["status"], "ok", "{refused_prepare}");
     assert_eq!(f.server.accepted_connections(), 0);
 
-    // In-manifest window 7 still gets detail.next_call because both manifest and grant allow it.
+    // In-policy window 7 still gets detail.next_call because both policy and grant allow it.
     let allowed_state = data(
         &registry
             .invoke(
@@ -2670,12 +2385,12 @@ async fn browser_observation_is_opt_in_and_binds_the_exact_tab_and_clip() {
 }
 
 #[tokio::test]
-async fn manifest_checks_the_live_origin_before_reading_and_rejects_interrupted_images() {
+async fn policy_checks_the_live_origin_before_reading_and_rejects_interrupted_images() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let bounded = Bounded::new(&f);
-    let tab = bounded.read().await;
+    let scoped = Scoped::new(&f);
+    let tab = scoped.read().await;
     let args = json!({"pid":PID,"window_id":7,"tab_id":tab["tab_id"],"query":"\");document.cookie;//","include_screenshot":true});
-    let read = || bounded.call("get_browser_state", args.clone());
+    let read = || scoped.call("get_browser_state", args.clone());
     let image = read().await;
     assert_eq!(
         image["coordinate_space"],
@@ -2725,8 +2440,11 @@ async fn a_tab_image_maps_to_the_viewport_and_never_to_native_input() {
         &request,
         &run,
         &run,
-        crate::restrictions::PermissionMode::Standard,
-        Default::default(),
+        f.engine.wire.permissions.local.clone(),
+        f.engine
+            .wire
+            .permissions
+            .policies(&f.engine.wire.permissions.local),
         true,
     )
     .unwrap();

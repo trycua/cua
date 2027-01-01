@@ -958,3 +958,50 @@ async def test_a_tap_always_lifts_the_finger(outcome):
             await tap
     await asyncio.wait_for(lifted.wait(), 5)
     assert pressures == [1, 0]
+
+
+# -- console ports -----------------------------------------------------------
+
+
+@pytest.fixture
+def emulators(host, running_dir, monkeypatch) -> dict[str, str]:
+    """Emulators that run side by side. As in reality, the second one on a console
+    port never serves it, and does not exit at once. Maps each AVD to its port."""
+    serving: dict[str, str] = {}
+    monkeypatch.setattr(discovery, "_pid_alive", lambda pid: True)
+
+    def popen(argv, **kwargs):
+        name, port = (argv[argv.index(option) + 1] for option in ("-avd", "-port"))
+        if port not in serving.values():
+            serving[name] = port
+            number = len(serving)
+            advertise(running_dir, pid=number, serial=port, port=8600 + number)
+        return FakeProc()
+
+    monkeypatch.setattr(android.subprocess, "Popen", popen)
+    return serving
+
+
+async def test_sandboxes_started_together_get_a_device_each(emulators):
+    names = ["one", "two", "three"]
+    infos = await asyncio.gather(
+        *(android.AndroidEmulatorRuntime().start(Image.android(), name) for name in names)
+    )
+    assert len({info.grpc_port for info in infos}) == 3
+    assert {info.name: str(info.api_port - 1) for info in infos} == emulators
+
+
+async def test_a_console_port_is_refused_while_another_start_has_it(emulators):
+    results = await asyncio.gather(start_box("one"), start_box("two"), return_exceptions=True)
+    assert results[0].name == "one"
+    assert isinstance(results[1], RuntimeError) and "emulator-5554" in str(results[1])
+    assert emulators == {"one": "5554"}
+
+
+async def test_a_failed_start_gives_its_console_port_back(host):
+    host["advert"] = {"port": 9000}
+    with pytest.raises(RuntimeError, match="not 9001"):
+        await android.AndroidEmulatorRuntime(adb_port=5555, grpc_port=9001).start(
+            Image.android(), "box"
+        )
+    assert (await start_box("other")).api_port == 5555

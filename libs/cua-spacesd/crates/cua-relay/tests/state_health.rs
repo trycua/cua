@@ -192,6 +192,11 @@ async fn a_volume_that_cannot_be_written_fails_readiness_and_refuses_device_writ
         StatusCode::INTERNAL_SERVER_ERROR,
         "{refused_body}"
     );
+    assert_eq!(refused_body["code"], "storage", "{refused_body}");
+    assert_eq!(
+        refused_body["error"], "internal server error",
+        "{refused_body}"
+    );
     assert_eq!(after["stores"]["devices"]["ok"], false, "{after}");
     // A team or a pairing code that cannot be stored is refused too.
     if teams {

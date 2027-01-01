@@ -353,7 +353,14 @@ fn device_error(e: DeviceError) -> Response {
         DeviceError::SelfApproval => (StatusCode::FORBIDDEN, "self_approval_forbidden"),
         DeviceError::Denied => (StatusCode::FORBIDDEN, DEVICE_DENIED),
         DeviceError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
-        DeviceError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "storage"),
+        DeviceError::Storage(_) => {
+            tracing::error!(error = %e, "device storage error");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage",
+                "internal server error",
+            );
+        }
     };
     error(status, code, e.to_string())
 }
@@ -417,7 +424,7 @@ pub(crate) async fn account(relay: &Relay, headers: &HeaderMap) -> Result<Identi
         error(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
-            format!("invalid account token: {e}"),
+            e.client_message(),
         )
     })
 }

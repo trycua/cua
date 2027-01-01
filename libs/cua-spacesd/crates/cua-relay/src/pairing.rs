@@ -28,7 +28,7 @@ use std::sync::Mutex;
 
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -493,6 +493,20 @@ impl PairingStore {
         }
     }
 
+    /// Seconds until `account`'s earliest active code expires (at least 1,
+    /// falling back to [`MIN_TTL_SECS`] if none are active anymore).
+    fn retry_after_secs(&self, account: &str) -> u64 {
+        let now = now_secs();
+        let records = self.records.lock().expect("pairing");
+        records
+            .values()
+            .filter(|r| r.account == account && r.state(now) == "active")
+            .map(|r| r.expires_at.saturating_sub(now))
+            .min()
+            .unwrap_or(MIN_TTL_SECS)
+            .max(1)
+    }
+
     /// The account's codes, newest first.
     pub fn list(&self, account: &str) -> Vec<PairingRecord> {
         let records = self.records.lock().expect("pairing");
@@ -565,6 +579,10 @@ pub const PHONE_NO_PAIRING: &str =
     "a phone cannot add a computer: do it from a computer already in your account";
 
 fn error(e: PairingError) -> Response {
+    if let PairingError::Storage(_) = &e {
+        tracing::error!(error = %e, "pairing storage error");
+        return crate::api::error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+    }
     crate::api::error(e.status(), e.to_string())
 }
 
@@ -682,6 +700,14 @@ async fn mint(
             );
             let view = record.view(now_secs(), Some(display(&code)));
             (StatusCode::CREATED, Json(view)).into_response()
+        }
+        Err(PairingError::TooMany) => {
+            let wait = relay.pairing.retry_after_secs(&who.account);
+            let mut r = error(PairingError::TooMany);
+            if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+                r.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            r
         }
         Err(e) => error(e),
     }

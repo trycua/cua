@@ -82,7 +82,10 @@ fn team_error(e: TeamError) -> Response {
         TeamError::Forbidden(_) => StatusCode::FORBIDDEN,
         TeamError::NotFound(_) => StatusCode::NOT_FOUND,
         TeamError::Conflict(_) => StatusCode::CONFLICT,
-        TeamError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        TeamError::Storage(_) => {
+            tracing::error!(error = %e, "team storage error");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+        }
     };
     error(status, e.to_string())
 }

@@ -299,7 +299,14 @@ async fn put_settings(
     }
     match relay.spaces.set(&who.account, put).await {
         Ok(settings) => finish(&relay, &gate, Json(settings).into_response()),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            tracing::error!(
+                account = %crate::ident::tag(&who.account),
+                error = %e,
+                "spaces settings storage error"
+            );
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        }
     }
 }
 

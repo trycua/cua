@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -96,14 +96,19 @@ impl PushConfig {
         &self.phone_clients
     }
 
-    /// Whether `account` may report another event now.
-    fn allow(&self, account: &str) -> bool {
+    /// Whether `account` may report another event now, else how long until
+    /// the current window resets.
+    fn allow(&self, account: &str) -> Result<(), Duration> {
         let mut l = self.limiter.lock().expect("push limiter");
         let now = Instant::now();
         l.retain(|_, (at, _)| now.duration_since(*at) < WINDOW);
         let slot = l.entry(account.to_string()).or_insert((now, 0));
         slot.1 += 1;
-        slot.1 <= EVENTS_PER_WINDOW
+        if slot.1 <= EVENTS_PER_WINDOW {
+            Ok(())
+        } else {
+            Err(WINDOW.saturating_sub(now.duration_since(slot.0)))
+        }
     }
 }
 
@@ -137,13 +142,21 @@ fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response
 }
 
 fn registry_error(e: RegistryError) -> Response {
+    let code = cua_push::hub::error_code(&e);
     let status = match &e {
         RegistryError::Invalid(_) => StatusCode::BAD_REQUEST,
         RegistryError::Limit(_) => StatusCode::CONFLICT,
         RegistryError::NotFound => StatusCode::NOT_FOUND,
-        RegistryError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        RegistryError::Storage(_) => {
+            tracing::error!(error = %e, "push registry storage error");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code,
+                "internal server error",
+            );
+        }
     };
-    error(status, cua_push::hub::error_code(&e), e.to_string())
+    error(status, code, e.to_string())
 }
 
 fn config(relay: &Relay) -> Result<&PushConfig, Response> {
@@ -187,7 +200,7 @@ async fn account(relay: &Relay, headers: &HeaderMap) -> Result<Identity, Respons
         error(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
-            format!("invalid account token: {e}"),
+            e.client_message(),
         )
     })
 }
@@ -426,12 +439,39 @@ async fn event(
             );
         }
     }
-    if !cfg.allow(&who.account) {
-        return error(
+    if let Err(wait) = cfg.allow(&who.account) {
+        let mut r = error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
             "too many events; try again in a minute",
         );
+        let retry_after = (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1);
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return r;
     }
     Json(cfg.hub.notify(&who.account, &ev).await).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn registry_storage_error_is_sanitized() {
+        let resp = registry_error(RegistryError::Storage(
+            "rename /var/lib/relay/push.json: permission denied".into(),
+        ));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "storage");
+        assert_eq!(body["error"], "internal server error");
+        let raw = body.to_string();
+        assert!(!raw.contains("/var/lib"), "{raw}");
+        assert!(!raw.contains("permission denied"), "{raw}");
+    }
 }

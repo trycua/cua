@@ -868,7 +868,7 @@ async fn an_erase_finished_by_a_second_call_still_knows_the_accounts_email() {
     std::fs::write(devices.join("keep"), b"x").unwrap();
     let (s, v) = env.erase(ADA, &[]).await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert!(v["detail"].as_str().unwrap().starts_with("devices"), "{v}");
+    assert_eq!(v["detail"], "devices: internal server error", "{v}");
 
     std::fs::remove_dir_all(&devices).unwrap();
     let (s, v) = env.erase(ADA, &[]).await;

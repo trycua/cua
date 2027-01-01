@@ -70,6 +70,19 @@ freshness.
 A daily schedule is an attempt, not freshness evidence. A successful source build,
 object-store publication, consumer copy, and reader activation are separate steps.
 
+## Public Modal endpoint
+
+The Modal app needs no authentication. It serves Streamable HTTP at `/mcp` and
+SSE at `/sse`. `docs_mcp_public.py` limits each client address (an IPv6 /64
+counts as one) to 120 requests per minute and 10 requests in flight, caps
+request bodies at 64 KiB, and hides library error details. An open SSE stream
+counts as one request in flight. The counts are held in memory, so the app runs
+in one container.
+
+To serve another domain, register it in the Modal workspace, create the DNS
+record Modal asks for, then add it to `custom_domains` on `web()` in
+`modal_app.py` and deploy. The app does not check the `Host` header.
+
 ## Consumer contract and rollout
 
 The container reads generations beneath `DOCS_DB_PATH`. It checks `current.json`

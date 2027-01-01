@@ -8,6 +8,7 @@ on:
       - docs/scripts/generate_db.py
       - docs/scripts/generate_sqlite.py
       - docs/scripts/modal_app.py
+      - docs/scripts/docs_mcp_public.py
       - docs/scripts/tests/test_docs_index_*.py
       - docs/scripts/tests/fixtures/indexing/**
       - .github/workflows/docs-mcp-corpus-parity.yml
@@ -57,6 +58,7 @@ jobs:
           docs/scripts/generate_db.py
           docs/scripts/generate_sqlite.py
           docs/scripts/modal_app.py
+          docs/scripts/docs_mcp_public.py
           docs/scripts/docs-mcp-server/main.py
           docs/scripts/docs-mcp-server/docs_index.py
           docs/scripts/docs-mcp-server/sync_docs_index.py

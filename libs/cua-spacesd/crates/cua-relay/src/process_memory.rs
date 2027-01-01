@@ -8,8 +8,9 @@
 //! Each client stream can hold up to its yamux receive window (256 KiB)
 //! plus the HTTP and WebSocket buffers on the way to a client that reads
 //! slowly. The relay sets the size of each of those buffers itself
-//! (`server.rs`, `COMPUTER_*`): with a library's defaults a gRPC response
-//! nobody read took 2.9 MB, and a budget that counts streams bounds nothing.
+//! (`server.rs`, `COMPUTER_*` and `CLIENT_HTTP2_SEND_BYTES`): with a library's
+//! defaults a gRPC response nobody read took 2.9 MB, and a budget that counts
+//! streams bounds nothing.
 //! `examples/slow_streams.rs` measures every kind of stream.
 
 use std::collections::HashMap;

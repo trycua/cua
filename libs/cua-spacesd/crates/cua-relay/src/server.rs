@@ -1746,6 +1746,21 @@ where
     }
 }
 
+/// How clients' connections are served.
+fn client_http() -> hyper_util::server::conn::auto::Builder<ClientStreams> {
+    let mut builder = hyper_util::server::conn::auto::Builder::new(ClientStreams);
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .max_buf_size(MAX_HEADER_BYTES);
+    builder
+        .http2()
+        .max_concurrent_streams(CLIENT_HTTP2_STREAMS)
+        .max_send_buf_size(CLIENT_HTTP2_SEND_BYTES);
+    builder
+}
+
 /// Serves one connection until it ends, `closing` is cancelled, its client is
 /// gone ([`crate::client_socket`]), or it has had no request open for
 /// [`HEADER_READ_TIMEOUT`].
@@ -1786,13 +1801,7 @@ async fn serve_connection(
             }
         })
     };
-    let mut builder = hyper_util::server::conn::auto::Builder::new(ClientStreams);
-    builder
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
-        .max_buf_size(MAX_HEADER_BYTES);
-    builder.http2().max_concurrent_streams(CLIENT_HTTP2_STREAMS);
+    let builder = client_http();
     // Upgrades are needed for the machines' tunnels and WebSockets.
     let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
     tokio::pin!(connection);
@@ -3403,6 +3412,16 @@ const MAX_HEARTBEATS: usize = 8;
 const COMPUTER_HTTP2_WINDOW: u32 = 256 * 1024;
 const COMPUTER_HTTP2_SEND_BYTES: usize = 512 * 1024;
 const COMPUTER_HTTP1_BYTES: usize = 256 * 1024;
+
+/// What waits in the relay for one HTTP/2 stream of a client whose connection
+/// is full. With the computer's window and the tunnel's it stays inside
+/// `process_memory::STREAM_WORST_CASE_BYTES`; hyper's default of 400 KiB does
+/// not.
+const CLIENT_HTTP2_SEND_BYTES: usize = 128 * 1024;
+const _: () = assert!(
+    (256 * 1024 + COMPUTER_HTTP2_WINDOW as usize + CLIENT_HTTP2_SEND_BYTES) as u64
+        <= crate::process_memory::STREAM_WORST_CASE_BYTES * 7 / 8
+);
 
 /// How long the relay's connection to a computer may take to close once its
 /// request is over, and a client to take the end of a response that is cut.
@@ -6873,6 +6892,57 @@ mod connection_tests {
         assert_eq!((e.len(), f.len()), (LARGE, LARGE));
         assert_eq!((&a[..], &b[..]), (&b"late"[..], &b"late"[..]));
         assert_eq!((&c[..], &d[..]), (&b"partpart"[..], &b"partpart"[..]));
+    }
+
+    /// A client whose window is open and whose connection is full: what its
+    /// stream is given waits here, and the stream budget counts on how much.
+    #[tokio::test]
+    async fn an_http2_response_nobody_takes_waits_in_a_bounded_buffer() {
+        use std::convert::Infallible;
+        const CHUNK: usize = 16 * 1024;
+        const WINDOW: u32 = 16 << 20;
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let given = Arc::new(AtomicU64::new(0));
+        let (tell, count) = (asked.clone(), given.clone());
+        let service = hyper::service::service_fn(move |_| {
+            tell.notify_one();
+            let count = count.clone();
+            let body = futures_util::stream::repeat_with(move || {
+                count.fetch_add(CHUNK as u64, Ordering::Relaxed);
+                Ok::<_, Infallible>(vec![b'x'; CHUNK])
+            });
+            async { Ok::<_, Infallible>(Response::new(Body::from_stream(body))) }
+        });
+        let (client, mut near) = tokio::io::duplex(1024);
+        let (mut far, relay) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let builder = client_http();
+            let _ = builder.serve_connection(TokioIo::new(relay), service).await;
+        });
+        let (mut send, conn) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .initial_stream_window_size(WINDOW)
+                .initial_connection_window_size(WINDOW)
+                .handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+        let _answer = send.send_request(ask("127.0.0.1:1".parse().unwrap(), "/"));
+        tokio::spawn(conn);
+        // Nothing gets through any more once it has asked.
+        tokio::select! {
+            biased;
+            () = asked.notified() => {}
+            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => panic!("it ended"),
+        }
+        let (mut before, mut now) = (0, 0);
+        while now == 0 || now != before {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (before, now) = (now, given.load(Ordering::Relaxed));
+        }
+        // And what was being written, and the last that did not fit.
+        let most = CLIENT_HTTP2_SEND_BYTES + 3 * CHUNK;
+        assert!(now > 2 * CHUNK as u64, "{now}: its window is open");
+        assert!(now <= most as u64, "{now} bytes wait for one stream");
     }
 
     /// A relay that stops does not wait for connections nobody is using.

@@ -189,6 +189,11 @@ describe("scrubbing", () => {
     expect(stripUrl("app://x/spaces/1?token=a#h")).toBe("app://x/spaces/1");
   });
 
+  it("preserves the file:// scheme when scrubbing file URLs", () => {
+    expect(scrubString("file:///Users/jane/app.asar/main.cjs")).toBe("file://~/app.asar/main.cjs");
+    expect(scrubString("file:///C:/Users/Jane/app/main.cjs")).toBe("file:///~/app/main.cjs");
+  });
+
   const event = () => ({
     message: "Open 'Jane's Space'",
     logentry: { message: "x" },

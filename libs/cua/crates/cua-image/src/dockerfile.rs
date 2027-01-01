@@ -433,9 +433,7 @@ fn key_values(
                 line,
                 message: format!("{what} {} needs a value", ws[0]),
             })?;
-        let v = unexpanded_words(v, escape)
-            .or_else(|m| err(line, m))?
-            .join(" ");
+        let v = unexpanded_word(v.trim_start(), escape).or_else(|m| err(line, m))?;
         return Ok(vec![(k.to_string(), v)]);
     }
     ws.into_iter()
@@ -467,14 +465,22 @@ fn arg_decls(line: usize, rest: &str, escape: char) -> Result<Vec<ArgDecl>, Pars
         .collect()
 }
 
-/// Whether `rest` opens a heredoc (`<<EOF`, `<<-EOF`, `<<"EOF"`).
-fn has_heredoc(rest: &str) -> bool {
-    rest.match_indices("<<").any(|(i, _)| {
-        let after = rest[i + 2..].trim_start_matches('-');
-        // `1<<2` and `<<<` (a here-string) are shell, not a heredoc.
-        after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"' || c == '\'')
-            && !rest[..i].ends_with('<')
-    })
+/// Whether a word of `rest` opens a heredoc (`<<EOF`, `<<-EOF`, `3<<"EOF"`).
+/// `1<<2`, `<<<` (a here-string) and a `<<` in quotes do not.
+fn has_heredoc(mut rest: &str, escape: char) -> bool {
+    while !rest.is_empty() {
+        let (word, tail) = rest.split_at(word_end(rest, escape));
+        let fd = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        if let Some(name) = fd.strip_prefix("<<")
+            && name
+                .trim_start_matches('-')
+                .starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '"' | '\''))
+        {
+            return true;
+        }
+        rest = tail.trim_start();
+    }
+    false
 }
 
 const COPY_FLAGS_IGNORED: &[&str] = &["link"];
@@ -491,7 +497,7 @@ pub fn parse(text: &str) -> Result<Dockerfile, ParseError> {
             .split_once(char::is_whitespace)
             .map_or((line, ""), |(a, b)| (a, b.trim_start()));
         let kw_up = kw.to_ascii_uppercase();
-        if matches!(kw_up.as_str(), "RUN" | "COPY" | "ADD") && has_heredoc(rest) {
+        if matches!(kw_up.as_str(), "RUN" | "COPY" | "ADD") && has_heredoc(rest, escape) {
             return err(
                 n,
                 format!(
@@ -947,6 +953,11 @@ mod tests {
             instrs("FROM a\nENV MSG hello world"),
             vec![Instr::Env(vec![("MSG".into(), "hello world".into())])]
         );
+        // All that follows the name is the value, its spaces too.
+        assert_eq!(
+            instrs("FROM a\nENV MSG  hello  \"big  world\""),
+            vec![Instr::Env(vec![("MSG".into(), "hello  big  world".into())])]
+        );
     }
 
     #[test]
@@ -1049,6 +1060,17 @@ mod tests {
         assert!(parse("FROM a\nRUN echo $((1<<2))").is_ok());
         assert!(parse("FROM a\nRUN cat <<< hello").is_ok());
         assert!(parse("FROM a\nRUN x << 3").is_ok());
+        assert!(parse("FROM a\nRUN echo $((1<<N))").is_ok());
+        assert!(parse("FROM a\nRUN python -c 'print(1 <<n)'").is_ok());
+        for opens in [
+            "cat <<EOF",
+            "cat > /x <<-'EOF'",
+            "3<<EOF cat",
+            "'a b' <<\"E F\"",
+        ] {
+            let e = refused(&format!("FROM a\nRUN {opens}\nhi\nEOF"));
+            assert!(e.message.contains("heredoc"), "{opens}: {e}");
+        }
     }
 
     #[test]
@@ -1065,6 +1087,28 @@ mod tests {
         assert_eq!(expand("${A", &e), "${A");
         assert_eq!(expand("price $5", &e), "price $5");
         assert_eq!(expand("${B:-${A}}", &e), "1");
+    }
+
+    /// `:+` and `+` give the word when the name is set, `-` gives its default
+    /// only when it is not: a name set to nothing is set.
+    #[test]
+    fn expansion_tells_an_empty_name_from_an_unset_one() {
+        let e = env(&[("A", "1"), ("EMPTY", "")]);
+        for (word, value) in [
+            ("${A:+x}", "x"),
+            ("${A+x}", "x"),
+            ("${A-x}", "1"),
+            ("${EMPTY:+x}", ""),
+            ("${EMPTY+x}", "x"),
+            ("${EMPTY:-x}", "x"),
+            ("${EMPTY-x}", ""),
+            ("${UNSET:+x}", ""),
+            ("${UNSET+x}", ""),
+            ("${UNSET-x}", "x"),
+            ("${UNSET-a:-b}", "a:-b"),
+        ] {
+            assert_eq!(expand(word, &e), value, "{word}");
+        }
     }
 
     /// Docker expands `$VAR` in double quotes and bare words only: one in

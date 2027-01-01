@@ -203,27 +203,65 @@ pub enum TypingChunk<'a> {
     Text(&'a str),
     /// A control character sent as its real Return/Tab key.
     Control(char),
+    /// A Windows line ending, `\r\n`: two characters for one real Return.
+    CrLf,
+}
+
+impl TypingChunk<'_> {
+    /// How many characters of the typed text this press stands for.
+    fn chars(&self) -> usize {
+        match self {
+            Self::Text(run) => run.chars().count(),
+            Self::Control(_) => 1,
+            Self::CrLf => 2,
+        }
+    }
+
+    /// The down/up pair that types this chunk.
+    fn events(&self, source: &CGEventSource) -> anyhow::Result<(CGEvent, CGEvent)> {
+        match *self {
+            Self::Text(run) => key_events(source, 0, Some(run)),
+            Self::Control(ch) => char_key_events(source, ch),
+            Self::CrLf => char_key_events(source, '\n'),
+        }
+    }
 }
 
 /// Split `text` into the fewest key-event pairs: runs of ordinary characters
 /// of at most [`MAX_UNICODE_UNITS_PER_EVENT`] UTF-16 units (never splitting a
-/// character), with `\n`, `\r` and `\t` kept as their own real key presses.
+/// character), with each line ending and `\t` kept as its own real key press.
 pub fn plan_chunks(text: &str) -> Vec<TypingChunk<'_>> {
+    plan_chunks_within(text, MAX_UNICODE_UNITS_PER_EVENT)
+}
+
+/// [`plan_chunks`] with one character in each chunk.
+fn plan_single_characters(text: &str) -> Vec<TypingChunk<'_>> {
+    plan_chunks_within(text, 1)
+}
+
+/// A character longer than `most_units` gets a chunk of its own.
+fn plan_chunks_within(text: &str, most_units: usize) -> Vec<TypingChunk<'_>> {
     let mut chunks = Vec::new();
     let mut start = 0;
     let mut units = 0;
-    for (i, ch) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
         if control_key_for_char(ch).is_some() {
             if start < i {
                 chunks.push(TypingChunk::Text(&text[start..i]));
             }
-            chunks.push(TypingChunk::Control(ch));
-            start = i + ch.len_utf8();
+            let crlf = ch == '\r' && chars.next_if(|&(_, next)| next == '\n').is_some();
+            chunks.push(if crlf {
+                TypingChunk::CrLf
+            } else {
+                TypingChunk::Control(ch)
+            });
+            start = chars.peek().map_or(text.len(), |&(next, _)| next);
             units = 0;
             continue;
         }
         let n = ch.len_utf16();
-        if units + n > MAX_UNICODE_UNITS_PER_EVENT {
+        if units > 0 && units + n > most_units {
             chunks.push(TypingChunk::Text(&text[start..i]));
             start = i;
             units = 0;
@@ -254,8 +292,8 @@ fn pid_key_press(key_code: u16, flags: CGEventFlags) -> [(u16, bool, CGEventFlag
 /// when `inter_char_delay_ms == 0`.
 ///
 /// Every printable character is carried via `CGEventKeyboardSetUnicodeString`
-/// on key code 0 with zero modifier flags, and `\n`, `\r`, `\t` remain real
-/// Return and Tab keys (see [`char_key_events`]). Using an explicit Unicode
+/// on key code 0 with zero modifier flags, and line endings and `\t` remain
+/// real Return and Tab keys (see [`char_key_events`]). Using an explicit Unicode
 /// string instead of a bare virtual key code keeps active macOS input methods
 /// (such as Pinyin, Japanese, and Korean) from composing or converting ASCII
 /// text, stays independent of the active keyboard layout, and avoids the
@@ -268,12 +306,28 @@ pub fn type_text_while_chars(
     pid: i32,
     text: &str,
     inter_char_delay_ms: u64,
+    may_send: impl FnMut() -> bool,
+) -> anyhow::Result<usize> {
+    send_chunks(
+        pid,
+        plan_single_characters(text),
+        inter_char_delay_ms,
+        may_send,
+    )
+}
+
+/// Press `chunks` in order until `may_send` refuses one. Returns how many
+/// characters of the text they came from were sent.
+fn send_chunks(
+    pid: i32,
+    chunks: Vec<TypingChunk<'_>>,
+    inter_char_delay_ms: u64,
     mut may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
     let source = agent_event_source()?;
     let mut sent = 0;
-    for ch in text.chars() {
-        let (down, up) = char_key_events(&source, ch)?;
+    for chunk in chunks {
+        let (down, up) = chunk.events(&source)?;
         if !send_press(pid, &down, &up, &mut may_send)? {
             return Ok(sent);
         }
@@ -283,7 +337,7 @@ pub fn type_text_while_chars(
             // Additional inter-character delay on top of the internal key gap.
             std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
         }
-        sent += 1;
+        sent += chunk.chars();
     }
     Ok(sent)
 }
@@ -306,31 +360,12 @@ pub fn type_text_while(
     pid: i32,
     text: &str,
     inter_char_delay_ms: u64,
-    mut may_send: impl FnMut() -> bool,
+    may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
     if inter_char_delay_ms > 0 {
         return type_text_while_chars(pid, text, inter_char_delay_ms, may_send);
     }
-    let source = agent_event_source()?;
-    let mut sent = 0;
-    for chunk in plan_chunks(text) {
-        let (down, up, chars) = match chunk {
-            TypingChunk::Text(run) => {
-                let (down, up) = key_events(&source, 0, Some(run))?;
-                (down, up, run.chars().count())
-            }
-            TypingChunk::Control(ch) => {
-                let (down, up) = char_key_events(&source, ch)?;
-                (down, up, 1)
-            }
-        };
-        if !send_press(pid, &down, &up, &mut may_send)? {
-            return Ok(sent);
-        }
-        key_gap_sleep();
-        sent += chars;
-    }
-    Ok(sent)
+    send_chunks(pid, plan_chunks(text), 0, may_send)
 }
 
 /// Press and release one key on the global HID queue.
@@ -481,8 +516,8 @@ pub fn type_text_global(
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
 
     let source = agent_event_source()?;
-    for ch in text.chars() {
-        let (down, up) = char_key_events(&source, ch)?;
+    for chunk in plan_single_characters(text) {
+        let (down, up) = chunk.events(&source)?;
         Dispatch::current().admit()?;
         post_hid_key(&down);
         key_gap_sleep();
@@ -509,10 +544,7 @@ pub fn type_text_physical_global(
 
     // Validate the complete payload before posting its first event. A string
     // containing an unsupported character must fail without partially typing.
-    let event_groups = text
-        .chars()
-        .map(physical_text_events)
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let event_groups = plan_physical_keys(text)?;
     for events in event_groups {
         let native_events = events
             .iter()
@@ -646,6 +678,19 @@ enum PhysicalEventType {
     KeyDown,
     KeyUp,
     FlagsChanged,
+}
+
+/// The key transitions of each press that types `text`.
+fn plan_physical_keys(text: &str) -> anyhow::Result<Vec<Vec<PhysicalTextEvent>>> {
+    plan_single_characters(text)
+        .into_iter()
+        .flat_map(|chunk| match chunk {
+            TypingChunk::Text(run) => run.chars().collect(),
+            TypingChunk::Control(ch) => vec![ch],
+            TypingChunk::CrLf => vec!['\n'],
+        })
+        .map(physical_text_events)
+        .collect()
 }
 
 fn physical_text_events(ch: char) -> anyhow::Result<Vec<PhysicalTextEvent>> {
@@ -2022,6 +2067,62 @@ mod chunk_tests {
         );
     }
 
+    /// Windows text ends a line with two characters for one press of Return. A
+    /// second Return submits again or adds an empty line.
+    #[test]
+    fn a_windows_line_ending_is_one_return() {
+        let returns = |text| {
+            plan_chunks(text)
+                .iter()
+                .filter(|chunk| !matches!(chunk, TypingChunk::Text(_)))
+                .count()
+        };
+        for (text, expected) in [
+            ("a\r\nb", 1),
+            ("\r\n", 1),
+            ("a\r\n\r\nb", 2),
+            ("a\rb\nc", 2),
+            ("\r\r\n", 2),
+            ("\n\r", 2),
+            ("\n\n", 2),
+        ] {
+            assert_eq!(returns(text), expected, "{text:?}");
+        }
+    }
+
+    /// Callers compare the characters sent with the length of their text.
+    #[test]
+    fn every_plan_presses_one_return_and_accounts_for_every_character() {
+        use TypingChunk::{Control, CrLf, Text};
+        let text = "ab\r\n😀\t\r";
+        let batched = [Text("ab"), CrLf, Text("😀"), Control('\t'), Control('\r')];
+        let single = [
+            Text("a"),
+            Text("b"),
+            CrLf,
+            Text("😀"),
+            Control('\t'),
+            Control('\r'),
+        ];
+        assert_eq!(plan_chunks(text), batched);
+        assert_eq!(plan_single_characters(text), single);
+        for plan in [plan_chunks(text), plan_single_characters(text)] {
+            let sent: usize = plan.iter().map(TypingChunk::chars).sum();
+            assert_eq!(sent, text.chars().count());
+        }
+
+        let pressed: Vec<u16> = plan_physical_keys("a\r\nb\n")
+            .unwrap()
+            .iter()
+            .map(|press| press[0].key_code)
+            .collect();
+        let code = |key| key_name_to_code(key).unwrap();
+        assert_eq!(
+            pressed,
+            [code("a"), code("return"), code("b"), code("return")]
+        );
+    }
+
     #[test]
     fn long_text_chunks_never_exceed_the_unit_limit_and_round_trip() {
         let text = "x".repeat(100) + "é😀日本語" + &"y".repeat(33);
@@ -2173,6 +2274,23 @@ mod unicode_typing_tests {
                     assert_eq!(event.text(), text);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_windows_line_ending_posts_one_return_and_counts_as_sent() {
+        let return_code = key_name_to_code("return").unwrap();
+        for delay_ms in [0, 1] {
+            let capture = pid_sink::Capture::start();
+            let sent = type_text_while(7, "a\r\nb", delay_ms, || true).unwrap();
+            assert_eq!(sent, 4);
+            let pressed: Vec<u16> = capture
+                .events()
+                .iter()
+                .filter(|event| event.key_down)
+                .map(|event| event.key_code)
+                .collect();
+            assert_eq!(pressed, [0, return_code, 0]);
         }
     }
 

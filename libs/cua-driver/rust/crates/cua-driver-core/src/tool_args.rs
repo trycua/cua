@@ -282,9 +282,10 @@ pub trait ArgsExt {
 
     // ── Arrays ────────────────────────────────────────────────────────────
     /// Extract an array of strings (for `modifiers`, `keys`, `urls`,
-    /// `attributes`, etc.). Returns an empty vec if the field is
-    /// absent or not an array. Non-string elements are skipped.
-    fn str_array(&self, name: &str) -> Vec<String>;
+    /// `attributes`, etc.). Empty if the field is absent or null. Anything
+    /// else is refused, never dropped: a chord without its modifiers or a
+    /// launch without its URL is a different action.
+    fn str_array(&self, name: &str) -> Result<Vec<String>, ToolResult>;
 }
 
 impl ArgsExt for Value {
@@ -361,15 +362,20 @@ impl ArgsExt for Value {
         self.opt_bool(name).unwrap_or(default)
     }
 
-    fn str_array(&self, name: &str) -> Vec<String> {
-        self.get(name)
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn str_array(&self, name: &str) -> Result<Vec<String>, ToolResult> {
+        let Some(value) = self.get(name).filter(|value| !value.is_null()) else {
+            return Ok(Vec::new());
+        };
+        let strings = value.as_array().and_then(|items| {
+            let strings = items.iter().map(|item| item.as_str().map(str::to_owned));
+            strings.collect()
+        });
+        strings.ok_or_else(|| {
+            ToolResult::error(format!(
+                "{name} must be an array of strings, even for a single value. Nothing was done."
+            ))
+            .with_structured(json!({"code": "invalid_arguments", "field": name}))
+        })
     }
 }
 
@@ -415,14 +421,23 @@ mod tests {
 
     #[test]
     fn str_array_handles_absent_and_non_string_entries() {
-        let args = json!({});
-        assert_eq!(args.str_array("modifiers"), Vec::<String>::new());
+        for args in [json!({}), json!({ "modifiers": null })] {
+            assert_eq!(args.str_array("modifiers").unwrap(), Vec::<String>::new());
+        }
 
-        let args = json!({ "modifiers": ["ctrl", "shift", 42, "alt"] });
+        let args = json!({ "modifiers": ["ctrl", "shift", "alt"] });
         assert_eq!(
-            args.str_array("modifiers"),
+            args.str_array("modifiers").unwrap(),
             vec!["ctrl".to_owned(), "shift".to_owned(), "alt".to_owned()]
         );
+
+        for malformed in [json!("ctrl"), json!(["ctrl", "shift", 42, "alt"])] {
+            let args = json!({ "modifiers": malformed });
+            let refusal = args.str_array("modifiers").unwrap_err();
+            let refusal = refusal.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_arguments", "{args}");
+            assert_eq!(refusal["field"], "modifiers");
+        }
     }
 }
 

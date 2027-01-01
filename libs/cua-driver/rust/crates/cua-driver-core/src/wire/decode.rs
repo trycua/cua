@@ -175,8 +175,8 @@ impl Launch {
             name: args.opt_str("name"),
             bundle_id: args.opt_str("bundle_id"),
             aumid: args.opt_str("aumid"),
-            urls: args.str_array("urls"),
-            additional_arguments: args.str_array("additional_arguments"),
+            urls: args.str_array("urls")?,
+            additional_arguments: args.str_array("additional_arguments")?,
             start_minimized: args.bool_or("start_minimized", false),
             creates_new_instance: args.bool_or("creates_new_application_instance", false),
             webkit_inspector_port: parse_port(args, "webkit_inspector_port")?,
@@ -564,6 +564,21 @@ fn parse_port(args: &Value, name: &str) -> Result<Option<u16>, ToolResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_refuses_lists_it_cannot_read() {
+        for field in ["urls", "additional_arguments"] {
+            for value in [json!("https://a.example"), json!(["--new-window", 1])] {
+                let Err(refusal) = Launch::parse(&json!({"name": "Safari", field: value})) else {
+                    panic!("{field}: {value} was dropped");
+                };
+                let refusal = refusal.structured_content.unwrap();
+                assert_eq!(refusal["code"], "invalid_arguments");
+            }
+            let launch = Launch::parse(&json!({"name": "Safari", field: null}));
+            assert!(launch.is_ok(), "{field}");
+        }
+    }
 
     #[test]
     fn launch_accepts_valid_webkit_inspector_ports() {

@@ -341,12 +341,12 @@ fn normalize_key_args(tool_name: &str, args: &mut Value) {
             let parts: Vec<String> = key.split('+').map(|part| part.trim().to_owned()).collect();
             if parts.iter().all(|part| !part.is_empty()) {
                 let (modifiers, last) = parts.split_at(parts.len() - 1);
-                let existing = arguments
-                    .get("modifiers")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut merged: Vec<Value> = existing;
+                let mut merged = match arguments.get("modifiers") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(existing)) => existing.clone(),
+                    // Left in place for the decoder to refuse.
+                    Some(_) => return,
+                };
                 for modifier in modifiers {
                     let modifier = Value::String(modifier.to_lowercase());
                     if !merged.contains(&modifier) {

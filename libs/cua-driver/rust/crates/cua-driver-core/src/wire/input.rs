@@ -180,7 +180,7 @@ impl<B: Os> Input<B, Key> {
                 let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
                 (input.key, input.modifiers.unwrap_or_default())
             } else {
-                (args.require_str("key")?, args.str_array("modifiers"))
+                (args.require_str("key")?, args.str_array("modifiers")?)
             };
             // With a point, the key follows a click there, which could land on
             // any button of a prompt.
@@ -348,22 +348,11 @@ impl<B: Os> Input<B, Drag> {
         let path_points = parse_drag_path(args)?;
         let (pid, waypoints, button, modifiers) = if desktop {
             if let Some(waypoints) = path_points {
-                if let Some(mods) = args.get("modifier").filter(|value| !value.is_null()) {
-                    let valid = mods
-                        .as_array()
-                        .is_some_and(|list| list.iter().all(Value::is_string));
-                    if !valid {
-                        return Err(invalid_pointer_arguments(
-                            "drag",
-                            "modifier must be an array of strings",
-                        ));
-                    }
-                }
                 (
                     0,
                     waypoints,
                     mouse_button("drag", args)?,
-                    args.str_array("modifier"),
+                    args.str_array("modifier")?,
                 )
             } else {
                 let drag = parse_typed_projection::<DragInput>("drag", args)?;
@@ -403,7 +392,7 @@ impl<B: Os> Input<B, Drag> {
                 pid,
                 waypoints,
                 mouse_button("drag", args)?,
-                args.str_array("modifier"),
+                args.str_array("modifier")?,
             )
         };
         let from = waypoints[0];
@@ -686,7 +675,7 @@ impl<B: Os> Input<B, Click> {
             hold,
             button,
             count: click_train(count),
-            modifiers: args.str_array("modifier"),
+            modifiers: args.str_array("modifier")?,
             action,
             debug_image_out: args.opt_str("debug_image_out"),
             recorded: None,

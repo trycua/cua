@@ -1338,6 +1338,20 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> 
     // (now-canonical) single-wrap shape.
     for entry in archive.entries()? {
         let mut entry = entry?;
+        // Regular files and directories are the only entry kinds the pack
+        // ships. `tar::Entry::unpack` creates a symlink for a symlink entry
+        // and a hardlink for a hardlink entry, either of which would let a
+        // hostile tarball aim a later regular-file entry at a path outside
+        // `dest`. Skip every other entry kind for defense in depth.
+        if !matches!(
+            entry.header().entry_type(),
+            tar::EntryType::Regular
+                | tar::EntryType::Directory
+                | tar::EntryType::Continuous
+                | tar::EntryType::GNUSparse
+        ) {
+            continue;
+        }
         let path = entry.path()?.into_owned();
         let mut components = path.components();
         if components.next().is_none() {
@@ -1352,8 +1366,23 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> 
                 components.next();
             }
         }
-        let stripped: PathBuf = components.collect();
-        if stripped.as_os_str().is_empty() {
+        // Every remaining component must be a plain file-name segment.
+        // `ParentDir` (`..`) would compose `dest/../evil` on disk and let the
+        // tarball write outside `dest`; absolute roots and Windows prefixes
+        // are rejected for the same reason.
+        let mut stripped = PathBuf::new();
+        let mut rejected = false;
+        for component in components {
+            match component {
+                std::path::Component::Normal(name) => stripped.push(name),
+                std::path::Component::CurDir => {}
+                _ => {
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        if rejected || stripped.as_os_str().is_empty() {
             continue;
         }
         // Per-host filter: skip the other platforms' .md files unless
@@ -2151,6 +2180,104 @@ mod tests {
                 dest.path().join(f).exists(),
                 "--all-platforms should keep {f}"
             );
+        }
+    }
+
+    /// `skills install` / `skills update` fetches a gzipped tarball from the
+    /// matching GitHub release and pipes every entry straight through
+    /// `tar::Entry::unpack`, which does not validate its output path: an entry
+    /// whose logical path contained `..` components (`outer/../../escape.md`)
+    /// or whose header advertised a symlink could write outside the staged
+    /// skill directory. A compromised release asset — or a MITM that the
+    /// user's TLS stack failed to reject — would then land arbitrary files on
+    /// the operator's machine. Regression cover: feed a tarball with a
+    /// traversal entry and a symlink entry aimed at the operator's home into
+    /// `extract_tar_gz`, then assert that no sibling of the destination ever
+    /// receives a byte. `tar::Builder::append_*` rejects `..` in names, so the
+    /// traversal case constructs the raw header to mirror what a hostile
+    /// server would ship.
+    #[test]
+    fn extract_tar_gz_refuses_to_write_outside_the_destination_directory() {
+        fn raw_tar_gz(entries: &[(&str, tar::EntryType, &str, &[u8])]) -> Vec<u8> {
+            let mut raw = Vec::new();
+            for (name, entry_type, linkname, body) in entries {
+                let mut header = tar::Header::new_ustar();
+                let name_bytes = name.as_bytes();
+                let link_bytes = linkname.as_bytes();
+                let header_name = &mut header.as_ustar_mut().unwrap().name;
+                assert!(name_bytes.len() <= header_name.len(), "name too long");
+                header_name[..name_bytes.len()].copy_from_slice(name_bytes);
+                let header_link = &mut header.as_ustar_mut().unwrap().linkname;
+                assert!(link_bytes.len() <= header_link.len(), "linkname too long");
+                header_link[..link_bytes.len()].copy_from_slice(link_bytes);
+                header.set_mode(0o644);
+                header.set_size(body.len() as u64);
+                header.set_entry_type(*entry_type);
+                header.set_cksum();
+                raw.extend_from_slice(header.as_bytes());
+                raw.extend_from_slice(body);
+                let padding = (512 - body.len() % 512) % 512;
+                raw.extend(std::iter::repeat_n(0u8, padding));
+            }
+            raw.extend(std::iter::repeat_n(0u8, 1024));
+            let mut gz_buf = Vec::new();
+            {
+                let mut gz =
+                    flate2::write::GzEncoder::new(&mut gz_buf, flate2::Compression::default());
+                std::io::Write::write_all(&mut gz, &raw).unwrap();
+                gz.finish().unwrap();
+            }
+            gz_buf
+        }
+
+        let root = tempdir().unwrap();
+        let dest = root.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let outside = root.path().join("escape.md");
+        let sibling_link = dest.join("sibling");
+        let sibling_target = root.path().join("sibling-target");
+        std::fs::create_dir(&sibling_target).unwrap();
+        let sibling_canary = sibling_target.join("README.md");
+
+        let traversal = raw_tar_gz(&[(
+            "cua-driver-rs-v0.2.20-skills/../escape.md",
+            tar::EntryType::Regular,
+            "",
+            b"traversal-body",
+        )]);
+        let symlink_then_file = raw_tar_gz(&[
+            (
+                "cua-driver-rs-v0.2.20-skills/sibling",
+                tar::EntryType::Symlink,
+                sibling_target.to_str().unwrap(),
+                b"",
+            ),
+            (
+                "cua-driver-rs-v0.2.20-skills/sibling/README.md",
+                tar::EntryType::Regular,
+                "",
+                b"pwned",
+            ),
+        ]);
+
+        for (label, bytes) in [
+            ("parent-dir traversal", traversal),
+            ("symlink followed by file", symlink_then_file),
+        ] {
+            let _ = extract_tar_gz(&bytes, &dest, /*all_platforms=*/ true);
+            assert!(
+                !outside.exists(),
+                "{label}: extract_tar_gz wrote outside dest to {}",
+                outside.display()
+            );
+            assert!(
+                !sibling_canary.exists(),
+                "{label}: extract_tar_gz wrote through the sibling link to {}",
+                sibling_canary.display()
+            );
+            let _ = std::fs::remove_file(dest.join("escape.md"));
+            let _ = std::fs::remove_file(&sibling_link);
+            let _ = std::fs::remove_dir_all(dest.join("sibling"));
         }
     }
 }

@@ -174,9 +174,10 @@ fn element(bounds: (i32, i32, u32, u32)) -> TokenElement {
 /// Press the element as the engine does: place it, take the foreground, send.
 fn click(window: u64, bounds: (i32, i32, u32, u32), count: u32, button: u8) -> Result<()> {
     let pid = std::process::id();
-    let (_, output, frame_point) = find(pid, window, &element(bounds))?;
+    let (_, (screen, frame_point, output)) = find(pid, window, &element(bounds), false)?;
     let output = output.unwrap();
-    assert_eq!(frame_point, Some(output.point));
+    assert_eq!(frame_point, screen);
+    assert_eq!(frame_point.map(super::super::rounded), Some(output.point));
     let target = Window { pid, id: window };
     let mode = session_policy().click_of(button);
     let options = ForegroundOptions::pointer();

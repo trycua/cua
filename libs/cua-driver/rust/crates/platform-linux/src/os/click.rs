@@ -40,8 +40,7 @@ use crate::{
     toolkit::synthetic_pointer_is_dropped,
     wayland::{
         agent_seat::{Action, DeliveryRoute},
-        click_focused, inject_click, is_inject_mode, is_wayland, seat_input,
-        window_local_to_output_with_frame, AimedPoint,
+        click_focused, inject_click, is_inject_mode, is_wayland, seat_input, AimedPoint,
     },
 };
 use anyhow::Result;
@@ -122,11 +121,8 @@ pub(crate) struct Aim {
     xid: u64,
     press: Press,
     seat: Option<DeliveryRoute>,
-    /// Where the press goes, in compositor-layout or X11 screen coordinates.
-    /// Used for the drawn cursor and AT-SPI hit-testing. `None` when nobody can say.
+    /// Where the press goes, on the screen. `None` when nobody can say.
     screen: Option<(f64, f64)>,
-    /// Where the press lands in the reported desktop frame (`get_desktop_state`
-    /// coordinates). Omitted when the frame could not be read.
     reported_screen: Option<(f64, f64)>,
     target: Target,
     /// Native Wayland: the point its own pointer presses.
@@ -168,11 +164,10 @@ impl Aim {
     /// The pixel a pixel click was aimed at, beside its answer.
     fn located(&self, sent: Result<DeliveryOutcome, Refusal>) -> Result<DeliveryOutcome, Refusal> {
         match self.target {
-            Target::Pixel { local: (x, y), .. } => at_pixel(
-                sent,
-                (x as i32, y as i32),
-                self.reported_screen.map(rounded),
-            ),
+            Target::Pixel { local: (x, y), .. } => {
+                let screen = self.reported_screen.map(rounded);
+                at_pixel(sent, (x as i32, y as i32), screen)
+            }
             Target::Element { .. } => sent,
         }
     }
@@ -323,12 +318,7 @@ impl Native {
             (point.0 * scale, point.1 * scale)
         };
         let (screen, reported_screen, output) = if is_wayland() {
-            let (x, y) = rounded(local);
-            let (output, frame_point) =
-                worked(spawn_blocking(move || window_local_to_output_with_frame(xid, x, y)).await)?;
-            let screen = (f64::from(output.point.0), f64::from(output.point.1));
-            let reported = frame_point.map(|(x, y)| (f64::from(x), f64::from(y)));
-            (Some(screen), reported, Some(output))
+            worked(spawn_blocking(move || wayland::aim(xid, local)).await)?
         } else {
             let screen = screen_point(xid, local).await;
             (screen, screen, None)
@@ -409,23 +399,12 @@ impl Native {
         if !is_wayland() {
             return Ok(Attempt::Fallback);
         }
-        let token = (**token).clone();
-        let local = if aim.seat.is_some() {
-            let (local, screen, reported) =
-                worked(spawn_blocking(move || wayland::place_seat(pid, xid, &token)).await)?;
-            act.aim.screen = Some(screen);
-            act.aim.reported_screen = reported;
-            local
-        } else {
+        let seat = aim.seat.is_some();
+        if !seat {
             reach::admit_wayland_focus(delivery, true)?;
-            let (local, output, frame_point) = wayland::place(pid, xid, token, delivery).await?;
-            act.aim.output = output;
-            if let Some(output) = output {
-                act.aim.screen = Some((f64::from(output.point.0), f64::from(output.point.1)));
-                act.aim.reported_screen = frame_point.map(|(x, y)| (f64::from(x), f64::from(y)));
-            }
-            local
-        };
+        }
+        let (local, placed) = wayland::place(pid, xid, (**token).clone(), delivery, seat).await?;
+        (act.aim.screen, act.aim.reported_screen, act.aim.output) = placed;
         act.aim.target = Target::Pixel {
             local,
             accessible_only: false,
@@ -585,97 +564,98 @@ impl Native {
 }
 
 #[cfg(test)]
-#[test]
-fn an_accessibility_action_only_replaces_a_plain_left_click() {
-    let plain = |button, count, held: &[&str]| {
-        let modifiers = held.iter().map(|key| key.to_string()).collect();
-        let press = Press {
-            button,
-            count,
-            modifiers,
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_accessibility_action_only_replaces_a_plain_left_click() {
+        let plain = |button, count, held: &[&str]| {
+            let modifiers = held.iter().map(|key| key.to_string()).collect();
+            let press = Press {
+                button,
+                count,
+                modifiers,
+            };
+            press.plain_left()
         };
-        press.plain_left()
-    };
-    assert!(plain(1, 1, &[]));
-    for (button, count) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, 3), (2, 2), (3, 3)] {
-        assert!(!plain(button, count, &[]));
+        assert!(plain(1, 1, &[]));
+        for (button, count) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, 3), (2, 2), (3, 3)] {
+            assert!(!plain(button, count, &[]));
+        }
+        assert!(!plain(1, 1, &["ctrl"]));
     }
-    assert!(!plain(1, 1, &["ctrl"]));
-}
 
-#[cfg(test)]
-fn offset_pixel_aim() -> Aim {
-    Aim {
-        xid: 7,
-        press: Press {
-            button: 1,
-            count: 1,
-            modifiers: Vec::new(),
-        },
-        seat: None,
-        screen: Some((2030.0, -650.0)),
-        reported_screen: Some((110.0, 80.0)),
-        target: Target::Pixel {
-            local: (10.0, 20.0),
-            accessible_only: false,
-        },
-        output: None,
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn aim_located_reports_desktop_frame_screen_point() {
-    let aim = offset_pixel_aim();
-    let ok = aim
-        .located(Ok(in_front(ActionTransport::LinuxLibei)))
-        .unwrap();
-    assert_eq!(ok.screen, Some((110.0, 80.0)));
-
-    let err = aim
-        .located(Err(Refusal::background("blocked")))
-        .unwrap_err();
-    let fault = err.fault().unwrap();
-    let at = fault.at.expect("pixel point attached to refusal");
-    assert_eq!(at.window, (10, 20));
-    assert_eq!(at.screen, Some((110, 80)));
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn bg_pointer_attaches_the_desktop_frame_point_to_a_seat_refusal() {
-    use cua_driver_core::element_token::ResolvedElement;
-
-    let native = Native {
-        state: State::new(),
-    };
-    for reported in [Some((110.0, 80.0)), None] {
-        let mut aim = offset_pixel_aim();
-        aim.seat = Some(DeliveryRoute::Background);
-        aim.reported_screen = reported;
-        let input = Input {
-            call: Default::default(),
-            action: Click {
-                hold: None,
-                button: "left".into(),
+    fn offset_pixel_aim() -> Aim {
+        Aim {
+            xid: 7,
+            press: Press {
+                button: 1,
                 count: 1,
                 modifiers: Vec::new(),
-                action: "click".into(),
-                debug_image_out: None,
-                recorded: None,
             },
-            desktop: false,
-            pid: std::process::id(),
-            window_id: Some(aim.xid),
-            element: ResolvedElement::None,
-            point: Some((10.0, 20.0)),
-        };
-        // An anonymous call reaches the seat's lifecycle check but sends no input.
-        let refused = native.bg_pointer(Act { input, aim }).await.unwrap_err();
-        let fault = refused.fault().unwrap();
-        assert_eq!(fault.detail, "authenticated lifecycle required");
-        let at = fault.at.expect("seat refusal must identify the pixel");
+            seat: None,
+            screen: Some((2030.0, -650.0)),
+            reported_screen: Some((110.0, 80.0)),
+            target: Target::Pixel {
+                local: (10.0, 20.0),
+                accessible_only: false,
+            },
+            output: None,
+        }
+    }
+
+    #[test]
+    fn aim_located_reports_desktop_frame_screen_point() {
+        let aim = offset_pixel_aim();
+        let ok = aim
+            .located(Ok(in_front(ActionTransport::LinuxLibei)))
+            .unwrap();
+        assert_eq!(ok.screen, Some((110.0, 80.0)));
+
+        let err = aim
+            .located(Err(Refusal::background("blocked")))
+            .unwrap_err();
+        let fault = err.fault().unwrap();
+        let at = fault.at.expect("pixel point attached to refusal");
         assert_eq!(at.window, (10, 20));
-        assert_eq!(at.screen, reported.map(rounded));
+        assert_eq!(at.screen, Some((110, 80)));
+    }
+
+    #[tokio::test]
+    async fn bg_pointer_attaches_the_desktop_frame_point_to_a_seat_refusal() {
+        use cua_driver_core::element_token::ResolvedElement;
+
+        let native = Native {
+            state: State::new(),
+        };
+        for reported in [Some((110.0, 80.0)), None] {
+            let mut aim = offset_pixel_aim();
+            aim.seat = Some(DeliveryRoute::Background);
+            aim.reported_screen = reported;
+            let input = Input {
+                call: Default::default(),
+                action: Click {
+                    hold: None,
+                    button: "left".into(),
+                    count: 1,
+                    modifiers: Vec::new(),
+                    action: "click".into(),
+                    debug_image_out: None,
+                    recorded: None,
+                },
+                desktop: false,
+                pid: std::process::id(),
+                window_id: Some(aim.xid),
+                element: ResolvedElement::None,
+                point: Some((10.0, 20.0)),
+            };
+            // An anonymous call reaches the seat's lifecycle check but sends no input.
+            let refused = native.bg_pointer(Act { input, aim }).await.unwrap_err();
+            let fault = refused.fault().unwrap();
+            assert_eq!(fault.detail, "authenticated lifecycle required");
+            let at = fault.at.expect("seat refusal must identify the pixel");
+            assert_eq!(at.window, (10, 20));
+            assert_eq!(at.screen, reported.map(rounded));
+        }
     }
 }

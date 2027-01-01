@@ -91,25 +91,21 @@ pub fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// A daemon serving a probe adapter on its own socket, never the default one.
-#[cfg(unix)]
 pub struct TestDaemon {
     directory: tempfile::TempDir,
     server: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
-#[cfg(unix)]
 impl TestDaemon {
     pub async fn start(sdk: Arc<cua_driver_live::SdkAdapter>) -> Self {
         let directory = cua_driver_testkit::socket_tempdir().unwrap();
         let socket = directory.path().join("d.sock");
         let path = socket.to_str().unwrap().to_owned();
         let server = tokio::spawn(async move { crate::serve::run_serve(sdk, &path, None).await });
-        for _ in 0..100 {
-            if socket.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        use cua_driver_core::ipc::{ConnectPolicy, LocalIpcStream};
+        LocalIpcStream::connect(socket.to_str().unwrap(), ConnectPolicy::STARTUP)
+            .await
+            .expect("probe daemon socket or named pipe");
         Self { directory, server }
     }
 

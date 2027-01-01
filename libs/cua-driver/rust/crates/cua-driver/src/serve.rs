@@ -382,7 +382,7 @@ fn termination_signal() -> std::io::Result<impl Future<Output = ()>> {
 }
 
 /// Run the daemon server on `socket_path` after claiming it.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) async fn run_serve(
     sdk: Arc<SdkAdapter>,
     socket_path: &str,

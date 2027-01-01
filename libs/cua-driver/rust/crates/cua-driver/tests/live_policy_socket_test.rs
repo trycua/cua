@@ -114,6 +114,11 @@ async fn disk_floor_reaches_open_sdk_clients_before_the_next_call() {
     assert_eq!(admission(&b, pid).await, "authorization_required");
     assert_eq!(ui.0.load(SeqCst), 3);
     assert_eq!(status, b.daemon_status().await.unwrap());
+    // An untrusted socket callback may never answer a machine prompt.
+    std::fs::write(&user, r#"{"default_decision":"ask"}"#).unwrap();
+    assert_eq!(admission(&a, pid).await, "authorization_required");
+    assert_eq!(ui.0.load(SeqCst), 3);
+    std::fs::write(&user, document(pid + 1)).unwrap();
     // The user file is live, while the managed floor is immutable.
     std::fs::write(&managed, "default_decision: allow").unwrap();
     let error = a

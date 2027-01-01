@@ -5,6 +5,7 @@
 //! replaced by the test host's counter. No desktop events or TCC requests.
 use super::*;
 use crate::test_support::TestDaemon;
+use cua_driver_core::ipc::{ConnectPolicy, LocalIpcStream};
 use cua_driver_sdk::{
     CuaDriver, DaemonState, Delivery, DriverError, PermissionUI, Policy as ClientPolicy,
     PolicyDecision, PolicyRule, ToolResult,
@@ -12,7 +13,6 @@ use cua_driver_sdk::{
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::Notify,
     time::timeout,
 };
@@ -182,7 +182,7 @@ async fn sdk_status_policy_prompts_and_scopes_share_a_single_daemon() {
     daemon.stop().await;
 }
 
-async fn exchange(socket: &mut BufReader<UnixStream>, request: Value) -> Value {
+async fn exchange(socket: &mut BufReader<LocalIpcStream>, request: Value) -> Value {
     let mut bytes = request.to_string().into_bytes();
     bytes.push(b'\n');
     socket.write_all(&bytes).await.unwrap();
@@ -199,8 +199,10 @@ async fn only_the_original_connection_can_answer_and_a_bad_replacement_denies_ev
     let _guard = crate::test_runtime_lock().lock().await;
     let (_host, sdk, calls) = crate::probe_sdk().await;
     let daemon = TestDaemon::start(sdk.clone()).await;
-    let mut client = BufReader::new(UnixStream::connect(daemon.socket()).await.unwrap());
-    let mut other = BufReader::new(UnixStream::connect(daemon.socket()).await.unwrap());
+    let path = daemon.socket();
+    let connect = || LocalIpcStream::connect(path.to_str().unwrap(), ConnectPolicy::REQUEST);
+    let mut client = BufReader::new(connect().await.unwrap());
+    let mut other = BufReader::new(connect().await.unwrap());
     let ask = json!({"method":"set_policy","args":{"policy":{
         "rules":[{"tool":"list_windows","decision":"ask"}]
     },"permission_ui":true}});
@@ -240,4 +242,37 @@ async fn only_the_original_connection_can_answer_and_a_bad_replacement_denies_ev
     .unwrap();
     assert_eq!(calls.load(SeqCst), 1);
     daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_an_active_legacy_client_retires_its_old_owner_and_never_replays_on_disconnect() {
+    let _guard = crate::test_runtime_lock().lock().await;
+    let (_host, sdk, calls) = crate::probe_sdk().await;
+    let daemon = TestDaemon::start(sdk.clone()).await;
+    let path = daemon.socket().to_string_lossy().into_owned();
+    let client = CuaDriver::connect(Some(path.clone())).unwrap();
+    assert!(!call(&client, 7, "foreground").await.unwrap().is_error);
+    let old = sdk.operator_sessions_json()["sessions"].clone();
+    assert_eq!(old.as_array().unwrap().len(), 1, "{old}");
+
+    client
+        .set_policy(pinned(8, Delivery::Foreground, PolicyDecision::Allow))
+        .await
+        .unwrap();
+    refused(
+        call(&client, 7, "foreground").await.unwrap(),
+        "permission_denied",
+    );
+    assert!(!call(&client, 8, "foreground").await.unwrap().is_error);
+    let new = sdk.operator_sessions_json()["sessions"].clone();
+    assert_eq!(new.as_array().unwrap().len(), 1, "{new}");
+    assert_ne!(new, old);
+    assert_eq!(calls.load(SeqCst), 2);
+    daemon.stop().await;
+    for _ in 0..2 {
+        assert!(matches!(call(&client, 7, "foreground").await,
+            Err(DriverError::Transport { socket_path, .. }) if socket_path == path));
+    }
+    assert_eq!(calls.load(SeqCst), 2);
+    client.shutdown().await.unwrap();
 }

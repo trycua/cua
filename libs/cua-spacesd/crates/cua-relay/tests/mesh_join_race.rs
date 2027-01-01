@@ -761,7 +761,7 @@ async fn pair(client: &mut Node, node: &mut Node, id: &str) {
     let request = ClientMsg::Pair {
         machine_id: id.into(),
         ts: 0,
-        proof: String::new(),
+        proof: "0".repeat(64),
     };
     client.socket.send(send(request)).await.unwrap();
     let request_id = loop {
@@ -1124,7 +1124,7 @@ async fn another_machines_answer_does_not_use_up_a_pairing_request() {
     let request = ClientMsg::Pair {
         machine_id: ID.into(),
         ts: 0,
-        proof: String::new(),
+        proof: "0".repeat(64),
     };
     client.socket.send(send(request)).await.unwrap();
     let request_id = loop {

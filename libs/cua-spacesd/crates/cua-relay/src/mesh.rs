@@ -108,6 +108,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::devices::AuditEvent;
 use crate::directory::MACHINE_TOKEN_PREFIX;
+use crate::egress::{self, Class};
 use crate::meter::MeterStream;
 use crate::oidc::Identity;
 use crate::server::{account_token, bearer, Machine, Registrant, Relay};
@@ -195,6 +196,26 @@ enum LimitedLog {
 /// ([`FORGET_AFTER_SECS`], 30 days), so minutes of it lost to a crash do
 /// not matter; a clean shutdown writes it anyway.
 pub const LAST_SEEN_SAVE_EVERY: Duration = Duration::from_secs(300);
+
+/// Least time between two [`ServerMsg::RelayUnavailable`] notices to a node.
+const UNAVAILABLE_NOTICE_EVERY: Duration = Duration::from_secs(30);
+/// Discovery packets one node may send each peer through the relay past its
+/// traffic budget: the engine sends one call-me-maybe every 5 seconds, and a
+/// few more when its endpoints change.
+const DISCOVERY_PER_SEC: f64 = 1.0;
+const DISCOVERY_BURST: f64 = 16.0;
+/// Pairing requests one connection may have passed on.
+const PAIRING_PER_SEC: f64 = 1.0;
+const PAIRING_BURST: f64 = 32.0;
+/// A pairing proof is a hex HMAC-SHA256.
+const PAIR_PROOF_LEN: usize = 64;
+/// Characters of a machine's reason for a pairing answer that are passed on.
+const PAIR_REASON_MAX: usize = 200;
+/// Longest machine id a pairing may name.
+const PAIR_ID_MAX: usize = 128;
+/// The longest pairing answer: both texts (a character takes at most 6 bytes
+/// in JSON) and the message around them.
+const PAIR_ANSWER_MAX: usize = 6 * (PAIR_REASON_MAX + PAIR_ID_MAX) + 128;
 
 /// Per-connection WebSocket read buffer: room for a few relayed packets
 /// (a larger message grows it for that read).
@@ -2154,10 +2175,12 @@ impl Drop for MachineUsage {
     }
 }
 
+fn text(msg: &ServerMsg) -> Message {
+    Message::Text(serde_json::to_string(msg).expect("json").into())
+}
+
 fn send(tx: &mpsc::Sender<Message>, msg: &ServerMsg) {
-    let _ = tx.try_send(Message::Text(
-        serde_json::to_string(msg).expect("json").into(),
-    ));
+    let _ = tx.try_send(text(msg));
 }
 
 fn refuse(status: StatusCode, message: &str) -> Response {
@@ -2909,7 +2932,12 @@ async fn session(
         warned: false,
     });
     let source = PairSource::new(&owner, ip, node_key);
-    let mut marks: HashMap<PublicKey, Instant> = HashMap::new();
+    let mut sender = Sender::new(node_key, disco_key, tx.clone());
+    let mut pairing = Bucket::full(PAIRING_BURST, relay.budget.clock().now());
+    // A node that joins while nothing is forwarded hears it at once.
+    if let Err(refusal) = relay.budget.check() {
+        sender.notice(&refusal, relay.budget.clock().now());
+    }
     let mut attribute = tokio::time::interval(ATTRIBUTE_EVERY);
     attribute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
@@ -2931,7 +2959,7 @@ async fn session(
         };
         heard = tokio::time::Instant::now();
         match msg {
-            Message::Binary(b) => relay_packet(&relay, &node_key, &allowed, &mut marks, &b),
+            Message::Binary(b) => relay_packet(&relay, &mut sender, &allowed, &b),
             Message::Text(t) => {
                 let Ok(msg) = serde_json::from_str::<ClientMsg>(t.as_str()) else {
                     continue;
@@ -2953,7 +2981,7 @@ async fn session(
                     }
                     continue;
                 }
-                control(&relay, &node_key, &owner, &source, &tx, msg);
+                control(&relay, &node_key, &owner, &source, &mut pairing, &tx, msg);
             }
             Message::Close(_) => break,
             _ => {}
@@ -2980,11 +3008,109 @@ async fn session(
     tracing::info!(node = %node_key.short(), "mesh node disconnected");
 }
 
+/// A token bucket on a caller-supplied clock.
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn full(burst: f64, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            at: now,
+        }
+    }
+
+    fn take(&mut self, per_sec: f64, burst: f64, now: Instant) -> bool {
+        let gained = now.saturating_duration_since(self.at).as_secs_f64() * per_sec;
+        self.tokens = (self.tokens + gained).min(burst);
+        self.at = now;
+        let ok = self.tokens >= 1.0;
+        if ok {
+            self.tokens -= 1.0;
+        }
+        ok
+    }
+}
+
+/// What a session remembers about the packets its node sends.
+struct Sender {
+    key: PublicKey,
+    /// The disco key the node registered: its discovery packets name it.
+    disco_key: PublicKey,
+    tx: mpsc::Sender<Message>,
+    /// When traffic to each peer was last noted for relay hours.
+    marks: HashMap<PublicKey, Instant>,
+    /// Discovery allowance per peer.
+    discovery: HashMap<PublicKey, Bucket>,
+    /// When the node was last told that the relay forwards nothing.
+    noticed: Option<Instant>,
+}
+
+impl Sender {
+    fn new(key: PublicKey, disco_key: PublicKey, tx: mpsc::Sender<Message>) -> Self {
+        Self {
+            key,
+            disco_key,
+            tx,
+            marks: HashMap::new(),
+            discovery: HashMap::new(),
+            noticed: None,
+        }
+    }
+
+    /// Whether `packet` is path discovery. The relay cannot read it (it is
+    /// sealed between the peers), so it goes by its exact shape, the sender's
+    /// own disco key and a rate no real node passes; anything else is traffic.
+    fn class_of(&mut self, dst: &PublicKey, packet: &[u8], now: Instant) -> Class {
+        if !cua_mesh::disco::is_well_formed(packet)
+            || cua_mesh::disco::sender(packet) != Some(self.disco_key)
+        {
+            return Class::Data;
+        }
+        if self.discovery.len() > 4096 {
+            self.discovery.clear();
+        }
+        let bucket = self
+            .discovery
+            .entry(*dst)
+            .or_insert_with(|| Bucket::full(DISCOVERY_BURST, now));
+        if bucket.take(DISCOVERY_PER_SEC, DISCOVERY_BURST, now) {
+            Class::Discovery
+        } else {
+            Class::Data
+        }
+    }
+
+    /// Tells the node why its packets go nowhere, now and then. A notice its
+    /// queue had no room for is sent with the next refusal.
+    fn notice(&mut self, refusal: &egress::Refusal, now: Instant) {
+        let due = self
+            .noticed
+            .is_none_or(|at| now.saturating_duration_since(at) >= UNAVAILABLE_NOTICE_EVERY);
+        if due && self.tx.try_send(text(&unavailable(refusal))).is_ok() {
+            self.noticed = Some(now);
+        }
+    }
+}
+
+/// What nodes are told about `refusal`: no totals, which are the operator's.
+fn unavailable(refusal: &egress::Refusal) -> ServerMsg {
+    ServerMsg::RelayUnavailable {
+        code: refusal.code().into(),
+        message: refusal.message(),
+        resets_at: match refusal {
+            egress::Refusal::LimitReached { resets_at, .. } => Some(*resets_at),
+            egress::Refusal::Unsaved | egress::Refusal::Claiming => None,
+        },
+    }
+}
+
 fn relay_packet(
     relay: &Relay,
-    src: &PublicKey,
+    sender: &mut Sender,
     allowed: &RwLock<HashSet<PublicKey>>,
-    marks: &mut HashMap<PublicKey, Instant>,
     b: &[u8],
 ) {
     let mesh = &relay.mesh;
@@ -2998,53 +3124,74 @@ fn relay_packet(
         mesh.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let is_disco = cua_mesh::disco::is_disco(packet);
+    let now = relay.budget.clock().now();
+    let class = sender.class_of(&dst, packet, now);
+    let refuse = |sender: &mut Sender, refusal: egress::Refusal| {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        // Room is on its way: a lost packet is sent again.
+        if refusal != egress::Refusal::Claiming {
+            sender.notice(&refusal, now);
+        }
+    };
+    // Before the connection table, which everything else needs too.
+    if class == Class::Data {
+        if let Err(refusal) = relay.budget.check() {
+            return refuse(sender, refusal);
+        }
+    }
     let target = mesh
         .conns
         .lock()
         .expect("conns")
         .get(&dst)
         .map(|c| (c.tx.clone(), c.queued.clone()));
-    match target {
-        Some((t, queued)) => {
-            let frame = proto::frame(proto::FRAME_RECV, src, packet);
-            let bytes = frame.len();
-            let fits = queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                    held.checked_add(bytes).filter(|n| *n <= QUEUE_BYTES)
-                })
-                .is_ok();
-            let sent = fits && t.try_send(Message::Binary(frame.into())).is_ok();
-            if fits && !sent {
-                queued.fetch_sub(bytes, Ordering::AcqRel);
+    let Some((t, queued)) = target else {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    // Room at the destination first: a packet it cannot take costs nothing.
+    let bytes = 33 + packet.len();
+    let Ok(slot) = t.try_reserve() else {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let fits = queued
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            held.checked_add(bytes).filter(|n| *n <= QUEUE_BYTES)
+        })
+        .is_ok();
+    if !fits {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Err(refusal) = relay.budget.reserve(class, bytes) {
+        queued.fetch_sub(bytes, Ordering::AcqRel);
+        return refuse(sender, refusal);
+    }
+    slot.send(Message::Binary(
+        proto::frame(proto::FRAME_RECV, &sender.key, packet).into(),
+    ));
+    mesh.relayed_bytes
+        .fetch_add(packet.len() as u64, Ordering::Relaxed);
+    // WireGuard traffic of the pair crossed the relay (disco pings only look
+    // for a direct path): noted at most once a second per destination, for
+    // relay hours.
+    if !is_disco {
+        let now = Instant::now();
+        let due = sender
+            .marks
+            .get(&dst)
+            .is_none_or(|t| now.saturating_duration_since(*t) >= PAIR_MARK_EVERY);
+        if due {
+            if sender.marks.len() > 4096 {
+                sender.marks.clear();
             }
-            if sent {
-                mesh.relayed_bytes
-                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
-                // WireGuard traffic of the pair crossed the relay (disco
-                // pings only look for a direct path): noted at most once a
-                // second per destination, for relay hours.
-                if !cua_mesh::disco::is_disco(packet) {
-                    let now = Instant::now();
-                    let due = marks
-                        .get(&dst)
-                        .is_none_or(|t| now.saturating_duration_since(*t) >= PAIR_MARK_EVERY);
-                    if due {
-                        if marks.len() > 4096 {
-                            marks.clear();
-                        }
-                        marks.insert(dst, now);
-                        mesh.pair_seen
-                            .lock()
-                            .expect("pair seen")
-                            .insert(pair(*src, dst), now);
-                    }
-                }
-            } else {
-                mesh.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        None => {
-            mesh.dropped.fetch_add(1, Ordering::Relaxed);
+            sender.marks.insert(dst, now);
+            mesh.pair_seen
+                .lock()
+                .expect("pair seen")
+                .insert(pair(sender.key, dst), now);
         }
     }
 }
@@ -3054,6 +3201,7 @@ fn control(
     me: &PublicKey,
     owner: &Owner,
     source: &PairSource,
+    pairing: &mut Bucket,
     tx: &mpsc::Sender<Message>,
     msg: ClientMsg,
 ) {
@@ -3094,6 +3242,10 @@ fn control(
             if !matches!(owner, Owner::Static | Owner::Account { .. }) {
                 return;
             }
+            // Longer than any id: every answer repeats it.
+            if machine_id.len() > PAIR_ID_MAX {
+                return;
+            }
             let fail = |reason: &str| {
                 send(
                     tx,
@@ -3104,6 +3256,14 @@ fn control(
                     },
                 )
             };
+            let at = relay.budget.clock().now();
+            if !pairing.take(PAIRING_PER_SEC, PAIRING_BURST, at) {
+                return fail("too many pairing requests from this client; try again later");
+            }
+            // It is passed on as it is, so it is nothing but a proof.
+            if proof.len() != PAIR_PROOF_LEN || !proof.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return fail("the pairing proof is malformed");
+            }
             let machine = mesh
                 .nodes
                 .lock()
@@ -3149,16 +3309,30 @@ fn control(
                 .get(me)
                 .map(|n| n.name.clone())
                 .unwrap_or_default();
-            send(
-                &conn,
-                &ServerMsg::PairRequest {
-                    request_id: id,
-                    client_key: *me,
-                    ts,
-                    proof,
-                    name,
-                },
-            );
+            let request = text(&ServerMsg::PairRequest {
+                request_id: id.clone(),
+                client_key: *me,
+                ts,
+                proof,
+                name,
+            });
+            // Pairing leads to direct paths as discovery does, and is charged
+            // like it, the longest answer included.
+            let size = request.to_text().map_or(0, str::len) + PAIR_ANSWER_MAX;
+            // A request that is not passed on waits for no answer.
+            let forget = || mesh.take_pair(&id, &machine_id, &machine.node_key, now);
+            let reserved = match relay.budget.reserve(Class::Discovery, size) {
+                Ok(reserved) => reserved,
+                Err(refusal) => {
+                    forget();
+                    return fail(&refusal.message());
+                }
+            };
+            if conn.try_send(request).is_err() {
+                forget();
+                relay.budget.settle(reserved, 0);
+                fail("that machine is not answering; try again later");
+            }
         }
         ClientMsg::PairReply {
             request_id,
@@ -3175,6 +3349,7 @@ fn control(
             let Some(p) = mesh.take_pair(&request_id, id, me, Instant::now()) else {
                 return;
             };
+            let reason: String = reason.chars().take(PAIR_REASON_MAX).collect();
             if accept {
                 let added = mesh
                     .pairs
@@ -3287,11 +3462,25 @@ pub struct MeshStatus {
     /// Connects turned away because the node connected too often.
     #[serde(default)]
     pub reconnects_limited: u64,
+    /// The UTC month (`YYYY-MM`) the relay's traffic budget counts now. The
+    /// budget covers all relayed traffic, tunnels included.
+    #[serde(default)]
+    pub monthly_period: String,
+    /// Bytes the relay forwarded in it.
+    #[serde(default)]
+    pub monthly_relayed_bytes: u64,
+    /// The monthly cap (`0`: unlimited).
+    #[serde(default)]
+    pub monthly_cap_bytes: u64,
+    /// Whether relayed traffic is refused until the next month.
+    #[serde(default)]
+    pub monthly_cap_reached: bool,
 }
 
 /// The coordinator's counters.
 pub fn status(relay: &Relay) -> MeshStatus {
     let mesh = &relay.mesh;
+    let budget = relay.budget.snapshot();
     let nodes = mesh.nodes.lock().expect("nodes");
     MeshStatus {
         nodes: nodes.len(),
@@ -3308,6 +3497,10 @@ pub fn status(relay: &Relay) -> MeshStatus {
         usage_rejected: mesh.usage_rejected.load(Ordering::Relaxed),
         sessions_refused: mesh.sessions_refused.load(Ordering::Relaxed),
         reconnects_limited: mesh.reconnects_limited.load(Ordering::Relaxed),
+        monthly_period: budget.period,
+        monthly_relayed_bytes: budget.used_bytes,
+        monthly_cap_bytes: budget.cap_bytes,
+        monthly_cap_reached: budget.exhausted,
     }
 }
 
@@ -4565,6 +4758,7 @@ mod tests {
                 &key,
                 &owner,
                 &PairSource::Node(key),
+                &mut Bucket::full(PAIRING_BURST, Instant::now()),
                 &tx,
                 ClientMsg::Endpoints {
                     endpoints: vec![ep],
@@ -4586,6 +4780,7 @@ mod tests {
             &ghost,
             &Owner::Static,
             &PairSource::Node(ghost),
+            &mut Bucket::full(PAIRING_BURST, Instant::now()),
             &tx,
             ClientMsg::Endpoints {
                 endpoints: vec![ep],
@@ -4640,6 +4835,7 @@ mod tests {
                 &machine,
                 &owner,
                 &PairSource::Node(machine),
+                &mut Bucket::full(PAIRING_BURST, Instant::now()),
                 &tx,
                 ClientMsg::PairReply {
                     request_id,
@@ -5314,9 +5510,10 @@ mod tests {
             .insert(dst, test_conn(tx, 1, allowed.clone()));
         let packet = vec![0u8; proto::MAX_RELAY_PACKET];
         let frame = proto::frame(proto::FRAME_SEND, &dst, &packet);
-        let mut marks = HashMap::new();
+        let (src_tx, _src_rx) = mpsc::channel(QUEUE);
+        let mut sender = Sender::new(src, SecretKey::generate().public(), src_tx);
         for _ in 0..QUEUE {
-            relay_packet(&relay, &src, &allowed, &mut marks, &frame);
+            relay_packet(&relay, &mut sender, &allowed, &frame);
         }
         let mut queued = 0;
         while let Ok(Message::Binary(b)) = rx.try_recv() {
@@ -5324,5 +5521,178 @@ mod tests {
         }
         assert!(queued >= proto::MAX_RELAY_PACKET, "nothing was relayed");
         assert!(queued <= 4 << 20, "{queued} bytes queued");
+    }
+
+    /// A relay whose budget is used up, and a pair of connected nodes.
+    struct Capped {
+        _dir: tempfile::TempDir,
+        clock: crate::clock::Clock,
+        relay: Relay,
+        sender: Sender,
+        disco: SecretKey,
+        to_sender: mpsc::Receiver<Message>,
+        dst: PublicKey,
+        to_dst: mpsc::Receiver<Message>,
+        allowed: Arc<RwLock<HashSet<PublicKey>>>,
+    }
+
+    impl Capped {
+        fn new() -> Self {
+            const CAP: u64 = 64 << 20;
+            let dir = tempfile::tempdir().unwrap();
+            let clock = crate::clock::Clock::default();
+            let file = dir.path().join("egress.json");
+            std::fs::write(
+                &file,
+                format!(
+                    r#"{{"period":"{}","relayed_bytes":{}}}"#,
+                    crate::clock::period_of(clock.unix_secs()),
+                    CAP - CAP / 100
+                ),
+            )
+            .unwrap();
+            let relay = Relay::new(crate::server::RelayConfig {
+                monthly_cap_bytes: CAP,
+                egress_file: Some(file),
+                egress_clock: clock.clone(),
+                ..crate::server::RelayConfig::default()
+            });
+            let dst = SecretKey::generate().public();
+            let allowed = Arc::new(RwLock::new(HashSet::from([dst])));
+            let (dst_tx, to_dst) = mpsc::channel(QUEUE);
+            relay
+                .mesh
+                .conns
+                .lock()
+                .unwrap()
+                .insert(dst, test_conn(dst_tx, 1, allowed.clone()));
+            let (src_tx, to_sender) = mpsc::channel(1);
+            let disco = SecretKey::generate();
+            Self {
+                _dir: dir,
+                clock,
+                relay,
+                sender: Sender::new(SecretKey::generate().public(), disco.public(), src_tx),
+                disco,
+                to_sender,
+                dst,
+                to_dst,
+                allowed,
+            }
+        }
+
+        /// Sends `packet`; whether it reached the other node.
+        fn passes(&mut self, packet: &[u8]) -> bool {
+            let frame = proto::frame(proto::FRAME_SEND, &self.dst, packet);
+            relay_packet(&self.relay, &mut self.sender, &self.allowed, &frame);
+            self.to_dst.try_recv().is_ok()
+        }
+
+        fn call_me_maybe(&self, from: &SecretKey) -> Vec<u8> {
+            cua_mesh::disco::Sealer::new(from, &SecretKey::generate().public()).seal(
+                &cua_mesh::disco::Message::CallMeMaybe {
+                    endpoints: vec!["198.51.100.10:41641".parse().unwrap(); 32],
+                },
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn at_the_monthly_limit_only_real_discovery_passes() {
+        let mut c = Capped::new();
+        assert!(!c.passes(&[4; 100]));
+        let real = c.call_me_maybe(&c.disco);
+        assert!(c.passes(&real));
+        // Bulk data that starts like a discovery packet.
+        let mut bulk = real.clone();
+        bulk.resize(60_000, 7);
+        assert!(!c.passes(&bulk));
+        // Another node's disco key.
+        let other = c.call_me_maybe(&SecretKey::generate());
+        assert!(!c.passes(&other));
+        // The right shape, at a rate no node needs.
+        let passed = (0..200).filter(|_| c.passes(&real)).count();
+        assert!(passed < DISCOVERY_BURST as usize, "{passed} passed");
+        c.clock.advance(Duration::from_secs(5));
+        assert!(c.passes(&real));
+    }
+
+    #[tokio::test]
+    async fn a_node_is_told_why_now_and_then_and_never_the_totals() {
+        let mut c = Capped::new();
+        // Its queue is full: the notice is not lost, only later.
+        c.sender.tx.try_send(text(&ServerMsg::Pong)).unwrap();
+        assert!(!c.passes(&[4; 100]));
+        assert!(c.to_sender.try_recv().is_ok());
+        assert!(!c.passes(&[4; 100]));
+        let Ok(Message::Text(t)) = c.to_sender.try_recv() else {
+            panic!("no notice");
+        };
+        let sent: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+        let mut keys: Vec<_> = sent.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "resets_at", "type"]);
+        assert_eq!(sent["code"], egress::LIMIT_REACHED);
+        assert!(!c.passes(&[4; 100]));
+        assert!(c.to_sender.try_recv().is_err());
+        c.clock.advance(UNAVAILABLE_NOTICE_EVERY);
+        assert!(!c.passes(&[4; 100]));
+        assert!(c.to_sender.try_recv().is_ok());
+        // The next month relays again, once its first claim is saved.
+        c.clock.advance(Duration::from_secs(32 * 86_400));
+        assert_eq!(c.relay.budget.check(), Ok(()));
+        c.relay.flush_state().await;
+        assert!(c.passes(&[4; 100]));
+    }
+
+    /// A pairing request is passed on whole, so it may carry a proof and
+    /// nothing else, and not without end.
+    #[tokio::test]
+    async fn pairing_requests_carry_no_bulk_data() {
+        let c = Capped::new();
+        let me = SecretKey::generate().public();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut pairing = Bucket::full(PAIRING_BURST, Instant::now());
+        let mut answer = |proof: String| {
+            control(
+                &c.relay,
+                &me,
+                &Owner::Static,
+                &PairSource::Node(me),
+                &mut pairing,
+                &tx,
+                ClientMsg::Pair {
+                    machine_id: "machine-0001".into(),
+                    ts: 0,
+                    proof,
+                },
+            );
+            match rx.try_recv() {
+                Ok(Message::Text(t)) => t.to_string(),
+                other => panic!("no answer: {other:?}"),
+            }
+        };
+        for bad in ["x".repeat(60_000), "z".repeat(64), String::new()] {
+            let said = answer(bad);
+            assert!(said.contains("malformed") && said.len() < 200, "{said}");
+        }
+        // Malformed ones count too.
+        for _ in 3..PAIRING_BURST as usize {
+            assert!(answer("0".repeat(64)).contains("not on the mesh"));
+        }
+        assert!(answer("0".repeat(64)).contains("too many pairing requests"));
+    }
+
+    /// A packet its destination has no room for costs no budget.
+    #[tokio::test]
+    async fn a_dropped_packet_is_not_charged() {
+        let mut c = Capped::new();
+        c.clock.advance(Duration::from_secs(32 * 86_400));
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(text(&ServerMsg::Pong)).unwrap();
+        let conn = test_conn(tx, 2, c.allowed.clone());
+        c.relay.mesh.conns.lock().unwrap().insert(c.dst, conn);
+        assert!(!c.passes(&[4; 100]));
+        assert_eq!(c.relay.budget.snapshot().used_bytes, 0);
     }
 }

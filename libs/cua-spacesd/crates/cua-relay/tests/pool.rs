@@ -40,7 +40,7 @@ async fn start_with(
     state: Option<std::path::PathBuf>,
     storage_limits: StorageLimits,
 ) -> String {
-    let relay = Relay::new(RelayConfig {
+    serve(Relay::new(RelayConfig {
         oidc: Some(Arc::new(OidcValidator::with_jwks(
             OidcConfig::new(ISSUER),
             issuer.jwks(),
@@ -48,7 +48,11 @@ async fn start_with(
         state_file: state,
         storage_limits,
         ..RelayConfig::default()
-    });
+    }))
+    .await
+}
+
+async fn serve(relay: Relay) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -659,6 +663,111 @@ async fn the_mailbox_holds_a_limited_number_of_bytes() {
         t.abort();
     }
     waiting(0).await;
+}
+
+/// What one computer sends another through the pool spends the relay's
+/// monthly budget, and stops at it with the reason; the lease and the log's
+/// writes, which are passed on to nobody, go on.
+#[tokio::test]
+async fn the_pool_spends_the_monthly_budget_and_stops_at_it() {
+    const CAP: u64 = 24 << 20;
+    const MIB: usize = 1 << 20;
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::new(RelayConfig {
+        oidc: Some(Arc::new(OidcValidator::with_jwks(
+            OidcConfig::new(ISSUER),
+            issuer.jwks(),
+        ))),
+        state_file: Some(dir.path().join("relay.json")),
+        storage_limits: StorageLimits {
+            reserve_percent: 0,
+            reserve_min_bytes: 0,
+            ..StorageLimits::default()
+        },
+        monthly_cap_bytes: CAP,
+        ..RelayConfig::default()
+    });
+    let budget = relay.budget().clone();
+    let used = || budget.snapshot().used_bytes;
+    let base = serve(relay).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let client = device(&issuer, &base, "ada").await;
+    keys(&base, &holder, &[&holder, &client]).await;
+    let (_, v) = holder.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let large = || {
+        let mut v = sealed(1);
+        v["c"] = json!("A".repeat(MIB));
+        v
+    };
+
+    // A request counts when the holder takes it, its answer when the client
+    // gets it.
+    let before = used();
+    let ask = json!({"method": "submit", "params": {"sealed": large()}});
+    let (asked, ()) = tokio::join!(client.post(&base, "/v1/pool/rpc", ask), async {
+        let body = json!({"epoch": e, "wait_ms": 10_000});
+        let (s, v) = holder.post(&base, "/v1/pool/rpc/take", body).await;
+        assert_eq!(s, StatusCode::OK);
+        let taken = used() - before;
+        assert!((MIB..MIB * 3 / 2).contains(&(taken as usize)), "{taken}");
+        let replies = json!([{"id": v["requests"][0]["id"], "body": {"sealed": large()}}]);
+        let body = json!({"epoch": e, "replies": replies});
+        let (s, v) = holder.post(&base, "/v1/pool/rpc/reply", body).await;
+        assert_eq!((s, &v["delivered"]), (StatusCode::OK, &json!(1)));
+    });
+    assert_eq!(asked.0, StatusCode::OK);
+    let both = (used() - before) as usize;
+    assert!((2 * MIB..3 * MIB).contains(&both), "{both}");
+
+    // Writing the log and a snapshot costs nothing; reading them does.
+    let before = used();
+    let snapshot = base64::engine::general_purpose::STANDARD.encode(large().to_string());
+    let body = json!({"epoch": e, "seq": 0, "data": snapshot});
+    let (s, v) = holder.put(&base, "/v1/pool/snapshot", body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let entry = json!([{"kind": "submit", "run": "r", "data": large()}]);
+    let (s, v) = holder.append(&base, e, 0, entry).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(used(), before);
+    for path in ["/v1/pool/snapshot", "/v1/pool/log"] {
+        let before = used();
+        assert_eq!(client.get(&base, path).await.0, StatusCode::OK);
+        assert!(used() - before > MIB as u64, "{path}");
+    }
+
+    // Read until the month is used up, which is never passed.
+    let mut reads = 0;
+    let refusal = loop {
+        let (s, v) = client.get(&base, "/v1/pool/log").await;
+        if s != StatusCode::OK {
+            break (s, v);
+        }
+        reads += 1;
+        assert!(reads < 40, "no limit");
+    };
+    assert!(used() <= CAP);
+    let refused = |(s, v): (StatusCode, Value), what: &str| {
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{what}: {v}");
+        assert_eq!(v["code"], cua_relay::egress::LIMIT_REACHED, "{what}");
+        assert!(v["retry_after_ms"].as_u64().unwrap() > 0, "{what}");
+    };
+    refused(refusal, "log");
+    for path in ["/v1/pool/snapshot", "/v1/pool/keys"] {
+        refused(client.get(&base, path).await, path);
+    }
+    let ask = json!({"method": "submit", "params": {"sealed": sealed(1)}});
+    refused(client.post(&base, "/v1/pool/rpc", ask).await, "rpc");
+
+    let (s, v) = holder.lease(&base, e, 10, 120_000).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let more = entries(1, json!([{"kind": "x"}]));
+    let (s, v) = holder.append(&base, e, 1, more).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let body = json!({"epoch": e, "wait_ms": 0});
+    let (s, v) = holder.post(&base, "/v1/pool/rpc/take", body).await;
+    assert_eq!((s, &v["requests"]), (StatusCode::OK, &json!([])));
 }
 
 #[tokio::test]

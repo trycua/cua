@@ -37,6 +37,11 @@ struct State {
     pairs: Mutex<HashSet<(PublicKey, PublicKey)>>,
     pending: Mutex<HashMap<String, (PublicKey, String)>>,
     relay_off: AtomicBool,
+    /// Traffic is refused as at the relay's monthly limit, discovery is not.
+    relay_limited: AtomicBool,
+    /// Nodes never learn each other's endpoints, so no path is direct,
+    /// whatever addresses this computer has.
+    no_discovery: AtomicBool,
     relayed_bytes: AtomicU64,
     /// Everything relayed (the first 16 MiB), to check it is ciphertext.
     capture: Mutex<Vec<u8>>,
@@ -149,6 +154,18 @@ impl FakeCoordinator {
     /// Relays packets (true, the default) or drops them.
     pub fn set_relay(&self, on: bool) {
         self.state.relay_off.store(!on, Ordering::SeqCst);
+    }
+
+    /// Refuses relayed traffic as at the relay's monthly limit (discovery
+    /// still passes), or stops refusing it.
+    pub fn set_relay_limited(&self, on: bool) {
+        self.state.relay_limited.store(on, Ordering::SeqCst);
+    }
+
+    /// Keeps nodes from finding direct paths: no endpoints in the map, and no
+    /// discovery through the relay. Set it before they connect.
+    pub fn disable_discovery(&self) {
+        self.state.no_discovery.store(true, Ordering::SeqCst);
     }
 
     /// Bytes relayed so far.
@@ -311,9 +328,13 @@ fn push_netmaps(state: &State, mode: Mode) {
     let conns = state.conns.lock().expect("conns").clone();
     for n in nodes {
         if let Some(tx) = conns.get(&n.node_key) {
-            let msg = ServerMsg::Netmap {
-                peers: peers_of(state, mode, &n),
-            };
+            let mut peers = peers_of(state, mode, &n);
+            if state.no_discovery.load(Ordering::SeqCst) {
+                for p in &mut peers {
+                    p.endpoints.clear();
+                }
+            }
+            let msg = ServerMsg::Netmap { peers };
             let _ = tx.send(WsMessage::Text(
                 serde_json::to_string(&msg).expect("json").into(),
             ));
@@ -518,7 +539,22 @@ async fn serve(state: Arc<State>, mode: Mode, tcp: tokio::net::TcpStream) {
                 };
                 if state.relay_off.load(Ordering::SeqCst)
                     || !may_relay(&state, mode, &node_key, &dst)
+                    || (state.no_discovery.load(Ordering::SeqCst) && crate::disco::is_disco(packet))
                 {
+                    continue;
+                }
+                if state.relay_limited.load(Ordering::SeqCst)
+                    && !crate::disco::is_well_formed(packet)
+                {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMsg::RelayUnavailable {
+                            code: "relay_monthly_limit_reached".into(),
+                            message: "relay monthly limit reached".into(),
+                            resets_at: None,
+                        })
+                        .expect("json")
+                        .into(),
+                    ));
                     continue;
                 }
                 state

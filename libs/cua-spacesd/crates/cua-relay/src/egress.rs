@@ -1,0 +1,1362 @@
+// SPDX-License-Identifier: FSL-1.1-MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! The relay's monthly traffic budget: a hard cap on every byte this relay
+//! instance forwards between a client and a computer.
+//!
+//! Everything one device sends another through the relay spends it: mesh
+//! packets ([`crate::mesh`]), the streams of a computer's tunnel (`/m/<id>`,
+//! host mode, share links, TCP shares), which clients fall back to when the
+//! mesh does not answer, and what the account's pool passes on
+//! ([`crate::pool`], through [`Metered`]). A cap on one of them alone would
+//! only move the traffic to the others.
+//!
+//! - **What counts.** Each forwarded chunk plus an estimate of its framing
+//!   ([`wire_bytes`]), per UTC calendar month. STUN answers, the relay's own
+//!   API answers and its control messages are not forwarded traffic and do
+//!   not count.
+//! - **Discovery.** The last 1% of the cap is kept for path discovery
+//!   ([`Class::Discovery`]), so peers still find direct paths once relaying
+//!   stopped. Discovery counts too: the total never passes the cap.
+//! - **Saved before it is spent.** With a cap, the file always names an
+//!   amount at or above what was forwarded: the budget claims a block on
+//!   disk first and forwards only within it. A crash can therefore lose part
+//!   of a block of budget, never forget traffic. When the disk is slow the
+//!   streams wait for it; when it takes no writes, relaying stops.
+//! - **No lock per packet.** While less than the claimed amount is used, a
+//!   reservation is one compare-and-swap on the count. The lock is for what
+//!   happens now and then: a claim, the month's end, the last of the budget.
+//! - **Per instance.** The count is this process's own. Several relays
+//!   spend a budget each.
+
+use std::future::Future as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{ready, Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+use crate::clock::{format_period_key, next_period_start, parse_period, period_key_of, Clock};
+use crate::persist::{Durable, StateFile};
+use crate::storage::{store, Storage};
+
+/// The most payload one reservation covers: the largest relayed mesh packet
+/// with its frame header. Tunnel streams move at most this much at a time.
+pub const MAX_CHUNK: usize = cua_mesh::proto::MAX_RELAY_PACKET + 33;
+
+/// Framing per network packet: TCP/IP headers (40 to 60 bytes), a TLS record
+/// (22) and a WebSocket or yamux header.
+const PACKET_OVERHEAD: u64 = 80;
+/// Payload of one full network packet.
+const PACKET_PAYLOAD: u64 = 1400;
+
+/// What forwarding `payload` bytes is charged as.
+pub fn wire_bytes(payload: usize) -> u64 {
+    let n = payload as u64;
+    n + n.div_ceil(PACKET_PAYLOAD) * PACKET_OVERHEAD
+}
+
+/// The share of the cap kept for discovery: one part in this many.
+const DISCOVERY_SHARE: u64 = 100;
+
+/// Bounds of the block claimed on disk ahead of use (1% of the cap within
+/// them).
+const BLOCK_MIN: u64 = 16 << 20;
+const BLOCK_MAX: u64 = 256 << 20;
+
+/// Least time between two attempts to claim a block after one failed.
+const CLAIM_RETRY: Duration = Duration::from_secs(1);
+
+/// A claim not written after this long counts as failed.
+const CLAIM_LATE: Duration = Duration::from_secs(30);
+
+/// How often the background task rolls the month over, retries a failed
+/// write and saves an uncapped relay's count.
+const TICK: Duration = Duration::from_secs(15);
+
+/// Least time between two writes of an uncapped relay's count, which only
+/// informs (nothing is refused on it).
+const SAVE_EVERY: Duration = Duration::from_secs(60);
+
+/// The refusal code clients can match on: the month's budget is used up.
+pub const LIMIT_REACHED: &str = "relay_monthly_limit_reached";
+/// The refusal code while usage cannot be saved.
+pub const USAGE_UNSAVED: &str = "relay_usage_unsaved";
+
+/// What a reservation is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Relayed traffic.
+    Data,
+    /// A path discovery packet the caller validated and rate-limited.
+    Discovery,
+}
+
+/// The bits of a [`Tally`] that hold the amount (64 PiB a month); the ones
+/// above hold its generation.
+const AMOUNT_BITS: u32 = 56;
+const AMOUNT_MAX: u64 = (1 << AMOUNT_BITS) - 1;
+
+/// An amount of bytes and the generation of the count it belongs to, in one
+/// word, so that a compare-and-swap covers both. A new month starts a new
+/// generation, and so does a save at shutdown: what was read before it no
+/// longer changes the count after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    generation: u8,
+    amount: u64,
+}
+
+impl Tally {
+    fn load(word: &AtomicU64) -> Self {
+        Self::from_word(word.load(Ordering::Acquire))
+    }
+
+    fn from_word(word: u64) -> Self {
+        Self {
+            generation: (word >> AMOUNT_BITS) as u8,
+            amount: word & AMOUNT_MAX,
+        }
+    }
+
+    fn word(self) -> u64 {
+        (u64::from(self.generation) << AMOUNT_BITS) | self.amount.min(AMOUNT_MAX)
+    }
+
+    /// The same generation with another amount.
+    fn with(self, amount: u64) -> Self {
+        Self { amount, ..self }
+    }
+}
+
+/// Why traffic was not forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The month's budget is used up until `resets_at` (Unix seconds).
+    LimitReached {
+        /// The month, as [`period_key_of`] packs it.
+        period: u32,
+        /// When the next month starts.
+        resets_at: u64,
+    },
+    /// The state volume does not take writes, so more traffic could not be
+    /// accounted for.
+    Unsaved,
+    /// The next block is being claimed: room comes as soon as it is written.
+    Claiming,
+}
+
+impl Refusal {
+    /// The stable code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::LimitReached { .. } => LIMIT_REACHED,
+            Self::Unsaved | Self::Claiming => USAGE_UNSAVED,
+        }
+    }
+
+    /// What to tell a person.
+    pub fn message(&self) -> String {
+        match self {
+            Self::LimitReached { period, .. } => format!(
+                "relay monthly limit reached ({}): this relay forwards no more traffic until \
+                 the next month starts (UTC). Direct connections still work.",
+                format_period_key(*period)
+            ),
+            Self::Unsaved | Self::Claiming => {
+                "the relay cannot save its usage, so it forwards no traffic for now. \
+                 Direct connections still work."
+                    .into()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Budget taken by [`Budget::reserve`].
+#[derive(Debug)]
+#[must_use = "settle it when less was forwarded than reserved"]
+pub struct Reservation {
+    generation: u8,
+    bytes: u64,
+}
+
+/// The file. With a cap, `relayed_bytes` is what has been claimed: at least
+/// what was forwarded, and exactly that after a clean shutdown.
+#[derive(Debug, Serialize, Deserialize)]
+struct Saved {
+    period: String,
+    relayed_bytes: u64,
+}
+
+/// The budget as reported to the operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The UTC month, `YYYY-MM`.
+    pub period: String,
+    /// Bytes counted in it.
+    pub used_bytes: u64,
+    /// The cap (0: unlimited).
+    pub cap_bytes: u64,
+    /// Relayed traffic is refused until the next month.
+    pub exhausted: bool,
+    /// Packets, chunks and requests refused since start.
+    pub refused: u64,
+}
+
+/// The tasks waiting for a claim. A [`Durable`] wakes one task; this wakes
+/// them all.
+#[derive(Default)]
+struct Waiters(Mutex<Vec<Waker>>);
+
+impl Waiters {
+    fn add(&self, waker: &Waker) {
+        let mut all = self.0.lock().expect("waiters");
+        if !all.iter().any(|w| w.will_wake(waker)) {
+            all.push(waker.clone());
+        }
+    }
+
+    fn wake_all(&self) {
+        let all = std::mem::take(&mut *self.0.lock().expect("waiters"));
+        for w in all {
+            w.wake();
+        }
+    }
+}
+
+impl Wake for Waiters {
+    fn wake(self: Arc<Self>) {
+        self.wake_all();
+    }
+}
+
+struct Claim {
+    durable: Durable,
+    since: Instant,
+    period: u32,
+    upto: u64,
+}
+
+/// What changes now and then. The count itself is [`Budget::used`].
+struct State {
+    period: u32,
+    /// With a cap: how much of this month is claimed on disk.
+    claimed: u64,
+    claim: Option<Claim>,
+    claim_after: Option<Instant>,
+    /// The last claim that ended could not be written.
+    claim_failed: bool,
+    /// Without a cap: what the last write said, and when it was queued.
+    saved: u64,
+    saved_at: Instant,
+    /// The month running out (and the disk refusing) is logged once.
+    limit_logged: bool,
+    unsaved_logged: bool,
+}
+
+/// This relay's monthly traffic budget. See the module docs.
+pub struct Budget {
+    cap: u64,
+    block: u64,
+    clock: Clock,
+    file: StateFile,
+    refused: AtomicU64,
+    waiters: Arc<Waiters>,
+    /// What was forwarded this month: a [`Tally`]. Traffic adds to it without
+    /// the lock; a new generation starts only under it.
+    used: AtomicU64,
+    /// How far `used` may go without the lock: a [`Tally`], written under it.
+    /// Another generation than that of `used` allows nothing.
+    open_to: AtomicU64,
+    /// Unix seconds at which the month ends; written under the lock.
+    resets_at: AtomicU64,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Budget").field("cap", &self.cap).finish()
+    }
+}
+
+fn invalid(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+/// Where the count is kept: `egress_file`, or next to the state file.
+pub fn count_file(egress_file: Option<&Path>, state_file: Option<&Path>) -> Option<PathBuf> {
+    egress_file
+        .map(Path::to_path_buf)
+        .or_else(|| state_file.map(|p| p.with_extension("egress.json")))
+}
+
+/// Refuses a cap that has no readable count at `path`, without writing
+/// anything: for a relay that must not take over from a running one only to
+/// find that it cannot start.
+pub fn preflight(path: Option<&Path>, cap: u64) -> std::io::Result<()> {
+    if cap == 0 {
+        return Ok(());
+    }
+    let Some(path) = path else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a monthly relay cap needs a file to keep its count in: \
+             set CUA_RELAY_EGRESS_FILE or CUA_RELAY_STATE_FILE",
+        ));
+    };
+    read(path).map(drop).map_err(|e| {
+        invalid(format!(
+            "the monthly relay usage file {} cannot be read ({e}); the cap is not \
+             enforced from zero. Restore the file, or delete it to restart the count",
+            path.display()
+        ))
+    })
+}
+
+impl Budget {
+    /// Opens the budget, restoring this month's count from `path`.
+    ///
+    /// With a cap this fails rather than start from zero: without a `path`,
+    /// on a file it cannot read, and on a volume it cannot write.
+    pub fn open(
+        path: Option<PathBuf>,
+        cap: u64,
+        clock: Clock,
+        storage: Arc<Storage>,
+    ) -> std::io::Result<Self> {
+        preflight(path.as_deref(), cap)?;
+        // The most that can be counted, so a cap above it still holds.
+        let cap = cap.min(AMOUNT_MAX);
+        let now = clock.unix_secs();
+        let mut period = period_key_of(now);
+        let mut used = 0;
+        if let Some(p) = &path {
+            let (files, bytes) = crate::assertion::remove_stale_temps(p)?;
+            storage.temps_removed(files as u64, bytes);
+            match read(p) {
+                Ok(Some((saved_period, saved_used))) => {
+                    if saved_period > period {
+                        tracing::warn!(
+                            saved_period = %format_period_key(saved_period),
+                            clock_period = %format_period_key(period),
+                            "the clock is behind the saved relay usage; keeping the later month"
+                        );
+                    }
+                    if saved_period >= period {
+                        period = saved_period;
+                        used = saved_used.min(AMOUNT_MAX);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if cap > 0 => return Err(e),
+                Err(e) => tracing::warn!(
+                    path = %p.display(),
+                    error = %e,
+                    "monthly relay usage file unreadable; counting from 0 (no cap is set)"
+                ),
+            }
+        }
+        // The first claim is written here, so a volume that takes no writes
+        // is a startup error, not a surprise once traffic flows.
+        let claimed = if cap > 0 {
+            used.saturating_add(BLOCK_MIN).min(cap).max(used)
+        } else {
+            0
+        };
+        if let (true, Some(p)) = (cap > 0, &path) {
+            std::fs::create_dir_all(crate::handover::dir_of(p))?;
+            let json = serde_json::to_vec(&Saved {
+                period: format_period_key(period),
+                relayed_bytes: claimed,
+            })
+            .map_err(std::io::Error::other)?;
+            let written = crate::assertion::write_private(p, &json);
+            storage.record(store::EGRESS, &written);
+            written?;
+        }
+        let saved_at = clock.now();
+        let state = State {
+            period,
+            claimed,
+            claim: None,
+            claim_after: None,
+            claim_failed: false,
+            saved: used,
+            saved_at,
+            limit_logged: false,
+            unsaved_logged: false,
+        };
+        let count = Tally {
+            generation: 0,
+            amount: used,
+        };
+        let budget = Self {
+            cap,
+            block: (cap / 100).clamp(BLOCK_MIN, BLOCK_MAX),
+            clock,
+            file: StateFile::new(path, store::EGRESS, storage),
+            refused: AtomicU64::new(0),
+            waiters: Arc::default(),
+            used: AtomicU64::new(count.word()),
+            open_to: AtomicU64::new(0),
+            resets_at: AtomicU64::new(next_period_start(period)),
+            state: Mutex::new(state),
+        };
+        budget.open_up(&budget.state.lock().expect("budget"));
+        Ok(budget)
+    }
+
+    /// The clock the months are read from.
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    /// Takes the budget for forwarding `payload` bytes, before they are
+    /// forwarded: concurrent callers can never pass the cap together.
+    pub fn reserve(&self, class: Class, payload: usize) -> Result<Reservation, Refusal> {
+        if let Some(taken) = self.take_open(payload) {
+            return Ok(taken);
+        }
+        let taken = self.take(&mut self.current(), class, payload);
+        if taken.is_err() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        taken
+    }
+
+    /// [`Budget::reserve`] for relayed traffic that can wait: pending while
+    /// the next block is being claimed.
+    pub fn poll_reserve(
+        &self,
+        cx: &mut Context<'_>,
+        payload: usize,
+    ) -> Poll<Result<Reservation, Refusal>> {
+        if let Some(taken) = self.take_open(payload) {
+            return Poll::Ready(Ok(taken));
+        }
+        let mut s = self.current();
+        loop {
+            let taken = self.take(&mut s, Class::Data, payload);
+            let (Err(Refusal::Claiming), Some(claim)) = (&taken, &mut s.claim) else {
+                if taken.is_err() {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                }
+                return Poll::Ready(taken);
+            };
+            self.waiters.add(cx.waker());
+            let waker = Waker::from(self.waiters.clone());
+            match Pin::new(&mut claim.durable).poll(&mut Context::from_waker(&waker)) {
+                Poll::Pending => return Poll::Pending,
+                // Written since `take` looked.
+                Poll::Ready(result) => self.claim_done(&mut s, result.is_ok()),
+            }
+        }
+    }
+
+    /// Takes the budget without the lock, while the month goes on and there
+    /// is plenty claimed. `None`: [`Budget::take`] decides.
+    fn take_open(&self, payload: usize) -> Option<Reservation> {
+        if self.clock.unix_secs() >= self.resets_at.load(Ordering::Acquire) {
+            return None;
+        }
+        self.take_within(Tally::load(&self.open_to), wire_bytes(payload))
+    }
+
+    /// Adds `bytes` to the count if that stays within `open_to`, which may
+    /// have been read before the count moved on: then it allows nothing.
+    fn take_within(&self, open_to: Tally, bytes: u64) -> Option<Reservation> {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                let used = Tally::from_word(word);
+                let after = used.amount.saturating_add(bytes);
+                (used.generation == open_to.generation && after <= open_to.amount)
+                    .then(|| used.with(after).word())
+            })
+            .ok()?;
+        Some(Reservation {
+            generation: open_to.generation,
+            bytes,
+        })
+    }
+
+    fn take(&self, s: &mut State, class: Class, payload: usize) -> Result<Reservation, Refusal> {
+        let bytes = wire_bytes(payload);
+        loop {
+            let used = Tally::load(&self.used);
+            let after = used.amount.saturating_add(bytes);
+            if self.cap > 0 {
+                let limit = match class {
+                    Class::Data => self.data_limit(),
+                    Class::Discovery => self.cap,
+                };
+                if (class == Class::Data && self.exhausted(used.amount)) || after > limit {
+                    return Err(self.limit_reached(s));
+                }
+                self.claimed_for(s, bytes)?;
+                if after > s.claimed {
+                    continue;
+                }
+            }
+            // Others add to the count without the lock.
+            if self
+                .used
+                .compare_exchange(
+                    used.word(),
+                    used.with(after).word(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(Reservation {
+                    generation: used.generation,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    /// Whether `bytes` more are claimed on disk, claiming ahead as needed.
+    fn claimed_for(&self, s: &mut State, bytes: u64) -> Result<(), Refusal> {
+        self.top_up(s, bytes);
+        if self.used().saturating_add(bytes) <= s.claimed {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        if s.claim
+            .as_ref()
+            .is_some_and(|c| now.saturating_duration_since(c.since) < CLAIM_LATE)
+        {
+            return Err(Refusal::Claiming);
+        }
+        if !std::mem::replace(&mut s.unsaved_logged, true) {
+            tracing::error!(
+                alert = "relay_usage_unsaved",
+                "relay usage cannot be saved; relaying stops until it can"
+            );
+        }
+        Err(Refusal::Unsaved)
+    }
+
+    /// Gives back what `reservation` took beyond the `payload` bytes that
+    /// were forwarded.
+    pub fn settle(&self, reservation: Reservation, payload: usize) {
+        let unused = reservation.bytes.saturating_sub(wire_bytes(payload));
+        if unused == 0 {
+            return;
+        }
+        // A new generation took the count as it was: nothing to give back.
+        let _ = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                let used = Tally::from_word(word);
+                (used.generation == reservation.generation)
+                    .then(|| used.with(used.amount.saturating_sub(unused)).word())
+            });
+    }
+
+    /// Whether relayed traffic is accepted now. While a claim is written for
+    /// the first time it is, and waits; while one that failed is tried again
+    /// it is not, until the disk has taken one.
+    pub fn check(&self) -> Result<(), Refusal> {
+        // No look at the clock: a month that ended only makes more room.
+        let (used, open_to) = (Tally::load(&self.used), Tally::load(&self.open_to));
+        if self.cap == 0
+            || (used.generation == open_to.generation
+                && used.amount.saturating_add(wire_bytes(MAX_CHUNK)) <= open_to.amount)
+        {
+            return Ok(());
+        }
+        let mut s = self.current();
+        let refusal = if self.exhausted(self.used()) {
+            self.limit_reached(&mut s)
+        } else {
+            match self.claimed_for(&mut s, wire_bytes(MAX_CHUNK)) {
+                Ok(()) => return Ok(()),
+                Err(Refusal::Claiming) if !s.claim_failed => return Ok(()),
+                Err(Refusal::Claiming) => Refusal::Unsaved,
+                Err(refusal) => refusal,
+            }
+        };
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        Err(refusal)
+    }
+
+    /// The budget for `/metrics` and the admin status.
+    pub fn snapshot(&self) -> Snapshot {
+        let s = self.current();
+        let used = self.used();
+        Snapshot {
+            period: format_period_key(s.period),
+            used_bytes: used,
+            cap_bytes: self.cap,
+            exhausted: self.exhausted(used),
+            refused: self.refused.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Queues the exact count, at shutdown: what was claimed and not used is
+    /// given back. Never blocks; [`crate::server::Relay::flush_state`] waits
+    /// for the write.
+    pub fn save(&self) {
+        let mut s = self.current();
+        s.claim = None;
+        // Nothing beyond it may be forwarded until the next claim is saved,
+        // not even by those who read the count just before.
+        let used = self.next_generation(|used| used);
+        s.claimed = used;
+        self.open_up(&s);
+        self.write(&mut s, used).detach();
+    }
+
+    /// Background upkeep: the month's end, a failed write's retry, and an
+    /// uncapped relay's count.
+    pub fn tick(&self) {
+        let mut s = self.current();
+        if self.cap > 0 {
+            // Traffic claims what it needs; an idle relay only settles or
+            // retries what is under way.
+            if s.claim.is_some() || s.claim_after.is_some() {
+                self.top_up(&mut s, 0);
+            }
+            // Streams that wait for a claim that is late now hear it.
+            drop(s);
+            self.waiters.wake_all();
+        } else if self.file.is_persisted()
+            && (self.used() != s.saved || !self.file.last_ok())
+            && self.clock.now().saturating_duration_since(s.saved_at) >= SAVE_EVERY
+        {
+            let used = self.used();
+            self.write(&mut s, used).detach();
+        }
+    }
+
+    /// Runs [`Budget::tick`] until the process ends.
+    pub(crate) fn spawn(self: &Arc<Self>) {
+        let budget = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                budget.tick();
+            }
+        });
+    }
+
+    /// Prometheus text for `/metrics`.
+    pub(crate) fn metrics(&self) -> String {
+        let s = self.snapshot();
+        format!(
+            "# HELP cua_relay_egress_month_bytes Bytes this relay forwarded in the current UTC month, framing estimate included.\n\
+             # TYPE cua_relay_egress_month_bytes gauge\n\
+             cua_relay_egress_month_bytes {}\n\
+             # HELP cua_relay_egress_month_cap_bytes Monthly cap on forwarded bytes (0: unlimited).\n\
+             # TYPE cua_relay_egress_month_cap_bytes gauge\n\
+             cua_relay_egress_month_cap_bytes {}\n\
+             # HELP cua_relay_egress_cap_reached 1 while relayed traffic is refused because the month's cap is used up.\n\
+             # TYPE cua_relay_egress_cap_reached gauge\n\
+             cua_relay_egress_cap_reached {}\n\
+             # HELP cua_relay_egress_refused_total Packets, chunks and requests refused by the monthly cap since start.\n\
+             # TYPE cua_relay_egress_refused_total counter\n\
+             cua_relay_egress_refused_total {}\n",
+            s.used_bytes,
+            s.cap_bytes,
+            u8::from(s.exhausted),
+            s.refused,
+        )
+    }
+
+    fn data_limit(&self) -> u64 {
+        self.cap - self.cap / DISCOVERY_SHARE
+    }
+
+    /// Too little is left for a full-size chunk. Deciding it on that, and not
+    /// on the chunk at hand, means small ones do not keep passing after a
+    /// large one was refused.
+    fn exhausted(&self, used: u64) -> bool {
+        self.cap > 0 && self.data_limit().saturating_sub(used) < wire_bytes(MAX_CHUNK)
+    }
+
+    fn used(&self) -> u64 {
+        Tally::load(&self.used).amount
+    }
+
+    /// Starts a new generation of the count, under the lock, at what `amount`
+    /// makes of the old one, which it returns. Nothing is added without the
+    /// lock until [`Budget::open_up`].
+    fn next_generation(&self, amount: impl Fn(u64) -> u64) -> u64 {
+        let next = |word| {
+            let old = Tally::from_word(word);
+            Tally {
+                generation: old.generation.wrapping_add(1),
+                amount: amount(old.amount),
+            }
+            .word()
+        };
+        let old = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| Some(next(word)));
+        Tally::from_word(old.unwrap_or_else(|word| word)).amount
+    }
+
+    /// Sets how far traffic goes without the lock after `s.claimed` or the
+    /// generation changed: to where the next claim is due, and not into the
+    /// last of the budget.
+    fn open_up(&self, s: &State) {
+        let amount = if self.cap == 0 {
+            AMOUNT_MAX
+        } else {
+            let claim_due = if s.claimed >= self.cap {
+                s.claimed
+            } else {
+                s.claimed.saturating_sub(self.block / 2)
+            };
+            claim_due.min(self.data_limit().saturating_sub(wire_bytes(MAX_CHUNK)))
+        };
+        let open_to = Tally::load(&self.used).with(amount);
+        self.open_to.store(open_to.word(), Ordering::Release);
+    }
+
+    fn limit_reached(&self, s: &mut State) -> Refusal {
+        if !std::mem::replace(&mut s.limit_logged, true) {
+            tracing::warn!(
+                alert = "relay_monthly_limit_reached",
+                period = %format_period_key(s.period),
+                used_bytes = self.used(),
+                cap_bytes = self.cap,
+                "monthly relay limit reached; refusing relayed traffic until next month"
+            );
+        }
+        Refusal::LimitReached {
+            period: s.period,
+            resets_at: self.resets_at.load(Ordering::Acquire),
+        }
+    }
+
+    /// The state, moved to the current month first. A clock that went back
+    /// never reopens a past month.
+    fn current(&self) -> MutexGuard<'_, State> {
+        let mut s = self.state.lock().expect("budget");
+        let now = self.clock.unix_secs();
+        if now >= self.resets_at.load(Ordering::Acquire) {
+            let period = period_key_of(now);
+            let previous_bytes = self.next_generation(|_| 0);
+            tracing::info!(
+                previous = %format_period_key(s.period),
+                previous_bytes,
+                period = %format_period_key(period),
+                "monthly relay usage starts again"
+            );
+            s.period = period;
+            s.limit_logged = false;
+            s.claim = None;
+            s.claim_after = None;
+            // Nothing is forwarded in the new month before its first claim
+            // is on disk.
+            s.claimed = 0;
+            self.open_up(&s);
+            self.resets_at
+                .store(next_period_start(period), Ordering::Release);
+            if self.cap > 0 {
+                self.claim(&mut s);
+            } else {
+                self.write(&mut s, 0).detach();
+            }
+        }
+        s
+    }
+
+    /// Notes a finished claim, and queues the next once less than half a
+    /// block is left after `bytes` more.
+    fn top_up(&self, s: &mut State, bytes: u64) {
+        let need = self
+            .used()
+            .saturating_add(bytes)
+            .saturating_add(self.block / 2);
+        if s.claimed >= need.min(self.cap) {
+            return;
+        }
+        if let Some(result) = s.claim.as_mut().and_then(|c| c.durable.try_result()) {
+            self.claim_done(s, result.is_ok());
+        }
+        let due = s.claim_after.is_none_or(|at| self.clock.now() >= at);
+        if s.claim.is_none() && due && s.claimed < need.min(self.cap) {
+            self.claim(s);
+        }
+    }
+
+    fn claim_done(&self, s: &mut State, written: bool) {
+        let Some(claim) = s.claim.take() else { return };
+        s.claim_failed = !written;
+        if !written {
+            s.claim_after = Some(self.clock.now() + CLAIM_RETRY);
+        } else if claim.period == s.period {
+            s.claimed = s.claimed.max(claim.upto);
+            s.unsaved_logged = false;
+            self.open_up(s);
+        }
+    }
+
+    fn claim(&self, s: &mut State) {
+        let upto = self.used().saturating_add(self.block).min(self.cap);
+        s.claim_after = None;
+        s.claim = Some(Claim {
+            durable: self.queue(s.period, upto),
+            since: self.clock.now(),
+            period: s.period,
+            upto,
+        });
+    }
+
+    fn write(&self, s: &mut State, used: u64) -> Durable {
+        s.saved = used;
+        s.saved_at = self.clock.now();
+        self.queue(s.period, used)
+    }
+
+    fn queue(&self, period: u32, relayed_bytes: u64) -> Durable {
+        let saved = Saved {
+            period: format_period_key(period),
+            relayed_bytes,
+        };
+        self.file
+            .replace(move |out| serde_json::to_writer(out, &saved).map_err(std::io::Error::other))
+    }
+}
+
+/// A response body the relay passes on from another device, spending the
+/// budget frame by frame as it leaves. Like a tunnel stream it waits while a
+/// claim is written, and is cut with an error once the budget refuses.
+pub struct Metered {
+    inner: Body,
+    /// A frame that waits for its claim.
+    held: Option<http_body::Frame<Bytes>>,
+    budget: Arc<Budget>,
+}
+
+impl Metered {
+    /// Meters `inner`.
+    pub fn new(inner: Body, budget: Arc<Budget>) -> Self {
+        Self {
+            inner,
+            held: None,
+            budget,
+        }
+    }
+}
+
+fn data_len(frame: &http_body::Frame<Bytes>) -> usize {
+    frame.data_ref().map_or(0, Bytes::len)
+}
+
+impl http_body::Body for Metered {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        let frame = match this.held.take() {
+            Some(frame) => frame,
+            None => match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Ok(frame)) => frame,
+                end => return Poll::Ready(end),
+            },
+        };
+        match this.budget.poll_reserve(cx, data_len(&frame)) {
+            Poll::Ready(Ok(_all_of_it)) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Err(refusal)) => {
+                this.inner = Body::empty();
+                Poll::Ready(Some(Err(axum::Error::new(refusal))))
+            }
+            Poll::Pending => {
+                this.held = Some(frame);
+                Poll::Pending
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.held.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let held = self.held.as_ref().map_or(0, data_len) as u64;
+        let inner = self.inner.size_hint();
+        let mut hint = http_body::SizeHint::new();
+        hint.set_lower(inner.lower() + held);
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper + held);
+        }
+        hint
+    }
+}
+
+/// The month and count in the file at `path`; `None` when there is no file.
+fn read(path: &Path) -> std::io::Result<Option<(u32, u64)>> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let saved: Saved = serde_json::from_slice(&raw).map_err(|e| invalid(e.to_string()))?;
+    let period = parse_period(&saved.period)
+        .ok_or_else(|| invalid(format!("{:?} is not a month", saved.period)))?;
+    Ok(Some((period, saved.relayed_bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    /// Small enough to spend in a test, large enough to hold full chunks.
+    const CAP: u64 = 64 * MIB;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        clock: Clock,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                path: dir.path().join("egress.json"),
+                _dir: dir,
+                clock: Clock::default(),
+            }
+        }
+
+        fn open(&self, cap: u64) -> std::io::Result<Budget> {
+            Budget::open(
+                Some(self.path.clone()),
+                cap,
+                self.clock.clone(),
+                Arc::default(),
+            )
+        }
+
+        fn save(&self, period: &str, relayed_bytes: u64) {
+            let saved = Saved {
+                period: period.into(),
+                relayed_bytes,
+            };
+            std::fs::write(&self.path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        }
+
+        fn saved(&self) -> Saved {
+            serde_json::from_slice(&std::fs::read(&self.path).unwrap()).unwrap()
+        }
+
+        fn month(&self) -> String {
+            crate::clock::period_of(self.clock.unix_secs())
+        }
+    }
+
+    fn flush(b: &Budget) {
+        assert!(b.file.flush_blocking(Duration::from_secs(10)));
+    }
+
+    /// Spends until the budget refuses, letting claims reach the disk.
+    fn spend_all(b: &Budget) -> Refusal {
+        loop {
+            match b.reserve(Class::Data, MAX_CHUNK) {
+                Ok(_) => {}
+                Err(Refusal::Claiming) => flush(b),
+                Err(limit) => return limit,
+            }
+        }
+    }
+
+    #[test]
+    fn framing_is_charged_per_packet() {
+        assert_eq!(wire_bytes(0), 0);
+        assert_eq!(wire_bytes(1), 81);
+        assert_eq!(wire_bytes(1400), 1480);
+        assert_eq!(wire_bytes(1401), 1401 + 160);
+    }
+
+    #[test]
+    fn concurrent_reservations_never_pass_the_cap() {
+        let f = Fixture::new();
+        let b = f.open(CAP).unwrap();
+        let taken = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    match b.reserve(Class::Data, MAX_CHUNK) {
+                        Ok(r) => {
+                            taken.fetch_add(r.bytes, Ordering::Relaxed);
+                        }
+                        Err(Refusal::Claiming) => flush(&b),
+                        Err(refusal) => {
+                            assert_eq!(refusal.code(), LIMIT_REACHED);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let s = b.snapshot();
+        assert_eq!(s.used_bytes, taken.into_inner());
+        assert!(s.exhausted);
+        assert!(s.used_bytes <= CAP - CAP / DISCOVERY_SHARE);
+        assert!(s.used_bytes + wire_bytes(MAX_CHUNK) > CAP - CAP / DISCOVERY_SHARE);
+        // Small chunks are refused like large ones.
+        assert!(b.reserve(Class::Data, 1).is_err());
+    }
+
+    /// What every relayed packet and chunk does takes no lock, so connections
+    /// do not wait for each other: with a cap and room, and without one.
+    #[test]
+    fn traffic_within_the_claim_takes_no_lock() {
+        for cap in [CAP, 0] {
+            let f = Fixture::new();
+            let b = Arc::new(f.open(cap).unwrap());
+            let held = b.state.lock().unwrap();
+            let (done, spent) = std::sync::mpsc::channel();
+            let other = b.clone();
+            std::thread::spawn(move || {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert_eq!(other.check(), Ok(()));
+                let all = other.reserve(Class::Data, MAX_CHUNK).unwrap();
+                let Poll::Ready(Ok(part)) = other.poll_reserve(&mut cx, MAX_CHUNK) else {
+                    panic!("no room");
+                };
+                other.settle(part, 1000);
+                done.send(all.bytes + wire_bytes(1000)).unwrap();
+            });
+            let spent = spent.recv_timeout(Duration::from_secs(10));
+            drop(held);
+            assert_eq!(spent, Ok(b.snapshot().used_bytes), "cap {cap}");
+        }
+    }
+
+    /// A sender that read how far it may go just before a save gave the claim
+    /// back, or before the month ended, does not go on with it.
+    #[test]
+    fn what_was_allowed_before_a_save_or_a_new_month_is_void_after_it() {
+        let f = Fixture::new();
+        let b = f.open(CAP).unwrap();
+        let before = Tally::load(&b.open_to);
+        let held = b.take_within(before, 1000).unwrap();
+        b.save();
+        flush(&b);
+        assert!(b.take_within(before, 1000).is_none());
+        b.settle(held, 0);
+        assert_eq!(b.used(), f.saved().relayed_bytes);
+
+        let held = loop {
+            match b.reserve(Class::Data, 1000) {
+                Ok(held) => break held,
+                Err(_) => flush(&b),
+            }
+        };
+        let before = Tally::load(&b.open_to);
+        f.clock.advance(Duration::from_secs(32 * 86_400));
+        assert_eq!(b.snapshot().used_bytes, 0);
+        assert!(b.take_within(before, 1000).is_none());
+        b.settle(held, 0);
+        assert_eq!(b.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn a_count_keeps_its_generation_apart() {
+        let t = Tally {
+            generation: 255,
+            amount: AMOUNT_MAX,
+        };
+        assert_eq!(Tally::from_word(t.word()), t);
+        assert_eq!(Tally::from_word(t.with(u64::MAX).word()), t);
+        // A cap too large to count to still stops at what can be counted.
+        let f = Fixture::new();
+        f.save(&f.month(), u64::MAX);
+        let b = f.open(u64::MAX).unwrap();
+        assert!(b.snapshot().exhausted);
+        assert!(b.reserve(Class::Data, 1).is_err());
+        // Without a cap the count stays there, and nothing is refused.
+        let b = f.open(0).unwrap();
+        assert!(b.reserve(Class::Data, 1).is_ok());
+        assert_eq!(b.snapshot().used_bytes, AMOUNT_MAX);
+    }
+
+    #[test]
+    fn discovery_goes_on_at_the_limit_but_never_past_the_cap() {
+        let f = Fixture::new();
+        let b = f.open(CAP).unwrap();
+        let limit = spend_all(&b);
+        assert_eq!(limit.code(), LIMIT_REACHED);
+        assert!(limit.message().contains("relay monthly limit reached"));
+        let before = b.snapshot().used_bytes;
+        assert!(b.reserve(Class::Discovery, 200).is_ok());
+        assert_eq!(b.snapshot().used_bytes, before + wire_bytes(200));
+        while b.reserve(Class::Discovery, 687).is_ok() {}
+        assert!(b.snapshot().used_bytes <= CAP);
+    }
+
+    #[test]
+    fn what_was_not_forwarded_is_given_back_and_reopens_the_budget() {
+        let f = Fixture::new();
+        let b = f.open(CAP).unwrap();
+        let held = b.reserve(Class::Data, MAX_CHUNK).unwrap();
+        spend_all(&b);
+        b.settle(held, 0);
+        // The refusal was never latched: there is room for one more again.
+        assert!(b.check().is_ok());
+        assert!(b.reserve(Class::Data, MAX_CHUNK).is_ok());
+        assert!(b.check().is_err());
+    }
+
+    #[test]
+    fn the_file_is_never_behind_what_was_forwarded() {
+        let f = Fixture::new();
+        let b = f.open(CAP).unwrap();
+        for _ in 0..600 {
+            if b.reserve(Class::Data, MAX_CHUNK).is_err() {
+                flush(&b);
+            }
+            // What a crash at this point would leave.
+            assert!(f.saved().relayed_bytes >= b.snapshot().used_bytes);
+        }
+        // A clean stop gives back what was claimed and not used.
+        b.save();
+        flush(&b);
+        let used = b.snapshot().used_bytes;
+        assert_eq!(f.saved().relayed_bytes, used);
+        drop(b);
+        assert_eq!(f.open(CAP).unwrap().snapshot().used_bytes, used);
+    }
+
+    #[tokio::test]
+    async fn streams_wait_for_a_slow_disk_and_hear_of_a_stuck_one() {
+        let f = Fixture::new();
+        let b = Arc::new(f.open(CAP).unwrap());
+        let reserve = || {
+            let b = b.clone();
+            tokio::spawn(std::future::poll_fn(move |cx| {
+                b.poll_reserve(cx, MAX_CHUNK).map_ok(|_| ())
+            }))
+        };
+        let stall = b.file.stall();
+        while b.reserve(Class::Data, MAX_CHUNK).is_ok() {}
+        assert_eq!(
+            b.reserve(Class::Data, MAX_CHUNK).err(),
+            Some(Refusal::Claiming)
+        );
+        assert!(b.snapshot().used_bytes <= BLOCK_MIN);
+        // New streams are still let in: they wait like these.
+        assert!(b.check().is_ok());
+        let waiting: Vec<_> = (0..3).map(|_| reserve()).collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(waiting.iter().all(|w| !w.is_finished()));
+        drop(stall);
+        for w in waiting {
+            let done = tokio::time::timeout(Duration::from_secs(10), w).await;
+            assert_eq!(done.expect("woken").unwrap(), Ok(()));
+        }
+
+        // No claim left under way that the next stall would miss.
+        flush(&b);
+        let _stall = b.file.stall();
+        while b.reserve(Class::Data, MAX_CHUNK).is_ok() {}
+        let waiting = reserve();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        f.clock.advance(CLAIM_LATE);
+        b.tick();
+        let done = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+        assert_eq!(done.expect("woken").unwrap(), Err(Refusal::Unsaved));
+        assert_eq!(b.check(), Err(Refusal::Unsaved));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_writes_stop_relaying_and_are_retried() {
+        let f = Fixture::new();
+        let b = f.open(CAP).unwrap();
+        // A directory in the file's place: renames onto it fail, whoever runs
+        // the test.
+        std::fs::remove_file(&f.path).unwrap();
+        std::fs::create_dir(&f.path).unwrap();
+        let mut refused = 0;
+        for _ in 0..1000 {
+            if b.reserve(Class::Data, MAX_CHUNK).is_err() {
+                refused += 1;
+            }
+        }
+        assert!(refused > 0);
+        assert!(b.snapshot().used_bytes <= BLOCK_MIN);
+        flush(&b);
+        assert_eq!(
+            b.reserve(Class::Data, MAX_CHUNK).err(),
+            Some(Refusal::Unsaved)
+        );
+        // Nor are new requests let in while the write is tried again.
+        for _ in 0..3 {
+            f.clock.advance(CLAIM_RETRY);
+            assert_eq!(b.check(), Err(Refusal::Unsaved));
+            flush(&b);
+            assert_eq!(b.check(), Err(Refusal::Unsaved));
+        }
+        std::fs::remove_dir(&f.path).unwrap();
+        f.clock.advance(CLAIM_RETRY);
+        assert_eq!(
+            b.reserve(Class::Data, MAX_CHUNK).err(),
+            Some(Refusal::Claiming)
+        );
+        flush(&b);
+        assert!(b.reserve(Class::Data, MAX_CHUNK).is_ok());
+        assert_eq!(b.check(), Ok(()));
+    }
+
+    /// A body that is passed on waits for the disk, is charged for what left,
+    /// and breaks off at the limit instead of looking complete.
+    #[tokio::test]
+    async fn a_metered_body_is_charged_waits_and_is_cut() {
+        use http_body_util::BodyExt as _;
+        let f = Fixture::new();
+        let b = Arc::new(f.open(CAP).unwrap());
+        let body = |n: usize| Metered::new(Body::from(vec![7u8; n]), b.clone());
+        let whole = body(100_000);
+        assert_eq!(http_body::Body::size_hint(&whole).exact(), Some(100_000));
+        assert_eq!(whole.collect().await.unwrap().to_bytes().len(), 100_000);
+        assert_eq!(b.snapshot().used_bytes, wire_bytes(100_000));
+
+        let stall = b.file.stall();
+        while b.reserve(Class::Data, MAX_CHUNK).is_ok() {}
+        let mut waiting = body(MAX_CHUNK);
+        assert!(futures_util::poll!(std::pin::pin!(waiting.frame())).is_pending());
+        // Nothing of it is lost, or announced wrongly, meanwhile.
+        assert!(!http_body::Body::is_end_stream(&waiting));
+        assert_eq!(
+            http_body::Body::size_hint(&waiting).exact(),
+            Some(MAX_CHUNK as u64)
+        );
+        drop(stall);
+        let got = tokio::time::timeout(Duration::from_secs(10), waiting.collect()).await;
+        assert_eq!(got.expect("woken").unwrap().to_bytes().len(), MAX_CHUNK);
+
+        spend_all(&b);
+        let mut cut = body(MAX_CHUNK);
+        assert!(cut.frame().await.unwrap().is_err());
+        assert!(cut.frame().await.is_none());
+    }
+
+    #[test]
+    fn a_capped_relay_does_not_start_without_a_count_it_can_trust() {
+        let f = Fixture::new();
+        let err = Budget::open(None, CAP, f.clock.clone(), Arc::default()).unwrap_err();
+        assert!(err.to_string().contains("CUA_RELAY_EGRESS_FILE"), "{err}");
+        for bad in [
+            "not json",
+            "",
+            r#"{"period":"2027-13","relayed_bytes":1}"#,
+            r#"{"period":"2027-01","relayed_bytes":-1}"#,
+            r#"{"period":"2027-01"}"#,
+        ] {
+            std::fs::write(&f.path, bad).unwrap();
+            assert!(preflight(Some(&f.path), CAP).is_err(), "{bad}");
+            assert!(f.open(CAP).is_err(), "{bad}");
+            // The evidence stays for the operator.
+            assert_eq!(std::fs::read_to_string(&f.path).unwrap(), bad);
+            // Uncapped, the count only informs.
+            assert_eq!(f.open(0).unwrap().snapshot().used_bytes, 0, "{bad}");
+        }
+        // A volume that takes no writes is a startup error as well.
+        std::fs::remove_file(&f.path).unwrap();
+        let blocked = f._dir.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        let path = Some(blocked.join("egress.json"));
+        assert!(Budget::open(path, CAP, f.clock.clone(), Arc::default()).is_err());
+    }
+
+    #[test]
+    fn a_new_month_starts_at_zero_and_a_past_one_never_returns() {
+        let f = Fixture::new();
+        f.save("2020-01", CAP);
+        assert_eq!(f.open(CAP).unwrap().snapshot().used_bytes, 0);
+        // The clock is behind the file (before it was set after a boot).
+        f.save("2999-12", 1234);
+        let s = f.open(CAP).unwrap().snapshot();
+        assert_eq!((s.period.as_str(), s.used_bytes), ("2999-12", 1234));
+        assert_eq!(f.saved().period, "2999-12");
+
+        f.save(&f.month(), 5000);
+        let b = f.open(CAP).unwrap();
+        assert_eq!(b.snapshot().used_bytes, 5000);
+        let held = b.reserve(Class::Data, MAX_CHUNK).unwrap();
+        let Refusal::LimitReached { resets_at, .. } = spend_all(&b) else {
+            panic!("not the limit");
+        };
+        f.clock.advance(Duration::from_secs(
+            resets_at.saturating_sub(f.clock.unix_secs()),
+        ));
+        assert!(b.check().is_ok());
+        let s = b.snapshot();
+        assert_eq!((s.period, s.used_bytes), (f.month(), 0));
+        // Its first claim is on disk before anything is forwarded.
+        flush(&b);
+        assert_eq!(f.saved().period, f.month());
+        assert!(b.reserve(Class::Data, 1000).is_ok());
+        // Last month's reservation does not touch this month's count.
+        b.settle(held, 0);
+        assert_eq!(b.snapshot().used_bytes, wire_bytes(1000));
+    }
+
+    /// Threads spend across the month's end: the new month is not refused
+    /// for what the old one used.
+    #[test]
+    fn a_rollover_under_load_leaves_the_new_month_open() {
+        let f = Fixture::new();
+        let b = f.open(CAP).unwrap();
+        spend_all(&b);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        if let Ok(r) = b.reserve(Class::Data, 1000) {
+                            b.settle(r, 500);
+                        }
+                    }
+                });
+            }
+            f.clock.advance(Duration::from_secs(32 * 86_400));
+        });
+        assert!(b.check().is_ok());
+        assert!(b.snapshot().used_bytes <= 80 * wire_bytes(500));
+    }
+
+    #[test]
+    fn an_uncapped_relay_counts_and_saves_now_and_then() {
+        let f = Fixture::new();
+        let b = f.open(0).unwrap();
+        assert!(!f.path.exists());
+        assert!(b.reserve(Class::Data, 1000).is_ok());
+        b.tick();
+        flush(&b);
+        assert!(!f.path.exists());
+        f.clock.advance(SAVE_EVERY);
+        b.tick();
+        flush(&b);
+        assert_eq!(f.saved().relayed_bytes, wire_bytes(1000));
+        assert!(b.check().is_ok());
+    }
+}

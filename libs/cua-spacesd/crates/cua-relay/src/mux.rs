@@ -7,12 +7,14 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future as _};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
 use futures_util::task::AtomicWaker;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::egress::{Budget, Refusal, MAX_CHUNK};
 
 /// Largest number of concurrent streams on one machine connection (the
 /// yamux-level cap; [`crate::server::RelayConfig::max_streams_per_machine`]
@@ -336,16 +338,44 @@ pub struct Counters {
     pub from_machine: AtomicU64,
 }
 
-/// A stream wrapper that counts bytes into [`Counters`].
+/// A client stream of a machine: counts its bytes into [`Counters`] and
+/// spends the relay's monthly budget on them. Once the budget refuses, reads
+/// and writes fail and the stream ends.
 pub struct Counted<S> {
     inner: S,
     counters: Arc<Counters>,
+    budget: Arc<Budget>,
+    refused: Arc<OnceLock<Refusal>>,
 }
 
 impl<S> Counted<S> {
     /// Wraps `inner`.
-    pub fn new(inner: S, counters: Arc<Counters>) -> Self {
-        Self { inner, counters }
+    pub fn new(inner: S, counters: Arc<Counters>, budget: Arc<Budget>) -> Self {
+        Self {
+            inner,
+            counters,
+            budget,
+            refused: Arc::default(),
+        }
+    }
+
+    /// Where the refusal that ended the stream is noted. HTTP libraries do
+    /// not hand it back: some keep only the text of an I/O error.
+    pub fn refused(&self) -> Arc<OnceLock<Refusal>> {
+        self.refused.clone()
+    }
+
+    fn refuse<T>(&self, refusal: Refusal) -> Poll<std::io::Result<T>> {
+        let _ = self.refused.set(refusal);
+        Poll::Ready(Err(std::io::Error::other(refusal)))
+    }
+}
+
+/// The bytes a finished read or write moved.
+fn moved(result: &Poll<std::io::Result<usize>>) -> usize {
+    match result {
+        Poll::Ready(Ok(n)) => *n,
+        _ => 0,
     }
 }
 
@@ -355,12 +385,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
-        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(n)) = &result {
-            self.counters
-                .from_machine
-                .fetch_add(*n as u64, Ordering::Relaxed);
-        }
+        let len = buf.len().min(MAX_CHUNK);
+        let reserved = match self.budget.poll_reserve(cx, len) {
+            Poll::Ready(Ok(reserved)) => reserved,
+            Poll::Ready(Err(refusal)) => return self.refuse(refusal),
+            Poll::Pending => return Poll::Pending,
+        };
+        let result = Pin::new(&mut self.inner).poll_read(cx, &mut buf[..len]);
+        let moved = moved(&result);
+        self.budget.settle(reserved, moved);
+        self.counters
+            .from_machine
+            .fetch_add(moved as u64, Ordering::Relaxed);
         result
     }
 }
@@ -371,12 +407,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = &result {
-            self.counters
-                .to_machine
-                .fetch_add(*n as u64, Ordering::Relaxed);
-        }
+        let len = buf.len().min(MAX_CHUNK);
+        let reserved = match self.budget.poll_reserve(cx, len) {
+            Poll::Ready(Ok(reserved)) => reserved,
+            Poll::Ready(Err(refusal)) => return self.refuse(refusal),
+            Poll::Pending => return Poll::Pending,
+        };
+        let result = Pin::new(&mut self.inner).poll_write(cx, &buf[..len]);
+        let moved = moved(&result);
+        self.budget.settle(reserved, moved);
+        self.counters
+            .to_machine
+            .fetch_add(moved as u64, Ordering::Relaxed);
         result
     }
 

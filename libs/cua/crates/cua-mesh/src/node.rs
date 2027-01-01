@@ -123,6 +123,11 @@ impl MeshConfig {
 /// ([`MeshConfig::connect_timeout`]).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long discovery gets to find a direct path once the relay carries no
+/// traffic, before a dial gives up and connections without one are closed:
+/// two rounds of pings with both sides' call-me-maybes.
+const NO_PATH_WAIT: Duration = Duration::from_secs(5);
+
 /// How long a failed dial answers for its peer: callers that waited for it,
 /// and callers arriving right after, fail at once instead of each dialing
 /// (and holding its local connection) for another full timeout.
@@ -331,6 +336,8 @@ pub struct Status {
     pub peers: Vec<PeerStatus>,
     /// Last coordinator error.
     pub last_error: Option<String>,
+    /// Why the relay carries no traffic ([`Mesh::relay_unavailable`]).
+    pub relay_unavailable: Option<String>,
     /// The path pin (`auto` unless set).
     pub prefer: crate::engine::Prefer,
 }
@@ -478,6 +485,11 @@ impl Mesh {
         tokio::spawn(discovery_loop(Arc::downgrade(&inner)));
         // A refused device loses every connection at once.
         tokio::spawn(denial_loop(
+            Arc::downgrade(&inner),
+            inner.control.state.subscribe(),
+        ));
+        // Connections only a relay that stopped could carry end.
+        tokio::spawn(stranded_loop(
             Arc::downgrade(&inner),
             inner.control.state.subscribe(),
         ));
@@ -658,6 +670,7 @@ impl Mesh {
         let state = self.inner.control.state.borrow().clone();
         let prefer = self.inner.engine.prefer();
         let relay_only = self.inner.engine.relay_only();
+        let relay_unavailable = self.relay_unavailable();
         let peers = self
             .inner
             .engine
@@ -668,7 +681,10 @@ impl Mesh {
                 use std::sync::atomic::Ordering::Relaxed;
                 let path = p.path();
                 let rtt_ms = p.rtt().map(|d| d.as_secs_f64() * 1000.0);
-                let (path_kind, why) = path_why(&path, rtt_ms, prefer, relay_only);
+                let (path_kind, why) = match &relay_unavailable {
+                    Some(why) if path == Path::Relay => ("relay".into(), why.clone()),
+                    _ => path_why(&path, rtt_ms, prefer, relay_only),
+                };
                 PeerStatus {
                     node_key: info.node_key,
                     name: info.name.clone(),
@@ -696,6 +712,7 @@ impl Mesh {
             endpoints: self.inner.control_endpoints(),
             peers,
             last_error: state.last_error,
+            relay_unavailable,
             prefer,
         }
     }
@@ -735,10 +752,13 @@ impl Mesh {
             OFFLINE_CONNECT_TIMEOUT.min(self.inner.connect_timeout)
         };
         let mut timed_out = false;
-        let dialed = tokio::time::timeout(
-            within,
-            quic::connect(&self.inner.endpoint, peer.addr(), &peer.quic_pin),
-        )
+        let dial = quic::connect(&self.inner.endpoint, peer.addr(), &peer.quic_pin);
+        let dialed = tokio::time::timeout(within, async {
+            tokio::select! {
+                dialed = dial => dialed,
+                why = self.until_no_path(&peer.node_key) => Err(Error::Unreachable(why)),
+            }
+        })
         .await
         .unwrap_or_else(|_| {
             timed_out = true;
@@ -826,6 +846,33 @@ impl Mesh {
                     .unwrap_or_else(|| "the relay has no mesh coordinator".into())
             })
         })
+    }
+
+    /// Why the relay carries no traffic, while it says so (its monthly limit
+    /// is reached). Peers with a direct path are reached all the same.
+    pub fn relay_unavailable(&self) -> Option<String> {
+        if !self.inner.engine.relay_held() {
+            return None;
+        }
+        self.inner.control.state.borrow().relay_unavailable.clone()
+    }
+
+    /// Resolves, with the reason, once the relay has carried no traffic for
+    /// [`NO_PATH_WAIT`] and no direct path to `peer` was found meanwhile.
+    async fn until_no_path(&self, peer: &PublicKey) -> String {
+        let mut since = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let direct = matches!(self.path(peer), Some(Path::Direct(_)));
+            match self.relay_unavailable().filter(|_| !direct) {
+                None => since = None,
+                Some(why) => {
+                    if since.get_or_insert_with(Instant::now).elapsed() >= NO_PATH_WAIT {
+                        return why;
+                    }
+                }
+            }
+        }
     }
 
     /// The coordinator's refusal of this node, while it stands.
@@ -1340,6 +1387,63 @@ async fn denial_loop(
         }
         for i in inner.inbound.lock().expect("inbound").drain(..) {
             i.conn.close(3u32.into(), b"device refused");
+        }
+    }
+}
+
+/// Closes the connections no path carries once the relay stopped forwarding
+/// ([`ControlState::relay_unavailable`]): their streams would hang until the
+/// idle timeout, and the next one would join them instead of hearing why.
+async fn stranded_loop(
+    inner: std::sync::Weak<Inner>,
+    mut rx: tokio::sync::watch::Receiver<coord::ControlState>,
+) {
+    loop {
+        if rx
+            .wait_for(|s| s.relay_unavailable.is_some())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut since: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(inner) = inner.upgrade() else { return };
+            let why = inner.control.state.borrow().relay_unavailable.clone();
+            let Some(why) = why else { break };
+            if !inner.engine.relay_held() {
+                // It did not repeat itself: nothing to watch until it does.
+                // Looked at again under the state's lock, which a new notice
+                // takes after it set the hold.
+                inner.control.state.send_if_modified(|s| {
+                    !inner.engine.relay_held() && s.relay_unavailable.take().is_some()
+                });
+                break;
+            }
+            if since.get_or_insert_with(Instant::now).elapsed() < NO_PATH_WAIT {
+                continue;
+            }
+            let stranded = |peer: &PublicKey| {
+                !inner
+                    .engine
+                    .peer(peer)
+                    .is_some_and(|p| matches!(p.path(), Path::Direct(_)))
+            };
+            inner.conns.lock().await.retain(|peer, c| {
+                let gone = stranded(peer);
+                if gone {
+                    c.close(6u32.into(), why.as_bytes());
+                }
+                !gone
+            });
+            inner.inbound.lock().expect("inbound").retain(|i| {
+                let gone = stranded(&i.peer);
+                if gone {
+                    i.conn.close(6u32.into(), why.as_bytes());
+                }
+                !gone
+            });
         }
     }
 }

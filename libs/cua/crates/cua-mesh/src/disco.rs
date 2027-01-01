@@ -61,6 +61,30 @@ pub fn is_disco(packet: &[u8]) -> bool {
     packet.len() >= HEADER && &packet[..4] == MAGIC
 }
 
+/// The Poly1305 tag that ends every sealed message.
+const TAG: usize = 16;
+const PING: usize = 1 + 12 + 32;
+const PONG: usize = 1 + 12 + ADDR;
+/// An endpoint on the wire.
+const ADDR: usize = 18;
+/// Most endpoints in one call-me-maybe.
+const MAX_ENDPOINTS: usize = 32;
+
+/// Whether `packet` has the version and the exact size of a sealed ping,
+/// pong or call-me-maybe: all that someone who cannot open it (the relay)
+/// can check.
+pub fn is_well_formed(packet: &[u8]) -> bool {
+    if !is_disco(packet) || packet[4] != VERSION {
+        return false;
+    }
+    let Some(message) = (packet.len() - HEADER).checked_sub(TAG) else {
+        return false;
+    };
+    message == PING
+        || message == PONG
+        || (message % ADDR == 1 && message <= 1 + MAX_ENDPOINTS * ADDR)
+}
+
 /// The sender's disco key of a disco packet.
 pub fn sender(packet: &[u8]) -> Option<PublicKey> {
     if !is_disco(packet) || packet[4] != VERSION {
@@ -172,7 +196,7 @@ fn encode(msg: &Message) -> Vec<u8> {
         }
         Message::CallMeMaybe { endpoints } => {
             out.push(3);
-            for e in endpoints.iter().take(32) {
+            for e in endpoints.iter().take(MAX_ENDPOINTS) {
                 put_addr(&mut out, e);
             }
         }
@@ -191,9 +215,11 @@ fn decode(b: &[u8]) -> Option<Message> {
             tx: rest[..12].try_into().ok()?,
             src: get_addr(&rest[12..])?,
         }),
-        3 if rest.len() % 18 == 0 && rest.len() <= 32 * 18 => Some(Message::CallMeMaybe {
-            endpoints: rest.chunks(18).filter_map(get_addr).collect(),
-        }),
+        3 if rest.len() % ADDR == 0 && rest.len() <= MAX_ENDPOINTS * ADDR => {
+            Some(Message::CallMeMaybe {
+                endpoints: rest.chunks(ADDR).filter_map(get_addr).collect(),
+            })
+        }
         _ => None,
     }
 }
@@ -231,9 +257,35 @@ mod tests {
         for m in msgs {
             let p = ab.seal(&m);
             assert!(is_disco(&p));
+            assert!(is_well_formed(&p));
             assert_eq!(sender(&p), Some(a.public()));
             assert_eq!(ba.open(&p), Some(m));
         }
+    }
+
+    #[test]
+    fn only_the_sizes_of_real_messages_are_well_formed() {
+        let a = SecretKey::generate();
+        let b = SecretKey::generate();
+        let seal = |n: usize| {
+            Sealer::new(&a, &b.public()).seal(&Message::CallMeMaybe {
+                endpoints: vec!["203.0.113.7:41641".parse().unwrap(); n],
+            })
+        };
+        assert!(is_well_formed(&seal(0)));
+        // More endpoints than fit are left out.
+        let largest = seal(40);
+        assert!(is_well_formed(&largest));
+        for extra in [1, 18, 60_000] {
+            let mut padded = largest.clone();
+            padded.resize(largest.len() + extra, 0);
+            assert!(is_disco(&padded));
+            assert!(!is_well_formed(&padded), "{extra} bytes more");
+        }
+        let mut version = largest.clone();
+        version[4] = 2;
+        assert!(!is_well_formed(&version));
+        assert!(!is_well_formed(&largest[..HEADER]));
     }
 
     #[test]

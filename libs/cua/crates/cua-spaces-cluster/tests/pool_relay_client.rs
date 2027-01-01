@@ -262,3 +262,28 @@ async fn a_write_too_large_for_the_log_does_not_stop_the_pool() {
     assert_eq!(small.unwrap().len(), 1);
     coord.stop();
 }
+
+/// A relay at its monthly traffic limit answers for itself: that is its
+/// refusal, not a coordinator's answer that came without a seal.
+#[tokio::test]
+async fn a_relay_at_its_monthly_limit_is_a_refusal_with_its_reason() {
+    let app = Router::new().route(
+        "/v1/pool/rpc",
+        post(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "code": "relay_monthly_limit_reached",
+                    "error": "relay monthly limit reached",
+                })),
+            )
+        }),
+    );
+    let pool = relay_pool(&serve(app).await);
+    let e = pool.rpc("submit", json!({}), json!({})).await.unwrap_err();
+    let cua_spaces_cluster::pool::relay::PoolError::Refused { code, message, .. } = e else {
+        panic!("{e:?}");
+    };
+    assert_eq!(code, "relay_monthly_limit_reached");
+    assert_eq!(message, "relay monthly limit reached");
+}

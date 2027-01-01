@@ -1205,3 +1205,114 @@ async fn a_finished_forward_connection_ends_cleanly() {
     drop(tcp);
     assert_eq!(far.await.unwrap(), b"bye");
 }
+
+/// At the relay's monthly limit, a node pinned to the relay moves to a direct
+/// path and its open stream goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_relay_limit_relayed_streams_move_to_a_direct_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let machine = node(&coord, NodeKind::Machine, dir.path(), "m", false).await;
+    let client = node(&coord, NodeKind::Client, dir.path(), "c", false).await;
+    for m in [&machine, &client] {
+        m.set_prefer(cua_mesh::Prefer::Relay);
+    }
+    serve_echo(&machine);
+    wait_peer(&client, &machine.node_key()).await;
+    let mut s = client
+        .open_stream(&machine.node_key(), "echo", None)
+        .await
+        .unwrap();
+    roundtrip(&mut s, 64 * 1024).await;
+    assert!(coord.relayed_bytes() > 64 * 1024);
+    assert_eq!(client.relay_unavailable(), None);
+
+    coord.set_relay_limited(true);
+    roundtrip(&mut s, 64 * 1024).await;
+    assert!(
+        client
+            .relay_unavailable()
+            .is_some_and(|why| why.contains("monthly limit")),
+    );
+    wait_path(&client, &machine.node_key(), true, READY).await;
+}
+
+/// Without a direct path, the limit is the error, for a new stream and for
+/// one that was open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_relay_limit_a_peer_without_a_direct_path_fails_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    coord.disable_discovery();
+    let machine = node(&coord, NodeKind::Machine, dir.path(), "m", false).await;
+    let client = node(&coord, NodeKind::Client, dir.path(), "c", false).await;
+    serve_echo(&machine);
+    wait_peer(&client, &machine.node_key()).await;
+    let mut open = client
+        .open_stream(&machine.node_key(), "echo", None)
+        .await
+        .unwrap();
+    roundtrip(&mut open, 1024).await;
+
+    coord.set_relay_limited(true);
+    open.write_all(b"x").await.unwrap();
+    let mut byte = [0u8; 1];
+    let ended = tokio::time::timeout(Duration::from_secs(15), open.read_exact(&mut byte))
+        .await
+        .expect("the stream ends instead of hanging");
+    assert!(ended.is_err());
+
+    let started = std::time::Instant::now();
+    let err = client
+        .open_stream(&machine.node_key(), "echo", None)
+        .await
+        .expect_err("no path");
+    assert!(
+        err.to_string().contains("relay monthly limit reached"),
+        "{err}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(12));
+    assert!(client.control_state().connected);
+    let status = client.status();
+    assert!(status.relay_unavailable.is_some());
+    assert!(status.peers[0].why.contains("monthly limit"), "{status:?}");
+}
+
+/// A relay that comes back with room again is used at once: what it said on
+/// the connection before does not hold traffic back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_comes_back_with_room_carries_traffic_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    coord.disable_discovery();
+    let machine = node(&coord, NodeKind::Machine, dir.path(), "m", false).await;
+    let client = node(&coord, NodeKind::Client, dir.path(), "c", false).await;
+    serve_echo(&machine);
+    wait_peer(&client, &machine.node_key()).await;
+    coord.set_relay_limited(true);
+    client
+        .open_stream(&machine.node_key(), "echo", None)
+        .await
+        .expect_err("no path");
+    assert!(client.relay_unavailable().is_some());
+
+    let welcomes = coord.welcomes();
+    coord.set_relay_limited(false);
+    coord.restart().await;
+    // Well within the time the notice holds traffic back.
+    let back = async {
+        while coord.welcomes() < welcomes + 2 || !client.control_state().connected {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_peer(&client, &machine.node_key()).await;
+        assert_eq!(client.relay_unavailable(), None);
+        let mut s = client
+            .open_stream(&machine.node_key(), "echo", None)
+            .await
+            .expect("the relay carries it");
+        roundtrip(&mut s, 64 * 1024).await;
+    };
+    tokio::time::timeout(Duration::from_secs(18), back)
+        .await
+        .expect("traffic resumes");
+}

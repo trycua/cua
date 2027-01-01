@@ -231,6 +231,15 @@ pub struct RelayConfig {
     /// Where the mesh registry persists (default: next to the state file,
     /// `<state>.mesh.json`; in memory without one).
     pub mesh_file: Option<PathBuf>,
+    /// Hard cap on the bytes this relay forwards per UTC month, over the mesh
+    /// and the tunnels together (0: unlimited). Needs `egress_file` or
+    /// `state_file`. See [`crate::egress`].
+    pub monthly_cap_bytes: u64,
+    /// Where this month's count persists (default: next to the state file,
+    /// `<state>.egress.json`).
+    pub egress_file: Option<PathBuf>,
+    /// The clock the months are read from (only tests advance it).
+    pub egress_clock: crate::clock::Clock,
     /// Free-space reserve and per-account quota for pool writes (see
     /// [`crate::storage`]).
     pub storage_limits: crate::storage::StorageLimits,
@@ -278,6 +287,13 @@ pub struct RelayConfig {
     pub cors_origins: CorsOrigins,
 }
 
+impl RelayConfig {
+    /// The file of the monthly traffic count, when there is one.
+    pub fn egress_path(&self) -> Option<PathBuf> {
+        crate::egress::count_file(self.egress_file.as_deref(), self.state_file.as_deref())
+    }
+}
+
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
@@ -314,6 +330,9 @@ impl Default for RelayConfig {
             machine_window_bytes: crate::mux::DEFAULT_WINDOW_BYTES,
             mesh: crate::mesh::MeshConfig::default(),
             mesh_file: None,
+            monthly_cap_bytes: 0,
+            egress_file: None,
+            egress_clock: crate::clock::Clock::default(),
             storage_limits: crate::storage::StorageLimits::default(),
             push: None,
             #[cfg(feature = "hosted")]
@@ -595,6 +614,8 @@ pub struct Relay {
     pub(crate) streams_refused: Arc<AtomicU64>,
     /// The mesh coordinator's registry and connections.
     pub(crate) mesh: Arc<crate::mesh::MeshState>,
+    /// The monthly cap on everything the relay forwards.
+    pub(crate) budget: Arc<crate::egress::Budget>,
     /// Each account's pool: coordinator lease, job log, mailbox.
     pub(crate) pool: Arc<crate::pool::PoolState>,
     /// The state volume's health (write failures, budget, probe).
@@ -692,10 +713,8 @@ impl Relay {
             .state_file
             .as_ref()
             .or(devices_file.as_ref())
-            .map(|p| match p.parent() {
-                Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-                _ => PathBuf::from("."),
-            });
+            .or(config.egress_file.as_ref())
+            .map(|p| crate::handover::dir_of(p));
         if let Some(dir) = &state_dir {
             std::fs::create_dir_all(dir)?;
         }
@@ -771,6 +790,12 @@ impl Relay {
             mesh_file,
             storage.clone(),
         )?);
+        let budget = Arc::new(crate::egress::Budget::open(
+            config.egress_path(),
+            config.monthly_cap_bytes,
+            config.egress_clock.clone(),
+            storage.clone(),
+        )?);
         let pool = Arc::new(crate::pool::PoolState::open_with(
             config.state_file.as_ref().map(|p| p.with_extension("pool")),
             storage.clone(),
@@ -818,6 +843,7 @@ impl Relay {
             global_streams: Arc::default(),
             streams_refused: Arc::default(),
             mesh,
+            budget,
             pool,
             storage,
             meter,
@@ -914,6 +940,11 @@ impl Relay {
     /// The mesh coordinator (registry, connections, counters).
     pub fn mesh(&self) -> &Arc<crate::mesh::MeshState> {
         &self.mesh
+    }
+
+    /// The monthly traffic budget.
+    pub fn budget(&self) -> &Arc<crate::egress::Budget> {
+        &self.budget
     }
 
     /// The relay's allowance meter.
@@ -1598,6 +1629,7 @@ impl Relay {
             crate::mesh::spawn(&self);
         }
         self.meter.spawn();
+        self.budget.spawn();
         {
             let relay = self.clone();
             tokio::spawn(async move {
@@ -1628,6 +1660,7 @@ impl Relay {
                 // across a restart.
                 handle.meter.persist(true);
                 handle.mesh.flush_last_seen();
+                handle.budget.save();
                 handle.flush_state().await;
             }
         };
@@ -1893,7 +1926,7 @@ fn refuse(
     code: GrpcCode,
     message: impl Into<String>,
 ) -> Response {
-    refuse_as(headers, status, code, message, None)
+    refuse_as(headers, status, code, message, &[])
 }
 
 /// The `code` of the JSON body an offline computer is refused with.
@@ -2015,17 +2048,63 @@ fn refuse_offline(headers: &HeaderMap, id: &str) -> Response {
     response
 }
 
+/// Refuses a request because the relay forwards no more traffic for now:
+/// `503` with the reason in plain words, its code in `x-cua-relay-error`, and
+/// when to come back.
+fn refuse_over_budget(
+    relay: &Relay,
+    headers: &HeaderMap,
+    refusal: crate::egress::Refusal,
+) -> Response {
+    let wait = over_budget_wait(relay, &refusal);
+    let wait_ms = wait.saturating_mul(1000).to_string();
+    let response = refuse_as(
+        headers,
+        StatusCode::SERVICE_UNAVAILABLE,
+        GrpcCode::ResourceExhausted,
+        refusal.message(),
+        &[("kind", refusal.code()), ("retry_after_ms", &wait_ms)],
+    );
+    mark_over_budget(response, &refusal, wait)
+}
+
+/// Seconds after which a request refused with `refusal` is worth repeating.
+pub(crate) fn over_budget_wait(relay: &Relay, refusal: &crate::egress::Refusal) -> u64 {
+    match refusal {
+        crate::egress::Refusal::LimitReached { resets_at, .. } => resets_at
+            .saturating_sub(relay.budget.clock().unix_secs())
+            .max(1),
+        crate::egress::Refusal::Unsaved | crate::egress::Refusal::Claiming => 5,
+    }
+}
+
+/// The headers every answer refused with `refusal` carries.
+pub(crate) fn mark_over_budget(
+    mut response: Response,
+    refusal: &crate::egress::Refusal,
+    wait: u64,
+) -> Response {
+    let h = response.headers_mut();
+    h.insert(
+        "x-cua-relay-error",
+        HeaderValue::from_static(refusal.code()),
+    );
+    h.insert(header::RETRY_AFTER, HeaderValue::from(wait));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// The `ErrorInfo.metadata["kind"]` of a refused thread grant
 /// ([`thread_grant`]): clients tell it from any other refusal by it.
 pub const THREAD_GRANT_REFUSED: &str = "thread_grant_refused";
 
-/// [`refuse`], typed with `kind` (`ErrorInfo.metadata["kind"]`) when given.
+/// [`refuse`], with `ErrorInfo.metadata` for clients to match on (`kind`).
 fn refuse_as(
     headers: &HeaderMap,
     status: StatusCode,
     code: GrpcCode,
     message: impl Into<String>,
-    kind: Option<&str>,
+    metadata: &[(&str, &str)],
 ) -> Response {
     let message = message.into();
     let content_type = headers
@@ -2046,7 +2125,7 @@ fn refuse_as(
     let details = {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD_NO_PAD
-            .encode(status_details(code, &message, kind))
+            .encode(status_details(code, &message, metadata))
     };
     Response::builder()
         .status(StatusCode::OK)
@@ -2080,7 +2159,7 @@ fn put_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
 /// `google.rpc.Status{code, message, details: [Any(cua.env.v1.ErrorInfo)]}`,
 /// encoded by hand so the relay needs no protobuf toolchain. `ErrorInfo`
 /// reasons follow `cua.env.v1.ErrorReason`.
-fn status_details(code: GrpcCode, message: &str, kind: Option<&str>) -> Vec<u8> {
+fn status_details(code: GrpcCode, message: &str, metadata: &[(&str, &str)]) -> Vec<u8> {
     let reason: u64 = match code {
         GrpcCode::Unauthenticated => 1,  // ERROR_REASON_UNAUTHENTICATED
         GrpcCode::PermissionDenied => 3, // ERROR_REASON_PERMISSION_DENIED
@@ -2094,11 +2173,11 @@ fn status_details(code: GrpcCode, message: &str, kind: Option<&str>) -> Vec<u8> 
         put_varint(&mut info, reason);
     }
     put_bytes(&mut info, 2, message.as_bytes());
-    if let Some(kind) = kind {
-        // `map<string, string> metadata = 4`: one {key, value} entry.
+    for (key, value) in metadata {
+        // `map<string, string> metadata = 4`: one {key, value} entry each.
         let mut entry = Vec::new();
-        put_bytes(&mut entry, 1, b"kind");
-        put_bytes(&mut entry, 2, kind.as_bytes());
+        put_bytes(&mut entry, 1, key.as_bytes());
+        put_bytes(&mut entry, 2, value.as_bytes());
         put_bytes(&mut info, 4, &entry);
     }
     let mut any = Vec::new();
@@ -2486,6 +2565,7 @@ async fn metrics(State(relay): State<Relay>, headers: HeaderMap) -> Response {
         .unwrap_or_default();
     text.push_str(&relay.conns.render());
     text.push_str(&relay.mesh.metrics());
+    text.push_str(&relay.budget.metrics());
     text.push_str(&crate::auth_log::metrics());
     text.push_str(&crate::process_memory::metrics());
     text.push_str(&format!(
@@ -3438,14 +3518,14 @@ async fn authorize_account_client(
                     StatusCode::FORBIDDEN,
                     GrpcCode::PermissionDenied,
                     message,
-                    Some(THREAD_GRANT_REFUSED),
+                    &[("kind", THREAD_GRANT_REFUSED)],
                 ),
                 ThreadGrant::Granted { space, .. } => refuse_as(
                     headers,
                     StatusCode::FORBIDDEN,
                     GrpcCode::PermissionDenied,
                     format!("relay:{space} is not a Space this computer provides"),
-                    Some(THREAD_GRANT_REFUSED),
+                    &[("kind", THREAD_GRANT_REFUSED)],
                 ),
             });
         }
@@ -3639,7 +3719,7 @@ async fn authorize_account_client(
                             StatusCode::FORBIDDEN,
                             GrpcCode::PermissionDenied,
                             message,
-                            Some(THREAD_GRANT_REFUSED),
+                            &[("kind", THREAD_GRANT_REFUSED)],
                         ));
                     }
                     ThreadGrant::Granted { space, role, teams } => (role, teams, Some(space)),
@@ -4421,6 +4501,11 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let Some(machine) = machine else {
         return refuse_offline(request.headers(), &id);
     };
+    // Checked before the stream opens, so a client hears why instead of
+    // losing a stream that starts and dies.
+    if let Err(refusal) = relay.budget.check() {
+        return refuse_over_budget(&relay, request.headers(), refusal);
+    }
     if machine.active.fetch_add(1, Ordering::SeqCst) >= relay.config.max_streams_per_machine {
         machine.active.fetch_sub(1, Ordering::SeqCst);
         return refuse(
@@ -4577,7 +4662,21 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             )
         }
     };
-    let io = TokioIo::new(Counted::new(stream, machine.counters.clone()).compat());
+    let stream = Counted::new(stream, machine.counters.clone(), relay.budget.clone());
+    // The budget can still run out once the stream is open: the client hears
+    // that, and not that the computer failed.
+    let refused = stream.refused();
+    let content_type: HeaderMap = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| (header::CONTENT_TYPE, v.clone()))
+        .into_iter()
+        .collect();
+    let failed = |step: &str, e: hyper::Error| match refused.get() {
+        Some(refusal) => refuse_over_budget(&relay, &content_type, *refusal),
+        None => text(StatusCode::BAD_GATEWAY, format!("{step}: {e}")),
+    };
+    let io = TokioIo::new(stream.compat());
 
     let is_upgrade =
         request.version() <= Version::HTTP_11 && request.headers().contains_key(header::UPGRADE);
@@ -4591,7 +4690,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         let (mut sender, connection) =
             match hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await {
                 Ok(pair) => pair,
-                Err(e) => return text(StatusCode::BAD_GATEWAY, format!("h2 handshake: {e}")),
+                Err(e) => return failed("h2 handshake", e),
             };
         // hyper drives the h2 connection on its own task, so the response
         // body (not the connection future) carries the guard and the cut.
@@ -4653,13 +4752,13 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
                 }
                 response.map(|b| Body::new(GuardedBody::new(b, body_guard, body_cut)))
             }
-            Err(e) => text(StatusCode::BAD_GATEWAY, format!("forward: {e}")),
+            Err(e) => failed("forward", e),
         };
     }
 
     let (mut sender, connection) = match hyper::client::conn::http1::handshake(io).await {
         Ok(pair) => pair,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, format!("h1 handshake: {e}")),
+        Err(e) => return failed("h1 handshake", e),
     };
     let upgrade_cut = cut.clone();
     // The upgraded socket outlives the HTTP connection task; both hold the
@@ -4686,7 +4785,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     }
     let mut response = match sender.send_request(request).await {
         Ok(r) => r,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, format!("forward: {e}")),
+        Err(e) => return failed("forward", e),
     };
     if let Some(client) = &ticket_client {
         if crate::viewer::refused_by_machine(response.status(), response.headers()) {

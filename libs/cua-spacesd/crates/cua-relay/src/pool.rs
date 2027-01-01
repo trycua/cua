@@ -27,6 +27,11 @@
 //!   until they are written to whoever they are for ([`Mailbox`]); past
 //!   either limit a request is refused (`429` `busy`, `503` `retry`). A
 //!   sender that times out or disconnects takes its request with it.
+//! - **Traffic.** What a device gets that another one sent (taken requests,
+//!   answers, log pages, snapshots, the keyring) spends the relay's monthly
+//!   budget as it leaves ([`crate::egress`]). Once that refuses, so do these
+//!   calls and new requests (`503` with its code); the lease, appends and
+//!   snapshot writes, which are passed on to nobody, go on.
 //! - **Keys.** What jobs are and produce never reaches this relay in the
 //!   clear: the devices seal it end to end (`cua-spaces-cluster`'s
 //!   `pool::seal`). The relay keeps each device's certified pool key
@@ -1243,6 +1248,27 @@ fn refused(r: &Refusal) -> Response {
         .into_response()
 }
 
+/// Whether the relay's monthly budget lets it pass anything on now.
+fn admit(relay: &Relay) -> Result<(), Response> {
+    relay.budget.check().map_err(|refusal| {
+        let wait = crate::server::over_budget_wait(relay, &refusal);
+        let response = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "code": refusal.code(), "error": refusal.message(),
+                "retryable": true, "retry_after_ms": wait.saturating_mul(1000),
+            })),
+        );
+        crate::server::mark_over_budget(response.into_response(), &refusal, wait)
+    })
+}
+
+/// `response` carries what another device sent: it spends the relay's
+/// monthly budget as it leaves.
+fn metered(relay: &Relay, response: Response) -> Response {
+    response.map(|body| Body::new(crate::egress::Metered::new(body, relay.budget.clone())))
+}
+
 pub(crate) fn routes() -> Router<Relay> {
     let limit = DefaultBodyLimit::max;
     Router::new()
@@ -1805,6 +1831,9 @@ async fn read_log(
     PoolCaller(who, _): PoolCaller,
     Query(q): Query<ReadQuery>,
 ) -> Response {
+    if let Err(r) = admit(&relay) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1845,7 +1874,7 @@ async fn read_log(
         })
     })
     .await;
-    counted(body)
+    metered(&relay, counted(body))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1959,6 +1988,9 @@ async fn put_snapshot(
 }
 
 async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
+    if let Err(r) = admit(&relay) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1971,7 +2003,7 @@ async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCalle
         })
     })
     .await;
-    counted(body)
+    metered(&relay, counted(body))
 }
 
 #[derive(Deserialize)]
@@ -1991,6 +2023,9 @@ async fn rpc(
     PoolCaller(who, device): PoolCaller,
     Json(body): Json<RpcBody>,
 ) -> Response {
+    if let Err(r) = admit(&relay) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -2051,7 +2086,13 @@ async fn rpc(
     };
     drop(meta);
     relay.pool.notifier(&who.account).notify_waiters();
-    ticket.response(RPC_WAIT).await
+    let response = ticket.response(RPC_WAIT).await;
+    // The budget may have run out meanwhile, before the holder got the
+    // request or now that its answer is here: that is the answer then.
+    match admit(&relay) {
+        Ok(()) => metered(&relay, response),
+        Err(r) => r,
+    }
 }
 
 #[derive(Deserialize)]
@@ -2085,8 +2126,15 @@ async fn take(
                 )
                     .into_response();
             }
+            // Before they leave the mailbox: a request the relay cannot pass
+            // on would be lost.
+            if a.mailbox.len() > 0 {
+                if let Err(r) = admit(&relay) {
+                    return r;
+                }
+            }
             if let Some(requests) = a.mailbox.take(TAKE_MAX_BYTES) {
-                return requests.response(StatusCode::OK);
+                return metered(&relay, requests.response(StatusCode::OK));
             }
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -2229,6 +2277,9 @@ async fn member(
 
 /// The account's keyring, its version and members.
 async fn read_keys(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
+    if let Err(r) = admit(&relay) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -2237,11 +2288,11 @@ async fn read_keys(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -
     let a = pool.lock().await;
     let members = a.members(&devices);
     let stale = a.keys.keyring.as_ref().is_some_and(|k| k.stale(&members));
-    Json(json!({
+    let keys = Json(json!({
         "keyring": a.keys.keyring, "version": a.keys.version,
         "members": members, "stale": stale,
-    }))
-    .into_response()
+    }));
+    metered(&relay, keys.into_response())
 }
 
 #[derive(Deserialize)]

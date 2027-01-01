@@ -16,6 +16,10 @@ use crate::coordinator::journal::{Journal, JournalError, LogEntry, LogReader};
 use crate::pool::keys::{KeyDirectory, KeyError, KeyState};
 use crate::pool::seal::{Keyring, Member};
 
+/// The relay's codes for passing nothing on for now: its monthly traffic
+/// limit is reached, or it cannot save how much it used.
+pub(crate) const RELAY_STOPPED: [&str; 2] = ["relay_monthly_limit_reached", "relay_usage_unsaved"];
+
 /// What authenticates this device to the relay: the account token and the
 /// device session header, fetched per call (they refresh).
 #[async_trait]
@@ -303,7 +307,8 @@ impl RelayPool {
     /// ([`crate::pool::seal`]); `meta` is what the relay may read (a
     /// submit's run, job count and placement, for the account's audit). No
     /// coordinator (or it changed meanwhile) is [`PoolError::Refused`]
-    /// with `no_coordinator` (or `retry`); keys that changed, `rekey`.
+    /// with `no_coordinator` (or `retry`); keys that changed, `rekey`; a
+    /// relay that passes nothing on, one of [`RELAY_STOPPED`].
     pub async fn rpc(
         &self,
         method: &str,
@@ -320,6 +325,11 @@ impl RelayPool {
             .await?;
         let code = v["code"].as_str().unwrap_or_default();
         match (status, code) {
+            (503, code) if RELAY_STOPPED.contains(&code) => Err(PoolError::Refused {
+                code: code.to_string(),
+                message: v["error"].as_str().unwrap_or_default().to_string(),
+                body: v,
+            }),
             // The relay itself has no pool API. A coordinator's own answer is
             // sealed whatever its status: its 404 ("no session NAME") is the
             // answer, not a relay without the API (taking it for that made the

@@ -20,6 +20,8 @@ wheel, and caches it.
 | `CUA_CLI_DOWNLOAD_BASE` | Download the archives from a mirror (or `file:///dir/`); hashes still apply. |
 | `CUA_CLI_CACHE_DIR` | Where downloaded CLIs are kept. |
 
+A leading `~` in `CUA_CLI_BINARY` and `CUA_CLI_CACHE_DIR` is your home directory.
+
 `python -m cua_cli fetch` downloads it ahead of time, for example in a Docker
 image build. The CLI also installs standalone, without Python:
 

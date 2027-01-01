@@ -12,6 +12,7 @@ Overrides (offline, air-gapped or pinned installs):
   CUA_CLI_DOWNLOAD_BASE  fetch the archives from this URL (a mirror, or
                          file:///dir/ holding them); the hashes still apply
   CUA_CLI_CACHE_DIR      where downloaded CLIs live
+A leading `~` in the two paths is the home directory.
 
 `python -m cua_cli fetch` downloads ahead of time (for Docker images and CI);
 `python -m cua_cli path` prints the binary it would run.
@@ -72,14 +73,31 @@ def platform_key() -> str:
     return f"{system}-{arch}"
 
 
+def _absolute(path: str) -> Path:
+    """`path` with `~` expanded (a Dockerfile or an MCP config sets it as
+    written), still valid after the process changes directory."""
+    try:
+        return Path(path).expanduser().absolute()
+    except RuntimeError as e:
+        raise FetchError(
+            f"cannot find the home directory for {path}: set HOME, or {CACHE_ENV} or {BINARY_ENV} to an absolute path"
+        ) from e
+
+
+def _override() -> Path | None:
+    """The `cua` executable $CUA_CLI_BINARY names, if set."""
+    path = os.environ.get(BINARY_ENV)
+    return _absolute(path) if path else None
+
+
 def cache_root() -> Path:
     if os.environ.get(CACHE_ENV):
-        return Path(os.environ[CACHE_ENV])
+        return _absolute(os.environ[CACHE_ENV])
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Caches" / "cua" / "cli"
+        return _absolute("~/Library/Caches") / "cua" / "cli"
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "cua" / "cli"
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "cua" / "cli"
+        return _absolute(os.environ.get("LOCALAPPDATA") or "~/AppData/Local") / "cua" / "cli"
+    return _absolute(os.environ.get("XDG_CACHE_HOME") or "~/.cache") / "cua" / "cli"
 
 
 def _cached(manifest: dict, key: str) -> Path:
@@ -214,15 +232,15 @@ def fetch(manifest: dict | None = None, *, quiet: bool = False) -> Path:
 
 def installed() -> Path | None:
     """What `binary()` returns when that needs no download, else None."""
-    override = os.environ.get(BINARY_ENV)
-    if override:
-        return Path(override)
-    if bundled().is_file():
-        return bundled()
-    manifest = release()
-    if manifest is None:
-        return None
     try:
+        override = _override()
+        if override:
+            return override
+        if bundled().is_file():
+            return bundled()
+        manifest = release()
+        if manifest is None:
+            return None
         _, asset, final = _target(manifest)
         return final / EXE if _verified(final, asset["sha256"]) else None
     except (FetchError, OSError):
@@ -232,9 +250,9 @@ def installed() -> Path | None:
 def binary() -> Path:
     """Path of the `cua` executable: $CUA_CLI_BINARY, the bundled binary, or
     the verified download of this release (fetched on first use)."""
-    override = os.environ.get(BINARY_ENV)
+    override = _override()
     if override:
-        return Path(override)
+        return override
     if bundled().is_file():
         return bundled()
     if release() is not None:

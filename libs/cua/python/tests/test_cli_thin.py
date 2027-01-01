@@ -207,6 +207,61 @@ def test_an_unwritable_cache_is_a_fetch_error(cli, tmp_path, monkeypatch):
         cli.fetch(manifest, quiet=True)
 
 
+def set_home(monkeypatch, home: Path) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+
+
+@pytest.mark.parametrize("value", ["~/.cache/my-cua", "~"])
+def test_a_tilde_cache_is_in_the_home_directory_and_downloaded_once(cli, tmp_path, monkeypatch, value):
+    """A Dockerfile `ENV` or an MCP config passes `~` on unexpanded."""
+    path, manifest = served(cli, tmp_path)
+    set_home(monkeypatch, tmp_path / "home")
+    monkeypatch.setenv(cli.CACHE_ENV, value)
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(project)
+    exe = cli.fetch(manifest, quiet=True)
+    assert exe == Path(value.replace("~", str(tmp_path / "home"))) / "9.9.9" / cli.platform_key() / cli.EXE
+    path.unlink()  # a second download would fail
+    monkeypatch.chdir(other)
+    assert cli.fetch(manifest, quiet=True) == exe
+    assert [*project.iterdir(), *other.iterdir()] == []
+
+
+def test_a_cli_in_a_relative_cache_survives_a_change_of_directory(cli, tmp_path, monkeypatch):
+    _, manifest = served(cli, tmp_path)
+    monkeypatch.setattr(cli, "release", lambda: manifest)
+    monkeypatch.setenv(cli.CACHE_ENV, "ci-cache")
+    monkeypatch.chdir(tmp_path)
+    fetched, found = cli.fetch(quiet=True), cli.installed()
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    assert fetched == found
+    assert fetched.is_absolute() and fetched.is_file()
+
+
+def test_an_explicit_binary_may_be_relative_or_in_the_home_directory(cli, tmp_path, monkeypatch):
+    set_home(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    for value in ("~/bin/cua", os.path.join("bin", "cua")):
+        monkeypatch.setenv(cli.BINARY_ENV, value)
+        assert cli.binary() == cli.installed() == tmp_path / "bin" / "cua"
+
+
+def test_no_home_directory_is_a_fetch_error(cli, tmp_path, monkeypatch):
+    """A container user with no passwd entry and no HOME."""
+    _, manifest = served(cli, tmp_path)
+    monkeypatch.setattr(cli, "release", lambda: manifest)
+    for name in (cli.CACHE_ENV, "XDG_CACHE_HOME", "LOCALAPPDATA"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(os.path, "expanduser", lambda path: path)
+    with pytest.raises(cli.FetchError, match=cli.CACHE_ENV):
+        cli.binary()
+    assert cli.installed() is None
+
+
 def test_platform_keys_match_the_release_archives(cli):
     sys.path.insert(0, str(SRC.parents[2]))
     try:

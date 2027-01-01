@@ -1350,6 +1350,54 @@ async fn invalid_holds_send_no_input() {
     assert!(steps(&desk).is_empty());
 }
 
+/// Without its modifiers, cmd+w types a "w" and a cmd+click replaces the
+/// selection, so a list that cannot be read sends nothing.
+#[tokio::test]
+async fn modifiers_that_cannot_be_read_send_no_input() {
+    let window = json!({"pid": 4, "window_id": 9});
+    let point = json!({"pid": 4, "window_id": 9, "x": 1, "y": 1});
+    let path = json!({"pid": 4, "window_id": 9, "path": [[0, 0], [5, 5]]});
+    let desktop_point = json!({"scope": "desktop", "x": 1, "y": 1});
+    let desktop_path = json!({"scope": "desktop", "path": [[0, 0], [5, 5]]});
+    let key = |name: &str| {
+        let mut args = window.clone();
+        args["key"] = json!(name);
+        args
+    };
+    let desk = os(Acts::default());
+    let tools = [Operation::PressKey, Operation::Click, Operation::Drag];
+    let session = with_tools(&desk, &tools).session(Default::default());
+    for (tool, field, base) in [
+        ("press_key", "modifiers", key("w")),
+        ("press_key", "modifiers", key("shift+w")),
+        ("click", "modifier", point),
+        ("click", "modifier", desktop_point),
+        ("drag", "modifier", path),
+        ("drag", "modifier", desktop_path),
+    ] {
+        for unreadable in [
+            json!("cmd"),
+            json!("[\"cmd\"]"),
+            json!({"cmd": true}),
+            json!(["cmd", 1]),
+        ] {
+            let mut args = base.clone();
+            args[field] = unreadable;
+            let reply = call(&session, tool, args.clone()).await;
+            assert_eq!(steps(&desk), [""; 0], "{tool} {args}");
+            let refusal = reply.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_arguments", "{tool} {args}");
+        }
+        for readable in [json!(null), json!([]), json!(["shift"])] {
+            let mut args = base.clone();
+            args[field] = readable;
+            let reply = call(&session, tool, args.clone()).await;
+            assert_ne!(reply.is_error, Some(true), "{tool} {args}: {reply:?}");
+            assert!(!steps(&desk).is_empty(), "{tool} {args}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
     for desktop in [false, true] {

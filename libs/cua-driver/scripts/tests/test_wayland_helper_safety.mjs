@@ -460,6 +460,43 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
       helper = null;
     }
 
+    // 4b. Late overview dismissal after the 360 ms deadline is rejected even when focus_window matches.
+    {
+      timers.clear();
+      globalThis.helperClock = 35;
+      main.overview.visible = true;
+      main.overview.hide = () => {};
+      helper = new Extension();
+      helper.enable();
+      const target = {
+        get_stable_sequence: () => 44,
+        activate() {
+          globalThis.global.display.focus_window = target;
+        },
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [{ meta_window: target, visible: true }],
+        display: { focus_window: null },
+      };
+      const inv = makeInvocation();
+      helper.ActivateAsync([44], inv);
+      const [[settleId, settleTimer]] = activationTimers();
+      globalThis.helperClock = 35.1;
+      assert.equal(settleTimer.cb(), false);
+      timers.delete(settleId);
+      const [[, pollTimer]] = activationTimers();
+
+      // Overview finishes closing after the 360 ms deadline (e.g. 365 ms -> tick at 369 ms).
+      main.overview.visible = false;
+      globalThis.helperClock = 35.369;
+      assert.equal(pollTimer.cb(), false);
+      assert.deepEqual(inv.replies.map(r => r.val), [[false]]);
+      assert.equal(helper._pendingActivations.size, 0);
+      helper.disable();
+      helper = null;
+    }
+
     // 5. Overlapping A then B: each activates once, A returns [false] without stealing focus from B.
     {
       timers.clear();

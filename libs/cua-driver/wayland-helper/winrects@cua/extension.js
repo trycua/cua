@@ -1085,9 +1085,9 @@ export default class WinRectsExtension extends Extension {
       if (settled || !this._pendingActivations.has(timerId)) return GLib.SOURCE_REMOVE;
       try {
         if (this._windowForId(id) !== target) return reply(false);
+        if (nowSeconds() >= deadline) return reply(false);
         const overviewVisible = Boolean(Main.overview?.visible);
         if (!overviewVisible) return reply(global.display.focus_window === target);
-        if (nowSeconds() >= deadline) return reply(false);
         if (pollingOverview) return GLib.SOURCE_CONTINUE;
         pollingOverview = true;
         this._pendingActivations.delete(timerId);

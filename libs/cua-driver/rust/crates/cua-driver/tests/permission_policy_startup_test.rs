@@ -106,9 +106,15 @@ fn serve_refuses_invalid_authorization_before_bind() {
         "no-lifetime.yaml",
         "version: 3\nresources: {}\nallow:\n  tools: [start_session]\n",
     );
+    // One path where the format takes a list. Skipping it would leave the
+    // denied directory open.
+    let unreadable_deny = write(
+        "unreadable-deny.yaml",
+        "version: 3\nexpires_after: 1h\nidle_timeout: 10m\nresources:\n  files:\n    deny: /data/secrets\nallow:\n  tools: [start_session]\n",
+    );
     let missing = directory.path().join("missing.yaml").display().to_string();
     let missing_policy = "configured permission policy path does not exist";
-    let cases: [(&[&str], Env, &str); 10] = [
+    let cases: [(&[&str], Env, &str); 11] = [
         (&[], &[("CUA_DRIVER_POLICY_FILE", &missing)], missing_policy),
         (
             &[],
@@ -161,6 +167,17 @@ fn serve_refuses_invalid_authorization_before_bind() {
             ],
             &[],
             "requires capability manifest expires_after and idle_timeout",
+        ),
+        (
+            &[
+                "--permission-mode",
+                "bounded",
+                "--capability-manifest",
+                &unreadable_deny,
+                "--approve-capability-manifest",
+            ],
+            &[],
+            "resources.files.deny",
         ),
         (
             &[

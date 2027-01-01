@@ -11,7 +11,7 @@ use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::Connection;
 
 use super::connection::{client_state, ignore_events, Client, Global, Globals};
-use super::text_keys::{chord, key_to_evdev, Modifier};
+use super::text_keys::{chord, key_to_evdev, us_key, with_line_feeds, Modifier};
 
 use self::protocol::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use self::protocol::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
@@ -58,13 +58,9 @@ impl Globals for State {
 client_state!(State, seats);
 ignore_events!(State: ZwpVirtualKeyboardManagerV1, ZwpVirtualKeyboardV1);
 
-pub(super) fn hotkey(
-    req: crate::input::Request<'_>,
-    modifiers: &[Modifier],
-    key: &str,
-) -> anyhow::Result<()> {
-    let code = key_to_evdev(key)
-        .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}'"))?;
+/// A connected virtual keyboard with the US keymap uploaded and the first
+/// event already absorbed.
+fn open(req: crate::input::Request<'_>) -> anyhow::Result<(Client<State>, ZwpVirtualKeyboardV1)> {
     let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
     client.roundtrip(None)?;
 
@@ -83,27 +79,83 @@ pub(super) fn hotkey(
     client.roundtrip(None)?;
 
     // A harmless Shift tap absorbs the first-event loss seen on fresh
-    // headless wlroots seats without changing the requested chord.
+    // headless wlroots seats without changing what comes after.
     send_key(req, &keyboard, &mut client, 42, KEY_PRESSED)?;
     send_key(req, &keyboard, &mut client, 42, KEY_RELEASED)?;
+    Ok((client, keyboard))
+}
+
+fn send_transition(
+    req: crate::input::Request<'_>,
+    keyboard: &ZwpVirtualKeyboardV1,
+    client: &mut Client<State>,
+    transition: super::text_keys::ChordKey,
+) -> anyhow::Result<()> {
+    send_key(
+        req,
+        keyboard,
+        client,
+        transition.code,
+        if transition.pressed {
+            KEY_PRESSED
+        } else {
+            KEY_RELEASED
+        },
+    )?;
+    keyboard.modifiers(transition.held, 0, 0, 0);
+    client.roundtrip(None)?;
+    Ok(())
+}
+
+pub(super) fn hotkey(
+    req: crate::input::Request<'_>,
+    modifiers: &[Modifier],
+    key: &str,
+) -> anyhow::Result<()> {
+    let code = key_to_evdev(key)
+        .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}'"))?;
+    let (mut client, keyboard) = open(req)?;
     for transition in chord(modifiers, code) {
-        send_key(
-            req,
-            &keyboard,
-            &mut client,
-            transition.code,
-            if transition.pressed {
-                KEY_PRESSED
-            } else {
-                KEY_RELEASED
-            },
-        )?;
-        keyboard.modifiers(transition.held, 0, 0, 0);
-        client.roundtrip(None)?;
+        send_transition(req, &keyboard, &mut client, transition)?;
     }
     keyboard.destroy();
     client.roundtrip(None)?;
     Ok(())
+}
+
+/// Keys for US-layout ASCII `text` on the driver's own keymap, or `None` when
+/// a character is not on that keymap and another route must type the text.
+pub(super) fn text_plan(text: &str) -> Option<Vec<(u32, bool)>> {
+    let text = with_line_feeds(text);
+    let mut plan = Vec::with_capacity(text.len());
+    for byte in text.bytes() {
+        plan.push(us_key(byte)?);
+    }
+    Some(plan)
+}
+
+/// Types ASCII `text` through the driver's own US keymap, with real evdev
+/// codes. Returns `Ok(false)` when the text has a character this keymap lacks,
+/// so the caller can use another route.
+///
+/// `wtype` builds a keymap of its own, numbering the n-th distinct character
+/// of a call as evdev code n. Chromium and Electron take the key from that
+/// code, so a punctuation mark can land on Backspace or Escape instead of
+/// typing itself (trycua/cua#9301).
+pub(super) fn type_text(req: crate::input::Request<'_>, text: &str) -> anyhow::Result<bool> {
+    let Some(plan) = text_plan(text) else {
+        return Ok(false);
+    };
+    let (mut client, keyboard) = open(req)?;
+    for (code, shift) in plan {
+        let modifiers: &[Modifier] = if shift { &[Modifier::Shift] } else { &[] };
+        for transition in chord(modifiers, code) {
+            send_transition(req, &keyboard, &mut client, transition)?;
+        }
+    }
+    keyboard.destroy();
+    client.roundtrip(None)?;
+    Ok(true)
 }
 
 fn send_key(
@@ -132,4 +184,37 @@ pub(super) fn keymap_file(map: &str) -> anyhow::Result<File> {
     file.write_all(&[0])?;
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wayland::text_keys::key_to_evdev;
+
+    #[test]
+    fn ascii_text_uses_the_real_us_keys() {
+        let plan = text_plan("Az@#\n").unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                (key_to_evdev("a").unwrap(), true),
+                (key_to_evdev("z").unwrap(), false),
+                (key_to_evdev("2").unwrap(), true),
+                (key_to_evdev("3").unwrap(), true),
+                (key_to_evdev("enter").unwrap(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_line_endings_type_one_return() {
+        assert_eq!(text_plan("a\r\nb"), text_plan("a\nb"));
+    }
+
+    #[test]
+    fn text_off_the_us_keymap_takes_another_route() {
+        assert_eq!(text_plan("é"), None);
+        assert_eq!(text_plan("a😀"), None);
+        assert_eq!(text_plan(""), Some(vec![]));
+    }
 }

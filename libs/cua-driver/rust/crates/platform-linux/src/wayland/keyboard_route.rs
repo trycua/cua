@@ -79,14 +79,18 @@ impl Keyboard<'_> {
                     compositor.send_keys(req, window, self)
                 }),
             VirtualKeyboard if req.gate.is_none() => {
-                if let Self::Chord(keys) = self {
-                    let (mods, key) = match partition_modifiers(keys) {
-                        Ok(chord) => chord,
+                let sent = match self {
+                    Self::Chord(keys) => match partition_modifiers(keys) {
+                        Ok((mods, key)) => virtual_keyboard::hotkey(req, &mods, &key).is_ok(),
                         Err(error) => return Outcome::Refused(error),
-                    };
-                    if virtual_keyboard::hotkey(req, &mods, &key).is_ok() {
-                        return Outcome::Done(KeyboardVia::VirtualKeyboard);
+                    },
+                    Self::Text(text) => {
+                        matches!(virtual_keyboard::type_text(req, text), Ok(true))
                     }
+                    Self::Key(_) => false,
+                };
+                if sent {
+                    return Outcome::Done(KeyboardVia::VirtualKeyboard);
                 }
                 Outcome::NotApplicable
             }

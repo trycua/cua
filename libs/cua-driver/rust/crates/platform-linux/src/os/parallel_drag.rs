@@ -25,6 +25,7 @@ use cua_driver_core::{
     session::is_session_ended,
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
+use std::sync::atomic::Ordering;
 use std::{sync::Arc, time::Duration};
 
 fn local_path(shape: DragShape) -> Result<Vec<(f64, f64)>> {
@@ -67,9 +68,7 @@ fn injected(req: Request<'_>, drags: Vec<PointerDrag>) -> Result<()> {
 }
 
 /// The session that makes the drag, and the drag on the screen.
-type ScreenDrag = (String, VirtualPointerDrag);
-
-fn on_screen(drag: PointerDrag) -> Result<ScreenDrag> {
+fn on_screen(drag: PointerDrag) -> Result<(String, VirtualPointerDrag)> {
     let session = drag.session.context("each drag item requires session.")?;
     let (left, top) = window_local_to_screen(drag.window, 0.0, 0.0)?;
     let path: Vec<_> = local_path(drag.path)?
@@ -86,7 +85,6 @@ fn on_screen(drag: PointerDrag) -> Result<ScreenDrag> {
     Ok((session, gesture))
 }
 
-// A fresh item has no session of its own. Its label is visible only while the caller lives.
 fn cursor_key<'a>(caller: Option<&str>, id: &'a str) -> Option<&'a str> {
     match caller {
         None => Some(id),
@@ -99,6 +97,8 @@ fn cursor_key<'a>(caller: Option<&str>, id: &'a str) -> Option<&'a str> {
         _ => None,
     }
 }
+
+type ScreenDrag = (String, VirtualPointerDrag);
 
 fn x11(req: Request<'_>, state: &State, caller: Option<&str>, drags: &[ScreenDrag]) -> Result<()> {
     let cursors: Vec<_> = drags
@@ -144,13 +144,14 @@ pub(super) async fn drag_all(
         foreground_budget(drag.steps.unwrap_or(300)) + Duration::from_millis(drag.duration_ms)
     };
     let budget = drags.iter().map(budget).max().unwrap_or_default();
+    if !inject {
+        state.mpx_used.store(true, Ordering::Release);
+    }
     let sent = spawn_blocking_bounded("parallel_mouse_drag", budget, move |req| {
         if inject {
             injected(req, drags)
         } else {
-            // Resolve the entire batch before showing or pressing any cursor.
-            let drags = drags.into_iter().map(on_screen);
-            let drags = drags.collect::<Result<Vec<_>>>()?;
+            let drags: Vec<_> = drags.into_iter().map(on_screen).collect::<Result<_>>()?;
             x11(req, &state, batch.caller_session.as_deref(), &drags)
         }
     });
@@ -209,7 +210,7 @@ async fn parallel_drag_cursor_events_follow_the_live_caller() {
         )
     };
     let drags = [drag("left"), drag("right")];
-    let run = |items: &[ScreenDrag]| {
+    let run = |items: &[(String, VirtualPointerDrag)]| {
         let state = State::new();
         let error = x11(Request::default(), &state, Some(&caller), items).unwrap_err();
         assert_eq!(error.to_string(), "XOpenDisplay returned null");

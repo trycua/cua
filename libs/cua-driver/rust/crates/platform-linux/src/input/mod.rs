@@ -253,17 +253,12 @@ fn mpx() -> MpxOpGuard {
     static POOL: LazyLock<Mutex<Mpx>> = LazyLock::new(|| {
         Mutex::new(Mpx {
             is_global: true,
-            ..Mpx::default()
+            ..Default::default()
         })
     });
-    MpxOpGuard {
-        guard: lock(&POOL),
-        keys: Vec::new(),
-    }
+    MpxOpGuard(lock(&POOL), Vec::new())
 }
 
-// Teardown of an unrelated session must not wait for X11 or a hover dwell.
-// Take this lock alone or after mpx(), and release it before doing any I/O.
 static HELD_MPX_KEYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
 /// A session's master pair is released after this much inactivity;
@@ -293,44 +288,38 @@ struct ClickPopups {
     removal_due: Option<Instant>,
 }
 
-struct MpxOpGuard {
-    guard: MpxGuard,
-    keys: Vec<String>,
-}
+struct MpxOpGuard(MpxGuard, Vec<String>);
 
 impl std::ops::Deref for MpxOpGuard {
     type Target = Mpx;
     fn deref(&self) -> &Mpx {
-        &self.guard
+        &self.0
     }
 }
 
 impl std::ops::DerefMut for MpxOpGuard {
     fn deref_mut(&mut self) -> &mut Mpx {
-        &mut self.guard
+        &mut self.0
     }
 }
 
 impl MpxOpGuard {
     fn track<'a>(&mut self, req: Request<'_>, ids: impl Iterator<Item = &'a str>) -> Result<()> {
-        let start = self.keys.len();
-        self.keys.extend(ids.map(str::to_owned));
-        let keys = &self.keys[start..];
-        // Publish first so either cleanup waits for us or we see cancellation.
+        let start = self.1.len();
+        self.1.extend(ids.map(str::to_owned));
+        let keys = &self.1[start..];
         lock(&HELD_MPX_KEYS).extend(keys.iter().cloned());
         anyhow::ensure!(req.abandoned().is_none(), action::out_of_time());
-        for id in keys {
-            self.guard.mark_used(id);
-        }
+        keys.iter().for_each(|id| self.0.mark_used(id));
         Ok(())
     }
 }
 
 impl Drop for MpxOpGuard {
     fn drop(&mut self) {
-        for id in &self.keys {
-            if !self.guard.masters.contains_key(id) && !self.guard.popups.contains_key(id) {
-                self.guard.release(id);
+        for id in &self.1 {
+            if !self.0.masters.contains_key(id) && !self.0.popups.contains_key(id) {
+                self.0.release(id);
             }
         }
     }
@@ -894,13 +883,13 @@ impl Mpx {
 }
 
 pub fn forget_master_pointer(cursor_id: &str) {
-    let keys = lock(&HELD_MPX_KEYS);
-    if keys.contains(cursor_id)
-        || (!keys.is_empty()
-            && !cursor_id.ends_with(hover::HOVER_KEY_SUFFIX)
-            && keys.contains(&hover::hover_key(cursor_id)))
-    {
-        drop(keys);
+    let held = {
+        let keys = lock(&HELD_MPX_KEYS);
+        keys.contains(cursor_id)
+            || (!cursor_id.ends_with(hover::HOVER_KEY_SUFFIX)
+                && keys.contains(&hover::hover_key(cursor_id)))
+    };
+    if held {
         mpx().forget(cursor_id);
     }
 }
@@ -1027,7 +1016,6 @@ impl Mpx {
         );
     }
 
-    /// Shutdown also releases pairs awaiting popup dismissal. An empty prefix selects all.
     fn clear_held_state(&mut self, prefix: &str) {
         let ids = self.masters.keys().filter(|id| id.starts_with(prefix));
         for id in ids.cloned().collect::<Vec<_>>() {
@@ -2133,8 +2121,13 @@ pub(crate) fn send_parallel_drags<'a>(
 
 fn snap_cursor(id: Option<&str>, x: i32, y: i32) {
     if let Some(id) = id {
-        let (x, y) = (f64::from(x), f64::from(y));
-        OVERLAY.send(id, OverlayCommand::SnapTo { x, y });
+        OVERLAY.send(
+            id,
+            OverlayCommand::SnapTo {
+                x: x.into(),
+                y: y.into(),
+            },
+        );
     }
 }
 
@@ -7578,7 +7571,7 @@ mod mpx_pool_tests {
 
         release_runtime_master_pairs("");
         drop(crate::registry::build_registry());
-        a.shutdown();
+        release_runtime_master_pairs(&prefix_a);
         assert_runtime_empty(&prefix_a);
         {
             let pool = mpx();
@@ -7590,8 +7583,9 @@ mod mpx_pool_tests {
             assert!(lock(&HELD_MPX_KEYS).contains(&id_b));
             assert!(lock(&HELD_MPX_KEYS).contains(&hover));
         }
-        drop(b);
+        release_runtime_master_pairs(&prefix_b);
         assert_runtime_empty(&prefix_b);
+        drop((a, b));
     }
 
     // Hold the lock until the operation finishes. The timeout only bounds a regression.

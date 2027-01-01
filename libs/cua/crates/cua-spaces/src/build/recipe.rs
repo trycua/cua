@@ -13,7 +13,7 @@ use super::engine::BuildSink;
 use crate::error::{Error, Result};
 
 /// Bump to invalidate every cached layer when the build logic changes.
-pub const RECIPE_VERSION: u32 = 3;
+pub const RECIPE_VERSION: u32 = 4;
 
 /// The `PATH` an image starts with (what Docker's Debian and Ubuntu images
 /// set), the value `$PATH` has in a Dockerfile's `ENV`.

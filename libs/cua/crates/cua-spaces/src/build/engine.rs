@@ -214,8 +214,14 @@ fn unpack_script(tar: &str, work: &str, dest: &str, owner: Option<&str>) -> Stri
     let d = sh_quote(dest);
     let o = sh_quote(&owner.map(chown_spec).unwrap_or_default());
     let make = format!("{MAKE_DIR}make_dir {d} {o}\n");
+    // `-p` keeps setuid/setgid bits; `--no-overwrite-dir` leaves the existing
+    // directory's owner and mode alone; `--keep-directory-symlink` stops a
+    // rootfs link such as `/bin -> usr/bin` from being replaced with a real
+    // directory. Docker's `ADD <archive>` does the same.
     if owner.is_none() {
-        return format!("{make}tar -xf {tar} -C {d}\nrm -f {tar}");
+        return format!(
+            "{make}tar -xpf {tar} -C {d} --no-overwrite-dir --keep-directory-symlink\nrm -f {tar}"
+        );
     }
     // The second tar sets the owner before the mode, so setuid bits stay.
     format!(
@@ -464,6 +470,10 @@ impl Runner<'_> {
                 let mut before = String::new();
                 let mut after = String::new();
                 let mut tmp = vec![tmp_tar.clone()];
+                // With `--chown` but no `--chmod`, restore the setuid/setgid
+                // bits Linux `chown` strips from regular files; with `--chmod`
+                // the user's mode is the last word and nothing is restored.
+                let restore_setid = owner.is_some() && mode.is_none() && !packed.setid.is_empty();
                 for (name, paths, run) in [chown, chmod].into_iter().flatten() {
                     let list = format!("/tmp/.cua-build-{n}.{name}");
                     let new = format!("{list}.new");
@@ -473,6 +483,19 @@ impl Runner<'_> {
                     ));
                     after.push_str(&format!("{run} < {new}; "));
                     tmp.extend([list, new]);
+                    if name == "owner" && restore_setid {
+                        // `<octal>\0<path>\0` pairs. `-n 2` passes one pair
+                        // per invocation so a split at `ARG_MAX` can never
+                        // fall between a mode and its path.
+                        let setid = format!("/tmp/.cua-build-{n}.setid");
+                        self.host
+                            .put(&self.builder, &setid, packed.setid.clone(), 0o644)
+                            .await?;
+                        after.push_str(&format!(
+                            "xargs -r -0 -n 2 sh -c '[ -L \"$2\" ] || chmod -- \"$1\" \"$2\"' sh < {setid}; "
+                        ));
+                        tmp.push(setid);
+                    }
                 }
                 // A directory the image has stays as it is, also when it is
                 // a symlink to one (`/bin`).

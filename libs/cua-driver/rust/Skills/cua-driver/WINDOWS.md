@@ -839,6 +839,14 @@ Firefox. Use the native UIA/PX route there.
     (or it reverts before the next call), you can't drive it by input at all:
     produce the artifact and `launch_app` it (build the `.xlsx` / `.docx` and
     open it) rather than typing into the GUI.
+- **Background file or item drag returns `background_unavailable` with
+  `reason: "drag_and_drop_session"`**: the source started OLE drag and drop,
+  which follows only the real pointer. The driver sends Escape instead of
+  releasing; the session ending is observable, how it ended is not, so the
+  effect is `unknown`. Use `delivery_mode:"foreground"` if the window may
+  come forward. A session that outlives Escape returns `operation_failed`,
+  and one already open before the drag returns `background_unavailable`
+  with no escalation: it ends with the next real release.
 - **Edge / Chrome shows tab switching even though I used pid-scoped
   hotkey**: `Ctrl+Tab` / `Ctrl+1..9` aren't pid-scopable; the
   receiver activates. Use the windows-per-URL pattern.

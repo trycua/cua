@@ -1,4 +1,5 @@
 import { fetchBounded, ResponseTooLargeError } from './boundedFetch';
+import { locateTurn } from './trajectory';
 
 // Bounded download and extraction of trajectory zip archives.
 // A small archive can expand to gigabytes, so every dimension is capped before it is buffered.
@@ -91,7 +92,7 @@ export async function extractTrajectoryZip(
     }
 
     if (entries.length === 0) throw new Error('Zip file is empty');
-    if (!entries.some(({ filename }) => filename.split('/')[1]?.startsWith('turn_'))) {
+    if (!entries.some(({ filename }) => locateTurn(filename))) {
       throw new Error('Could not find a valid trajectory folder with turn_XXX subfolders');
     }
 

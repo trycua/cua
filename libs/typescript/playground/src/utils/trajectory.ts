@@ -131,3 +131,17 @@ function createRun(index: number, userPrompt: string, messages: AgentMessage[]):
     isEmpty,
   };
 }
+
+/**
+ * Find the turn a trajectory file belongs to, or null if it is not inside a turn folder. The turn
+ * folders are in a folder of their own (`run/turn_001/...`) or, in the archives of
+ * `cua trajectory view`, at the top (`turn_001/...`), where `trajectory` is empty.
+ */
+export function locateTurn(path: string): { trajectory: string; turn: string } | null {
+  const parts = path.split('/');
+  if (parts.length >= 3 && parts[1].startsWith('turn_')) {
+    return { trajectory: parts[0], turn: parts[1] };
+  }
+  if (parts.length >= 2 && parts[0].startsWith('turn_')) return { trajectory: '', turn: parts[0] };
+  return null;
+}

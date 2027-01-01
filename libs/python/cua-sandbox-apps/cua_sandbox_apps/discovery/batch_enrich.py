@@ -115,6 +115,11 @@ def _already_enriched(enriched_path: Path | None) -> set[str]:
     return {_name_key(e, field) for e in entries for field in ("name", "_raw_name")} - {""}
 
 
+def _asked_key(entry: dict) -> str:
+    """The app that an enriched entry answers for; its own name when that was not recorded."""
+    return _name_key(entry, "_raw_name") or _name_key(entry)
+
+
 def _search_queries(name: str, website: str, n: int) -> list[str]:
     q = f'"{name}"'
     base = [
@@ -535,7 +540,7 @@ def fetch_results(
     """
     import boto3
 
-    from .onet import write_jsonl
+    from .onet import read_jsonl, write_jsonl
 
     bedrock = boto3.client("bedrock", region_name=region)
     s3 = boto3.client("s3", region_name=region)
@@ -574,9 +579,11 @@ def fetch_results(
     count = 0
     errors = 0
 
-    # Load already-enriched names so we don't write duplicates
-    already_done = _already_enriched(output_path)
-    logger.info("Skipping %d already-enriched entries on write", len(already_done))
+    # Fetching a job again must not write its answers twice. Two apps can get the same
+    # canonical name: both answers are kept, or the app of the dropped one would be
+    # submitted again in every run. deduplicate() picks the better one.
+    answered = {_asked_key(e) for e in read_jsonl(output_path) if isinstance(e, dict)}
+    logger.info("Skipping %d already-enriched entries on write", len(answered))
 
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
@@ -598,10 +605,10 @@ def fetch_results(
                     continue
                 try:
                     entry = _parse_batch_line(line)
-                    name_key = entry["name"].lower().strip()
-                    if name_key in already_done:
+                    key = _asked_key(entry)
+                    if key in answered:
                         continue
-                    already_done.add(name_key)
+                    answered.add(key)
                     write_jsonl([entry], output_path)
                     count += 1
                 except ValueError as e:

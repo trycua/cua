@@ -353,6 +353,40 @@ def test_results_after_a_half_written_line_are_kept(fetch, tmp_path):
     assert _names(tmp_path / "enriched.jsonl") == ["Old", "App"]
 
 
+def _answer(asked, **entry):
+    prompt = {"messages": [{"role": "user", "content": f"App: {asked}\nWebsite: "}]}
+    return json.dumps({"modelInput": prompt, **json.loads(_line(json.dumps(entry)))})
+
+
+def test_apps_with_one_canonical_name_are_not_submitted_again(fetch, monkeypatch, tmp_path):
+    import boto3
+    from cua_sandbox_apps.discovery.dedup import deduplicate
+
+    asked = ["VSCode", "VS Code"]
+    answers = [
+        _answer("VSCode", name="Visual Studio Code", hallucinated=True),
+        _answer("VS Code", name="Visual Studio Code", hallucinated=False),
+    ]
+    objects = {"records.jsonl.out": "\n".join(answers)}
+    assert fetch(objects) == ["Visual Studio Code"] * 2
+    assert fetch(objects) == []  # the same job again
+
+    searches, enriched = tmp_path / "searches.jsonl", tmp_path / "enriched.jsonl"
+    onet.write_jsonl([{"name": name} for name in asked], searches)
+    sent = []
+    client = SimpleNamespace(
+        put_object=lambda Bucket, Key, Body: sent.extend(Body.decode().splitlines()),
+        create_model_invocation_job=lambda **kwargs: {"jobArn": "arn"},
+    )
+    monkeypatch.setattr(boto3, "client", lambda name, **kwargs: client)
+    batch_enrich.submit_batch(searches, s3_bucket="bucket", enriched_path=enriched)
+    assert sent == []
+
+    catalog = tmp_path / "catalog.jsonl"
+    assert deduplicate(enriched, catalog) == 1
+    assert onet.read_jsonl(catalog)[0]["hallucinated"] is False
+
+
 @pytest.mark.parametrize("status", ["Failed", "Stopped", "Expired"])
 def test_a_job_without_results_is_an_error(fetch, status):
     with pytest.raises(RuntimeError, match=status):

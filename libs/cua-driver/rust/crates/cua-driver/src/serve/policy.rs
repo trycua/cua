@@ -21,13 +21,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 
 struct Prompt {
     id: String,
     request: AskRequest,
+    expires: tokio::time::Instant,
     reply: oneshot::Sender<AskReply>,
 }
 
@@ -51,6 +51,7 @@ impl ProtectedConsentProvider for SocketUi {
             .send(Prompt {
                 id: request.nonce.clone(),
                 request: request.into(),
+                expires: request.deadline().into(),
                 reply,
             })
             .await
@@ -190,7 +191,7 @@ impl SocketPolicy {
                     call,
                     id: prompt.id,
                     reply: prompt.reply,
-                    expires: tokio::time::Instant::now() + Duration::from_secs(120),
+                    expires: prompt.expires,
                 });
                 response
             }

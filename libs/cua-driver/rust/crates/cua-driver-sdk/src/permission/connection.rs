@@ -4,7 +4,7 @@
 //! Only clients that install a policy opt into a persistent connection.
 //! A broken or cancelled exchange closes it. Retrying on a fresh socket
 //! would silently lose the policy and could repeat an action.
-use super::{AskReply, AskRequest, PermissionUI};
+use super::{AskReply, AskRequest, ConsentRequest, PermissionUI};
 use crate::{check_daemon_metadata, DaemonBackend, DaemonMetadata, DaemonRequest, DriverError};
 use cua_driver_core::{
     daemon::{DaemonResponse, REPLY_DEADLINE},
@@ -53,9 +53,32 @@ impl Transport {
 struct Connection {
     path: String,
     stream: Mutex<Option<BufReader<LocalIpcStream>>>,
-    tools: Mutex<()>,
+    tools: Arc<Mutex<()>>,
     revision: watch::Sender<()>,
     closed: watch::Sender<bool>,
+}
+
+// A foreign host can drop its future at any await point. Keep the tool
+// turn until the daemon acknowledges dismissal, so the next call cannot
+// race an abandoned prompt. Control operations never take this lock.
+struct Prompt<'a> {
+    connection: &'a Arc<Connection>,
+    id: &'a str,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for Prompt<'_> {
+    fn drop(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            let client = self.connection.clone();
+            let id = self.id.to_owned();
+            self.runtime.spawn(async move {
+                let _turn = turn;
+                let _ = client.answer(&id, AskReply::Deny).await;
+            });
+        }
+    }
 }
 
 fn protocol(error: impl std::fmt::Display) -> DriverError {
@@ -90,7 +113,7 @@ impl Connection {
         let client = Self {
             path: path.into(),
             stream: Mutex::new(Some(BufReader::new(stream))),
-            tools: Mutex::new(()),
+            tools: Arc::default(),
             revision: watch::channel(()).0,
             closed: watch::channel(false).0,
         };
@@ -136,8 +159,16 @@ impl Connection {
         Ok(reply)
     }
 
+    async fn answer(&self, id: &str, reply: AskReply) -> Result<DaemonResponse, DriverError> {
+        self.exchange(DaemonRequest::direct(
+            "answer_prompt",
+            Some(json!({"request_id": id, "reply": reply})),
+        ))
+        .await
+    }
+
     async fn request(
-        &self,
+        self: &Arc<Self>,
         mut request: DaemonRequest,
         ui: Option<&dyn PermissionUI>,
     ) -> Result<DaemonResponse, DriverError> {
@@ -145,7 +176,7 @@ impl Connection {
         if request.method != "call" {
             return self.exchange(request).await;
         }
-        let _turn = self.tools.lock().await;
+        let mut turn = self.tools.clone().lock_owned().await;
         let mut revision = self.revision.subscribe();
         let mut closed = self.closed.subscribe();
         let mut response = self.exchange(request).await?;
@@ -160,6 +191,12 @@ impl Connection {
             let id = prompt["request_id"]
                 .as_str()
                 .ok_or_else(|| protocol("missing prompt id"))?;
+            let mut pending = Prompt {
+                connection: self,
+                id,
+                turn: Some(turn),
+                runtime: tokio::runtime::Handle::current(),
+            };
             let request = serde_json::from_value::<AskRequest>(prompt["permission_prompt"].clone())
                 .map_err(protocol)?;
             // Release the socket while the host is deciding. A concurrent
@@ -169,18 +206,15 @@ impl Connection {
                     biased;
                     _ = closed.changed() => return Err(DriverError::Shutdown),
                     _ = revision.changed() => return Err(protocol("permission prompt revoked")),
-                    answer = ui.show_prompt(request) => answer,
+                    answer = tokio::time::timeout(ConsentRequest::TIMEOUT, ui.show_prompt(request)) =>
+                        answer.map_err(|_| protocol("permission prompt timed out"))?,
                 },
                 None => AskReply::Deny,
             };
-            response = self
-                .exchange(DaemonRequest::direct(
-                    "answer_prompt",
-                    Some(json!({
-                        "request_id": id, "reply": reply
-                    })),
-                ))
-                .await?;
+            let answer = self.answer(id, reply).await;
+            turn = pending.turn.take().unwrap();
+            drop(pending);
+            response = answer?;
         }
         Ok(response)
     }

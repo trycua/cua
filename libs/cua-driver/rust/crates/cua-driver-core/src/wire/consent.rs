@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
-const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +70,13 @@ pub trait ProtectedConsentProvider: Send + Sync + 'static {
 }
 
 impl ConsentRequest {
+    /// Maximum wait for a host on either side of a daemon connection.
+    pub const TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+    pub fn deadline(&self) -> Instant {
+        self.expires
+    }
+
     pub(crate) fn new<B: Os>(
         s: &Session<B>,
         cmd: &Command<B>,
@@ -95,10 +101,17 @@ impl ConsentRequest {
         };
         let nonce = uuid::Uuid::new_v4().to_string();
         let session = s.life.generation.clone();
+        // A selector may resolve to an element's target even if the caller
+        // omitted those fields in the original argument document.
+        let target = (
+            cmd.resolved_pid(),
+            cmd.window(),
+            cmd.arguments().delivery(name),
+        );
         let key = format!(
             "{:x}",
             Sha256::digest(format!(
-                "{session}/{generation}/{name}/{args}/{process:?}/{origin:?}/{trusted_only}"
+                "{session}/{generation}/{name}/{args}/{target:?}/{process:?}/{origin:?}/{trusted_only}"
             ))
         );
         let request_digest = format!("{:x}", Sha256::digest(format!("{key}/{nonce}")));
@@ -122,10 +135,10 @@ impl ConsentRequest {
                 args.into_owned()
             },
             human_summary: format!("Allow {operation} in this session?"),
-            expires_unix_ms: now_unix_ms() + DEFAULT_REQUEST_TTL.as_millis(),
+            expires_unix_ms: now_unix_ms() + Self::TIMEOUT.as_millis(),
             request_digest,
             key,
-            expires: Instant::now() + DEFAULT_REQUEST_TTL,
+            expires: Instant::now() + Self::TIMEOUT,
             session,
         }
     }

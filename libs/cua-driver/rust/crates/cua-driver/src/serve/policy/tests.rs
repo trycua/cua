@@ -10,7 +10,10 @@ use cua_driver_sdk::{
     CuaDriver, DaemonState, Delivery, DriverError, PermissionUI, Policy as ClientPolicy,
     PolicyDecision, PolicyRule, ToolResult,
 };
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::Notify,
@@ -140,6 +143,23 @@ async fn sdk_status_policy_prompts_and_scopes_share_a_single_daemon() {
     assert_eq!(inventory["tools"].as_array().unwrap().len(), 1);
     assert_eq!(inventory["tools"][0]["name"], "list_windows");
 
+    // Dropping a host future dismisses its outstanding challenge. The
+    // next tool on this same socket must receive a fresh challenge.
+    client.set_policy(safe.clone()).await.unwrap();
+    ui.pause.store(true, SeqCst);
+    let cancelled = client.clone();
+    let task = tokio::spawn(async move { call(&cancelled, 7, "background").await });
+    timeout(Duration::from_secs(5), ui.entered.notified())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(calls.load(SeqCst), 4);
+    ui.pause.store(false, SeqCst);
+    assert!(!call(&client, 7, "background").await.unwrap().is_error);
+    assert_eq!(ui.prompts.load(SeqCst), 4);
+    assert_eq!(calls.load(SeqCst), 5);
+
     client.set_policy(safe).await.unwrap();
     ui.pause.store(true, SeqCst);
     let blocked = client.clone();
@@ -161,7 +181,7 @@ async fn sdk_status_policy_prompts_and_scopes_share_a_single_daemon() {
         call(&client, 7, "background").await.unwrap(),
         "permission_denied",
     );
-    assert_eq!(calls.load(SeqCst), 4);
+    assert_eq!(calls.load(SeqCst), 5);
     client.shutdown().await.unwrap();
     second.shutdown().await.unwrap();
     assert!(matches!(

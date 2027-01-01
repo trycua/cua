@@ -25,6 +25,7 @@ import {
   HOST_NOT_SHARED,
   hostSpaceId,
   isUnreachableError,
+  madeOn,
   onAnotherComputer,
   postToSpaceThread,
   retryTarget,
@@ -286,6 +287,7 @@ export function useStartTask(): {
               os: whereOs(next.where),
               spaceId: to.kind === "space" ? to.spaceId : null,
               onHost: to.kind === "host",
+              on: madeOn(to),
               computer: next.computer,
               movedFrom: from,
             });
@@ -332,6 +334,7 @@ export function useStartTask(): {
         os: whereOs(where),
         spaceId: target.kind === "space" ? target.spaceId : null,
         onHost: target.kind === "host",
+        on: madeOn(target),
         ...(home ? { home, named: [...mentions.spaces.map((s) => s.name), ...mentions.machines.map((m) => m.name)] } : {}),
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
@@ -387,7 +390,7 @@ export function useStartTask(): {
       const target = where ? taskTarget(where) : retryTarget(task);
       const os = where ? whereOs(where) : task.os;
       const spaceId = target.kind === "space" ? target.spaceId : target.kind === "create" && !where ? task.spaceId : null;
-      updateAskTask(task.id, { error: null, runId: null, pendingId: null, os, spaceId, onHost: target.kind === "host" });
+      updateAskTask(task.id, { error: null, runId: null, pendingId: null, os, spaceId, onHost: target.kind === "host", on: madeOn(target) });
       record("ask_first_task_retried");
       run(task.id, target);
     },

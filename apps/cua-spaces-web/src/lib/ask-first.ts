@@ -72,6 +72,8 @@ export interface AskTask {
   effort?: string;
   /** The repo the task starts from, when one was chosen. */
   repo?: { url: string; label: string };
+  /** Where its new Space is made (`host:<machine>`), when that is another of your computers: Try again makes it there too. */
+  on?: string;
   /** The computer Home's "Run something" placed it on (`pool.place`). */
   computer?: TaskComputer;
   /** The computer it was meant for, which couldn't be reached, so it moved to `computer`. */
@@ -287,10 +289,13 @@ export function taskTarget(where: TaskWhere): TaskTarget {
 export const whereOs = (where: TaskWhere): SpaceOs =>
   where.kind === "new" ? where.os : where.kind === "space" ? where.space.os : where.kind === "agent" || where.kind === "machine" ? "linux" : hostOs();
 
-/** A kept task's target, for Try again: its computer if it has one (the row, when listed, decides), else a new one. */
-export function retryTarget(task: Pick<AskTask, "spaceId" | "os" | "onHost">): TaskTarget {
+/** Where a target's new Space is made, for the task to keep (`AskTask.on`). */
+export const madeOn = (target: TaskTarget): string | undefined => (target.kind === "create" ? target.on : undefined);
+
+/** A kept task's target, for Try again: its Space if it has one (the row, when listed, decides), else a new one, on the computer it was meant for. */
+export function retryTarget(task: Pick<AskTask, "spaceId" | "os" | "onHost" | "on">): TaskTarget {
   if (task.onHost || task.spaceId === THIS_MAC_ID) return { kind: "host" };
-  if (!task.spaceId) return { kind: "create", os: task.os };
+  if (!task.spaceId) return task.on ? { kind: "create", os: task.os, on: task.on } : { kind: "create", os: task.os };
   return { kind: "space", spaceId: task.spaceId };
 }
 

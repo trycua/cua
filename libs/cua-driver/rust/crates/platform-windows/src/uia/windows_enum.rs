@@ -512,7 +512,7 @@ fn try_invoke_in_window_at_point_unbounded(
             let Ok(rect) = elem.CurrentBoundingRectangle() else {
                 return Unavailable;
             };
-            if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
+            if !point_in_rect_half_open((sx, sy), rect) {
                 continue;
             }
             let has_invoke =
@@ -675,10 +675,19 @@ fn evaluate_qt_cached_chain(
             .is_some_and(|h| h.0.is_null() || belongs_to_root(h))
             && [n.toggle, n.selection, n.expand] == [Some(false); 3]
     };
+    // QCheckBox and QRadioButton report only their indicator+label rect, not
+    // the full QWidget geometry that intercepts pointer clicks.
     let clear = |child: &QtCachedNode| {
-        child
-            .rect
-            .is_some_and(|r| !point_in_rect_half_open(pt, r) || child.offscreen == Some(true))
+        child.rect.is_some_and(|r| {
+            child.offscreen == Some(true)
+                || (!point_in_rect_half_open(pt, r)
+                    && child.role.is_some_and(|role| {
+                        !matches!(
+                            role,
+                            UIA_CheckBoxControlTypeId | UIA_RadioButtonControlTypeId
+                        )
+                    }))
+        })
     };
     if !in_bounds(pt)
         || root_hwnd.0.is_null()
@@ -733,6 +742,7 @@ unsafe fn qt_cached_hit(element: &IUIAutomationElement) -> QtCachedNode {
         runtime_id,
         rect: element.CachedBoundingRectangle().ok(),
         offscreen: read_cached_bool_strict(element, UIA_IsOffscreenPropertyId),
+        role: element.CachedControlType().ok(),
         ..Default::default()
     }
 }
@@ -815,7 +825,6 @@ unsafe fn qt_cached_levels(
         let flag = |id| read_cached_bool_strict(&updated, id);
         levels.push(QtCachedLevel {
             node: QtCachedNode {
-                role: updated.CachedControlType().ok(),
                 native: updated.CachedNativeWindowHandle().ok(),
                 enabled: flag(UIA_IsEnabledPropertyId),
                 invoke: flag(UIA_IsInvokePatternAvailablePropertyId),
@@ -1974,6 +1983,7 @@ mod tests {
             levels[1].children.extend((0..300).map(|x| QtCachedNode {
                 runtime_id: Some(vec![42, x]),
                 rect: Some(rect(x, 80, x + 1, 100)),
+                role: Some(UIA_ButtonControlTypeId),
                 ..Default::default()
             }));
             for role in [
@@ -2001,6 +2011,7 @@ mod tests {
                         runtime_id: Some(vec![42, 99]),
                         rect,
                         offscreen,
+                        role: Some(UIA_ButtonControlTypeId),
                         ..Default::default()
                     };
                     levels[level].children.insert(at, cover);
@@ -2020,10 +2031,57 @@ mod tests {
                 runtime_id: Some(vec![42, 99]),
                 rect: Some(rect(40, 50, 50, 70)),
                 offscreen: Some(false),
+                role: Some(UIA_ButtonControlTypeId),
                 ..Default::default()
             });
             assert_eq!(evaluate(&levels, None), Onscreen((50, 60)));
             assert_eq!(evaluate(&levels, Some((49, 60))), OffscreenOrClipped);
+        }
+
+        #[test]
+        fn checkbox_radio_and_unknown_role_siblings_keep_semantic_delivery() {
+            let far = Some(rect(10, 10, 20, 20));
+            for level in [0, 1, 2] {
+                for role in [
+                    Some(UIA_CheckBoxControlTypeId),
+                    Some(UIA_RadioButtonControlTypeId),
+                    None,
+                ] {
+                    for (offscreen, expected) in [
+                        (Some(false), OffscreenOrClipped),
+                        (None, OffscreenOrClipped),
+                        (Some(true), Onscreen((50, 60))),
+                    ] {
+                        let mut levels = chain();
+                        levels[level].children.push(QtCachedNode {
+                            runtime_id: Some(vec![42, 99]),
+                            rect: far,
+                            offscreen,
+                            role,
+                            ..Default::default()
+                        });
+                        assert_eq!(evaluate(&levels, None), expected);
+                        assert_eq!(
+                            evaluate(&levels, Some((50, 60))),
+                            expected,
+                            "level {level}, role {role:?}, offscreen {offscreen:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn half_open_bounds_select_adjacent_buttons_at_shared_edges() {
+            let left = rect(110, 110, 150, 135);
+            let right = rect(150, 110, 200, 135);
+            let below = rect(110, 135, 150, 165);
+            assert!(point_in_rect_half_open((149, 122), left));
+            assert!(!point_in_rect_half_open((150, 122), left));
+            assert!(point_in_rect_half_open((150, 122), right));
+            assert!(point_in_rect_half_open((130, 134), left));
+            assert!(!point_in_rect_half_open((130, 135), left));
+            assert!(point_in_rect_half_open((130, 135), below));
         }
 
         #[test]
@@ -2074,6 +2132,7 @@ mod tests {
                         l[i].children.push(QtCachedNode {
                             runtime_id: id,
                             rect: Some(RECT::default()),
+                            role: Some(UIA_ButtonControlTypeId),
                             ..Default::default()
                         })
                     });

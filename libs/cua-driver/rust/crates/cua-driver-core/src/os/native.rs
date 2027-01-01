@@ -58,6 +58,10 @@ pub struct OsCapabilities {
     pub points: bool,
     /// A window image can be a smaller preview the compositor made.
     pub previews: bool,
+    /// What the adapter calls the Command, Windows or Super key.
+    pub command_key: &'static str,
+    /// Keys can be pressed with fn held.
+    pub fn_key: bool,
 }
 
 /// A zero long edge preserves the native dimensions.
@@ -114,6 +118,8 @@ impl OsCapabilities {
         lists_own_windows: false,
         points: false,
         previews: false,
+        command_key: "meta",
+        fn_key: false,
     };
     pub const LINUX: Self = Self {
         windows_without_pid: true,
@@ -127,6 +133,7 @@ impl OsCapabilities {
         finds_window: true,
         lists_own_windows: true,
         previews: true,
+        command_key: "super",
         ..Self::NONE
     };
     pub const MACOS: Self = Self {
@@ -141,11 +148,14 @@ impl OsCapabilities {
         walks_wait_for_apps: true,
         silent_walk_fails: true,
         points: true,
+        command_key: "cmd",
+        fn_key: true,
         ..Self::NONE
     };
     pub const WINDOWS: Self = Self {
         capture_timeout: Some(Duration::from_secs(4)),
         hides_scrolled_rows: true,
+        command_key: "win",
         ..Self::NONE
     };
 

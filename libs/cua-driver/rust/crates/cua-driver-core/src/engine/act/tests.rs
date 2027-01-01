@@ -1398,6 +1398,54 @@ async fn modifiers_that_cannot_be_read_send_no_input() {
     }
 }
 
+/// An adapter skips a modifier it does not know: super+w typed a bare "w" on
+/// Windows, and a cmd+click on X11 was a plain one.
+#[tokio::test]
+async fn a_modifier_nobody_knows_sends_no_input_and_an_alias_is_translated() {
+    let desk = os(Acts::default());
+    let tools = [Operation::PressKey, Operation::Click, Operation::Drag];
+    let session = with_tools(&desk, &tools).session(Default::default());
+    let held = |reply: &crate::protocol::ToolResult| match &reply.content[0] {
+        crate::protocol::Content::Text { text, .. } => text.contains("super"),
+        other => panic!("{other:?}"),
+    };
+    for target in [
+        json!({"pid": 4, "window_id": 9}),
+        json!({"scope": "desktop"}),
+    ] {
+        for (tool, field, rest) in [
+            ("press_key", "modifiers", json!({"key": "w"})),
+            ("click", "modifier", json!({"x": 1, "y": 1})),
+            ("drag", "modifier", json!({"path": [[0, 0], [5, 5]]})),
+            (
+                "drag",
+                "modifier",
+                json!({"from_x": 0, "from_y": 0, "to_x": 5, "to_y": 5}),
+            ),
+        ] {
+            let mut args = target.clone();
+            for (name, value) in rest.as_object().unwrap() {
+                args[name] = value.clone();
+            }
+            args[field] = json!(["shift", "hyper"]);
+            let reply = call(&session, tool, args.clone()).await;
+            assert_eq!(steps(&desk), [""; 0], "{tool} {args}");
+            let refusal = reply.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_arguments", "{tool} {args}");
+
+            args[field] = json!(["Cmd"]);
+            let reply = call(&session, tool, args.clone()).await;
+            assert_ne!(reply.is_error, Some(true), "{tool} {args}: {reply:?}");
+            assert!(held(&reply), "{tool} {args}: {reply:?}");
+            assert!(!steps(&desk).is_empty(), "{tool} {args}");
+        }
+    }
+    let chord = json!({"pid": 4, "window_id": 9, "key": "hyper+w"});
+    let refused = call(&session, "press_key", chord).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert_eq!(steps(&desk), [""; 0]);
+}
+
 #[tokio::test]
 async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
     for desktop in [false, true] {

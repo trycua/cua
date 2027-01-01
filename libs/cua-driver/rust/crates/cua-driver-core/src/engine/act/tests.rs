@@ -1257,6 +1257,34 @@ pub(crate) async fn button(
     .await;
     reply.is_error != Some(true)
 }
+
+#[tokio::test]
+async fn denied_click_coordinates_take_precedence_over_missing_scope() {
+    let desk = os(Acts::default());
+    let policy = crate::Policy::parse(
+        r#"{"rules":[{"tool":"click","decision":"allow","constraints":{"x":{"max":1920}}}]}"#,
+    )
+    .unwrap();
+    let session = with_tools(&desk, &[Operation::Click]).session(policy);
+    let click = |x| call(&session, "click", json!({"x":x, "y":100}));
+
+    let denied = click(1921).await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(
+        denied.structured_content.unwrap()["refusal"]["code"],
+        "permission_denied"
+    );
+    assert!(matches!(
+        &denied.content[0],
+        crate::protocol::Content::Text { text, .. } if text.starts_with("Permission denied:")
+    ));
+    assert_eq!(
+        click(1920).await.structured_content.unwrap()["code"],
+        "desktop_coordinate_scope_required"
+    );
+    assert!(steps(&desk).is_empty());
+}
+
 #[tokio::test]
 async fn a_hold_is_owned_until_matching_up_or_session_drop() {
     let desk = os(Acts::default());

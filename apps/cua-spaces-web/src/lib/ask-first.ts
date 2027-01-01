@@ -78,6 +78,8 @@ export interface AskTask {
   computer?: TaskComputer;
   /** The computer it was meant for, which couldn't be reached, so it moved to `computer`. */
   movedFrom?: TaskComputer;
+  /** What the person typed in its Space's thread before a start failed: sent after the job once a try works. */
+  typed?: string[];
 }
 
 /** One of your computers, as a task remembers it. */

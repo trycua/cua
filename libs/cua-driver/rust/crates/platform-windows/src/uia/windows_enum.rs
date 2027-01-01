@@ -20,7 +20,7 @@ use cua_driver_core::single_flight::{run_within, Claim, Refusal, SingleFlight, U
 
 use anyhow::{bail, Context};
 use windows::core::Interface;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT, TRUE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -34,8 +34,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
     UIA_PROPERTY_ID,
 };
+use windows::Win32::UI::WindowsAndMessaging::IsChild;
 
-use super::snapshot::RetainedElement;
+use super::{native_handle_in_other_window, snapshot::RetainedElement};
 
 /// HRESULT for "COM already initialized in another mode on this thread."
 /// Returned by `CoInitializeEx` when something else (a previous call in the
@@ -565,7 +566,7 @@ fn try_invoke_in_window_at_point_unbounded(
                 Ok(r) => r,
                 Err(_) => return Unavailable,
             };
-            if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
+            if !rect_contains_point_inclusive(rect, sx, sy) {
                 continue;
             }
             // Accept elements that support EITHER InvokePattern OR
@@ -632,9 +633,7 @@ fn try_invoke_in_window_at_point_unbounded(
         // Pattern preference for menu items: when both Invoke AND
         // ExpandCollapse are advertised, the element is almost always a
         // top-level MenuItem whose intended click behaviour is "open the
-        // submenu" — Invoke would be a no-op. Prefer ExpandCollapse.Expand
-        // in that case. Pure-Invoke leaves (buttons, links, etc.) go
-        // through Invoke as before.
+        // submenu" — Invoke would be a no-op. Prefer ExpandCollapse.Expand.
         let winner_has_expand = match point_pattern_available(
             winner
                 .GetCurrentPattern(windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId),
@@ -642,8 +641,26 @@ fn try_invoke_in_window_at_point_unbounded(
             Ok(available) => available,
             Err(outcome) => return outcome,
         };
+        // Qt Invoke can block in a modal event loop (#11784). Recheck the
+        // winner before posting since the layout may have shifted during FindAll.
+        let qt = !winner_has_expand && crate::input::delivery::is_qt_native_window(hwnd as u64);
+        let in_document =
+            qt && qt_native_ancestry(&uia, hwnd as u64, &winner, None, Some(cancelled)).is_none();
         if cancelled.load(Ordering::Acquire) {
             return Timeout;
+        }
+        if should_skip_qt_point_invoke(winner_has_expand, qt, in_document) {
+            let still_hit = winner.CurrentBoundingRectangle().is_ok_and(|r| {
+                r.right > r.left && r.bottom > r.top && rect_contains_point_inclusive(r, sx, sy)
+            });
+            if cancelled.load(Ordering::Acquire) {
+                return Timeout;
+            }
+            if !still_hit || !crate::input::point_in_window_bounds(hwnd as u64, sx, sy) {
+                return Unavailable;
+            }
+            tracing::debug!(target: "click", "skipping Qt Invoke at ({sx},{sy})");
+            return Miss;
         }
         // UWP foreground-steal bypass: gate the entire activation block on
         // `is_xaml_host_hwnd(hwnd)`. For non-XAML hosts the closure is a
@@ -668,21 +685,6 @@ fn try_invoke_in_window_at_point_unbounded(
                 }
                 return Unavailable;
             }
-            // On native Qt windows, synchronous `Invoke()` blocks inside a
-            // modal dialog's nested event loop and freezes UIA until the dialog
-            // closes (#11784). Keep `ExpandCollapse.Expand()` above for Qt menu
-            // bars and dropdowns, and let pure-Invoke hits fall back to posted
-            // pointer delivery.
-            if should_skip_qt_point_invoke(
-                winner_has_expand,
-                crate::input::delivery::is_qt_native_window(hwnd as u64),
-            ) {
-                tracing::debug!(
-                    target: "click",
-                    "skipping UIA Invoke at ({sx},{sy}) for native Qt window 0x{hwnd:x}; falling back to posted click"
-                );
-                return Miss;
-            }
             let pattern = match winner.GetCurrentPattern(UIA_InvokePatternId) {
                 Ok(p) => p,
                 Err(_) => return Unavailable,
@@ -705,13 +707,50 @@ fn try_invoke_in_window_at_point_unbounded(
     }
 }
 
-/// Return true when a coordinate-addressed UIA hit-test should skip
-/// `InvokePattern::Invoke()` and fall back to posted pointer delivery.
-///
-/// Only applies to native Qt windows and never bypasses `ExpandCollapse.Expand()`,
-/// which Qt menu-bar items and dropdowns rely on to open submenus.
-fn should_skip_qt_point_invoke(winner_has_expand: bool, is_qt_native: bool) -> bool {
-    !winner_has_expand && is_qt_native
+fn should_skip_qt_point_invoke(has_expand: bool, native_qt: bool, in_document: bool) -> bool {
+    !has_expand && native_qt && !in_document
+}
+
+fn rect_contains_point_inclusive(rect: RECT, x: i32, y: i32) -> bool {
+    (rect.left..=rect.right).contains(&x) && (rect.top..=rect.bottom).contains(&y)
+}
+
+fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
+    (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+}
+
+/// Reach the native root without crossing a Document or clipping the button center.
+unsafe fn qt_native_ancestry(
+    uia: &IUIAutomation,
+    hwnd: u64,
+    element: &IUIAutomationElement,
+    center: Option<(i32, i32)>,
+    cancelled: Option<&AtomicBool>,
+) -> Option<()> {
+    use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId;
+    let root = HWND(hwnd as *mut _);
+    let walker = uia.ControlViewWalker().ok()?;
+    let mut node = element.clone();
+    for _ in 0..64 {
+        let native = node.CurrentNativeWindowHandle().ok()?;
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+            || node.CurrentControlType().ok()? == UIA_DocumentControlTypeId
+            || native_handle_in_other_window(root, Some(native), |p, c| IsChild(p, c).as_bool())
+        {
+            return None;
+        }
+        if native == root {
+            return Some(());
+        }
+        node = walker.GetParentElement(&node).ok()?;
+        if let Some(point) = center {
+            let r = node.CurrentBoundingRectangle().ok()?;
+            if r.right > r.left && r.bottom > r.top && !point_in_rect_half_open(point, r) {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
@@ -1108,6 +1147,60 @@ pub(crate) fn enabled_center_bounded(
         },
     )
     .map(Option::unwrap_or_default)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QtLiveClickTarget {
+    Disabled,
+    Unreadable,
+    OffscreenOrClipped,
+    Onscreen((i32, i32)),
+}
+
+fn classify_qt_live_target(
+    enabled: Option<bool>,
+    center: Option<(i32, i32)>,
+    offscreen: Option<bool>,
+    ancestors_ok: bool,
+) -> QtLiveClickTarget {
+    match (enabled, center, offscreen, ancestors_ok) {
+        (Some(false), ..) => QtLiveClickTarget::Disabled,
+        (_, None, ..) => QtLiveClickTarget::Unreadable,
+        (Some(true), Some(point), Some(false), true) => QtLiveClickTarget::Onscreen(point),
+        _ => QtLiveClickTarget::OffscreenOrClipped,
+    }
+}
+
+pub(crate) fn qt_native_live_click_target_bounded(
+    pid: u32,
+    hwnd: u64,
+    target: &RetainedElement,
+) -> Result<QtLiveClickTarget, ()> {
+    use windows::Win32::UI::Accessibility::UIA_IsOffscreenPropertyId;
+    let read = move |retained: &RetainedElement| unsafe {
+        // The worker owns the reference for the duration of this read.
+        let raw = retained.as_ptr() as *mut _;
+        let element = IUIAutomationElement::from_raw_borrowed(&raw)?;
+        let enabled = retained.element_is_enabled();
+        let center = (enabled != Some(false))
+            .then(|| center_in_window(hwnd, element))
+            .flatten();
+        let offscreen = center.and_then(|_| {
+            // Suppress UIA's default false for unsupported properties.
+            let value = element
+                .GetCurrentPropertyValueEx(UIA_IsOffscreenPropertyId, TRUE.as_bool())
+                .ok()?;
+            super::variant_bool(&value)
+        });
+        let clear = offscreen == Some(false)
+            && center.is_some_and(|(x, y)| crate::input::point_on_virtual_desktop(x, y))
+            && get_uia()
+                .and_then(|uia| qt_native_ancestry(&uia, hwnd, element, center, None))
+                .is_some();
+        Some(classify_qt_live_target(enabled, center, offscreen, clear))
+    };
+    read_element_bounded(pid, target, "Qt button read", ELEMENT_READ_TIMEOUT, read)
+        .map(|read| read.unwrap_or(QtLiveClickTarget::Unreadable))
 }
 
 fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i32)> {
@@ -1741,10 +1834,72 @@ mod tests {
     }
 
     #[test]
-    fn qt_point_invoke_bypass_preserves_expand_collapse() {
-        assert!(should_skip_qt_point_invoke(false, true));
-        assert!(!should_skip_qt_point_invoke(true, true));
-        assert!(!should_skip_qt_point_invoke(false, false));
-        assert!(!should_skip_qt_point_invoke(true, false));
+    fn qt_point_invoke_preserves_webengine_and_expand_collapse() {
+        assert!(should_skip_qt_point_invoke(false, true, false));
+        assert!(!should_skip_qt_point_invoke(false, true, true));
+        assert!(!should_skip_qt_point_invoke(true, true, false));
+        assert!(!should_skip_qt_point_invoke(false, false, false));
+    }
+
+    #[test]
+    fn qt_posts_only_a_live_visible_center() {
+        use QtLiveClickTarget::*;
+        let initial = RECT {
+            left: 10,
+            top: 10,
+            right: 70,
+            bottom: 30,
+        };
+        let moved = RECT {
+            top: 50,
+            bottom: 70,
+            ..initial
+        };
+        let center = control_center(moved);
+        assert_ne!(center, control_center(initial));
+        let classify = classify_qt_live_target;
+        assert_eq!(
+            classify(Some(true), center, Some(false), true),
+            Onscreen((40, 60))
+        );
+        assert_eq!(classify(Some(false), None, None, false), Disabled);
+        assert_eq!(classify(Some(true), None, None, false), Unreadable);
+        assert_eq!(
+            classify(None, center, Some(false), true),
+            OffscreenOrClipped
+        );
+        for offscreen in [Some(true), None] {
+            assert_eq!(
+                classify(Some(true), center, offscreen, true),
+                OffscreenOrClipped
+            );
+        }
+        let inside = point_in_rect_half_open(center.unwrap(), initial);
+        assert_eq!(
+            classify(Some(true), center, Some(false), inside),
+            OffscreenOrClipped
+        );
+    }
+
+    #[test]
+    fn qt_scroll_clips_exclude_far_edges_and_point_hits_recheck_the_original_pixel() {
+        let rect = RECT {
+            left: -20,
+            top: 10,
+            right: 40,
+            bottom: 60,
+        };
+        assert!(point_in_rect_half_open((-20, 10), rect));
+        assert!(!point_in_rect_half_open((40, 30), rect));
+        assert!(!point_in_rect_half_open((-10, 60), rect));
+        assert!(!point_in_rect_half_open((0, 0), RECT::default()));
+        assert!(rect_contains_point_inclusive(rect, 40, 60));
+        assert!(rect_contains_point_inclusive(rect, -20, 10));
+        let moved = RECT {
+            left: 41,
+            right: 101,
+            ..rect
+        };
+        assert!(!rect_contains_point_inclusive(moved, 40, 60));
     }
 }

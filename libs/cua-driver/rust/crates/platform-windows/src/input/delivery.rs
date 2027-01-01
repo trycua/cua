@@ -207,20 +207,14 @@ pub(crate) fn is_winui3_target_window(hwnd: u64) -> bool {
     read_class_name(hwnd) == "WinUIDesktopWin32WindowClass"
 }
 
-/// Strictly match versioned Qt top-level window classes of the form
-/// `Qt<one or more ASCII digits>QWindowIcon` (for example `Qt6112QWindowIcon`).
-pub(crate) fn is_qt_window_icon_class(class_name: &str) -> bool {
-    class_name
-        .strip_prefix("Qt")
-        .and_then(|rest| rest.strip_suffix("QWindowIcon"))
-        .is_some_and(|version| {
-            !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
-        })
+pub(crate) fn is_qt_window_icon_class(name: &str) -> bool {
+    name.strip_prefix("Qt")
+        .and_then(|s| s.strip_suffix("QWindowIcon"))
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Return true for native Qt top-level windows without an embedded
-/// Chromium / `QWebEngineView` descendant. Windows hosting Chromium keep the
-/// existing Chromium delivery path.
+/// A `QWebEngineView` can use a windowless `QQuickWidget`. Snapshots and point
+/// hits check UIA Document ancestry separately from Chromium child HWNDs.
 pub(crate) fn is_qt_native_window(hwnd: u64) -> bool {
     is_qt_window_icon_class(&read_class_name(hwnd)) && !crate::input::has_chromium_descendant(hwnd)
 }
@@ -346,6 +340,7 @@ mod tests {
             "Qt6.11QWindowIcon",
             "Qt6112QWindow",
             "Qt6112QWindowIconExtra",
+            "Qt6QQuickWidget",
             "PrefixQt6112QWindowIcon",
             "Qt\u{FF16}\u{FF11}\u{FF11}\u{FF12}QWindowIcon",
             "Chrome_WidgetWin_1",

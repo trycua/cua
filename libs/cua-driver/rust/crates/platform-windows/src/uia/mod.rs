@@ -32,7 +32,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
-    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsPasswordPropertyId,
     UIA_IsRangeValuePatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
     UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTextPatternAvailablePropertyId,
     UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
@@ -83,9 +83,6 @@ pub struct UiaNode {
     /// Enabled state reported by UIA. `None` is reserved for fallback
     /// backends that cannot establish it.
     pub enabled: Option<bool>,
-    /// Cached UIA `IsOffscreen` state. `None` means visibility is unknown and
-    /// disqualifies the element from Qt native posted clicks.
-    pub offscreen: Option<bool>,
     /// Toggle/selection state when the element exposes one of those patterns.
     pub selected: Option<bool>,
     /// UIA `IsPassword`: `Some(true)` for a password field, `Some(false)` for
@@ -118,10 +115,7 @@ pub struct UiaNode {
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
     pub in_web_content: bool,
-    /// True when this node or an ancestor reported a cached `NativeWindowHandle`
-    /// belonging to a distinct top-level window rather than the walked root HWND
-    /// or its `WS_CHILD` descendants (for example an owned `QDialog` or floating
-    /// `QDockWidget` spliced into its owner's UIA tree).
+    /// Qt can splice an owned dialog or floating dock into the owner's UIA tree.
     pub in_other_window: bool,
 }
 
@@ -436,11 +430,10 @@ unsafe fn walk_tree_unsafe(
     // The UIA pattern dispatches we lose for SALFRAME (Toggle / Select /
     // ExpandCollapse) only matter for WinUI3 controls, which VCL doesn't
     // host. Net win.
-    let msaa =
-        floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL");
+    let class = crate::win32::combo::class_name(hwnd as isize);
     // A window read through MSAA never enters UIA's walk, so it needs no
     // integrity check.
-    if msaa {
+    if floating_overlay || class.starts_with("SAL") {
         return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
     }
     if let Some(bar) = crate::input::uia_barrier(hwnd) {
@@ -450,8 +443,12 @@ unsafe fn walk_tree_unsafe(
         };
     }
 
-    nav::with_client(|client| walk_client(client, hwnd_win, query, max_depth, budget, popup_pid))
-        .unwrap_or_else(unread_tree)
+    let root_hwnd = crate::input::delivery::is_qt_window_icon_class(&class).then_some(hwnd_win);
+    nav::with_client(|client| {
+        let walker = Walker { client, root_hwnd };
+        walk_client(walker, hwnd_win, query, max_depth, budget, popup_pid)
+    })
+    .unwrap_or_else(unread_tree)
 }
 
 fn unread_tree(why: String) -> UiaTreeResult {
@@ -462,7 +459,7 @@ fn unread_tree(why: String) -> UiaTreeResult {
 }
 
 unsafe fn walk_client(
-    client: &nav::Client,
+    whole_window: Walker<'_>,
     hwnd: HWND,
     query: Option<&str>,
     max_depth: usize,
@@ -476,6 +473,7 @@ unsafe fn walk_client(
     // misbehaving provider doesn't force the agent down to pixel mode. See
     // #1881. A later node that fails is skipped and marks the tree incomplete.
     const MAX_ATTEMPTS: u32 = 3;
+    let client = whole_window.client;
     let mut attempt = 1;
     let root_elem = loop {
         match client
@@ -498,10 +496,6 @@ unsafe fn walk_client(
         state.budget.count_matches(q);
     }
     state.complete = client.complete;
-    let whole_window = Walker {
-        client,
-        root_hwnd: hwnd,
-    };
     whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate
@@ -551,10 +545,7 @@ fn root_belongs_to_window(
     native.is_some_and(|hwnd| !hwnd.0.is_null() && (hwnd == target || is_child(target, hwnd)))
 }
 
-/// Return true when an element's cached `NativeWindowHandle` belongs to a
-/// distinct top-level window (such as an owned `QDialog` or floating
-/// `QDockWidget` spliced into its owner's UIA tree) rather than `root` or one
-/// of its `WS_CHILD` descendants.
+/// Windowless nodes inherit their parent's window.
 fn native_handle_in_other_window(
     root: HWND,
     native: Option<HWND>,
@@ -577,7 +568,7 @@ struct Place {
 
 struct Walker<'a> {
     client: &'a nav::Client,
-    root_hwnd: HWND,
+    root_hwnd: Option<HWND>,
 }
 
 impl Walker<'_> {
@@ -645,11 +636,10 @@ impl Walker<'_> {
             return false;
         }
         let in_other_window = place.in_other_window
-            || native_handle_in_other_window(
-                self.root_hwnd,
-                element.CachedNativeWindowHandle().ok(),
-                |parent, child| IsChild(parent, child).as_bool(),
-            );
+            || self.root_hwnd.is_some_and(|root| {
+                let native = element.CachedNativeWindowHandle().ok();
+                native_handle_in_other_window(root, native, |p, c| IsChild(p, c).as_bool())
+            });
         let emitted = emit_cached_node(
             element,
             place.depth,
@@ -692,7 +682,6 @@ const NODE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_AutomationIdPropertyId,
     UIA_HelpTextPropertyId,
     UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId,
     UIA_BoundingRectanglePropertyId,
     UIA_NativeWindowHandlePropertyId,
@@ -732,7 +721,6 @@ fn emit_cached_node(
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
     let help_text = read_cached_bstr(element, UIA_HelpTextPropertyId);
     let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
-    let offscreen = read_cached_bool(element, UIA_IsOffscreenPropertyId);
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
     // the row. The token writers refuse it (`Target::refuse_unready`).
@@ -806,7 +794,6 @@ fn emit_cached_node(
             help_text,
             actions,
             enabled,
-            offscreen,
             selected,
             is_password,
             element_ptr: element.clone().into_raw() as usize,
@@ -984,7 +971,7 @@ fn read_cached_is_password(element: &IUIAutomationElement) -> Option<bool> {
 
 /// A `VT_BOOL` variant's value; `None` for any other type, including the
 /// not-supported sentinel.
-unsafe fn variant_bool(variant: &VARIANT) -> Option<bool> {
+pub(crate) unsafe fn variant_bool(variant: &VARIANT) -> Option<bool> {
     if variant.vt() == VT_BOOL {
         Some(variant.Anonymous.Anonymous.Anonymous.boolVal.as_bool())
     } else {
@@ -1145,6 +1132,16 @@ mod tests {
         assert!(!accepts(Some(HWND::default())));
         assert!(accepts(Some(settings)));
         assert!(accepts(Some(settings_core)));
+    }
+
+    #[test]
+    fn unsupported_visibility_is_not_false() {
+        unsafe {
+            assert_eq!(variant_bool(&VARIANT::default()), None);
+            assert_eq!(variant_bool(&VARIANT::from(0i32)), None);
+            assert_eq!(variant_bool(&VARIANT::from(false)), Some(false));
+            assert_eq!(variant_bool(&VARIANT::from(true)), Some(true));
+        }
     }
 
     #[test]

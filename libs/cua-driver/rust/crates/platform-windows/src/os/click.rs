@@ -41,6 +41,9 @@ pub(crate) struct Aim {
     /// An opening dialog can finish animating after the snapshot. This
     /// button's enabled state and center are read together after the glide.
     live: bool,
+    /// Only a verified live Qt button can bypass a potentially modal Invoke.
+    qt_live: bool,
+    qt_post_ready: bool,
     /// The UIA calls that failed, any of which may still have clicked.
     failed: Vec<ActionTransport>,
     /// Keeps the window from activating until a background click is done.
@@ -117,7 +120,12 @@ impl Native {
                 && element.cached_control_type() == Some(UIA_ButtonControlTypeId)
                 && crate::input::is_chromium_target_window(hwnd)
         });
-        if !live {
+        let qt_live = target.element().is_some_and(|e| {
+            !e.read_while_minimized
+                && input.action.hold.is_none()
+                && is_qt_native_element_click(e.qt_native_click, background, &input.action)
+        });
+        if !live && !qt_live {
             target.refuse_unready(true).await?;
         }
         if background && !input.action.modifiers.is_empty() {
@@ -157,6 +165,8 @@ impl Native {
             at,
             pixel,
             live,
+            qt_live,
+            qt_post_ready: false,
             failed: Vec::new(),
             _still: still,
         })
@@ -186,6 +196,8 @@ impl Native {
         if aim.live {
             // Use the live center for both the pulse and the post.
             aim.read_live_center(action).await?;
+        } else if aim.qt_live {
+            aim.read_qt_live_center(action).await?;
         }
         self.pulse(&input.call, aim.at);
         if aim.pixel.is_some() {
@@ -259,6 +271,10 @@ fn admitted_centers_round_once_at_native_dispatch_boundary() {
 }
 fn plain(action: &Click) -> bool {
     action.modifiers.is_empty() && action.count == 1 && action.button == "left"
+}
+
+fn is_qt_native_element_click(qt_native_click: bool, background: bool, action: &Click) -> bool {
+    qt_native_click && background && plain(action) && matches!(action.action.as_str(), "" | "press")
 }
 
 /// The pattern behind an `action` that names one of the actions exposed in the
@@ -375,6 +391,26 @@ impl Aim {
         Ok(())
     }
 
+    async fn read_qt_live_center(&mut self, action: &Click) -> Result<(), Refusal> {
+        use windows_enum::QtLiveClickTarget::*;
+        let target = self.target.clone();
+        let read = spawn_blocking(move || {
+            let element = target.element().expect("a Qt button is an element");
+            windows_enum::qt_native_live_click_target_bounded(target.pid, target.hwnd, element)
+        });
+        match read.await.unwrap_or(Err(())) {
+            Err(()) => Err(self.target.silent("say whether it is enabled")),
+            Ok(Disabled) => self.target.refuse_enabled_read(Ok(Some(false)), true),
+            Ok(Unreadable) => Err(self.target.out_of_view(self.at)),
+            Ok(OffscreenOrClipped) => Ok(()),
+            Ok(Onscreen(live)) => {
+                self.move_to(live, action);
+                self.qt_post_ready = true;
+                Ok(())
+            }
+        }
+    }
+
     /// Run the pattern an explicit `action` names. [`Attempt::Fallback`] when
     /// the action is an ordinary click.
     async fn run_explicit(
@@ -440,43 +476,12 @@ impl Aim {
         if let Some(done) = self.winui3_gesture(action).await {
             return done.map(Attempt::Done);
         }
-        if crate::input::is_chromium_target_window(self.target.hwnd) {
+        if !self.qt_live && crate::input::is_chromium_target_window(self.target.hwnd) {
             return self.select_tab(action).await;
         }
-        // On native Qt windows, synchronous UIA `Invoke()` on a button that
-        // opens a modal dialog blocks inside Qt's nested event loop until the
-        // dialog closes and freezes UIA queries (#11784). Route eligible plain
-        // buttons directly to verified `PostMessage` delivery instead.
-        let qt_native_click = self
-            .target
-            .element()
-            .is_some_and(|element| element.qt_native_click);
-        if should_use_qt_native_element_click(
-            qt_native_click,
-            true,
-            &action.button,
-            action.count,
-            &action.action,
-        ) {
-            self.refuse_stale_center()?;
-            let expected_window_rect = self
-                .target
-                .element()
-                .and_then(|element| element.window_rect);
-            let (hwnd, pid) = (self.target.hwnd, self.target.pid);
-            let (cx, cy) = self.at;
-            let button = action.button.clone();
-            let count = action.count;
-            blocking(move || -> Result<(), Refusal> {
-                verify_qt_native_click_target(hwnd, pid, cx, cy, expected_window_rect)?;
-                mouse::post_click_screen(hwnd, cx, cy, count, &button).map_err(Refusal::from)
-            })
-            .await??;
-            let sent =
-                background_click(ActionTransport::WindowsPostMessage, &[]).at(cx.into(), cy.into());
-            return Ok(Attempt::Done(sent));
-        }
-        if !click_uses_patterns(&action.action, &action.button, action.count, plain(action)) {
+        if self.qt_post_ready
+            || !click_uses_patterns(&action.action, &action.button, action.count, plain(action))
+        {
             return Ok(Attempt::Fallback);
         }
         let dialog =
@@ -484,6 +489,12 @@ impl Aim {
         let (target, at) = (self.target.clone(), self.at);
         let (done, failed) = blocking(move || run_patterns(&target, at, dialog)).await?;
         self.failed = failed;
+        if self.qt_live && matches!(done, Ok(Attempt::Fallback)) {
+            return Err(after_failed_calls(
+                self.target.out_of_view(self.at),
+                &self.failed,
+            ));
+        }
         done
     }
 
@@ -584,17 +595,24 @@ impl Aim {
         // without changing foreground, z-order, or the real cursor. Every other
         // click on a surface known to drop posted ones is injected, which lands
         // while the point is visible and is refused while it is covered.
+        let qt = self.qt_post_ready;
         let inject = !msaa
+            && !qt
             && if chromium {
                 !single
             } else {
                 !delivery::posted_input_reaches(hwnd, Event::Click)
             };
         let page = chromium && single && !msaa;
-        if page {
+        let posted_live = page || qt;
+        if posted_live {
             // Posted at the center as it is, so check it here.
             self.refuse_stale_center()?;
-            if self.live {
+            if qt {
+                self.target.refuse_minimized()?;
+                self.target.refuse_blocked_window()?;
+                self.target.refuse_covered(self.at)?;
+            } else if self.live {
                 self.target.refuse_blocked()?;
                 self.target.refuse_covered(self.at)?;
             }
@@ -604,6 +622,9 @@ impl Aim {
             }
             // A failed pattern or a scroll can outlive the original owner state.
             self.target.refuse_blocked_window()?;
+        }
+        if let Some(pixel) = self.pixel {
+            pixel.recheck(&self.target)?;
         }
         let ((x, y), pid) = (self.at, self.target.pid);
         let sent = blocking(move || {
@@ -617,9 +638,13 @@ impl Aim {
                 return inject::inject_click(hwnd, (x, y), *count, button);
             }
             anyhow::ensure!(
-                !page || crate::win32::window_owner_pid(hwnd) == Some(pid),
+                !posted_live || crate::win32::window_owner_pid(hwnd) == Some(pid),
                 "the window closed before the click"
             );
+            let changed = qt
+                && (crate::win32::window_closed_or_hidden(hwnd)
+                    || !delivery::is_qt_native_window(hwnd));
+            anyhow::ensure!(!changed, "the Qt window changed before the click");
             mouse::post_click_screen(hwnd, x, y, *count, button)
         });
         let sent = sent.await?;
@@ -724,137 +749,6 @@ fn background_click(transport: ActionTransport, failed: &[ActionTransport]) -> D
     sent
 }
 
-/// Route a background single left click on an eligible Qt plain button directly
-/// to verified native `PostMessage` delivery when no explicit UIA pattern
-/// action was requested.
-///
-/// `cua_driver_core::wire::input` defaults omitted `action` to `"press"`, while
-/// callers may also pass `""`. Explicit pattern actions (`"invoke"`, `"toggle"`,
-/// `"expand"`, `"select"`, `"collapse"`, etc.) continue through UIA patterns.
-fn should_use_qt_native_element_click(
-    qt_native_click: bool,
-    background: bool,
-    button: &str,
-    count: usize,
-    action: &str,
-) -> bool {
-    qt_native_click
-        && background
-        && button == "left"
-        && count == 1
-        && matches!(action, "" | "press")
-}
-
-/// Verify that the live window rectangle still matches the walk-stable
-/// rectangle recorded when the element snapshot was taken.
-fn qt_native_geometry_matches(
-    expected: Option<(i32, i32, i32, i32)>,
-    live: Option<(i32, i32, i32, i32)>,
-) -> bool {
-    expected.is_some() && expected == live
-}
-
-fn qt_native_click_refusal(
-    code: RefusalCode,
-    reason: &'static str,
-    pid: u32,
-    hwnd: u64,
-    message: impl Into<String>,
-) -> Refusal {
-    Refusal::new(code, message.into())
-        .reason(reason)
-        .target(pid, hwnd)
-}
-
-/// Live safety re-checks before posting a background click to a native Qt
-/// button: confirm posted input reaches the surface, enforce UIPI, verify
-/// window ownership and native Qt class, reject minimized/hidden/disabled
-/// windows (including owners blocked by a modal dialog), verify geometry did
-/// not drift since the snapshot, and confirm the target point stays inside the
-/// window and virtual desktop.
-fn verify_qt_native_click_target(
-    hwnd: u64,
-    pid: u32,
-    sx: i32,
-    sy: i32,
-    expected_window_rect: Option<(i32, i32, i32, i32)>,
-) -> Result<(), Refusal> {
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::{Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::IsWindowVisible},
-    };
-
-    if !delivery::posted_input_reaches(hwnd, Event::Click) {
-        return Err(delivery::dropped(hwnd, Event::Click).target(pid, hwnd));
-    }
-    crate::input::refuse_uipi(hwnd)?;
-    if crate::win32::window_owner_pid(hwnd) != Some(pid) || !delivery::is_qt_native_window(hwnd) {
-        return Err(qt_native_click_refusal(
-            RefusalCode::WindowPidMismatch,
-            "target_changed",
-            pid,
-            hwnd,
-            format!("target Qt window 0x{hwnd:x} no longer belongs to pid {pid} or changed class"),
-        ));
-    }
-    if crate::input::window_is_iconic(hwnd) {
-        return Err(qt_native_click_refusal(
-            RefusalCode::WindowMinimized,
-            "window_minimized",
-            pid,
-            hwnd,
-            format!(
-                "target Qt window 0x{hwnd:x} is minimized; restore and re-snapshot before retrying"
-            ),
-        ));
-    }
-    if !unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool() {
-        return Err(qt_native_click_refusal(
-            RefusalCode::ElementNotVisible,
-            "target_not_visible",
-            pid,
-            hwnd,
-            format!("target Qt window 0x{hwnd:x} is not visible"),
-        ));
-    }
-    if !unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool() {
-        return Err(qt_native_click_refusal(
-            RefusalCode::ElementDisabled,
-            "window_disabled",
-            pid,
-            hwnd,
-            format!(
-                "target Qt window 0x{hwnd:x} is disabled (likely blocked by a modal dialog); \
-                 inspect the active dialog before retrying"
-            ),
-        ));
-    }
-    if !qt_native_geometry_matches(
-        expected_window_rect,
-        crate::uia::snapshot::read_window_rect(hwnd),
-    ) {
-        return Err(qt_native_click_refusal(
-            RefusalCode::StaleElementToken,
-            "element_geometry_changed",
-            pid,
-            hwnd,
-            "element_geometry_changed: refresh get_window_state before clicking this Qt button",
-        ));
-    }
-    if !crate::input::point_in_window_bounds(hwnd, sx, sy)
-        || !crate::input::point_on_virtual_desktop(sx, sy)
-    {
-        return Err(qt_native_click_refusal(
-            RefusalCode::StaleElementToken,
-            "element_geometry_changed",
-            pid,
-            hwnd,
-            format!("click point ({sx},{sy}) is outside target Qt window 0x{hwnd:x} bounds"),
-        ));
-    }
-    Ok(())
-}
-
 /// Only a completed miss permits another transport. A provider may finish an
 /// activation after the deadline, so errors must not replay the click.
 fn finish_pixel_uia_attempt(
@@ -939,67 +833,35 @@ mod tests {
     }
 
     #[test]
-    fn qt_native_element_click_routing_and_geometry_guards() {
-        // Both explicit empty action and the wire default `"press"` qualify for
-        // direct native Qt click delivery.
-        assert!(should_use_qt_native_element_click(
-            true, true, "left", 1, ""
-        ));
-        assert!(should_use_qt_native_element_click(
-            true, true, "left", 1, "press"
-        ));
-
-        // Explicit UIA pattern actions, foreground clicks, non-left buttons,
-        // multi-clicks, and ineligible elements must stay on existing paths.
-        for (eligible, bg, btn, count, action) in [
-            (false, true, "left", 1, ""),
-            (false, true, "left", 1, "press"),
-            (true, false, "left", 1, ""),
-            (true, false, "left", 1, "press"),
-            (true, true, "right", 1, ""),
-            (true, true, "middle", 1, ""),
-            (true, true, "left", 2, ""),
-            (true, true, "left", 1, "invoke"),
-            (true, true, "left", 1, "toggle"),
-            (true, true, "left", 1, "expand"),
-            (true, true, "left", 1, "select"),
-            (true, true, "left", 1, "collapse"),
-            (true, true, "left", 1, "focus"),
-        ] {
-            assert!(
-                !should_use_qt_native_element_click(eligible, bg, btn, count, action),
-                "should not route natively for ({eligible}, {bg}, {btn}, {count}, {action:?})"
-            );
+    fn qt_native_element_click_requires_a_plain_background_press() {
+        let mut click = Click {
+            hold: None,
+            button: "left".into(),
+            count: 1,
+            modifiers: vec![],
+            action: String::new(),
+            debug_image_out: None,
+            recorded: None,
+        };
+        assert!(is_qt_native_element_click(true, true, &click));
+        click.action = "press".into();
+        assert!(is_qt_native_element_click(true, true, &click));
+        assert!(!is_qt_native_element_click(false, true, &click));
+        assert!(!is_qt_native_element_click(true, false, &click));
+        for action in ["invoke", "toggle", "expand", "select", "collapse", "focus"] {
+            click.action = action.into();
+            assert!(!is_qt_native_element_click(true, true, &click), "{action}");
         }
-
-        let rect = Some((10, 20, 410, 320));
-        assert!(qt_native_geometry_matches(rect, rect));
-        assert!(!qt_native_geometry_matches(None, rect));
-        assert!(!qt_native_geometry_matches(rect, None));
-        assert!(!qt_native_geometry_matches(rect, Some((11, 20, 411, 320))));
-        assert!(!qt_native_geometry_matches(rect, Some((10, 20, 420, 320))));
-
-        let refusal = qt_native_click_refusal(
-            RefusalCode::ElementDisabled,
-            "window_disabled",
-            42,
-            0x1234,
-            "blocked by modal",
-        );
-        assert_eq!(refusal.code(), "element_disabled");
-        let fault = refusal.fault().expect("fault");
-        assert_eq!(fault.effect, Effect::Refused);
-        assert_eq!(fault.reason, Some("window_disabled"));
-        assert_eq!(fault.target, (Some(42), Some(0x1234)));
-
-        let result = cua_driver_core::protocol::ToolResult::from(refusal);
-        assert_eq!(result.is_error, Some(true));
-        let data = result.structured_content.as_ref().expect("structured");
-        assert_eq!(data["status"], "refused");
-        assert_eq!(data["code"], "element_disabled");
-        assert_eq!(data["reason"], "window_disabled");
-        assert_eq!(data["effect"], "refused");
-        assert_eq!(data["pid"], 42);
-        assert_eq!(data["window_id"], 0x1234);
+        click.action.clear();
+        for button in ["middle", "right"] {
+            click.button = button.into();
+            assert!(!is_qt_native_element_click(true, true, &click), "{button}");
+        }
+        click.button = "left".into();
+        click.count = 2;
+        assert!(!is_qt_native_element_click(true, true, &click));
+        click.count = 1;
+        click.modifiers.push("shift".into());
+        assert!(!is_qt_native_element_click(true, true, &click));
     }
 }

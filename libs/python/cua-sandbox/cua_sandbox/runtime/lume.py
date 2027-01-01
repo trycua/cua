@@ -245,8 +245,14 @@ class LumeRuntime(NativeRuntime):
         )
 
     def _is_local_lume(self) -> bool:
-        """Whether this runtime targets the local default Lume server."""
-        return self.lume_host in ("localhost", "127.0.0.1") and self.lume_port == LUME_PROVIDER_PORT
+        """Whether this runtime targets the local default Lume server.
+
+        The loopback set matches the rest of the file (``_LOOPBACK_HOSTS`` and
+        ``_api_token``): an IPv6 loopback host (``::1`` / ``[::1]``) still names
+        the local Mac, so sandbox-state lookups and post-restart VNC delivery
+        must recognize it as local.
+        """
+        return self.lume_host in _LOOPBACK_HOSTS and self.lume_port == LUME_PROVIDER_PORT
 
     def _is_sdk_managed(self, name: str) -> bool:
         """Whether *name* is a local Lume sandbox recorded by the cua SDK."""

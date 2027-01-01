@@ -651,6 +651,15 @@ class NativeQEMURuntime(NativeRuntime):
         self._retired_session_disks: dict[str, set[Path]] = {}
 
     async def start(self, image: Image, name: str, **opts: Any) -> RuntimeInfo:
+        if _built_into_disk(image, opts):
+            # _image_ref() builds the steps into the disk. NativeRuntime gets an image
+            # without them, or it would want to apply them again after boot.
+            if image.os_type == "linux":
+                # cua-spacesd does not read the variables on the disk. A Windows one
+                # does, and the SDK cannot give a Windows VM any.
+                opts["env"] = {**dict(image._env), **(opts.get("env") or {})}
+            opts["build_image"] = image
+            image = image._with(_layers=(), _files=(), _env=())
         created: list[Optional[Path]] = [None]
         token = _active_session_overlay.set((self, name, created))
         try:
@@ -669,6 +678,7 @@ class NativeQEMURuntime(NativeRuntime):
         from cua_sandbox.builder.build import create_session_disk, has_build_work
         from cua_sandbox.image import registry_image
 
+        image = opts.get("build_image") or image
         active = _active_session_overlay.get()
         active_slot = (
             active[2] if active is not None and active[0] is self and active[1] == name else None
@@ -707,6 +717,16 @@ class NativeQEMURuntime(NativeRuntime):
             await super().delete(name)
         finally:
             self._remove_session_disk(name)
+
+
+def _built_into_disk(image: Image, opts: dict) -> bool:
+    """Whether the steps of ``image`` are built into the disk its VM boots. Those of
+    a containerDisk from a registry are applied after boot instead."""
+    from cua_sandbox.builder.build import has_build_work
+    from cua_sandbox.image import registry_image
+
+    disk = opts.get("disk_path") or image._disk_path
+    return has_build_work(image) and bool(disk or registry_image(image) is None)
 
 
 def _admit_boot_disk(disk: str | Path) -> AdmittedDisk:

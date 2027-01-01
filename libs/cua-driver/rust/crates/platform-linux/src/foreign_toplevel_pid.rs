@@ -231,11 +231,13 @@ impl ChromiumBrand {
 /// Strip a trailing `.desktop` suffix (ASCII case-insensitive) and whitespace.
 pub(crate) fn strip_desktop_suffix(value: &str) -> &str {
     let trimmed = value.trim();
-    if trimmed.len() > 8 && trimmed[trimmed.len() - 8..].eq_ignore_ascii_case(".desktop") {
-        &trimmed[..trimmed.len() - 8]
-    } else {
-        trimmed
-    }
+    // App names can be in any script, so the cut may fall inside a character.
+    trimmed
+        .len()
+        .checked_sub(".desktop".len())
+        .and_then(|at| trimmed.split_at_checked(at))
+        .filter(|(id, suffix)| !id.is_empty() && suffix.eq_ignore_ascii_case(".desktop"))
+        .map_or(trimmed, |(id, _)| id)
 }
 
 fn basename(path: &str) -> &str {
@@ -2264,6 +2266,69 @@ mod tests {
             no_env,
         );
         assert_eq!(ambig.matched, vec![None]);
+    }
+
+    #[test]
+    fn strips_desktop_suffix_from_names_in_any_script() {
+        for (value, id) in [
+            ("org.gnome.Calculator.desktop", "org.gnome.Calculator"),
+            (" Foot.DESKTOP ", "Foot"),
+            ("文件管理.desktop", "文件管理"),
+            // Eight bytes from the end is inside a character.
+            ("文件管理", "文件管理"),
+            ("Калькулятор1", "Калькулятор1"),
+            ("é.desktop", "é"),
+            (".desktop", ".desktop"),
+            ("foot", "foot"),
+            ("", ""),
+        ] {
+            assert_eq!(strip_desktop_suffix(value), id, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn localized_app_names_do_not_break_correlation() {
+        let toplevels = [
+            ToplevelInput {
+                app_id: "org.gnome.Calculator",
+                title: "Calculator",
+            },
+            ToplevelInput {
+                app_id: "文件管理",
+                title: "主目录",
+            },
+        ];
+        let desktops = [desktop(
+            "org.gnome.Calculator",
+            "Calculator",
+            "/usr/bin/gnome-calculator %U",
+            None,
+        )];
+        let atspi = [AtspiCandidate {
+            pid: Some(601),
+            app_name: "文件管理",
+            title: "主目录 - 文件管理",
+            exe_name: Some("file-manager"),
+        }];
+        let procs = [
+            proc_entry(501, "/usr/bin/gnome-calculator", b"gnome-calculator\0"),
+            proc_entry(601, "/usr/bin/file-manager", b"file-manager\0"),
+        ];
+        let res = correlate_toplevels(
+            &toplevels,
+            true,
+            &atspi,
+            &[],
+            &procs,
+            &desktops,
+            &session(),
+            true,
+            no_env,
+        );
+        assert_eq!(
+            res.matched,
+            vec![Some(ToplevelMatch::Pid(501)), Some(ToplevelMatch::Atspi(0))]
+        );
     }
 
     #[test]

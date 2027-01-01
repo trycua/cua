@@ -1203,7 +1203,12 @@ class AndroidEmulatorRuntime(Runtime):
 
         cache = cua_home() / "cua-sandbox" / "apk-cache"
         cache.mkdir(parents=True, exist_ok=True)
-        filename = re.sub(r"[^A-Za-z0-9._-]", "_", apk_path.rsplit("/", 1)[-1].split("?")[0])
+        # Of the path only: the query can hold slashes, and credentials that the
+        # name would show in logs and errors.
+        filename = urlsplit(apk_path).path.rsplit("/", 1)[-1]
+        filename = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[-100:]
+        if not filename.lower().endswith((".apk", ".apex")):
+            filename = f"{filename or 'download'}.apk"  # adb installs no other name
         url_hash = hashlib.sha256(apk_path.encode()).hexdigest()[:8]
         local = cache / f"{url_hash}_{filename}"
         if not local.exists():

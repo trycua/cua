@@ -12,7 +12,8 @@ Image layers (``pip_install``, ``run``, ``copy``, ``env``, ...) on a container
 image are built into the local container engine before boot (cached by
 content hash, ``cua-b-<hash>``), so they work on any image. A VM image takes them after
 boot through cua-spacesd, and only when it runs one (otherwise
-:class:`~cua_sandbox.Unsupported`).
+:class:`~cua_sandbox.Unsupported`). Either way they run once, when the sandbox
+is made: a create that returns an existing sandbox leaves its guest as it is.
 """
 
 from __future__ import annotations
@@ -37,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 #: runtime_type values the SDK writes to state files.
 NATIVE_RUNTIME_TYPES = frozenset({"container", "qemu", "lume", "qemu-docker", "managed"})
+
+
+#: In the record of a sandbox: whether image steps are still to run in its guest.
+_STEPS_PENDING = "image_steps_pending"
 
 
 def _require_spacesd_for_layers(ref: str) -> None:
@@ -285,13 +290,16 @@ class NativeRuntime(Runtime):
             raise translate(error) from None
         try:
             if existing is None:
-                _remember(name, ephemeral=ephemeral, token=token)
+                _remember(name, ephemeral=ephemeral, token=token, steps_pending=post_boot)
             else:
                 _restore_fields(name, _kept_fields(existing))
             info = self._info(name, handle, image)
             info.preexisting = existing is not None
-            if build is None:
+            # Again on a guest that has them, they would overwrite its files. One
+            # whose first create was cut short does not have them all yet.
+            if post_boot and (existing is None or existing.get(_STEPS_PENDING) is True):
                 await self._apply_layers(info, image)
+                sandbox_state.update(name, **{_STEPS_PENDING: False})
             if post_boot and probes:
                 await handle.wait_ready(probes, millis(ready_timeout))
         except BaseException:
@@ -440,6 +448,8 @@ def _kept_fields(state: dict) -> dict[str, Any]:
     token = state.get("env_token")
     if isinstance(token, str) and token:
         saved["env_token"] = token
+    if isinstance(state.get(_STEPS_PENDING), bool):
+        saved[_STEPS_PENDING] = state[_STEPS_PENDING]
     return saved
 
 
@@ -457,6 +467,8 @@ def _restore_fields(name: str, saved: dict[str, Any]) -> None:
         missing["ephemeral"] = saved["ephemeral"]
     if "env_token" in saved and not current.get("env_token"):
         missing["env_token"] = saved["env_token"]
+    if _STEPS_PENDING in saved and current.get(_STEPS_PENDING) is None:
+        missing[_STEPS_PENDING] = saved[_STEPS_PENDING]
     path = sandbox_state._state_path(name)
     if missing:
         _chmod_owner_only(path)
@@ -464,12 +476,13 @@ def _restore_fields(name: str, saved: dict[str, Any]) -> None:
     _chmod_owner_only(path)
 
 
-def _remember(name: str, *, ephemeral: bool, token: Optional[str]) -> None:
+def _remember(name: str, *, ephemeral: bool, token: Optional[str], steps_pending: bool) -> None:
     """Keep what the SDK does not record with the sandbox record (owner-only file).
 
     ``ephemeral`` tells a later runtime instance or process whether ``stop()``
     may delete the sandbox. The SDK holds spacesd tokens in memory only, so a
     later ``Sandbox.connect(name, local=True)`` reads the token from here.
+    ``steps_pending`` tells a later create whether the image steps still have to run.
     """
     from cua_sandbox import sandbox_state
 
@@ -478,6 +491,8 @@ def _remember(name: str, *, ephemeral: bool, token: Optional[str]) -> None:
     fields: dict[str, Any] = {"ephemeral": ephemeral}
     if token:
         fields["env_token"] = token
+    if steps_pending:
+        fields[_STEPS_PENDING] = True
     path = sandbox_state._state_path(name)
     _chmod_owner_only(path)
     sandbox_state.update(name, **fields)

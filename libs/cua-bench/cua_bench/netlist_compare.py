@@ -279,14 +279,19 @@ def compare_kicad_netlists(
     # A reference that is not a netlist matches nothing, even when the parser
     # could pick components or nets out of it: one section on its own is not a
     # netlist, and grading against it would give partial credit to a candidate
-    # that happened to line up with the fragment.
-    if not ref["valid"]:
+    # that happened to line up with the fragment. A candidate that is not a
+    # netlist (wrong root, or missing (components)/(nets)) is not a match
+    # either: the structural checks below only read out nodes the parser
+    # pulled from whatever shape the file has, and would pass any file that
+    # happened to hold the reference's components or nets inside a different
+    # s-expression.
+    if not ref["valid"] or not cand["valid"]:
         return 0.0
 
     if not ref["components"] and not ref["nets"]:
         # The checks below would pass for any file without components.
         empty = not cand["components"] and not cand["nets"]
-        return 1.0 if cand["valid"] and empty else 0.0
+        return 1.0 if empty else 0.0
 
     scores: list[float] = []
     checks: dict[str, bool] = {}

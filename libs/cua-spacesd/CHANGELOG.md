@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.28.19](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.18...cua-spacesd-v0.28.19) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** find volume mounts whose path the kernel escapes ([#11760](https://github.com/trycua/cua/issues/11760)) ([dce86ec](https://github.com/trycua/cua/commit/dce86ec31c882e0e4b6ab5d9d7cf62bed225a56d))
+* **cua-spacesd:** do not panic when started within a minute of boot ([#11781](https://github.com/trycua/cua/issues/11781)) ([a19dd0a](https://github.com/trycua/cua/commit/a19dd0a3032caafc422ff37df2bf529369843426))
+
 ## [0.28.18](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.17...cua-spacesd-v0.28.18) (2026-12-31)
 
 

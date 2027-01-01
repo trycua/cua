@@ -199,6 +199,87 @@ async def test_the_screen_size_is_the_one_of_the_guest(server, qmp):
     assert await qmp.get_screen_size() == {"width": 800, "height": 600}
 
 
+def _guest_reports(server) -> list[set[str]]:
+    """The buttons held in each report the guest's mouse makes.
+
+    As in QEMU: the events of one command only change the pending state, and the
+    device reports that state once, after the last event of the command. Reports
+    that change no button are left out."""
+    held: set[str] = set()
+    reports: list[set[str]] = [set()]
+    for command in server.received:
+        if command["execute"] != "input-send-event":
+            continue
+        for event in command["arguments"]["events"]:
+            if event["type"] == "btn":
+                change = held.add if event["data"]["down"] else held.discard
+                change(event["data"]["button"])
+        if held != reports[-1]:
+            reports.append(set(held))
+    return reports[1:]
+
+
+@pytest.mark.parametrize(
+    ("action", "options", "reports"),
+    [
+        ("left_click", {}, [{"left"}, set()]),
+        ("left_click", {"button": "middle"}, [{"middle"}, set()]),
+        ("right_click", {}, [{"right"}, set()]),
+        ("double_click", {}, [{"left"}, set(), {"left"}, set()]),
+    ],
+)
+async def test_the_guest_sees_the_press_and_the_release_of_a_click(
+    server, qmp, action, options, reports
+):
+    await qmp.send(action, x=0, y=0, **options)
+    assert _guest_reports(server) == reports
+
+
+@pytest.mark.parametrize("answered", [0, 1])
+async def test_a_cancelled_click_leaves_no_button_pressed(server, qmp, answered):
+    """Cancelled while QEMU has yet to answer the press, or the release."""
+    await qmp.send("move_cursor", x=0, y=0)  # measures the screen
+    server.received.clear()
+    server.hold.add("input-send-event")
+    click = asyncio.create_task(qmp.send("left_click", x=0, y=0))
+    async with asyncio.timeout(10):
+        for count in range(answered + 1):
+            while len(server.held) <= count:
+                await asyncio.sleep(0.01)
+            if count < answered:
+                server.send(server.held[count])
+        server.hold.clear()
+        click.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await click
+    assert _guest_reports(server) == [{"left"}, set()]
+
+
+async def test_a_click_cancelled_before_its_release_is_sent_still_releases(server, qmp):
+    """Another command can be ahead of the release in the queue."""
+    await qmp.send("move_cursor", x=0, y=0)  # measures the screen
+    server.received.clear()
+    server.hold.update({"input-send-event", "slow"})
+    click = asyncio.create_task(qmp.send("left_click", x=0, y=0))
+    async with asyncio.timeout(10):
+        while not server.held:
+            await asyncio.sleep(0.01)
+        slow = asyncio.create_task(qmp._execute("slow"))
+        await asyncio.sleep(0)  # now it waits for the press to be answered
+        server.send(server.held[0])
+        while len(server.held) < 2:
+            await asyncio.sleep(0.01)
+        assert server.received[-1]["execute"] == "slow"
+        server.hold.clear()
+        click.cancel()
+        await asyncio.sleep(0)
+        server.send(server.held[1])
+        await slow
+        with pytest.raises(asyncio.CancelledError):
+            await click
+    assert _guest_reports(server) == [{"left"}, set()]
+
+
 @pytest.mark.parametrize("action", ["left_click", "mouse_down", "mouse_up", "drag"])
 async def test_an_unknown_button_is_refused_and_not_clicked_as_left(server, qmp, action):
     where = {"path": [[1, 1], [2, 2]]} if action == "drag" else {"x": 1, "y": 1}

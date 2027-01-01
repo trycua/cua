@@ -13,8 +13,9 @@
 //! One that is gone is different, and two cases were never noticed:
 //!
 //! - its network went away without closing the connection. The system probes
-//!   an idle connection ([`tune`]), and [`unanswered`] finds one on which the
-//!   relay waits for an acknowledgement;
+//!   an idle connection ([`tune`]). One on which something waits to be sent or
+//!   acknowledged is not idle: the system gives up on it by itself, on Linux
+//!   after about 15 minutes (`tcp_retries2`);
 //! - it left while the relay was not reading from it, because its computer
 //!   took nothing of its upload: the error waits behind bytes nobody reads.
 //!
@@ -23,10 +24,14 @@
 //! still be reading. Once it has closed the connection, its system answers the
 //! next probes with a reset, after about a minute.
 //!
-//! One case stays unseen: a client that closed while its computer takes
-//! nothing and every buffer on the way is full. Its system cannot deliver the
-//! end either, so it looks like a client that waits. It keeps its one place
-//! until its system gives up, or the computer reads on or leaves.
+//! Until then it keeps its one place in the budget, so what it holds is bounded
+//! and only the time is long. Two kinds of client keep theirs for longer:
+//!
+//! - one that is there and reads nothing: for as long as it is there;
+//! - one that closed while its computer takes nothing and every buffer on the
+//!   way is full. Its system cannot deliver the end either, so it looks like a
+//!   client that waits, until its system gives up, or the computer reads on or
+//!   leaves.
 
 use std::io;
 use std::pin::Pin;
@@ -41,12 +46,6 @@ use tokio_util::sync::CancellationToken;
 /// A connection that carries nothing is probed after this long, then every
 /// quarter of it, and ended when nobody answers.
 pub const KEEPALIVE: Duration = Duration::from_secs(60);
-
-/// How long data may wait for an acknowledgement. A client that is there
-/// acknowledges the system's probes, also one that reads nothing, and those
-/// are at most two minutes apart.
-#[cfg(target_os = "linux")]
-const UNANSWERED: Duration = Duration::from_secs(300);
 
 /// Bytes the system may hold for a client beyond what is on its way to it. The
 /// send buffer grows to several MiB otherwise, all of it for a client that
@@ -90,39 +89,9 @@ async fn end_when_gone(tcp: Weak<TcpStream>, every: Duration, gone: Cancellation
     }
 }
 
+/// Reset by the client, or given up by the system.
 fn is_gone(tcp: &TcpStream) -> bool {
-    // Reset by the client, or given up by the system.
-    if matches!(tcp.take_error(), Ok(Some(_))) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    if unanswered(tcp).is_some_and(|wait| wait >= UNANSWERED) {
-        return true;
-    }
-    false
-}
-
-/// How long ago the client acknowledged anything, while the relay waits for
-/// it to. The system alone gives up after about 15 minutes, and its
-/// `TCP_USER_TIMEOUT` would also end clients that answer but do not read.
-#[cfg(target_os = "linux")]
-fn unanswered(tcp: &TcpStream) -> Option<Duration> {
-    use std::os::fd::AsRawFd as _;
-    // SAFETY: plain integers, for which zero is a value.
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
-    // SAFETY: the descriptor is open, and `info` has room for `len` bytes.
-    let done = unsafe {
-        libc::getsockopt(
-            tcp.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            std::ptr::from_mut(&mut info).cast(),
-            &mut len,
-        )
-    };
-    let waits = info.tcpi_unacked > 0 || info.tcpi_probes > 0;
-    (done == 0 && waits).then(|| Duration::from_millis(info.tcpi_last_ack_recv.into()))
+    matches!(tcp.take_error(), Ok(Some(_)))
 }
 
 /// Best effort: a connection without an option works.
@@ -298,50 +267,6 @@ mod tests {
         tokio::time::sleep(SHORT / 2).await;
         assert!(tcp.upgrade().is_none());
         assert!(!gone.is_cancelled());
-    }
-
-    /// Makes `client` a host that is off the network: what reaches its socket
-    /// is dropped, and nothing answers.
-    #[cfg(target_os = "linux")]
-    fn vanish(client: &TcpStream) {
-        const RETURN: u16 = 0x06;
-        let drop_all = [socket2::SockFilter::new(RETURN, 0, 0, 0)];
-        socket2::SockRef::from(client)
-            .attach_filter(&drop_all)
-            .unwrap();
-    }
-
-    /// A few bytes never fill anything, and the system does not probe a
-    /// connection on which something waits to be acknowledged.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_small_answer_nobody_acknowledges_is_seen_to_wait() {
-        let (client, mut io, _) = pair().await;
-        io.write_all(b"ok").await.unwrap();
-        tokio::time::sleep(SHORT).await;
-        assert_eq!(unanswered(&io.0), None, "acknowledged");
-        vanish(&client);
-        io.write_all(b"ok").await.unwrap();
-        tokio::time::sleep(SHORT * 2).await;
-        assert!(unanswered(&io.0).unwrap() >= SHORT * 2);
-    }
-
-    /// It answers the system's probes: they start the wait again.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_client_that_reads_nothing_still_answers() {
-        let (_client, mut io, _) = pair().await;
-        fill(&mut io).await;
-        let mut before = Duration::ZERO;
-        for _ in 0..50 {
-            tokio::time::sleep(SHORT / 10).await;
-            let waited = unanswered(&io.0).unwrap_or_default();
-            if waited < before {
-                return;
-            }
-            before = waited;
-        }
-        panic!("no answer for {before:?}");
     }
 
     #[cfg(target_os = "linux")]

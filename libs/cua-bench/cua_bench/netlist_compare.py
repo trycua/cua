@@ -276,10 +276,17 @@ def compare_kicad_netlists(
         else parse_kicad_netlist(candidate_content)
     )
 
+    # A reference that is not a netlist matches nothing, even when the parser
+    # could pick components or nets out of it: one section on its own is not a
+    # netlist, and grading against it would give partial credit to a candidate
+    # that happened to line up with the fragment.
+    if not ref["valid"]:
+        return 0.0
+
     if not ref["components"] and not ref["nets"]:
         # The checks below would pass for any file without components.
         empty = not cand["components"] and not cand["nets"]
-        return 1.0 if ref["valid"] and cand["valid"] and empty else 0.0
+        return 1.0 if cand["valid"] and empty else 0.0
 
     scores: list[float] = []
     checks: dict[str, bool] = {}

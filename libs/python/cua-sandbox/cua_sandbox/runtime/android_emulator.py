@@ -32,13 +32,15 @@ import tempfile
 import time
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import IO, Optional
 from urllib.parse import urlsplit
 
 from cua_sandbox import sandbox_state
 from cua_sandbox._atomic import atomic_file, publish, publish_dir, staging_dir
+from cua_sandbox._build_lock import try_lock
 from cua_sandbox._download import STALL_TIMEOUT, loggable_url, save_response
 from cua_sandbox._emulator_discovery import (
     EmulatorEndpoint,
@@ -46,7 +48,7 @@ from cua_sandbox._emulator_discovery import (
     running_avds,
 )
 from cua_sandbox._names import validate_sandbox_name
-from cua_sandbox._paths import cua_home, home_tag
+from cua_sandbox._paths import cua_home, guard_write, home_tag
 from cua_sandbox.builder.windows_unattend import download_file
 from cua_sandbox.image import Image
 from cua_sandbox.runtime._twa_manifest import (
@@ -272,25 +274,44 @@ def _ensure_sdk() -> Path:
     return sdk
 
 
-def _find_free_emulator_port() -> int:
-    """Return a free odd adb_port (console_port = adb_port - 1, must be even).
+def _emulator_ports_free(console_port: int) -> bool:
+    """Whether nothing uses ``console_port`` or the adb port after it (TCP bind check)."""
+    for port in (console_port, console_port + 1):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
 
-    Scans even console ports 5554–5682; returns the first pair where both
-    console_port and adb_port are not in use (TCP bind check).
+
+@contextmanager
+def _reserved_emulator_port(adb_port: Optional[int]) -> Iterator[int]:
+    """Hold an emulator's port pair for one start: ``adb_port``, or the first free
+    one. Yields the (odd) adb port; the (even) console port is the one before it.
+
+    The emulator listens only some time after its ports were chosen. Until then a
+    lock, which other processes see too, keeps every other start off them: it
+    would find the ports free, and then take this emulator for its own.
     """
-    for console_port in range(5554, 5684, 2):  # 5554, 5556, ..., 5682
-        adb_port = console_port + 1
-        free = True
-        for port in (console_port, adb_port):
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    s.bind(("127.0.0.1", port))
-            except OSError:
-                free = False
-                break
-        if free:
-            return adb_port
+    wanted = range(5554, 5684, 2) if adb_port is None else (adb_port - 1,)
+    for console_port in wanted:
+        path = cua_home() / "cua-sandbox" / "locks" / f"android-emulator-{console_port}.lock"
+        guard_write(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if try_lock(fd) and (adb_port is not None or _emulator_ports_free(console_port)):
+                yield console_port + 1
+                return
+        finally:
+            os.close(fd)
+    if adb_port is not None:
+        raise RuntimeError(
+            f"Another Android sandbox is starting on emulator-{adb_port - 1}; "
+            "give each sandbox its own AndroidEmulatorRuntime, with another adb_port or none"
+        )
     raise RuntimeError("No free Android emulator port pair found in range 5554–5682")
 
 
@@ -620,14 +641,13 @@ class AndroidEmulatorRuntime(Runtime):
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
         validate_sandbox_name(name)
         self._sdk = _ensure_sdk()
+        with _reserved_emulator_port(self.adb_port) as adb_port:
+            self.adb_port = adb_port
+            logger.info(f"Emulator ports: console={adb_port - 1}, adb={adb_port}")
+            return await self._launch(image, name, **opts)
 
-        # Resolve port lazily so callers don't need to pick one
-        if self.adb_port is None:
-            self.adb_port = _find_free_emulator_port()
-            logger.info(
-                f"Auto-selected emulator port: console={self.adb_port - 1}, adb={self.adb_port}"
-            )
-
+    async def _launch(self, image: Image, name: str, **opts) -> RuntimeInfo:
+        """Start the emulator on the reserved ports, and boot and set up the device."""
         arch = "arm64-v8a" if _plat.machine() in ("arm64", "aarch64") else "x86_64"
         package = f"system-images;android-{self.api_level};{self.img_type};{arch}"
         abi = f"{self.img_type}/{arch}"

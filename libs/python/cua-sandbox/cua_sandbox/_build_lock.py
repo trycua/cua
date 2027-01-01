@@ -20,7 +20,8 @@ _POLL_S = 0.5
 _HELD = {errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK}
 
 
-def _try_lock(fd: int) -> bool:
+def try_lock(fd: int) -> bool:
+    """Whether this descriptor now has the lock of its file; closing it frees the lock."""
     try:
         if os.name == "nt":
             import msvcrt
@@ -51,9 +52,9 @@ async def build_lock(target: Path) -> AsyncIterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if not _try_lock(fd):
+        if not try_lock(fd):
             logger.info(f"Waiting for another build of {target}...")
-            while not _try_lock(fd):
+            while not try_lock(fd):
                 await asyncio.sleep(_POLL_S)
         yield
     finally:

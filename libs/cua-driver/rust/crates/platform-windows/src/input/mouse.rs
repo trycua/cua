@@ -13,7 +13,7 @@ use crate::focus::{self, foreground_refused, window_label, Fronted};
 use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch, Worker};
 use cua_driver_core::drag_path::{DragPath, CUT_SETTLE};
-use cua_driver_core::os::{Click, Drag, Refusal, RefusalCode};
+use cua_driver_core::os::{Click, Drag, Effect, Refusal, RefusalCode};
 use cua_driver_core::pacing;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -26,17 +26,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongPtrW, GetClipCursor, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, IsWindow, PostMessageW, SetCursorPos,
-    SetWindowPos, WindowFromPoint, CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
-    CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    SET_WINDOW_POS_FLAGS, SM_CXDRAG, SM_CXVIRTUALSCREEN, SM_CYDRAG, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, IsWindow,
+    PostMessageW, SetCursorPos, SetWindowPos, WindowFromPoint, CS_DBLCLKS, CWP_SKIPDISABLED,
+    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE, GUITHREADINFO, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SM_CXDRAG, SM_CXVIRTUALSCREEN,
+    SM_CYDRAG, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WS_EX_TOPMOST,
 };
 
 const MK_LBUTTON: u32 = 0x0001;
@@ -454,9 +455,17 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
     );
     refuse_uipi(target.0 as u64)?;
     let _worker = focus::behind(root)?;
+    let thread = unsafe { super::GetWindowThreadProcessId(target, None) };
     let (down, _, up, flag) = button_messages(&drag.button);
     let dispatch = Dispatch::current();
     let post = |msg, flags, pos| unsafe { PostMessageW(Some(target), msg, WPARAM(flags), pos) };
+    if ole_drag_capture(thread).is_some() {
+        // Even a buttonless move would end that loop with a drop, and so would
+        // foreground input: no route is offered until the session ends.
+        let why = "the window's UI thread is already in a drag-and-drop session";
+        let refusal = Refusal::new(RefusalCode::BackgroundUnavailable, why);
+        return Err(refusal.reason(DRAG_SESSION).into());
+    }
     let mut last = make_lparam(from.x, from.y);
     dispatch.admit()?;
     post(WM_MOUSEMOVE, 0, last)?;
@@ -470,9 +479,14 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
         (f64::from(client.x), f64::from(client.y))
     });
     let pause = path.pause(Duration::from_millis(drag.duration_ms));
+    let mut session = None;
     let result = (|| -> Result<()> {
         sleep(pacing::click_gap());
         for (x, y) in path.points() {
+            session = ole_drag_capture(thread);
+            if session.is_some() {
+                return Ok(());
+            }
             let (x, y) = whole((x, y));
             let point = make_lparam(x, y);
             dispatch.admit()?;
@@ -482,8 +496,74 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
         }
         Ok(())
     })();
+    if session.is_none() {
+        // A source that starts the drag on the last move sent must be seen
+        // before its loop pumps the release. A UI thread busy for longer than
+        // this still takes the release into a drag that was never seen.
+        sleep(pacing::click_gap().saturating_sub(pause));
+        session = ole_drag_capture(thread);
+    }
+    if let Some(capture) = session {
+        return Err(cancel_ole_drag(thread, capture, || post(up, 0, last)).into());
+    }
     post(up, 0, last)?;
     result
+}
+
+/// The capture window ole32 `DoDragDrop` holds on `thread` while its loop
+/// runs. The thread's OLE clipboard window shares the class but never holds
+/// capture.
+fn ole_drag_capture(thread: u32) -> Option<HWND> {
+    if thread == 0 {
+        // GetGUIThreadInfo(0) reads the foreground thread.
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    let capture = info.hwndCapture;
+    (!capture.is_invalid()
+        && super::delivery::read_class_name(capture.0 as u64) == "CLIPBRDWNDCLASS")
+        .then_some(capture)
+}
+
+/// The refusal reason macOS gives for the same case.
+const DRAG_SESSION: &str = "drag_and_drop_session";
+
+/// `DoDragDrop` finds the drop target under the real cursor and ends on the
+/// next release it pumps, so posted moves never reach the target and a posted
+/// release drops the data on whatever is under the user's pointer. Escape
+/// ends the loop without a drop; the release then finishes the press the way
+/// a user's Escape-then-release does. Only the end of the loop is observable,
+/// not how it ended, so the effect stays uncertain.
+fn cancel_ole_drag(
+    thread: u32,
+    capture: HWND,
+    release: impl FnOnce() -> windows::core::Result<()>,
+) -> Refusal {
+    let escape = WPARAM(VK_ESCAPE.0 as usize);
+    let _ = unsafe { PostMessageW(Some(capture), WM_KEYDOWN, escape, LPARAM(1)) };
+    let ended = desktop().poll(
+        Instant::now() + Duration::from_millis(500),
+        Duration::from_millis(10),
+        || ole_drag_capture(thread).is_none().then_some(()),
+    );
+    if ended.is_none() {
+        return Refusal::uncertain(
+            "the drag started a drag-and-drop session that kept running after Escape; it \
+             drops where the pointer is next released",
+        )
+        .reason(DRAG_SESSION);
+    }
+    let _ = release();
+    Refusal::background(
+        "the drag started a drag-and-drop session, which follows the real pointer, so \
+         nothing was dropped at the end point; Escape was sent and the session ended",
+    )
+    .reason(DRAG_SESSION)
+    .effect(Effect::Uncertain)
 }
 
 /// Pack two 16-bit integers into a LPARAM (low word = x, high word = y).
@@ -2051,5 +2131,146 @@ mod posted_click_tests {
             posted_press_message(WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, 1, false),
             WM_LBUTTONDOWN
         );
+    }
+}
+
+#[cfg(test)]
+mod ole_drag_tests {
+    use super::post_drag;
+    use cua_driver_core::drag_path::DragPath;
+    use cua_driver_core::os::Effect;
+    use cua_driver_core::os::{Drag, Refusal};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use windows::core::{implement, w, BOOL, HRESULT};
+    use windows::Win32::Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, LRESULT,
+        S_OK, WPARAM,
+    };
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{
+        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, DROPEFFECT, DROPEFFECT_COPY,
+    };
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+    use windows::Win32::UI::Shell::SHCreateDataObject;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, RegisterClassW, MSG,
+        PM_REMOVE, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSW, WS_POPUP,
+    };
+
+    /// The message that starts the drag, once per arming.
+    static START: AtomicU32 = AtomicU32::new(0);
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static ENDED: AtomicI32 = AtomicI32::new(0);
+
+    /// Decides like a WinForms drag source.
+    #[implement(IDropSource)]
+    struct Source;
+
+    impl IDropSource_Impl for Source_Impl {
+        fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            match (escape.as_bool(), keys.0 & MK_LBUTTON.0 != 0) {
+                (true, _) => DRAGDROP_S_CANCEL,
+                (false, false) => DRAGDROP_S_DROP,
+                (false, true) => S_OK,
+            }
+        }
+
+        fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    /// A source that starts OLE drag and drop on press, as in cua#11846, or
+    /// on the first move with the button held, as threshold-based sources do.
+    unsafe extern "system" fn source_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        let held = w.0 as u32 & MK_LBUTTON.0 != 0;
+        if m == START.load(Ordering::Acquire) && held && ARMED.swap(false, Ordering::AcqRel) {
+            let data: IDataObject = SHCreateDataObject(None, None, None).expect("data object");
+            let mut effect = DROPEFFECT::default();
+            let ended = DoDragDrop(
+                &data,
+                &IDropSource::from(Source),
+                DROPEFFECT_COPY,
+                &mut effect,
+            );
+            ENDED.store(ended.0, Ordering::Release);
+            return LRESULT(0);
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+
+    #[test]
+    #[ignore = "runs an OLE drag loop on the interactive desktop"]
+    fn posted_drag_cancels_ole_drag_and_drop_instead_of_dropping() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let pump_stop = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let pump = std::thread::spawn(move || unsafe {
+            OleInitialize(None).expect("OLE");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(source_proc),
+                lpszClassName: w!("CuaOleDragSource"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("source window");
+            tx.send(hwnd.0 as u64).unwrap();
+            let mut msg = MSG::default();
+            while !pump_stop.load(Ordering::Acquire) {
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let hwnd = rx.recv().unwrap();
+        // A zero-length drag leaves a move-started loop the least time to
+        // appear before the release.
+        for start in [WM_LBUTTONDOWN, WM_MOUSEMOVE] {
+            START.store(start, Ordering::Release);
+            ENDED.store(0, Ordering::Release);
+            ARMED.store(true, Ordering::Release);
+            let drag = Drag {
+                path: DragPath::through(vec![(-31990., -31950.), (-31910., -31950.)], 8),
+                button: "left".into(),
+                modifiers: vec![],
+                duration_ms: 0,
+            };
+            // Assert before joining: a loop that never ended would hang the join.
+            let error = post_drag(hwnd, &drag.path, &drag).expect_err("the drag was refused");
+            let refusal = error.downcast::<Refusal>().expect("a refusal");
+            let fault = refusal.fault().expect("a fault");
+            assert_eq!(
+                refusal.code(),
+                "background_unavailable",
+                "start 0x{start:x}"
+            );
+            assert_eq!(fault.reason, Some("drag_and_drop_session"));
+            assert_eq!(fault.effect, Effect::Uncertain);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ENDED.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(ENDED.load(Ordering::Acquire), DRAGDROP_S_CANCEL.0);
+        }
+        stop.store(true, Ordering::Release);
+        pump.join().unwrap();
     }
 }

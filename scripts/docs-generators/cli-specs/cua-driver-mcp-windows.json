@@ -753,7 +753,7 @@
    "read_only": false
   },
   {
-   "description": "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous multi-point `path` of [[x, y], ...] waypoints). Background title-bar moves, border resizes and modified drags return background_unavailable. Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release.",
+   "description": "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous multi-point `path` of [[x, y], ...] waypoints). Background title-bar moves, border resizes and modified drags return background_unavailable. A background drag whose source starts OLE drag and drop gets Escape instead of a release and returns background_unavailable (drag_and_drop_session). Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {

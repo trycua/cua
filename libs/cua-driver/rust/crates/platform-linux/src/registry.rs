@@ -17,19 +17,19 @@ use {
     std::sync::{Arc, RwLock},
 };
 
-type ConsentProvider = Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>;
+type Prompt = Option<std::sync::Arc<dyn cua_driver_core::driver::PermissionUI>>;
 
 pub fn build_registry() -> Wire {
     build_registry_with_provider(None)
 }
 
-pub fn build_registry_with_provider(provider: ConsentProvider) -> Wire {
+pub fn build_registry_with_provider(provider: Prompt) -> Wire {
     build_registry_with_provider_and_overlay(provider, false)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn build_registry_with_provider_and_overlay(
-    _provider: ConsentProvider,
+    _provider: Prompt,
     _cursor_overlay_enabled: bool,
 ) -> Wire {
     Wire::menu_stub(cua_driver_contract::Platform::Linux)
@@ -87,7 +87,7 @@ impl State {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn build_registry_with_provider_and_overlay(
-    provider: ConsentProvider,
+    provider: Prompt,
     cursor_overlay_enabled: bool,
 ) -> Wire {
     cua_driver_core::desktop_state::desktop().install(|_| {
@@ -95,7 +95,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
             crate::input::focus_guard::events::start();
         }
     });
-    let mut r = Wire::new_with_protected_consent_provider(provider);
+    let mut r = Wire::with_ui(provider);
     let state = State::with_captures(Arc::default(), cursor_overlay_enabled);
     r.install_desktop(
         Native {

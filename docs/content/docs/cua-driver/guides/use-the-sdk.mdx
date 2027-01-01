@@ -269,9 +269,9 @@ gesture, use `drag`. To change a session's cursor, pass its label with `enabled`
 | Python / TypeScript | Use |
 | --- | --- |
 | `create()` | The default. On macOS, connects to (or starts) the `CuaDriver.app` daemon so the agent cursor and permissions work; elsewhere, or with `embedded=True` / `{ embedded: true }`, the same-process runtime. |
-| `create_configured(options)` / `createConfigured` | Trusted host sets an immutable permission ceiling and session TTLs. |
-| `create_configured_with_authorization_host(options, host)` | Adds a callback that approves residual boundaries, such as attaching to a logged-in browser profile. |
-| `create_configured_with_activity_observer(options, observer)` | Adds content-free activity events (tool, risk class, refusal code; never arguments or images). |
+| `create_with_permission_ui(ui, observer)` / `createWithPermissionUi` | Embeds the driver with an optional prompt callback and optional content-free activity observer. |
+| `set_policy(json)` / `setPolicy` | Replaces this client's rules and clears its grants. |
+| `daemon_status()` / `daemonStatus` | Reads the OS gate and the client's active grant count. |
 | `create_private_worker(options)` / `createPrivateWorker` | One supervised child runtime over inherited pipes; no listener, closes with its channel. |
 | `connect(socket_path)` / `connect(socketPath)` | Connects to a running daemon without falling back. |
 

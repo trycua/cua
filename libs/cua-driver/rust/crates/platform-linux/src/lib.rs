@@ -397,7 +397,7 @@ pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
 }
 
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::driver::PermissionUI>>,
     cfg: cursor_overlay::CursorConfig,
 ) -> Wire {
     #[cfg(target_os = "linux")]

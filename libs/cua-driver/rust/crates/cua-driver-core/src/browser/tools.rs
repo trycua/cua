@@ -148,8 +148,7 @@ const PREPARE_TEXT: &str = "Attach the browser tools to a browser. For a page in
     says why. The user must have turned remote debugging on in that browser \
     (chrome://inspect/#remote-debugging), and may have to allow the connection there; \
     the driver never changes that setting or answers for them. Attaching to a \
-    user's profile also needs the runtime's authorization: --grant existing-profile \
-    or an embedding host in standard mode, a matching manifest in bounded mode. \
+    user's profile also requires --grant existing-profile or approval from the embedding host. \
     To launch a separate browser instead, pass allow_launch:true and profile \
     {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the \
     user's, and ends with the session (see lifecycle in the result). With pid, the \
@@ -194,15 +193,17 @@ impl BrowserCommand {
         args: &Value,
         session: &str,
         owner: &str,
-        mode: crate::restrictions::PermissionMode,
-        restrictions: crate::restrictions::Restrictions,
+        client: std::sync::Arc<crate::driver::Client>,
+        policies: crate::policy::Policies,
         host: bool,
     ) -> Result<Self, ToolResult> {
         let caller = Caller {
             session: session.to_owned(),
             transport: Some(owner.to_owned()),
-            mode,
-            restrictions,
+            client,
+            policies,
+            until: None,
+            origin: None,
             approved: false,
             host,
         };
@@ -285,8 +286,10 @@ impl BrowserCommand {
             _ => None,
         }
     }
-    pub(crate) fn approved(&mut self) {
+    pub(crate) fn approved(&mut self, until: Option<std::time::Instant>, origin: Option<String>) {
         self.0.approved = true;
+        self.0.until = until;
+        self.0.origin = origin;
     }
 }
 impl BrowserEngine {
@@ -475,8 +478,7 @@ impl BrowserEngine {
             refuse(Code::BrowserTabNotFound, message)
         })?;
         let _turn = page.turn.lock().await;
-        self.authorize_origin(&caller.restrictions, cdp, &tab)
-            .await?;
+        self.authorize_origin(&caller, cdp, &tab).await?;
         let before = page.settled(None).await;
         let full_tree = method == "Accessibility.getFullAXTree" && params == json!({});
         let result = match (page.dialog(), method == "Page.handleJavaScriptDialog") {
@@ -754,7 +756,7 @@ impl TabTarget {
     }
 }
 
-fn origin_scope(raw: &str) -> Result<String, String> {
+pub(super) fn origin_scope(raw: &str) -> Result<String, String> {
     if raw == "about:blank" {
         return Ok(raw.to_owned());
     }

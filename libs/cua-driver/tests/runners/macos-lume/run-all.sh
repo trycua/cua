@@ -28,8 +28,8 @@ CARGO_TARGET_ROOT="${CUA_E2E_CARGO_TARGET_ROOT:-${HOME}/Library/Caches/cua-drive
 # cells are routed to the native lane after argument validation.
 RETRY_INTERNAL_LANE=shared
 RETRY_ATTEMPTS_LIMIT=3
-# How long to wait for a daemon mode transition, in one-second polls.
-DAEMON_MODE_WAIT_ATTEMPTS="${CUA_E2E_DAEMON_WAIT_ATTEMPTS:-10}"
+# How long to wait for a daemon grant transition, in one-second polls.
+DAEMON_GRANT_WAIT_ATTEMPTS="${CUA_E2E_DAEMON_WAIT_ATTEMPTS:-10}"
 KEYCHAIN_COMMAND_TIMEOUT_SECONDS=5
 KEYCHAIN_COMMAND_KILL_GRACE_SECONDS=1
 # Lanes whose failure is attributable to one typed matrix cell that an exact
@@ -71,7 +71,7 @@ that keeps failing, still fails the run.
 --retry-harness names the harness that owns the retried cell and must match the
 failing row. --retry-attempts bounds the retries (1-3, default 1). --retry-only
 skips the full matrix and runs just the selection, starting and verifying the
-unrestricted worker daemon first. AppKit cells require --retry-only and use
+worker daemon with its browser grant first. AppKit cells require --retry-only and use
 scripts/ci/macos/appkit-cells.tsv; use --retry-attempts 1 for focused development.
 A selected-cell pass is not full-matrix certification.
 EOF
@@ -381,20 +381,23 @@ setup_screen_capture_approval() {
 }
 
 RESTORE_STANDARD_DAEMON=0
-UNRESTRICTED_WATCHDOG_PID=""
+BROWSER_WATCHDOG_PID=""
 
-daemon_reports_permission_mode() {
-  local mode="$1"
-  output_contains "permission mode: ${mode}" \
+daemon_reports_grants() {
+  local grants=none
+  if [[ "$1" == existing-profile ]]; then
+    grants="existing-profile (all, startup, no expiry)"
+  fi
+  output_contains "active grants: ${grants}" \
     "${INSTALLED_BIN}" status --socket "${CUA_E2E_MACOS_DAEMON_SOCKET}"
 }
 
-wait_for_permission_mode() {
-  local mode="$1"
+wait_for_grants() {
+  local grants="$1"
   local attempts="${2:-10}"
   local attempt
   for ((attempt = 1; attempt <= attempts; attempt++)); do
-    if daemon_reports_permission_mode "${mode}"; then
+    if daemon_reports_grants "${grants}"; then
       return 0
     fi
     sleep 1
@@ -406,15 +409,14 @@ stop_worker_daemon() {
   "${INSTALLED_BIN}" stop --socket "${CUA_E2E_MACOS_DAEMON_SOCKET}" >/dev/null 2>&1 || true
 }
 
-start_unrestricted_daemon() {
+start_browser_daemon() {
   open -n -g "${LOCAL_APP}" --args \
     serve \
-    --permission-mode unrestricted \
-    --dangerously-bypass-approvals \
+    --grant existing-profile \
     >/dev/null 2>&1
 }
 
-keep_unrestricted_daemon_alive() {
+keep_browser_daemon_alive() {
   while true; do
     watchdog_check_once
     sleep 3
@@ -422,20 +424,20 @@ keep_unrestricted_daemon_alive() {
 }
 
 watchdog_check_once() {
-  if daemon_reports_permission_mode unrestricted; then
+  if daemon_reports_grants existing-profile; then
     return 0
   fi
   printf '%s daemon status probe failed; confirming before restart\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf '%s\n' "${CAPTURED_OUTPUT}"
-  if ! wait_for_permission_mode unrestricted 3; then
+  if ! wait_for_grants existing-profile 3; then
     printf '%s daemon was unavailable or used the wrong mode; restarting\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '%s\n' "${CAPTURED_OUTPUT}"
     stop_worker_daemon
-    start_unrestricted_daemon
-    if ! wait_for_permission_mode unrestricted "${DAEMON_MODE_WAIT_ATTEMPTS}"; then
-      printf '%s daemon restart did not reach unrestricted mode\n' \
+    start_browser_daemon
+    if ! wait_for_grants existing-profile "${DAEMON_GRANT_WAIT_ATTEMPTS}"; then
+      printf '%s daemon restart did not restore the browser grant\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '%s\n' "${CAPTURED_OUTPUT}"
     fi
@@ -443,50 +445,50 @@ watchdog_check_once() {
   return 0
 }
 
-start_unrestricted_watchdog() {
-  if [[ -n "${UNRESTRICTED_WATCHDOG_PID}" ]]; then
+start_browser_watchdog() {
+  if [[ -n "${BROWSER_WATCHDOG_PID}" ]]; then
     return 0
   fi
-  keep_unrestricted_daemon_alive \
-    >> "${ARTIFACT_DIR}/unrestricted-daemon-watchdog.log" 2>&1 &
-  UNRESTRICTED_WATCHDOG_PID=$!
+  keep_browser_daemon_alive \
+    >> "${ARTIFACT_DIR}/browser-daemon-watchdog.log" 2>&1 &
+  BROWSER_WATCHDOG_PID=$!
 }
 
-stop_unrestricted_watchdog() {
-  if [[ -z "${UNRESTRICTED_WATCHDOG_PID}" ]]; then
+stop_browser_watchdog() {
+  if [[ -z "${BROWSER_WATCHDOG_PID}" ]]; then
     return 0
   fi
-  kill "${UNRESTRICTED_WATCHDOG_PID}" >/dev/null 2>&1 || true
-  wait "${UNRESTRICTED_WATCHDOG_PID}" 2>/dev/null || true
-  UNRESTRICTED_WATCHDOG_PID=""
+  kill "${BROWSER_WATCHDOG_PID}" >/dev/null 2>&1 || true
+  wait "${BROWSER_WATCHDOG_PID}" 2>/dev/null || true
+  BROWSER_WATCHDOG_PID=""
 }
 
 # Every matrix attempt, including a targeted retry, claims the worker daemon
 # through this one owner, so no attempt can run against the restored standard
-# daemon or against a mode this runner did not verify.
-ensure_unrestricted_daemon() {
-  if [[ "${RESTORE_STANDARD_DAEMON}" == 1 ]] && daemon_reports_permission_mode unrestricted; then
-    start_unrestricted_watchdog
+# daemon or without a verified startup grant.
+ensure_browser_daemon() {
+  if [[ "${RESTORE_STANDARD_DAEMON}" == 1 ]] && daemon_reports_grants existing-profile; then
+    start_browser_watchdog
     return 0
   fi
-  echo "[AUTHORIZATION] Starting the disposable worker daemon in unrestricted mode"
-  stop_unrestricted_watchdog
+  echo "[AUTHORIZATION] Starting the disposable worker daemon with its browser grant"
+  stop_browser_watchdog
   launchctl unload "${LOCAL_PLIST}" 2>/dev/null || true
   stop_worker_daemon
   RESTORE_STANDARD_DAEMON=1
-  start_unrestricted_daemon
-  if ! wait_for_permission_mode unrestricted "${DAEMON_MODE_WAIT_ATTEMPTS}"; then
+  start_browser_daemon
+  if ! wait_for_grants existing-profile "${DAEMON_GRANT_WAIT_ATTEMPTS}"; then
     printf '%s\n' "${CAPTURED_OUTPUT}" >&2
-    echo "The macOS behavior matrix could not start its unrestricted worker daemon" >&2
+    echo "The macOS behavior matrix could not start its worker daemon with its browser grant" >&2
     return 1
   fi
-  start_unrestricted_watchdog
+  start_browser_watchdog
 }
 
 restore_standard_daemon() {
   local command_status=$?
   trap - EXIT
-  stop_unrestricted_watchdog
+  stop_browser_watchdog
   if [[ "${RESTORE_STANDARD_DAEMON}" != 1 ]]; then
     exit "${command_status}"
   fi
@@ -507,7 +509,7 @@ restore_standard_daemon() {
     exit "${command_status}"
   fi
   launchctl load "${LOCAL_PLIST}"
-  if ! wait_for_permission_mode standard "${DAEMON_MODE_WAIT_ATTEMPTS}"; then
+  if ! wait_for_grants none "${DAEMON_GRANT_WAIT_ATTEMPTS}"; then
     printf '%s\n' "${CAPTURED_OUTPUT}" >&2
     echo "The disposable worker could not restore its standard autostart daemon" >&2
     if [[ "${command_status}" == 0 ]]; then
@@ -746,7 +748,7 @@ run_retry_sequence() {
       archive_attempt_evidence "retry-$((attempt - 1))"
     fi
     echo "[RETRY] Attempt ${attempt} of ${RETRY_ATTEMPTS} for cell ${RETRY_CELL}"
-    if ! ensure_unrestricted_daemon; then
+    if ! ensure_browser_daemon; then
       RETRY_EXIT_CODES+=(1)
       return 1
     fi
@@ -940,7 +942,7 @@ if [[ "${PERMISSIONS_READY}" != 1 ]]; then
 fi
 
 install_daemon_restore_traps
-ensure_unrestricted_daemon
+ensure_browser_daemon
 
 echo "[APP DISCOVERY] Verifying the installed CuaDriver can enumerate apps"
 if ! "${INSTALLED_BIN}" list_apps '{}' > "${ARTIFACT_DIR}/driver-list-apps.json"; then
@@ -1008,7 +1010,7 @@ if [[ -d "${BROWSER_ARTIFACT_DIR}" ]] \
   mv "${BROWSER_ARTIFACT_DIR}" "${BROWSER_ARTIFACT_ARCHIVE}/macos-standalone-browser"
   echo "Previous standalone-browser evidence preserved at ${BROWSER_ARTIFACT_ARCHIVE}/macos-standalone-browser"
 fi
-ensure_unrestricted_daemon
+ensure_browser_daemon
 set +e
 CUA_E2E_ARTIFACT_DIR="${BROWSER_ARTIFACT_DIR}" \
   "${REPO_ROOT}/scripts/ci/run-rust-standalone-browser-e2e.sh"

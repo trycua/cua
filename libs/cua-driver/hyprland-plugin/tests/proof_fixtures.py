@@ -177,7 +177,7 @@ def policy_cache_plan():
         {'agent': 0, 'tool': 'click', 'arguments': {'x': 20, 'y': 30}},
         {'agent': 0, 'tool': 'press_key', 'arguments': {'key': 'ESC'},
          'expect': {'kind': 'refused', 'reason': 'permission_denied',
-                    'message': "Permission denied: capability manifest denies tool 'press_key'"}},
+                    'message': "Permission denied: tool 'press_key' denied by policy"}},
         {'agent': 0, 'tool': 'click', 'arguments': {'x': 30, 'y': 40}},
     ]
     return result

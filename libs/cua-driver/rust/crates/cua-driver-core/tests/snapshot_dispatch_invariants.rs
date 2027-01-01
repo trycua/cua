@@ -4,7 +4,6 @@
 use cua_driver_core::element_token::{token_for, ResolvedElement};
 use cua_driver_core::observations::{Observations, SnapshotPayload};
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::restrictions::PermissionMode;
 
 use cua_driver_core::wire::{ToolDef, Wire};
 use serde_json::{json, Value};
@@ -101,7 +100,7 @@ impl Fixture {
             observed: Mutex::new(Vec::new()),
         });
         let mut registry = Wire::new();
-        registry.mode = PermissionMode::Unrestricted;
+
         for (name, read_only) in [("get_window_state", true), ("click", false)] {
             let p = Arc::new(ProbeTool {
                 state: state.clone(),

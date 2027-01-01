@@ -138,54 +138,18 @@ cua-driver stop
 `stop` ends the daemon. With the macOS `KeepAlive` setting above, launchd
 starts it again immediately with the same arguments and environment.
 
-### Pin a permission mode
+### Configure a policy file
 
-Mode flags are read once at start, so put them in the autostart entry.
+Set `CUA_DRIVER_POLICY_FILE` to an absolute path in the environment of the
+process that runs `serve`. On macOS use the LaunchAgent's
+`EnvironmentVariables` dictionary. On Windows use a User environment
+variable. On Linux set `Environment=CUA_DRIVER_POLICY_FILE=%h/policy.json`
+in the service. Restart once to pick up the path. Subsequent edits apply to
+connected clients without restarting the daemon.
 
-<Tabs items={['macOS', 'Windows', 'Linux']}>
-  <Tab value="macOS">
-
-Add each flag as its own `<string>` after `serve`, with an absolute path
-(`launchd` does not expand `~`), then `launchctl unload` and `load` the plist:
-
-```xml skip="host-install"
-  <string>serve</string>
-  <string>--permission-mode</string>
-  <string>bounded</string>
-  <string>--capability-manifest</string>
-  <string>/Users/you/cua-session.yaml</string>
-  <string>--approve-capability-manifest</string>
-```
-
-  </Tab>
-  <Tab value="Windows">
-
-The task always runs a bare `serve`, so set User environment variables and
-restart:
-
-```powershell test="cli-shape" id="cua-driver-stop"
-setx CUA_DRIVER_PERMISSION_MODE bounded
-setx CUA_DRIVER_CAPABILITY_MANIFEST_FILE "$env:USERPROFILE\cua-capabilities.yaml"
-setx CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED 1
-cua-driver stop
-cua-driver autostart kick
-```
-
-  </Tab>
-  <Tab value="Linux">
-
-```ini skip="host-install"
-ExecStart=%h/.local/bin/cua-driver serve --permission-mode bounded --capability-manifest %h/cua-session.yaml --approve-capability-manifest
-```
-
-Then `systemctl --user daemon-reload` and `systemctl --user restart cua-driver.service`.
-
-  </Tab>
-</Tabs>
-
-A bad configuration fails startup instead of falling back to `standard`. A
-user policy file works the same way: set `CUA_DRIVER_POLICY_FILE` in the
-plist's `EnvironmentVariables`, the unit, or the User environment.
+Set `CUA_DRIVER_MANAGED_POLICY_FILE` separately for an administrator's
+immutable limits. A malformed document prevents startup. See
+[Set permissions](/cua-driver/guides/permissions) for examples.
 
 ### Allow a brief foreground step (macOS)
 

@@ -13,22 +13,21 @@ use serde_json::json;
 #[test]
 fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
     let directory = tempfile::tempdir().expect("temporary policy directory");
-    let policy_path = directory.path().join("policy.yaml");
-    // `get_config` is unconditionally allowed via `allow.tools`.
-    // `get_window_state` is conditionally allowed via `allow.rules` with a
-    // constraint.  Both must appear in `tools/list` because `tools/list`
-    // should not hide tools that are *potentially* allowed.
-    // `list_apps` is explicitly denied and must be absent.
+    let policy_path = directory.path().join("policy.json");
+    // Conditional rules still appear in discovery even when empty arguments would fail.
     std::fs::write(
         &policy_path,
-        "allow:\n  tools: [get_config]\n  rules:\n    - tool: get_window_state\n      constraints:\n        window_id: {\"allowed\": [0]}\ndeny:\n  tools: [list_apps]\n",
+        json!({"rules":[
+            {"tool":"get_config","decision":"allow"},
+            {"tool":"get_window_state","constraints":{"window_id":{"allowed":[0]}},"decision":"allow"},
+            {"tool":"list_apps","decision":"deny"}
+        ]}).to_string(),
     )
     .expect("write permission policy");
     let policy = policy_path.display().to_string();
 
-    let Some(mut driver) = RawDriver::spawn_with_env(&[("CUA_DRIVER_POLICY_FILE", &policy)]) else {
-        return;
-    };
+    let mut driver = RawDriver::spawn_with_env(&[("CUA_DRIVER_POLICY_FILE", &policy)])
+        .expect("start the policy daemon");
 
     driver.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     driver.recv();
@@ -75,16 +74,18 @@ fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
 #[test]
 fn a_null_argument_does_not_escape_a_rule_for_calls_without_it() {
     let directory = tempfile::tempdir().expect("temporary policy directory");
-    let policy_path = directory.path().join("policy.yaml");
+    let policy_path = directory.path().join("policy.json");
     std::fs::write(
         &policy_path,
-        "allow: [list_windows]\ndeny:\n  rules:\n    - tool: list_windows\n      constraints:\n        pid: {optional: true, allowed: []}\n",
+        json!({"rules":[
+            {"tool":"list_windows","decision":"deny","constraints":{"pid":{"optional":true,"allowed":[]}}},
+            {"tool":"list_windows","decision":"allow"}
+        ]}).to_string(),
     )
     .expect("write permission policy");
     let policy = policy_path.display().to_string();
-    let Some(mut driver) = RawDriver::spawn_with_env(&[("CUA_DRIVER_POLICY_FILE", &policy)]) else {
-        return;
-    };
+    let mut driver = RawDriver::spawn_with_env(&[("CUA_DRIVER_POLICY_FILE", &policy)])
+        .expect("start the policy daemon");
     driver.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     driver.recv();
 
@@ -109,14 +110,12 @@ fn a_null_argument_does_not_escape_a_rule_for_calls_without_it() {
 #[test]
 fn damaged_exclusion_document_stops_pixels_and_input_on_an_open_mcp_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("managed.yaml");
+    let file = dir.path().join("managed.json");
     let screenshot = dir.path().join("never-published.png");
-    std::fs::write(&file, "excluded_apps: {password_managers: true}").unwrap();
+    std::fs::write(&file, json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"password_managers":true}}).to_string()).unwrap();
     let path = file.display().to_string();
-    let Some(mut driver) = RawDriver::spawn_with_env(&[("CUA_DRIVER_MANAGED_POLICY_FILE", &path)])
-    else {
-        return;
-    };
+    let mut driver = RawDriver::spawn_with_env(&[("CUA_DRIVER_MANAGED_POLICY_FILE", &path)])
+        .expect("start the policy daemon");
     driver.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     driver.recv();
     let mut id = 1;
@@ -131,7 +130,7 @@ fn damaged_exclusion_document_stops_pixels_and_input_on_an_open_mcp_connection()
     let lock = call("screen_lock", json!({}));
     assert!(lock["structuredContent"]["screen_locked"].is_boolean());
 
-    for damaged in [Some("excluded_apps: ["), None] {
+    for damaged in [Some(r#"{"excluded_apps": ["#), None] {
         if let Some(doc) = damaged {
             std::fs::write(&file, doc).unwrap();
         } else {

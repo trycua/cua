@@ -638,7 +638,7 @@ async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
         let sent = format!("{step} [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0, 20.0)]");
         assert!(steps(&desk).contains(&sent));
 
-        let session = with_tools(&desk, &[Operation::Drag]).session(Default::default());
+        let session = with_tools(&desk, &[Operation::Drag]).session(crate::Policy::allow_all());
         let result = session
             .invoke(
                 "drag",
@@ -1226,7 +1226,7 @@ async fn foreground_after_runs_inside_in_turn_not_on_a_tokio_worker() {
 }
 
 pub(crate) fn with_tools(desk: &TestOs, tools: &[Operation]) -> Arc<crate::Driver<TestOs>> {
-    let mut driver = crate::Driver::new(desk.clone(), Default::default());
+    let mut driver = crate::Driver::new(desk.clone(), crate::Policy::allow_all());
     for op in tools {
         driver.services.operations.insert(op.name().into(), *op);
         driver.services.describe(op.definition(TestOs::PLATFORM));
@@ -1261,8 +1261,8 @@ pub(crate) async fn button(
 async fn a_hold_is_owned_until_matching_up_or_session_drop() {
     let desk = os(Acts::default());
     let driver = with_tools(&desk, &[Operation::Click]);
-    let first = driver.session(Default::default());
-    let second = driver.session(Default::default());
+    let first = driver.session(crate::Policy::allow_all());
+    let second = driver.session(crate::Policy::allow_all());
     assert!(button(&first, 2, "left", "down").await);
     assert!(!button(&second, 2, "left", "up").await);
     assert!(!button(&second, 2, "left", "down").await);
@@ -1281,8 +1281,8 @@ async fn a_failed_release_stays_owned_until_cleanup_retries_it() {
     use std::sync::atomic::Ordering;
     let desk = os(Acts::default());
     let driver = with_tools(&desk, &[Operation::Click]);
-    let first = driver.session(Default::default());
-    let second = driver.session(Default::default());
+    let first = driver.session(crate::Policy::allow_all());
+    let second = driver.session(crate::Policy::allow_all());
     assert!(button(&first, 2, "left", "down").await);
     desk.0
         .acts
@@ -1304,7 +1304,7 @@ async fn a_lost_press_reply_requires_an_up_even_if_immediate_release_fails() {
         ..Acts::default()
     });
     let driver = with_tools(&desk, &[Operation::Click]);
-    let first = driver.session(Default::default());
+    let first = driver.session(crate::Policy::allow_all());
     assert!(!button(&first, 2, "left", "down").await);
     assert_eq!(steps(&desk), ["down left", "up left"]);
     desk.0
@@ -1320,7 +1320,7 @@ async fn a_lost_press_reply_requires_an_up_even_if_immediate_release_fails() {
 async fn cleanup_retries_a_failed_release_before_returning_the_button() {
     let desk = TestOs::default();
     let driver = with_tools(&desk, &[Operation::Click]);
-    let session = driver.session(Default::default());
+    let session = driver.session(crate::Policy::allow_all());
     assert!(button(&session, 2, "right", "down").await);
     desk.0
         .acts
@@ -1328,13 +1328,21 @@ async fn cleanup_retries_a_failed_release_before_returning_the_button() {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     drop(session);
     assert_eq!(steps(&desk), ["down right", "up right"]);
-    assert!(button(&driver.session(Default::default()), 2, "right", "down").await);
+    assert!(
+        button(
+            &driver.session(crate::Policy::allow_all()),
+            2,
+            "right",
+            "down"
+        )
+        .await
+    );
 }
 
 #[tokio::test]
 async fn invalid_holds_send_no_input() {
     let desk = os(Acts::default());
-    let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
+    let session = with_tools(&desk, &[Operation::Click]).session(crate::Policy::allow_all());
     for (field, value) in [
         ("hold", json!("other")),
         ("count", json!(2)),
@@ -1366,7 +1374,7 @@ async fn modifiers_that_cannot_be_read_send_no_input() {
     };
     let desk = os(Acts::default());
     let tools = [Operation::PressKey, Operation::Click, Operation::Drag];
-    let session = with_tools(&desk, &tools).session(Default::default());
+    let session = with_tools(&desk, &tools).session(crate::Policy::allow_all());
     for (tool, field, base) in [
         ("press_key", "modifiers", key("w")),
         ("press_key", "modifiers", key("shift+w")),
@@ -1404,7 +1412,7 @@ async fn modifiers_that_cannot_be_read_send_no_input() {
 async fn a_modifier_nobody_knows_sends_no_input_and_an_alias_is_translated() {
     let desk = os(Acts::default());
     let tools = [Operation::PressKey, Operation::Click, Operation::Drag];
-    let session = with_tools(&desk, &tools).session(Default::default());
+    let session = with_tools(&desk, &tools).session(crate::Policy::allow_all());
     let held = |reply: &crate::protocol::ToolResult| match &reply.content[0] {
         crate::protocol::Content::Text { text, .. } => text.contains("super"),
         other => panic!("{other:?}"),
@@ -1463,7 +1471,7 @@ async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
                 Operation::PressKey,
             ],
         )
-        .session(Default::default());
+        .session(crate::Policy::allow_all());
         let mut read = json!({"region":{"x":2,"y":1,"width":4,"height":2},"max_image_dimension":2});
         let mut action = json!({});
         let tool = if desktop {
@@ -1622,8 +1630,8 @@ fn a_named_capture_rechecks_the_monitor_geometry_before_publishing() {
 #[tokio::test]
 async fn desktop_reads_bind_the_latest_image_per_session_and_display() {
     let (desk, driver) = monitor_desktop();
-    let a = driver.session(Default::default());
-    let b = driver.session(Default::default());
+    let a = driver.session(crate::Policy::allow_all());
+    let b = driver.session(crate::Policy::allow_all());
     let main = desktop_image(&a, json!({})).await;
     assert_eq!(main["display"], "primary");
     assert_eq!(main["screen_width"], 4);
@@ -1666,7 +1674,7 @@ async fn desktop_reads_bind_the_latest_image_per_session_and_display() {
 #[tokio::test]
 async fn desktop_actions_apply_the_selected_origin_once_including_drag_waypoints() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(Default::default());
+    let session = driver.session(crate::Policy::allow_all());
     for (display, start, trail) in [
         ("left", (-6., 1.), "drag behind [(-4.0, 2.0), (-2.0, 0.0)]"),
         ("above", (2., -3.), "drag behind [(4.0, -2.0), (6.0, -4.0)]"),
@@ -1707,7 +1715,7 @@ async fn desktop_actions_apply_the_selected_origin_once_including_drag_waypoints
 #[tokio::test]
 async fn unavailable_displays_and_cross_display_capture_ids_refuse_before_input() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(Default::default());
+    let session = driver.session(crate::Policy::allow_all());
     let mut click = json!({"target":{"kind":"desktop","display_id":"left"},"x":1,"y":1});
     for id in ["", "missing", "asleep"] {
         let read = call(&session, "get_desktop_state", json!({"display_id":id})).await;
@@ -1763,7 +1771,7 @@ async fn unavailable_displays_and_cross_display_capture_ids_refuse_before_input(
 #[tokio::test]
 async fn a_named_action_cannot_cross_an_output_boundary() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(Default::default());
+    let session = driver.session(crate::Policy::allow_all());
     let target = json!({"kind":"desktop","display_id":"left"});
     let img = desktop_image(
         &session,
@@ -1804,7 +1812,7 @@ async fn a_named_action_cannot_cross_an_output_boundary() {
 #[tokio::test]
 async fn composite_and_named_output_land_at_the_same_global_point() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(Default::default());
+    let session = driver.session(crate::Policy::allow_all());
     {
         let mut report = desk.0.displays.lock().unwrap();
         report.width = 16;
@@ -1844,7 +1852,7 @@ async fn composite_and_named_output_land_at_the_same_global_point() {
 #[tokio::test]
 async fn crops_of_a_negative_origin_capture_stay_local_until_input() {
     let (desk, driver) = monitor_desktop();
-    let session = driver.session(Default::default());
+    let session = driver.session(crate::Policy::allow_all());
     let left = desktop_image(
         &session,
         json!({"display_id":"left","max_image_dimension":4}),
@@ -1876,7 +1884,7 @@ async fn crops_of_a_negative_origin_capture_stay_local_until_input() {
 #[tokio::test]
 async fn nested_regions_compose_and_invalid_regions_never_publish() {
     let session = with_tools(&TestOs::default(), &[Operation::Window, Operation::Click])
-        .session(Default::default());
+        .session(crate::Policy::allow_all());
     let mut read = json!({"pid":4,"window_id":9,"region":{"x":2,"y":0,"width":6,"height":4},"max_image_dimension":3});
     let fields = call(&session, "get_window_state", read.clone())
         .await

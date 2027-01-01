@@ -8,7 +8,7 @@
 
 use cua_driver_core::desktop_state::{CaptureCheck, Dispatch};
 use cua_driver_core::image_utils::RgbaFrame;
-use cua_driver_live::{CaptureFilter, ExcludedAppsPolicy, ScreenLockState, SdkAdapter};
+use cua_driver_live::{CaptureFilter, ScreenLockState, SdkAdapter};
 use cua_driver_sdk::CuaDriver;
 use serde_json::{json, Value};
 use std::{
@@ -201,13 +201,9 @@ async fn x11_visibility() -> anyhow::Result<()> {
         walks[4]
     );
 
-    let policy = ExcludedAppsPolicy {
-        // Only the sibling advertises this instance. The same owner must
-        // be protected in the frame, context, inventory and input paths.
-        exclude_bundle_ids: vec!["vaultcompanion".into()],
-        ..Default::default()
-    };
-    let protected = SdkAdapter::load(CuaDriver::create_with_excluded_apps(policy)?).await?;
+    let protected = CuaDriver::create(None)?;
+    protected.set_policy(json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_bundle_ids":["vaultcompanion"]}}).to_string()).await?;
+    let protected = SdkAdapter::load(protected).await?;
     let frame = protected.capture_frame(None, Default::default()).await?;
     let [pink, green, blue] = counts("policy WM_CLASS", &frame);
     assert_eq!((pink, green), (0, 0));
@@ -261,9 +257,15 @@ async fn x11_visibility() -> anyhow::Result<()> {
     for (name, args) in &inputs {
         denied(&protected.driver(), name, args.clone(), "permission_denied").await;
     }
-    let file = root.join("policy.yaml");
-    std::fs::write(&file, "excluded_apps: {password_managers: true}")?;
-    let guarded = CuaDriver::create_with_policy_file(file.display().to_string())?;
+    let file = root.join("policy.json");
+    std::fs::write(
+        &file,
+        r#"{"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"password_managers":true}}"#,
+    )?;
+    let guarded = CuaDriver::try_create_for_host(cua_driver_sdk::DriverHostOptions {
+        managed_floor: Some(cua_driver_core::Policy::from_file(&file).map_err(anyhow::Error::msg)?),
+        ..cua_driver_sdk::DriverHostOptions::embedded()
+    })?;
     let saved = retain_preview(&guarded, pid, target).await?;
     for damaged in [Some("excluded_apps: ["), None] {
         if let Some(bytes) = damaged {

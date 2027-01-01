@@ -207,7 +207,6 @@ def build_server_command(
         "--socket",
         str(socket_path),
         "--no-overlay",
-        "--dangerously-bypass-approvals",
     ]
     if memcheck_disabled:
         return driver_command

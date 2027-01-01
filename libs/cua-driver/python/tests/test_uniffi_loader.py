@@ -83,8 +83,7 @@ class GeneratedOptionsTests(unittest.TestCase):
             "socket_path": None,
             "startup_timeout_ms": None,
             "shutdown_timeout_ms": None,
-            "permission_mode": None,
-            "dangerously_bypass_approvals": False,
+            "policy_file": None,
             "environment": [],
             "inherit_stderr": False,
         }
@@ -123,21 +122,22 @@ while True:
     if server in readable:
         connection, _ = server.accept()
         with connection:
-            request = json.loads(connection.makefile("r", encoding="utf-8").readline())
-            if request["method"] == "metadata":
-                result = {
-                    "driver_version": "0.10.0",
-                    "contract_version": "0.12.0",
-                    "tools_list_schema_version": "1",
-                    "capability_version": "1",
-                    "mcp_protocol_version": "2025-06-18",
-                    "pid": os.getpid(),
-                    "embedded": True,
-                    "host_bundle_id": host_bundle_id,
-                }
-            else:
-                result = {"tools": [{"name": "embedded_fixture"}]}
-            connection.sendall((json.dumps({"ok": True, "result": result}) + "\\n").encode())
+            for line in connection.makefile("r", encoding="utf-8"):
+                request = json.loads(line)
+                if request["method"] == "metadata":
+                    result = {
+                        "driver_version": "0.10.0",
+                        "contract_version": "0.12.0",
+                        "tools_list_schema_version": "1",
+                        "capability_version": "1",
+                        "mcp_protocol_version": "2025-06-18",
+                        "pid": os.getpid(),
+                        "embedded": True,
+                        "host_bundle_id": host_bundle_id,
+                    }
+                else:
+                    result = {"tools": [{"name": "embedded_fixture"}]}
+                connection.sendall((json.dumps({"ok": True, "result": result}) + "\\n").encode())
 server.close()
 try:
     os.unlink(socket_path)
@@ -164,6 +164,7 @@ except FileNotFoundError:
                     json.loads(await driver.list_tools_json()),
                     {"tools": [{"name": "embedded_fixture"}]},
                 )
+                await driver.shutdown()
                 await host.stop()
                 return connection.socket_path
 
@@ -199,10 +200,10 @@ except FileNotFoundError:
             captured: list[dict[str, object]] = []
 
             def serve() -> None:
-                while len(captured) < 5:
-                    connection, _ = listener.accept()
-                    with connection:
-                        line = connection.makefile("r", encoding="utf-8").readline()
+                connection, _ = listener.accept()
+                with connection, connection.makefile("r", encoding="utf-8") as stream:
+                    while len(captured) < 5:
+                        line = stream.readline()
                         request = json.loads(line)
                         if request["method"] == "metadata":
                             result = {
@@ -378,9 +379,43 @@ except FileNotFoundError:
         self.assertEqual(captured[4]["name"], "select_browser_tab")
         self.assertEqual(captured[4]["args"], {"pid": 42, "window_id": 123, "tab_ref": "native-tab"})
 
+    def test_permission_ui_and_grant_lifetime(self) -> None:
+        from cua_driver import AskReply, AskRequest, CuaDriver, PermissionUI
+
+        prompts: list[AskRequest] = []
+
+        class UI(PermissionUI):
+            async def show_prompt(self, request: AskRequest) -> AskReply:
+                prompts.append(request)
+                if len(prompts) == 2:
+                    raise RuntimeError("prompt dismissed")
+                if len(prompts) == 3:
+                    return AskReply.ALLOW_FOR(ttl_ms=-1)
+                return AskReply.ALLOW_FOR(ttl_ms=30_000)
+
+        async def scenario() -> None:
+            driver = CuaDriver.create_with_permission_ui(UI())
+            try:
+                policy = '{"rules":[{"tool":"health_report","decision":"ask"}]}'
+                await driver.set_policy(policy)
+                for _ in range(2):
+                    self.assertFalse((await driver.call_tool("health_report", "{}")).is_error)
+                self.assertEqual([req.tool for req in prompts], ["health_report"])
+                self.assertEqual((await driver.daemon_status()).grant_count, 1)
+                await driver.set_policy(policy)
+                self.assertEqual((await driver.daemon_status()).grant_count, 0)
+                for _ in range(2):
+                    refused = await asyncio.wait_for(driver.call_tool("health_report", "{}"), 5)
+                    self.assertEqual(refused.error_code, "authorization_required")
+                    self.assertEqual((await driver.daemon_status()).grant_count, 0)
+            finally:
+                await driver.shutdown()
+
+        asyncio.run(scenario())
+
     def test_embedded_exclusion_and_lock_surface(self) -> None:
         from cua_driver import (
-            ActiveContext, CaptureFilter, CuaDriver, DefaultApps, ExcludedAppsPolicy,
+            ActiveContext, CaptureFilter, CuaDriver, DefaultApps, DaemonStatus,
             PreferredApp, PreferredAppSource,
             ScreenLockState, ScreenLockStatus,
         )
@@ -388,9 +423,16 @@ except FileNotFoundError:
         async def scenario() -> None:
             self.assertEqual(CaptureFilter().include_window_ids, [])
             self.assertIs(CaptureFilter().include_menu_bar, False)
-            policy = ExcludedAppsPolicy(password_managers=True)
-            driver = CuaDriver.create_with_excluded_apps(policy)
+            driver = CuaDriver.create(embedded=True)
             try:
+                await driver.set_policy(json.dumps({
+                    "rules": [{"tool": "*", "decision": "allow"}],
+                    "excluded_apps": {"password_managers": True},
+                }))
+                status = await driver.daemon_status()
+                self.assertIsInstance(status, DaemonStatus)
+                self.assertFalse(status.permissions_pending)
+                self.assertEqual(status.grant_count, 0)
                 defaults = await driver.default_apps()
                 self.assertIsInstance(defaults, DefaultApps)
                 if defaults.browser is not None:

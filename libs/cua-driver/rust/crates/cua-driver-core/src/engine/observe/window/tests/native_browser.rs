@@ -5,8 +5,8 @@ use super::*;
 use crate::{
     browser::tabs::{BrowserQuery, BrowserReport, TabDecision, TabStrip},
     default_apps::{Candidate, Category},
-    restrictions::Decision,
-    Driver, Refusal as Rejected, Restrictions, Session,
+    driver::tests::ApproveFirst,
+    Driver, Policy, Refusal as Rejected, Session,
 };
 use cua_driver_contract::{BrowserEngineFamily, BrowserTabsStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -94,8 +94,8 @@ fn desktop<const OS: char>() -> Fake<OS> {
     })
 }
 
-fn session<const OS: char>(os: &Fake<OS>, policy: Restrictions) -> Arc<Session<Fake<OS>>> {
-    Arc::new(Driver::new(os.clone(), policy)).session(Default::default())
+fn session<const OS: char>(os: &Fake<OS>, policy: Policy) -> Arc<Session<Fake<OS>>> {
+    Arc::new(Driver::new(os.clone(), policy)).session(crate::Policy::allow_all())
 }
 
 fn reason(error: Rejected, expected: &str) {
@@ -117,7 +117,7 @@ fn reason(error: Rejected, expected: &str) {
 async fn non_browser_and_mismatched_windows_never_reach_the_native_walker() {
     // This fake has no browser provider. Any attempt to scan a window panics.
     let os = Fake::<LINUX>::on(Desktop::default());
-    let s = session(&os, Restrictions::default());
+    let s = session(&os, Policy::allow_all());
     let report = s.browser_window_tabs(4, 9).await.unwrap();
     assert_eq!(report.status, BrowserTabsStatus::NotBrowser);
     assert!(!report.is_browser);
@@ -146,8 +146,8 @@ async fn non_browser_and_mismatched_windows_never_reach_the_native_walker() {
 async fn native_refs_are_bound_to_session_window_and_process_incarnation() {
     let os = desktop::<MACOS>();
     let fixture = os.0.browser.as_ref().unwrap();
-    let first = session(&os, Restrictions::default());
-    let second = session(&os, Restrictions::default());
+    let first = session(&os, Policy::allow_all());
+    let second = session(&os, Policy::allow_all());
     let report = first.browser_window_tabs(4, 9).await.unwrap();
     assert_eq!(report.product.as_deref(), Some("helium"));
     assert_eq!(report.family, BrowserEngineFamily::Chromium);
@@ -199,25 +199,10 @@ async fn native_refs_are_bound_to_session_window_and_process_incarnation() {
 #[tokio::test]
 async fn native_tabs_require_the_specific_window_in_a_bounded_session() {
     let os = desktop::<MACOS>();
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let policy = |resources| {
-        std::fs::write(
-            file.path(),
-            json!({
-                "version":3,
-                "allow":["browser_window_tabs","select_browser_tab"],
-                "resources":resources,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        Restrictions::from_manifest_file(file.path())
-    };
-    let window = json!({"pid":4, "window_id":9});
-    let s = session(
-        &os,
-        policy(json!({"desktop":{"windows":[window]}})).unwrap(),
-    );
+    let s = session(&os, Policy::parse(r#"{"rules":[
+        {"tool":"browser_window_tabs","decision":"allow","constraints":{"pid":{"allowed":[4]},"window_id":{"allowed":[9]}}},
+        {"tool":"select_browser_tab","decision":"allow","constraints":{"pid":{"allowed":[4]},"window_id":{"allowed":[9]}}}
+    ]}"#).unwrap());
     let tab = s
         .browser_window_tabs(4, 9)
         .await
@@ -236,14 +221,13 @@ async fn native_tabs_require_the_specific_window_in_a_bounded_session() {
     let fixture = os.0.browser.as_ref().unwrap();
     assert_eq!(fixture.scans.load(SeqCst), 2);
     assert_eq!(fixture.presses.load(SeqCst), 1);
-    assert!(policy(json!({"browser":{"origins":["https://example.org"]}})).is_err());
 }
 
 #[tokio::test]
 async fn private_and_ambiguous_strips_publish_no_metadata_and_cannot_be_pressed() {
     let os = desktop::<LINUX>();
     let fixture = os.0.browser.as_ref().unwrap();
-    let s = session(&os, Restrictions::default());
+    let s = session(&os, Policy::allow_all());
     let tab = s
         .browser_window_tabs(4, 9)
         .await
@@ -299,12 +283,16 @@ async fn exclusions_apply_before_observing_or_acting_and_do_not_select_a_fallbac
     let os = desktop::<MACOS>();
     let fixture = os.0.browser.as_ref().unwrap();
     for rule in [
-        "exclude_pids: [4]",
-        "exclude_bundle_ids: [net.imput.helium]",
+        json!({"exclude_pids":[4]}),
+        json!({"exclude_bundle_ids":["net.imput.helium"]}),
     ] {
         let s = session(
             &os,
-            Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap(),
+            Policy::parse(
+                &json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":rule})
+                    .to_string(),
+            )
+            .unwrap(),
         );
         reason(
             s.browser_window_tabs(4, 9).await.unwrap_err(),
@@ -320,7 +308,7 @@ async fn exclusions_apply_before_observing_or_acting_and_do_not_select_a_fallbac
     }
     let s = session(
         &os,
-        Restrictions::parse("excluded_apps: {exclude_bundle_ids: [browser-alias]}").unwrap(),
+        Policy::parse(r#"{"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_bundle_ids":["browser-alias"]}}"#).unwrap(),
     );
     assert_eq!(
         s.default_apps().await.unwrap().browser.unwrap().identifier,
@@ -337,9 +325,10 @@ async fn policy_loss_during_a_native_walk_discards_the_read_and_prevents_the_pre
     let fixture = os.0.browser.as_ref().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("policy.yaml");
-    let policy = "excluded_apps: {exclude_pids: [91]}";
+    let policy =
+        r#"{"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_pids":[91]}}"#;
     std::fs::write(&path, policy).unwrap();
-    let s = session(&os, Restrictions::from_policy_file(&path).unwrap());
+    let s = session(&os, Policy::from_file(&path).unwrap());
     let tab = s
         .browser_window_tabs(4, 9)
         .await
@@ -365,7 +354,7 @@ async fn policy_loss_during_a_native_walk_discards_the_read_and_prevents_the_pre
 async fn default_launch_requires_a_native_handler_and_an_unchanged_recipient() {
     let os = desktop::<MACOS>();
     let fixture = os.0.browser.as_ref().unwrap();
-    let s = session(&os, Restrictions::default());
+    let s = session(&os, Policy::allow_all());
     *fixture.defaults.lock().unwrap() = vec![None];
     reason(
         s.run(launch()).await.unwrap_err(),
@@ -391,31 +380,21 @@ async fn default_launch_requires_a_native_handler_and_an_unchanged_recipient() {
 async fn confirmation_covers_the_exact_urls_and_native_recipient() {
     let os = desktop::<WINDOWS>();
     let fixture = os.0.browser.as_ref().unwrap();
-    let s = session(
-        &os,
-        Restrictions {
-            default_decision: Decision::Ask,
-            ..Default::default()
-        },
-    );
-    let Err(Rejected::NeedsConsent(prompt)) = s.run(launch()).await else {
-        panic!("no prompt")
-    };
-    assert_eq!(prompt.resource["urls"], json!([WEB]));
-    assert_eq!(prompt.resource["resolved_browser"]["identifier"], HELIUM);
-    s.grant(prompt.approve()).unwrap();
+    let mut driver = Driver::new(os.clone(), Policy::allow_all());
+    let ui = Arc::new(ApproveFirst::default());
+    driver.services.ui = Some(ui.clone());
+    let s = Arc::new(driver)
+        .session(Policy::parse(r#"{"rules":[{"tool":"launch_app","decision":"ask"}]}"#).unwrap());
     s.run(launch()).await.unwrap();
     let mut changed = launch();
     changed.urls[0].push('x');
-    assert!(matches!(
-        s.run(changed).await,
-        Err(Rejected::NeedsConsent(_))
-    ));
+    assert!(s.run(changed).await.is_err());
     *fixture.defaults.lock().unwrap() = vec![Some("org.example.Other")];
-    assert!(matches!(
-        s.run(launch()).await,
-        Err(Rejected::NeedsConsent(_))
-    ));
+    assert!(s.run(launch()).await.is_err());
+    let prompts = ui.0.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts[0].target, HELIUM);
+    assert_eq!(prompts[2].target, "org.example.Other");
     let launched = fixture.launches.lock().unwrap();
     assert_eq!(launched.len(), 1);
     assert_eq!(launched[0].bundle_id.as_deref(), Some(HELIUM));
@@ -423,18 +402,16 @@ async fn confirmation_covers_the_exact_urls_and_native_recipient() {
 }
 
 #[tokio::test]
-async fn resolved_target_rules_and_resource_manifests_cannot_be_bypassed() {
+async fn resolved_target_rules_and_url_constraints_cannot_be_bypassed() {
     let os = desktop::<MACOS>();
-    let deny = Restrictions::parse(r#"{"default_decision":"allow","rules":[
-        {"tool":"launch_app","decision":"deny","constraints":{"bundle_id":{"allowed":["net.imput.helium"]}}}
+    let deny = Policy::parse(r#"{"rules":[
+        {"tool":"launch_app","decision":"deny","constraints":{"bundle_id":{"allowed":["net.imput.helium"]}}}, {"tool":"*","decision":"allow"}
     ]}"#).unwrap();
     assert!(matches!(
         session(&os, deny).run(launch()).await,
         Err(Rejected::Denied(_))
     ));
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), "version: 3\nallow: [launch_app]\nresources:\n  apps: [{bundle_id: net.imput.helium, launch: true}]\n").unwrap();
-    let restricted = session(&os, Restrictions::from_manifest_file(file.path()).unwrap());
+    let restricted = session(&os, Policy::parse(r#"{"rules":[{"tool":"launch_app","decision":"allow","constraints":{"urls":{"allowed":[[]]}}}]}"#).unwrap());
     assert!(matches!(
         restricted.run(launch()).await,
         Err(Rejected::Denied(_))

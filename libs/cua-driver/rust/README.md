@@ -92,20 +92,16 @@ files, not the operating system's credential store.
 
 ## Capture visibility and session context
 
-`CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy::sensitive())`
-enables the password-manager preset in an embedded runtime. Add app identifiers
-to `exclude_bundle_ids` or OS process IDs to `exclude_pids`. A host can instead
-use `create_with_policy_file` to load the same YAML or JSON document as the
-daemon. An `excluded_apps` section augments the host's tool restrictions.
-Invalid configuration fails at creation. Changing a loaded exclusion file
-blocks image and input operations until the original file is restored or
-the runtime is restarted.
+Enable the password-manager preset with `excluded_apps`. The user file and
+client can add app identifiers in `exclude_bundle_ids` or OS process IDs in
+`exclude_pids`. The managed floor remains binding across policy replacements.
 
 ```rust
-use cua_driver_sdk::{CaptureFilter, CuaDriver, DriverError, ExcludedAppsPolicy};
+use cua_driver_sdk::{CaptureFilter, CuaDriver, DriverError};
 
 async fn inspect() -> Result<(), DriverError> {
-    let driver = CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy::sensitive())?;
+    let driver = CuaDriver::create(None)?;
+    driver.set_policy(r#"{"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"password_managers":true}}"#.into()).await?;
     let context = driver.active_context().await?;
     if !context.excluded && !context.screen_locked {
         if let Some(id) = context.frontmost_window_id {
@@ -135,7 +131,7 @@ current state. Core hosts can use `Session::run` with `ActiveContextInput`
 or `ScreenLockInput`. A missing monitor, title or document is represented
 by `None`. Treat `Unknown` and `Unavailable` as distinct from `Unlocked`.
 
-For C ABI v1.1, pass `excluded_apps` or `policy_file` in the existing creation
+For C ABI v1.1, pass a JSON policy string in `policy` or a path in `policy_file` in the existing creation
 options. The additive `cua_driver_active_context_v1`, `cua_driver_screen_lock_v1`
 and `cua_driver_capture_filtered_v1` functions use the existing cancellable
 operation and callback ownership rules. The filtered entry point requires a

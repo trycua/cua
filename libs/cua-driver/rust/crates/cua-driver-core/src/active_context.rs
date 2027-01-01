@@ -8,7 +8,7 @@ use crate::{
     accessibility::Frame,
     driver::{self, Body, Command, Outcome, Request, Session, Source},
     os::{Display, Os, Refusal, RefusalCode},
-    restrictions::Exclusions,
+    policy::Exclusions,
     screen_lock::LockState,
     ActiveContext, ActiveContextInput, CaptureFilter, ScreenLockInput, ScreenLockState,
     ScreenLockStatus,
@@ -272,7 +272,7 @@ mod tests {
     use super::*;
     use crate::{
         os::{Monitor, Monitors},
-        ExcludedAppsPolicy,
+        Policy,
     };
 
     #[test]
@@ -289,7 +289,11 @@ mod tests {
             aliases: vec!["org.keepassxc.KeePassXC".into()],
             ..Default::default()
         };
-        let ctx = front.redact(&ExcludedAppsPolicy::sensitive().capture_filter().unwrap());
+        let ctx = front.redact(
+            &Policy::parse(r#"{"rules":[],"excluded_apps":{"password_managers":true}}"#)
+                .unwrap()
+                .excluded_apps,
+        );
         assert!(ctx.excluded);
         assert_eq!(ctx.frontmost_pid, Some(17));
         assert_eq!((ctx.window_title, ctx.url_or_document), (None, None));

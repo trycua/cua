@@ -279,11 +279,11 @@ For a cached-connection tool-ceiling run, prepare a separate
 `purpose:"policy_cache"` plan. Use exactly one qualified Calc or Inkscape process,
 one fixed positive integer PID/window pair, and one nonempty session name.
 The runner checks that pair against `list_windows` before each fresh snapshot.
-Use an approved capability manifest with any of the three shared profiles;
-`unrestricted` also needs `acknowledge_unrestricted:true`. The manifest must
+Set `manifest` to an approved flat JSON policy in any of the three launch profiles.
+An unrestricted launch also needs `acknowledge_unrestricted:true`. The rules must
 allow session startup, window listing, window snapshots, and the permitted
-input tool. Include the grounded resource scope required by those tools.
-For `bounded`, include the required `expires_after` and `idle_timeout` fields.
+input tool. Constrain those actions by PID and window ID. A `bounded` launch
+requires `ttl` and `idle_timeout` in seconds.
 Keep the profile, manifest, process, target, and session fixed for the entire
 run; no policy reload, target override, extra signer, or per-window consent
 mechanism is part of this proof.
@@ -300,26 +300,20 @@ use `{"kind":"dispatched"}`. Set the middle expectation to:
 {
   "kind": "refused",
   "reason": "permission_denied",
-  "message": "Permission denied: capability manifest denies tool 'press_key'"
+  "message": "Permission denied: tool 'press_key' denied by policy"
 }
 ```
 
-If the denied tool is omitted from the manifest instead of explicitly denied,
-the only alternate message is
-`Permission denied: tool 'press_key' is outside the capability manifest`.
-Replace `press_key` with the actual middle-phase tool in either message. These
-strings come from `authorize_tool_call_with_context` in
-`rust/crates/cua-driver-core/src/authorization.rs`, the `AuthorizationError`
-display in `policy.rs`. Direct MCP's early tool-admission check in `server.rs`
+Replace `press_key` with the middle-phase tool. A matching deny and a
+fallthrough produce the same refusal. Direct MCP's early tool-admission check in `server.rs`
 returns `isError:true`, `structuredContent:{"code":"permission_denied"}`, and
 one MCP text content block with the exact reviewed message. Later common
 admission in `tool.rs` uses `status:"refused"`,
 `refusal.code:"permission_denied"`, and the exact reviewed `refusal.message`.
 The verifier recognizes these two source-defined shapes, retains the raw
 structured and text content, and requires no delivery in either case.
-A generic plugin `permission_denied`, resource-scope denial,
-managed/user-policy denial, partial result, or unknown delivery fails this
-narrow manifest tool-ceiling case.
+This proof requires a clean disposable policy environment because the
+refusal alone cannot identify which of the three policies denied a call.
 
 Run with `--trace-socket`; its absence fails before process launch.
 `policy_cache` rejects parallel phases, moving-primary mode, and overlap claims.

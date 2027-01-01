@@ -10,6 +10,7 @@ use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
 use cua_driver_core::ipc::lanes::LiveGrant as Grant;
+use cua_driver_core::policy::{self, Decision, Policy, Rule};
 use cursor_overlay::CursorConfig;
 use std::path::PathBuf;
 
@@ -59,8 +60,8 @@ Examples:
 Examples:
   # Run the daemon in the foreground
   cua-driver serve
-  # Start a bounded daemon with a reviewed capability manifest
-  cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest
+  # Read a live user policy
+  CUA_DRIVER_POLICY_FILE=./policy.json cua-driver serve
   # Run without the agent cursor overlay
   cua-driver serve --no-overlay")]
     Serve(ServeOptions),
@@ -141,9 +142,8 @@ Examples:
 
     /// Manage live, in-memory runtime grants on a running daemon.
     ///
-    /// Grants are kept only in daemon memory (never written to disk) and apply
-    /// only in standard permission mode. Granting requires an interactive
-    /// terminal and daemon-enforced human confirmation (macOS
+    /// A live grant belongs to one connected client. Granting requires
+    /// an interactive terminal and daemon-enforced confirmation (macOS
     /// LocalAuthentication or a single-use terminal code). Revocation is
     /// deny-only and works without a terminal. Without a subcommand, shows the
     /// active grants.
@@ -634,7 +634,7 @@ impl McpOptions {
 }
 
 /// Trusted daemon start-up inputs.
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub struct ServeOptions {
     /// Override the daemon socket or named-pipe path.
     #[arg(long, value_name = "PATH")]
@@ -642,22 +642,20 @@ pub struct ServeOptions {
     /// Override the pid-file path.
     #[arg(long, value_name = "PATH")]
     pub pid_file: Option<String>,
-    /// Immutable agent authorization mode: standard (the default), bounded, or
-    /// unrestricted.
+    /// Compatibility setting for older launchers. Accepts standard, bounded, or unrestricted.
     #[arg(long, value_name = "MODE")]
     pub permission_mode: Option<String>,
-    /// Select unrestricted mode and acknowledge its risk.
+    /// Acknowledge an older unrestricted launch. Managed and user policy still apply.
     #[arg(long)]
     pub dangerously_bypass_approvals: bool,
-    /// Narrow-only tool and resource ceiling; required in bounded mode.
+    /// Path to a flat policy or a legacy tool list. Required for bounded launches.
     #[arg(long, value_name = "PATH")]
     pub capability_manifest: Option<String>,
     /// Trusted-launcher confirmation that the exact capability manifest was
     /// reviewed.
     #[arg(long)]
     pub approve_capability_manifest: bool,
-    /// Pre-authorize a residual standard-mode boundary. Repeatable; supported
-    /// value: existing-profile.
+    /// Grant existing-profile access to each new client at startup.
     #[arg(long = "grant", value_name = "GRANT")]
     pub grants: Vec<String>,
     /// Skip the macOS first-launch permissions gate.
@@ -683,6 +681,112 @@ impl ServeOptions {
             std::env::set_var(cua_driver_core::PARENT_LIVENESS_STDIN_ENV, "1");
         }
     }
+    /// Compile older launcher flags once, before creating a runtime.
+    pub fn launch_policy(&self) -> anyhow::Result<(Option<Policy>, bool)> {
+        use anyhow::{bail, ensure};
+        use std::env::var;
+        let arg = |v: &Option<String>, key| v.clone().or_else(|| var(key).ok());
+        let flag = |key| matches!(var(key).as_deref(), Ok("1" | "true" | "on" | "yes"));
+        let bypass =
+            self.dangerously_bypass_approvals || flag("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS");
+        let approved =
+            self.approve_capability_manifest || flag("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED");
+        let path = arg(
+            &self.capability_manifest,
+            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
+        );
+        let mode = arg(&self.permission_mode, "CUA_DRIVER_PERMISSION_MODE");
+        let mode = mode
+            .as_deref()
+            .unwrap_or(if bypass { "unrestricted" } else { "standard" });
+        match mode {
+            "unrestricted" => {
+                ensure!(bypass, "unrestricted requires --dangerously-bypass-approvals");
+                ensure!(!flag("CUA_DRIVER_DISABLE_UNRESTRICTED"), "unrestricted is disabled by managed startup configuration");
+            }
+            "standard" | "bounded" => ensure!(!bypass, "--dangerously-bypass-approvals cannot be combined with a non-unrestricted --permission-mode"),
+            _ => bail!("unknown permission mode {mode}"),
+        }
+        let policy = match (path.as_deref(), approved) {
+            (Some(path), true) => Some(read_policy(path, mode)?),
+            (None, false) if mode != "bounded" => None,
+            (Some(_), false) => bail!("this launch requires --approve-capability-manifest"),
+            _ => bail!("this launch requires --capability-manifest"),
+        };
+        for grant in &self.grants {
+            policy::normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
+        }
+        policy::validate_configured_policy()?;
+        Ok((policy, bypass || !self.grants.is_empty()))
+    }
+}
+
+/// Only plain tool lists have a lossless translation. Never discard a
+/// resource restriction from an older document.
+fn read_policy(path: &str, mode: &str) -> anyhow::Result<Policy> {
+    use anyhow::{ensure, Context, Error};
+    let text = std::fs::read_to_string(path)?;
+    // YAML mappings reject duplicate keys before conversion to JSON.
+    let mut doc = serde_json::to_value(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text)?)?;
+    let map = doc.as_object_mut().context("expected a policy document")?;
+    let mut policy = Policy::default();
+    if map.contains_key("rules") {
+        policy = Policy::parse(&text).map_err(Error::msg)?;
+    } else {
+        let version = map.remove("version").and_then(|v| v.as_u64());
+        match (version, map.remove("mode")) {
+            (Some(1 | 2), Some(v)) if mode == "bounded" && v == mode => {}
+            (Some(3), None) => {}
+            _ => anyhow::bail!("unsupported capability manifest version or mode"),
+        }
+        ensure!(
+            map.remove("resources")
+                .is_none_or(|v| v == serde_json::json!({})),
+            "translate resource selectors to flat policy constraints"
+        );
+        for (key, decision) in [
+            ("deny", Decision::Deny),
+            ("ask", Decision::Ask),
+            ("allow", Decision::Allow),
+        ] {
+            let Some(mut list) = map.remove(key) else {
+                continue;
+            };
+            if let Some(section) = list.as_object_mut() {
+                ensure!(section.len() == 1, "expected only tools in {key}");
+                list = section.remove("tools").context("expected a tools list")?;
+            }
+            for tool in serde_json::from_value::<Vec<String>>(list)? {
+                ensure!(
+                    !tool.trim().is_empty() && tool != "*",
+                    "expected a tool name"
+                );
+                policy.rules.push(Rule::new(tool, decision));
+            }
+        }
+        let mut seconds = |key| -> anyhow::Result<_> {
+            map.remove(key)
+                .map(|v| {
+                    let raw = v.as_str().context("expected a duration")?;
+                    Ok(policy::parse_grant_ttl(raw).map_err(Error::msg)?.as_secs())
+                })
+                .transpose()
+        };
+        policy.ttl = seconds("expires_after")?;
+        policy.idle_timeout = seconds("idle_timeout")?;
+        ensure!(map.is_empty(), "unsupported capability manifest fields");
+        ensure!(
+            policy
+                .idle_timeout
+                .zip(policy.ttl)
+                .is_none_or(|(i, t)| i <= t),
+            "invalid manifest lifetime"
+        );
+    }
+    if mode == "bounded" && (policy.ttl.is_none() || policy.idle_timeout.is_none()) {
+        anyhow::bail!("bounded requires capability manifest expires_after and idle_timeout")
+    }
+    Ok(policy)
 }
 
 /// Where a `serve` authorization option passed to `mcp` belongs. `mcp` cannot
@@ -876,13 +980,12 @@ pub enum GrantCommand {
     /// Grant attachment to existing logged-in Chromium browser profiles.
     ///
     /// Requires an interactive terminal (stdin and stderr must be a TTY) and
-    /// daemon-enforced confirmation. Optional capability manifests still narrow
-    /// what an agent can access.
+    /// daemon-enforced confirmation. All policy rules still apply.
     #[command(after_help = "\
 Examples:
   # Grant Chrome for 30 minutes
   cua-driver grant existing-profile --browser chrome --ttl 30m
-  # Grant every Chromium browser until exit or revoke
+  # Grant every Chromium browser to the connected client
   cua-driver grant existing-profile")]
     ExistingProfile {
         /// Chromium browser to grant (chrome, chromium, edge, brave, arc,
@@ -890,7 +993,7 @@ Examples:
         #[arg(long)]
         browser: Vec<String>,
         /// Optional expiry between 1s and 24h (for example 30m or 2h). Omit to
-        /// keep the grant until daemon exit or revoke.
+        /// keep the grant until revocation, policy replacement or disconnect.
         #[arg(long, value_name = "DURATION")]
         ttl: Option<String>,
     },

@@ -144,6 +144,18 @@ pub fn run_serve_cmd(
     }
 }
 
+/// Refresh at each admission and at the post-prompt check. All accepted
+/// connections see the same revision, including a deny-all revision while
+/// an editor has left the floor missing, unreadable or incomplete.
+fn watch_floor(permissions: &cua_driver_core::driver::Permissions, path: std::path::PathBuf) {
+    let cached = std::sync::Mutex::new(permissions.floor());
+    permissions.set_floor(Arc::new(move || {
+        let mut floor = cached.lock().unwrap();
+        *floor = cua_driver_core::Policy::read(&path, Some(&floor)).unwrap_or_default();
+        floor.clone()
+    }));
+}
+
 /// Serve on a socket path [`claim::claim_socket`] reserved: bind it, write
 /// `pid_file`, and answer clients until `{"method":"shutdown"}` or
 /// `termination` resolves.
@@ -156,7 +168,12 @@ async fn serve_claimed_socket(
     socket_lock: Option<std::fs::File>,
     termination: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    cua_driver_core::restrictions::validate_startup_authorization()?;
+    if let Some(path) = std::env::var_os(cua_driver_core::policy::POLICY_FILE_ENV) {
+        watch_floor(
+            &sdk.driver().local_permissions().expect("local service"),
+            path.into(),
+        );
+    }
 
     #[cfg(target_os = "linux")]
     platform_linux::recover_orphaned_mpx_devices();

@@ -121,8 +121,8 @@ pub(crate) async fn launch<B: Os>(
     mut launch: Launch,
     authorized: Option<crate::PreferredApp>,
 ) -> Result<Launched, Refusal> {
-    let policy = session.and_then(|s| s.exclusions.as_ref());
-    let browser = crate::default_apps::browser_for_launch(os, &launch, policy).await?;
+    let policy = session.and_then(|s| s.policies().exclusions());
+    let browser = crate::default_apps::browser_for_launch(os, &launch, policy.as_ref()).await?;
     if session.is_some() && authorized != browser {
         return Err(Refusal::new(
             RefusalCode::PermissionDenied,

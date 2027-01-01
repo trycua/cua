@@ -21,7 +21,6 @@ from cua_driver import (
     ForeignDriverEnvelopeChannel,
     ForeignDriverResponseEnvelope,
     GetDesktopStateInput,
-    SessionPermissionMode,
     SetAgentCursorInput,
     TrustedSessionOptions,
     connect_remote_channel,
@@ -101,10 +100,7 @@ class Carrier(ForeignDriverEnvelopeChannel):
 def session_options():
     return TrustedSessionOptions(
         public_session="test-session",
-        mode=SessionPermissionMode.STANDARD,
-        ttl_seconds=60,
-        idle_ttl_seconds=30,
-        capability_manifest_path=None,
+        policy='{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}',
     )
 
 

@@ -148,8 +148,47 @@ function normalizePython(source) {
   }
   // UniFFI 0.31 can drop a foreign future on a Rust worker thread.
   return normalizePythonServiceTransport(
-    normalizePythonRemoteChannels(output.replace(unsafe, safe)),
+    normalizePythonRemoteChannels(normalizePythonPermissionUI(output.replace(unsafe, safe))),
   )
+}
+
+// Each UI belongs to the loop that supplied it. The prompt arrives on a
+// Rust worker, where get_running_loop() would raise and strand the request.
+function normalizePythonPermissionUI(source) {
+  if (!source.includes("class PermissionUi(")) return source
+  let output = replaceExact(source,
+    "_UniffiFfiConverterTypePermissionUi.write(value, buf)",
+    "_UniffiFfiConverterTypePermissionUi.write((asyncio.get_running_loop(), value), buf)")
+  output = replaceExact(output,
+    "uniffi_obj = _UniffiFfiConverterTypePermissionUi._handle_map.get(uniffi_handle)",
+    "eventloop, uniffi_obj = _UniffiFfiConverterTypePermissionUi._handle_map.get(uniffi_handle)")
+  output = replaceExact(output,
+    "_uniffi_trait_interface_call_async(make_call,",
+    "_uniffi_trait_interface_call_async(eventloop, make_call,", 2)
+  const start = output.indexOf("def _uniffi_trait_interface_call_async(")
+  const end = output.indexOf("def _uniffi_trait_interface_call_async_with_error(", start)
+  if (start < 0 || end < 0) throw new Error("missing UniFFI prompt callback helper")
+  const prompt = output.slice(start, end)
+  const before = prompt.indexOf("            call_result = await make_call()")
+  const after = prompt.indexOf("    eventloop = _uniffi_get_event_loop()")
+  if (before < 0 || after <= before) throw new Error("unexpected UniFFI permission callback")
+  // A dismissed prompt or a malformed reply must resolve the foreign future.
+  const checked = prompt.slice(0, before) + `            call_result = await make_call()
+            _UniffiFfiConverterTypeAskReply.check_lower(call_result)
+        except (Exception, asyncio.CancelledError):
+            call_result = AskReply.DENY()
+        handle_success(call_result)
+` + prompt.slice(after)
+  const helper = replaceExact(checked,
+    "    eventloop = _uniffi_get_event_loop()\n    task = asyncio.run_coroutine_threadsafe(make_call_and_call_callback(), eventloop)",
+    `    coroutine = make_call_and_call_callback()
+    try:
+        task = asyncio.run_coroutine_threadsafe(coroutine, eventloop)
+    except RuntimeError:
+        coroutine.close()
+        eventloop, task = None, None
+        handle_success(AskReply.DENY())`)
+  return output.slice(0, start) + helper + output.slice(end)
 }
 
 function normalizePythonServiceTransport(source) {

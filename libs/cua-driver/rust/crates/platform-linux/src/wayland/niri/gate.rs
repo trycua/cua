@@ -30,17 +30,31 @@ pub fn tiled_refusal(window_id: u64) -> Option<anyhow::Error> {
 /// the pointer gate can prove it still holds. A window without a place (a
 /// tiled one) refuses instead of passing `(x, y)` through as output
 /// coordinates.
-pub fn aim(window_id: u64, local: Option<(i32, i32)>) -> Result<FramedPoint> {
-    aim_in(&ipc().scene().map_err(input_unavailable)?, window_id, local)
+pub fn aim(window_id: u64, local: Option<(i32, i32)>, report: bool) -> Result<FramedPoint> {
+    aim_in(
+        &ipc().scene().map_err(input_unavailable)?,
+        window_id,
+        local,
+        report,
+    )
 }
 
-fn aim_in(scene: &Scene, window_id: u64, local: Option<(i32, i32)>) -> Result<FramedPoint> {
+fn aim_in(
+    scene: &Scene,
+    window_id: u64,
+    local: Option<(i32, i32)>,
+    report: bool,
+) -> Result<FramedPoint> {
     single_output_pointer(scene)?;
     let window = scene.window(window_id).map_err(input_unavailable)?;
     let aimed = aim_at(&window, local)?;
     let (x, y) = aimed.point;
     let sub = |(ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy));
-    Ok((aimed, frame_origin_in(scene).ok().map(sub)))
+    let reported = report
+        .then(|| frame_origin_in(scene).ok())
+        .flatten()
+        .map(sub);
+    Ok((aimed, reported))
 }
 
 /// Window-addressed pointer input needs a single output: with several, the
@@ -388,24 +402,35 @@ mod tests {
             vec![output("DP-2", 1920, -730, (2560, 1440), 1.0, "Normal")],
             false,
         );
-        let (aimed, frame_point) = aim_in(&scene, 7, Some((10, 20))).unwrap();
+        let (aimed, frame_point) = aim_in(&scene, 7, Some((10, 20)), true).unwrap();
         assert_eq!(aimed.point, (2030, -650));
         assert_eq!(frame_point, Some((110, 80)));
+        assert_eq!(
+            aim_in(&scene, 7, Some((10, 20)), false).unwrap(),
+            (aimed, None)
+        );
 
-        let (centre, frame_point) = aim_in(&scene, 7, None).unwrap();
+        let (centre, frame_point) = aim_in(&scene, 7, None, true).unwrap();
         assert_eq!(centre.point, (2170, -570));
         assert_eq!(centre.rect, aimed.rect);
         assert_eq!(frame_point, Some((250, 160)));
 
         let output = scene.outputs.get_mut("DP-2").unwrap();
         output.logical.as_mut().unwrap().scale = 0.0;
-        assert_eq!(aim_in(&scene, 7, Some((10, 20))).unwrap(), (aimed, None));
+        assert_eq!(
+            aim_in(&scene, 7, Some((10, 20)), true).unwrap(),
+            (aimed, None)
+        );
+        assert_eq!(
+            aim_in(&scene, 7, Some((10, 20)), false).unwrap(),
+            (aimed, None)
+        );
     }
 
     #[test]
     fn floating_window_coordinates_add_the_window_origin() {
         let scene = one_output(vec![floating(7, 1, (100.0, 60.0), (300, 200))]);
-        let (aimed, _) = aim_in(&scene, 7, Some((10, 20))).unwrap();
+        let (aimed, _) = aim_in(&scene, 7, Some((10, 20)), false).unwrap();
         assert_eq!(
             aimed,
             aimed_on(
@@ -475,7 +500,9 @@ mod tests {
             Err("this niri release does not report where a tiled window is; upgrade niri, or use get_desktop_state and a desktop-scope action (needs the display grant), or float the window")
         );
         assert_eq!(
-            aim_in(&scene, 5, Some((10, 20))).unwrap_err().to_string(),
+            aim_in(&scene, 5, Some((10, 20)), false)
+                .unwrap_err()
+                .to_string(),
             "foreground_unavailable: niri window 5: this niri release does not report where a tiled window is; upgrade niri, or use get_desktop_state and a desktop-scope action (needs the display grant), or float the window"
         );
     }
@@ -484,7 +511,7 @@ mod tests {
     fn a_placed_tiled_window_accepts_window_coordinates() {
         let scene = one_output(vec![tiled_at(5, 1, (100.0, 60.0), (300.0, 200.0))]);
         let window = scene.window(5).unwrap();
-        let (aimed, _) = aim_in(&scene, 5, Some((10, 20))).unwrap();
+        let (aimed, _) = aim_in(&scene, 5, Some((10, 20)), false).unwrap();
         assert_eq!(
             aimed,
             AimedPoint {

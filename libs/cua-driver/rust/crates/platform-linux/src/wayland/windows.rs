@@ -34,7 +34,7 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
 
 pub(crate) fn aim_window(window_id: u64, (x, y): (i32, i32), report: bool) -> Result<FramedPoint> {
     let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
-        owner.aim(window_id, Some((x, y)))
+        owner.aim(window_id, Some((x, y)), report)
     });
     match aimed {
         Outcome::Done(point) => Ok(point),

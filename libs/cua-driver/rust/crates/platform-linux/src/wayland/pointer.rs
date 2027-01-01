@@ -734,7 +734,7 @@ fn scroll_vptr(
     // compositor can place it, so the wheel provably reaches the window rather
     // than whatever is under the pointer.
     let point = match (point, window_id, owner()) {
-        (None, Some(id), Some(owner)) => match owner.aim(id, None) {
+        (None, Some(id), Some(owner)) => match owner.aim(id, None, false) {
             Outcome::Done((centre, _)) => Some(centre),
             Outcome::Refused(error) => return Err(error),
             Outcome::NotApplicable => None,

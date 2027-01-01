@@ -94,7 +94,7 @@ impl AsRef<str> for Borrowed<'_> {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct DisplayMonitor<S = String> {
+struct DisplayMonitor<S = String, W = serde::de::IgnoredAny> {
     #[serde(default)]
     id: Option<i64>,
     #[serde(default)]
@@ -113,9 +113,9 @@ struct DisplayMonitor<S = String> {
     #[serde(rename = "mirrorOf", default)]
     mirror_of: S,
     #[serde(rename = "activeWorkspace", default)]
-    active_workspace: Option<Workspace>,
+    active_workspace: W,
     #[serde(rename = "specialWorkspace", default)]
-    special_workspace: Option<Workspace>,
+    special_workspace: W,
 }
 
 fn powered_by_default() -> bool {
@@ -126,7 +126,7 @@ fn not_in_focus_history() -> i64 {
     -1
 }
 
-impl<S: AsRef<str>> DisplayMonitor<S> {
+impl<S: AsRef<str>, W> DisplayMonitor<S, W> {
     /// A mirror repeats another output's content and has no area of its own
     /// in the layout.
     fn in_layout(&self) -> bool {
@@ -726,8 +726,10 @@ pub fn single_output_transform() -> Result<u32> {
 }
 
 type FrameOrigin = Result<(i32, i32)>;
+type MonitorCache = (Vec<u8>, HashSet<i64>, (i32, i32));
+static MONITOR_CACHE: std::sync::Mutex<Option<MonitorCache>> = std::sync::Mutex::new(None);
 
-fn frame_origin_from_monitors<S: AsRef<str>>(monitors: &[DisplayMonitor<S>]) -> FrameOrigin {
+fn frame_origin_from_monitors<S: AsRef<str>, W>(monitors: &[DisplayMonitor<S, W>]) -> FrameOrigin {
     let awake = monitors.iter().any(DisplayMonitor::powered);
     let mut active = monitors
         .iter()
@@ -740,8 +742,17 @@ fn frame_origin_from_monitors<S: AsRef<str>>(monitors: &[DisplayMonitor<S>]) -> 
     Backend::Hyprland.frame_bounds(rects).map(|b| (b.0, b.1))
 }
 
-fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, FrameOrigin)> {
-    if let Ok(ms) = serde_json::from_slice::<Vec<DisplayMonitor<Borrowed<'_>>>>(bytes) {
+fn parse_monitors_with_frame(bytes: Vec<u8>) -> Result<(HashSet<i64>, FrameOrigin)> {
+    {
+        let cache = MONITOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached, active, origin)) = cache.as_ref() {
+            if cached.as_slice() == bytes.as_slice() {
+                return Ok((active.clone(), Ok(*origin)));
+            }
+        }
+    }
+    type ListedMonitor<'a> = DisplayMonitor<Borrowed<'a>, Option<Workspace>>;
+    if let Ok(ms) = serde_json::from_slice::<Vec<ListedMonitor<'_>>>(&bytes) {
         let any = ms.iter().any(|m| m.dpms_status);
         if let Some(active) = ms.iter().try_fold(HashSet::new(), |mut set, m| {
             let (a, s) = (m.active_workspace.as_ref()?, m.special_workspace.as_ref()?);
@@ -749,22 +760,26 @@ fn parse_monitors_with_frame(bytes: &[u8]) -> Result<(HashSet<i64>, FrameOrigin)
             set.extend([a.id, s.id].into_iter().filter(|&id| on && id != 0));
             Some(set)
         }) {
-            return Ok((active, frame_origin_from_monitors(&ms)));
+            let origin = frame_origin_from_monitors(&ms);
+            if let Ok(point) = origin {
+                *MONITOR_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((bytes, active.clone(), point));
+            }
+            return Ok((active, origin));
         }
     }
-    let ms = serde_json::from_slice(bytes).context("invalid Hyprland IPC JSON")?;
+    let ms = serde_json::from_slice(&bytes).context("invalid Hyprland IPC JSON")?;
     let err = anyhow::anyhow!("invalid Hyprland monitor geometry");
     Ok((active_workspaces(ms), Err(err)))
 }
 
 fn list_windows_with_frame() -> Result<(Vec<Window>, FrameOrigin)> {
-    let (active, frame) = parse_monitors_with_frame(&query_bytes("j/monitors")?)?;
+    let (active, frame) = parse_monitors_with_frame(query_bytes("j/monitors")?)?;
     Ok((windows_from_clients(query("j/clients")?, &active)?, frame))
 }
 
 pub fn list_windows() -> Result<Vec<Window>> {
-    let active = active_workspaces(query("j/monitors")?);
-    windows_from_clients(query("j/clients")?, &active)
+    list_windows_with_frame().map(|(windows, _)| windows)
 }
 
 /// Workspaces whose windows are visible. Windows on an output in DPMS standby
@@ -2301,13 +2316,13 @@ mod tests {
             let mut missing = value.clone();
             missing.as_object_mut().unwrap().remove(key);
             let bytes = serde_json::to_vec(&[missing]).unwrap();
-            assert!(parse_monitors_with_frame(&bytes).is_err());
+            assert!(parse_monitors_with_frame(bytes).is_err());
         }
         for key in ["activeWorkspace", "specialWorkspace", "dpmsStatus"] {
             let mut malformed = value.clone();
             malformed[key] = serde_json::Value::Null;
             let bytes = serde_json::to_vec(&[malformed]).unwrap();
-            assert!(parse_monitors_with_frame(&bytes).is_err());
+            assert!(parse_monitors_with_frame(bytes).is_err());
         }
         for key in [
             "width",
@@ -2337,12 +2352,79 @@ mod tests {
                 malformed[key] = invalid;
                 let single = serde_json::to_vec(&malformed).unwrap();
                 let list = serde_json::to_vec(&[malformed]).unwrap();
-                let (active, frame) = parse_monitors_with_frame(&list).unwrap();
+                let (active, frame) = parse_monitors_with_frame(list).unwrap();
                 assert_eq!(active, HashSet::from([7]));
                 assert!(frame.is_err());
                 assert!(serde_json::from_slice::<DisplayMonitor>(&single).is_err());
             }
         }
+    }
+
+    #[test]
+    fn display_queries_ignore_malformed_workspace_metadata_while_listing_rejects_it() {
+        let base = serde_json::json!({
+            "name": "DP-1", "activeWorkspace": {"id": 1}, "specialWorkspace": {},
+            "width": 1920, "height": 1080, "scale": 1.0, "x": 1920, "y": -730, "transform": 0
+        });
+        let cases = [
+            (
+                "specialWorkspace",
+                serde_json::json!({"id": null, "name": ""}),
+            ),
+            (
+                "activeWorkspace",
+                serde_json::json!({"id": "2", "name": "2"}),
+            ),
+        ];
+        let variants = [
+            serde_json::json!({}),
+            serde_json::json!({"disabled": true}),
+            serde_json::json!({"mirrorOf": "DP-1"}),
+            serde_json::json!({"dpmsStatus": false}),
+        ];
+        for (field, bad_ws) in cases {
+            for extra in &variants {
+                let mut second = base.clone();
+                second["name"] = serde_json::json!("DP-2");
+                second["x"] = serde_json::json!(3840);
+                second[field] = bad_ws.clone();
+                for (k, v) in extra.as_object().unwrap() {
+                    second[k] = v.clone();
+                }
+                let bytes = serde_json::to_vec(&[base.clone(), second]).unwrap();
+                let monitors: Vec<DisplayMonitor> = serde_json::from_slice(&bytes).unwrap();
+                let frame = desktop_frame_from_monitors(&monitors).unwrap();
+                assert_eq!((frame.x, frame.y), (1920, -730));
+                assert!(parse_monitors_with_frame(bytes).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn monitor_cache_reuses_identical_replies_and_recomputes_on_changes_or_malformed_geometry() {
+        let payload = |ws: i64, x: i32, mirror: serde_json::Value| {
+            serde_json::to_vec(&[serde_json::json!({
+                "name": "DP-1", "activeWorkspace": {"id": ws}, "specialWorkspace": {},
+                "width": 1280, "height": 720, "scale": 1.0, "x": x, "y": 40,
+                "transform": 0, "mirrorOf": mirror
+            })])
+            .unwrap()
+        };
+        let a = payload(7, -400, serde_json::json!("none"));
+        let b = payload(9, 200, serde_json::json!("none"));
+        let bad = payload(5, -400, serde_json::json!(123));
+
+        let (ws, origin) = parse_monitors_with_frame(a.clone()).unwrap();
+        assert_eq!((ws, origin.unwrap()), (HashSet::from([7]), (-400, 40)));
+        let (ws, origin) = parse_monitors_with_frame(a.clone()).unwrap();
+        assert_eq!((ws, origin.unwrap()), (HashSet::from([7]), (-400, 40)));
+        let (ws, origin) = parse_monitors_with_frame(b).unwrap();
+        assert_eq!((ws, origin.unwrap()), (HashSet::from([9]), (200, 40)));
+        let (ws, origin) = parse_monitors_with_frame(bad).unwrap();
+        assert_eq!(ws, HashSet::from([5]));
+        assert!(origin.is_err());
+        let (ws, origin) = parse_monitors_with_frame(a).unwrap();
+        assert_eq!((ws, origin.unwrap()), (HashSet::from([7]), (-400, 40)));
     }
 
     #[test]

@@ -147,8 +147,8 @@ impl WaylandCompositor for Adapter {
         )?)
     }
 
-    fn aim(&self, id: u64, local: Option<(i32, i32)>) -> Outcome<FramedPoint> {
-        aim(id, local).into()
+    fn aim(&self, id: u64, local: Option<(i32, i32)>, report: bool) -> Outcome<FramedPoint> {
+        aim(id, local, report).into()
     }
 
     /// The pointer gate focuses the window once the action is admitted.

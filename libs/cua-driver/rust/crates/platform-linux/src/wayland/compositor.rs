@@ -232,7 +232,7 @@ pub(super) trait WaylandCompositor: Sync {
     }
 
     /// Layout point of window-local `(x, y)`; `None` aims at the centre.
-    fn aim(&self, _id: u64, _local: Option<(i32, i32)>) -> Outcome<FramedPoint> {
+    fn aim(&self, _id: u64, _local: Option<(i32, i32)>, _report: bool) -> Outcome<FramedPoint> {
         Outcome::NotApplicable
     }
 

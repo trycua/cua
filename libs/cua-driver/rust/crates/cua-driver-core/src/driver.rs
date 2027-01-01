@@ -4,19 +4,17 @@
 //! Immutable driver services and one revocable, independently drained session.
 use crate::{
     action_record::RequestedDelivery,
-    browser::{BrowserEngine, BrowserProduct, ProcessFingerprint},
+    browser::ProcessFingerprint,
     capture_runtime::CaptureService,
     command::{Call, Target},
     observations::{Observations, SnapshotPayload},
     os::{CursorAnswer, DeliveryOutcome, Did, Launched, PermissionReport, Pid, Place, Terminated},
-    policy::{
-        self, Arguments, Decision, Delivery, GrantScope, GrantSource, GrantStatus, Policies, Policy,
-    },
     protocol::ToolResult,
     recording::{DispatchClick, StopBy},
+    restrictions::{Arguments, Decision, Evidence, PermissionMode, Restrictions},
     security_prompt::PromptInput,
     session::{self, SessionEndReason},
-    wire::{self, protected_refusal, Operation, Services},
+    wire::{self, protected_refusal, ConsentRequest, Operation, Services},
 };
 use crate::{
     engine::NativeCommand,
@@ -24,17 +22,15 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, RwLock, Weak,
-    },
+    collections::HashMap,
+    sync::{atomic::AtomicU64, Arc, Mutex},
     time::{Duration, Instant},
 };
 
 pub struct Driver<O: Os> {
     pub(crate) os: O,
     pub(crate) services: Services,
+    pub(crate) restrictions: Restrictions,
     ui_tree_revision: Arc<AtomicU64>,
     buttons: [Arc<tokio::sync::Mutex<()>>; 3],
 }
@@ -44,38 +40,46 @@ pub struct SnapshotRing<S: SnapshotPayload> {
     pub(crate) frames: crate::coordinate_space::Frames,
 }
 impl<O: Os> Driver<O> {
-    pub fn new(os: O, managed_floor: Policy) -> Self {
+    pub fn new(os: O, restrictions: Restrictions) -> Self {
         Self {
             os,
-            services: Services::new(managed_floor),
+            restrictions,
+            services: Services::new(),
             ui_tree_revision: Arc::default(),
             buttons: Default::default(),
         }
     }
-    pub fn session(self: &Arc<Self>, policy: Policy) -> Arc<Session<O>> {
+    pub fn session(self: &Arc<Self>, restrictions: Restrictions) -> Arc<Session<O>> {
         let id = format!(
             "__cua_runtime_{}:{}",
             self.services.instance,
             uuid::Uuid::new_v4()
         );
-        let session = self.open(Life::new(
-            id.clone(),
-            id,
-            None,
-            Client::new(policy, self.services.browser.as_ref()),
-            false,
-        ));
+        let session = self.open(
+            Life::new(id.clone(), id, None, None, None),
+            restrictions,
+            PermissionMode::Standard,
+        );
         session::track(&(session.clone() as Arc<dyn crate::wire::Bound>));
         session
     }
-    pub(crate) fn open(self: &Arc<Self>, life: Life) -> Arc<Session<O>> {
+    pub(crate) fn open(
+        self: &Arc<Self>,
+        life: Life,
+        restrictions: Restrictions,
+        mode: PermissionMode,
+    ) -> Arc<Session<O>> {
         let rows = Observations::scoped(&life.id, self.ui_tree_revision.clone());
         let captures = Arc::new(CaptureService::default());
         let os = self.os.bind(rows.clone(), captures.clone());
+        let restrictions = self.restrictions.intersect(&restrictions);
         Arc::new(Session {
             driver: self.clone(),
             os,
             life,
+            mode,
+            exclusions: restrictions.exclusions(),
+            restrictions,
             snapshots: SnapshotRing {
                 rows,
                 captures,
@@ -85,366 +89,16 @@ impl<O: Os> Driver<O> {
     }
 }
 
-/// Host-only prompt. The session retains the exact arguments, native identity
-/// and policy revision. None of those are tokens a caller can replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AskRequest {
-    pub tool: String,
-    pub summary: String,
-    pub target: String,
-    pub delivery: Option<String>,
+#[derive(Default)]
+struct GrantSet {
+    approvals: HashMap<String, Instant>,
+    launched_apps: HashMap<Pid, ProcessFingerprint>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AskReply {
-    AllowOnce,
-    AllowFor { ttl_ms: u64 },
-    Deny,
+pub struct Grant {
+    pub(crate) session: String,
+    pub(crate) key: String,
+    pub(crate) expires: Instant,
 }
-
-#[async_trait::async_trait]
-pub trait PermissionUI: Send + Sync + 'static {
-    async fn show_prompt(&self, request: AskRequest) -> AskReply;
-}
-
-#[derive(Debug, Hash, PartialEq, Eq)]
-enum Key {
-    Profile(GrantScope),
-    Call(String, [u8; 32]),
-}
-#[derive(Debug)]
-struct Grant {
-    // A timed prompt approval belongs to the exact floor it was issued under.
-    floor: Option<Weak<Policy>>,
-    until: Option<Instant>,
-    issued: u64,
-    source: GrantSource,
-}
-impl Grant {
-    fn active(&self) -> bool {
-        self.until.is_none_or(|t| t > Instant::now())
-            && self
-                .floor
-                .as_ref()
-                .is_none_or(|f| f.upgrade().is_some_and(|p| !p.expired()))
-    }
-    fn status(&self, scope: &GrantScope) -> GrantStatus {
-        let (scope, products) = match scope {
-            GrantScope::All => ("all", vec![]),
-            GrantScope::Products(p) => (
-                "products",
-                p.iter()
-                    .filter_map(BrowserProduct::cli_name)
-                    .map(str::to_owned)
-                    .collect(),
-            ),
-        };
-        let remaining = self
-            .until
-            .map(|end| end.saturating_duration_since(Instant::now()));
-        GrantStatus {
-            grant: "existing_profile".into(),
-            scope: scope.into(),
-            products,
-            source: self.source,
-            granted_at_unix_ms: self.issued,
-            expires_at_unix_ms: remaining.map(|d| (policy::now_unix_ms() + d.as_millis()) as u64),
-            expires_in_seconds: remaining.map(|d| d.as_secs().max(1)),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ClientState {
-    policy: Arc<Policy>,
-    grants: HashMap<Key, Grant>,
-    revocations: u64,
-}
-
-/// One transport owns one policy and one grant table. Replacing the policy
-/// invalidates outstanding prompts in the same critical section as the wipe.
-#[derive(Debug)]
-pub struct Client {
-    state: Mutex<ClientState>,
-    browser: Weak<BrowserEngine>,
-}
-impl Client {
-    pub fn new(policy: Policy, browser: Option<&Arc<BrowserEngine>>) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(ClientState {
-                policy: Arc::new(policy),
-                grants: HashMap::new(),
-                revocations: 0,
-            }),
-            browser: browser.map(Arc::downgrade).unwrap_or_default(),
-        })
-    }
-    pub fn policy(&self) -> Arc<Policy> {
-        self.state.lock().unwrap().policy.clone()
-    }
-    pub fn set_policy(&self, policy: Policy) {
-        let mut s = self.state.lock().unwrap();
-        s.policy = Arc::new(policy);
-        s.grants.clear();
-        drop(s);
-        self.evict();
-    }
-    fn evict(&self) {
-        if let Some(b) = self.browser.upgrade() {
-            b.evict_ungranted_existing_profiles();
-        }
-    }
-    fn clear_grants(&self) {
-        let mut state = self.state.lock().unwrap();
-        // Rotate even when the rules stay the same, invalidating pending prompts too.
-        state.policy = Arc::new((*state.policy).clone());
-        state.grants.clear();
-    }
-    pub fn covers(&self, product: Option<BrowserProduct>) -> bool {
-        self.covers_at(product, None)
-    }
-    pub(crate) fn covers_at(
-        &self,
-        product: Option<BrowserProduct>,
-        revision: Option<&Arc<Policy>>,
-    ) -> bool {
-        let s = self.state.lock().unwrap();
-        revision.is_none_or(|p| Arc::ptr_eq(p, &s.policy))
-            && !s.policy.expired()
-            && s.grants.iter().any(|(k, g)| {
-                g.active()
-                    && match k {
-                        Key::Profile(GrantScope::All) => true,
-                        Key::Profile(GrantScope::Products(p)) => {
-                            product.is_none_or(|x| p.contains(&x))
-                        }
-                        _ => false,
-                    }
-            })
-    }
-    pub fn grant(
-        &self,
-        scope: GrantScope,
-        ttl: Option<Duration>,
-        source: GrantSource,
-    ) -> Result<GrantStatus, String> {
-        self.grant_if_current(None, scope, ttl, source)
-    }
-    pub fn grant_if_current(
-        &self,
-        confirmed: Option<&Policies>,
-        scope: GrantScope,
-        ttl: Option<Duration>,
-        source: GrantSource,
-    ) -> Result<GrantStatus, String> {
-        if matches!(&scope,GrantScope::Products(p) if p.is_empty() || p.iter().any(|b|b.cli_name().is_none()))
-        {
-            return Err("invalid browser grant scope".into());
-        }
-        if ttl.is_some_and(|t| !(policy::MIN_GRANT_TTL..=policy::MAX_GRANT_TTL).contains(&t)) {
-            return Err("grant TTL must be between 1s and 24h".into());
-        }
-        let mut s = self.state.lock().unwrap();
-        if s.policy.expired()
-            || confirmed.is_some_and(|p| {
-                p.expired() || !Arc::ptr_eq(&s.policy, p.client()) || s.revocations != p.revocations
-            })
-        {
-            return Err("policy changed or expired during confirmation".into());
-        }
-        let g = Grant {
-            floor: None,
-            until: ttl.map(|t| Instant::now() + t),
-            issued: policy::now_unix_ms() as u64,
-            source,
-        };
-        let status = g.status(&scope);
-        if scope == GrantScope::All && ttl.is_none() {
-            s.grants.retain(|k, _| !matches!(k, Key::Profile(_)));
-        }
-        s.grants.insert(Key::Profile(scope), g);
-        Ok(status)
-    }
-    pub fn revoke(&self, products: Option<&BTreeSet<BrowserProduct>>) -> Result<usize, String> {
-        let mut s = self.state.lock().unwrap();
-        s.grants.retain(|_, g| g.active());
-        if products.is_some() && s.grants.contains_key(&Key::Profile(GrantScope::All)) {
-            return Err("cannot revoke specific browsers while an 'all' grant is active; revoke the 'all' grant first".into());
-        }
-        // A revoke also cancels a confirmation still waiting for the operator.
-        s.revocations += 1;
-        let mut removed = 0;
-        s.grants = std::mem::take(&mut s.grants)
-            .into_iter()
-            .filter_map(|(mut k, g)| {
-                match (&mut k, products) {
-                    (Key::Profile(_), None) => {
-                        removed += 1;
-                        return None;
-                    }
-                    (Key::Profile(GrantScope::Products(p)), Some(targets)) => {
-                        let n = p.len();
-                        p.retain(|b| !targets.contains(b));
-                        removed += n - p.len();
-                        if p.is_empty() {
-                            return None;
-                        }
-                    }
-                    _ => {}
-                }
-                Some((k, g))
-            })
-            .collect();
-        drop(s);
-        self.evict();
-        Ok(removed)
-    }
-    fn active(&self) -> std::sync::MutexGuard<'_, ClientState> {
-        let mut state = self.state.lock().unwrap();
-        if state.policy.expired() {
-            state.grants.clear();
-        }
-        state.grants.retain(|_, grant| grant.active());
-        state
-    }
-    pub fn active_grants(&self) -> Vec<GrantStatus> {
-        let s = self.active();
-        let mut out: Vec<_> = s
-            .grants
-            .iter()
-            .filter_map(|(k, g)| match k {
-                Key::Profile(scope) => Some(g.status(scope)),
-                Key::Call(..) => None,
-            })
-            .collect();
-        out.sort_by(|a, b| (&a.scope, &a.products).cmp(&(&b.scope, &b.products)));
-        out
-    }
-    pub fn grant_count(&self) -> usize {
-        self.active().grants.len()
-    }
-}
-
-pub type Floor = Arc<dyn Fn() -> Arc<Policy> + Send + Sync>;
-
-/// Owned by one driver. A transport key is minted by the host, never taken
-/// from a tool argument, including a public session label.
-pub struct Permissions {
-    pub managed_floor: Arc<Policy>,
-    pub(crate) launch_policy: Arc<Policy>,
-    floor: RwLock<Floor>,
-    pub local: Arc<Client>,
-    clients: Mutex<HashMap<String, Arc<Client>>>,
-    launch: AtomicBool,
-    browser: Weak<BrowserEngine>,
-}
-impl Default for Permissions {
-    fn default() -> Self {
-        Self::new(Policy::allow_all(), Policy::allow_all(), None)
-    }
-}
-impl Permissions {
-    pub fn configured(browser: Option<&Arc<BrowserEngine>>) -> Result<Self, String> {
-        let load = |p: Option<Arc<Policy>>| {
-            p.map(Arc::unwrap_or_clone)
-                .unwrap_or_else(Policy::allow_all)
-        };
-        Ok(Self::new(
-            load(policy::configured_managed_policy()?),
-            load(policy::configured_policy()?),
-            browser,
-        ))
-    }
-
-    pub fn new(managed_floor: Policy, floor: Policy, browser: Option<&Arc<BrowserEngine>>) -> Self {
-        let floor = Arc::new(floor);
-        Self {
-            managed_floor: Arc::new(managed_floor),
-            launch_policy: Arc::new(Policy::allow_all()),
-            floor: RwLock::new(Arc::new(move || floor.clone())),
-            local: Client::new(Policy::allow_all(), browser),
-            clients: Default::default(),
-            launch: AtomicBool::new(false),
-            browser: browser.map(Arc::downgrade).unwrap_or_default(),
-        }
-    }
-    pub fn set_floor(&self, floor: Floor) {
-        *self.floor.write().unwrap() = floor;
-    }
-    pub fn floor(&self) -> Arc<Policy> {
-        (self.floor.read().unwrap())()
-    }
-    pub fn policies(&self, client: &Client) -> Policies {
-        let floor = self.floor();
-        let mut s = client.state.lock().unwrap();
-        let policies = Policies {
-            documents: [
-                self.managed_floor.clone(),
-                floor,
-                self.launch_policy.clone(),
-                s.policy.clone(),
-            ],
-            revocations: s.revocations,
-        };
-        if policies.expired() {
-            s.grants.clear();
-        }
-        policies
-    }
-    pub fn client(&self, owner: Option<&str>) -> Arc<Client> {
-        let Some(owner) = owner else {
-            return self.local.clone();
-        };
-        let mut clients = self.clients.lock().unwrap();
-        clients
-            .entry(owner.to_owned())
-            .or_insert_with(|| {
-                let client = Client::new(Policy::allow_all(), self.browser.upgrade().as_ref());
-                if self.launch.load(Ordering::Acquire) {
-                    client
-                        .grant(GrantScope::All, None, GrantSource::Startup)
-                        .unwrap();
-                }
-                client
-            })
-            .clone()
-    }
-    pub fn disconnect(&self, owner: &str) {
-        let client = self.clients.lock().unwrap().remove(owner);
-        if let Some(client) = client {
-            client.set_policy(Policy::default());
-        }
-    }
-    pub fn launch_grant(&self) {
-        self.local
-            .grant(GrantScope::All, None, GrantSource::Startup)
-            .unwrap();
-        self.launch.store(true, Ordering::Release);
-    }
-    /// Only a connection whose identity we minted may receive a live grant.
-    pub fn operator_client(&self) -> Result<Arc<Client>, String> {
-        let clients = self.clients.lock().unwrap();
-        let mut live = clients.iter().filter(|(key, _)| Self::issued(key));
-        let first = live.next();
-        if live.next().is_some() {
-            return Err("live grants require exactly one connected client".into());
-        }
-        Ok(first.map_or_else(|| self.local.clone(), |(_, client)| client.clone()))
-    }
-    pub fn issued(id: &str) -> bool {
-        id.starts_with("control-") || id.contains("-control-")
-    }
-    pub fn revoke(&self, products: Option<&BTreeSet<BrowserProduct>>) -> Result<usize, String> {
-        if products.is_none() {
-            self.launch.store(false, Ordering::Release);
-        }
-        let mut count = self.local.revoke(products)?;
-        for c in self.clients.lock().unwrap().values() {
-            count += c.revoke(products)?;
-        }
-        Ok(count)
-    }
-}
-
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Phase {
     Open,
@@ -456,7 +110,7 @@ struct SessionState {
     phase: Phase,
     in_flight: usize,
     last: Instant,
-    launched_apps: HashMap<Pid, ProcessFingerprint>,
+    grants: GrantSet,
     held: Vec<(Button, tokio::sync::OwnedMutexGuard<()>)>,
     reason: SessionEndReason,
     failures: Vec<session::SessionCleanupFailure>,
@@ -467,8 +121,8 @@ pub(crate) struct Life {
     pub owner: String,
     pub label: Option<String>,
     created: Instant,
-    pub client: Arc<Client>,
-    delegated: bool,
+    expires: Option<Instant>,
+    idle: Option<Duration>,
     state: Mutex<SessionState>,
     drained: tokio::sync::Notify,
 }
@@ -477,8 +131,8 @@ impl Life {
         id: String,
         owner: String,
         label: Option<String>,
-        client: Arc<Client>,
-        delegated: bool,
+        ttl: Option<Duration>,
+        idle: Option<Duration>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -487,14 +141,14 @@ impl Life {
             owner,
             label,
             created: now,
-            client,
-            delegated,
+            expires: ttl.map(|d| now + d),
+            idle,
             drained: Default::default(),
             state: Mutex::new(SessionState {
                 phase: Phase::Open,
                 in_flight: 0,
                 last: now,
-                launched_apps: Default::default(),
+                grants: Default::default(),
                 held: Vec::new(),
                 reason: SessionEndReason::Unknown,
                 failures: vec![],
@@ -523,7 +177,12 @@ impl Life {
         self.state.lock().unwrap().failures.clone()
     }
     pub fn delegated(&self) -> bool {
-        self.delegated
+        self.expires.is_some()
+    }
+    pub fn expired(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        self.expires.is_some_and(|t| Instant::now() >= t)
+            || self.idle.is_some_and(|ttl| state.last.elapsed() >= ttl)
     }
     pub fn snapshot(&self, ttl: Duration) -> Option<session::LifecycleSessionSnapshot> {
         let state = self.state.lock().unwrap();
@@ -532,12 +191,7 @@ impl Life {
         }
         let (transport, client_kind) = session::infer_transport_metadata(&self.owner);
         let idle = state.last.elapsed();
-        let ttl = self
-            .client
-            .policy()
-            .idle_timeout
-            .map(Duration::from_secs)
-            .map_or(ttl, |d| d.min(ttl));
+        let ttl = self.idle.unwrap_or(ttl);
         Some(session::LifecycleSessionSnapshot {
             runtime_id: self.id.clone(),
             public_label: self.label.clone(),
@@ -557,6 +211,9 @@ pub struct Session<O: Os> {
     pub(crate) driver: Arc<Driver<O>>,
     pub(crate) os: O,
     pub(crate) life: Life,
+    pub(crate) mode: PermissionMode,
+    pub(crate) restrictions: Restrictions,
+    pub(crate) exclusions: Option<Arc<crate::restrictions::Exclusions>>,
     pub(crate) snapshots: SnapshotRing<O::Snapshot>,
 }
 struct CallGuard<'a, O: Os>(&'a Session<O>);
@@ -573,6 +230,7 @@ impl<O: Os> Drop for Session<O> {
 #[derive(Debug)]
 pub enum Refusal {
     SessionEnded,
+    NeedsConsent(Box<ConsentRequest>),
     Denied(String),
     Failed(Box<ToolResult>),
 }
@@ -683,8 +341,6 @@ impl<O: Os> Session<O> {
                 return;
             }
             state.phase = Phase::Ending;
-            self.life.client.clear_grants();
-            state.launched_apps.clear();
             state.reason = reason;
         } else {
             state.in_flight -= 1;
@@ -694,6 +350,7 @@ impl<O: Os> Session<O> {
             return;
         }
         state.phase = Phase::Cleaning;
+        state.grants = GrantSet::default();
         let held = std::mem::take(&mut state.held);
         drop(state);
         let mut failures = Vec::new();
@@ -818,17 +475,20 @@ impl<O: Os> Session<O> {
             }
         })
     }
-    pub fn set_policy(&self, policy: Policy) {
-        self.life.client.set_policy(policy);
-    }
-    pub(crate) fn policies(&self) -> Policies {
-        self.driver.services.permissions.policies(&self.life.client)
-    }
-    pub(crate) fn expired(&self) -> bool {
-        let policies = self.policies();
-        let s = self.life.state.lock().unwrap();
-        policies.expired()
-            || s.in_flight == 0 && policies.idle().is_some_and(|d| s.last.elapsed() >= d)
+    pub fn grant(&self, g: Grant) -> Result<(), Refusal> {
+        let mut state = self.life.state.lock().unwrap();
+        if state.phase != Phase::Open {
+            return Err(Refusal::SessionEnded);
+        }
+        if g.session != self.life.generation || g.expires <= Instant::now() {
+            return Err(Refusal::Denied("invalid or expired approval".into()));
+        }
+        state
+            .grants
+            .approvals
+            .retain(|_, expiration| *expiration > Instant::now());
+        state.grants.approvals.insert(g.key, g.expires);
+        Ok(())
     }
     pub(crate) fn retain_call(&self) -> bool {
         let mut state = self.life.state.lock().unwrap();
@@ -838,140 +498,28 @@ impl<O: Os> Session<O> {
         state.in_flight += 1;
         true
     }
-    fn admit(&self, policies: &Policies) -> Result<CallGuard<'_, O>, Refusal> {
+    fn admit(&self) -> Result<CallGuard<'_, O>, Refusal> {
         let mut state = self.life.state.lock().unwrap();
         if state.phase != Phase::Open {
             return Err(Refusal::SessionEnded);
         }
-        if policies.expired()
-            || policies
-                .idle()
-                .is_some_and(|ttl| state.in_flight == 0 && state.last.elapsed() >= ttl)
+        if self.life.expires.is_some_and(|end| end <= Instant::now())
+            || self
+                .life
+                .idle
+                .is_some_and(|ttl| state.last.elapsed() >= ttl)
+            || self.restrictions.is_expired()
         {
-            drop(state);
-            self.transition(
-                Some(SessionEndReason::IdleTimeout),
-                if policies.expired() {
-                    None
-                } else {
-                    policies.idle()
-                },
+            return Err(
+                protected_refusal("permission_denied", "session authorization expired").into(),
             );
-            return Err(Refusal::Denied("session authorization expired".into()));
         }
         state.in_flight += 1;
         Ok(CallGuard(self))
     }
-
-    /// Validate and (optionally) cache a reply in the same critical section.
-    /// Even replacing a policy by identical text invalidates the pending ask.
-    fn confirm(&self, policies: &Policies, grant: Option<(Key, Instant)>) -> Result<(), Refusal> {
-        let current = self.policies();
-        let state = self.life.state.lock().unwrap();
-        if state.phase != Phase::Open {
-            return Err(Refusal::SessionEnded);
-        }
-        let mut client = self.life.client.state.lock().unwrap();
-        if !Arc::ptr_eq(&client.policy, policies.client())
-            || client.revocations != policies.revocations
-            || !policies.is_current(&current)
-            || policies.idle().is_some_and(|t| state.last.elapsed() >= t)
-        {
-            return Err(Refusal::Denied(
-                "policy changed or expired during the call".into(),
-            ));
-        }
-        if let Some((key, until)) = grant {
-            client.grants.retain(|_, g| g.active());
-            client.grants.insert(
-                key,
-                Grant {
-                    floor: Some(Arc::downgrade(&policies.documents[1])),
-                    until: Some(until),
-                    issued: policy::now_unix_ms() as u64,
-                    source: GrantSource::Live,
-                },
-            );
-        }
-        Ok(())
-    }
-
-    // Bind an approval to the resolved process instance, even when only a
-    // window or an element token was supplied. Failure to identify it is final.
-    async fn recipient(&self, cmd: &Command<O>) -> Result<Option<ProcessFingerprint>, Refusal> {
-        let invalid = || Refusal::Denied("cannot verify approval target".into());
-        let mut pid = cmd.resolved_pid();
-        let browser = matches!(cmd.body, Body::Browser(_));
-        if let Some(id) = cmd.window().filter(|_| !browser) {
-            let owner = self.os.window_owner(id).ok_or_else(invalid)?;
-            if pid.is_some_and(|p| p != owner) {
-                return Err(invalid());
-            }
-            pid = Some(owner);
-        }
-        let Some(pid) = pid else { return Ok(None) };
-        if pid == 0 || pid == std::process::id() {
-            return Err(invalid());
-        }
-        let pid = i64::from(pid);
-        let process = if browser {
-            self.driver
-                .services
-                .browser
-                .as_ref()
-                .ok_or_else(invalid)?
-                .recipient(pid, cmd.window())
-                .await
-        } else {
-            self.os.processes(pid).await
-        };
-        process
-            .filter(|p| p.pid == pid && p.start_time.is_some())
-            .map(Some)
-            .ok_or_else(invalid)
-    }
-
-    fn identities(&self, cmd: &Command<O>, process: Option<&ProcessFingerprint>) -> Value {
-        if cmd.target.scope == crate::screen_lock::LockScope::DesktopInput {
-            return serde_json::json!(["display"]);
-        }
-        policy::identities(
-            process.map(|p| p.pid as u64),
-            cmd.window(),
-            process
-                .and_then(|p| self.os.app_bundle(p.pid as u32).bundle_id)
-                .as_deref(),
-            process.and_then(|p| p.executable.as_deref()),
-        )
-    }
-
-    // The policy can be unchanged while the filesystem or app identity
-    // changes. Reapply the same rules before caching an approval and again
-    // after queuing. Bound CDP calls recheck their live origin separately.
-    fn recheck(
-        &self,
-        cmd: &Command<O>,
-        policies: &Policies,
-        process: Option<&ProcessFingerprint>,
-        approved: Decision,
-    ) -> Result<(), Refusal> {
+    async fn authorize(&self, cmd: &mut Command<O>) -> Result<Option<ProcessFingerprint>, Refusal> {
         let name = cmd.name.as_str();
-        if cmd.browser_tab().is_none() && policies.dynamic(name, cmd.arguments()) {
-            let target = self.identities(cmd, process);
-            if policies.evaluate(name, cmd.arguments(), Some(&target)) > approved {
-                return Err(Refusal::Denied(policy::denial_message(name)));
-            }
-        }
-        Ok(())
-    }
-
-    async fn authorize(
-        &self,
-        cmd: &mut Command<O>,
-        policies: &Policies,
-    ) -> Result<(Option<ProcessFingerprint>, Option<Instant>, Decision), Refusal> {
-        let name = cmd.name.as_str();
-        let pid = cmd.resolved_pid().map(i64::from);
+        let pid = cmd.target.pid;
         let attach = cmd.existing_profile();
         let services = &self.driver.services;
         if pid == Some(i64::from(std::process::id())) {
@@ -986,98 +534,103 @@ impl<O: Os> Session<O> {
             )
             .into());
         }
-        let denied = || Refusal::Denied(policy::denial_message(name));
-        let scoped = policies.uses(name, "@target");
-        let mut process = if scoped {
-            self.recipient(cmd).await?
+        let kill = name == "kill_app";
+        let process = match pid {
+            Some(pid) if kill || self.restrictions.bounded() || attach => {
+                self.os.processes(pid).await
+            }
+            _ => None,
+        };
+        let launched = process.as_ref().is_some_and(|p| {
+            p.start_time.is_some()
+                && self
+                    .life
+                    .state
+                    .lock()
+                    .unwrap()
+                    .grants
+                    .launched_apps
+                    .get(&Pid(p.pid as u32))
+                    .is_some_and(|old| old.matches(p))
+        });
+        if kill && self.mode == PermissionMode::Standard && !launched {
+            return Err(protected_refusal(
+                "foreign_process_termination_denied",
+                "only a process launched by this session can be terminated in standard mode",
+            )
+            .into());
+        }
+        if kill
+            && self.mode != PermissionMode::Unrestricted
+            && process.as_ref().is_none_or(|p| p.start_time.is_none())
+        {
+            return Err(Refusal::Denied("cannot identify process instance".into()));
+        }
+        let bundle = if self.restrictions.bounded() {
+            pid.and_then(|p| self.os.app_bundle(p as u32).bundle_id)
         } else {
             None
         };
-        let target = scoped.then(|| self.identities(cmd, process.as_ref()));
-        let mut decision = policies.evaluate(name, cmd.arguments(), target.as_ref());
-        let mut origins = None;
-        if let Some(tab) = cmd.browser_tab().filter(|_| policies.uses_origin()) {
-            // Origin-scoped sessions can run the pinned browser view but never
-            // arbitrary script or history navigation on a page they cannot name.
-            let args = cmd.arguments().json();
-            match args["method"].as_str() {
-                Some("Runtime.evaluate")
-                    if !cmd.internal_view
-                        || !crate::browser::is_internal_view_params(&args["params"]) =>
-                {
-                    return Err(denied())
-                }
-                Some("Runtime.callFunctionOn" | "Page.navigateToHistoryEntry") => {
-                    return Err(denied())
-                }
-                _ => {}
-            }
-            let (live, destination) = tab
-                .origins(self.id(), services.browser.as_ref().ok_or_else(denied)?)
-                .await
-                .map_err(Refusal::Denied)?;
-            let mut args = cmd.arguments().json().into_owned();
-            args["origin"] = Value::String(live.clone());
-            decision = policies.decision(name, &args);
-            if let Some(destination) = &destination {
-                args["origin"] = Value::String(destination.clone());
-                decision = decision.max(policies.decision(name, &args));
-            }
-            if let Body::Browser(browser) = &mut cmd.body {
-                browser.approved(None, Some(live.clone()));
-            }
-            origins = Some((live, destination));
-        }
-        if decision == Decision::Deny {
-            return Err(denied());
-        }
-        // An operator may enable a brief foreground retry for a background
-        // drag. That retry needs its own Allow, never a background approval.
-        if let Body::Native(NativeCommand::Drag(input)) = &mut cmd.body {
-            if input.call.delivery.allows_escalation() {
-                let mut retry = cmd.source.wire().clone();
-                retry["delivery_mode"] = Value::String("foreground".into());
-                if policies.evaluate(
-                    name,
-                    Arguments::Wire(&retry, Some(RequestedDelivery::Foreground)),
-                    target.as_ref(),
-                ) != Decision::Allow
-                {
-                    input.call.delivery = crate::command::DeliveryMode::BackgroundStrict;
+        let facts = Evidence {
+            launched,
+            process: process.as_ref(),
+            internal_view: cmd.internal_view,
+            bundle: bundle.as_deref(),
+        };
+        let decision = self
+            .restrictions
+            .check_under(&self.driver.restrictions, name, cmd.arguments(), &facts)
+            .map_err(Refusal::Denied)?;
+        if self.restrictions.bounded() {
+            if let Some(tab) = cmd.browser_tab() {
+                let engine = services
+                    .browser
+                    .as_ref()
+                    .ok_or_else(|| ToolResult::error("browser unavailable"))?;
+                let (live, _) = tab
+                    .origins(self.id(), engine)
+                    .await
+                    .map_err(ToolResult::error)?;
+                if self.restrictions.authorize_browser_url(&live).is_err() {
+                    return Err(protected_refusal(
+                        "bounded_resource_outside_manifest",
+                        "browser origin outside the capability manifest",
+                    )
+                    .into());
                 }
             }
         }
-        let mut resolved_app = None;
+        let mut ask = decision == Decision::Ask;
+        // The original request must pass all rules (including the manifest's
+        // URL restriction). The resolved app can add a denial or a prompt,
+        // never replace a denial or a prompt on the original URLs.
         if let Body::Native(NativeCommand::Launch(launch, browser)) = &mut cmd.body {
-            *browser = crate::default_apps::browser_for_launch(
-                &self.os,
-                launch,
-                policies.exclusions().as_ref(),
-            )
-            .await
-            .map_err(ToolResult::from)?;
+            *browser =
+                crate::default_apps::browser_for_launch(&self.os, launch, self.exclusions.as_ref())
+                    .await
+                    .map_err(ToolResult::from)?;
             if let Some(app) = browser.clone() {
                 let mut resolved = cmd.arguments().json().into_owned();
-                resolved["bundle_id"] = Value::String(app.identifier.clone());
-                resolved["name"] = Value::String(app.name.clone());
-                decision = decision.max(policies.evaluate(
-                    name,
-                    Arguments::Wire(&resolved, cmd.target.delivery),
-                    target.as_ref(),
-                ));
-                if decision == Decision::Deny {
-                    return Err(denied());
-                }
-                resolved_app = Some(app);
+                resolved["bundle_id"] = Value::String(app.identifier);
+                resolved["name"] = Value::String(app.name);
+                ask |= self
+                    .restrictions
+                    .check_under(
+                        &self.driver.restrictions,
+                        name,
+                        Arguments::Wire(&resolved, cmd.target.delivery),
+                        &facts,
+                    )
+                    .map_err(Refusal::Denied)?
+                    == Decision::Ask;
             }
         }
-        if attach && services.ui.is_some() {
+        if attach && self.mode == PermissionMode::Standard && services.provider.is_some() {
             if let (Some(engine), Some(pid), Some(window)) =
                 (&services.browser, pid, cmd.target.window_id)
             {
-                if engine
+                ask |= engine
                     .needs_approval(
-                        &self.life.client,
                         pid,
                         window,
                         cmd.target.delivery == Some(RequestedDelivery::Foreground),
@@ -1089,179 +642,46 @@ impl<O: Os> Session<O> {
                         } else {
                             ToolResult::from(e)
                         }
-                    })?
-                {
-                    decision = Decision::Ask;
-                }
-            } else {
-                decision = Decision::Ask;
+                    })?;
             }
         }
-        if !scoped && (name == "kill_app" || decision == Decision::Ask && services.ui.is_some()) {
-            process = self.recipient(cmd).await?;
-        }
-        if name == "kill_app"
-            && !process.as_ref().is_some_and(|p| {
-                p.start_time.is_some()
-                    && self
-                        .life
-                        .state
-                        .lock()
-                        .unwrap()
-                        .launched_apps
-                        .get(&Pid(p.pid as u32))
-                        .is_some_and(|old| old.matches(p))
-            })
-        {
-            return Err(protected_refusal(
-                "foreign_process_termination_denied",
-                "only a process launched by this session can be terminated",
-            )
-            .into());
-        }
-        if decision == Decision::Allow {
-            return Ok((process, None, decision));
-        }
-
-        let refused = || {
-            protected_refusal(
-                if attach {
-                    "browser_consent_required"
-                } else {
-                    "authorization_required"
-                },
-                "the host did not approve this operation",
-            )
-        };
-        let ui = services.ui.as_ref().ok_or_else(refused)?;
-        if let (Some(tab), None) = (cmd.browser_tab(), &origins) {
-            origins = Some(
-                tab.origins(self.id(), services.browser.as_ref().ok_or_else(denied)?)
-                    .await
-                    .map_err(Refusal::Denied)?,
-            );
-        }
-        use sha2::{Digest, Sha256};
-        let arguments = cmd.arguments().json();
-        let key = Key::Call(
-            self.life.generation.clone(),
-            Sha256::digest(
-                serde_json::to_vec(&(name, &*arguments, &process, &resolved_app, &origins))
-                    .expect("serializable call"),
-            )
-            .into(),
-        );
-        let cached = self
-            .life
-            .client
-            .state
-            .lock()
-            .unwrap()
-            .grants
-            .get(&key)
-            .filter(|g| {
-                g.active()
-                    && g.floor
-                        .as_ref()
-                        .is_some_and(|f| f.as_ptr() == Arc::as_ptr(&policies.documents[1]))
-            })
-            .and_then(|g| g.until);
-        let until = if let Some(end) = cached {
-            Some(end)
-        } else {
-            let target = if let Some(app) = resolved_app.as_ref() {
-                app.identifier.clone()
-            } else if let Some((origin, destination)) = &origins {
-                destination
-                    .as_ref()
-                    .map_or_else(|| origin.clone(), |to| format!("{origin} → {to}"))
-            } else if let Some(pid) = process.as_ref().map(|p| p.pid) {
-                cmd.window().map_or_else(
-                    || format!("pid {pid}"),
-                    |window| format!("pid {pid}, window {window}"),
-                )
-            } else {
-                ["bundle_id", "name", "path", "launch_path"]
-                    .iter()
-                    .find_map(|k| arguments[*k].as_str())
-                    .unwrap_or("desktop")
-                    .to_owned()
-            };
-            let tool = if attach {
-                "browser_prepare.existing_profile"
-            } else {
-                name
-            };
-            let prompt = AskRequest {
-                tool: tool.to_owned(),
-                summary: format!("Allow {tool} on {target}?"),
-                target,
-                delivery: cmd.arguments().delivery(name).map(|d| {
-                    match d {
-                        Delivery::Foreground => "foreground",
-                        Delivery::Background => "background",
-                    }
-                    .into()
-                }),
-            };
-            use futures_util::FutureExt;
-            let reply = std::panic::AssertUnwindSafe(ui.show_prompt(prompt)).catch_unwind();
-            let reply = tokio::time::timeout(Duration::from_secs(120), reply)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(AskReply::Deny);
-            let end = match reply {
-                AskReply::AllowOnce => None,
-                AskReply::AllowFor { ttl_ms } if (1..=86_400_000).contains(&ttl_ms) => {
-                    Some(Instant::now() + Duration::from_millis(ttl_ms))
-                }
-                _ => return Err(refused().into()),
-            };
-            if self.recipient(cmd).await? != process {
-                return Err(denied());
+        if ask || attach && services.provider.is_some() {
+            let prompt = ConsentRequest::new(self, cmd, process.as_ref());
+            let approved = self
+                .life
+                .state
+                .lock()
+                .unwrap()
+                .grants
+                .approvals
+                .get(&prompt.key)
+                .is_some_and(|until| *until > Instant::now());
+            if ask && !approved {
+                return Err(Refusal::NeedsConsent(Box::new(prompt)));
             }
-            if let (Some(tab), Some(origins)) = (cmd.browser_tab(), &origins) {
-                if &tab
-                    .origins(self.id(), services.browser.as_ref().ok_or_else(denied)?)
-                    .await
-                    .map_err(Refusal::Denied)?
-                    != origins
-                {
-                    return Err(denied());
+            if attach && approved {
+                if let Body::Browser(browser) = &mut cmd.body {
+                    browser.approved()
                 }
             }
-            self.recheck(cmd, policies, process.as_ref(), decision)?;
-            self.confirm(policies, end.map(|until| (key, until)))?;
-            end
-        };
-        if let Body::Browser(browser) = &mut cmd.body {
-            browser.approved(until, origins.map(|o| o.0));
         }
-        Ok((process, until, decision))
+        Ok(process)
     }
 
     /// Admission and end linearize on the same lock. No lock is held while
     /// awaiting an OS call, the input lane, or the host's decision.
     pub async fn run<R: Request<O>>(&self, req: R) -> Result<R::Output, Refusal> {
-        self.run_with(req, self.policies()).await
-    }
-    pub(crate) async fn run_with<R: Request<O>>(
-        &self,
-        req: R,
-        policies: Policies,
-    ) -> Result<R::Output, Refusal> {
-        let _call = self.admit(&policies)?;
+        let _call = self.admit()?;
         let mut command = req.command();
-        let exclusions = policies.exclusions();
-        let policy = exclusions
+        let policy = self
+            .exclusions
             .as_ref()
             .filter(|_| !matches!(command.name.as_str(), "stop_recording" | "screen_lock"));
         if let Some(policy) = policy {
             policy.admit(&self.os, &command).map_err(ToolResult::from)?;
             policy.bind(&mut command);
         }
-        let (process, until, decision) = self.authorize(&mut command, &policies).await?;
+        let process = self.authorize(&mut command).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
         // A queued action can outlive the policy file or a native window.
@@ -1301,7 +721,7 @@ impl<O: Os> Session<O> {
                 }
             }
         }
-        if physical {
+        if physical && self.mode != PermissionMode::Unrestricted {
             if let Some(check) = &self.driver.services.prompt_probe {
                 check(&command.target).map_err(ToolResult::from)?
             }
@@ -1320,16 +740,6 @@ impl<O: Os> Session<O> {
                 &command.target,
             )?;
         }
-        if process.is_some() && self.recipient(&command).await? != process {
-            return Err(Refusal::Denied(
-                "approval target changed while queued".into(),
-            ));
-        }
-        if until.is_some_and(|t| t <= Instant::now()) {
-            return Err(Refusal::Denied("grant expired while queued".into()));
-        }
-        self.recheck(&command, &policies, process.as_ref(), decision)?;
-        self.confirm(&policies, None)?;
         let name = &command.name;
         if name != "end_session" && (name != "check_permissions" || command.prompts_os_permission) {
             crate::tool_activity::note_tool_activity()
@@ -1342,7 +752,6 @@ impl<O: Os> Session<O> {
         let event = command
             .cursor
             .for_session(self.id(), self.life.label.as_deref());
-        let command_read_only = command.read_only;
         let action = Box::pin(self.dispatch(command, click, process, lanes.window_lease()));
         let result = match &lanes.desktop {
             Some(call) => call.scope(action).await,
@@ -1358,15 +767,6 @@ impl<O: Os> Session<O> {
             policy
                 .filter_inventory(&self.os, &mut outcome)
                 .map_err(ToolResult::from)?;
-        }
-        // Shutdown drains work already dispatched. An ordinary policy change
-        // must still withhold a read that completed under the old rules.
-        if command_read_only {
-            match self.confirm(&policies, None) {
-                Err(Refusal::SessionEnded)
-                    if self.life.reason() == SessionEndReason::ProcessExit => {}
-                other => other?,
-            }
         }
         R::output(outcome, self)
     }
@@ -1481,6 +881,7 @@ impl<O: Os> Session<O> {
                                     .state
                                     .lock()
                                     .unwrap()
+                                    .grants
                                     .launched_apps
                                     .insert(Pid(pid), p);
                             }
@@ -1490,12 +891,10 @@ impl<O: Os> Session<O> {
                 }
                 Body::BrowserTabs(input) => input.run(self).await.map_err(ToolResult::from)?,
                 Body::ActiveContext => {
-                    let context = crate::active_context::context(
-                        self.os.clone(),
-                        self.policies().exclusions(),
-                    )
-                    .await
-                    .map_err(ToolResult::from)?;
+                    let context =
+                        crate::active_context::context(self.os.clone(), self.exclusions.clone())
+                            .await
+                            .map_err(ToolResult::from)?;
                     wire::ambient(context)
                 }
                 Body::ScreenLock(input) => {
@@ -1753,22 +1152,7 @@ impl<B: crate::os::Os> Request<B> for KillApp {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    #[derive(Default)]
-    pub(crate) struct ApproveFirst(pub Mutex<Vec<AskRequest>>);
-    #[async_trait::async_trait]
-    impl PermissionUI for ApproveFirst {
-        async fn show_prompt(&self, prompt: AskRequest) -> AskReply {
-            let mut prompts = self.0.lock().unwrap();
-            prompts.push(prompt);
-            if prompts.len() == 1 {
-                AskReply::AllowFor { ttl_ms: 60_000 }
-            } else {
-                AskReply::Deny
-            }
-        }
-    }
-
+mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::Ordering;
@@ -1777,14 +1161,14 @@ pub(crate) mod tests {
     async fn session_cleanup_drains_every_held_button_once_after_the_last_call() {
         use crate::engine::act::tests::{button, steps, with_tools};
         let desk = Fake::default();
-        let session = with_tools(&desk, &[Operation::Click]).session(crate::Policy::allow_all());
+        let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
         for name in ["left", "middle", "right"] {
             assert!(button(&session, 2, name, "down").await)
         }
         let (entered, ready) = tokio::sync::oneshot::channel();
         let pending = session.clone();
         let call = tokio::spawn(async move {
-            let _guard = pending.admit(&pending.policies()).unwrap();
+            let _guard = pending.admit().unwrap();
             entered.send(()).unwrap();
             std::future::pending::<()>().await;
         });
@@ -1892,10 +1276,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn direct_requests_use_their_typed_target_and_permission_fields() {
-        let ui = Arc::new(ApproveFirst::default());
-        let mut driver = Driver::new(Native::default(), Policy::allow_all());
-        driver.services.ui = Some(ui.clone());
-        let session = Arc::new(driver).session(Policy::parse(r#"{"rules":[{"tool":"check_permissions","decision":"ask","constraints":{"probe_direct_capture":{"allowed":[false]}}}]}"#).unwrap());
+        let session = Arc::new(Driver::new(Native::default(), Restrictions::parse(
+            "ask: [{tool: check_permissions, constraints: {probe_direct_capture: {allowed: [false]}}}]",
+        ).unwrap())).session(Default::default());
         let kill = KillApp(std::num::NonZeroU32::new(std::process::id()).unwrap());
         assert!(
             matches!(session.run(kill).await, Err(Refusal::Denied(reason))
@@ -1908,14 +1291,13 @@ pub(crate) mod tests {
         let cmd = Request::<Native>::command(permissions);
         assert!(cmd.prompts_os_permission);
         assert!(matches!(cmd.arguments(), Arguments::Permissions(p) if p == permissions));
-        session
-            .authorize(
-                &mut Request::<Native>::command(permissions),
-                &session.policies(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ui.0.lock().unwrap()[0].tool, "check_permissions");
+        let Err(Refusal::NeedsConsent(prompt)) = session.run(permissions).await else {
+            panic!("expected matching probe constraint");
+        };
+        assert_eq!(
+            prompt.resource,
+            json!({"prompt":true,"probe_direct_capture":false})
+        );
         assert!(matches!(
             session
                 .run(crate::os::PermissionRequest {
@@ -1928,12 +1310,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn direct_launch_matches_typed_arguments_without_a_wire_payload() {
-        let ui = Arc::new(ApproveFirst::default());
-        let mut driver = Driver::new(Native::default(), Policy::allow_all());
-        driver.services.ui = Some(ui.clone());
-        let policy = Policy::parse(r#"{"rules":[{"tool":"launch_app","decision":"ask","constraints":{"bundle_id":{"allowed":["example.editor"]},"additional_arguments":{"allowed":[[]]}}}]}"#).unwrap();
-        let session = Arc::new(driver).session(policy);
+    async fn direct_launch_matches_manifest_and_grant_without_a_wire_payload() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"
+version: 3
+ask: [launch_app]
+resources:
+  apps: [{bundle_id: example.editor, launch: true}]
+"#,
+        )
+        .unwrap();
+        let policy = Restrictions::from_manifest_file(file.path()).unwrap();
+        let session = Arc::new(Driver::new(Native::default(), policy)).session(Default::default());
         let launch = |minimized| crate::os::Launch {
             bundle_id: Some("example.editor".into()),
             launch_path: None,
@@ -1946,17 +1336,17 @@ pub(crate) mod tests {
             creates_new_instance: false,
             webkit_inspector_port: None,
         };
-        for _ in 0..2 {
-            let mut identical = Request::<Native>::command(launch(false));
-            assert!(matches!(identical.arguments(), Arguments::Launch(_)));
-            session
-                .authorize(&mut identical, &session.policies())
-                .await
-                .unwrap();
-        }
-        assert_eq!(ui.0.lock().unwrap().len(), 1);
-        assert!(session.run(launch(true)).await.is_err());
-        assert_eq!(ui.0.lock().unwrap().len(), 2);
+        let Err(Refusal::NeedsConsent(prompt)) = session.run(launch(false)).await else {
+            panic!("expected an editor approval");
+        };
+        session.grant(prompt.approve()).unwrap();
+        let mut identical = Request::<Native>::command(launch(false));
+        assert!(matches!(identical.arguments(), Arguments::Launch(_)));
+        session.authorize(&mut identical).await.unwrap();
+        assert!(matches!(
+            session.run(launch(true)).await,
+            Err(Refusal::NeedsConsent(_))
+        ));
         let mut different = launch(false);
         different.additional_arguments.push("--example".into());
         assert!(matches!(
@@ -1967,162 +1357,86 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn approval_matches_only_the_request_and_generation() {
-        let mut driver = Driver::new(Fake::default(), Policy::allow_all());
-        let ui = Arc::new(ApproveFirst::default());
-        driver.services.ui = Some(ui.clone());
-        let driver = Arc::new(driver);
-        let ask = Policy::new(vec![policy::Rule::new("launch_app", Decision::Ask)]);
-        let a = driver.session(ask.clone());
-        let b = driver.session(ask.clone());
+        let driver = Arc::new(Driver::new(
+            Fake::default(),
+            Restrictions {
+                default_decision: Decision::Ask,
+                ..Default::default()
+            },
+        ));
+        let a = driver.session(Default::default());
+        let b = driver.session(Default::default());
         let request = || command("launch_app", json!({"name":"editor"}));
-        a.run(request()).await.unwrap();
-        a.run(request()).await.unwrap();
-        assert_eq!(ui.0.lock().unwrap().len(), 1);
-        assert!(b.run(request()).await.is_err());
-        assert!(a
-            .run(command("launch_app", json!({"name":"other"})))
-            .await
-            .is_err());
-        a.set_policy(ask);
-        assert_eq!(a.life.client.grant_count(), 0);
-        assert!(a.run(request()).await.is_err());
-        assert_eq!(ui.0.lock().unwrap().len(), 4);
+        let Err(Refusal::NeedsConsent(prompt)) = a.run(request()).await else {
+            panic!("expected a consent request")
+        };
+        assert!(b.grant(prompt.approve()).is_err());
+        a.grant(prompt.approve()).unwrap();
+        assert!(a.run(request()).await.is_ok());
+        assert!(matches!(
+            a.run(command("launch_app", json!({"name":"other"}))).await,
+            Err(Refusal::NeedsConsent(_))
+        ));
         a.end();
         assert!(matches!(a.run(request()).await, Err(Refusal::SessionEnded)));
-    }
-    #[tokio::test]
-    async fn a_background_drag_can_retry_in_front_only_with_foreground_allow() {
-        let driver = Arc::new(Driver::new(Fake::default(), Policy::allow_all()));
-        for decision in ["ask", "deny", "allow"] {
-            let session = driver.session(
-                Policy::parse(
-                    &json!({"rules":[
-                        {"tool":"drag","decision":decision,"delivery":"foreground"},
-                        {"tool":"drag","decision":"allow"}
-                    ]})
-                    .to_string(),
-                )
-                .unwrap(),
-            );
-            let mut call = decoded(
-                &session.os,
-                Operation::Drag,
-                json!({"pid":4,"window_id":9,"path":[[0,0],[4,5]]}),
-            );
-            session
-                .authorize(&mut call, &session.policies())
-                .await
-                .unwrap();
-            let Body::Native(NativeCommand::Drag(input)) = call.body else {
-                unreachable!()
-            };
-            assert_eq!(input.call.delivery.allows_escalation(), decision == "allow");
-        }
-    }
-    #[tokio::test]
-    async fn a_reused_pid_cannot_accept_or_retain_an_answer_for_its_predecessor() {
-        struct Restart {
-            os: Fake,
-        }
-        #[async_trait::async_trait]
-        impl PermissionUI for Restart {
-            async fn show_prompt(&self, prompt: AskRequest) -> AskReply {
-                assert_eq!(prompt.target, "pid 4, window 9");
-                self.os.0.generation.fetch_add(1, Ordering::Release);
-                AskReply::AllowFor { ttl_ms: 60_000 }
-            }
-        }
-        let mut driver = Driver::new(Fake::default(), Policy::allow_all());
-        driver.services.ui = Some(Arc::new(Restart {
-            os: driver.os.clone(),
-        }));
-        let session = Arc::new(driver).session(Policy::new(vec![policy::Rule::new(
-            "get_window_state",
-            Decision::Ask,
-        )]));
-        let mut call = decoded(
-            &session.os,
-            Operation::Window,
-            json!({"pid":4,"window_id":9}),
-        );
-        let refusal = session
-            .authorize(&mut call, &session.policies())
-            .await
-            .unwrap_err();
-        assert!(matches!(refusal,Refusal::Denied(s) if s.contains("get_window_state")));
-        assert_eq!(session.life.client.grant_count(), 0);
+        assert!(matches!(
+            a.grant(prompt.approve()),
+            Err(Refusal::SessionEnded)
+        ));
     }
     #[tokio::test]
     async fn process_reuse_revokes_launch_authority() {
-        let mut driver = Driver::new(Fake::default(), crate::Policy::allow_all());
+        let mut driver = Driver::new(Fake::default(), Default::default());
         driver.services.running_pids = Some(Arc::new(|| Some(vec![])));
         let driver = Arc::new(driver);
-        let session = driver.session(crate::Policy::allow_all());
+        let session = driver.session(Default::default());
         session
             .run(command("launch_app", json!({"name":"editor"})))
             .await
             .unwrap();
         let kill = || command("kill_app", json!({"pid":42}));
-        assert!(session
-            .authorize(&mut kill(), &session.policies())
-            .await
-            .is_ok());
-        let other = driver.session(Policy::allow_all());
-        assert!(other
-            .authorize(&mut kill(), &other.policies())
+        assert!(session.authorize(&mut kill()).await.is_ok());
+        assert!(driver
+            .session(Default::default())
+            .authorize(&mut kill())
             .await
             .is_err());
         driver.os.0.generation.fetch_add(1, Ordering::Release);
-        assert!(session
-            .authorize(&mut kill(), &session.policies())
-            .await
-            .is_err());
+        assert!(session.authorize(&mut kill()).await.is_err());
     }
     /// The fake desktop panics on an inventory read, so this also covers that
     /// an installed resolver replaces it.
     #[tokio::test]
     async fn launch_ownership_follows_the_running_pids_resolver() {
         let running = Arc::new(Mutex::new(Some(vec![42])));
-        let mut driver = Driver::new(Fake::default(), crate::Policy::allow_all());
+        let mut driver = Driver::new(Fake::default(), Default::default());
         let resolved = running.clone();
         driver.services.running_pids = Some(Arc::new(move || resolved.lock().unwrap().clone()));
-        let session = Arc::new(driver).session(crate::Policy::allow_all());
+        let session = Arc::new(driver).session(Default::default());
         let launch = || command("launch_app", json!({"name":"editor"}));
         let kill = || command("kill_app", json!({"pid":42}));
 
         // An app that already ran, as when it is reused, is not the driver's.
         session.run(launch()).await.unwrap();
-        assert!(session
-            .authorize(&mut kill(), &session.policies())
-            .await
-            .is_err());
+        assert!(session.authorize(&mut kill()).await.is_err());
         // Nor is one when the resolver has no answer.
         *running.lock().unwrap() = None;
         session.run(launch()).await.unwrap();
-        assert!(session
-            .authorize(&mut kill(), &session.policies())
-            .await
-            .is_err());
+        assert!(session.authorize(&mut kill()).await.is_err());
         // A new process is, and stays so when it is launched again.
         *running.lock().unwrap() = Some(vec![7]);
         session.run(launch()).await.unwrap();
-        assert!(session
-            .authorize(&mut kill(), &session.policies())
-            .await
-            .is_ok());
+        assert!(session.authorize(&mut kill()).await.is_ok());
         *running.lock().unwrap() = Some(vec![7, 42]);
         session.run(launch()).await.unwrap();
-        assert!(session
-            .authorize(&mut kill(), &session.policies())
-            .await
-            .is_ok());
+        assert!(session.authorize(&mut kill()).await.is_ok());
     }
     #[test]
     fn input_stays_cancelled_after_the_last_worker_drains() {
-        let driver = Arc::new(Driver::new(Fake::default(), crate::Policy::allow_all()));
-        let session = driver.session(crate::Policy::allow_all());
+        let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
+        let session = driver.session(Default::default());
         let id = session.id();
-        let call = session.admit(&session.policies()).unwrap();
+        let call = session.admit().unwrap();
         let worker = session::retain_worker(id, id).unwrap();
         drop(call);
         assert!(!session::is_session_ending(id));
@@ -2135,9 +1449,9 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn end_waits_for_last_call_then_retires_only_its_snapshots() {
-        let driver = Arc::new(Driver::new(Fake::default(), crate::Policy::allow_all()));
-        let first = driver.session(crate::Policy::allow_all());
-        let second = driver.session(crate::Policy::allow_all());
+        let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
+        let first = driver.session(Default::default());
+        let second = driver.session(Default::default());
         let token =
             first
                 .snapshots
@@ -2164,10 +1478,10 @@ pub(crate) mod tests {
             .rows
             .window_for_snapshot(1, token)
             .is_none());
-        let guard = first.admit(&first.policies()).unwrap();
+        let guard = first.admit().unwrap();
         first.end();
         assert!(first.life.closed() && !first.life.finished());
-        assert!(first.admit(&first.policies()).is_err());
+        assert!(first.admit().is_err());
         assert_eq!(first.snapshots.rows.window_for_snapshot(1, token), Some(2));
         drop(guard);
         assert!(first.life.finished());
@@ -2270,7 +1584,7 @@ pub(crate) mod tests {
         const WINDOW: u64 = 8_675_433;
 
         fn driver_with_lock<O: Os>(os: O, state: crate::screen_lock::LockState) -> Arc<Driver<O>> {
-            let mut driver = Driver::new(os, crate::Policy::allow_all());
+            let mut driver = Driver::new(os, Default::default());
             driver.services.lock_probe =
                 Some(Arc::new(move |scope: &crate::screen_lock::LockScope| {
                     crate::screen_lock::admit(*scope, &state, None)
@@ -2290,8 +1604,7 @@ pub(crate) mod tests {
 
         let locked = crate::screen_lock::LockState::Locked("fixture locked".into());
         type Mac = crate::engine::observe::window::tests::Fake<'m'>;
-        let session =
-            driver_with_lock(Mac::default(), locked.clone()).session(crate::Policy::allow_all());
+        let session = driver_with_lock(Mac::default(), locked.clone()).session(Default::default());
         let text = session
             .run(decoded(
                 &session.os,
@@ -2363,8 +1676,7 @@ pub(crate) mod tests {
         }
 
         let unknown = crate::screen_lock::LockState::Unknown("probe stalled".into());
-        let unknown_session =
-            driver_with_lock(Mac::default(), unknown).session(crate::Policy::allow_all());
+        let unknown_session = driver_with_lock(Mac::default(), unknown).session(Default::default());
         for (op, args) in [
             (
                 Operation::TypeText,
@@ -2387,8 +1699,7 @@ pub(crate) mod tests {
         }
 
         type Linux = crate::engine::observe::window::tests::Fake<'l'>;
-        let linux =
-            driver_with_lock(Linux::default(), locked.clone()).session(crate::Policy::allow_all());
+        let linux = driver_with_lock(Linux::default(), locked.clone()).session(Default::default());
         let refused = linux
             .run(decoded(
                 &linux.os,
@@ -2399,8 +1710,7 @@ pub(crate) mod tests {
         assert_eq!(refusal_code(&refused), Some("screen_locked"));
 
         type Windows = crate::engine::observe::window::tests::Fake<'w'>;
-        let windows =
-            driver_with_lock(Windows::default(), locked).session(crate::Policy::allow_all());
+        let windows = driver_with_lock(Windows::default(), locked).session(Default::default());
         let refused = windows
             .run(decoded(
                 &windows.os,
@@ -2640,8 +1950,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn text_claims_the_whole_process_without_window_turns() {
         type Linux = crate::engine::observe::window::tests::Fake<'l'>;
-        let driver = Arc::new(Driver::new(Linux::default(), crate::Policy::allow_all()));
-        let session = driver.session(crate::Policy::allow_all());
+        let driver = Arc::new(Driver::new(Linux::default(), Default::default()));
+        let session = driver.session(Default::default());
         let typing = |window: u64| {
             let args = json!({"pid": 8_675_432, "window_id": window, "text": "hello"});
             decoded(&session.os, Operation::TypeText, args)
@@ -2660,8 +1970,8 @@ pub(crate) mod tests {
         // Lanes are process-wide, so this test has windows of its own.
         const WINDOW: u64 = 8_675_431;
         type Windows = crate::engine::observe::window::tests::Fake<'w'>;
-        let driver = Arc::new(Driver::new(Windows::default(), crate::Policy::allow_all()));
-        let session = driver.session(crate::Policy::allow_all());
+        let driver = Arc::new(Driver::new(Windows::default(), Default::default()));
+        let session = driver.session(Default::default());
         let snapshot = session.snapshots.rows.publish(
             7,
             WINDOW,

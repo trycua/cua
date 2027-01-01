@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = ["yaml"]
+yaml = []
+
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
 tokio = { workspace = true }

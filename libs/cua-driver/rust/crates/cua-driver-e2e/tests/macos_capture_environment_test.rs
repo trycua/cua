@@ -52,7 +52,12 @@ fn desktop_capture_does_not_require_sbin_on_path() {
             .arg(app)
             .args(["--args", "serve", "--socket"])
             .arg(&socket)
-            .arg("--no-overlay")
+            .args([
+                "--permission-mode",
+                "unrestricted",
+                "--dangerously-bypass-approvals",
+                "--no-overlay"
+            ])
             .status()
             .expect("launch the installed app")
             .success());

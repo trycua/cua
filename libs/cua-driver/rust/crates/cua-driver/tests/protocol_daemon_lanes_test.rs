@@ -124,24 +124,28 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
 }
 
 #[tokio::test]
-async fn a_native_client_cannot_widen_either_floor() {
+async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
     let directory = tempfile::tempdir().unwrap();
-    let policy = directory.path().join("policy.json");
-    let managed = directory.path().join("managed.json");
-    let allow = |tool| json!({"tool":tool,"decision":"allow"});
+    let policy = directory.path().join("policy.yaml");
+    let manifest = directory.path().join("capabilities.yaml");
     std::fs::write(
         &policy,
-        json!({"rules":[allow("get_config"),allow("list_windows")]}).to_string(),
+        "allow:\n  tools: [get_config, list_windows]\ndeny:\n  tools: [list_apps]\n",
     )
     .unwrap();
     std::fs::write(
-        &managed,
-        json!({"rules":[allow("get_config"),allow("list_apps")]}).to_string(),
+        &manifest,
+        "version: 3\nallow:\n  tools: [get_config, list_apps]\ndeny:\n  tools: [list_windows]\n",
     )
     .unwrap();
     let driver = CliDriver::with_daemon_env(&[
         ("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap()),
-        ("CUA_DRIVER_MANAGED_POLICY_FILE", managed.to_str().unwrap()),
+        ("CUA_DRIVER_PERMISSION_MODE", "standard"),
+        (
+            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
+            manifest.to_str().unwrap(),
+        ),
+        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
     ]);
     let path = driver.daemon_socket().expect("policy daemon");
     for surface in [
@@ -249,10 +253,10 @@ async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
 #[tokio::test]
 async fn browser_batches_respect_the_daemons_filtered_inventory() {
     let directory = tempfile::tempdir().unwrap();
-    let policy = directory.path().join("policy.json");
+    let policy = directory.path().join("policy.yaml");
     std::fs::write(
         &policy,
-        r#"{"rules":[{"tool":"get_browser_state","decision":"allow"},{"tool":"browser_cdp","decision":"allow"}]}"#,
+        "allow:\n  tools: [get_browser_state, browser_cdp]\n",
     )
     .unwrap();
     let driver =

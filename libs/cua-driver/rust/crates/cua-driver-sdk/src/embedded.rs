@@ -40,6 +40,13 @@ const STARTUP_RETRY: Duration = Duration::from_millis(50);
 /// Pause between two exit reads when the OS cannot report the exit.
 const UNREPORTED_EXIT_POLL: Duration = Duration::from_millis(50);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum EmbeddedPermissionMode {
+    Standard,
+    Bounded,
+    Unrestricted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct EmbeddedEnvironmentVariable {
     pub name: String,
@@ -53,8 +60,12 @@ pub struct EmbeddedDriverHostOptions {
     pub socket_path: Option<String>,
     pub startup_timeout_ms: Option<u64>,
     pub shutdown_timeout_ms: Option<u64>,
-    #[uniffi(default=None)]
-    pub policy_file: Option<String>,
+    pub permission_mode: Option<EmbeddedPermissionMode>,
+    #[uniffi(default = None)]
+    pub capability_manifest_path: Option<String>,
+    #[uniffi(default = false)]
+    pub approve_capability_manifest: bool,
+    pub dangerously_bypass_approvals: bool,
     pub environment: Vec<EmbeddedEnvironmentVariable>,
     pub inherit_stderr: bool,
     #[uniffi(default = false)]
@@ -131,7 +142,10 @@ struct ValidatedOptions {
     socket_path: Option<String>,
     startup_timeout: Duration,
     shutdown_timeout: Duration,
-    policy_file: Option<String>,
+    permission_mode: EmbeddedPermissionMode,
+    capability_manifest_path: Option<String>,
+    approve_capability_manifest: bool,
+    dangerously_bypass_approvals: bool,
     environment: Vec<EmbeddedEnvironmentVariable>,
     inherit_stderr: bool,
     no_overlay: bool,
@@ -409,7 +423,10 @@ impl EmbeddedCuaDriverHost {
             socket_path: None,
             startup_timeout_ms: None,
             shutdown_timeout_ms: None,
-            policy_file: None,
+            permission_mode: None,
+            capability_manifest_path: None,
+            approve_capability_manifest: false,
+            dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: true,
             no_overlay: false,
@@ -677,9 +694,6 @@ impl EmbeddedCuaDriverHost {
         for variable in safe_environment(&self.options.environment) {
             command.env(variable.name, variable.value);
         }
-        if let Some(path) = &self.options.policy_file {
-            command.env("CUA_DRIVER_POLICY_FILE", path);
-        }
         command.env(
             "CUA_DRIVER_EMBEDDED_HOST_PID",
             std::process::id().to_string(),
@@ -881,7 +895,23 @@ impl EmbeddedCuaDriverHost {
             socket_path.into(),
             "--host-bundle-id".into(),
             self.options.host_bundle_id.clone(),
+            "--permission-mode".into(),
+            match self.options.permission_mode {
+                EmbeddedPermissionMode::Standard => "standard",
+                EmbeddedPermissionMode::Bounded => "bounded",
+                EmbeddedPermissionMode::Unrestricted => "unrestricted",
+            }
+            .into(),
         ];
+        if let Some(path) = &self.options.capability_manifest_path {
+            args.extend(["--capability-manifest".into(), path.clone()]);
+        }
+        if self.options.approve_capability_manifest {
+            args.push("--approve-capability-manifest".into());
+        }
+        if self.options.dangerously_bypass_approvals {
+            args.push("--dangerously-bypass-approvals".into());
+        }
         if self.options.no_overlay {
             args.push("--no-overlay".into());
         }
@@ -973,12 +1003,44 @@ fn validate_options(
     if startup_timeout_ms == 0 || shutdown_timeout_ms == 0 {
         return configuration_error("startup and shutdown timeouts must be positive");
     }
-    if let Some(path) = &options.policy_file {
-        if std::env::var_os("CUA_DRIVER_POLICY_FILE").is_some() {
-            return configuration_error("cannot replace an inherited policy file");
+    let permission_mode = options
+        .permission_mode
+        .unwrap_or(EmbeddedPermissionMode::Standard);
+    let capability_manifest_path = options.capability_manifest_path;
+    let capability_manifest_approved = options.approve_capability_manifest;
+    let manifest_configured = capability_manifest_path
+        .as_deref()
+        .is_some_and(|path| !path.trim().is_empty());
+    if capability_manifest_path.is_some() && !manifest_configured {
+        return configuration_error("capability manifest path must not be empty");
+    }
+    if manifest_configured != capability_manifest_approved {
+        return configuration_error(
+            "capability manifest path and approval acknowledgement must be supplied together",
+        );
+    }
+    match permission_mode {
+        EmbeddedPermissionMode::Standard => {
+            if options.dangerously_bypass_approvals {
+                return configuration_error(
+                    "dangerously_bypass_approvals is valid only in unrestricted mode",
+                );
+            }
         }
-        if let Err(reason) = cua_driver_core::Policy::from_file(std::path::Path::new(path)) {
-            return configuration_error(reason);
+        EmbeddedPermissionMode::Bounded => {
+            if !manifest_configured {
+                return configuration_error("bounded mode requires a capability manifest");
+            }
+            if options.dangerously_bypass_approvals {
+                return configuration_error("bounded mode cannot bypass runtime approvals");
+            }
+        }
+        EmbeddedPermissionMode::Unrestricted => {
+            if !options.dangerously_bypass_approvals {
+                return configuration_error(
+                    "unrestricted mode requires dangerously_bypass_approvals=true",
+                );
+            }
         }
     }
     for variable in &options.environment {
@@ -1002,7 +1064,10 @@ fn validate_options(
         socket_path: options.socket_path,
         startup_timeout: Duration::from_millis(startup_timeout_ms),
         shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
-        policy_file: options.policy_file,
+        permission_mode,
+        capability_manifest_path,
+        approve_capability_manifest: capability_manifest_approved,
+        dangerously_bypass_approvals: options.dangerously_bypass_approvals,
         environment: options.environment,
         inherit_stderr: options.inherit_stderr,
         no_overlay: options.no_overlay,
@@ -1429,7 +1494,7 @@ pub(crate) fn prevent_console_window(
 mod tests {
     use super::*;
 
-    fn options() -> EmbeddedDriverHostOptions {
+    fn options(mode: EmbeddedPermissionMode) -> EmbeddedDriverHostOptions {
         EmbeddedDriverHostOptions {
             binary_path: std::env::current_dir()
                 .expect("test working directory")
@@ -1440,7 +1505,10 @@ mod tests {
             socket_path: None,
             startup_timeout_ms: None,
             shutdown_timeout_ms: None,
-            policy_file: None,
+            permission_mode: Some(mode),
+            capability_manifest_path: None,
+            approve_capability_manifest: false,
+            dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: false,
             no_overlay: false,
@@ -1449,23 +1517,43 @@ mod tests {
     }
 
     #[test]
-    fn missing_policy_file_is_rejected_before_spawn() {
-        let mut opts = options();
-        opts.policy_file = Some(String::new());
-        assert!(matches!(
-            validate_options(opts),
-            Err(EmbeddedDriverError::Configuration { .. })
-        ));
+    fn authorization_modes_require_explicit_acknowledgements() {
+        assert!(validate_options(options(EmbeddedPermissionMode::Standard)).is_ok());
+
+        let mut standard_manifest = options(EmbeddedPermissionMode::Standard);
+        standard_manifest.capability_manifest_path = Some("capabilities.yaml".into());
+        standard_manifest.approve_capability_manifest = true;
+        assert!(validate_options(standard_manifest).is_ok());
+
+        let bounded = options(EmbeddedPermissionMode::Bounded);
+        assert!(validate_options(bounded).is_err());
+        let mut bounded = options(EmbeddedPermissionMode::Bounded);
+        bounded.capability_manifest_path = Some("policy.json".into());
+        bounded.approve_capability_manifest = true;
+        assert!(validate_options(bounded).is_ok());
+
+        let unrestricted = options(EmbeddedPermissionMode::Unrestricted);
+        assert!(validate_options(unrestricted).is_err());
+        let mut unrestricted = options(EmbeddedPermissionMode::Unrestricted);
+        unrestricted.dangerously_bypass_approvals = true;
+        assert!(validate_options(unrestricted).is_ok());
+
+        let mut unrestricted_manifest = options(EmbeddedPermissionMode::Unrestricted);
+        unrestricted_manifest.dangerously_bypass_approvals = true;
+        unrestricted_manifest.capability_manifest_path = Some("capabilities.yaml".into());
+        unrestricted_manifest.approve_capability_manifest = true;
+        assert!(validate_options(unrestricted_manifest).is_ok());
     }
 
     #[test]
     fn no_overlay_is_opt_in_on_the_owned_daemon() {
-        let default_host = EmbeddedCuaDriverHost::with_options(options()).unwrap();
+        let default_host =
+            EmbeddedCuaDriverHost::with_options(options(EmbeddedPermissionMode::Standard)).unwrap();
         assert!(!default_host
             .serve_args("/tmp/cua-default.sock")
             .contains(&"--no-overlay".into()));
 
-        let mut configured = options();
+        let mut configured = options(EmbeddedPermissionMode::Standard);
         configured.no_overlay = true;
         let configured_host = EmbeddedCuaDriverHost::with_options(configured).unwrap();
         assert!(configured_host
@@ -1499,7 +1587,7 @@ mod tests {
                 "isolated-state",
             ),
         ] {
-            let mut host_options = options();
+            let mut host_options = options(EmbeddedPermissionMode::Standard);
             host_options.environment = overrides;
             let validated = validate_options(host_options).expect("state root is supported");
             let values = merge_safe_environment(inherited.clone(), &validated.environment);

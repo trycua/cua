@@ -146,7 +146,10 @@ fn no_overlay_flag_never_starts_wayland_overlay_thread() {
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
         "this negative control needs a native Wayland session"
     );
-    let Some(mut driver) = RawDriver::spawn_with_env(&[]) else {
+    let Some(mut driver) = RawDriver::spawn_with_env(&[
+        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
+        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
+    ]) else {
         panic!("source-built driver is required");
     };
     let pid = driver.daemon_pid().expect("daemon-backed driver pid");
@@ -168,7 +171,10 @@ fn no_overlay_flag_never_starts_wayland_overlay_thread() {
 #[test]
 #[ignore]
 fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
-    let Some(mut driver) = RawDriver::spawn_with_overlay_and_env(&[]) else {
+    let Some(mut driver) = RawDriver::spawn_with_overlay_and_env(&[
+        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
+        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
+    ]) else {
         panic!("source-built driver is required");
     };
     let pid = driver.daemon_pid().expect("daemon-backed driver pid");

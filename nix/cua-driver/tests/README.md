@@ -5,7 +5,7 @@ Nix expressions are grouped by what they prove:
 | Path | Role |
 | --- | --- |
 | `rust-unit.nix` | Source-built Rust workspace checks without a desktop session |
-| `policy-json.nix` | NixOS VM stdio checks for JSON allow, deny, and argument constraints |
+| `policy-yaml.nix` | NixOS VM stdio checks for YAML allow, deny, and argument constraints |
 
 This directory intentionally contains no desktop behavior catalog. Nix builds
 the driver, unit checks, session dependencies, and optional compositor package.

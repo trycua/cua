@@ -167,7 +167,7 @@ class PolicyCacheTests(unittest.TestCase):
                 candidate['agents'][0]['profile'].update(mode=mode, acknowledge_unrestricted=True)
                 candidate['phases'][1]['expect']['message'] = message
                 validate_plan(candidate)
-        click_denial = "Permission denied: tool 'click' denied by policy"
+        click_denial = "Permission denied: capability manifest denies tool 'click'"
         assert_rejects(self, validate_plan, policy_cache_plan(), [
             ('one persistent runtime', lambda p: p['agents'].append(copy.deepcopy(p['agents'][0]))),
             ('reviewed Calc or Inkscape target', lambda p: p['agents'][0].update(app='fixture')),
@@ -203,7 +203,7 @@ class PolicyCacheTests(unittest.TestCase):
                        {**content, 'delivery': {'mode': 'background'}},
                        {**content, 'refusal': {**content['refusal'], 'message': "Permission denied: user policy: tool 'press_key' is explicitly denied"}},
                        {**content, 'refusal': {**content['refusal'], 'code': 'bounded_resource_outside_manifest'}},
-                       {**content, 'refusal': {**content['refusal'], 'message': "Permission denied: tool 'click' denied by policy"}}):
+                       {**content, 'refusal': {**content['refusal'], 'message': "Permission denied: capability manifest denies tool 'click'"}}):
             with self.subTest(content=change), self.assertRaises(AssertionError):
                 check_manifest_refusal({'isError': True, 'structuredContent': change}, expected, 'press_key')
 

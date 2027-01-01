@@ -454,7 +454,7 @@ if [[ "${LANE}" == live ]]; then
   exit 0
 fi
 
-echo "[DAEMON] Launching the installed app with the existing-profile grant"
+echo "[DAEMON] Launching the installed app in unrestricted disposable-worker mode"
 mark_phase "daemon-start"
 # `open` drops the daemon's stdout and stderr unless told where to put them.
 # They hold the reason a daemon exits or stops answering, so keep both.
@@ -462,7 +462,8 @@ mark_phase "daemon-start"
 open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
   serve \
   --socket "${DAEMON_SOCKET}" \
-  --grant existing-profile
+  --permission-mode unrestricted \
+  --dangerously-bypass-approvals
 DAEMON_STARTED=1
 
 PERMISSIONS_READY=0
@@ -516,19 +517,19 @@ watch_daemon() {
   local daemon_status
   while sleep 3; do
     daemon_status="$("${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" 2>&1 || true)"
-    if [[ "${daemon_status}" != *"active grants: existing-profile (all, startup, no expiry)"* ]]; then
+    if [[ "${daemon_status}" != *"permission mode: unrestricted"* ]]; then
       printf '%s daemon status probe failed; confirming before restart\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '%s\n' "${daemon_status}"
       for _ in {1..3}; do
         sleep 1
         daemon_status="$("${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" 2>&1 || true)"
-        [[ "${daemon_status}" == *"active grants: existing-profile (all, startup, no expiry)"* ]] && break
+        [[ "${daemon_status}" == *"permission mode: unrestricted"* ]] && break
       done
-      if [[ "${daemon_status}" == *"active grants: existing-profile (all, startup, no expiry)"* ]]; then
+      if [[ "${daemon_status}" == *"permission mode: unrestricted"* ]]; then
         continue
       fi
-      printf '%s daemon remained unavailable or missing its browser grant; restarting\n' \
+      printf '%s daemon remained unavailable or not unrestricted; restarting\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       printf '%s\n' "${daemon_status}"
       capture_wedged_daemon
@@ -536,11 +537,12 @@ watch_daemon() {
       open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
         serve \
         --socket "${DAEMON_SOCKET}" \
-        --grant existing-profile
+        --permission-mode unrestricted \
+        --dangerously-bypass-approvals
       for _ in {1..60}; do
         sleep 1
         daemon_status="$("${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" 2>&1 || true)"
-        [[ "${daemon_status}" == *"active grants: existing-profile (all, startup, no expiry)"* ]] && break
+        [[ "${daemon_status}" == *"permission mode: unrestricted"* ]] && break
       done
     fi
   done
@@ -559,7 +561,7 @@ echo "[E2E] Running hosted macOS ${LANE} lane"
 MATRIX_STATUS=0
 if [[ "${LANE}" == browser ]]; then
   # Mirror the Lume gate: the standalone matrix runs against the same
-  # installed daemon with the browser grant, with a fresh evidence directory and a
+  # unrestricted installed daemon, with a fresh evidence directory and a
   # repo-owned isolated profile per browser row.
   CUA_TEST_DRIVER_BIN="${CARGO_TARGET_DIR}/release/cua-driver" \
     CUA_E2E_BROWSER_PRODUCTS="${STANDALONE_BROWSER_PRODUCTS}" \

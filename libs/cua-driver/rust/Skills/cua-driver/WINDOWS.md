@@ -547,8 +547,8 @@ and Medium via bare `mcp` from a non-elevated client). Read the `source`
 object (`attribution`, `direct_runtime`, `embedded`, `pid`, `parent_pid`,
 `session_id`, `executable`, `note`) to see which process answered. To run an
 elevated MCP session, either connect MCP to the elevated daemon with
-`--socket \\.\pipe\cua-driver` (which applies the daemon’s policy to the
-legacy tool list) or launch the MCP client or host elevated
+`--socket \\.\pipe\cua-driver` (which uses the daemon's permission mode and
+serves the full legacy tool list) or launch the MCP client or host elevated
 so its direct runtime inherits High integrity.
 
 ## Using cua-driver from the shell

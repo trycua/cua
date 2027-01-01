@@ -4,11 +4,11 @@
 /* eslint-disable */
 // @ts-nocheck
 import nativeModule from "./cua_driver_sdk-ffi.js";
-import { type UniffiRustFutureContinuationCallback, type UniffiForeignFutureDroppedCallback, type UniffiForeignFutureDroppedCallbackStruct, type UniffiForeignFutureResultRustBuffer, type UniffiForeignFutureCompleterustBuffer, type UniffiVTableCallbackInterfaceCuaDriverSdkDriverServiceTransport, type UniffiForeignFutureResultVoid, type UniffiForeignFutureCompletevoid, type UniffiVTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel, type UniffiVTableCallbackInterfaceCuaDriverSdkDriverActivityObserver, type UniffiVTableCallbackInterfaceCuaDriverSdkPermissionUi,
+import { type UniffiRustFutureContinuationCallback, type UniffiForeignFutureDroppedCallback, type UniffiForeignFutureDroppedCallbackStruct, type UniffiVTableCallbackInterfaceCuaDriverSdkDriverActivityObserver, type UniffiForeignFutureResultRustBuffer, type UniffiForeignFutureCompleterustBuffer, type UniffiVTableCallbackInterfaceCuaDriverSdkDriverAuthorizationHost, type UniffiVTableCallbackInterfaceCuaDriverSdkDriverServiceTransport, type UniffiForeignFutureResultVoid, type UniffiForeignFutureCompletevoid, type UniffiVTableCallbackInterfaceCuaDriverSdkForeignDriverEnvelopeChannel,
 } from "./cua_driver_sdk-ffi.js";
 import { type ActionResult, type ActiveContext, type BrowserTabSelection, type BrowserWindowTabs, type ClickInput, type ClipboardReadInput, type ClipboardWriteInput, type DefaultApps, type DragInput, type EndSessionInput, type EndSessionOutput, type GetAgentCursorStateInput, type GetDesktopStateInput, type GetSessionInput, type GetWindowStateInput, type HoverInput, type InvokeMenuInput, type ListAppsInput, type ListAppsOutput, type ListSessionsInput, type ListSessionsOutput, type ListWindowsInput, type ListWindowsOutput, type ParseVisualRegionsInput, type PressKeyInput, type ScreenLockStatus, type ScrollInput, type SessionOutput, type SetAgentCursorInput, type SetWindowFrameInput, type StartSessionInput, type StartSessionOutput, type TypeTextInput, type WindowStateOutput, ScreenLockState,
 } from "./cua_driver_contract.js";
-import { type FfiConverter, type UniffiByteArray, type UniffiGcObject, type UniffiHandle, type UniffiObjectFactory, type UniffiReferenceHolder, type UniffiRustCallStatus, AbstractFfiConverterByteArray, FfiConverterArray, FfiConverterArrayBuffer, FfiConverterBool, FfiConverterCallback, FfiConverterInt32, FfiConverterObject, FfiConverterObjectWithCallbacks, FfiConverterOptional, FfiConverterUInt16, FfiConverterUInt32, FfiConverterUInt64, FfiConverterUInt8, RustBuffer, UniffiAbstractObject, UniffiEnum, UniffiError, UniffiInternalError, UniffiResult, UniffiRustCaller, destructorGuardSymbol, pointerLiteralSymbol, uniffiCreateFfiConverterString, uniffiCreateRecord, uniffiRustCallAsync, uniffiTraitInterfaceCall, uniffiTraitInterfaceCallAsync, uniffiTraitInterfaceCallAsyncWithError, uniffiTraitInterfaceCallWithError, uniffiTypeNameSymbol, variantOrdinalSymbol,
+import { type FfiConverter, type UniffiByteArray, type UniffiGcObject, type UniffiHandle, type UniffiObjectFactory, type UniffiReferenceHolder, type UniffiRustCallStatus, AbstractFfiConverterByteArray, FfiConverterArray, FfiConverterArrayBuffer, FfiConverterBool, FfiConverterInt32, FfiConverterObject, FfiConverterObjectWithCallbacks, FfiConverterOptional, FfiConverterUInt16, FfiConverterUInt32, FfiConverterUInt64, FfiConverterUInt8, RustBuffer, UniffiAbstractObject, UniffiEnum, UniffiError, UniffiInternalError, UniffiResult, UniffiRustCaller, destructorGuardSymbol, pointerLiteralSymbol, uniffiCreateFfiConverterString, uniffiCreateRecord, uniffiRustCallAsync, uniffiTraitInterfaceCall, uniffiTraitInterfaceCallAsyncWithError, uniffiTraitInterfaceCallWithError, uniffiTypeNameSymbol, variantOrdinalSymbol,
 } from "@ubjs/core";
 import uniffiCuaDriverContractModule from "./cua_driver_contract.js";
 const { FfiConverterTypeActionResult, FfiConverterTypeActiveContext, FfiConverterTypeBrowserTabSelection, FfiConverterTypeBrowserWindowTabs, FfiConverterTypeClickInput, FfiConverterTypeClipboardReadInput, FfiConverterTypeClipboardWriteInput, FfiConverterTypeDefaultApps, FfiConverterTypeDragInput, FfiConverterTypeEndSessionInput, FfiConverterTypeEndSessionOutput, FfiConverterTypeGetAgentCursorStateInput, FfiConverterTypeGetDesktopStateInput, FfiConverterTypeGetSessionInput, FfiConverterTypeGetWindowStateInput, FfiConverterTypeHoverInput, FfiConverterTypeInvokeMenuInput, FfiConverterTypeListAppsInput, FfiConverterTypeListAppsOutput, FfiConverterTypeListSessionsInput, FfiConverterTypeListSessionsOutput, FfiConverterTypeListWindowsInput, FfiConverterTypeListWindowsOutput, FfiConverterTypeParseVisualRegionsInput, FfiConverterTypePressKeyInput, FfiConverterTypeScreenLockState, FfiConverterTypeScreenLockStatus, FfiConverterTypeScrollInput, FfiConverterTypeSessionOutput, FfiConverterTypeSetAgentCursorInput, FfiConverterTypeSetWindowFrameInput, FfiConverterTypeStartSessionInput, FfiConverterTypeStartSessionOutput, FfiConverterTypeTypeTextInput, FfiConverterTypeWindowStateOutput } = uniffiCuaDriverContractModule.converters;
@@ -170,57 +170,6 @@ const stringConverter = (() => {
 })();
 const FfiConverterString = uniffiCreateFfiConverterString(stringConverter);
 
-export type AskRequest = {
-    tool: string,
-    summary: string,
-    target: string,
-    delivery?: string
-}
-
-/**
- * Generated factory for {@link AskRequest} record objects.
- */
-export const AskRequest = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<AskRequest, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<AskRequest>,
-    });
-})();
-
-const FfiConverterTypeAskRequest = (() => {
-    type TypeName = AskRequest;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                tool: FfiConverterString.read(from),
-                summary: FfiConverterString.read(from),
-                target: FfiConverterString.read(from),
-                delivery: FfiConverterOptionalString.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterString.write(value.tool, into);
-            FfiConverterString.write(value.summary, into);
-            FfiConverterString.write(value.target, into);
-            FfiConverterOptionalString.write(value.delivery, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.tool) +
-             FfiConverterString.allocationSize(value.summary) +
-             FfiConverterString.allocationSize(value.target) +
-             FfiConverterOptionalString.allocationSize(value.delivery);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
 export type CaptureFilter = {
     excludeBundleIds: Array<string>,
     excludePids: Array<number>,
@@ -276,43 +225,148 @@ const FfiConverterTypeCaptureFilter = (() => {
     return new FFIConverter();
 })();
 
-export type DaemonStatus = {
-    permissionsPending: boolean,
-    grantCount: bigint
+/**
+ * Permission mode chosen by trusted host code for a runtime or session.
+ */
+export enum SessionPermissionMode {
+    Standard,
+    Bounded,
+    Unrestricted
+}
+
+const FfiConverterTypeSessionPermissionMode = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = SessionPermissionMode;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return SessionPermissionMode.Standard;
+                case 2: return SessionPermissionMode.Bounded;
+                case 3: return SessionPermissionMode.Unrestricted;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case SessionPermissionMode.Standard: return ordinalConverter.write(1, into);
+                case SessionPermissionMode.Bounded: return ordinalConverter.write(2, into);
+                case SessionPermissionMode.Unrestricted: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * Immutable authorization ceiling supplied before a runtime accepts actions.
+ */
+export type RuntimeAuthorizationOptions = {
+    allowedModes: Array<SessionPermissionMode>,
+    /**
+     * Mode inherited by calls made through the released `CuaDriver` object
+     * rather than a trusted session-bound action surface.
+     */
+    compatibilityMode: SessionPermissionMode,
+    /**
+     * Optional in standard and unrestricted; required when compatibility mode is bounded.
+     */
+    compatibilityCapabilityManifestPath?: string,
+    unrestrictedAcknowledged: boolean,
+    maxSessionTtlSeconds: bigint,
+    maxIdleTtlSeconds: bigint
 }
 
 /**
- * Generated factory for {@link DaemonStatus} record objects.
+ * Generated factory for {@link RuntimeAuthorizationOptions} record objects.
  */
-export const DaemonStatus = (() => {
+export const RuntimeAuthorizationOptions = (() => {
     const defaults = () => ({
+        compatibilityCapabilityManifestPath: undefined,
     });
     const create = (() => {
-        return uniffiCreateRecord<DaemonStatus, ReturnType<typeof defaults>>(defaults);
+        return uniffiCreateRecord<RuntimeAuthorizationOptions, ReturnType<typeof defaults>>(defaults);
     })();
     return Object.freeze({
         create,
         new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<DaemonStatus>,
+        defaults: () => Object.freeze(defaults()) as Partial<RuntimeAuthorizationOptions>,
     });
 })();
 
-const FfiConverterTypeDaemonStatus = (() => {
-    type TypeName = DaemonStatus;
+const FfiConverterTypeRuntimeAuthorizationOptions = (() => {
+    type TypeName = RuntimeAuthorizationOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
             return {
-                permissionsPending: FfiConverterBool.read(from),
-                grantCount: FfiConverterUInt64.read(from)
+                allowedModes: FfiConverterSequenceTypeSessionPermissionMode.read(from),
+                compatibilityMode: FfiConverterTypeSessionPermissionMode.read(from),
+                compatibilityCapabilityManifestPath: FfiConverterOptionalString.read(from),
+                unrestrictedAcknowledged: FfiConverterBool.read(from),
+                maxSessionTtlSeconds: FfiConverterUInt64.read(from),
+                maxIdleTtlSeconds: FfiConverterUInt64.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
-            FfiConverterBool.write(value.permissionsPending, into);
-            FfiConverterUInt64.write(value.grantCount, into);
+            FfiConverterSequenceTypeSessionPermissionMode.write(value.allowedModes, into);
+            FfiConverterTypeSessionPermissionMode.write(value.compatibilityMode, into);
+            FfiConverterOptionalString.write(value.compatibilityCapabilityManifestPath, into);
+            FfiConverterBool.write(value.unrestrictedAcknowledged, into);
+            FfiConverterUInt64.write(value.maxSessionTtlSeconds, into);
+            FfiConverterUInt64.write(value.maxIdleTtlSeconds, into);
         }
         allocationSize(value: TypeName): number {
-            return FfiConverterBool.allocationSize(value.permissionsPending) +
-             FfiConverterUInt64.allocationSize(value.grantCount);
+            return FfiConverterSequenceTypeSessionPermissionMode.allocationSize(value.allowedModes) +
+             FfiConverterTypeSessionPermissionMode.allocationSize(value.compatibilityMode) +
+             FfiConverterOptionalString.allocationSize(value.compatibilityCapabilityManifestPath) +
+             FfiConverterBool.allocationSize(value.unrestrictedAcknowledged) +
+             FfiConverterUInt64.allocationSize(value.maxSessionTtlSeconds) +
+             FfiConverterUInt64.allocationSize(value.maxIdleTtlSeconds);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * Additive configured-runtime constructor options. Existing callers continue
+ * to use [`DriverOptions`] and inherit the compatibility session.
+ */
+export type ConfiguredDriverOptions = {
+    authorization: RuntimeAuthorizationOptions
+}
+
+/**
+ * Generated factory for {@link ConfiguredDriverOptions} record objects.
+ */
+export const ConfiguredDriverOptions = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ConfiguredDriverOptions, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ConfiguredDriverOptions>,
+    });
+})();
+
+const FfiConverterTypeConfiguredDriverOptions = (() => {
+    type TypeName = ConfiguredDriverOptions;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                authorization: FfiConverterTypeRuntimeAuthorizationOptions.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterTypeRuntimeAuthorizationOptions.write(value.authorization, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterTypeRuntimeAuthorizationOptions.allocationSize(value.authorization);
 
         }
     };
@@ -425,6 +479,182 @@ const FfiConverterTypeDriverActivityEvent = (() => {
              FfiConverterString.allocationSize(value.riskClass) +
              FfiConverterOptionalString.allocationSize(value.publicSession) +
              FfiConverterOptionalString.allocationSize(value.refusalCode);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export enum DriverAuthorizationAction {
+    Allow,
+    Deny,
+    Cancel
+}
+
+const FfiConverterTypeDriverAuthorizationAction = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = DriverAuthorizationAction;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return DriverAuthorizationAction.Allow;
+                case 2: return DriverAuthorizationAction.Deny;
+                case 3: return DriverAuthorizationAction.Cancel;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case DriverAuthorizationAction.Allow: return ordinalConverter.write(1, into);
+                case DriverAuthorizationAction.Deny: return ordinalConverter.write(2, into);
+                case DriverAuthorizationAction.Cancel: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+export type DriverAuthorizationDecision = {
+    action: DriverAuthorizationAction,
+    requestDigest: string
+}
+
+/**
+ * Generated factory for {@link DriverAuthorizationDecision} record objects.
+ */
+export const DriverAuthorizationDecision = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<DriverAuthorizationDecision, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<DriverAuthorizationDecision>,
+    });
+})();
+
+const FfiConverterTypeDriverAuthorizationDecision = (() => {
+    type TypeName = DriverAuthorizationDecision;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                action: FfiConverterTypeDriverAuthorizationAction.read(from),
+                requestDigest: FfiConverterString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterTypeDriverAuthorizationAction.write(value.action, into);
+            FfiConverterString.write(value.requestDigest, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterTypeDriverAuthorizationAction.allocationSize(value.action) +
+             FfiConverterString.allocationSize(value.requestDigest);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * Content-bounded request delivered only to trusted host code.
+ *
+ * `resource_json` contains an attested resource identity. Hosts must avoid
+ * logging it or forwarding it to a model.
+ */
+export type DriverAuthorizationRequest = {
+    schema: string,
+    nonce: string,
+    generation: bigint,
+    daemonInstance: string,
+    permissionMode: string,
+    managedPolicySha256?: string,
+    userPolicySha256?: string,
+    adapterId: string,
+    riskClass: string,
+    publicSession: string,
+    transportSession: string,
+    resourceJson: string,
+    humanSummary: string,
+    expiresUnixMs: bigint,
+    requestDigest: string
+}
+
+/**
+ * Generated factory for {@link DriverAuthorizationRequest} record objects.
+ */
+export const DriverAuthorizationRequest = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<DriverAuthorizationRequest, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<DriverAuthorizationRequest>,
+    });
+})();
+
+const FfiConverterTypeDriverAuthorizationRequest = (() => {
+    type TypeName = DriverAuthorizationRequest;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                schema: FfiConverterString.read(from),
+                nonce: FfiConverterString.read(from),
+                generation: FfiConverterUInt64.read(from),
+                daemonInstance: FfiConverterString.read(from),
+                permissionMode: FfiConverterString.read(from),
+                managedPolicySha256: FfiConverterOptionalString.read(from),
+                userPolicySha256: FfiConverterOptionalString.read(from),
+                adapterId: FfiConverterString.read(from),
+                riskClass: FfiConverterString.read(from),
+                publicSession: FfiConverterString.read(from),
+                transportSession: FfiConverterString.read(from),
+                resourceJson: FfiConverterString.read(from),
+                humanSummary: FfiConverterString.read(from),
+                expiresUnixMs: FfiConverterUInt64.read(from),
+                requestDigest: FfiConverterString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.schema, into);
+            FfiConverterString.write(value.nonce, into);
+            FfiConverterUInt64.write(value.generation, into);
+            FfiConverterString.write(value.daemonInstance, into);
+            FfiConverterString.write(value.permissionMode, into);
+            FfiConverterOptionalString.write(value.managedPolicySha256, into);
+            FfiConverterOptionalString.write(value.userPolicySha256, into);
+            FfiConverterString.write(value.adapterId, into);
+            FfiConverterString.write(value.riskClass, into);
+            FfiConverterString.write(value.publicSession, into);
+            FfiConverterString.write(value.transportSession, into);
+            FfiConverterString.write(value.resourceJson, into);
+            FfiConverterString.write(value.humanSummary, into);
+            FfiConverterUInt64.write(value.expiresUnixMs, into);
+            FfiConverterString.write(value.requestDigest, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.schema) +
+             FfiConverterString.allocationSize(value.nonce) +
+             FfiConverterUInt64.allocationSize(value.generation) +
+             FfiConverterString.allocationSize(value.daemonInstance) +
+             FfiConverterString.allocationSize(value.permissionMode) +
+             FfiConverterOptionalString.allocationSize(value.managedPolicySha256) +
+             FfiConverterOptionalString.allocationSize(value.userPolicySha256) +
+             FfiConverterString.allocationSize(value.adapterId) +
+             FfiConverterString.allocationSize(value.riskClass) +
+             FfiConverterString.allocationSize(value.publicSession) +
+             FfiConverterString.allocationSize(value.transportSession) +
+             FfiConverterString.allocationSize(value.resourceJson) +
+             FfiConverterString.allocationSize(value.humanSummary) +
+             FfiConverterUInt64.allocationSize(value.expiresUnixMs) +
+             FfiConverterString.allocationSize(value.requestDigest);
 
         }
     };
@@ -944,13 +1174,48 @@ const FfiConverterTypeEmbeddedDriverExit = (() => {
     return new FFIConverter();
 })();
 
+export enum EmbeddedPermissionMode {
+    Standard,
+    Bounded,
+    Unrestricted
+}
+
+const FfiConverterTypeEmbeddedPermissionMode = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = EmbeddedPermissionMode;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return EmbeddedPermissionMode.Standard;
+                case 2: return EmbeddedPermissionMode.Bounded;
+                case 3: return EmbeddedPermissionMode.Unrestricted;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case EmbeddedPermissionMode.Standard: return ordinalConverter.write(1, into);
+                case EmbeddedPermissionMode.Bounded: return ordinalConverter.write(2, into);
+                case EmbeddedPermissionMode.Unrestricted: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
 export type EmbeddedDriverHostOptions = {
     binaryPath: string,
     hostBundleId: string,
     socketPath?: string,
     startupTimeoutMs?: bigint,
     shutdownTimeoutMs?: bigint,
-    policyFile?: string,
+    permissionMode?: EmbeddedPermissionMode,
+    capabilityManifestPath?: string,
+    approveCapabilityManifest: boolean,
+    dangerouslyBypassApprovals: boolean,
     environment: Array<EmbeddedEnvironmentVariable>,
     inheritStderr: boolean,
     noOverlay: boolean,
@@ -962,7 +1227,8 @@ export type EmbeddedDriverHostOptions = {
  */
 export const EmbeddedDriverHostOptions = (() => {
     const defaults = () => ({
-        policyFile: undefined,
+        capabilityManifestPath: undefined,
+        approveCapabilityManifest: false,
         noOverlay: false,
         captureStderr: false
     });
@@ -986,7 +1252,10 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
                 socketPath: FfiConverterOptionalString.read(from),
                 startupTimeoutMs: FfiConverterOptionalUInt64.read(from),
                 shutdownTimeoutMs: FfiConverterOptionalUInt64.read(from),
-                policyFile: FfiConverterOptionalString.read(from),
+                permissionMode: FfiConverterOptionalTypeEmbeddedPermissionMode.read(from),
+                capabilityManifestPath: FfiConverterOptionalString.read(from),
+                approveCapabilityManifest: FfiConverterBool.read(from),
+                dangerouslyBypassApprovals: FfiConverterBool.read(from),
                 environment: FfiConverterSequenceTypeEmbeddedEnvironmentVariable.read(from),
                 inheritStderr: FfiConverterBool.read(from),
                 noOverlay: FfiConverterBool.read(from),
@@ -999,7 +1268,10 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
             FfiConverterOptionalString.write(value.socketPath, into);
             FfiConverterOptionalUInt64.write(value.startupTimeoutMs, into);
             FfiConverterOptionalUInt64.write(value.shutdownTimeoutMs, into);
-            FfiConverterOptionalString.write(value.policyFile, into);
+            FfiConverterOptionalTypeEmbeddedPermissionMode.write(value.permissionMode, into);
+            FfiConverterOptionalString.write(value.capabilityManifestPath, into);
+            FfiConverterBool.write(value.approveCapabilityManifest, into);
+            FfiConverterBool.write(value.dangerouslyBypassApprovals, into);
             FfiConverterSequenceTypeEmbeddedEnvironmentVariable.write(value.environment, into);
             FfiConverterBool.write(value.inheritStderr, into);
             FfiConverterBool.write(value.noOverlay, into);
@@ -1011,11 +1283,64 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
              FfiConverterOptionalString.allocationSize(value.socketPath) +
              FfiConverterOptionalUInt64.allocationSize(value.startupTimeoutMs) +
              FfiConverterOptionalUInt64.allocationSize(value.shutdownTimeoutMs) +
-             FfiConverterOptionalString.allocationSize(value.policyFile) +
+             FfiConverterOptionalTypeEmbeddedPermissionMode.allocationSize(value.permissionMode) +
+             FfiConverterOptionalString.allocationSize(value.capabilityManifestPath) +
+             FfiConverterBool.allocationSize(value.approveCapabilityManifest) +
+             FfiConverterBool.allocationSize(value.dangerouslyBypassApprovals) +
              FfiConverterSequenceTypeEmbeddedEnvironmentVariable.allocationSize(value.environment) +
              FfiConverterBool.allocationSize(value.inheritStderr) +
              FfiConverterBool.allocationSize(value.noOverlay) +
              FfiConverterBool.allocationSize(value.captureStderr);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ExcludedAppsPolicy = {
+    passwordManagers: boolean,
+    excludeBundleIds: Array<string>,
+    excludePids: Array<number>
+}
+
+/**
+ * Generated factory for {@link ExcludedAppsPolicy} record objects.
+ */
+export const ExcludedAppsPolicy = (() => {
+    const defaults = () => ({
+        passwordManagers: false,
+        excludeBundleIds: [],
+        excludePids: []
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ExcludedAppsPolicy, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ExcludedAppsPolicy>,
+    });
+})();
+
+const FfiConverterTypeExcludedAppsPolicy = (() => {
+    type TypeName = ExcludedAppsPolicy;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                passwordManagers: FfiConverterBool.read(from),
+                excludeBundleIds: FfiConverterSequenceString.read(from),
+                excludePids: FfiConverterSequenceUInt32.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterBool.write(value.passwordManagers, into);
+            FfiConverterSequenceString.write(value.excludeBundleIds, into);
+            FfiConverterSequenceUInt32.write(value.excludePids, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterBool.allocationSize(value.passwordManagers) +
+             FfiConverterSequenceString.allocationSize(value.excludeBundleIds) +
+             FfiConverterSequenceUInt32.allocationSize(value.excludePids);
 
         }
     };
@@ -1337,11 +1662,14 @@ const FfiConverterTypeForeignDriverResponseEnvelope = (() => {
 })();
 
 /**
- * A trusted host binds one flat JSON policy to an independent transport.
+ * Trusted host request for one immutable, connection-bound action surface.
  */
 export type TrustedSessionOptions = {
     publicSession: string,
-    policy?: string
+    mode: SessionPermissionMode,
+    ttlSeconds: bigint,
+    idleTtlSeconds: bigint,
+    capabilityManifestPath?: string
 }
 
 /**
@@ -1349,7 +1677,7 @@ export type TrustedSessionOptions = {
  */
 export const TrustedSessionOptions = (() => {
     const defaults = () => ({
-        policy: undefined
+        capabilityManifestPath: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<TrustedSessionOptions, ReturnType<typeof defaults>>(defaults);
@@ -1367,16 +1695,25 @@ const FfiConverterTypeTrustedSessionOptions = (() => {
         read(from: RustBuffer): TypeName {
             return {
                 publicSession: FfiConverterString.read(from),
-                policy: FfiConverterOptionalString.read(from)
+                mode: FfiConverterTypeSessionPermissionMode.read(from),
+                ttlSeconds: FfiConverterUInt64.read(from),
+                idleTtlSeconds: FfiConverterUInt64.read(from),
+                capabilityManifestPath: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.publicSession, into);
-            FfiConverterOptionalString.write(value.policy, into);
+            FfiConverterTypeSessionPermissionMode.write(value.mode, into);
+            FfiConverterUInt64.write(value.ttlSeconds, into);
+            FfiConverterUInt64.write(value.idleTtlSeconds, into);
+            FfiConverterOptionalString.write(value.capabilityManifestPath, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.publicSession) +
-             FfiConverterOptionalString.allocationSize(value.policy);
+             FfiConverterTypeSessionPermissionMode.allocationSize(value.mode) +
+             FfiConverterUInt64.allocationSize(value.ttlSeconds) +
+             FfiConverterUInt64.allocationSize(value.idleTtlSeconds) +
+             FfiConverterOptionalString.allocationSize(value.capabilityManifestPath);
 
         }
     };
@@ -2073,7 +2410,7 @@ export type PrivateWorkerOptions = {
     hostBundleId: string,
     startupTimeoutMs?: bigint,
     shutdownTimeoutMs?: bigint,
-    policy?: string,
+    configuredDriver: ConfiguredDriverOptions,
     environment: Array<EmbeddedEnvironmentVariable>,
     inheritStderr: boolean
 }
@@ -2083,7 +2420,6 @@ export type PrivateWorkerOptions = {
  */
 export const PrivateWorkerOptions = (() => {
     const defaults = () => ({
-        policy: undefined,
     });
     const create = (() => {
         return uniffiCreateRecord<PrivateWorkerOptions, ReturnType<typeof defaults>>(defaults);
@@ -2104,7 +2440,7 @@ const FfiConverterTypePrivateWorkerOptions = (() => {
                 hostBundleId: FfiConverterString.read(from),
                 startupTimeoutMs: FfiConverterOptionalUInt64.read(from),
                 shutdownTimeoutMs: FfiConverterOptionalUInt64.read(from),
-                policy: FfiConverterOptionalString.read(from),
+                configuredDriver: FfiConverterTypeConfiguredDriverOptions.read(from),
                 environment: FfiConverterSequenceTypeEmbeddedEnvironmentVariable.read(from),
                 inheritStderr: FfiConverterBool.read(from)
             };
@@ -2114,7 +2450,7 @@ const FfiConverterTypePrivateWorkerOptions = (() => {
             FfiConverterString.write(value.hostBundleId, into);
             FfiConverterOptionalUInt64.write(value.startupTimeoutMs, into);
             FfiConverterOptionalUInt64.write(value.shutdownTimeoutMs, into);
-            FfiConverterOptionalString.write(value.policy, into);
+            FfiConverterTypeConfiguredDriverOptions.write(value.configuredDriver, into);
             FfiConverterSequenceTypeEmbeddedEnvironmentVariable.write(value.environment, into);
             FfiConverterBool.write(value.inheritStderr, into);
         }
@@ -2123,7 +2459,7 @@ const FfiConverterTypePrivateWorkerOptions = (() => {
              FfiConverterString.allocationSize(value.hostBundleId) +
              FfiConverterOptionalUInt64.allocationSize(value.startupTimeoutMs) +
              FfiConverterOptionalUInt64.allocationSize(value.shutdownTimeoutMs) +
-             FfiConverterOptionalString.allocationSize(value.policy) +
+             FfiConverterTypeConfiguredDriverOptions.allocationSize(value.configuredDriver) +
              FfiConverterSequenceTypeEmbeddedEnvironmentVariable.allocationSize(value.environment) +
              FfiConverterBool.allocationSize(value.inheritStderr);
 
@@ -2236,156 +2572,96 @@ const FfiConverterTypeActionCompletion = (() => {
 })();
 
 
-// Enum: AskReply
-export enum AskReply_Tags {
-    AllowOnce = "AllowOnce",
-    AllowFor = "AllowFor",
-    Deny = "Deny"
+// Error type: DriverAuthorizationHostError
+export enum DriverAuthorizationHostError_Tags {
+    Failed = "Failed"
 }
-export const AskReply = (() => {
+export const DriverAuthorizationHostError = (() => {
 
-    type AllowOnce__interface = {
-        tag: AskReply_Tags.AllowOnce
-    };
-    class AllowOnce_ extends UniffiEnum implements AllowOnce__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "AskReply";
-        readonly tag = AskReply_Tags.AllowOnce;
-        constructor() {
-            super("AskReply", "AllowOnce");
-        }
-
-        static new(): AllowOnce_ {
-            return new AllowOnce_();
-        }
-
-        static instanceOf(obj: any): obj is AllowOnce_ {
-            return obj.tag === AskReply_Tags.AllowOnce;
-        }
-
-    }
-
-    type AllowFor__interface = {
-        tag: AskReply_Tags.AllowFor;
+    type Failed__interface = {
+        tag: DriverAuthorizationHostError_Tags.Failed;
         inner:
-Readonly<{ttlMs: bigint}>
+Readonly<{reason: string}>
     };
-    class AllowFor_ extends UniffiEnum implements AllowFor__interface {
+    class Failed_ extends UniffiError implements Failed__interface {
         /**
          * @private
          * This field is private and should not be used, use `tag` instead.
          */
-        readonly [uniffiTypeNameSymbol] = "AskReply";
-        readonly tag = AskReply_Tags.AllowFor;
+        readonly [uniffiTypeNameSymbol] = "DriverAuthorizationHostError";
+        readonly tag = DriverAuthorizationHostError_Tags.Failed;
         readonly inner:
-Readonly<{ttlMs: bigint}>;
+Readonly<{reason: string}>;
         constructor(
-inner: {ttlMs: bigint }) {
-            super("AskReply", "AllowFor");
+inner: {reason: string }) {
+            super("DriverAuthorizationHostError", "Failed");
 
             this.inner = Object.freeze(inner);
         }
         static new(
-inner: {ttlMs: bigint }): AllowFor_ {
-            return new AllowFor_(inner);
+inner: {reason: string }): Failed_ {
+            return new Failed_(inner);
         }
 
-        static instanceOf(obj: any): obj is AllowFor_ {
-            return obj.tag === AskReply_Tags.AllowFor;
+        static instanceOf(obj: any): obj is Failed_ {
+            return obj.tag === DriverAuthorizationHostError_Tags.Failed;
+        }
+        static hasInner(obj: any): obj is Failed_ {
+            return Failed_.instanceOf(obj);
         }
 
-    }
-
-    type Deny__interface = {
-        tag: AskReply_Tags.Deny
-    };
-    class Deny_ extends UniffiEnum implements Deny__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "AskReply";
-        readonly tag = AskReply_Tags.Deny;
-        constructor() {
-            super("AskReply", "Deny");
-        }
-
-        static new(): Deny_ {
-            return new Deny_();
-        }
-
-        static instanceOf(obj: any): obj is Deny_ {
-            return obj.tag === AskReply_Tags.Deny;
+        static getInner(obj: Failed_):
+Readonly<{reason: string}> {
+            return obj.inner;
         }
 
     }
 
-    function instanceOf(obj: any): obj is AskReply {
-        return obj[uniffiTypeNameSymbol] === "AskReply";
+    function instanceOf(obj: any): obj is DriverAuthorizationHostError {
+        return obj[uniffiTypeNameSymbol] === "DriverAuthorizationHostError";
     }
 
     return Object.freeze({
         instanceOf,
-  AllowOnce: AllowOnce_,
-  AllowFor: AllowFor_,
-  Deny: Deny_
+  Failed: Failed_
     });
 
 })();
-export type AskReply = InstanceType<
-    typeof AskReply['AllowOnce' | 'AllowFor' | 'Deny']
+export type DriverAuthorizationHostError = InstanceType<
+    typeof DriverAuthorizationHostError['Failed']
 >;
 
-// FfiConverter for enum AskReply
-const FfiConverterTypeAskReply = (() => {
+// FfiConverter for enum DriverAuthorizationHostError
+const FfiConverterTypeDriverAuthorizationHostError = (() => {
     const ordinalConverter = FfiConverterInt32;
-    type TypeName = AskReply;
+    type TypeName = DriverAuthorizationHostError;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
             switch (ordinalConverter.read(from)) {
-                case 1: return new AskReply.AllowOnce();
-                case 2: return new AskReply.AllowFor({ttlMs: FfiConverterUInt64.read(from) });
-                case 3: return new AskReply.Deny();
+                case 1: return new DriverAuthorizationHostError.Failed({reason: FfiConverterString.read(from) });
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
         write(value: TypeName, into: RustBuffer): void {
             switch (value.tag) {
-                case AskReply_Tags.AllowOnce: {
+                case DriverAuthorizationHostError_Tags.Failed: {
                     ordinalConverter.write(1, into);
-                    return;
-                }
-                case AskReply_Tags.AllowFor: {
-                    ordinalConverter.write(2, into);
                     const inner = value.inner;
-                    FfiConverterUInt64.write(inner.ttlMs, into);
-                    return;
-                }
-                case AskReply_Tags.Deny: {
-                    ordinalConverter.write(3, into);
+                    FfiConverterString.write(inner.reason, into);
                     return;
                 }
                 default:
-                    // Throwing from here means that AskReply_Tags hasn't matched an ordinal.
+                    // Throwing from here means that DriverAuthorizationHostError_Tags hasn't matched an ordinal.
                     throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
         allocationSize(value: TypeName): number {
             switch (value.tag) {
-                case AskReply_Tags.AllowOnce: {
-                    return ordinalConverter.allocationSize(1);
-                }
-                case AskReply_Tags.AllowFor: {
+                case DriverAuthorizationHostError_Tags.Failed: {
                     const inner = value.inner;
-                    let size = ordinalConverter.allocationSize(2);
-                    size += FfiConverterUInt64.allocationSize(inner.ttlMs);
+                    let size = ordinalConverter.allocationSize(1);
+                    size += FfiConverterString.allocationSize(inner.reason);
                     return size;
-                }
-                case AskReply_Tags.Deny: {
-                    return ordinalConverter.allocationSize(3);
                 }
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
@@ -3645,10 +3921,6 @@ export interface CuaDriverLike {
     clipboardRead(input: ClipboardReadInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
     clipboardWrite(input: ClipboardWriteInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
 /**
- * Inspect the running permission gate without initiating an OS prompt.
- */
-    daemonStatus(asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<DaemonStatus>;
-/**
  * Read permitted default and preferred apps without listing every
  * installed app, process or window. Requires list_apps access.
  */
@@ -3692,14 +3964,10 @@ export interface CuaDriverLike {
  */
     selectBrowserTab(pid: number, windowId: bigint, tabRef: string, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<BrowserTabSelection>;
     setAgentCursor(input: SetAgentCursorInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
-/**
- * Replace this client's flat JSON policy and clear all its grants atomically.
- */
-    setPolicy(policy: string, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<void>;
     setWindowFrame(input: SetWindowFrameInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
 /**
  * Stop accepting new embedded operations. Repeated calls are harmless;
- * daemon clients release their connection without stopping the daemon.
+ * daemon compatibility clients do not own the daemon and therefore no-op.
  */
     shutdown(asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<void>;
 /**
@@ -3780,6 +4048,147 @@ private constructor(pointer: UniffiHandle) {
     }
 
 /**
+ * Create a same-process runtime with an explicit immutable authorization
+ * ceiling. This is a trusted host constructor and is not exposed as an
+ * agent tool. Existing `create()` callers remain unchanged.
+ */
+    static createConfigured(options: ConfiguredDriverOptions): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Create a configured same-process runtime with a content-free activity
+ * observer supplied by trusted embedding-host code.
+ */
+    static createConfiguredWithActivityObserver(options: ConfiguredDriverOptions, observer: DriverActivityObserver): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverActivityObserver.lower(observer, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Language-package entry point for a configured activity-observer runtime.
+ */
+    static createConfiguredWithActivityObserverAndClientKind(options: ConfiguredDriverOptions, observer: DriverActivityObserver, clientKind: SdkClientKind): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverActivityObserver.lower(observer, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeSdkClientKind.lower(clientKind, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Create a configured same-process runtime with an optional residual
+ * authorization callback supplied by trusted embedding-host code.
+ *
+ * The callback object is immutable runtime configuration. Applications
+ * must not expose it to an agent or implement it using ordinary MCP
+ * elicitation, model-visible stdio, or an auto-accepting callback.
+ */
+    static createConfiguredWithAuthorizationHost(options: ConfiguredDriverOptions, host: DriverAuthorizationHost): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverAuthorizationHost.lower(host, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Language-package entry point for a configured protected-host runtime.
+ */
+    static createConfiguredWithAuthorizationHostAndClientKind(options: ConfiguredDriverOptions, host: DriverAuthorizationHost, clientKind: SdkClientKind): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverAuthorizationHost.lower(host, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeSdkClientKind.lower(clientKind, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Language-package entry point for an explicitly configured runtime.
+ */
+    static createConfiguredWithClientKind(options: ConfiguredDriverOptions, clientKind: SdkClientKind): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_client_kind(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeSdkClientKind.lower(clientKind, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Create a configured same-process runtime with both residual
+ * authorization and content-free activity callbacks.
+ */
+    static createConfiguredWithHostIntegrations(options: ConfiguredDriverOptions, host: DriverAuthorizationHost, observer: DriverActivityObserver): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverAuthorizationHost.lower(host, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverActivityObserver.lower(observer, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Language-package entry point for both trusted host callbacks.
+ */
+    static createConfiguredWithHostIntegrationsAndClientKind(options: ConfiguredDriverOptions, host: DriverAuthorizationHost, observer: DriverActivityObserver, clientKind: SdkClientKind): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind(
+        FfiConverterTypeConfiguredDriverOptions.lower(options, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverAuthorizationHost.lower(host, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeDriverActivityObserver.lower(observer, nativeModule().rustbuffer_alloc),
+        FfiConverterTypeSdkClientKind.lower(clientKind, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
  * Create a process-isolated runtime owned by this SDK object.
  *
  * This constructor directly spawns the supplied Cua Driver binary and
@@ -3833,16 +4242,29 @@ private constructor(pointer: UniffiHandle) {
     }
 
 /**
- * Create an embedded runtime with optional, host-owned prompts and activity notices.
+ * Add an application exclusion ceiling to every session of an embedded runtime.
  */
-    static createWithPermissionUi(ui: PermissionUi | undefined, observer: DriverActivityObserver | undefined, clientKind: SdkClientKind | undefined): CuaDriverLike /*throws*/ {
+    static createWithExcludedApps(policy: ExcludedAppsPolicy): CuaDriverLike /*throws*/ {
     return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
             /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
             /*caller:*/ (callStatus) => {
-                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_permission_ui(
-        FfiConverterOptionalTypePermissionUi.lower(ui, nativeModule().rustbuffer_alloc),
-        FfiConverterOptionalTypeDriverActivityObserver.lower(observer, nativeModule().rustbuffer_alloc),
-        FfiConverterOptionalTypeSdkClientKind.lower(clientKind, nativeModule().rustbuffer_alloc),
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_excluded_apps(
+        FfiConverterTypeExcludedAppsPolicy.lower(policy, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    ));
+    }
+
+/**
+ * Load the same restrictions document accepted by CUA_DRIVER_POLICY_FILE.
+ */
+    static createWithPolicyFile(path: string): CuaDriverLike /*throws*/ {
+    return FfiConverterTypeCuaDriver.lift(uniffiCaller.rustCallWithError(
+            /*liftError:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError),
+            /*caller:*/ (callStatus) => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_constructor_cuadriver_create_with_policy_file(
+        FfiConverterString.lower(path, nativeModule().rustbuffer_alloc),
                 callStatus);
             },
             /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
@@ -4042,41 +4464,6 @@ private constructor(pointer: UniffiHandle) {
             // export. The bytes the runtime hands back must be deserialized
             // here using the per-callable return-type converter.
             /*liftFunc:*/ FfiConverterTypeToolResult.lift.bind(FfiConverterTypeToolResult),
-            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
-            /*asyncOpts:*/ asyncOpts_,
-            /*errorHandler:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError)
-        );
-    } catch (__error: any) {
-        if (uniffiIsDebug && __error instanceof Error) {
-            __error.stack = __stack;
-        }
-        throw __error;
-    }
-    }
-
-/**
- * Inspect the running permission gate without initiating an OS prompt.
- */
-    async daemonStatus(asyncOpts_?: { signal: AbortSignal }): Promise<DaemonStatus> /*throws*/ {
-    const __stack = uniffiIsDebug ? new Error().stack : undefined;
-    try {
-        return await uniffiRustCallAsync(
-            /*rustCaller:*/ uniffiCaller,
-            /*rustFutureFunc:*/ () => {
-                return nativeModule().uniffi_cua_driver_sdk_fn_method_cuadriver_daemon_status(
-                    uniffiTypeCuaDriverObjectFactory.clonePointer(this)
-                );
-            },
-            /*pollFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            /*cancelFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_cancel_rust_buffer,
-            /*completeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            /*freeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            // Async returns always go through the JS-side converter: the
-            // FFI symbol returns the future handle (u64), and the user-level
-            // RustBuffer comes back via the shared `rust_future_complete_*`
-            // export. The bytes the runtime hands back must be deserialized
-            // here using the per-callable return-type converter.
-            /*liftFunc:*/ FfiConverterTypeDaemonStatus.lift.bind(FfiConverterTypeDaemonStatus),
             /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
             /*asyncOpts:*/ asyncOpts_,
             /*errorHandler:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError)
@@ -4888,36 +5275,6 @@ private constructor(pointer: UniffiHandle) {
     }
     }
 
-/**
- * Replace this client's flat JSON policy and clear all its grants atomically.
- */
-    async setPolicy(policy: string, asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
-    const __stack = uniffiIsDebug ? new Error().stack : undefined;
-    try {
-        return await uniffiRustCallAsync(
-            /*rustCaller:*/ uniffiCaller,
-            /*rustFutureFunc:*/ () => {
-                return nativeModule().uniffi_cua_driver_sdk_fn_method_cuadriver_set_policy(
-                    uniffiTypeCuaDriverObjectFactory.clonePointer(this),FfiConverterString.lower(policy, nativeModule().rustbuffer_alloc)
-                );
-            },
-            /*pollFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_poll_void,
-            /*cancelFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_cancel_void,
-            /*completeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_complete_void,
-            /*freeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_free_void,
-            /*liftFunc:*/ (_v) => {},
-            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
-            /*asyncOpts:*/ asyncOpts_,
-            /*errorHandler:*/ FfiConverterTypeDriverError.lift.bind(FfiConverterTypeDriverError)
-        );
-    } catch (__error: any) {
-        if (uniffiIsDebug && __error instanceof Error) {
-            __error.stack = __stack;
-        }
-        throw __error;
-    }
-    }
-
     async setWindowFrame(input: SetWindowFrameInput, asyncOpts_?: { signal: AbortSignal }): Promise<ToolResult> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
     try {
@@ -4952,7 +5309,7 @@ private constructor(pointer: UniffiHandle) {
 
 /**
  * Stop accepting new embedded operations. Repeated calls are harmless;
- * daemon clients release their connection without stopping the daemon.
+ * daemon compatibility clients do not own the daemon and therefore no-op.
  */
     async shutdown(asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
@@ -6335,6 +6692,388 @@ const uniffiTypeCuaDriverSessionObjectFactory: UniffiObjectFactory<CuaDriverSess
 const FfiConverterTypeCuaDriverSession = new FfiConverterObject(uniffiTypeCuaDriverSessionObjectFactory);
 
 /**
+ * Optional observer implemented by trusted embedding-host code.
+ *
+ * Observations are informational and cannot grant authority or change a tool
+ * result. Implementations should return quickly and hand off expensive work.
+ */
+export interface DriverActivityObserver {
+
+    onActivity(event: DriverActivityEvent): void;
+}
+
+
+/**
+ * Optional observer implemented by trusted embedding-host code.
+ *
+ * Observations are informational and cannot grant authority or change a tool
+ * result. Implementations should return quickly and hand off expensive work.
+ */
+export class DriverActivityObserverImpl extends UniffiAbstractObject implements DriverActivityObserver {
+
+    readonly [uniffiTypeNameSymbol] = "DriverActivityObserverImpl";
+    readonly [destructorGuardSymbol]: UniffiGcObject;
+    readonly [pointerLiteralSymbol]: UniffiHandle;
+    // No primary constructor declared for this class.
+private constructor(pointer: UniffiHandle) {
+    super();
+    this[pointerLiteralSymbol] = pointer;
+    this[destructorGuardSymbol] = uniffiTypeDriverActivityObserverImplObjectFactory.bless(pointer);
+}
+
+
+
+
+    onActivity(event: DriverActivityEvent): void {uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => { nativeModule().uniffi_cua_driver_sdk_fn_method_driveractivityobserver_on_activity(
+                uniffiTypeDriverActivityObserverImplObjectFactory.clonePointer(this),
+        FfiConverterTypeDriverActivityEvent.lower(event, nativeModule().rustbuffer_alloc),
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    );
+    }
+
+
+    uniffiDestroy(): void {
+        const ptr = (this as any)[destructorGuardSymbol];
+        if (ptr !== undefined) {
+            const pointer = uniffiTypeDriverActivityObserverImplObjectFactory.pointer(this);
+            uniffiTypeDriverActivityObserverImplObjectFactory.freePointer(pointer);
+            uniffiTypeDriverActivityObserverImplObjectFactory.unbless(ptr);
+            delete (this as any)[destructorGuardSymbol];
+        }
+    }
+
+    static instanceOf(obj_: any): obj_ is DriverActivityObserverImpl {
+        return uniffiTypeDriverActivityObserverImplObjectFactory.isConcreteType(obj_);
+    }
+
+
+}
+
+const uniffiTypeDriverActivityObserverImplObjectFactory: UniffiObjectFactory<DriverActivityObserver> = (() => {
+
+    /// <reference lib="es2021" />
+    const registry = typeof FinalizationRegistry !== 'undefined' ? new FinalizationRegistry<UniffiHandle>((heldValue: UniffiHandle) => {
+        uniffiTypeDriverActivityObserverImplObjectFactory.freePointer(heldValue);
+    }) : null;
+
+    return {
+    create(pointer: UniffiHandle): DriverActivityObserver {
+        const instance = Object.create(DriverActivityObserverImpl.prototype);
+        instance[pointerLiteralSymbol] = pointer;
+        instance[destructorGuardSymbol] = this.bless(pointer);
+        instance[uniffiTypeNameSymbol] = "DriverActivityObserverImpl";
+        return instance;
+    },
+
+
+    bless(p: UniffiHandle): UniffiGcObject {
+        const ptr = {
+            p, // make sure this object doesn't get optimized away.
+            markDestroyed: () => undefined,
+        };
+        if (registry) {
+            registry.register(ptr, p, ptr);
+        }
+        return ptr;
+    },
+
+    unbless(ptr_: UniffiGcObject) {
+        if (registry) {
+            registry.unregister(ptr_);
+        }
+    },
+
+    pointer(obj_: DriverActivityObserver): UniffiHandle {
+        if ((obj_ as any)[destructorGuardSymbol] === undefined) {
+            throw new UniffiInternalError.UnexpectedNullPointer();
+        }
+        return (obj_ as any)[pointerLiteralSymbol];
+    },
+
+    clonePointer(obj_: DriverActivityObserver): UniffiHandle {
+        const pointer = this.pointer(obj_);
+        return uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_clone_driveractivityobserver(pointer, callStatus),
+            /*liftString:*/ FfiConverterString.lift
+        );
+    },
+
+    freePointer(pointer: UniffiHandle): void {
+        uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_free_driveractivityobserver(pointer, callStatus),
+            /*liftString:*/ FfiConverterString.lift
+        );
+    },
+
+    isConcreteType(obj_: any): obj_ is DriverActivityObserver {
+        return obj_[destructorGuardSymbol] && obj_[uniffiTypeNameSymbol] === "DriverActivityObserverImpl";
+    },
+}})();
+const FfiConverterTypeDriverActivityObserver = new FfiConverterObjectWithCallbacks(uniffiTypeDriverActivityObserverImplObjectFactory);
+
+// Add a vtable for the callbacks that go in DriverActivityObserver.
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+const uniffiCallbackInterfaceDriverActivityObserver: { vtable: any; register: () => void; } = {
+    // Create the VTable using a series of closures.
+    // ts automatically converts these into C callback functions.
+    vtable: {
+        on_activity: (
+            uniffiHandle: bigint,
+            event: Uint8Array,) => {
+            const uniffiMakeCall =
+            ()
+            : void => {
+                const jsCallback = FfiConverterTypeDriverActivityObserver.lift(uniffiHandle);
+                return jsCallback.onActivity(
+                    FfiConverterTypeDriverActivityEvent.lift(event)
+                )
+            };
+            const uniffiResult = UniffiResult.ready<void>();
+            const uniffiHandleSuccess = (obj: any) => {};
+            const uniffiHandleError = (code: number, errBuf: UniffiByteArray) => {
+                UniffiResult.writeError(uniffiResult, code, errBuf);
+            };
+            uniffiTraitInterfaceCall(
+                /*makeCall:*/ uniffiMakeCall,
+                /*handleSuccess:*/ uniffiHandleSuccess,
+                /*handleError:*/ uniffiHandleError,
+                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
+                /*alloc:*/ nativeModule().rustbuffer_alloc,
+            )
+            return uniffiResult;
+        },
+        uniffi_free: (uniffiHandle: UniffiHandle): void => {
+            // this will throw a stale handle error if the handle isn't found.
+            FfiConverterTypeDriverActivityObserver.drop(uniffiHandle);
+        },
+        uniffi_clone: (uniffiHandle: UniffiHandle): UniffiHandle => {
+            return FfiConverterTypeDriverActivityObserver.clone(uniffiHandle);
+        }
+    },
+    register: () => {nativeModule().uniffi_cua_driver_sdk_fn_init_callback_vtable_driveractivityobserver(
+            uniffiCallbackInterfaceDriverActivityObserver.vtable
+        );
+    },
+};
+
+/**
+ * Optional callback implemented by a trusted embedding application.
+ *
+ * Cua invokes this only for a residual boundary whose active permission mode
+ * requires a host grant. Routine standard-mode automation and every
+ * in-manifest bounded operation bypass it.
+ */
+export interface DriverAuthorizationHost {
+
+    authorize(request: DriverAuthorizationRequest, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<DriverAuthorizationDecision>;
+}
+
+
+/**
+ * Optional callback implemented by a trusted embedding application.
+ *
+ * Cua invokes this only for a residual boundary whose active permission mode
+ * requires a host grant. Routine standard-mode automation and every
+ * in-manifest bounded operation bypass it.
+ */
+export class DriverAuthorizationHostImpl extends UniffiAbstractObject implements DriverAuthorizationHost {
+
+    readonly [uniffiTypeNameSymbol] = "DriverAuthorizationHostImpl";
+    readonly [destructorGuardSymbol]: UniffiGcObject;
+    readonly [pointerLiteralSymbol]: UniffiHandle;
+    // No primary constructor declared for this class.
+private constructor(pointer: UniffiHandle) {
+    super();
+    this[pointerLiteralSymbol] = pointer;
+    this[destructorGuardSymbol] = uniffiTypeDriverAuthorizationHostImplObjectFactory.bless(pointer);
+}
+
+
+
+
+    async authorize(request: DriverAuthorizationRequest, asyncOpts_?: { signal: AbortSignal }): Promise<DriverAuthorizationDecision> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_method_driverauthorizationhost_authorize(
+                    uniffiTypeDriverAuthorizationHostImplObjectFactory.clonePointer(this),FfiConverterTypeDriverAuthorizationRequest.lower(request, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // FFI symbol returns the future handle (u64), and the user-level
+            // RustBuffer comes back via the shared `rust_future_complete_*`
+            // export. The bytes the runtime hands back must be deserialized
+            // here using the per-callable return-type converter.
+            /*liftFunc:*/ FfiConverterTypeDriverAuthorizationDecision.lift.bind(FfiConverterTypeDriverAuthorizationDecision),
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeDriverAuthorizationHostError.lift.bind(FfiConverterTypeDriverAuthorizationHostError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+
+    uniffiDestroy(): void {
+        const ptr = (this as any)[destructorGuardSymbol];
+        if (ptr !== undefined) {
+            const pointer = uniffiTypeDriverAuthorizationHostImplObjectFactory.pointer(this);
+            uniffiTypeDriverAuthorizationHostImplObjectFactory.freePointer(pointer);
+            uniffiTypeDriverAuthorizationHostImplObjectFactory.unbless(ptr);
+            delete (this as any)[destructorGuardSymbol];
+        }
+    }
+
+    static instanceOf(obj_: any): obj_ is DriverAuthorizationHostImpl {
+        return uniffiTypeDriverAuthorizationHostImplObjectFactory.isConcreteType(obj_);
+    }
+
+
+}
+
+const uniffiTypeDriverAuthorizationHostImplObjectFactory: UniffiObjectFactory<DriverAuthorizationHost> = (() => {
+
+    /// <reference lib="es2021" />
+    const registry = typeof FinalizationRegistry !== 'undefined' ? new FinalizationRegistry<UniffiHandle>((heldValue: UniffiHandle) => {
+        uniffiTypeDriverAuthorizationHostImplObjectFactory.freePointer(heldValue);
+    }) : null;
+
+    return {
+    create(pointer: UniffiHandle): DriverAuthorizationHost {
+        const instance = Object.create(DriverAuthorizationHostImpl.prototype);
+        instance[pointerLiteralSymbol] = pointer;
+        instance[destructorGuardSymbol] = this.bless(pointer);
+        instance[uniffiTypeNameSymbol] = "DriverAuthorizationHostImpl";
+        return instance;
+    },
+
+
+    bless(p: UniffiHandle): UniffiGcObject {
+        const ptr = {
+            p, // make sure this object doesn't get optimized away.
+            markDestroyed: () => undefined,
+        };
+        if (registry) {
+            registry.register(ptr, p, ptr);
+        }
+        return ptr;
+    },
+
+    unbless(ptr_: UniffiGcObject) {
+        if (registry) {
+            registry.unregister(ptr_);
+        }
+    },
+
+    pointer(obj_: DriverAuthorizationHost): UniffiHandle {
+        if ((obj_ as any)[destructorGuardSymbol] === undefined) {
+            throw new UniffiInternalError.UnexpectedNullPointer();
+        }
+        return (obj_ as any)[pointerLiteralSymbol];
+    },
+
+    clonePointer(obj_: DriverAuthorizationHost): UniffiHandle {
+        const pointer = this.pointer(obj_);
+        return uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_clone_driverauthorizationhost(pointer, callStatus),
+            /*liftString:*/ FfiConverterString.lift
+        );
+    },
+
+    freePointer(pointer: UniffiHandle): void {
+        uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_free_driverauthorizationhost(pointer, callStatus),
+            /*liftString:*/ FfiConverterString.lift
+        );
+    },
+
+    isConcreteType(obj_: any): obj_ is DriverAuthorizationHost {
+        return obj_[destructorGuardSymbol] && obj_[uniffiTypeNameSymbol] === "DriverAuthorizationHostImpl";
+    },
+}})();
+const FfiConverterTypeDriverAuthorizationHost = new FfiConverterObjectWithCallbacks(uniffiTypeDriverAuthorizationHostImplObjectFactory);
+
+// Add a vtable for the callbacks that go in DriverAuthorizationHost.
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+const uniffiCallbackInterfaceDriverAuthorizationHost: { vtable: any; register: () => void; } = {
+    // Create the VTable using a series of closures.
+    // ts automatically converts these into C callback functions.
+    vtable: {
+        authorize: (
+            uniffiHandle: bigint,
+            request: Uint8Array,
+            uniffiFutureCallback: UniffiForeignFutureCompleterustBuffer,
+            uniffiCallbackData: bigint) => {
+            const uniffiMakeCall =
+            async (signal: AbortSignal)
+            : Promise<DriverAuthorizationDecision> => {
+                const jsCallback = FfiConverterTypeDriverAuthorizationHost.lift(uniffiHandle);
+                return await jsCallback.authorize(
+                    FfiConverterTypeDriverAuthorizationRequest.lift(request), { signal }
+                )
+            };
+            const uniffiHandleSuccess = (returnValue: DriverAuthorizationDecision) => {
+                uniffiFutureCallback.call(
+                    uniffiFutureCallback,
+                    uniffiCallbackData,
+                    /* UniffiForeignFutureResultRustBuffer */{
+                        return_value: FfiConverterTypeDriverAuthorizationDecision.lower(returnValue, nativeModule().rustbuffer_alloc),
+                        call_status: uniffiCaller.createCallStatus()
+                    }
+                );
+            };
+            const uniffiHandleError = (code: number, errorBuf: UniffiByteArray) => {
+                uniffiFutureCallback.call(
+                    uniffiFutureCallback,
+                    uniffiCallbackData,
+                    /* UniffiForeignFutureResultRustBuffer */{
+                        return_value: /*empty*/ new Uint8Array(0),
+                        // TODO create callstatus with error.
+                        call_status: uniffiCaller.createErrorStatus(code, errorBuf),
+                    }
+                );
+            };
+            const uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
+                /*makeCall:*/ uniffiMakeCall,
+                /*handleSuccess:*/ uniffiHandleSuccess,
+                /*handleError:*/ uniffiHandleError,
+                /*isErrorType:*/ DriverAuthorizationHostError.instanceOf,
+                /*lowerError:*/ FfiConverterTypeDriverAuthorizationHostError.lower.bind(FfiConverterTypeDriverAuthorizationHostError),
+                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
+                /*alloc:*/ nativeModule().rustbuffer_alloc,
+            );
+            return uniffiForeignFuture;
+        },
+        uniffi_free: (uniffiHandle: UniffiHandle): void => {
+            // this will throw a stale handle error if the handle isn't found.
+            FfiConverterTypeDriverAuthorizationHost.drop(uniffiHandle);
+        },
+        uniffi_clone: (uniffiHandle: UniffiHandle): UniffiHandle => {
+            return FfiConverterTypeDriverAuthorizationHost.clone(uniffiHandle);
+        }
+    },
+    register: () => {nativeModule().uniffi_cua_driver_sdk_fn_init_callback_vtable_driverauthorizationhost(
+            uniffiCallbackInterfaceDriverAuthorizationHost.vtable
+        );
+    },
+};
+
+/**
  * A host-bound named service, never a guest-selected URL or authority.
  * The transport must enforce `timeout_ms` and bound buffered response bytes to
  * 16 MiB. Rust bounds caller waits independently but deliberately never aborts
@@ -7036,143 +7775,6 @@ const uniffiTypeMcpDriverChannelObjectFactory: UniffiObjectFactory<McpDriverChan
 }})();
 const FfiConverterTypeMcpDriverChannel = new FfiConverterObject(uniffiTypeMcpDriverChannelObjectFactory);
 
-
-/**
- * Optional observer implemented by trusted embedding-host code.
- *
- * Observations are informational and cannot grant authority or change a tool
- * result. Implementations should return quickly and hand off expensive work.
- */
-export interface DriverActivityObserver {
-
-    onActivity(event: DriverActivityEvent): void;
-}
-
-
-
-// Put the implementation in a struct so we don't pollute the top-level namespace
-const uniffiCallbackInterfaceDriverActivityObserver: { vtable: any; register: () => void; } = {
-    // Create the VTable using a series of closures.
-    // ts automatically converts these into C callback functions.
-    vtable: {
-        on_activity: (
-            uniffiHandle: bigint,
-            event: Uint8Array,) => {
-            const uniffiMakeCall =
-            ()
-            : void => {
-                const jsCallback = FfiConverterTypeDriverActivityObserver.lift(uniffiHandle);
-                return jsCallback.onActivity(
-                    FfiConverterTypeDriverActivityEvent.lift(event)
-                )
-            };
-            const uniffiResult = UniffiResult.ready<void>();
-            const uniffiHandleSuccess = (obj: any) => {};
-            const uniffiHandleError = (code: number, errBuf: UniffiByteArray) => {
-                UniffiResult.writeError(uniffiResult, code, errBuf);
-            };
-            uniffiTraitInterfaceCall(
-                /*makeCall:*/ uniffiMakeCall,
-                /*handleSuccess:*/ uniffiHandleSuccess,
-                /*handleError:*/ uniffiHandleError,
-                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
-                /*alloc:*/ nativeModule().rustbuffer_alloc,
-            )
-            return uniffiResult;
-        },
-        uniffi_free: (uniffiHandle: UniffiHandle): void => {
-            // this will throw a stale handle error if the handle isn't found.
-            FfiConverterTypeDriverActivityObserver.drop(uniffiHandle);
-        },
-        uniffi_clone: (uniffiHandle: UniffiHandle): UniffiHandle => {
-            return FfiConverterTypeDriverActivityObserver.clone(uniffiHandle);
-        }
-    },
-    register: () => {nativeModule().uniffi_cua_driver_sdk_fn_init_callback_vtable_driveractivityobserver(
-            uniffiCallbackInterfaceDriverActivityObserver.vtable
-        );
-    },
-};
-
-// FfiConverter protocol for callback interfaces
-const FfiConverterTypeDriverActivityObserver = new FfiConverterCallback<DriverActivityObserver>();
-
-
-export interface PermissionUi {
-
-    showPrompt(request: AskRequest, asyncOpts_?: { signal: AbortSignal }): Promise<AskReply>;
-}
-
-
-
-// Put the implementation in a struct so we don't pollute the top-level namespace
-const uniffiCallbackInterfacePermissionUi: { vtable: any; register: () => void; } = {
-    // Create the VTable using a series of closures.
-    // ts automatically converts these into C callback functions.
-    vtable: {
-        show_prompt: (
-            uniffiHandle: bigint,
-            request: Uint8Array,
-            uniffiFutureCallback: UniffiForeignFutureCompleterustBuffer,
-            uniffiCallbackData: bigint) => {
-            const uniffiMakeCall =
-            async (signal: AbortSignal)
-            : Promise<AskReply> => {
-                const jsCallback = FfiConverterTypePermissionUi.lift(uniffiHandle);
-                return await jsCallback.showPrompt(
-                    FfiConverterTypeAskRequest.lift(request), { signal }
-                )
-            };
-            const uniffiHandleSuccess = (returnValue: AskReply) => {
-                uniffiFutureCallback.call(
-                    uniffiFutureCallback,
-                    uniffiCallbackData,
-                    /* UniffiForeignFutureResultRustBuffer */{
-                        return_value: FfiConverterTypeAskReply.lower(returnValue, nativeModule().rustbuffer_alloc),
-                        call_status: uniffiCaller.createCallStatus()
-                    }
-                );
-            };
-            const uniffiHandleError = (code: number, errorBuf: UniffiByteArray) => {
-                uniffiFutureCallback.call(
-                    uniffiFutureCallback,
-                    uniffiCallbackData,
-                    /* UniffiForeignFutureResultRustBuffer */{
-                        return_value: /*empty*/ new Uint8Array(0),
-                        // TODO create callstatus with error.
-                        call_status: uniffiCaller.createErrorStatus(code, errorBuf),
-                    }
-                );
-            };
-            const uniffiForeignFuture = uniffiTraitInterfaceCallAsync(
-                /*makeCall:*/ uniffiMakeCall,
-                /*handleSuccess:*/ uniffiHandleSuccess,
-                /*handleError:*/ uniffiHandleError,
-                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
-                /*alloc:*/ nativeModule().rustbuffer_alloc,
-            );
-            return uniffiForeignFuture;
-        },
-        uniffi_free: (uniffiHandle: UniffiHandle): void => {
-            // this will throw a stale handle error if the handle isn't found.
-            FfiConverterTypePermissionUi.drop(uniffiHandle);
-        },
-        uniffi_clone: (uniffiHandle: UniffiHandle): UniffiHandle => {
-            return FfiConverterTypePermissionUi.clone(uniffiHandle);
-        }
-    },
-    register: () => {nativeModule().uniffi_cua_driver_sdk_fn_init_callback_vtable_permissionui(
-            uniffiCallbackInterfacePermissionUi.vtable
-        );
-    },
-};
-
-// FfiConverter protocol for callback interfaces
-const FfiConverterTypePermissionUi = new FfiConverterCallback<PermissionUi>();
-
-// FfiConverter for string | undefined
-const FfiConverterOptionalString = new FfiConverterOptional(FfiConverterString);
-
 // FfiConverter for Array<string>
 const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
 
@@ -7181,6 +7783,12 @@ const FfiConverterSequenceUInt32 = new FfiConverterArray(FfiConverterUInt32);
 
 // FfiConverter for Array<bigint>
 const FfiConverterSequenceUInt64 = new FfiConverterArray(FfiConverterUInt64);
+
+// FfiConverter for Array<SessionPermissionMode>
+const FfiConverterSequenceTypeSessionPermissionMode = new FfiConverterArray(FfiConverterTypeSessionPermissionMode);
+
+// FfiConverter for string | undefined
+const FfiConverterOptionalString = new FfiConverterOptional(FfiConverterString);
 
 // FfiConverter for Array<DriverServiceHeader>
 const FfiConverterSequenceTypeDriverServiceHeader = new FfiConverterArray(FfiConverterTypeDriverServiceHeader);
@@ -7193,6 +7801,9 @@ const FfiConverterOptionalInt32 = new FfiConverterOptional(FfiConverterInt32);
 
 // FfiConverter for bigint | undefined
 const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
+
+// FfiConverter for EmbeddedPermissionMode | undefined
+const FfiConverterOptionalTypeEmbeddedPermissionMode = new FfiConverterOptional(FfiConverterTypeEmbeddedPermissionMode);
 
 // FfiConverter for Array<ImageContent>
 const FfiConverterSequenceTypeImageContent = new FfiConverterArray(FfiConverterTypeImageContent);
@@ -7208,15 +7819,6 @@ const FfiConverterOptionalTypeEmbeddedDriverDiagnostics = new FfiConverterOption
 
 // FfiConverter for DriverOptions | undefined
 const FfiConverterOptionalTypeDriverOptions = new FfiConverterOptional(FfiConverterTypeDriverOptions);
-
-// FfiConverter for PermissionUi | undefined
-const FfiConverterOptionalTypePermissionUi = new FfiConverterOptional(FfiConverterTypePermissionUi);
-
-// FfiConverter for DriverActivityObserver | undefined
-const FfiConverterOptionalTypeDriverActivityObserver = new FfiConverterOptional(FfiConverterTypeDriverActivityObserver);
-
-// FfiConverter for SdkClientKind | undefined
-const FfiConverterOptionalTypeSdkClientKind = new FfiConverterOptional(FfiConverterTypeSdkClientKind);
 
 
 /**
@@ -7267,6 +7869,30 @@ function uniffiEnsureInitialized() {
     if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create() !== 15191) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create");
     }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured() !== 58596) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer() !== 37471) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind() !== 50814) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_activity_observer_and_client_kind");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host() !== 28087) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind() !== 17837) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_authorization_host_and_client_kind");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_client_kind() !== 23819) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_client_kind");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations() !== 2578) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind() !== 25294) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_configured_with_host_integrations_and_client_kind");
+    }
     if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_private_worker() !== 8571) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_private_worker");
     }
@@ -7276,8 +7902,11 @@ function uniffiEnsureInitialized() {
     if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_client_kind() !== 3630) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_client_kind");
     }
-    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_permission_ui() !== 3091) {
-        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_permission_ui");
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps() !== 48973) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_excluded_apps");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file() !== 28370) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_policy_file");
     }
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context() !== 56372) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context");
@@ -7296,9 +7925,6 @@ function uniffiEnsureInitialized() {
     }
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write() !== 8399) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_clipboard_write");
-    }
-    if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_daemon_status() !== 52637) {
-        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_daemon_status");
     }
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps() !== 25490) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_default_apps");
@@ -7378,13 +8004,10 @@ function uniffiEnsureInitialized() {
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor() !== 21868) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor");
     }
-    if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_set_policy() !== 34971) {
-        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_set_policy");
-    }
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame() !== 6509) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame");
     }
-    if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown() !== 23004) {
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown() !== 36331) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriver_shutdown");
     }
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriver_socket_path() !== 48126) {
@@ -7492,6 +8115,12 @@ function uniffiEnsureInitialized() {
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_cuadriversession_wait_for_screen_lock_change() !== 2048) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_cuadriversession_wait_for_screen_lock_change");
     }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_method_driveractivityobserver_on_activity() !== 9786) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_driveractivityobserver_on_activity");
+    }
+    if (nativeModule().uniffi_cua_driver_sdk_checksum_method_driverauthorizationhost_authorize() !== 10089) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_driverauthorizationhost_authorize");
+    }
     if (nativeModule().uniffi_cua_driver_sdk_checksum_method_driverservicetransport_send() !== 53285) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_driverservicetransport_send");
     }
@@ -7554,23 +8183,27 @@ function uniffiEnsureInitialized() {
     }
 
     uniffiCallbackInterfaceForeignDriverEnvelopeChannel.register();
-    uniffiCallbackInterfaceDriverServiceTransport.register();
     uniffiCallbackInterfaceDriverActivityObserver.register();
-    uniffiCallbackInterfacePermissionUi.register();
+    uniffiCallbackInterfaceDriverAuthorizationHost.register();
+    uniffiCallbackInterfaceDriverServiceTransport.register();
     }
 
 export default Object.freeze({
   initialize: uniffiEnsureInitialized,
   converters: {
     FfiConverterTypeActionCompletion,
-    FfiConverterTypeAskReply,
-    FfiConverterTypeAskRequest,
     FfiConverterTypeCaptureFilter,
+    FfiConverterTypeConfiguredDriverOptions,
     FfiConverterTypeCuaDriver,
     FfiConverterTypeCuaDriverSession,
-    FfiConverterTypeDaemonStatus,
     FfiConverterTypeDriverActivityEvent,
     FfiConverterTypeDriverActivityKind,
+    FfiConverterTypeDriverActivityObserver,
+    FfiConverterTypeDriverAuthorizationAction,
+    FfiConverterTypeDriverAuthorizationDecision,
+    FfiConverterTypeDriverAuthorizationHost,
+    FfiConverterTypeDriverAuthorizationHostError,
+    FfiConverterTypeDriverAuthorizationRequest,
     FfiConverterTypeDriverError,
     FfiConverterTypeDriverExecutionMode,
     FfiConverterTypeDriverMetadata,
@@ -7589,6 +8222,8 @@ export default Object.freeze({
     FfiConverterTypeEmbeddedDriverHostState,
     FfiConverterTypeEmbeddedEnvironmentVariable,
     FfiConverterTypeEmbeddedMcpConfiguration,
+    FfiConverterTypeEmbeddedPermissionMode,
+    FfiConverterTypeExcludedAppsPolicy,
     FfiConverterTypeForeignDriverBoundChannel,
     FfiConverterTypeForeignDriverChannelCapabilities,
     FfiConverterTypeForeignDriverChannelError,
@@ -7600,7 +8235,9 @@ export default Object.freeze({
     FfiConverterTypeMacOsPermissionStatus,
     FfiConverterTypeMcpDriverChannel,
     FfiConverterTypePrivateWorkerOptions,
+    FfiConverterTypeRuntimeAuthorizationOptions,
     FfiConverterTypeSdkClientKind,
+    FfiConverterTypeSessionPermissionMode,
     FfiConverterTypeToolResult,
     FfiConverterTypeTrustedSessionOptions,
   }

@@ -100,14 +100,16 @@ fn a_start_over_an_earlier_recording_is_refused_and_keeps_it() {
 #[test]
 fn a_recording_the_daemon_refused_is_not_reported_as_started() {
     let root = tempfile::tempdir().unwrap();
-    let policy = root.path().join("policy.json");
-    std::fs::write(
-        &policy,
-        r#"{"rules":[{"tool":"get_config","decision":"allow"}]}"#,
-    )
-    .unwrap();
-    let driver =
-        CliDriver::with_daemon_env(&[("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap())]);
+    let manifest = root.path().join("manifest.yaml");
+    std::fs::write(&manifest, "version: 3\nallow:\n  tools: [get_config]\n").unwrap();
+    let driver = CliDriver::with_daemon_env(&[
+        ("CUA_DRIVER_PERMISSION_MODE", "standard"),
+        (
+            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
+            manifest.to_str().unwrap(),
+        ),
+        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
+    ]);
     assert!(driver.available(), "test daemon failed to start");
     let socket = driver.daemon_socket().expect("test daemon socket");
 
@@ -118,6 +120,6 @@ fn a_recording_the_daemon_refused_is_not_reported_as_started() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {stdout}{stderr}");
         assert!(stdout.is_empty(), "{args:?}: {stdout}");
-        assert!(stderr.contains("denied by policy"), "{args:?}: {stderr}");
+        assert!(stderr.contains("capability manifest"), "{args:?}: {stderr}");
     }
 }

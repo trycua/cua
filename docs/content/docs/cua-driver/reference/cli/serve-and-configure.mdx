@@ -443,13 +443,13 @@ cua-driver serve [OPTIONS]
 | --- | --- | --- | --- |
 | <span id="cua-driver-serve--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
 | <span id="cua-driver-serve--pid-file"></span>`--pid-file` | path |  | Override the pid-file path. |
-| <span id="cua-driver-serve--permission-mode"></span>`--permission-mode` | string |  | Compatibility setting for older launchers. Accepts standard, bounded, or unrestricted. |
-| <span id="cua-driver-serve--capability-manifest"></span>`--capability-manifest` | path |  | Path to a flat policy or a legacy capability manifest. Required for bounded launches. |
-| <span id="cua-driver-serve--grant"></span>`--grant` | string |  | Grant existing-profile access to each new client at startup. Repeatable. |
+| <span id="cua-driver-serve--permission-mode"></span>`--permission-mode` | string |  | Immutable agent authorization mode: standard (the default), bounded, or unrestricted. |
+| <span id="cua-driver-serve--capability-manifest"></span>`--capability-manifest` | path |  | Narrow-only tool and resource ceiling; required in bounded mode. |
+| <span id="cua-driver-serve--grant"></span>`--grant` | string |  | Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile. |
 | <span id="cua-driver-serve--host-bundle-id"></span>`--host-bundle-id` | string |  | Host bundle id label echoed in check_permissions output (embedded mode). |
 | <span id="cua-driver-serve--idle-hide-ms"></span>`--idle-hide-ms` | number |  | How long an idle agent cursor stays visible, in milliseconds. 0 never hides it. |
 | <span id="cua-driver-serve--cursor-reduced-motion"></span>`--cursor-reduced-motion` | `auto` \| `on` \| `off` |  | on moves the agent cursor without gliding; auto and off glide. |
-| <span id="cua-driver-serve--dangerously-bypass-approvals"></span>`--dangerously-bypass-approvals` | boolean | `false` | Acknowledge an older unrestricted launch. Managed and user policy still apply. |
+| <span id="cua-driver-serve--dangerously-bypass-approvals"></span>`--dangerously-bypass-approvals` | boolean | `false` | Select unrestricted mode and acknowledge its risk. |
 | <span id="cua-driver-serve--approve-capability-manifest"></span>`--approve-capability-manifest` | boolean | `false` | Trusted-launcher confirmation that the exact capability manifest was reviewed. |
 | <span id="cua-driver-serve--no-permissions-gate"></span>`--no-permissions-gate` | boolean | `false` | Skip the macOS first-launch permissions gate. |
 | <span id="cua-driver-serve--no-automation-prompts"></span>`--no-automation-prompts` | boolean | `false` | Refuse scripting actions without granted macOS Automation consent. |
@@ -462,8 +462,8 @@ cua-driver serve [OPTIONS]
 # Run the daemon in the foreground
 cua-driver serve
 
-# Read a live user policy
-CUA_DRIVER_POLICY_FILE=./policy.json cua-driver serve
+# Start a bounded daemon with a reviewed capability manifest
+cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest
 
 # Run without the agent cursor overlay
 cua-driver serve --no-overlay
@@ -553,7 +553,7 @@ cua-driver sessions list
 
 Manage live, in-memory runtime grants on a running daemon.
 
-A live grant belongs to one connected client. Granting requires an interactive terminal and daemon-enforced confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.
+Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.
 
 ```text output
 cua-driver grant [OPTIONS] [COMMAND]
@@ -595,7 +595,7 @@ cua-driver grant status --json
 
 Grant attachment to existing logged-in Chromium browser profiles.
 
-Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. All policy rules still apply.
+Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.
 
 ```text output
 cua-driver grant existing-profile [OPTIONS]
@@ -604,7 +604,7 @@ cua-driver grant existing-profile [OPTIONS]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="cua-driver-grant-existing-profile--browser"></span>`--browser` | string |  | Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several. Repeatable. |
-| <span id="cua-driver-grant-existing-profile--ttl"></span>`--ttl` | string |  | Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until revocation, policy replacement or disconnect. |
+| <span id="cua-driver-grant-existing-profile--ttl"></span>`--ttl` | string |  | Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until daemon exit or revoke. |
 | <span id="cua-driver-grant-existing-profile--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
 | <span id="cua-driver-grant-existing-profile--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
 
@@ -614,7 +614,7 @@ cua-driver grant existing-profile [OPTIONS]
 # Grant Chrome for 30 minutes
 cua-driver grant existing-profile --browser chrome --ttl 30m
 
-# Grant every Chromium browser to the connected client
+# Grant every Chromium browser until exit or revoke
 cua-driver grant existing-profile
 ```
 

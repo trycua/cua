@@ -88,19 +88,34 @@ X11 (for example when `DISPLAY` is unset or unreachable). A successful response
 with `windows: []` means the backend succeeded and the desktop is empty or no
 windows matched the filters.
 
-## Permissions
+## Permission modes
 
-The runtime combines the administrator's `CUA_DRIVER_MANAGED_POLICY_FILE`,
-the live user file `CUA_DRIVER_POLICY_FILE` and the client's `set_policy`
-JSON. Each takes the first matching rule and denies any unmatched tool.
-The most restrictive result wins. The daemon picks up edits to the user
-file without restarting.
+`standard` is the promptless default for normal automation. `bounded` admits
+only the tools and resources in a reviewed manifest. `unrestricted` requires
+`--dangerously-bypass-approvals`.
 
-A trusted embedding host can supply `PermissionUI` to answer asks. For an
-existing Chromium profile, confirm `cua-driver grant existing-profile` in
-a local terminal or pass `--grant existing-profile` at trusted launch.
+The mode belongs to the process that owns the runtime and is fixed at launch:
+`cua-driver serve` takes the flags, while `cua-driver mcp` and embedding hosts
+use the matching `CUA_DRIVER_PERMISSION_MODE`,
+`CUA_DRIVER_CAPABILITY_MANIFEST_FILE`, and
+`CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED` variables. Choose it before starting
+the daemon; a running daemon must be restarted to change it.
 
-See [Set permissions](https://cua.ai/docs/cua-driver/guides/permissions).
+Attaching to an existing logged-in Chromium profile remains explicit:
+
+```bash
+cua-driver mcp --grant existing-profile
+```
+
+To grant it on a running standard-mode daemon instead, run
+`cua-driver grant existing-profile` in an interactive terminal and confirm.
+
+An embedding application can instead provide `DriverAuthorizationHost`, and a
+bounded runtime can declare `kind: existing_profile` in its manifest. Cua
+Driver does not render its own authorization modal or banner.
+
+See the hosted [permission mode
+reference](https://cua.ai/docs/cua-driver/guides/permissions).
 
 ## Repository Layout
 

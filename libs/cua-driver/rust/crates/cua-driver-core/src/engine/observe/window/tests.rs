@@ -44,7 +44,6 @@ type CaptureRecordingHook = Arc<dyn Fn(&ShotRecorder) -> ShotRead + Send + Sync>
 
 pub(crate) struct Desktop {
     browser: Option<native_browser::Fixture>,
-    pub executable: Option<&'static str>,
     pub generation: std::sync::atomic::AtomicU64,
     pub displays: Mutex<Display>,
     locked: bool,
@@ -71,7 +70,6 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             browser: None,
-            executable: None,
             generation: Default::default(),
             displays: Mutex::new(Display {
                 width: 8,
@@ -299,14 +297,11 @@ impl<const OS: char> Os for Fake<OS> {
         Some(crate::browser::ProcessFingerprint {
             pid,
             start_time: Some(self.0.generation.load(std::sync::atomic::Ordering::Acquire)),
-            executable: self.0.executable.map(str::to_owned),
+            executable: None,
         })
     }
     fn applications(&self) -> AppList {
-        assert!(
-            self.0.browser.is_some() || self.0.executable.is_some(),
-            "unexpected inventory read"
-        );
+        assert!(self.0.browser.is_some(), "unexpected inventory read");
         Vec::new()
     }
     fn browser_tabs(
@@ -1728,12 +1723,12 @@ mod exclusion {
     use crate::{
         command::Pixels,
         wire::{Bound, ToolDef},
-        Driver, Policy, Session,
+        Driver, Restrictions, Session,
     };
 
     type Fixture = Fake<LINUX>;
 
-    fn session(os: &Fixture, restrictions: Policy) -> Arc<Session<Fixture>> {
+    fn session(os: &Fixture, restrictions: Restrictions) -> Arc<Session<Fixture>> {
         let mut driver = Driver::new(os.clone(), restrictions);
         for op in [
             Operation::Desktop,
@@ -1749,7 +1744,7 @@ mod exclusion {
             let contract = cua_driver_contract::tool_contract(name).unwrap();
             driver.services.describe(ToolDef::from_contract(&contract));
         }
-        Arc::new(driver).session(crate::Policy::allow_all())
+        Arc::new(driver).session(Default::default())
     }
 
     async fn call(session: &Session<Fixture>, tool: &str, args: Value) -> ToolResult {
@@ -1798,24 +1793,20 @@ mod exclusion {
     #[tokio::test]
     async fn default_apps_checks_live_aliases_and_never_reads_the_full_inventory() {
         let os = Fixture::default();
-        let unrestricted = session(&os, Policy::allow_all());
+        let unrestricted = session(&os, Restrictions::default());
         let app = unrestricted.default_apps().await.unwrap().editor.unwrap();
         assert_eq!(app.source, crate::PreferredAppSource::OsDefault);
         assert_eq!(app.name, "Private editor");
         for rule in [
-            json!({"password_managers":true}),
-            json!({"exclude_bundle_ids":["org.example.Editor"]}),
-            json!({"exclude_bundle_ids":["org.keepassxc"]}),
-            json!({"exclude_pids":[4]}),
+            "password_managers: true",
+            "exclude_bundle_ids: [org.example.Editor]",
+            "exclude_bundle_ids: [org.keepassxc]",
+            "exclude_pids: [4]",
         ] {
-            let restrictions = Policy::parse(
-                &json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":rule})
-                    .to_string(),
-            )
-            .unwrap();
+            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
             let restricted = session(&os, restrictions);
             let defaults = restricted.default_apps().await.unwrap();
-            if rule.get("exclude_pids").is_some() {
+            if rule.starts_with("exclude_pids") {
                 // Installed entries have no PID with which to prove admission.
                 assert!(defaults.editor.is_none());
             } else {
@@ -1832,7 +1823,7 @@ mod exclusion {
                 })
             );
         }
-        let denied = session(&os, Policy::default());
+        let denied = session(&os, Restrictions::parse("default_decision: deny").unwrap());
         assert!(denied.default_apps().await.is_err());
         untouched(&os);
     }
@@ -1840,16 +1831,12 @@ mod exclusion {
     #[tokio::test]
     async fn protected_context_redacts_both_projections_and_never_walks_or_sends() {
         for rule in [
-            json!({"password_managers":true}),
-            json!({"exclude_pids":[4]}),
-            json!({"exclude_bundle_ids":["org.keepassxc"]}),
+            "password_managers: true",
+            "exclude_pids: [4]",
+            "exclude_bundle_ids: [org.keepassxc]",
         ] {
             let os = Fixture::default();
-            let restrictions = Policy::parse(
-                &json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":rule})
-                    .to_string(),
-            )
-            .unwrap();
+            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
             let session = session(&os, restrictions);
             let context = call(&session, "active_context", json!({})).await;
             let data = context.structured_content.as_ref().unwrap();
@@ -1878,12 +1865,8 @@ mod exclusion {
         let os = Fixture::default();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("policy.yaml");
-        std::fs::write(
-            &file,
-            r#"{"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_pids":[91]}}"#,
-        )
-        .unwrap();
-        let session = session(&os, Policy::from_file(&file).unwrap());
+        std::fs::write(&file, "excluded_apps: {exclude_pids: [91]}").unwrap();
+        let session = session(&os, Restrictions::from_policy_file(&file).unwrap());
         let context = call(&session, "active_context", json!({}))
             .await
             .structured_content
@@ -1891,7 +1874,7 @@ mod exclusion {
         assert_eq!(context["window_title"], "private vault");
         for contents in [
             Some("excluded_apps: ["),
-            Some(r#"{"rules":[{"tool":"*","decision":"allow"}]}"#),
+            Some("default_decision: allow"),
             None,
         ] {
             if let Some(bytes) = contents {
@@ -1917,7 +1900,7 @@ mod exclusion {
     #[tokio::test]
     async fn lock_transitions_are_observable_while_pixels_and_input_are_withheld() {
         let os = Fixture::default();
-        let session = session(&os, Policy::allow_all());
+        let session = session(&os, Restrictions::default());
         let status = call(&session, "screen_lock", json!({}))
             .await
             .structured_content

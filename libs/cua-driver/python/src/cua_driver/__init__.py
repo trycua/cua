@@ -8,16 +8,21 @@ __version__ = "0.91.1"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
-    AskReply,
-    AskRequest,
     CaptureFilter,
-    DaemonStatus,
-    PermissionUi as PermissionUI,
+    ExcludedAppsPolicy,
+    ConfiguredDriverOptions,
     CuaDriver as _NativeCuaDriver,
     CuaDriverSession,
     DriverActivityEvent,
     DriverActivityKind,
     DriverActivityObserver,
+    DriverActivityObserverImpl,
+    DriverAuthorizationAction,
+    DriverAuthorizationDecision,
+    DriverAuthorizationHost,
+    DriverAuthorizationHostError,
+    DriverAuthorizationHostImpl,
+    DriverAuthorizationRequest,
     DriverError,
     DriverExecutionMode,
     DriverMetadata,
@@ -45,10 +50,13 @@ from ._native import (
     EmbeddedDriverHostState,
     EmbeddedEnvironmentVariable,
     EmbeddedMcpConfiguration,
+    EmbeddedPermissionMode,
     ImageContent,
     MacOsPermissionStatus,
     PrivateWorkerOptions,
+    RuntimeAuthorizationOptions,
     SdkClientKind,
+    SessionPermissionMode,
     ToolResult,
     TrustedSessionOptions,
     create_trusted_session,
@@ -172,12 +180,33 @@ def _create_python_sdk(cls, options=None, *, embedded=False):
     )
 
 
-_create_with_ui = _NativeCuaDriver.create_with_permission_ui
+def _create_configured_python_sdk(cls, options):
+    """Create a trusted configured runtime tagged as a Python SDK host."""
+
+    return cls.create_configured_with_client_kind(options, SdkClientKind.PYTHON)
 
 
-def _create_with_permission_ui_python_sdk(cls, ui=None, observer=None):
-    """Create a same-process driver with optional trusted host callbacks."""
-    return _create_with_ui(ui, observer, SdkClientKind.PYTHON)
+def _create_configured_with_authorization_host_python_sdk(cls, options, host):
+    """Create a runtime with a trusted authorization callback."""
+
+    return cls.create_configured_with_authorization_host_and_client_kind(
+        options, host, SdkClientKind.PYTHON
+    )
+
+def _create_configured_with_activity_observer_python_sdk(cls, options, observer):
+    """Create a runtime with a content-free activity observer."""
+
+    return cls.create_configured_with_activity_observer_and_client_kind(
+        options, observer, SdkClientKind.PYTHON
+    )
+
+
+def _create_configured_with_host_integrations_python_sdk(cls, options, host, observer):
+    """Create a runtime with both trusted host integrations."""
+
+    return cls.create_configured_with_host_integrations_and_client_kind(
+        options, host, observer, SdkClientKind.PYTHON
+    )
 
 
 def _create_private_worker_python_sdk(cls, options):
@@ -188,17 +217,22 @@ def _create_private_worker_python_sdk(cls, options):
 
 _NativeCuaDriver.connect = classmethod(_connect_python_sdk)
 _NativeCuaDriver.create = classmethod(_create_python_sdk)
-_NativeCuaDriver.create_with_permission_ui = classmethod(_create_with_permission_ui_python_sdk)
+_NativeCuaDriver.create_configured = classmethod(_create_configured_python_sdk)
+_NativeCuaDriver.create_configured_with_authorization_host = classmethod(
+    _create_configured_with_authorization_host_python_sdk
+)
+_NativeCuaDriver.create_configured_with_activity_observer = classmethod(
+    _create_configured_with_activity_observer_python_sdk
+)
+_NativeCuaDriver.create_configured_with_host_integrations = classmethod(
+    _create_configured_with_host_integrations_python_sdk
+)
 _NativeCuaDriver.create_private_worker = classmethod(_create_private_worker_python_sdk)
 CuaDriver = _NativeCuaDriver
 
 __all__ = [
     "ActiveContext",
     "ActiveContextInput",
-    "AskReply",
-    "AskRequest",
-    "DaemonStatus",
-    "PermissionUI",
     "BrowserEngineFamily",
     "BrowserPage",
     "BrowserTab",
@@ -211,6 +245,7 @@ __all__ = [
     "PreferredApp",
     "PreferredAppSource",
     "CaptureFilter",
+    "ExcludedAppsPolicy",
     "ScreenLockInput",
     "ScreenLockState",
     "ScreenLockStatus",
@@ -245,6 +280,7 @@ __all__ = [
     "ActionTarget",
     "ClickButton",
     "ClickInput",
+    "ConfiguredDriverOptions",
     "CuaDriver",
     "CuaDriverSession",
     "CursorAction",
@@ -255,6 +291,13 @@ __all__ = [
     "DriverActivityEvent",
     "DriverActivityKind",
     "DriverActivityObserver",
+    "DriverActivityObserverImpl",
+    "DriverAuthorizationAction",
+    "DriverAuthorizationDecision",
+    "DriverAuthorizationHost",
+    "DriverAuthorizationHostError",
+    "DriverAuthorizationHostImpl",
+    "DriverAuthorizationRequest",
     "DriverExecutionMode",
     "DriverMetadata",
     "DriverOptions",
@@ -282,6 +325,7 @@ __all__ = [
     "EmbeddedDriverHostState",
     "EmbeddedEnvironmentVariable",
     "EmbeddedMcpConfiguration",
+    "EmbeddedPermissionMode",
     "EndSessionInput",
     "EndSessionOutput",
     "GetAgentCursorStateInput",
@@ -296,11 +340,13 @@ __all__ = [
     "Platform",
     "PrivateWorkerOptions",
     "PressKeyInput",
+    "RuntimeAuthorizationOptions",
     "ScrollBy",
     "ScrollDirection",
     "ScrollInput",
     "SessionStateOutput",
     "SetAgentCursorInput",
+    "SessionPermissionMode",
     "SetWindowFrameInput",
     "StartSessionInput",
     "StartSessionOutput",

@@ -23,13 +23,14 @@ pub use cua_driver_contract::{
     ScreenLockStatus, SelectBrowserTabInput,
 };
 use cua_driver_core::daemon::{
-    is_daemon_listening, DaemonClientKind, DaemonMetadata, DaemonRequest, DaemonResponse,
-    REPLY_DEADLINE,
+    is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
+    DaemonRequest, ToolObservationOrigin,
 };
 use cua_driver_core::image_utils::RgbaFrame;
-use cua_driver_core::ipc::{ConnectPolicy, LocalIpcClient};
 use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
-pub use cua_driver_core::{CaptureFilter, DefaultApps, PreferredApp, PreferredAppSource};
+pub use cua_driver_core::{
+    CaptureFilter, DefaultApps, ExcludedAppsPolicy, PreferredApp, PreferredAppSource,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -49,14 +50,16 @@ mod service_session;
 pub mod worker;
 use abi::{NativeAbiDriver, NativeAbiSession};
 pub use activity_observer::{DriverActivityEvent, DriverActivityKind, DriverActivityObserver};
-pub use authorization_host::{AskReply, AskRequest, PermissionUi as PermissionUI};
+pub use authorization_host::{
+    DriverAuthorizationAction, DriverAuthorizationDecision, DriverAuthorizationHost,
+    DriverAuthorizationHostError, DriverAuthorizationRequest,
+};
 pub use embedded::*;
 use remote::{DriverEnvelopeChannel, RemoteBoundSession, RemoteDriverClient};
 pub use remote_mcp::{
     open_mcp_driver_channel, DriverServiceHeader, DriverServiceRequest, DriverServiceResponse,
     DriverServiceTransport, DriverServiceTransportError, McpDriverChannel,
 };
-pub use runtime::RuntimeOptions as DriverHostOptions;
 use runtime::RuntimeOptions;
 use service_session::ServiceSessionClient;
 use worker::{ActionCompletion, PrivateWorkerClient};
@@ -291,12 +294,6 @@ pub enum DriverError {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
-pub struct DaemonStatus {
-    pub permissions_pending: bool,
-    pub grant_count: u64,
-}
-
 #[derive(uniffi::Object)]
 pub struct CuaDriver {
     backend: DriverBackend,
@@ -360,98 +357,47 @@ impl CuaDriver {
     }
 }
 
-/// One SDK object owns one accepted connection. Losing it invalidates the
-/// object so a call can never silently retry on a fresh, wider policy.
 struct DaemonBackend {
     socket_path: String,
-    link: Arc<tokio::sync::Mutex<Link>>,
-}
-enum Link {
-    Fresh,
-    Open(LocalIpcClient),
-    Closed,
+    transport_session: String,
 }
 
 impl DaemonBackend {
     fn new(socket_path: String) -> Arc<Self> {
         Arc::new(Self {
             socket_path,
-            link: Arc::new(tokio::sync::Mutex::new(Link::Fresh)),
+            transport_session: format!("sdk-{}", uuid::Uuid::new_v4()),
         })
     }
 
-    async fn request(
-        &self,
-        method: &str,
-        name: Option<&str>,
-        args: Option<Value>,
-        kind: DaemonClientKind,
-    ) -> Result<Value, DriverError> {
-        let request = DaemonRequest {
-            name: name.map(str::to_owned),
-            client_kind: Some(kind),
-            ..DaemonRequest::direct(method, args)
-        };
-        let mut link = self.link.clone().lock_owned().await;
+    async fn compatible_metadata(&self) -> Result<DaemonMetadata, DriverError> {
+        // Local socket paths can be rebound by a replacement daemon between
+        // calls. Re-negotiate every action instead of caching a successful
+        // result from an earlier process generation.
         let socket_path = self.socket_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let transport = |reason| DriverError::Transport {
-                socket_path: socket_path.clone(),
-                reason,
-            };
-            let send = |c: &mut LocalIpcClient,
-                        r: &DaemonRequest|
-             -> Result<DaemonResponse, DriverError> {
-                let line = service_session::exchange(c, r, REPLY_DEADLINE).map_err(|e| {
-                    transport(service_session::describe(e, &r.method, REPLY_DEADLINE))
-                })?;
-                serde_json::from_str(&line).map_err(|e| DriverError::Protocol {
-                    reason: e.to_string(),
-                })
-            };
-            let mut client = match std::mem::replace(&mut *link, Link::Closed) {
-                Link::Closed => return Err(DriverError::Shutdown),
-                Link::Open(c) => c,
-                Link::Fresh => {
-                    let mut c = LocalIpcClient::connect(&socket_path, ConnectPolicy::REQUEST)
-                        .map_err(|e| transport(e.to_string()))?;
-                    if request.method != "metadata" {
-                        check_daemon_metadata(
-                            &socket_path,
-                            send(&mut c, &DaemonRequest::metadata())?.into_metadata(),
-                        )?;
-                    }
-                    c
-                }
-            };
-            let reply = send(&mut client, &request)?;
-            if request.method == "metadata" {
-                let metadata = check_daemon_metadata(&socket_path, reply.into_metadata())?;
-                *link = Link::Open(client);
-                return Ok(serde_json::json!(metadata));
-            }
-            *link = Link::Open(client);
-            if !reply.ok {
-                let reason = reply
-                    .error
-                    .unwrap_or_else(|| format!("{} request failed", request.method));
-                return Err(match request.name {
-                    Some(tool) => DriverError::Tool {
-                        tool,
-                        message: reason,
-                        error_code: reply.exit_code.map(|v| v.to_string()).unwrap_or_default(),
-                    },
-                    None => DriverError::Protocol { reason },
-                });
-            }
-            reply.result.ok_or_else(|| DriverError::Protocol {
-                reason: format!("{} response omitted result", request.method),
-            })
-        })
-        .await
-        .map_err(|e| DriverError::Protocol {
-            reason: e.to_string(),
-        })?
+        let request_path = socket_path.clone();
+        let reply = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
+            .await
+            .map_err(|error| DriverError::Protocol {
+                reason: format!("daemon compatibility task failed: {error}"),
+            })?;
+        check_daemon_metadata(&socket_path, reply)
+    }
+}
+
+impl Drop for DaemonBackend {
+    fn drop(&mut self) {
+        let request = DaemonRequest {
+            method: "session_end".into(),
+            name: None,
+            args: None,
+            session_id: Some(self.transport_session.clone()),
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            client_kind: Some(DaemonClientKind::Unknown),
+            display_frame_path: None,
+            display_frame_info: None,
+        };
+        let _ = send_request(&self.socket_path, &request);
     }
 }
 
@@ -522,14 +468,75 @@ pub struct DriverOptions {
     pub claude_code_compatibility: bool,
 }
 
-/// A trusted host binds one flat JSON policy to an independent transport.
+/// Permission mode chosen by trusted host code for a runtime or session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPermissionMode {
+    Standard,
+    Bounded,
+    Unrestricted,
+}
+
+impl SessionPermissionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Bounded => "bounded",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+}
+
+/// Immutable authorization ceiling supplied before a runtime accepts actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
-#[serde(deny_unknown_fields)]
+pub struct RuntimeAuthorizationOptions {
+    pub allowed_modes: Vec<SessionPermissionMode>,
+    /// Mode inherited by calls made through the released `CuaDriver` object
+    /// rather than a trusted session-bound action surface.
+    pub compatibility_mode: SessionPermissionMode,
+    /// Optional in standard and unrestricted; required when compatibility mode is bounded.
+    #[uniffi(default = None)]
+    pub compatibility_capability_manifest_path: Option<String>,
+    pub unrestricted_acknowledged: bool,
+    pub max_session_ttl_seconds: u64,
+    pub max_idle_ttl_seconds: u64,
+}
+
+/// Additive configured-runtime constructor options. Existing callers continue
+/// to use [`DriverOptions`] and inherit the compatibility session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ConfiguredDriverOptions {
+    pub authorization: RuntimeAuthorizationOptions,
+}
+
+fn configured_driver_options_json(options: &ConfiguredDriverOptions) -> Value {
+    let allowed_modes = options
+        .authorization
+        .allowed_modes
+        .iter()
+        .map(|mode| mode.as_str())
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "authorization": {
+            "allowed_modes": allowed_modes,
+            "compatibility_mode": options.authorization.compatibility_mode.as_str(),
+            "compatibility_capability_manifest_path": options.authorization.compatibility_capability_manifest_path.clone(),
+            "unrestricted_acknowledged": options.authorization.unrestricted_acknowledged,
+            "max_session_ttl_seconds": options.authorization.max_session_ttl_seconds,
+            "max_idle_ttl_seconds": options.authorization.max_idle_ttl_seconds,
+        }
+    })
+}
+
+/// Trusted host request for one immutable, connection-bound action surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct TrustedSessionOptions {
     pub public_session: String,
+    pub mode: SessionPermissionMode,
+    pub ttl_seconds: u64,
+    pub idle_ttl_seconds: u64,
     #[uniffi(default = None)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy: Option<String>,
+    pub capability_manifest_path: Option<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -642,10 +649,35 @@ pub struct PrivateWorkerOptions {
     pub host_bundle_id: String,
     pub startup_timeout_ms: Option<u64>,
     pub shutdown_timeout_ms: Option<u64>,
-    #[uniffi(default = None)]
-    pub policy: Option<String>,
+    pub configured_driver: ConfiguredDriverOptions,
     pub environment: Vec<EmbeddedEnvironmentVariable>,
     pub inherit_stderr: bool,
+}
+
+/// Rust-only host configuration used by the standalone daemon. Language
+/// bindings intentionally receive the smaller [`DriverOptions`] record.
+pub struct DriverHostOptions {
+    pub cursor: cursor_overlay::CursorConfig,
+    /// The runtime owner is the embedding/direct host, so macOS permission
+    /// checks are status-only (the host owns all request/restart UX) and
+    /// Windows `check_permissions.source` attributes the call to `host` rather
+    /// than the standalone `cua-driver serve` daemon.
+    pub host_owns_permission_ux: bool,
+    /// Advisory host identity shown in `check_permissions.source` diagnostics.
+    /// It never grants authority and is carried as immutable runtime
+    /// configuration so private workers do not mutate process-global
+    /// environment state.
+    pub host_bundle_id: Option<String>,
+    pub prepare_desktop_environment: bool,
+    /// Temporary compatibility hook for daemon-only administrative tools.
+    /// Desktop operations must live behind the typed SDK contract instead.
+    pub register_host_tools: Option<fn(&mut cua_driver_core::wire::Wire)>,
+    /// Constructor-only authorization surface supplied by a trusted Rust
+    /// host. It is never exposed through UniFFI, MCP, CLI arguments, or
+    /// transport metadata.
+    pub authorization_host: Option<Arc<dyn DriverAuthorizationHost>>,
+    /// Optional content-free activity callback supplied by a trusted host.
+    pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
 
 /// Runtime that imported the shared UniFFI SDK library. The language package
@@ -678,6 +710,16 @@ struct CaptureFilter {
     include_window_ids: Vec<u64>,
     #[uniffi(default = false)]
     include_menu_bar: bool,
+}
+
+#[uniffi::remote(Record)]
+struct ExcludedAppsPolicy {
+    #[uniffi(default = false)]
+    password_managers: bool,
+    #[uniffi(default = [])]
+    exclude_bundle_ids: Vec<String>,
+    #[uniffi(default = [])]
+    exclude_pids: Vec<u32>,
 }
 
 fn filtered_arguments<T: ToolInput>(input: T, filter: CaptureFilter) -> Result<Value, DriverError> {
@@ -956,22 +998,117 @@ impl CuaDriver {
         create_for_client(options, DaemonClientKind::Unknown)
     }
 
-    /// Create an embedded runtime with optional, host-owned prompts and activity notices.
+    /// Add an application exclusion ceiling to every session of an embedded runtime.
     #[uniffi::constructor]
-    pub fn create_with_permission_ui(
-        ui: Option<Box<dyn PermissionUI>>,
-        observer: Option<Box<dyn DriverActivityObserver>>,
-        client_kind: Option<SdkClientKind>,
+    pub fn create_with_excluded_apps(policy: ExcludedAppsPolicy) -> Result<Arc<Self>, DriverError> {
+        create_with_policy(serde_json::json!({"excluded_apps": policy}))
+    }
+
+    /// Load the same restrictions document accepted by CUA_DRIVER_POLICY_FILE.
+    #[uniffi::constructor]
+    pub fn create_with_policy_file(path: String) -> Result<Arc<Self>, DriverError> {
+        create_with_policy(serde_json::json!({"policy_file": path}))
+    }
+
+    /// Create a same-process runtime with an explicit immutable authorization
+    /// ceiling. This is a trusted host constructor and is not exposed as an
+    /// agent tool. Existing `create()` callers remain unchanged.
+    #[uniffi::constructor]
+    pub fn create_configured(options: ConfiguredDriverOptions) -> Result<Arc<Self>, DriverError> {
+        create_configured_for_client(options, DaemonClientKind::Unknown)
+    }
+
+    /// Create a configured same-process runtime with an optional residual
+    /// authorization callback supplied by trusted embedding-host code.
+    ///
+    /// The callback object is immutable runtime configuration. Applications
+    /// must not expose it to an agent or implement it using ordinary MCP
+    /// elicitation, model-visible stdio, or an auto-accepting callback.
+    #[uniffi::constructor]
+    pub fn create_configured_with_authorization_host(
+        options: ConfiguredDriverOptions,
+        host: Arc<dyn DriverAuthorizationHost>,
     ) -> Result<Arc<Self>, DriverError> {
-        let mut options = RuntimeOptions::embedded();
-        options.permission_ui = ui.map(Arc::from);
-        options.activity_observer = observer.map(Arc::from);
-        Ok(Arc::new(Self {
-            backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(options)?)),
-            client_kind: client_kind
-                .map(Into::into)
-                .unwrap_or(DaemonClientKind::Unknown),
-        }))
+        create_configured_with_authorization_host_for_client(
+            options,
+            host,
+            DaemonClientKind::Unknown,
+        )
+    }
+
+    /// Create a configured same-process runtime with a content-free activity
+    /// observer supplied by trusted embedding-host code.
+    #[uniffi::constructor]
+    pub fn create_configured_with_activity_observer(
+        options: ConfiguredDriverOptions,
+        observer: Arc<dyn DriverActivityObserver>,
+    ) -> Result<Arc<Self>, DriverError> {
+        create_configured_with_activity_observer_for_client(
+            options,
+            observer,
+            DaemonClientKind::Unknown,
+        )
+    }
+
+    /// Create a configured same-process runtime with both residual
+    /// authorization and content-free activity callbacks.
+    #[uniffi::constructor]
+    pub fn create_configured_with_host_integrations(
+        options: ConfiguredDriverOptions,
+        host: Arc<dyn DriverAuthorizationHost>,
+        observer: Arc<dyn DriverActivityObserver>,
+    ) -> Result<Arc<Self>, DriverError> {
+        create_configured_with_host_integrations_for_client(
+            options,
+            host,
+            observer,
+            DaemonClientKind::Unknown,
+        )
+    }
+
+    /// Language-package entry point for a configured protected-host runtime.
+    #[uniffi::constructor]
+    pub fn create_configured_with_authorization_host_and_client_kind(
+        options: ConfiguredDriverOptions,
+        host: Arc<dyn DriverAuthorizationHost>,
+        client_kind: SdkClientKind,
+    ) -> Result<Arc<Self>, DriverError> {
+        create_configured_with_authorization_host_for_client(options, host, client_kind.into())
+    }
+
+    /// Language-package entry point for a configured activity-observer runtime.
+    #[uniffi::constructor]
+    pub fn create_configured_with_activity_observer_and_client_kind(
+        options: ConfiguredDriverOptions,
+        observer: Arc<dyn DriverActivityObserver>,
+        client_kind: SdkClientKind,
+    ) -> Result<Arc<Self>, DriverError> {
+        create_configured_with_activity_observer_for_client(options, observer, client_kind.into())
+    }
+
+    /// Language-package entry point for both trusted host callbacks.
+    #[uniffi::constructor]
+    pub fn create_configured_with_host_integrations_and_client_kind(
+        options: ConfiguredDriverOptions,
+        host: Arc<dyn DriverAuthorizationHost>,
+        observer: Arc<dyn DriverActivityObserver>,
+        client_kind: SdkClientKind,
+    ) -> Result<Arc<Self>, DriverError> {
+        create_configured_with_host_integrations_for_client(
+            options,
+            host,
+            observer,
+            client_kind.into(),
+        )
+    }
+
+    /// Language-package entry point for an explicitly configured runtime.
+    #[uniffi::constructor]
+    pub fn create_configured_with_client_kind(
+        options: ConfiguredDriverOptions,
+        client_kind: SdkClientKind,
+    ) -> Result<Arc<Self>, DriverError> {
+        create_configured_for_client(options, client_kind.into())
     }
 
     /// Language-package entry point for the same-process runtime. The wrapper
@@ -1051,14 +1188,97 @@ impl CuaDriver {
     }
 }
 
+fn create_with_policy(options: Value) -> Result<Arc<CuaDriver>, DriverError> {
+    cua_driver_core::restrictions::validate_startup_authorization().map_err(|e| {
+        DriverError::Configuration {
+            reason: e.to_string(),
+        }
+    })?;
+    Ok(Arc::new(CuaDriver {
+        backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(options)?)),
+        client_kind: DaemonClientKind::Unknown,
+    }))
+}
+
 fn create_for_client(
     _options: Option<DriverOptions>,
     client_kind: DaemonClientKind,
 ) -> Result<Arc<CuaDriver>, DriverError> {
+    cua_driver_core::restrictions::validate_startup_authorization().map_err(|error| {
+        DriverError::Configuration {
+            reason: format!("authorization configuration is invalid: {error}"),
+        }
+    })?;
     Ok(Arc::new(CuaDriver {
         backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(
             serde_json::json!({}),
         )?)),
+        client_kind,
+    }))
+}
+
+fn create_configured_for_client(
+    options: ConfiguredDriverOptions,
+    client_kind: DaemonClientKind,
+) -> Result<Arc<CuaDriver>, DriverError> {
+    let native_options = configured_driver_options_json(&options);
+    Ok(Arc::new(CuaDriver {
+        backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(
+            native_options,
+        )?)),
+        client_kind,
+    }))
+}
+
+fn create_configured_with_authorization_host_for_client(
+    options: ConfiguredDriverOptions,
+    host: Arc<dyn DriverAuthorizationHost>,
+    client_kind: DaemonClientKind,
+) -> Result<Arc<CuaDriver>, DriverError> {
+    let provider = authorization_host::SdkDriverAuthorizationHost::new(host);
+    Ok(Arc::new(CuaDriver {
+        backend: DriverBackend::Embedded(Arc::new(
+            NativeAbiDriver::create_configured_with_authorization_provider(
+                configured_driver_options_json(&options),
+                provider,
+                None,
+            )?,
+        )),
+        client_kind,
+    }))
+}
+
+fn create_configured_with_activity_observer_for_client(
+    options: ConfiguredDriverOptions,
+    observer: Arc<dyn DriverActivityObserver>,
+    client_kind: DaemonClientKind,
+) -> Result<Arc<CuaDriver>, DriverError> {
+    Ok(Arc::new(CuaDriver {
+        backend: DriverBackend::Embedded(Arc::new(
+            NativeAbiDriver::create_configured_with_activity_observer(
+                configured_driver_options_json(&options),
+                observer,
+            )?,
+        )),
+        client_kind,
+    }))
+}
+
+fn create_configured_with_host_integrations_for_client(
+    options: ConfiguredDriverOptions,
+    host: Arc<dyn DriverAuthorizationHost>,
+    observer: Arc<dyn DriverActivityObserver>,
+    client_kind: DaemonClientKind,
+) -> Result<Arc<CuaDriver>, DriverError> {
+    let provider = authorization_host::SdkDriverAuthorizationHost::new(host);
+    Ok(Arc::new(CuaDriver {
+        backend: DriverBackend::Embedded(Arc::new(
+            NativeAbiDriver::create_configured_with_authorization_provider(
+                configured_driver_options_json(&options),
+                provider,
+                Some(observer),
+            )?,
+        )),
         client_kind,
     }))
 }
@@ -1089,7 +1309,7 @@ fn create_private_worker_for_client(
         options.host_bundle_id,
         options.startup_timeout_ms,
         options.shutdown_timeout_ms,
-        options.policy,
+        options.configured_driver,
         options.environment,
         options.inherit_stderr,
     )?;
@@ -1108,7 +1328,20 @@ impl CuaDriver {
     /// cannot dispatch actions, own sessions, or bypass interactive-desktop
     /// admission.
     pub fn inspect_host_tools(options: DriverHostOptions) -> Value {
-        runtime::tool_inventory(options)
+        runtime::tool_inventory(RuntimeOptions {
+            restrictions: None,
+            cursor: options.cursor,
+            host_owns_permission_ux: options.host_owns_permission_ux,
+            host_bundle_id: options.host_bundle_id,
+            prepare_desktop_environment: options.prepare_desktop_environment,
+            register_host_tools: options.register_host_tools,
+            authorization_ceiling: None,
+            compatibility_authorization: None,
+            authorization_host: authorization_host::SdkDriverAuthorizationHost::adapt(
+                options.authorization_host,
+            ),
+            activity_observer: options.activity_observer,
+        })
     }
 
     /// Rust-only constructor for a transport adapter that exchanges generated
@@ -1130,7 +1363,13 @@ impl CuaDriver {
     ) -> Result<Arc<CuaDriverSession>, DriverError> {
         match &self.backend {
             DriverBackend::Embedded(runtime) => {
-                let native_options = serde_json::json!(options);
+                let native_options = serde_json::json!({
+                    "public_session": options.public_session,
+                    "mode": options.mode.as_str(),
+                    "ttl_seconds": options.ttl_seconds,
+                    "idle_ttl_seconds": options.idle_ttl_seconds,
+                    "capability_manifest_path": options.capability_manifest_path,
+                });
                 Ok(Arc::new(CuaDriverSession {
                     backend: SessionBackend::Embedded(Arc::new(
                         runtime.create_session(native_options)?,
@@ -1173,15 +1412,31 @@ impl CuaDriver {
     #[doc(hidden)]
     pub fn create_trusted_session_for_transport(
         &self,
-        request: cua_driver_core::wire::DelegatedSessionRequest,
+        options: TrustedSessionOptions,
+        transport_session: &str,
     ) -> Result<Arc<CuaDriverSession>, DriverError> {
         let DriverBackend::Embedded(runtime) = &self.backend else {
             return Err(DriverError::Configuration {
-                reason: "a trusted transport requires an embedded host runtime".into(),
+                reason:
+                    "stable trusted-session transport binding requires an embedded host runtime"
+                        .into(),
             });
         };
+        if transport_session.trim().is_empty() {
+            return Err(DriverError::Configuration {
+                reason: "trusted-session transport identity must not be empty".into(),
+            });
+        }
+        let native_options = serde_json::json!({
+            "public_session": options.public_session,
+            "mode": options.mode.as_str(),
+            "ttl_seconds": options.ttl_seconds,
+            "idle_ttl_seconds": options.idle_ttl_seconds,
+            "capability_manifest_path": options.capability_manifest_path,
+            "transport_session": transport_session,
+        });
         Ok(Arc::new(CuaDriverSession {
-            backend: SessionBackend::Embedded(Arc::new(runtime.bind(request)?)),
+            backend: SessionBackend::Embedded(Arc::new(runtime.create_session(native_options)?)),
         }))
     }
 
@@ -1215,27 +1470,95 @@ impl CuaDriver {
     /// retained for existing Rust callers.
     pub fn try_create_for_host(options: DriverHostOptions) -> Result<Arc<Self>, DriverError> {
         Ok(Arc::new(Self {
-            backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(options)?)),
+            backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
+                RuntimeOptions {
+                    restrictions: None,
+                    cursor: options.cursor,
+                    host_owns_permission_ux: options.host_owns_permission_ux,
+                    host_bundle_id: options.host_bundle_id,
+                    prepare_desktop_environment: options.prepare_desktop_environment,
+                    register_host_tools: options.register_host_tools,
+                    authorization_ceiling: None,
+                    compatibility_authorization: None,
+                    authorization_host: authorization_host::SdkDriverAuthorizationHost::adapt(
+                        options.authorization_host,
+                    ),
+                    activity_observer: options.activity_observer,
+                },
+            )?)),
             client_kind: DaemonClientKind::Unknown,
         }))
     }
 
-    /// Local control surface for the process that owns the runtime.
-    #[doc(hidden)]
-    pub fn local_status(&self, client: &cua_driver_core::driver::Client) -> DaemonStatus {
-        if let Some(runtime) = self.local_runtime() {
-            runtime.sweep(cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL);
-            // A startup grant can predate the client's first tool call.
-            runtime.permissions.policies(client);
-        }
-        DaemonStatus {
-            permissions_pending: self.permissions_pending_result().is_some(),
-            grant_count: client.grant_count() as u64,
-        }
+    /// Construct a runtime for a service adapter that can bind trusted
+    /// sessions after authenticating an accepted connection.
+    ///
+    /// The service's existing process mode remains the compatibility mode and
+    /// the only delegated mode. Mixed ceilings require the explicit configured
+    /// constructor and are never inferred from a caller request.
+    pub fn try_create_service_for_host(
+        options: DriverHostOptions,
+    ) -> Result<Arc<Self>, DriverError> {
+        let mode =
+            cua_driver_core::restrictions::configured_permission_mode().map_err(|error| {
+                DriverError::Configuration {
+                    reason: format!("authorization configuration is invalid: {error}"),
+                }
+            })?;
+        let manifest = cua_driver_core::restrictions::configured_capability_manifest()
+            .map_err(|error| DriverError::Configuration { reason: error })?;
+        let ceiling = cua_driver_core::wire::SessionModeCeiling::for_trusted_sessions(
+            [mode],
+            mode == cua_driver_core::restrictions::PermissionMode::Unrestricted,
+            std::time::Duration::from_secs(24 * 60 * 60),
+            std::time::Duration::from_secs(60 * 60),
+        )
+        .map_err(|reason| DriverError::Configuration { reason })?;
+        Ok(Arc::new(Self {
+            backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
+                RuntimeOptions {
+                    restrictions: None,
+                    cursor: options.cursor,
+                    host_owns_permission_ux: options.host_owns_permission_ux,
+                    host_bundle_id: options.host_bundle_id,
+                    prepare_desktop_environment: options.prepare_desktop_environment,
+                    register_host_tools: options.register_host_tools,
+                    authorization_ceiling: Some(ceiling),
+                    compatibility_authorization: Some((mode, manifest)),
+                    authorization_host: authorization_host::SdkDriverAuthorizationHost::adapt(
+                        options.authorization_host,
+                    ),
+                    activity_observer: options.activity_observer,
+                },
+            )?)),
+            client_kind: DaemonClientKind::Unknown,
+        }))
     }
 
-    pub fn local_permissions(&self) -> Option<Arc<cua_driver_core::driver::Permissions>> {
-        Some(self.local_runtime()?.permissions.clone())
+    /// Construct an explicitly authorized runtime with native host facilities
+    /// such as the cursor overlay. Directly supervised private workers use
+    /// this Rust-only entry point; generated-language callers cannot inject
+    /// host callbacks.
+    pub fn try_create_configured_for_host(
+        options: ConfiguredDriverOptions,
+        host: DriverHostOptions,
+    ) -> Result<Arc<Self>, DriverError> {
+        let native_options = configured_driver_options_json(&options);
+        Ok(Arc::new(Self {
+            backend: DriverBackend::Embedded(Arc::new(
+                NativeAbiDriver::create_configured_for_host(
+                    native_options,
+                    host.cursor,
+                    host.host_owns_permission_ux,
+                    host.host_bundle_id,
+                    host.prepare_desktop_environment,
+                    host.register_host_tools,
+                    authorization_host::SdkDriverAuthorizationHost::adapt(host.authorization_host),
+                    host.activity_observer,
+                )?,
+            )),
+            client_kind: DaemonClientKind::Unknown,
+        }))
     }
 }
 
@@ -1254,72 +1577,13 @@ pub fn create_trusted_session(
 
 #[uniffi::export(async_runtime = "tokio")]
 impl CuaDriver {
-    /// Replace this client's flat JSON policy and clear all its grants atomically.
-    pub async fn set_policy(&self, policy: String) -> Result<(), DriverError> {
-        let parsed = cua_driver_core::Policy::parse(&policy)
-            .map_err(|reason| DriverError::Configuration { reason })?;
-        match &self.backend {
-            DriverBackend::Embedded(_) => self
-                .local_runtime()
-                .filter(|r| r.is_running())
-                .ok_or(DriverError::Shutdown)?
-                .set_policy(parsed),
-            DriverBackend::Daemon(daemon) => {
-                let args =
-                    serde_json::from_str(&policy).map_err(|e| DriverError::Configuration {
-                        reason: e.to_string(),
-                    })?;
-                daemon
-                    .request("set_policy", None, Some(args), self.client_kind)
-                    .await?;
-            }
-            _ => {
-                return Err(DriverError::Configuration {
-                    reason: "policy control requires an embedded driver or local daemon".into(),
-                })
-            }
-        }
-        Ok(())
-    }
-
-    /// Inspect the running permission gate without initiating an OS prompt.
-    pub async fn daemon_status(&self) -> Result<DaemonStatus, DriverError> {
-        match &self.backend {
-            DriverBackend::Embedded(_) => {
-                let runtime = self
-                    .local_runtime()
-                    .filter(|r| r.is_running())
-                    .ok_or(DriverError::Shutdown)?;
-                Ok(self.local_status(&runtime.permissions.local))
-            }
-            DriverBackend::Daemon(daemon) => serde_json::from_value(
-                daemon
-                    .request("status", None, None, self.client_kind)
-                    .await?,
-            )
-            .map_err(|e| DriverError::Protocol {
-                reason: e.to_string(),
-            }),
-            _ => Err(DriverError::Configuration {
-                reason: "status requires an embedded driver or local daemon".into(),
-            }),
-        }
-    }
-
     pub async fn metadata(&self) -> Result<DriverMetadata, DriverError> {
         match &self.backend {
             DriverBackend::Embedded(runtime) => runtime.metadata(),
             DriverBackend::PrivateWorker(worker) => worker.metadata().await,
             DriverBackend::Remote(remote) => remote.metadata().await,
             DriverBackend::Daemon(daemon) => {
-                let metadata: DaemonMetadata = serde_json::from_value(
-                    daemon
-                        .request("metadata", None, None, self.client_kind)
-                        .await?,
-                )
-                .map_err(|e| DriverError::Protocol {
-                    reason: e.to_string(),
-                })?;
+                let metadata = daemon.compatible_metadata().await?;
                 Ok(DriverMetadata {
                     driver_version: metadata.driver_version,
                     contract_version: metadata.contract_version,
@@ -1361,7 +1625,37 @@ impl CuaDriver {
             DriverBackend::PrivateWorker(worker) => worker.list_tools().await?,
             DriverBackend::Remote(remote) => remote.list_tools().await?,
             DriverBackend::Daemon(daemon) => {
-                daemon.request("list", None, None, self.client_kind).await?
+                daemon.compatible_metadata().await?;
+                let socket_path = daemon.socket_path.clone();
+                let request_path = socket_path.clone();
+                let request = DaemonRequest {
+                    method: "list".into(),
+                    name: None,
+                    args: None,
+                    session_id: Some(daemon.transport_session.clone()),
+                    observation_origin: Some(ToolObservationOrigin::Direct),
+                    client_kind: Some(self.client_kind),
+                    display_frame_path: None,
+                    display_frame_info: None,
+                };
+                let response =
+                    tokio::task::spawn_blocking(move || send_request(&request_path, &request))
+                        .await
+                        .map_err(|error| DriverError::Protocol {
+                            reason: format!("list task failed: {error}"),
+                        })?
+                        .map_err(|error| DriverError::Transport {
+                            socket_path,
+                            reason: error.to_string(),
+                        })?;
+                if !response.ok {
+                    return Err(DriverError::Protocol {
+                        reason: response
+                            .error
+                            .unwrap_or_else(|| "list request failed".into()),
+                    });
+                }
+                response.result.unwrap_or(Value::Null)
             }
         };
         serde_json::to_string(&result).map_err(|error| DriverError::Protocol {
@@ -1381,9 +1675,37 @@ impl CuaDriver {
             DriverBackend::PrivateWorker(worker) => worker.list_host_sessions().await?,
             DriverBackend::Remote(remote) => remote.list_host_sessions().await?,
             DriverBackend::Daemon(daemon) => {
-                daemon
-                    .request("sessions_list", None, None, self.client_kind)
-                    .await?
+                daemon.compatible_metadata().await?;
+                let socket_path = daemon.socket_path.clone();
+                let request_path = socket_path.clone();
+                let request = DaemonRequest {
+                    method: "sessions_list".into(),
+                    name: None,
+                    args: None,
+                    session_id: None,
+                    observation_origin: Some(ToolObservationOrigin::Direct),
+                    client_kind: Some(self.client_kind),
+                    display_frame_path: None,
+                    display_frame_info: None,
+                };
+                let response =
+                    tokio::task::spawn_blocking(move || send_request(&request_path, &request))
+                        .await
+                        .map_err(|error| DriverError::Protocol {
+                            reason: format!("host session listing task failed: {error}"),
+                        })?
+                        .map_err(|error| DriverError::Transport {
+                            socket_path,
+                            reason: error.to_string(),
+                        })?;
+                if !response.ok {
+                    return Err(DriverError::Protocol {
+                        reason: response
+                            .error
+                            .unwrap_or_else(|| "host session listing failed".into()),
+                    });
+                }
+                response.result.unwrap_or(Value::Null)
             }
         };
         serde_json::to_string(&result).map_err(|error| DriverError::Protocol {
@@ -1425,13 +1747,13 @@ impl CuaDriver {
     }
 
     /// Stop accepting new embedded operations. Repeated calls are harmless;
-    /// daemon clients release their connection without stopping the daemon.
+    /// daemon compatibility clients do not own the daemon and therefore no-op.
     pub async fn shutdown(&self) -> Result<(), DriverError> {
         match &self.backend {
             DriverBackend::Embedded(runtime) => runtime.shutdown().await?,
             DriverBackend::PrivateWorker(worker) => worker.shutdown().await?,
             DriverBackend::Remote(remote) => remote.shutdown().await?,
-            DriverBackend::Daemon(daemon) => *daemon.link.lock().await = Link::Closed,
+            DriverBackend::Daemon(_) => {}
         }
         Ok(())
     }
@@ -1720,9 +2042,44 @@ impl CuaDriver {
             DriverBackend::PrivateWorker(worker) => worker.invoke(name, arguments, None).await,
             DriverBackend::Remote(remote) => remote.invoke(name, arguments).await,
             DriverBackend::Daemon(daemon) => {
-                daemon
-                    .request("call", Some(name), Some(arguments), self.client_kind)
-                    .await
+                daemon.compatible_metadata().await?;
+                let socket_path = daemon.socket_path.clone();
+                let request_path = socket_path.clone();
+                let request = DaemonRequest {
+                    method: "call".into(),
+                    name: Some(name.into()),
+                    args: Some(arguments),
+                    session_id: Some(daemon.transport_session.clone()),
+                    observation_origin: Some(ToolObservationOrigin::Direct),
+                    client_kind: Some(self.client_kind),
+                    display_frame_path: None,
+                    display_frame_info: None,
+                };
+                let response =
+                    tokio::task::spawn_blocking(move || send_request(&request_path, &request))
+                        .await
+                        .map_err(|error| DriverError::Protocol {
+                            reason: format!("{name} transport task failed: {error}"),
+                        })?
+                        .map_err(|error| DriverError::Transport {
+                            socket_path,
+                            reason: error.to_string(),
+                        })?;
+                if !response.ok {
+                    return Err(DriverError::Tool {
+                        tool: name.into(),
+                        message: response
+                            .error
+                            .unwrap_or_else(|| "daemon rejected the request".into()),
+                        error_code: response
+                            .exit_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_default(),
+                    });
+                }
+                response.result.ok_or_else(|| DriverError::Protocol {
+                    reason: format!("{name} response omitted result"),
+                })
             }
         }
     }
@@ -2037,7 +2394,7 @@ mod tests {
             let mut metadata_writer = metadata_stream;
             writeln!(metadata_writer, "{}", metadata_response).unwrap();
 
-            let stream = metadata_writer;
+            let (stream, _) = listener.accept().unwrap();
             let mut line = String::new();
             BufReader::new(stream.try_clone().unwrap())
                 .read_line(&mut line)
@@ -2048,6 +2405,20 @@ mod tests {
             request
         });
         (directory, socket.to_string_lossy().into_owned(), handle)
+    }
+
+    fn configured_standard_driver() -> Arc<CuaDriver> {
+        CuaDriver::create_configured(ConfiguredDriverOptions {
+            authorization: RuntimeAuthorizationOptions {
+                allowed_modes: vec![SessionPermissionMode::Standard],
+                compatibility_mode: SessionPermissionMode::Standard,
+                compatibility_capability_manifest_path: None,
+                unrestricted_acknowledged: false,
+                max_session_ttl_seconds: 60,
+                max_idle_ttl_seconds: 30,
+            },
+        })
+        .unwrap()
     }
 
     #[cfg(target_os = "windows")]
@@ -2101,7 +2472,7 @@ mod tests {
         });
 
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.blocking_lock();
-        let driver = CuaDriver::create(None).unwrap();
+        let driver = configured_standard_driver();
         // Keep the temporary directory alive until after the screenshot has
         // been read; the path itself is passed through the public ABI.
         let directory = tempfile::tempdir().unwrap();
@@ -2248,9 +2619,9 @@ mod tests {
         });
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Default)]
     struct RecordingActivityObserver {
-        events: Arc<std::sync::Mutex<Vec<DriverActivityEvent>>>,
+        events: std::sync::Mutex<Vec<DriverActivityEvent>>,
     }
 
     impl DriverActivityObserver for RecordingActivityObserver {
@@ -2287,10 +2658,21 @@ mod tests {
     #[tokio::test]
     async fn activity_observer_receives_only_content_free_authorization_metadata() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let observer = RecordingActivityObserver::default();
-        let driver =
-            CuaDriver::create_with_permission_ui(None, Some(Box::new(observer.clone())), None)
-                .unwrap();
+        let observer = Arc::new(RecordingActivityObserver::default());
+        let driver = CuaDriver::create_configured_with_activity_observer(
+            ConfiguredDriverOptions {
+                authorization: RuntimeAuthorizationOptions {
+                    allowed_modes: vec![SessionPermissionMode::Standard],
+                    compatibility_mode: SessionPermissionMode::Standard,
+                    compatibility_capability_manifest_path: None,
+                    unrestricted_acknowledged: false,
+                    max_session_ttl_seconds: 60,
+                    max_idle_ttl_seconds: 30,
+                },
+            },
+            observer.clone(),
+        )
+        .unwrap();
 
         driver
             .call_tool("health_report".into(), "{}".into())
@@ -2304,6 +2686,20 @@ mod tests {
         assert_eq!(events[0].risk_class, "r0");
         assert!(events[0].public_session.is_none());
         assert!(events[0].refusal_code.is_none());
+    }
+
+    fn configured_unrestricted_driver() -> Arc<CuaDriver> {
+        CuaDriver::create_configured(ConfiguredDriverOptions {
+            authorization: RuntimeAuthorizationOptions {
+                allowed_modes: vec![SessionPermissionMode::Unrestricted],
+                compatibility_mode: SessionPermissionMode::Unrestricted,
+                compatibility_capability_manifest_path: None,
+                unrestricted_acknowledged: true,
+                max_session_ttl_seconds: 60,
+                max_idle_ttl_seconds: 30,
+            },
+        })
+        .unwrap()
     }
 
     struct SlowHostTool;
@@ -2409,8 +2805,7 @@ mod tests {
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: Some(register_trusted_cancellation_tool),
-            permission_ui: None,
-            managed_floor: None,
+            authorization_host: None,
             activity_observer: None,
         })
         .unwrap();
@@ -2457,8 +2852,7 @@ mod tests {
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: None,
-            permission_ui: None,
-            managed_floor: None,
+            authorization_host: None,
             activity_observer: None,
         });
         assert!(inventory["tools"]
@@ -2552,8 +2946,7 @@ mod tests {
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: Some(register_slow_host_tool),
-            permission_ui: None,
-            managed_floor: None,
+            authorization_host: None,
             activity_observer: None,
         })
         .unwrap();
@@ -2626,24 +3019,37 @@ mod tests {
     async fn direct_runtimes_have_independent_sessions_and_shutdown() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         let hook_baseline = cua_driver_core::session::session_end_hook_count();
-        let first = CuaDriver::create(None).unwrap();
-        let second = CuaDriver::create(None).unwrap();
+        let first = configured_standard_driver();
+        let second = CuaDriver::create_configured(ConfiguredDriverOptions {
+            authorization: RuntimeAuthorizationOptions {
+                allowed_modes: vec![
+                    SessionPermissionMode::Standard,
+                    SessionPermissionMode::Unrestricted,
+                ],
+                compatibility_mode: SessionPermissionMode::Standard,
+                compatibility_capability_manifest_path: None,
+                unrestricted_acknowledged: true,
+                max_session_ttl_seconds: 60,
+                max_idle_ttl_seconds: 30,
+            },
+        })
+        .unwrap();
         let first_session = first
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "same-public-label".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             })
             .unwrap();
         let second_session = second
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "same-public-label".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Unrestricted,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -2677,24 +3083,24 @@ mod tests {
         );
 
         if std::env::var("CUA_REQUIRE_GUI").as_deref() == Ok("1") {
-            let first_windows = first_session
+            let standard_windows = first_session
                 .call_tool("list_windows".into(), "{}".into())
                 .await
                 .unwrap();
             assert!(
-                !first_windows.is_error,
-                "first runtime could not inspect the GUI: code={:?} text={}",
-                first_windows.error_code, first_windows.text
+                !standard_windows.is_error,
+                "promptless standard mode could not inspect the GUI: code={:?} text={}",
+                standard_windows.error_code, standard_windows.text
             );
 
-            let second_windows = second_session
+            let unrestricted_windows = second_session
                 .call_tool("list_windows".into(), "{}".into())
                 .await
                 .unwrap();
             assert!(
-                !second_windows.is_error,
-                "second runtime could not inspect the GUI: {}",
-                second_windows.text
+                !unrestricted_windows.is_error,
+                "explicitly acknowledged unrestricted runtime could not inspect the GUI: {}",
+                unrestricted_windows.text
             );
         }
 
@@ -2779,14 +3185,14 @@ mod tests {
     #[tokio::test]
     async fn trusted_session_idle_ttl_reaches_the_lifecycle_contract() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = CuaDriver::create(None).unwrap();
+        let driver = configured_standard_driver();
         let session = driver
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-lifecycle-ttl".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":2}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 2,
+                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -2817,24 +3223,34 @@ mod tests {
     #[tokio::test]
     async fn authorization_expiry_in_one_runtime_does_not_affect_another() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let expiring = CuaDriver::create(None).unwrap();
-        let stable = CuaDriver::create(None).unwrap();
+        let expiring = CuaDriver::create_configured(ConfiguredDriverOptions {
+            authorization: RuntimeAuthorizationOptions {
+                allowed_modes: vec![SessionPermissionMode::Standard],
+                compatibility_mode: SessionPermissionMode::Standard,
+                compatibility_capability_manifest_path: None,
+                unrestricted_acknowledged: false,
+                max_session_ttl_seconds: 2,
+                max_idle_ttl_seconds: 2,
+            },
+        })
+        .unwrap();
+        let stable = configured_standard_driver();
         let expiring_session = expiring
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "expiry-isolation".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":1,"idle_timeout":1}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 1,
+                idle_ttl_seconds: 1,
+                capability_manifest_path: None,
             })
             .unwrap();
         let stable_session = stable
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "expiry-isolation".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -2859,16 +3275,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_session_close_can_race_with_invoke_without_invalidating_the_handle() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = CuaDriver::create(None).unwrap();
+        let driver = configured_standard_driver();
 
         for iteration in 0..64 {
             let session = driver
                 .create_trusted_session(TrustedSessionOptions {
                     public_session: format!("close-race-{iteration}"),
-                    policy: Some(
-                        r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                            .into(),
-                    ),
+                    mode: SessionPermissionMode::Standard,
+                    ttl_seconds: 60,
+                    idle_ttl_seconds: 30,
+                    capability_manifest_path: None,
                 })
                 .unwrap();
             let barrier = Arc::new(tokio::sync::Barrier::new(3));
@@ -2904,14 +3320,27 @@ mod tests {
     #[tokio::test]
     async fn trusted_session_is_bound_in_memory_and_rejects_public_id_substitution() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = CuaDriver::create(None).unwrap();
+        let driver = CuaDriver::create_configured(ConfiguredDriverOptions {
+            authorization: RuntimeAuthorizationOptions {
+                allowed_modes: vec![
+                    SessionPermissionMode::Standard,
+                    SessionPermissionMode::Unrestricted,
+                ],
+                compatibility_mode: SessionPermissionMode::Standard,
+                compatibility_capability_manifest_path: None,
+                unrestricted_acknowledged: true,
+                max_session_ttl_seconds: 60,
+                max_idle_ttl_seconds: 30,
+            },
+        })
+        .unwrap();
         let session = driver
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-a".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -2950,28 +3379,28 @@ mod tests {
         assert!(matches!(
             driver.create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-a".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into()
-                ),
+                mode: SessionPermissionMode::Unrestricted,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             }),
             Err(DriverError::Configuration { .. })
         ));
-        let other = driver
+        let unrestricted = driver
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-b".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Unrestricted,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             })
             .unwrap();
-        let other_result = other
+        let unrestricted_result = unrestricted
             .call_tool("health_report".into(), "{}".into())
             .await
             .unwrap();
         assert_ne!(
-            other_result.error_code.as_deref(),
+            unrestricted_result.error_code.as_deref(),
             Some("permission_denied")
         );
         driver.shutdown().await.unwrap();
@@ -2981,7 +3410,7 @@ mod tests {
         ));
         session.close();
         session.close();
-        other.close();
+        unrestricted.close();
     }
 
     #[tokio::test]
@@ -3396,10 +3825,10 @@ mod tests {
         let session = driver
             .create_remote_trusted_session(TrustedSessionOptions {
                 public_session: "remote-bound".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             })
             .await
             .unwrap();
@@ -3497,8 +3926,8 @@ mod tests {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         // This test is about the unavailable host-owned cursor facility, not
         // protected input admission. Use an explicitly acknowledged
-        // embedded runtime so the call reaches that platform invariant.
-        let driver = CuaDriver::create(None).unwrap();
+        // unrestricted runtime so the call reaches that platform invariant.
+        let driver = configured_unrestricted_driver();
         for (tool, arguments) in [
             (
                 "set_agent_cursor",
@@ -3543,7 +3972,7 @@ mod tests {
     #[tokio::test]
     async fn direct_macos_runtime_leaves_capture_permission_to_the_host() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = CuaDriver::create(None).unwrap();
+        let driver = configured_unrestricted_driver();
         let permissions = driver
             .call_tool(
                 "check_permissions".into(),
@@ -3612,10 +4041,10 @@ mod tests {
         let error = match driver
             .create_remote_trusted_session(TrustedSessionOptions {
                 public_session: "must-not-bind".into(),
-                policy: Some(
-                    r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#
-                        .into(),
-                ),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             })
             .await
         {

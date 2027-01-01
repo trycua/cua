@@ -11,7 +11,7 @@ use crate::{
     virtual_display,
 };
 use core_graphics::display::CGDisplay;
-use cua_driver_core::{desktop_state::Dispatch, image_utils::RgbaFrame, Policy};
+use cua_driver_core::{desktop_state::Dispatch, image_utils::RgbaFrame, Restrictions};
 use serde_json::json;
 use std::{
     io::{BufRead, BufReader},
@@ -353,9 +353,9 @@ fn verify_context(id: u32, pid: u32, target: u64, pixels: bool) -> anyhow::Resul
                 times[4]
             );
         }
-        let protected = crate::register_tools();
-        protected.set_policy(
-            Policy::parse(&serde_json::json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_pids":[pid]}}).to_string()).unwrap(),
+        let mut protected = crate::register_tools();
+        protected.narrow(
+            &Restrictions::parse(&format!("excluded_apps: {{exclude_pids: [{pid}]}}")).unwrap(),
         );
         let context = protected.invoke("active_context", json!({})).await;
         let data = context.structured_content.unwrap();

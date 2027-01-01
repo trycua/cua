@@ -18,14 +18,26 @@ from production_policy_proof import (
 )
 
 
+# cua-driver-core: policy.rs:391 via authorize_policy_layers ("{name} policy: ...") and
+# AuthorizationError::Denied; consent.rs:101 around session_manifest.rs:309.
+OUTSIDE_MANIFEST = {'code': 'bounded_resource_outside_manifest',
+                    'message': 'protected resource is outside the capability manifest: '
+                               'desktop pid 20 window 200 is outside the capability manifest'}
 REFUSALS = {
-    (case, app): {'code': 'permission_denied', 'message': f"Permission denied: tool '{tool}' denied by policy"}
-    for case in DENIALS for app, tool in (('calc', 'type_text'), ('inkscape', 'press_key'))
+    ('managed_deny', 'calc'): {'code': 'permission_denied',
+                               'message': "Permission denied: managed policy: tool 'type_text' is explicitly denied"},
+    ('managed_deny', 'inkscape'): {'code': 'permission_denied',
+                                   'message': "Permission denied: managed policy: tool 'press_key' is explicitly denied"},
+    **{(case, app): OUTSIDE_MANIFEST for case in ('resource_wrong_pid', 'resource_wrong_window')
+       for app in ('calc', 'inkscape')},
 }
 
 
 def refusal(candidate):
-    return dict(REFUSALS[candidate['case'], candidate['app']])
+    expected = dict(REFUSALS[candidate['case'], candidate['app']])
+    target = candidate['target']
+    expected['message'] = expected['message'].replace('pid 20 window 200', f"pid {target['pid']} window {target['window_id']}")
+    return expected
 
 
 def plan(case='resource_wrong_window', app='calc', mode='unrestricted'):
@@ -95,9 +107,9 @@ class PolicyTests(unittest.TestCase):
             candidate = plan('resource_wrong_window')
             candidate['target']['window_id'] = window_id
             self.assertEqual(verify_evidence(candidate, evidence(candidate))['result'], 'passed')
-            excluded = documents_for_case(candidate)[0]['rules'][0]['constraints']
-            self.assertNotEqual(excluded['window_id']['allowed'][0], window_id)
-            self.assertLessEqual(excluded['window_id']['allowed'][0], 2**64 - 1)
+            excluded = documents_for_case(candidate)[0]['resources']['desktop']['windows'][0]
+            self.assertNotEqual(excluded['window_id'], window_id)
+            self.assertLessEqual(excluded['window_id'], 2**64 - 1)
         for window_id in (True, 0, -1, 2**64):
             candidate = plan()
             candidate['target']['window_id'] = window_id
@@ -124,14 +136,14 @@ class PolicyTests(unittest.TestCase):
                         tools = ['get_window_state', 'type_text', 'press_key']
                         window = {'pid': 21 if case == 'resource_wrong_pid' else 20,
                                   'window_id': 201 if case == 'resource_wrong_window' else 200}
-                        scope = {key: {'allowed': [value]} for key, value in window.items()}
-                        rules = [{'tool': tool, 'decision': 'allow'} for tool in tools]
-                        self.assertEqual(manifest, {'ttl': 300, 'idle_timeout': 120,
-                                                    'rules': [{**r, 'constraints': scope} for r in rules]})
+                        self.assertEqual(manifest, {'version': 3, 'expires_after': '5m', 'idle_timeout': '2m',
+                                                    'allow': {'tools': tools},
+                                                    'resources': {'desktop': {'windows': [window]}}})
                         if case == 'managed_deny':
                             denied = 'type_text' if app == 'calc' else 'press_key'
-                            rules.insert(0, {'tool': denied, 'decision': 'deny'})
-                        self.assertEqual(managed, {'rules': rules} if case.startswith('managed_') else None)
+                            self.assertEqual(managed, {'allow': {'tools': tools}, 'deny': {'tools': [denied]}})
+                        else:
+                            self.assertEqual(managed, {'allow': {'tools': tools}} if case == 'managed_allow' else None)
 
     def test_plan_rejects_scope_escape_and_non_synthetic_document(self):
         mutations = [lambda p: p.update(disposable=False), lambda p: p.update(case='arbitrary'),
@@ -154,7 +166,7 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(expected_refusal(plan(case, app)), expected)
             core = {'isError': True, 'structuredContent': {'status': 'refused', 'refusal': expected}}
             self.assertEqual(check_refusal(core, expected),
-                             'core-admission')
+                             'core-admission' if expected['code'] == 'permission_denied' else 'core-resource-admission')
             invalid = [(dict(core, isError=False), 'must be an MCP error'),
                 (dict(core, structuredContent={'effect': 'refused', 'reason': expected['code']}), 'common policy refusal'),
                 (dict(core, structuredContent={**core['structuredContent'], 'delivery': {'mode': 'background'}}),
@@ -169,7 +181,7 @@ class PolicyTests(unittest.TestCase):
         flat = {'isError': True, 'structuredContent': {'code': 'permission_denied'},
                 'content': [{'type': 'text', 'text': expected['message']}]}
         self.assertEqual(check_refusal(flat, expected), 'mcp-tool-admission')
-        flat['content'][0]['text'] = expected['message'].replace('type_text', 'click')
+        flat['content'][0]['text'] = expected['message'].replace('managed', 'user')
         with self.assertRaisesRegex(AssertionError, 'wrong MCP permission refusal'):
             check_refusal(flat, expected)
 
@@ -179,9 +191,8 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
             directory = Path(temporary)
             def spawned(driver, path, profile):
-                self.assertNotIn(MANAGED_ENV, os.environ)
-                self.assertEqual(Path(profile['managed']), directory / 'managed.json')
-                self.assertEqual(json.loads((directory / 'managed.json').read_text()), managed)
+                self.assertEqual(os.environ[MANAGED_ENV], str((directory / 'managed.yaml').resolve()))
+                self.assertEqual(json.loads((directory / 'managed.yaml').read_text()), managed)
                 self.assertEqual(json.loads(Path(profile['manifest']).read_text()), manifest)
                 self.assertEqual(profile['mode'], 'unrestricted')
                 self.assertTrue(profile['acknowledge_unrestricted'] and profile['approve_manifest'])
@@ -234,9 +245,9 @@ class OracleTests(unittest.TestCase):
             'dropped_action': lambda e: e['actions'].pop(),
             'wrong_target': lambda e: e['actions'][0]['arguments'].update(window_id=201),
             'wrong_tool': lambda e: e['actions'][0].update(tool='click'),
-            'wrong_profile': lambda e: e['actions'][0]['configuration'][0]['rules'].clear(),
+            'wrong_profile': lambda e: e['actions'][0]['configuration'][0]['resources']['desktop'].update(windows=[]),
             'wrong_mode': lambda e: e['actions'][0].update(mode='standard'),
-            'refusal_code': lambda e: e['actions'][0]['response']['structuredContent']['refusal'].update(code='lane_busy'),
+            'refusal_code': lambda e: e['actions'][0]['response']['structuredContent']['refusal'].update(code='permission_denied'),
             'refusal_message': lambda e: e['actions'][0]['response']['structuredContent']['refusal'].update(message='denied'),
             'false_error_success': lambda e: e['actions'][1]['response'].update(isError=True),
             'partial': lambda e: e['actions'][1]['response']['structuredContent'].update(effect='partial'),

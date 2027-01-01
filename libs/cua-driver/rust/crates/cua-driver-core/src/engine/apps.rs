@@ -127,7 +127,7 @@ pub(crate) async fn discover<B: Os>(
     input: cua_driver_contract::AppDiscoveryInput,
 ) -> Result<ToolResult, ToolResult> {
     let os = os.clone();
-    let policy = session.and_then(|s| s.policies().exclusions());
+    let policy = session.and_then(|s| s.exclusions.clone());
     crate::desktop_state::spawn_blocking(move || {
         let mut apps = (input.defaults_only != Some(true)).then(|| os.applications());
         let candidates = os.preferred_app_candidates();

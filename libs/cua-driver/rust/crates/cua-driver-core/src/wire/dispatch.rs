@@ -6,7 +6,6 @@ use crate::{
     command::{Call, Pixels, Target},
     driver::{Body, Command, Life, Outcome, Refusal, Session, Source},
     os::Os,
-    policy::{self, Decision},
     protocol::ToolResult,
     security_prompt::PromptInput,
     session::SessionEndReason,
@@ -37,17 +36,10 @@ impl<B: Os> Bound for Session<B> {
         self.transition(Some(reason), None)
     }
     fn end_idle(&self, ttl: Duration) {
-        let policies = self.policies();
-        let idle = policies.idle().map_or(ttl, |d| d.min(ttl));
-        // A hard deadline also cancels pending prompts. Idle eviction must
-        // recheck the last activity and in-flight calls under the life lock.
-        self.transition(
-            Some(SessionEndReason::IdleTimeout),
-            (!policies.expired()).then_some(idle),
-        )
+        self.transition(Some(SessionEndReason::IdleTimeout), Some(ttl))
     }
-    fn expired(&self) -> bool {
-        self.expired()
+    fn permits_lifecycle(&self, name: &str, args: &Value) -> bool {
+        self.restrictions.decision(name, args) == crate::Decision::Allow
     }
     fn recording_active(&self) -> bool {
         self.driver
@@ -166,9 +158,8 @@ impl<B: Os> Session<B> {
     ) -> Result<ToolResult, ToolResult> {
         let step = step_explicit_window.is_some();
         let d = &self.driver.services;
-        let policies = self.policies();
-        let exclusions = policies.exclusions();
-        if let Some(policy) = exclusions
+        if let Some(policy) = self
+            .exclusions
             .as_ref()
             .filter(|_| !matches!(name, "stop_recording" | "screen_lock"))
         {
@@ -186,6 +177,12 @@ impl<B: Os> Session<B> {
             coerce_string_scalars(&def.input_schema, &mut args);
         }
         normalize_delivery_mode_args(def, &mut args);
+        if name == "browser_prepare" && self.restrictions.bounded() {
+            self.restrictions
+                .check(name, &args, &Default::default())
+                .map_err(|message| protected_refusal("permission_denied", &message))?;
+        }
+
         if let Some(arg) = unknown_argument(def, &args) {
             return Err(
                 ToolResult::error(format!("{name}: unknown {arg}")).with_structured(
@@ -203,7 +200,7 @@ impl<B: Os> Session<B> {
                 "cannot target the authorization process",
             ));
         }
-        if let Some(policy) = &exclusions {
+        if let Some(policy) = &self.exclusions {
             let pid = args["pid"]
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
@@ -215,7 +212,7 @@ impl<B: Os> Session<B> {
             &args,
             Some(self.id()),
             Some(&self.life.owner),
-            PromptInput::Refuse,
+            PromptInput::for_mode(self.mode),
             pixels,
         );
         if B::PLATFORM == cua_driver_contract::Platform::Macos
@@ -289,7 +286,9 @@ impl<B: Os> Session<B> {
                     {
                         HostBrowser::ExistingProfile
                     }
-                    "browser_cdp" => HostBrowser::Tab(crate::browser::TabTarget::for_host(&args)),
+                    "browser_cdp" if self.restrictions.bounded() => {
+                        HostBrowser::Tab(crate::browser::TabTarget::for_host(&args))
+                    }
                     _ => HostBrowser::None,
                 };
                 Body::Host(call.clone(), browser)
@@ -331,9 +330,9 @@ impl<B: Os> Session<B> {
                             &args,
                             self.id(),
                             &self.life.owner,
-                            self.life.client.clone(),
-                            policies.clone(),
-                            d.ui.is_some(),
+                            self.mode,
+                            self.restrictions.clone(),
+                            d.provider.is_some(),
                         )?)
                     }
                     "run_steps" => Body::Steps(crate::batch_tools::parse(self, &args)?),
@@ -356,18 +355,24 @@ impl<B: Os> Session<B> {
                 internal_view: view,
             })
         };
-        // Native decoding can reject a missing target before authorization.
-        // On that path, report a denial before suggesting how to retry.
-        let command = decode().map_err(|error| {
-            if operation.is_some() && policies.decision(name, &args) == Decision::Deny {
-                protected_refusal("permission_denied", &policy::denial_message(name))
-            } else {
-                error
-            }
-        })?;
-        let mut result = Box::pin(self.run_with(WireRequest(command), policies))
-            .await
+        let command = decode()?;
+        let attach = command.existing_profile();
+        let mut outcome = Box::pin(self.run(WireRequest(command))).await;
+        if let (Err(Refusal::NeedsConsent(prompt)), Some(provider)) = (&outcome, &d.provider) {
+            self.grant(prompt.ask(provider.as_ref()).await.map_err(|e| {
+                if attach {
+                    protected_refusal(
+                        "browser_consent_required",
+                        "existing-profile authorization was not granted",
+                    )
+                } else {
+                    e
+                }
+            })?)
             .map_err(|e| refusal(e, self.life.label.as_deref()))?;
+            outcome = Box::pin(self.run(WireRequest(decode()?))).await;
+        }
+        let mut result = outcome.map_err(|e| refusal(e, self.life.label.as_deref()))?;
         if result.is_error != Some(true) && result.action_record.is_some() {
             // Internal steps consume the record directly. Never serialize an
             // action and parse it back just to extract its commit status.
@@ -397,6 +402,10 @@ fn output_mismatch(name: &str, code: &str, detail: String) -> ToolResult {
 fn refusal(error: Refusal, label: Option<&str>) -> ToolResult {
     match error {
         Refusal::SessionEnded => session_ended_refusal(label),
+        Refusal::NeedsConsent(_) => protected_refusal(
+            "authorization_required",
+            "this operation requires host approval",
+        ),
         Refusal::Denied(message) => protected_refusal("permission_denied", &message),
         Refusal::Failed(e) => *e,
     }
@@ -443,6 +452,7 @@ mod tests {
     #[tokio::test]
     async fn guards_see_the_normalized_window_before_revision_refusals() {
         let mut wire = Wire::new();
+        wire.mode = crate::restrictions::PermissionMode::Standard;
         let probes = Arc::new(Mutex::new(Vec::new()));
         let locks = probes.clone();
         wire.lock_probe = Some(Arc::new(move |scope| {
@@ -484,6 +494,7 @@ mod tests {
     #[tokio::test]
     async fn read_only_state_tools_probe_lock_with_capture_scope() {
         let mut wire = Wire::new();
+        wire.mode = crate::restrictions::PermissionMode::Standard;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_probe = Arc::clone(&seen);
         wire.lock_probe = Some(Arc::new(move |&scope| {

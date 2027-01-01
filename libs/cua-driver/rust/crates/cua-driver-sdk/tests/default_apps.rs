@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_sdk::{CuaDriver, DefaultApps, TrustedSessionOptions};
+use cua_driver_sdk::{
+    ConfiguredDriverOptions, CuaDriver, DefaultApps, ExcludedAppsPolicy,
+    RuntimeAuthorizationOptions, SessionPermissionMode, TrustedSessionOptions,
+};
 
 async fn trusted_defaults() -> DefaultApps {
-    let driver = CuaDriver::create(None).unwrap();
+    let driver = CuaDriver::create_configured(ConfiguredDriverOptions {
+        authorization: RuntimeAuthorizationOptions {
+            allowed_modes: vec![SessionPermissionMode::Standard],
+            compatibility_mode: SessionPermissionMode::Standard,
+            compatibility_capability_manifest_path: None,
+            unrestricted_acknowledged: false,
+            max_session_ttl_seconds: 60,
+            max_idle_ttl_seconds: 30,
+        },
+    })
+    .unwrap();
     let session = driver
         .create_trusted_session(TrustedSessionOptions {
             public_session: "preferred-apps".into(),
-            policy: Some(
-                r#"{"rules":[{"tool":"*","decision":"allow"}],"ttl":60,"idle_timeout":30}"#.into(),
-            ),
+            mode: SessionPermissionMode::Standard,
+            ttl_seconds: 60,
+            idle_ttl_seconds: 30,
+            capability_manifest_path: None,
         })
         .unwrap();
     let apps = session.default_apps().await.unwrap();
@@ -65,8 +79,11 @@ async fn exclude_every_discovered_identity_in_a_new_host_and_session() {
         !ids.is_empty(),
         "this probe needs at least one installed app"
     );
-    let protected = CuaDriver::create(None).unwrap();
-    protected.set_policy(serde_json::json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_bundle_ids":ids}}).to_string()).await.unwrap();
+    let protected = CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy {
+        exclude_bundle_ids: ids.clone(),
+        ..Default::default()
+    })
+    .unwrap();
     let result = serde_json::to_value(protected.default_apps().await.unwrap()).unwrap();
     for entry in result.as_object().unwrap().values() {
         assert!(!ids.iter().any(|id| entry["identifier"] == *id));
@@ -202,8 +219,15 @@ async fn xdg_defaults_through_the_embedded_sdk() {
     assert_eq!(trusted_defaults().await, defaults);
 
     // Read the same cached native evidence under a different host policy.
-    let protected = CuaDriver::create(None).unwrap();
-    protected.set_policy(serde_json::json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_bundle_ids":["custom-browser.desktop","spotify","ghostty"]}}).to_string()).await.unwrap();
+    let protected = CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy {
+        exclude_bundle_ids: vec![
+            "custom-browser.desktop".into(),
+            "spotify".into(),
+            "ghostty".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
     let safe = protected.default_apps().await.unwrap();
     assert!(safe.browser.is_none());
     assert_eq!(safe.terminal.unwrap().identifier, "gnome-terminal");
@@ -221,9 +245,11 @@ async fn xdg_defaults_through_the_embedded_sdk() {
     protected.shutdown().await.unwrap();
     drop(protected);
 
-    let by_pid = CuaDriver::create(None).unwrap();
-    let pid: u32 = env::var("CUA_TEST_XDG_DEFAULTS").unwrap().parse().unwrap();
-    by_pid.set_policy(serde_json::json!({"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_pids":[pid]}}).to_string()).await.unwrap();
+    let by_pid = CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy {
+        exclude_pids: vec![env::var("CUA_TEST_XDG_DEFAULTS").unwrap().parse().unwrap()],
+        ..Default::default()
+    })
+    .unwrap();
     let defaults = by_pid.default_apps().await.unwrap();
     assert!(defaults.music.is_none());
     assert!(defaults.browser.is_none());

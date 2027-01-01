@@ -232,7 +232,7 @@ export function consentMayHaveChanged(): void {
 
 const EMAIL = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const HOME_UNIX = /(?:\/Users|\/home)\/[^/\\\s"'`:;,)\]}]+/g;
-const HOME_WIN = /[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'`:;,)\]}]+/gi;
+const HOME_WIN = /(?<![A-Za-z])[A-Za-z]:[\\/]+Users[\\/]+[^\\/"'`:;,)\]}]+/gi;
 
 const REDACTED = "[redacted]";
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;

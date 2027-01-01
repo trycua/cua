@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.75](https://github.com/trycua/cua/compare/cua-spaces-v0.46.74...cua-spaces-v0.46.75) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-desktop:** hand the drop well's paths over once ([#11931](https://github.com/trycua/cua/issues/11931)) ([f39945f](https://github.com/trycua/cua/commit/f39945fca65e7e4e2cedf0a9d200c1d2fc198466))
+
 ## [0.46.74](https://github.com/trycua/cua/compare/cua-spaces-v0.46.73...cua-spaces-v0.46.74) (2027-01-01)
 
 

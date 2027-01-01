@@ -181,11 +181,32 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
                     (Exec::Argv(argv), _) => script.push_str(&command_line(argv)),
                 }
                 let line = match p.user.as_deref() {
-                    Some(u) if u != "root" && u != "0" => format!(
-                        "su -s /bin/sh {} -c {}",
-                        shell_quote(u.split(':').next().unwrap_or(u)),
-                        shell_quote(&script)
-                    ),
+                    Some(u) if u != "root" && u != "0" => {
+                        let name = u.split(':').next().unwrap_or(u);
+                        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                            // `USER <uid>` in Docker runs the step as that
+                            // UID, but `su` takes a user name only (passing
+                            // "1000" to `su` fails with "user 1000 does not
+                            // exist" on every system). Look the name up in
+                            // /etc/passwd at build time; the step fails with
+                            // a clear message when the UID has no entry (a
+                            // `useradd -u <uid>` earlier in the file gives
+                            // one, as Docker's own examples do).
+                            let uid = shell_quote(name);
+                            format!(
+                                "_u=$(awk -F: -v u={uid} '$3==u{{print $1; exit}}' /etc/passwd); \
+                                 if [ -z \"$_u\" ]; then echo \"USER {uid}: no /etc/passwd entry for this UID; add one with useradd before RUN\" >&2; exit 1; fi; \
+                                 su -s /bin/sh \"$_u\" -c {}",
+                                shell_quote(&script)
+                            )
+                        } else {
+                            format!(
+                                "su -s /bin/sh {} -c {}",
+                                shell_quote(name),
+                                shell_quote(&script)
+                            )
+                        }
+                    }
                     _ => script,
                 };
                 p.steps.push(Step::Run(line));
@@ -535,6 +556,85 @@ mod tests {
     fn a_user_runs_the_shell_too() {
         let p = planned("FROM a\nSHELL [\"/bin/bash\", \"-c\"]\nUSER app\nRUN x\n");
         assert_eq!(last_run(&p), "su -s /bin/sh app -c '/bin/bash -c x'");
+    }
+
+    /// `USER <uid>` is a bare number in Docker; `su` takes a user name only.
+    /// Passing "1000" to `su` fails with "user 1000 does not exist" on every
+    /// system, so the step must look the name up in /etc/passwd at build time
+    /// (`su -s /bin/sh 1000 -c ...` is the bug this guards against).
+    #[test]
+    fn a_numeric_user_is_resolved_against_etc_passwd_before_su() {
+        for (line, uid) in [
+            ("FROM a\nUSER 1000\nRUN id\n", "1000"),
+            ("FROM a\nUSER 1000:1000\nRUN id\n", "1000"),
+            ("FROM a\nUSER 33\nRUN id\n", "33"),
+        ] {
+            let p = planned(line);
+            let run = last_run(&p);
+            assert!(
+                !run.starts_with(&format!("su -s /bin/sh {uid} -c ")),
+                "{line}: {run}"
+            );
+            assert!(
+                run.contains("/etc/passwd") && run.contains("su -s /bin/sh \"$_u\" -c "),
+                "{line}: {run}"
+            );
+            assert!(run.contains(&format!("u={uid}")), "{line}: {run}");
+        }
+    }
+
+    /// The resolved `su` script actually switches to the named user at build
+    /// time when `/etc/passwd` has the UID, and fails with a clear message
+    /// when it does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_numeric_user_runs_the_step_under_the_named_user_from_passwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (bin, etc) = (root.join("bin"), root.join("etc"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        // A `su` stand-in that echoes the user name it is asked to switch to
+        // (only root may invoke the real one). The script is passed after
+        // `-s /bin/sh <user> -c`; any other shape is an unexpected invocation.
+        let su = "#!/bin/sh\n\
+                  if [ \"$1\" = '-s' ] && [ \"$2\" = '/bin/sh' ] && [ \"$4\" = '-c' ]; then\n\
+                      printf 'su-as=%s\\n' \"$3\"; exit 0\n\
+                  fi\n\
+                  echo \"unexpected su invocation: $*\" >&2; exit 2\n";
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(bin.join("su"), su).unwrap();
+        std::fs::set_permissions(bin.join("su"), PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(
+            etc.join("passwd"),
+            "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000:App:/home/app:/bin/sh\n",
+        )
+        .unwrap();
+        let run_as = |dockerfile: &str| -> (bool, String, String) {
+            let p = planned(dockerfile);
+            let out = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &last_run(&p).replace("/etc/passwd", etc.join("passwd").to_str().unwrap()),
+                ])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let (ok, stdout, stderr) = run_as("FROM a\nUSER 1000\nRUN true\n");
+        assert!(ok, "stdout={stdout} stderr={stderr}");
+        assert!(stdout.contains("su-as=app"), "stdout={stdout}");
+        let (ok, stdout, stderr) = run_as("FROM a\nUSER 1000:1000\nRUN true\n");
+        assert!(ok, "stdout={stdout} stderr={stderr}");
+        assert!(stdout.contains("su-as=app"), "stdout={stdout}");
+        let (ok, _stdout, stderr) = run_as("FROM a\nUSER 4242\nRUN true\n");
+        assert!(!ok, "a UID without a passwd entry must fail");
+        assert!(stderr.contains("USER 4242"), "stderr={stderr}");
     }
 
     /// `$PATH` is that of the image, which only an `ENV` of the file makes a

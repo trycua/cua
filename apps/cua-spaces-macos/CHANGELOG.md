@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.72](https://github.com/trycua/cua/compare/cua-spaces-v0.46.71...cua-spaces-v0.46.72) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** keep a stopped gateway from writing over the next one's state ([#11894](https://github.com/trycua/cua/issues/11894)) ([5cbca82](https://github.com/trycua/cua/commit/5cbca82ad721b820995599086e1a6300d4b34623))
+* **cua-compat:** keep PATH and give WORKDIR its owner in Daytona builds ([#11899](https://github.com/trycua/cua/issues/11899)) ([7ac8eb2](https://github.com/trycua/cua/commit/7ac8eb213173ebc030730dd72b288a0822ac8780))
+* **cua-spaces-web:** stop substring grants from auto-approving a different machine ([#11906](https://github.com/trycua/cua/issues/11906)) ([9e8253c](https://github.com/trycua/cua/commit/9e8253c67d9465a40aab04b92140c04125be8bc9))
+
 ## [0.46.71](https://github.com/trycua/cua/compare/cua-spaces-v0.46.70...cua-spaces-v0.46.71) (2027-01-01)
 
 

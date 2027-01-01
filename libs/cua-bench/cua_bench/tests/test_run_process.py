@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from cua_bench.cli.commands import run as run_cmd
@@ -316,6 +317,23 @@ def test_stop_reports_a_run_that_does_not_exit(runs, kills, child, monkeypatch):
     assert kills == [(child.pid, signal.SIGTERM)] and status("r1") == "running"
 
 
+def leave_relative_run(tmp_path, monkeypatch, child):
+    """A live run started with ``--output-dir results``, seen from another directory."""
+    for name in ("started-here", "elsewhere"):
+        (tmp_path / name).mkdir()
+    monkeypatch.chdir(tmp_path / "started-here")
+    run = add_run(None, "r1", parent=Path("results"))
+    process.record(run, child.pid)
+    monkeypatch.chdir(tmp_path / "elsewhere")
+
+
+def test_stop_from_another_directory_stops_the_run(runs, tmp_path, child, monkeypatch):
+    leave_relative_run(tmp_path, monkeypatch, child)
+    assert run_cb(["run", "stop", "r1"]) == 0
+    assert child.poll() == -signal.SIGTERM
+    assert status("r1") == "cancelled"
+
+
 # -- cb prune --runs ---------------------------------------------------------
 
 
@@ -355,6 +373,12 @@ def test_prune_keeps_the_registry_entry_of_a_live_run_elsewhere(runs, tmp_path, 
     assert run_cb(["prune", "--runs", "--force"]) == 0
     assert not manager.RUNS_FILE.exists()
     assert (elsewhere / "task_v0" / "run.log").exists()  # not in the runs directory
+
+
+def test_prune_from_another_directory_keeps_a_live_run(runs, tmp_path, child, monkeypatch):
+    leave_relative_run(tmp_path, monkeypatch, child)
+    assert run_cb(["prune", "--runs", "--force"]) == 0
+    assert [s["run_id"] for s in manager.list_sessions()] == ["r1"]
 
 
 def test_prune_does_not_follow_links_out_of_the_runs_directory(runs, tmp_path):
@@ -399,6 +423,16 @@ def test_a_run_is_recorded_before_it_is_listed_and_cleared_after(cli_env, tmp_pa
     assert run_cb(["run", str(HELLO), "--output-dir", str(out)]) == 0
     assert states and set(states) == {State.RUNNING}
     assert process.check(out) == (State.ABSENT, None)
+
+
+def test_logs_from_another_directory(cli_env, tmp_path, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.chdir(tmp_path)
+    assert run_cb(["run", str(HELLO), "--run-id", "r1", "--output-dir", "results"]) == 0
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    capsys.readouterr()
+    assert run_cb(["run", "logs", "r1"]) == 0
+    assert "completed successfully" in capsys.readouterr().out
 
 
 def test_a_detached_run_records_the_child(cli_env, tmp_path, child, monkeypatch):  # noqa: F811

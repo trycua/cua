@@ -4,8 +4,11 @@ how to install it."""
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import signal
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +47,47 @@ def test_a_failed_download_says_how_to_work_offline(monkeypatch, capsys) -> None
     assert _cli.main() == 1
     err = capsys.readouterr().err
     assert "offline" in err and "CUA_CLI_BINARY" in err and "CUA_CLI_DOWNLOAD_BASE" in err
+
+
+@pytest.fixture()
+def cua_cli(monkeypatch):
+    """The source `cua_cli` package, whether or not its wheel is installed."""
+    src = Path(__file__).resolve().parents[1] / "cli" / "src" / "cua_cli" / "__init__.py"
+    spec = importlib.util.spec_from_file_location("cua_cli", src)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setitem(sys.modules, "cua_cli", mod)
+    return mod
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_a_wrong_cua_cli_binary_is_named_not_reported_as_uninstalled(
+    monkeypatch, tmp_path, capsys, cua_cli, kind
+) -> None:
+    wrong = tmp_path / "typo"
+    if kind == "directory":
+        wrong.mkdir()
+    monkeypatch.setenv(cua_cli.BINARY_ENV, str(wrong))
+    assert _cli.main() == 127
+    err = capsys.readouterr().err
+    assert "CUA_CLI_BINARY" in err and str(wrong) in err
+    assert "pip install" not in err and "not installed" not in err
+    assert err.count("\n") == 1
+
+
+def test_the_sdk_logs_a_wrong_cua_cli_binary(monkeypatch, tmp_path, caplog, cua_cli) -> None:
+    monkeypatch.setenv(_cli.CLI_ENV, "")
+    monkeypatch.setenv(cua_cli.BINARY_ENV, str(tmp_path / "typo"))
+    _cli.fetch_for_sdk()
+    assert "CUA_CLI_BINARY" in caplog.text and str(tmp_path / "typo") in caplog.text
+    assert not os.environ[_cli.CLI_ENV]
+
+
+def test_a_package_without_its_cli_still_says_how_to_install(monkeypatch, tmp_path, capsys, cua_cli) -> None:
+    monkeypatch.delenv(cua_cli.BINARY_ENV, raising=False)
+    monkeypatch.setattr(cua_cli, "HERE", tmp_path)
+    assert _cli.main() == 127
+    assert "pip install" in capsys.readouterr().err
 
 
 def test_the_cli_is_handed_the_wheel_spacesd(monkeypatch, tmp_path) -> None:

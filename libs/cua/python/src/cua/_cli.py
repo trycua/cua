@@ -21,18 +21,30 @@ NETGW_ENV = "CUA_NETGW"
 NETGW_EXE = "cua-netgw.exe" if os.name == "nt" else "cua-netgw"
 
 
+class OverrideError(RuntimeError):
+    """`CUA_CLI_BINARY` names no file."""
+
+
 def binary() -> Path | None:
     """Path of the `cua` executable the `cua-cli` wheel provides, if any.
 
     The PyPI `cua-cli` wheel is thin: its first use downloads the signed CLI
     of the same release and checks its SHA-256 (cua_cli.fetch), which can
-    raise cua_cli.FetchError."""
+    raise cua_cli.FetchError. Raises OverrideError when CUA_CLI_BINARY is set
+    to something that is not a file."""
     try:
         import cua_cli
     except ImportError:
         return None
     exe = cua_cli.binary()
-    return exe if exe.is_file() else None
+    if exe.is_file():
+        return exe
+    if os.environ.get(cua_cli.BINARY_ENV):
+        raise OverrideError(
+            f"{cua_cli.BINARY_ENV} is set to {exe}, which is not a file. "
+            "Set it to a cua binary, or unset it to use the CLI of the cua-cli package."
+        )
+    return None
 
 
 def installed() -> Path | None:
@@ -103,7 +115,7 @@ def fetch_for_sdk() -> None:
             return
         try:
             _use(binary())
-        except _fetch_error() as err:
+        except (OverrideError, _fetch_error()) as err:
             logging.getLogger("cua").warning("the cua CLI is not available: %s", err)
 
 
@@ -138,6 +150,9 @@ def _fetch_error() -> type[Exception]:
 def main() -> int:
     try:
         exe = binary()
+    except OverrideError as err:
+        sys.stderr.write(f"cua: {err}\n")
+        return 127
     except _fetch_error() as err:
         sys.stderr.write(fetch_failed(err))
         return 1

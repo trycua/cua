@@ -21,6 +21,8 @@ private final class LifecycleFixture: Sendable {
         for path in [first, second] {
             try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
         }
+        // Whatever the umask: a run refuses a parent that others can change.
+        try #require(chmod(base.path, 0o700) == 0)
     }
 
     deinit { try? FileManager.default.removeItem(at: base) }
@@ -686,24 +688,311 @@ struct VMLifecycleTests {
         for path in paths { #expect(!FileManager.default.fileExists(atPath: path)) }
     }
 
-    @Test("directories of processes that are gone are swept, others stay")
-    func staleRunConfigDirectories() throws {
+    /// The name of a run's directory whose process has ended.
+    private func staleRunConfigName() throws -> String {
         let ended = Process()
         ended.executableURL = URL(fileURLWithPath: "/usr/bin/true")
         try ended.run()
         ended.waitUntilExit()
-        let stale = fixture.base.appendingPathComponent(
-            "lume-run-config-\(ended.processIdentifier)-abcdef")
-        let foreign = fixture.base.appendingPathComponent("lume-run-config-other")
-        for url in [stale, foreign] {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return "lume-run-config-\(ended.processIdentifier)-abcdef"
+    }
+
+    /// Makes what a run leaves behind, and returns its `vnc.env`.
+    @discardableResult
+    private func makeRunConfig(_ directory: URL, mode: mode_t = 0o700) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let file = directory.appendingPathComponent("vnc.env")
+        try Data("VNC_PASSWORD=secret".utf8).write(to: file)
+        try #require(chmod(directory.path, mode) == 0)
+        return file
+    }
+
+    private func exists(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0
+    }
+
+    private func expectAccessDenied(
+        in parent: URL, sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(sourceLocation: sourceLocation) {
+            try RunConfigDirectory.create(in: parent)
+        } throws: { error in
+            if case HomeError.directoryAccessDenied = error { return true }
+            return false
         }
+    }
+
+    @Test("directories of processes that are gone are swept, others stay")
+    func staleRunConfigDirectories() throws {
         let first = try RunConfigDirectory.create(in: fixture.base)
+        let root = first.deletingLastPathComponent()
+        let stale = root.appendingPathComponent(try staleRunConfigName())
+        try Data().write(
+            to: makeRunConfig(stale).deletingLastPathComponent()
+                .appendingPathComponent("vnc.env.\(UUID().uuidString)"))
+        let others = ["lume-run-config-other", "lume-run-config-+99999-abcdef"].map {
+            root.appendingPathComponent($0)
+        }
+        for url in others { try makeRunConfig(url) }
+        // Names that only resemble those `PrivateFile` stages.
+        let resembling = root.appendingPathComponent(try staleRunConfigName())
+        let vncFile = try makeRunConfig(resembling)
+        let kept = ["vnc.env.backup", "vnc.env.\(UUID().uuidString.lowercased())"].map {
+            resembling.appendingPathComponent($0)
+        }
+        for url in kept { try Data().write(to: url) }
+
         let second = try RunConfigDirectory.create(in: fixture.base)
         #expect(first != second)
-        #expect(!FileManager.default.fileExists(atPath: stale.path))
-        for url in [foreign, first, second] {
-            #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(!exists(stale))
+        #expect(!exists(vncFile))
+        for url in others + kept + [first, second] { #expect(exists(url)) }
+        for url in [root, first, second] {
+            var info = stat()
+            #expect(lstat(url.path, &info) == 0)
+            #expect(info.st_mode & 0o777 == 0o700)
         }
+    }
+
+    @Test("runs use the user's own temporary directory, where others cannot create names")
+    func runConfigDirectoryLocation() throws {
+        let created = try RunConfigDirectory.create()
+        defer { rmdir(created.path) }
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+        try #require(length > 1)
+        let path = buffer.prefix(length - 1).map { UInt8(bitPattern: $0) }
+        let parent = URL(
+            fileURLWithPath: String(decoding: path, as: UTF8.self), isDirectory: true)
+        #expect(
+            created.deletingLastPathComponent().path
+                == parent.appendingPathComponent("lume-run-configs").path)
+        var info = stat()
+        #expect(stat(parent.path, &info) == 0)
+        #expect(info.st_uid == geteuid())
+        #expect(info.st_mode & 0o022 == 0)
+    }
+
+    @Test("a temporary directory that is not an absolute path is refused", arguments: ["", "tmp", "./"])
+    func relativeTemporaryDirectory(path: String) {
+        #expect(throws: HomeError.self) { try RunConfigDirectory.temporaryDirectory(atPath: path) }
+    }
+
+    @Test("a run refuses a parent of another user", .enabled(if: geteuid() != 0, "root owns /usr"))
+    func foreignRunConfigParent() {
+        // It could not write there either, but is refused before it tries.
+        expectAccessDenied(in: URL(fileURLWithPath: "/usr"))
+    }
+
+    @Test("a run refuses a parent in which another user can create names, and leaves it alone")
+    func sharedRunConfigParent() throws {
+        let stale = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try makeRunConfig(stale)
+        for mode: mode_t in [0o777, 0o1777, 0o770] {
+            try #require(chmod(fixture.base.path, mode) == 0)
+            expectAccessDenied(in: fixture.base)
+            RunConfigDirectory.removeStale(in: fixture.base)
+        }
+        #expect(exists(stale))
+        #expect(!exists(fixture.base.appendingPathComponent("lume-run-configs")))
+        try #require(chmod(fixture.base.path, 0o700) == 0)
+
+        let link = fixture.base.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(
+            at: link, withDestinationURL: URL(fileURLWithPath: fixture.first))
+        expectAccessDenied(in: link)
+        expectAccessDenied(in: URL(fileURLWithPath: link.path, isDirectory: true))
+    }
+
+    @Test("a run refuses a config root that others can use or that is not a directory")
+    func unsafeRunConfigRoot() throws {
+        let root = fixture.base.appendingPathComponent("lume-run-configs", isDirectory: false)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        for mode: mode_t in [0o777, 0o755, 0o710] {
+            try #require(chmod(root.path, mode) == 0)
+            expectAccessDenied(in: fixture.base)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+
+        try FileManager.default.removeItem(at: root)
+        try FileManager.default.createSymbolicLink(
+            at: root, withDestinationURL: URL(fileURLWithPath: fixture.first))
+        expectAccessDenied(in: fixture.base)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.first).isEmpty)
+
+        try FileManager.default.removeItem(at: root)
+        try Data().write(to: root)
+        expectAccessDenied(in: fixture.base)
+    }
+
+    // MARK: Directories of earlier releases
+
+    private var sweepMarker: URL {
+        fixture.base.appendingPathComponent("lume-run-configs/earlier-releases-swept")
+    }
+
+    @Test("the directory of a VM started before an upgrade is removed once its process is gone")
+    func runConfigDirectoryOfEarlierRelease() throws {
+        let running = Process()
+        running.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        running.arguments = ["60"]
+        try running.run()
+        defer { if running.isRunning { running.terminate() } }
+        let live = fixture.base.appendingPathComponent(
+            "lume-run-config-\(running.processIdentifier)-abcdef")
+        let ended = fixture.base.appendingPathComponent(try staleRunConfigName())
+        let liveFile = try makeRunConfig(live)
+        try makeRunConfig(ended)
+
+        // `lume stop` can be the first command after the upgrade.
+        RunConfigDirectory.removeStale(in: fixture.base)
+        #expect(!exists(ended))
+        #expect(exists(liveFile))
+        #expect(!exists(sweepMarker))
+        let current = try RunConfigDirectory.create(in: fixture.base)
+
+        running.terminate()
+        running.waitUntilExit()
+        RunConfigDirectory.removeStale(in: fixture.base)
+        #expect(!exists(live))
+        #expect(exists(current))
+        #expect(exists(sweepMarker))
+    }
+
+    @Test("only private directories of an earlier release are removed, and only Lume's files")
+    func foreignEntriesOfEarlierRelease() throws {
+        let kept = fixture.base.appendingPathComponent("kept")
+        let keptFile = try makeRunConfig(kept)
+
+        let shared = fixture.base.appendingPathComponent(try staleRunConfigName())
+        let sharedFile = try makeRunConfig(shared, mode: 0o755)
+        let file = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try Data("file".utf8).write(to: file)
+        let link = fixture.base.appendingPathComponent(
+            try staleRunConfigName(), isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: kept)
+        // A private directory renamed to look like a run's.
+        let renamed = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try makeRunConfig(renamed)
+        let document = renamed.appendingPathComponent("document")
+        try Data("mine".utf8).write(to: document)
+        // A run's directory in which a link took the file's place.
+        let linked = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try FileManager.default.removeItem(at: makeRunConfig(linked))
+        try FileManager.default.createSymbolicLink(
+            at: linked.appendingPathComponent("vnc.env"), withDestinationURL: keptFile)
+
+        let created = try RunConfigDirectory.create(in: fixture.base)
+        for url in [keptFile, sharedFile, file, link, document] { #expect(exists(url)) }
+        #expect(!exists(linked))
+        // None of them is recorded, or makes the next run look again.
+        let root = created.deletingLastPathComponent()
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: root.path).sorted()
+                == [sweepMarker.lastPathComponent, created.lastPathComponent].sorted())
+    }
+
+    @Test("a live process's entry that is not private does not keep the sweep going")
+    func foreignLiveEntryOfEarlierRelease() throws {
+        let planted = fixture.base.appendingPathComponent("lume-run-config-1-abcdef")
+        try makeRunConfig(planted, mode: 0o777)
+        RunConfigDirectory.removeStale(in: fixture.base)
+        #expect(exists(planted))
+        #expect(exists(sweepMarker))
+    }
+
+    @Test(
+        "a sweep that failed or was cut short is repeated by the next run",
+        .enabled(if: geteuid() != 0, "root can list and change any directory"))
+    func interruptedSweepOfEarlierReleases() throws {
+        let stale = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try makeRunConfig(stale)
+        // The state after a crash between making the root and the sweep.
+        let root = sweepMarker.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        // Entries can be made and removed by name, but not listed.
+        try #require(chmod(fixture.base.path, 0o300) == 0)
+        defer { chmod(fixture.base.path, 0o700) }
+        #expect(throws: (any Error).self) {
+            try FileManager.default.contentsOfDirectory(atPath: fixture.base.path)
+        }
+        _ = try RunConfigDirectory.create(in: fixture.base)
+        #expect(exists(stale))
+        #expect(!exists(sweepMarker))
+
+        try #require(chmod(fixture.base.path, 0o700) == 0)
+        // One directory that cannot be listed, and one whose file cannot be
+        // removed, do not keep the others from being swept.
+        let unlisted = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try makeRunConfig(unlisted, mode: 0o300)
+        let unchangeable = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try makeRunConfig(unchangeable, mode: 0o500)
+        defer { for url in [unlisted, unchangeable] { chmod(url.path, 0o700) } }
+        _ = try RunConfigDirectory.create(in: fixture.base)
+        #expect(!exists(stale))
+        #expect(exists(unlisted))
+        #expect(exists(unchangeable))
+        #expect(!exists(sweepMarker))
+
+        try #require(chmod(unlisted.path, 0o700) == 0)
+        RunConfigDirectory.removeStale(in: fixture.base)
+        #expect(!exists(unlisted))
+        #expect(!exists(sweepMarker))
+
+        try #require(chmod(unchangeable.path, 0o700) == 0)
+        RunConfigDirectory.removeStale(in: fixture.base)
+        #expect(!exists(unchangeable))
+        #expect(exists(sweepMarker))
+    }
+
+    @Test("only a regular file counts as the note of the last sweep, and only this user reads it")
+    func sweepMarkerIsAPrivateFile() throws {
+        let root = try RunConfigDirectory.create(in: fixture.base).deletingLastPathComponent()
+        let target = fixture.base.appendingPathComponent("target")
+        try Data("target".utf8).write(to: target)
+        try FileManager.default.removeItem(at: sweepMarker)
+        try FileManager.default.createSymbolicLink(at: sweepMarker, withDestinationURL: target)
+        let stale = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try makeRunConfig(stale)
+
+        RunConfigDirectory.removeStale(in: fixture.base)
+        #expect(!exists(stale))
+        var info = stat()
+        #expect(lstat(sweepMarker.path, &info) == 0)
+        #expect(info.st_mode == S_IFREG | 0o600)
+        #expect(try Data(contentsOf: target) == Data("target".utf8))
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: root.path)
+                .filter { $0.hasPrefix(sweepMarker.lastPathComponent) }.count == 1)
+    }
+
+    @Test("the temporary directory is listed again only after a day")
+    func sweepOfEarlierReleasesIsDaily() throws {
+        let root = try RunConfigDirectory.create(in: fixture.base).deletingLastPathComponent()
+        // As made by an earlier release that is still installed or running.
+        let legacy = fixture.base.appendingPathComponent(try staleRunConfigName())
+        try makeRunConfig(legacy)
+        let sweeps: [() throws -> Void] = [
+            { _ = try RunConfigDirectory.create(in: fixture.base) },
+            { RunConfigDirectory.removeStale(in: fixture.base) },
+        ]
+        for sweep in sweeps {
+            let stale = root.appendingPathComponent(try staleRunConfigName())
+            try makeRunConfig(stale)
+            try sweep()
+            #expect(!exists(stale))
+            #expect(exists(legacy))
+        }
+
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -25 * 60 * 60)],
+            ofItemAtPath: sweepMarker.path)
+        RunConfigDirectory.removeStale(in: fixture.base)
+        #expect(!exists(legacy))
+        var info = stat()
+        #expect(lstat(sweepMarker.path, &info) == 0)
+        #expect(Date().timeIntervalSince1970 - Double(info.st_mtimespec.tv_sec) < 60 * 60)
     }
 }

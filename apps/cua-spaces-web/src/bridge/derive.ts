@@ -315,15 +315,18 @@ export function isThisMachine(space: Pick<Space, "id">, host: Pick<HostStatus, "
   if (host?.machineId && space.id === `relay:${host.machineId}`) return true;
   if (!host?.directUrl || !space.id.startsWith("direct:")) return false;
   const address = space.id.slice("direct:".length);
-  // `host:port` and nothing else: a path or a login is another address.
-  if (/[/\\?#@\s]/.test(address)) return false;
+  // `host:port` and nothing else: a path or a login is another address. The
+  // port must be written: every id the core lists has one, and a missing one is
+  // never read from `directUrl`'s scheme (the core would take it as 3211).
+  if (/[/\\?#@\s]/.test(address) || !/:\d+$/.test(address)) return false;
   const own = endpointOf(host.directUrl);
   return own !== null && own === endpointOf(`http://${address}`);
 }
 
-/** `host:port` of an http(s) `url`, in one spelling and with the port its
- * scheme implies; null for anything else. */
-function endpointOf(url: string): string | null {
+/** `host:port` of an http(s) `url`, in one spelling (IPv6 bracketed) and always
+ * with its port, the one its scheme implies when `url` has none; null for
+ * anything else. What follows `direct:` in a Space id. */
+export function endpointOf(url: string): string | null {
   try {
     const { protocol, hostname, port } = new URL(url);
     const implied = { "http:": "80", "https:": "443" }[protocol];

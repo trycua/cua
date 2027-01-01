@@ -136,6 +136,17 @@ describe("this machine, added to its own list", () => {
     expect(at("http://192.0.2.5", "192.0.2.5:443")).toBe(false);
     expect(at("https://192.0.2.5:3211/", "192.0.2.5:3211")).toBe(true);
     expect(at("ws://192.0.2.5:3211", "192.0.2.5:3211")).toBe(false);
+    expect(at(" https://192.0.2.5", "192.0.2.5:443")).toBe(true);
+    expect(at("https://[2001:db8::1]/", "[2001:db8::1]:443")).toBe(true);
+    // An id without a port is never given the directUrl's: the core reads it as 3211.
+    for (const url of ["http://studio.example", "https://studio.example", "http://studio.example:3211"]) {
+      for (const address of ["studio.example", "studio.example:"]) expect(at(url, address), `${url} ${address}`).toBe(false);
+    }
+    for (const url of ["http://[2001:db8::1]", "https://[2001:db8::1]"]) {
+      for (const address of ["[2001:db8::1]", "[2001:db8::1]:", "2001:db8::1"]) expect(at(url, address), `${url} ${address}`).toBe(false);
+    }
+    // The demo's added machines have a name for an address.
+    expect(at("http://studio-local", "studio-local")).toBe(false);
     for (const more of ["/", "/extra", "\\extra", "?q", "#h", " "]) {
       expect(at("http://192.0.2.5:3211", `192.0.2.5:3211${more}`), more).toBe(false);
     }

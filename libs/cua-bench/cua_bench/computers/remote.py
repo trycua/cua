@@ -983,10 +983,9 @@ class RemoteDesktopSession:
         elif isinstance(action, DoubleClickAction):
             await iface.double_click(action.x, action.y)
         elif isinstance(action, MiddleClickAction):
-            await iface.move_cursor(action.x, action.y)
-            middle = getattr(iface, "middle_click", None)
-            if middle is not None:
-                await middle(action.x, action.y)
+            # computer-server has no middle_click command.
+            await iface.mouse_down(action.x, action.y, button="middle")
+            await iface.mouse_up(action.x, action.y, button="middle")
         elif isinstance(action, DragAction):
             await iface.move_cursor(action.from_x, action.from_y)
             await iface.drag_to(action.to_x, action.to_y)

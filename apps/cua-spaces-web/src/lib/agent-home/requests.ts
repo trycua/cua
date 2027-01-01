@@ -39,16 +39,27 @@ export function openAbilityRequests(entries: readonly ThreadEntry[]): AbilityReq
 /**
  * The machine the request names (by its name or id, as the agent wrote it), from `machines`. The
  * longest matching name or id wins, so "mac mini" does not claim a request for "mac minion", and a
- * grant for "mbp" does not wave a request for "mbp-work" through.
+ * grant for "mbp" does not wave a request for "mbp-work" through. Matches must sit at token edges
+ * (alphanumerics and hyphens count as one token), so a short name is never a silent prefix of a
+ * longer one that the person does not have.
  */
 export function namedMachine(detail: string, machines: ReadonlyMap<string, string>): { id: string; name: string } | null {
   const named = detail.toLowerCase();
+  const joinsToken = (c: string | undefined) => c !== undefined && /[a-z0-9-]/.test(c);
   let best: { id: string; name: string; length: number } | null = null;
   for (const [id, name] of machines) {
     for (const candidate of [name, id]) {
       const lc = candidate.toLowerCase();
-      if (lc.length === 0 || !named.includes(lc)) continue;
-      if (!best || lc.length > best.length) best = { id, name, length: lc.length };
+      if (lc.length === 0) continue;
+      for (let start = 0; ; ) {
+        const idx = named.indexOf(lc, start);
+        if (idx < 0) break;
+        if (!joinsToken(named[idx - 1]) && !joinsToken(named[idx + lc.length])) {
+          if (!best || lc.length > best.length) best = { id, name, length: lc.length };
+          break;
+        }
+        start = idx + 1;
+      }
     }
   }
   return best ? { id: best.id, name: best.name } : null;

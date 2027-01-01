@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.26](https://github.com/trycua/cua/compare/lume-v0.11.25...lume-v0.11.26) (2027-01-01)
+
+
+### Bug Fixes
+
+* **lume:** keep run config directories in a private per-user root ([#11982](https://github.com/trycua/cua/issues/11982)) ([f482c83](https://github.com/trycua/cua/commit/f482c83e4576e2aaac69836c89a8c01e747b053d))
+* **lume:** return clipboard sync to normal speed once the guest answers ([#11970](https://github.com/trycua/cua/issues/11970)) ([0e92d0e](https://github.com/trycua/cua/commit/0e92d0eb931e5de4ff8e966ba5e86a385d839262))
+
 ## [0.11.25](https://github.com/trycua/cua/compare/lume-v0.11.24...lume-v0.11.25) (2026-12-31)
 
 

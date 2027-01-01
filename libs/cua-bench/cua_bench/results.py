@@ -268,6 +268,25 @@ def build_atif(
                 observation=observation,
                 metrics=metrics,
             )
+        elif name == "agent_action" and isinstance(data.get("action"), str):
+            # One function call an agent made itself (the Gemini agent records these).
+            arguments = data.get("args") or {}
+            calls = [
+                {
+                    "tool_call_id": f"call_{index}",
+                    "function_name": data["action"],
+                    "arguments": arguments if isinstance(arguments, dict) else {"value": arguments},
+                }
+            ]
+            observation = {"results": [{"content": images}]} if images else None
+            add(
+                "agent",
+                "",
+                stamp,
+                model_name=data.get("model") or model_name,
+                tool_calls=calls,
+                observation=observation,
+            )
         elif name in ("step:after", "solve"):
             action = data.get("action") or ("oracle solution" if name == "solve" else name)
             calls = [

@@ -11,10 +11,11 @@
 //! `ENTRYPOINT`, `SHELL`, `LABEL`, `EXPOSE`, `VOLUME`, `STOPSIGNAL`,
 //! `HEALTHCHECK` (recorded). Line continuations, comments, parser
 //! directives, quoting and `${VAR}` / `${VAR:-default}` / `${VAR:+alt}`
-//! expansion follow the Dockerfile reference. `ONBUILD` and heredocs are
-//! refused with a clear error.
+//! expansion ([`expand`], the one every Cua image build uses) follow the
+//! Dockerfile reference. `ONBUILD` and heredocs are refused with a clear
+//! error.
 
-use std::collections::BTreeMap;
+pub use cua_image::dockerfile::expand;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instr {
@@ -120,8 +121,18 @@ pub fn logical_lines(text: &str) -> Vec<(usize, String)> {
 }
 
 /// Splits a word list on unquoted whitespace, removing quotes and
-/// backslash escapes (the Dockerfile's shell-form-free tokenization).
+/// backslash escapes (the Dockerfile's shell-form-free tokenization). The
+/// words are still to be expanded: a dollar that single quotes or a backslash
+/// made literal stays escaped, so that [`expand`] keeps it.
 pub fn words(s: &str) -> Result<Vec<String>, String> {
+    let add = |cur: &mut String, c: char, literal: bool| {
+        if c == '$' {
+            // Backslashes before a dollar are escapes to `expand`.
+            let before = cur.len() - cur.trim_end_matches('\\').len();
+            cur.extend(std::iter::repeat_n('\\', before + usize::from(literal)));
+        }
+        cur.push(c);
+    };
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut have = false;
@@ -139,7 +150,7 @@ pub fn words(s: &str) -> Result<Vec<String>, String> {
                 loop {
                     match chars.next() {
                         Some('\'') => break,
-                        Some(c) => cur.push(c),
+                        Some(c) => add(&mut cur, c, true),
                         None => return Err("unterminated single quote".into()),
                     }
                 }
@@ -151,12 +162,12 @@ pub fn words(s: &str) -> Result<Vec<String>, String> {
                         Some('"') => break,
                         Some('\\') => match chars.peek() {
                             Some(&n) if matches!(n, '"' | '\\' | '$' | '`') => {
-                                cur.push(n);
+                                add(&mut cur, n, true);
                                 chars.next();
                             }
                             _ => cur.push('\\'),
                         },
-                        Some(c) => cur.push(c),
+                        Some(c) => add(&mut cur, c, false),
                         None => return Err("unterminated double quote".into()),
                     }
                 }
@@ -164,13 +175,13 @@ pub fn words(s: &str) -> Result<Vec<String>, String> {
             '\\' => {
                 have = true;
                 match chars.next() {
-                    Some(n) => cur.push(n),
+                    Some(n) => add(&mut cur, n, true),
                     None => cur.push('\\'),
                 }
             }
             c => {
                 have = true;
-                cur.push(c);
+                add(&mut cur, c, false);
             }
         }
     }
@@ -210,6 +221,11 @@ fn flags(rest: &str) -> (Vec<(String, String)>, &str) {
     (fl, s)
 }
 
+/// All of `s` as one value, without its quotes.
+fn value(line: usize, s: &str) -> Result<String, ParseError> {
+    Ok(words(s).or_else(|m| err(line, m))?.join(" "))
+}
+
 /// `KEY=value KEY2="v 2"` or the legacy `KEY value with spaces`.
 fn key_values(line: usize, rest: &str, what: &str) -> Result<Vec<(String, String)>, ParseError> {
     let ws = words(rest).or_else(|m| err(line, m))?;
@@ -225,8 +241,7 @@ fn key_values(line: usize, rest: &str, what: &str) -> Result<Vec<(String, String
                 line,
                 message: format!("{what} {} needs a value", ws[0]),
             })?;
-        let v = words(v).or_else(|m| err(line, m))?.join(" ");
-        return Ok(vec![(k.to_string(), v)]);
+        return Ok(vec![(k.to_string(), value(line, v)?)]);
     }
     ws.into_iter()
         .map(|w| match w.split_once('=') {
@@ -321,13 +336,13 @@ pub fn parse(text: &str) -> Result<Vec<Instr>, ParseError> {
                 if rest.is_empty() {
                     return err(n, "WORKDIR needs a path");
                 }
-                Instr::Workdir(rest.to_string())
+                Instr::Workdir(value(n, rest)?)
             }
             "USER" => {
                 if rest.is_empty() {
                     return err(n, "USER needs a user");
                 }
-                Instr::User(rest.to_string())
+                Instr::User(value(n, rest)?)
             }
             "COPY" | "ADD" => {
                 let (fl, body) = flags(rest);
@@ -383,77 +398,10 @@ pub fn parse(text: &str) -> Result<Vec<Instr>, ParseError> {
     Ok(out)
 }
 
-/// Expands `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:+a}`,
-/// `${VAR+a}` against `env`; `\$` is a literal dollar. Unset variables
-/// expand to nothing.
-pub fn expand(s: &str, env: &BTreeMap<String, String>) -> String {
-    let cs: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < cs.len() {
-        match cs[i] {
-            '\\' if i + 1 < cs.len() && cs[i + 1] == '$' => {
-                out.push('$');
-                i += 2;
-            }
-            '$' if i + 1 < cs.len() && cs[i + 1] == '{' => {
-                let Some(close) = cs[i + 2..].iter().position(|&c| c == '}') else {
-                    out.push('$');
-                    i += 1;
-                    continue;
-                };
-                let body: String = cs[i + 2..i + 2 + close].iter().collect();
-                i += close + 3;
-                let (name, op) = match body.find([':', '-', '+']) {
-                    Some(p) => (&body[..p], &body[p..]),
-                    None => (body.as_str(), ""),
-                };
-                let val = env.get(name);
-                let (colon, rest) = match op.strip_prefix(':') {
-                    Some(r) => (true, r),
-                    None => (false, op),
-                };
-                let set = |v: Option<&String>| match v {
-                    Some(v) => !colon || !v.is_empty(),
-                    None => false,
-                };
-                if let Some(d) = rest.strip_prefix('-') {
-                    out.push_str(&if set(val) {
-                        val.cloned().unwrap_or_default()
-                    } else {
-                        expand(d, env)
-                    });
-                } else if let Some(a) = rest.strip_prefix('+') {
-                    if set(val) {
-                        out.push_str(&expand(a, env));
-                    }
-                } else if let Some(v) = val {
-                    out.push_str(v);
-                }
-            }
-            '$' if i + 1 < cs.len() && (cs[i + 1].is_ascii_alphabetic() || cs[i + 1] == '_') => {
-                let mut j = i + 1;
-                while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                    j += 1;
-                }
-                let name: String = cs[i + 1..j].iter().collect();
-                if let Some(v) = env.get(&name) {
-                    out.push_str(v);
-                }
-                i = j;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs

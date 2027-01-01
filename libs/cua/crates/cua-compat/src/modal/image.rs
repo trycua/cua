@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Bump to invalidate every cached layer when the build logic changes.
-pub const RECIPE_VERSION: u32 = 3;
+pub const RECIPE_VERSION: u32 = 4;
 
 pub type BuildFuture = Shared<BoxFuture<'static, Result<Arc<Built>, String>>>;
 
@@ -877,7 +877,10 @@ impl Modal {
                     Instr::Arg { name, default } => {
                         log.push(format!("Step {step}/{total} : ARG {name}"));
                         declared.insert(name.clone(), default.clone());
-                        if let Some(v) = spec.build_args.get(name).cloned().or(default.clone()) {
+                        let default = default
+                            .as_ref()
+                            .map(|d| dockerfile::expand(d, &scope(&envs, &args)));
+                        if let Some(v) = spec.build_args.get(name).cloned().or(default) {
                             args.insert(name.clone(), v);
                         }
                     }
@@ -1580,6 +1583,59 @@ mod tests {
         }
         let e = micromamba_script("9.9.9").unwrap_err();
         assert!(e.contains("no pinned SHA-256"), "{e}");
+    }
+
+    /// `Image.env` and `Image.workdir` send their values in single quotes
+    /// (Python's `shlex.quote`): they arrive as the program gave them. The
+    /// other forms of a value mean what they mean to Docker.
+    #[tokio::test]
+    async fn quoted_values_reach_the_image_as_they_were_given() {
+        let mock = Arc::new(crate::backend::mock::MockBackend::new());
+        let (m, _dir) = Modal::for_tests(mock).unwrap();
+        let commands = [
+            "FROM ghcr.io/trycua/linux:24.04",
+            "ENV BASE=/srv",
+            "ENV PASSWORD='pa$word'",
+            "ENV HASH='$2b$12$BASE'",
+            "ENV PATTERN='^\\d+\\$BASE'",
+            "ENV ESCAPED=\\$BASE",
+            "ENV QUOTED=\"$BASE/bin\"",
+            "ENV NESTED=${NONE:-${BASE}/x}",
+            "ARG ROOT=${BASE}/app",
+            "ENV APP=$ROOT",
+            "WORKDIR '/my app'",
+            "USER \"app\"",
+        ];
+        let rec = ImageRec {
+            id: "im-1".into(),
+            key_id: "k".into(),
+            created_at: 0.0,
+            spec: Spec {
+                commands: commands.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            },
+            hash: "0".repeat(64),
+            status: Status::Pending,
+            built: None,
+            tags: Default::default(),
+            expires_at: None,
+        };
+        m.db.write(|d| d.images.insert(rec.id.clone(), rec));
+        let built = m.ensure_image("im-1".into()).await.unwrap();
+        let want = [
+            ("BASE", "/srv"),
+            ("PASSWORD", "pa$word"),
+            ("HASH", "$2b$12$BASE"),
+            ("PATTERN", "^\\d+\\$BASE"),
+            ("ESCAPED", "$BASE"),
+            ("QUOTED", "/srv/bin"),
+            ("NESTED", "/srv/x"),
+            ("APP", "/srv/app"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(built.env, BTreeMap::from(want));
+        assert_eq!(built.workdir.as_deref(), Some("/my app"));
+        assert_eq!(built.user.as_deref(), Some("app"));
     }
 
     #[test]

@@ -80,6 +80,19 @@ proptest! {
         }
     }
 
+    /// `Image.env({"V": v})`, as the Modal client writes it.
+    #[test]
+    fn a_value_the_client_quoted_comes_back_whole(v in "[ -~\u{e9}]{0,24}", a in "[a-z$]{0,4}") {
+        let env = std::collections::BTreeMap::from([("A".to_string(), a)]);
+        for v in [format!("{v}$A"), v] {
+            let line = format!("ENV V='{}'", v.replace('\'', "'\"'\"'"));
+            match &dockerfile::parse(&line).unwrap()[0] {
+                Instr::Env(got) => prop_assert_eq!(dockerfile::expand(&got[0].1, &env), v),
+                other => prop_assert!(false, "{other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn utf8_chunking_equals_lossy_decoding(bytes in proptest::collection::vec(any::<u8>(), 0..300), cuts in proptest::collection::vec(0usize..300, 0..8)) {
         let mut points: Vec<usize> = cuts.into_iter().map(|c| c.min(bytes.len())).collect();

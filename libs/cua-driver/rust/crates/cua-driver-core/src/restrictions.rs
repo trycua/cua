@@ -5,6 +5,8 @@
 //! independent lists. The most restrictive of their first matches wins.
 mod admission;
 mod excluded_apps;
+mod floor;
+pub(crate) use floor::UserFloor;
 mod legacy;
 mod manifest;
 mod startup;
@@ -485,6 +487,14 @@ impl Restrictions {
     }
     fn manifests(&self) -> impl Iterator<Item = &manifest::CapabilityManifest> {
         self.0.iter().filter_map(|p| p.manifest())
+    }
+    pub(crate) fn needs_app(&self) -> bool {
+        self.rules()
+            .any(|r| r.when.app.is_some() || r.when.bundle_id.is_some() || r.when.outside.is_some())
+    }
+    pub(crate) fn needs_origin(&self) -> bool {
+        self.rules()
+            .any(|r| r.when.origin.is_some() || r.when.outside.is_some())
     }
     pub fn bounded(&self) -> bool {
         self.manifests().next().is_some()

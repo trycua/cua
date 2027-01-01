@@ -203,7 +203,7 @@ impl BrowserCommand {
             transport: Some(owner.to_owned()),
             mode,
             restrictions,
-            approved: false,
+            approved: None,
             host,
         };
         let action = match name {
@@ -285,8 +285,8 @@ impl BrowserCommand {
             _ => None,
         }
     }
-    pub(crate) fn approved(&mut self) {
-        self.0.approved = true;
+    pub(crate) fn approved(&mut self, grant: super::grants::HostApproval) {
+        self.0.approved = Some(grant);
     }
 }
 impl BrowserEngine {

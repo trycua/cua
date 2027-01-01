@@ -4,9 +4,9 @@
 use super::*;
 use crate::{
     command::Pixels,
-    driver::Life,
+    driver::{Life, LivePolicy},
     protocol::ToolResult,
-    restrictions::{Decision, PermissionMode, Restrictions},
+    restrictions::{Decision, PermissionMode, Policy, Restrictions},
     session::{self, SessionEndReason, DEFAULT_SESSION_IDLE_TTL},
     tool_args::parse_typed_input,
 };
@@ -63,7 +63,91 @@ pub(crate) trait Bound: Send + Sync {
 fn failure(code: &str, reason: &str) -> ToolResult {
     ToolResult::error(reason).with_structured(json!({"code":code}))
 }
+/// A socket owns the lease, including all its public session labels. The
+/// opaque owner is minted here, never read from a set_policy request.
+pub struct PolicyLease {
+    wire: Arc<Wire>,
+    owner: String,
+    client: Arc<LivePolicy>,
+}
+
+impl PolicyLease {
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn reserved(id: &str) -> bool {
+        id.starts_with("__cua_policy_")
+    }
+
+    pub fn set_policy(&self, policy: Policy) {
+        self.client.replace(policy);
+    }
+
+    fn revoke(&self) -> Vec<Arc<dyn Bound>> {
+        let mut clients = self.wire.clients.lock().unwrap();
+        if clients.remove(&self.owner).is_none() {
+            return vec![];
+        }
+        let owner = self.wire.runtime_session_key(&self.owner);
+        let sessions: Vec<_> = self
+            .wire
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.life().owner == owner)
+            .cloned()
+            .collect();
+        drop(clients);
+        for session in &sessions {
+            session.end(SessionEndReason::ProcessExit);
+        }
+        sessions
+    }
+
+    pub async fn close(self) {
+        for session in self.revoke() {
+            session.life().wait().await;
+            let mut sessions = self.wire.sessions.lock().unwrap();
+            // A public label may have been reused by a different client
+            // while we waited for the last call to drain.
+            let id = &session.life().id;
+            if sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                sessions.remove(id);
+            }
+        }
+    }
+}
+
+impl Drop for PolicyLease {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
 impl Wire {
+    pub fn set_policy(&self, policy: Policy) {
+        self.client.replace(policy);
+    }
+
+    pub fn policy_client(
+        self: &Arc<Self>,
+        provider: Option<Arc<dyn ProtectedConsentProvider>>,
+    ) -> PolicyLease {
+        let owner = format!("__cua_policy_{}", uuid::Uuid::new_v4());
+        let client = Arc::new(LivePolicy::new(Policy::default().into(), provider));
+        self.clients
+            .lock()
+            .unwrap()
+            .insert(owner.clone(), client.clone());
+        PolicyLease {
+            wire: self.clone(),
+            owner,
+            client,
+        }
+    }
+
     /// A closed session's revival rules belong to its runtime. The process
     /// index can forget it as soon as cleanup finishes.
     pub fn recreates_on_next_call(&self, label: &str, transport: Option<&str>) -> bool {
@@ -157,11 +241,19 @@ impl Wire {
             .map(str::to_owned);
         if label
             .as_deref()
-            .is_some_and(|l| l.starts_with("__cua_runtime_"))
+            .is_some_and(|l| l.starts_with("__cua_runtime_") || PolicyLease::reserved(l))
         {
             return failure("invalid_arguments", "reserved session identifier");
         }
+        crate::restrictions::refresh_user_policy().await;
         let key = label.as_deref().or(transport).unwrap_or("default");
+        let client = match transport.filter(|id| PolicyLease::reserved(id)) {
+            Some(id) => match self.clients.lock().unwrap().get(id).cloned() {
+                Some(policy) => policy,
+                None => return transport_closed_refusal(),
+            },
+            None => self.client.clone(),
+        };
         let owner = delegated
             .map(|d| d.life().owner.clone())
             .unwrap_or_else(|| format!("{}{}", self.prefix, transport.unwrap_or(key)));
@@ -171,7 +263,12 @@ impl Wire {
             "start_session" | "get_session" | "list_sessions" | "end_session"
         );
         if lifecycle
-            && (self.driver.base().decision(name, &args) != Decision::Allow
+            && (self
+                .driver
+                .base()
+                .intersect(&client.current())
+                .decision(name, &args)
+                != Decision::Allow
                 || delegated.is_some_and(|s| !s.permits_lifecycle(name, &args)))
         {
             return protected_refusal("permission_denied", "session operation denied");
@@ -202,7 +299,16 @@ impl Wire {
             _ => None,
         };
         let (bound, revived) = {
+            // Serialize admission with lease teardown, including the first
+            // call for a label not previously seen on this connection.
+            let lease = transport
+                .filter(|id| PolicyLease::reserved(id))
+                .map(|id| (id, self.clients.lock().unwrap()));
+            if lease.as_ref().is_some_and(|(id, m)| !m.contains_key(*id)) {
+                return transport_closed_refusal();
+            }
             let mut map = self.sessions.lock().unwrap();
+            drop(lease);
             if !self.is_running() {
                 return transport_closed_refusal();
             }
@@ -285,6 +391,7 @@ impl Wire {
                     ),
                     Restrictions::default(),
                     self.mode,
+                    client,
                 );
                 session::track(&s);
                 map.insert(id.clone(), s.clone());
@@ -425,6 +532,7 @@ impl Wire {
             ),
             restrictions,
             r.mode,
+            self.client.clone(),
         );
         session::track(&session);
         sessions.insert(id, session.clone());

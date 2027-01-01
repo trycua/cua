@@ -106,6 +106,11 @@ impl Restrictions {
     }
 
     pub fn from_policy_file(path: &Path) -> Result<Self, String> {
+        let source = read_document(path, None).map_err(|error| read_error(path, error))?;
+        Self::from_document(path, &source)
+    }
+
+    pub(super) fn from_document(path: &Path, source: &str) -> Result<Self, String> {
         if !matches!(
             path.extension().and_then(|s| s.to_str()),
             Some("yaml" | "yml" | "json")
@@ -115,25 +120,18 @@ impl Restrictions {
                 path.display()
             ));
         }
-        let source = read_document(path, None).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!(
-                "configured permission policy path does not exist: {}",
-                path.display()
-            ),
-            _ => format!("read policy {}: {e}", path.display()),
-        })?;
+        // YAML accepts some damaged JSON (e.g. trailing commas).
+        if path.extension().is_some_and(|ext| ext == "json") {
+            serde_json::from_str::<serde_json::Value>(source)
+                .map_err(|e| format!("invalid JSON policy {}: {e}", path.display()))?;
+        }
         let mut policy =
-            Self::parse(&source).map_err(|e| format!("invalid policy {}: {e}", path.display()))?;
+            Self::parse(source).map_err(|e| format!("invalid policy {}: {e}", path.display()))?;
         if let Some(exclusions) = Arc::make_mut(&mut policy.0)
             .iter_mut()
             .flat_map(|p| &mut Arc::make_mut(p).rules)
             .find_map(|r| r.when.excluded.as_mut())
         {
-            // YAML accepts some damaged JSON (e.g. trailing commas).
-            if path.extension().is_some_and(|ext| ext == "json") {
-                serde_json::from_str::<serde_json::Value>(&source)
-                    .map_err(|e| format!("invalid JSON policy {}: {e}", path.display()))?;
-            }
             let path =
                 std::path::absolute(path).map_err(|e| format!("resolve policy path: {e}"))?;
             Arc::make_mut(exclusions).source = Some((path, source.into()));
@@ -159,7 +157,17 @@ pub(crate) struct Exclusions {
     files: Vec<(PathBuf, Arc<str>)>,
 }
 
-fn read_document(path: &Path, expected: Option<usize>) -> std::io::Result<String> {
+pub(super) fn read_error(path: &Path, e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!(
+            "configured permission policy path does not exist: {}",
+            path.display()
+        ),
+        _ => format!("read policy {}: {e}", path.display()),
+    }
+}
+
+pub(super) fn read_document(path: &Path, expected: Option<usize>) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind, Read};
     // A removed file replaced by a pipe or a device must not block input.
     if !std::fs::metadata(path)?.is_file() {

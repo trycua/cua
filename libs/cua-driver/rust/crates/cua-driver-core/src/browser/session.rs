@@ -142,7 +142,7 @@ pub(super) struct Caller {
     pub transport: Option<String>,
     pub mode: PermissionMode,
     pub restrictions: Restrictions,
-    pub approved: bool,
+    pub approved: Option<super::grants::HostApproval>,
     pub host: bool,
 }
 
@@ -158,10 +158,10 @@ pub(super) enum EndpointAccessClass {
 /// Which authority permitted an existing-profile connection, so revoking or
 /// expiring a runtime grant evicts only grant-backed sessions and leaves
 /// driver-owned and approval-host sessions untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum ExistingProfileAuthSource {
     LaunchGrant,
-    ApprovalHost,
+    ApprovalHost(super::grants::HostApproval),
     ModeWithoutGrant,
 }
 
@@ -327,20 +327,23 @@ impl BrowserEngine {
     fn entry_still_authorized(
         &self,
         access: EndpointAccessClass,
-        auth_source: ExistingProfileAuthSource,
+        auth_source: &ExistingProfileAuthSource,
         product: Option<BrowserProduct>,
     ) -> bool {
-        if access == EndpointAccessClass::ExistingProfileApproved
-            && auth_source == ExistingProfileAuthSource::LaunchGrant
-        {
-            self.grant_covers_product("existing_profile", product)
-        } else {
-            true
+        if access != EndpointAccessClass::ExistingProfileApproved {
+            return true;
+        }
+        match auth_source {
+            ExistingProfileAuthSource::LaunchGrant => {
+                self.grant_covers_product("existing_profile", product)
+            }
+            ExistingProfileAuthSource::ApprovalHost(grant) => grant.valid(),
+            ExistingProfileAuthSource::ModeWithoutGrant => true,
         }
     }
 
     fn session_still_authorized(&self, session: &BrowserSession) -> bool {
-        self.entry_still_authorized(session.access, session.auth_source, session.product)
+        self.entry_still_authorized(session.access, &session.auth_source, session.product)
     }
 
     /// Remove every grant-backed session whose grant was revoked or expired.
@@ -454,7 +457,7 @@ impl BrowserEngine {
         let mut rejected_cdp = None;
         {
             let mut sessions = self.sessions.lock().unwrap();
-            if self.entry_still_authorized(access, auth_source, product) {
+            if self.entry_still_authorized(access, &auth_source, product) {
                 sessions.push(BrowserSession {
                     owners,
                     pid,
@@ -487,7 +490,7 @@ impl BrowserEngine {
             transport: None,
             mode: PermissionMode::Standard,
             restrictions: Default::default(),
-            approved: false,
+            approved: None,
             host: false,
         };
         let connected = self.connected(&caller, pid);
@@ -774,10 +777,10 @@ impl BrowserEngine {
                 Ok(ExistingProfileAuthSource::ModeWithoutGrant)
             }
             PermissionMode::Standard if granted => Ok(ExistingProfileAuthSource::LaunchGrant),
-            PermissionMode::Standard if caller.approved => {
-                Ok(ExistingProfileAuthSource::ApprovalHost)
-            }
             PermissionMode::Standard => {
+                if let Some(approval) = caller.approved.as_ref().filter(|a| a.valid()) {
+                    return Ok(ExistingProfileAuthSource::ApprovalHost(approval.clone()));
+                }
                 let browser_cli = product.and_then(|p| p.cli_name());
                 let message = if let (Some(browser), true) =
                     (browser_cli, self.has_any_active_grant("existing_profile"))

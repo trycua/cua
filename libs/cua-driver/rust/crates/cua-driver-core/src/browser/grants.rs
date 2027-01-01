@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Process-wide, revocable browser product grants issued by the operator.
+//! Revocable session approvals and OS-verified browser product grants.
+//! A client can never install an operator grant or extend its lifetime.
 use crate::browser::BrowserProduct;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,6 +11,24 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant},
 };
+/// Capability for an existing profile approved by the trusted host. The
+/// browser engine never retains the originating session or its grant set.
+#[derive(Debug, Clone)]
+pub(crate) struct HostApproval {
+    revoked: tokio::sync::watch::Receiver<()>,
+    expires: Instant,
+}
+
+impl HostApproval {
+    pub(crate) fn new(revoked: tokio::sync::watch::Receiver<()>, expires: Instant) -> Self {
+        Self { revoked, expires }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.revoked.has_changed().is_ok() && Instant::now() < self.expires
+    }
+}
+
 type GrantChangeHook = Arc<dyn Fn() + Send + Sync>;
 pub struct HookRegistration {
     _hook: GrantChangeHook,

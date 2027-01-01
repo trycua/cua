@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Immutable driver services and one revocable, independently drained session.
+mod permissions;
+pub(crate) use permissions::{Access, LivePolicy};
+
 use crate::{
     action_record::RequestedDelivery,
     browser::ProcessFingerprint,
@@ -22,7 +25,6 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     sync::{atomic::AtomicU64, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -30,7 +32,8 @@ use std::{
 pub struct Driver<O: Os> {
     pub(crate) os: O,
     pub(crate) services: Services,
-    pub(crate) restrictions: Restrictions,
+    pub(crate) managed_floor: Restrictions,
+    pub(crate) user_floor: Arc<crate::restrictions::UserFloor>,
     ui_tree_revision: Arc<AtomicU64>,
     buttons: [Arc<tokio::sync::Mutex<()>>; 3],
 }
@@ -43,7 +46,8 @@ impl<O: Os> Driver<O> {
     pub fn new(os: O, restrictions: Restrictions) -> Self {
         Self {
             os,
-            restrictions,
+            managed_floor: restrictions,
+            user_floor: Default::default(),
             services: Services::new(),
             ui_tree_revision: Arc::default(),
             buttons: Default::default(),
@@ -57,8 +61,9 @@ impl<O: Os> Driver<O> {
         );
         let session = self.open(
             Life::new(id.clone(), id, None, None, None),
-            restrictions,
+            Restrictions::default(),
             PermissionMode::Standard,
+            Arc::new(LivePolicy::new(restrictions, None)),
         );
         session::track(&(session.clone() as Arc<dyn crate::wire::Bound>));
         session
@@ -68,18 +73,21 @@ impl<O: Os> Driver<O> {
         life: Life,
         restrictions: Restrictions,
         mode: PermissionMode,
+        client: Arc<LivePolicy>,
     ) -> Arc<Session<O>> {
         let rows = Observations::scoped(&life.id, self.ui_tree_revision.clone());
         let captures = Arc::new(CaptureService::default());
         let os = self.os.bind(rows.clone(), captures.clone());
-        let restrictions = self.restrictions.intersect(&restrictions);
+        let life = Arc::new(life);
+        self.user_floor.policy.subscribe(&life);
+        client.subscribe(&life);
         Arc::new(Session {
             driver: self.clone(),
             os,
             life,
             mode,
-            exclusions: restrictions.exclusions(),
-            restrictions,
+            bound: restrictions,
+            client,
             snapshots: SnapshotRing {
                 rows,
                 captures,
@@ -89,14 +97,12 @@ impl<O: Os> Driver<O> {
     }
 }
 
-#[derive(Default)]
-struct GrantSet {
-    approvals: HashMap<String, Instant>,
-    launched_apps: HashMap<Pid, ProcessFingerprint>,
-}
+use permissions::GrantSet;
 pub struct Grant {
     pub(crate) session: String,
     pub(crate) key: String,
+    pub(crate) generation: u64,
+    pub(crate) cache: bool,
     pub(crate) expires: Instant,
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -111,10 +117,20 @@ struct SessionState {
     in_flight: usize,
     last: Instant,
     grants: GrantSet,
+    generation: u64,
+    access: Option<Arc<Access>>,
     held: Vec<(Button, tokio::sync::OwnedMutexGuard<()>)>,
     reason: SessionEndReason,
     failures: Vec<session::SessionCleanupFailure>,
 }
+impl SessionState {
+    fn invalidate(&mut self) {
+        self.grants = GrantSet::default();
+        self.generation = self.generation.wrapping_add(1);
+        self.access = None;
+    }
+}
+
 pub(crate) struct Life {
     pub generation: String,
     pub id: String,
@@ -149,6 +165,8 @@ impl Life {
                 in_flight: 0,
                 last: now,
                 grants: Default::default(),
+                generation: 1,
+                access: None,
                 held: Vec::new(),
                 reason: SessionEndReason::Unknown,
                 failures: vec![],
@@ -210,10 +228,10 @@ impl Life {
 pub struct Session<O: Os> {
     pub(crate) driver: Arc<Driver<O>>,
     pub(crate) os: O,
-    pub(crate) life: Life,
+    pub(crate) life: Arc<Life>,
     pub(crate) mode: PermissionMode,
-    pub(crate) restrictions: Restrictions,
-    pub(crate) exclusions: Option<Arc<crate::restrictions::Exclusions>>,
+    bound: Restrictions,
+    pub(crate) client: Arc<LivePolicy>,
     pub(crate) snapshots: SnapshotRing<O::Snapshot>,
 }
 struct CallGuard<'a, O: Os>(&'a Session<O>);
@@ -341,6 +359,7 @@ impl<O: Os> Session<O> {
                 return;
             }
             state.phase = Phase::Ending;
+            state.invalidate();
             state.reason = reason;
         } else {
             state.in_flight -= 1;
@@ -350,7 +369,6 @@ impl<O: Os> Session<O> {
             return;
         }
         state.phase = Phase::Cleaning;
-        state.grants = GrantSet::default();
         let held = std::mem::take(&mut state.held);
         drop(state);
         let mut failures = Vec::new();
@@ -476,11 +494,29 @@ impl<O: Os> Session<O> {
         })
     }
     pub fn grant(&self, g: Grant) -> Result<(), Refusal> {
+        self.client.check_time(false);
         let mut state = self.life.state.lock().unwrap();
         if state.phase != Phase::Open {
             return Err(Refusal::SessionEnded);
         }
-        if g.session != self.life.generation || g.expires <= Instant::now() {
+        if self.life.expires.is_some_and(|end| end <= Instant::now())
+            || self
+                .life
+                .idle
+                .is_some_and(|ttl| state.last.elapsed() >= ttl)
+            || state
+                .access
+                .as_ref()
+                .is_some_and(|a| a.effective.is_expired())
+        {
+            state.invalidate();
+            return Err(Refusal::Denied("session authorization expired".into()));
+        }
+        if g.session != self.life.generation
+            || g.generation != state.generation
+            || g.expires <= Instant::now()
+            || !g.cache
+        {
             return Err(Refusal::Denied("invalid or expired approval".into()));
         }
         state
@@ -508,8 +544,12 @@ impl<O: Os> Session<O> {
                 .life
                 .idle
                 .is_some_and(|ttl| state.last.elapsed() >= ttl)
-            || self.restrictions.is_expired()
+            || state
+                .access
+                .as_ref()
+                .is_some_and(|a| a.effective.is_expired())
         {
+            state.invalidate();
             return Err(
                 protected_refusal("permission_denied", "session authorization expired").into(),
             );
@@ -517,7 +557,39 @@ impl<O: Os> Session<O> {
         state.in_flight += 1;
         Ok(CallGuard(self))
     }
-    async fn authorize(&self, cmd: &mut Command<O>) -> Result<Option<ProcessFingerprint>, Refusal> {
+    fn verify_access(&self, access: &Access, approval: Option<Instant>) -> Result<(), Refusal> {
+        self.client.check_time(false);
+        let mut state = self.life.state.lock().unwrap();
+        if state.phase != Phase::Open {
+            return Err(Refusal::SessionEnded);
+        }
+        if state.generation != access.generation {
+            return Err(Refusal::Denied(
+                "session policy changed during the call".into(),
+            ));
+        }
+        if self.life.expires.is_some_and(|e| Instant::now() >= e)
+            || self
+                .life
+                .idle
+                .is_some_and(|idle| state.last.elapsed() >= idle)
+            || access.effective.is_expired()
+        {
+            state.invalidate();
+            return Err(Refusal::Denied("session authorization expired".into()));
+        }
+        if approval.is_some_and(|until| Instant::now() >= until) {
+            return Err(Refusal::Denied("approval expired before dispatch".into()));
+        }
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        cmd: &mut Command<O>,
+        access: &Access,
+        reply: Option<&Grant>,
+    ) -> Result<(Option<ProcessFingerprint>, Option<Instant>), Refusal> {
         let name = cmd.name.as_str();
         let pid = cmd.target.pid;
         let attach = cmd.existing_profile();
@@ -536,7 +608,7 @@ impl<O: Os> Session<O> {
         }
         let kill = name == "kill_app";
         let process = match pid {
-            Some(pid) if kill || self.restrictions.bounded() || attach => {
+            Some(pid) if kill || access.effective.bounded() || attach => {
                 self.os.processes(pid).await
             }
             _ => None,
@@ -566,23 +638,15 @@ impl<O: Os> Session<O> {
         {
             return Err(Refusal::Denied("cannot identify process instance".into()));
         }
-        let bundle = if self.restrictions.bounded() {
-            pid.and_then(|p| self.os.app_bundle(p as u32).bundle_id)
+        let identity = if access.effective.needs_app() {
+            cmd.resolved_pid()
+                .map(|pid| self.os.app_bundle(pid))
+                .unwrap_or_default()
         } else {
-            None
+            Default::default()
         };
-        let facts = Evidence {
-            launched,
-            process: process.as_ref(),
-            internal_view: cmd.internal_view,
-            bundle: bundle.as_deref(),
-            ..Default::default()
-        };
-        let decision = self
-            .restrictions
-            .check_under(&self.driver.restrictions, name, cmd.arguments(), &facts)
-            .map_err(Refusal::Denied)?;
-        if self.restrictions.bounded() {
+        let mut origin = None;
+        if access.effective.needs_origin() {
             if let Some(tab) = cmd.browser_tab() {
                 let engine = services
                     .browser
@@ -592,41 +656,62 @@ impl<O: Os> Session<O> {
                     .origins(self.id(), engine)
                     .await
                     .map_err(ToolResult::error)?;
-                if self.restrictions.authorize_browser_url(&live).is_err() {
+                if access.effective.authorize_browser_url(&live).is_err() {
                     return Err(protected_refusal(
                         "bounded_resource_outside_manifest",
                         "browser origin outside the capability manifest",
                     )
                     .into());
                 }
+                origin = Some(live);
             }
         }
-        let mut ask = decision == Decision::Ask;
+        let facts = Evidence {
+            launched,
+            process: process.as_ref(),
+            internal_view: cmd.internal_view,
+            bundle: identity.bundle_id.as_deref(),
+            names: &identity.names,
+            pid: cmd.resolved_pid(),
+            window_id: cmd.window(),
+            origin: origin.as_deref(),
+        };
+        // A socket may resolve its own Ask. An Ask from a floor or a
+        // protected browser attachment can only go to a trusted host.
+        let mut trusted_only = false;
+        let mut evaluate = |args: Arguments<'_>| -> Result<bool, Refusal> {
+            let floor = access
+                .floor
+                .check_under(&access.base, name, args, &facts)
+                .map_err(Refusal::Denied)?;
+            let client = access
+                .client
+                .check_under(&access.base, name, args, &facts)
+                .map_err(Refusal::Denied)?;
+            trusted_only |= floor == Decision::Ask;
+            Ok(floor.max(client) == Decision::Ask)
+        };
+        let mut ask = evaluate(cmd.arguments())?;
         // The original request must pass all rules (including the manifest's
         // URL restriction). The resolved app can add a denial or a prompt,
         // never replace a denial or a prompt on the original URLs.
         if let Body::Native(NativeCommand::Launch(launch, browser)) = &mut cmd.body {
-            *browser =
-                crate::default_apps::browser_for_launch(&self.os, launch, self.exclusions.as_ref())
-                    .await
-                    .map_err(ToolResult::from)?;
+            *browser = crate::default_apps::browser_for_launch(
+                &self.os,
+                launch,
+                access.exclusions.as_ref(),
+            )
+            .await
+            .map_err(ToolResult::from)?;
             if let Some(app) = browser.clone() {
                 let mut resolved = cmd.arguments().json().into_owned();
                 resolved["bundle_id"] = Value::String(app.identifier);
                 resolved["name"] = Value::String(app.name);
-                ask |= self
-                    .restrictions
-                    .check_under(
-                        &self.driver.restrictions,
-                        name,
-                        Arguments::Wire(&resolved, cmd.target.delivery),
-                        &facts,
-                    )
-                    .map_err(Refusal::Denied)?
-                    == Decision::Ask;
+                ask |= evaluate(Arguments::Wire(&resolved, cmd.target.delivery))?;
             }
         }
         if attach && self.mode == PermissionMode::Standard && services.provider.is_some() {
+            trusted_only = true;
             if let (Some(engine), Some(pid), Some(window)) =
                 (&services.browser, pid, cmd.target.window_id)
             {
@@ -647,34 +732,81 @@ impl<O: Os> Session<O> {
             }
         }
         if ask || attach && services.provider.is_some() {
-            let prompt = ConsentRequest::new(self, cmd, process.as_ref());
-            let approved = self
-                .life
-                .state
-                .lock()
-                .unwrap()
-                .grants
-                .approvals
-                .get(&prompt.key)
-                .is_some_and(|until| *until > Instant::now());
-            if ask && !approved {
+            let prompt = ConsentRequest::new(
+                self,
+                cmd,
+                process.as_ref(),
+                access.generation,
+                trusted_only,
+                origin.as_deref(),
+            );
+            let approved = match reply {
+                Some(grant)
+                    if grant.key == prompt.key
+                        && grant.generation == access.generation
+                        && grant.session == self.life.generation
+                        && grant.expires > Instant::now() =>
+                {
+                    Some(grant.expires)
+                }
+                Some(_) => {
+                    return Err(Refusal::Denied(
+                        "authorization target changed during the prompt".into(),
+                    ))
+                }
+                None => self
+                    .life
+                    .state
+                    .lock()
+                    .unwrap()
+                    .grants
+                    .approvals
+                    .get(&prompt.key)
+                    .copied()
+                    .filter(|until| *until > Instant::now()),
+            };
+            if ask && approved.is_none() {
                 return Err(Refusal::NeedsConsent(Box::new(prompt)));
             }
-            if attach && approved {
-                if let Body::Browser(browser) = &mut cmd.body {
-                    browser.approved()
+            if let (true, Some(expires), Body::Browser(browser)) =
+                (attach && trusted_only, approved, &mut cmd.body)
+            {
+                let state = self.life.state.lock().unwrap();
+                if state.generation != access.generation || state.phase != Phase::Open {
+                    return Err(Refusal::Denied("browser approval revoked".into()));
                 }
+                browser.approved(crate::browser::grants::HostApproval::new(
+                    state.grants.revocation(),
+                    expires,
+                ));
             }
+            return Ok((process, approved));
         }
-        Ok(process)
+        if reply.is_some() {
+            return Err(Refusal::Denied(
+                "authorization changed during the prompt".into(),
+            ));
+        }
+        Ok((process, None))
     }
 
-    /// Admission and end linearize on the same lock. No lock is held while
-    /// awaiting an OS call, the input lane, or the host's decision.
+    /// The policy is pinned before resolving the target. No lock remains
+    /// held across a host callback, input lane or native operation.
     pub async fn run<R: Request<O>>(&self, req: R) -> Result<R::Output, Refusal> {
+        let access = self.refresh_access().await;
+        self.run_scoped(req, access).await
+    }
+
+    pub(crate) async fn run_scoped<R: Request<O>>(
+        &self,
+        req: R,
+        access: Arc<Access>,
+    ) -> Result<R::Output, Refusal> {
+        self.client.check_time(true);
         let _call = self.admit()?;
+        self.verify_access(&access, None)?;
         let mut command = req.command();
-        let policy = self
+        let policy = access
             .exclusions
             .as_ref()
             .filter(|_| !matches!(command.name.as_str(), "stop_recording" | "screen_lock"));
@@ -682,7 +814,55 @@ impl<O: Os> Session<O> {
             policy.admit(&self.os, &command).map_err(ToolResult::from)?;
             policy.bind(&mut command);
         }
-        let process = self.authorize(&mut command).await?;
+        let mut granted = None;
+        let (process, approval) = match self.authorize(&mut command, &access, None).await {
+            Err(Refusal::NeedsConsent(prompt)) => {
+                let host = self.driver.services.provider.as_ref();
+                let provider = if prompt.trusted_only {
+                    host
+                } else {
+                    self.client.provider.as_ref().or(host)
+                };
+                let Some(provider) = provider else {
+                    return Err(Refusal::NeedsConsent(prompt));
+                };
+                let mut revoked = {
+                    let state = self.life.state.lock().unwrap();
+                    if state.generation != access.generation || state.phase != Phase::Open {
+                        return Err(Refusal::Denied(
+                            "authorization revoked before prompt".into(),
+                        ));
+                    }
+                    state.grants.revocation()
+                };
+                let answer = tokio::select! {
+                    biased;
+                    _ = revoked.changed() => return Err(Refusal::Denied("authorization revoked during prompt".into())),
+                    result = prompt.ask(provider.as_ref()) => result,
+                };
+                let grant = answer.map_err(|e| {
+                    if command.existing_profile() {
+                        protected_refusal(
+                            "browser_consent_required",
+                            "existing-profile authorization was not granted",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+                // No grant is visible yet. Recheck the floor, phase, policy
+                // generation and exact native target before committing it.
+                self.driver.user_floor.refresh().await;
+                self.verify_access(&access, Some(grant.expires))?;
+                if let Some(policy) = policy {
+                    policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+                }
+                let result = self.authorize(&mut command, &access, Some(&grant)).await?;
+                granted = grant.cache.then_some(grant);
+                result
+            }
+            result => result?,
+        };
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
         // A queued action can outlive the policy file or a native window.
@@ -741,6 +921,11 @@ impl<O: Os> Session<O> {
                 &command.target,
             )?;
         }
+        // Final admission and revocation linearize on the session lock.
+        self.verify_access(&access, approval)?;
+        if let Some(grant) = granted {
+            self.grant(grant)?;
+        }
         let name = &command.name;
         if name != "end_session" && (name != "check_permissions" || command.prompts_os_permission) {
             crate::tool_activity::note_tool_activity()
@@ -753,7 +938,8 @@ impl<O: Os> Session<O> {
         let event = command
             .cursor
             .for_session(self.id(), self.life.label.as_deref());
-        let action = Box::pin(self.dispatch(command, click, process, lanes.window_lease()));
+        let action =
+            Box::pin(self.dispatch(command, click, process, lanes.window_lease(), &access));
         let result = match &lanes.desktop {
             Some(call) => call.scope(action).await,
             None => action.await,
@@ -824,6 +1010,7 @@ impl<O: Os> Session<O> {
         click: Option<Arc<DispatchClick>>,
         process: Option<ProcessFingerprint>,
         window: Option<crate::lanes::WindowLease>,
+        access: &Access,
     ) -> Result<Outcome, Refusal> {
         let d = &self.driver.services;
         let target = cmd.target.window();
@@ -878,13 +1065,12 @@ impl<O: Os> Session<O> {
                                 .await
                                 .filter(|p| p.start_time.is_some())
                             {
-                                self.life
-                                    .state
-                                    .lock()
-                                    .unwrap()
-                                    .grants
-                                    .launched_apps
-                                    .insert(Pid(pid), p);
+                                let mut state = self.life.state.lock().unwrap();
+                                if state.phase == Phase::Open
+                                    && state.generation == access.generation
+                                {
+                                    state.grants.launched_apps.insert(Pid(pid), p);
+                                }
                             }
                         }
                     }
@@ -893,7 +1079,7 @@ impl<O: Os> Session<O> {
                 Body::BrowserTabs(input) => input.run(self).await.map_err(ToolResult::from)?,
                 Body::ActiveContext => {
                     let context =
-                        crate::active_context::context(self.os.clone(), self.exclusions.clone())
+                        crate::active_context::context(self.os.clone(), access.exclusions.clone())
                             .await
                             .map_err(ToolResult::from)?;
                     wire::ambient(context)
@@ -1343,7 +1529,10 @@ resources:
         session.grant(prompt.approve()).unwrap();
         let mut identical = Request::<Native>::command(launch(false));
         assert!(matches!(identical.arguments(), Arguments::Launch(_)));
-        session.authorize(&mut identical).await.unwrap();
+        session
+            .authorize(&mut identical, &session.access(), None)
+            .await
+            .unwrap();
         assert!(matches!(
             session.run(launch(true)).await,
             Err(Refusal::NeedsConsent(_))
@@ -1393,14 +1582,20 @@ resources:
             .await
             .unwrap();
         let kill = || command("kill_app", json!({"pid":42}));
-        assert!(session.authorize(&mut kill()).await.is_ok());
+        assert!(session
+            .authorize(&mut kill(), &session.access(), None)
+            .await
+            .is_ok());
         assert!(driver
             .session(Default::default())
-            .authorize(&mut kill())
+            .authorize(&mut kill(), &session.access(), None)
             .await
             .is_err());
         driver.os.0.generation.fetch_add(1, Ordering::Release);
-        assert!(session.authorize(&mut kill()).await.is_err());
+        assert!(session
+            .authorize(&mut kill(), &session.access(), None)
+            .await
+            .is_err());
     }
     /// The fake desktop panics on an inventory read, so this also covers that
     /// an installed resolver replaces it.
@@ -1416,18 +1611,30 @@ resources:
 
         // An app that already ran, as when it is reused, is not the driver's.
         session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_err());
+        assert!(session
+            .authorize(&mut kill(), &session.access(), None)
+            .await
+            .is_err());
         // Nor is one when the resolver has no answer.
         *running.lock().unwrap() = None;
         session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_err());
+        assert!(session
+            .authorize(&mut kill(), &session.access(), None)
+            .await
+            .is_err());
         // A new process is, and stays so when it is launched again.
         *running.lock().unwrap() = Some(vec![7]);
         session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_ok());
+        assert!(session
+            .authorize(&mut kill(), &session.access(), None)
+            .await
+            .is_ok());
         *running.lock().unwrap() = Some(vec![7, 42]);
         session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_ok());
+        assert!(session
+            .authorize(&mut kill(), &session.access(), None)
+            .await
+            .is_ok());
     }
     #[test]
     fn input_stays_cancelled_after_the_last_worker_drains() {

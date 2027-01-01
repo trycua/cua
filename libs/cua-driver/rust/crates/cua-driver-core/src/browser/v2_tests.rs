@@ -1609,7 +1609,7 @@ allow:
                 transport: None,
                 mode: crate::restrictions::PermissionMode::Standard,
                 restrictions: Default::default(),
-                approved: false,
+                approved: None,
                 host: false
             },
             PID,
@@ -1655,7 +1655,7 @@ allow:
                 transport: None,
                 mode: crate::restrictions::PermissionMode::Standard,
                 restrictions: Default::default(),
-                approved: false,
+                approved: None,
                 host: false
             },
             PID,
@@ -2239,21 +2239,29 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
         0,
         "revoking grant must close its WebSocket immediately"
     );
-    let host_cdp = data(
-        &Probe::new(Kind::Cdp, host_engine)
-            .invoke(json!({
-                "session": host_run,
-                "target_id": host_target,
-                "tab_id": host_tab,
-                "method": "Runtime.evaluate",
-                "params": {"expression": "1", "returnByValue": true}
-            }))
-            .await,
-    );
+    let cdp = Probe::new(Kind::Cdp, host_engine.clone());
+    let command = json!({
+        "session": host_run,
+        "target_id": host_target,
+        "tab_id": host_tab,
+        "method": "Runtime.evaluate",
+        "params": {"expression": "1", "returnByValue": true}
+    });
+    let host_cdp = data(&cdp.invoke(command.clone()).await);
     assert_eq!(
         host_cdp["status"], "ok",
         "ApprovalHost route must survive grant revoke: {host_cdp}"
     );
+    // Replacing this client's policy, even with Allow, must revoke its
+    // approved browser connection and all of that connection's targets.
+    host_engine.wire.set_policy(
+        crate::Policy::from_json(json!({
+            "rules": [{"tool":"*", "decision":"allow"}]
+        }))
+        .unwrap(),
+    );
+    let stale = data(&cdp.invoke(command).await);
+    assert_eq!(stale["refusal"]["code"], "browser_binding_stale", "{stale}");
 
     // 4. Expire the grant only after binding, without calling revoke.
     let exp_run = session("exp");
@@ -2338,7 +2346,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         transport: None,
         mode: crate::restrictions::PermissionMode::Standard,
         restrictions: Default::default(),
-        approved: false,
+        approved: None,
         host: false,
     };
     grants
@@ -2404,7 +2412,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
             transport: None,
             mode: crate::restrictions::PermissionMode::Standard,
             restrictions: Default::default(),
-            approved: false,
+            approved: None,
             host: false,
         };
         let add_task = tokio::task::spawn_blocking(move || {

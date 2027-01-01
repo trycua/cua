@@ -18,6 +18,8 @@ const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(2 * 60);
 #[serde(rename_all = "snake_case")]
 pub enum ConsentAction {
     Accept,
+    AllowOnce,
+    AllowFor { ttl_ms: u64 },
     Decline,
     Cancel,
 }
@@ -49,6 +51,10 @@ pub struct ConsentRequest {
     pub request_digest: String,
 
     #[serde(skip)]
+    pub delivery: Option<crate::Delivery>,
+    #[serde(skip)]
+    pub(crate) trusted_only: bool,
+    #[serde(skip)]
     pub(crate) key: String,
     #[serde(skip)]
     expires: Instant,
@@ -69,6 +75,9 @@ impl ConsentRequest {
         s: &Session<B>,
         cmd: &Command<B>,
         process: Option<&crate::browser::ProcessFingerprint>,
+        generation: u64,
+        trusted_only: bool,
+        origin: Option<&str>,
     ) -> Self {
         let name = cmd.name.as_str();
         let mut args = cmd.arguments().json();
@@ -88,13 +97,17 @@ impl ConsentRequest {
         let session = s.life.generation.clone();
         let key = format!(
             "{:x}",
-            Sha256::digest(format!("{session}/{name}/{args}/{process:?}"))
+            Sha256::digest(format!(
+                "{session}/{generation}/{name}/{args}/{process:?}/{origin:?}/{trusted_only}"
+            ))
         );
         let request_digest = format!("{:x}", Sha256::digest(format!("{key}/{nonce}")));
         Self {
             schema: "cua-driver-authorization-request-v1",
             nonce,
-            generation: 1,
+            generation,
+            trusted_only,
+            delivery: cmd.arguments().delivery(name),
             daemon_instance: s.driver.services.instance.clone(),
             permission_mode: s.mode,
             managed_policy_sha256: None,
@@ -120,6 +133,8 @@ impl ConsentRequest {
         Grant {
             session: self.session.clone(),
             key: self.key.clone(),
+            generation: self.generation,
+            cache: true,
             expires: self.expires,
         }
     }
@@ -131,9 +146,25 @@ impl ConsentRequest {
             tokio::time::timeout_at(self.expires.into(), host.request_consent(self)).await;
         match decision {
             Ok(Ok(ProviderDecision {
-                action: ConsentAction::Accept,
+                action,
                 request_digest,
-            })) if request_digest == self.request_digest => Ok(self.approve()),
+            })) if request_digest == self.request_digest && Instant::now() < self.expires => {
+                let mut grant = self.approve();
+                match action {
+                    ConsentAction::Accept => {}
+                    ConsentAction::AllowOnce => grant.cache = false,
+                    ConsentAction::AllowFor { ttl_ms } if (1..=86_400_000).contains(&ttl_ms) => {
+                        grant.expires = Instant::now() + Duration::from_millis(ttl_ms);
+                    }
+                    _ => {
+                        return Err(protected_refusal(
+                            "authorization_required",
+                            "the host did not approve this operation",
+                        ))
+                    }
+                }
+                Ok(grant)
+            }
             _ => Err(protected_refusal(
                 "authorization_required",
                 "the host did not approve this operation",

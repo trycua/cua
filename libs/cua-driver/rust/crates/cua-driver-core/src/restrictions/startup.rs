@@ -100,9 +100,25 @@ fn load_policy(key: &str) -> Layer {
         .map(|path| Restrictions::from_policy_file(Path::new(&path)).map(Arc::new))
         .transpose()
 }
+pub(crate) fn user_floor() -> &'static Arc<UserFloor> {
+    static USER: OnceLock<Arc<UserFloor>> = OnceLock::new();
+    USER.get_or_init(|| {
+        Arc::new(
+            std::env::var_os(POLICY_FILE_ENV)
+                .map(UserFloor::at)
+                .unwrap_or_default(),
+        )
+    })
+}
+
+/// Refresh the machine-owned file before a daemon preflight. Clients cannot
+/// supply a path or a replacement floor.
+pub async fn refresh_user_policy() {
+    user_floor().refresh().await;
+}
+
 pub fn configured_policy() -> Layer {
-    static L: OnceLock<Layer> = OnceLock::new();
-    L.get_or_init(|| load_policy(POLICY_FILE_ENV)).clone()
+    user_floor().configured()
 }
 pub fn configured_managed_policy() -> Layer {
     static L: OnceLock<Layer> = OnceLock::new();
@@ -142,18 +158,13 @@ pub fn configured_capability_manifest() -> Layer {
 pub fn validate_configured_policy() -> anyhow::Result<()> {
     base_policy().map(|_| ()).map_err(anyhow::Error::msg)
 }
-fn base_policy() -> Result<&'static Restrictions, String> {
-    static BASE: OnceLock<Result<Restrictions, String>> = OnceLock::new();
-    BASE.get_or_init(|| {
-        Ok([configured_managed_policy()?, configured_policy()?]
-            .into_iter()
-            .flatten()
-            .fold(Restrictions::default(), |base, layer| {
-                base.intersect(&layer)
-            }))
-    })
-    .as_ref()
-    .map_err(Clone::clone)
+fn base_policy() -> Result<Restrictions, String> {
+    Ok([configured_managed_policy()?, configured_policy()?]
+        .into_iter()
+        .flatten()
+        .fold(Restrictions::default(), |base, layer| {
+            base.intersect(&layer)
+        }))
 }
 pub(crate) fn exclusion_documents() -> Result<Vec<String>, String> {
     Ok(base_policy()?
@@ -162,19 +173,29 @@ pub(crate) fn exclusion_documents() -> Result<Vec<String>, String> {
         .unwrap_or_default())
 }
 
-pub fn configured_restrictions() -> Result<Restrictions, String> {
+pub(crate) fn managed_floor() -> Result<Restrictions, String> {
     let mode = configured_permission_mode()?;
     let manifest = configured_capability_manifest()?;
     if manifest.is_none() && mode == PermissionMode::Bounded {
         return Err(PermissionModeError::MissingCapabilityManifest.to_string());
     }
-    let base = base_policy()?;
+    let base = configured_managed_policy()?
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
     if let Some(m) = manifest {
         m.validate_for_mode(mode)?;
         Ok(base.intersect(&m))
     } else {
-        Ok(base.clone())
+        Ok(base)
     }
+}
+pub fn configured_restrictions() -> Result<Restrictions, String> {
+    let managed = managed_floor()?;
+    Ok(match configured_policy()? {
+        Some(user) => managed.intersect(&user),
+        None => managed,
+    })
 }
 pub fn validate_startup_authorization() -> anyhow::Result<()> {
     configured_restrictions().map_err(anyhow::Error::msg)?;

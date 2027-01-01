@@ -9,7 +9,7 @@ use crate::{
     clipboard::ClipboardBackend,
     command::Call,
     config_tools::Settings,
-    driver::{Driver, Life},
+    driver::{Driver, Life, LivePolicy},
     health_report::{HealthCheckProvider, HealthReportTool},
     os::Os,
     perception_client::PerceptionClientHandle,
@@ -229,13 +229,14 @@ impl Services {
 pub(super) trait Factory: Send + Sync {
     fn services(&self) -> &Services;
     fn services_mut(&mut self) -> &mut Services;
-    fn base(&self) -> &Restrictions;
+    fn base(&self) -> Restrictions;
     fn narrow(&mut self, extra: &Restrictions);
     fn session(
         self: Arc<Self>,
         life: Life,
         r: Restrictions,
         mode: PermissionMode,
+        client: Arc<LivePolicy>,
     ) -> Arc<dyn Bound>;
 }
 impl<B: Os> Factory for Driver<B> {
@@ -246,23 +247,27 @@ impl<B: Os> Factory for Driver<B> {
         &mut self.services
     }
     fn narrow(&mut self, extra: &Restrictions) {
-        self.restrictions = self.restrictions.intersect(extra);
+        self.managed_floor = self.managed_floor.intersect(extra);
     }
-    fn base(&self) -> &Restrictions {
-        &self.restrictions
+    fn base(&self) -> Restrictions {
+        self.managed_floor
+            .intersect(&self.user_floor.policy.current())
     }
     fn session(
         self: Arc<Self>,
         life: Life,
         r: Restrictions,
         mode: PermissionMode,
+        client: Arc<LivePolicy>,
     ) -> Arc<dyn Bound> {
-        self.open(life, r, mode)
+        self.open(life, r, mode, client)
     }
 }
 pub struct Wire {
     pub(super) driver: Arc<dyn Factory>,
     pub(super) sessions: Mutex<BTreeMap<String, Arc<dyn Bound>>>,
+    pub(super) client: Arc<LivePolicy>,
+    pub(super) clients: Mutex<HashMap<String, Arc<LivePolicy>>>,
     pub(super) prefix: String,
     pub mode: PermissionMode,
     pub ceiling: Option<SessionModeCeiling>,
@@ -392,9 +397,10 @@ impl Wire {
         wire
     }
     pub(crate) fn build<B: Os>(os: B) -> Self {
-        let base = restrictions::configured_restrictions()
+        let base = restrictions::managed_floor()
             .unwrap_or_else(|_| restrictions::Policy::default().into());
         let mut driver = Driver::new(os, base);
+        driver.user_floor = restrictions::user_floor().clone();
         driver.services.instance = current_dispatch_runtime_scope()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let prefix = format!("__cua_runtime_{}:", driver.services.instance);
@@ -403,6 +409,8 @@ impl Wire {
             driver: Arc::new(driver),
             prefix,
             sessions: Default::default(),
+            client: Default::default(),
+            clients: Default::default(),
             mode: restrictions::configured_permission_mode().unwrap_or(PermissionMode::Standard),
             ceiling: None,
             running: AtomicBool::new(true),
@@ -513,10 +521,11 @@ impl Wire {
         &self.instance
     }
     pub fn tools_list(&self) -> Value {
+        let policy = self.driver.base().intersect(&self.client.current());
         let tools: Vec<_> = self
             .defs
             .iter()
-            .filter(|d| self.is_running() && self.driver.base().listable(&d.name))
+            .filter(|d| self.is_running() && policy.listable(&d.name))
             .map(ToolDef::to_list_entry)
             .collect();
         json!({"tools":tools,"capability_version":CAPABILITY_VERSION,"schema_version":TOOLS_LIST_SCHEMA_VERSION,"enforcement_adapters":enforcement_adapter_inventory_json()})

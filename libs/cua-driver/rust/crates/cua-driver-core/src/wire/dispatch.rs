@@ -39,7 +39,7 @@ impl<B: Os> Bound for Session<B> {
         self.transition(Some(SessionEndReason::IdleTimeout), Some(ttl))
     }
     fn permits_lifecycle(&self, name: &str, args: &Value) -> bool {
-        self.restrictions.decision(name, args) == crate::Decision::Allow
+        self.access().effective.decision(name, args) == crate::Decision::Allow
     }
     fn recording_active(&self) -> bool {
         self.driver
@@ -158,7 +158,8 @@ impl<B: Os> Session<B> {
     ) -> Result<ToolResult, ToolResult> {
         let step = step_explicit_window.is_some();
         let d = &self.driver.services;
-        if let Some(policy) = self
+        let access = self.refresh_access().await;
+        if let Some(policy) = access
             .exclusions
             .as_ref()
             .filter(|_| !matches!(name, "stop_recording" | "screen_lock"))
@@ -177,8 +178,9 @@ impl<B: Os> Session<B> {
             coerce_string_scalars(&def.input_schema, &mut args);
         }
         normalize_delivery_mode_args(def, &mut args);
-        if name == "browser_prepare" && self.restrictions.bounded() {
-            self.restrictions
+        if name == "browser_prepare" && access.effective.bounded() {
+            access
+                .effective
                 .check(name, &args, &Default::default())
                 .map_err(|message| protected_refusal("permission_denied", &message))?;
         }
@@ -200,7 +202,7 @@ impl<B: Os> Session<B> {
                 "cannot target the authorization process",
             ));
         }
-        if let Some(policy) = &self.exclusions {
+        if let Some(policy) = &access.exclusions {
             let pid = args["pid"]
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
@@ -286,7 +288,7 @@ impl<B: Os> Session<B> {
                     {
                         HostBrowser::ExistingProfile
                     }
-                    "browser_cdp" if self.restrictions.bounded() => {
+                    "browser_cdp" if access.effective.needs_origin() => {
                         HostBrowser::Tab(crate::browser::TabTarget::for_host(&args))
                     }
                     _ => HostBrowser::None,
@@ -331,7 +333,7 @@ impl<B: Os> Session<B> {
                             self.id(),
                             &self.life.owner,
                             self.mode,
-                            self.restrictions.clone(),
+                            access.effective.clone(),
                             d.provider.is_some(),
                         )?)
                     }
@@ -356,22 +358,7 @@ impl<B: Os> Session<B> {
             })
         };
         let command = decode()?;
-        let attach = command.existing_profile();
-        let mut outcome = Box::pin(self.run(WireRequest(command))).await;
-        if let (Err(Refusal::NeedsConsent(prompt)), Some(provider)) = (&outcome, &d.provider) {
-            self.grant(prompt.ask(provider.as_ref()).await.map_err(|e| {
-                if attach {
-                    protected_refusal(
-                        "browser_consent_required",
-                        "existing-profile authorization was not granted",
-                    )
-                } else {
-                    e
-                }
-            })?)
-            .map_err(|e| refusal(e, self.life.label.as_deref()))?;
-            outcome = Box::pin(self.run(WireRequest(decode()?))).await;
-        }
+        let outcome = Box::pin(self.run_scoped(WireRequest(command), access)).await;
         let mut result = outcome.map_err(|e| refusal(e, self.life.label.as_deref()))?;
         if result.is_error != Some(true) && result.action_record.is_some() {
             // Internal steps consume the record directly. Never serialize an

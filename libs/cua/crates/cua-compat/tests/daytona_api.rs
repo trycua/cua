@@ -342,7 +342,7 @@ async fn build_info_becomes_an_image_or_layers() {
     assert!(g.mock.extras.lock().await.last().unwrap().build.is_none());
     // Layers build, in the background: pending_build, then started.
     let sb = g
-        .create(json!({"buildInfo": {"dockerfileContent": "FROM python:3.12\nRUN pip install x\nENV A=b\nWORKDIR /w\n"}}))
+        .create(json!({"buildInfo": {"dockerfileContent": "FROM python:3.12\nRUN pip install x\nENV A=b PASSWORD='pa$word'\nWORKDIR '/my app'\n"}}))
         .await;
     assert_eq!(sb["state"], "pending_build");
     let id = sb["id"].as_str().unwrap().to_string();
@@ -369,6 +369,7 @@ async fn build_info_becomes_an_image_or_layers() {
         .build
         .unwrap();
     assert_eq!(b.env["A"], "b");
+    assert_eq!(b.env["PASSWORD"], "pa$word");
     assert!(b.layers.len() >= 2);
     let (s, u) = g.get(&format!("/sandbox/{id}/build-logs-url")).await;
     assert_eq!(s, 200);

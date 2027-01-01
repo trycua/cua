@@ -1,348 +1,23 @@
-//! The Dockerfile subset Daytona's `Image` builder (and `Image.from_dockerfile`)
+//! The Dockerfile Daytona's `Image` builder (and `Image.from_dockerfile`)
 //! sends as `buildInfo.dockerfileContent`, turned into a [`Plan`] that Cua
 //! builds with its own image layers (`ImageBuild`): one base image, then
 //! `RUN` steps in order with the `ENV`, `WORKDIR` and `USER` in force.
 //!
-//! The grammar is Docker's public Dockerfile reference; the instructions the
-//! SDK emits are in `daytona/common/image.py` (Apache-2.0, SDK 0.225.0):
-//! `FROM`, `RUN`, `COPY <context archive path> <dest>`, `ENV k=v`, `WORKDIR`,
-//! `ENTRYPOINT [..]`, `CMD [..]`, plus whatever `dockerfile_commands` and
-//! `from_dockerfile` carry. What cannot be built is refused with the
-//! instruction named; nothing is skipped silently.
+//! The grammar is [`cua_image::dockerfile`], the one every Cua build reads.
+//! The instructions the SDK emits are in `daytona/common/image.py`
+//! (Apache-2.0, SDK 0.225.0): `FROM`, `RUN`, `COPY <context archive path>
+//! <dest>`, `ENV k=v`, `WORKDIR`, `ENTRYPOINT [..]`, `CMD [..]`, plus whatever
+//! `dockerfile_commands` and `from_dockerfile` carry. What cannot be built is
+//! refused with the instruction named.
 
 use std::collections::BTreeMap;
 
-/// One instruction after line joining and argument splitting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Instruction {
-    From {
-        image: String,
-        platform: Option<String>,
-        stage: Option<String>,
-    },
-    Run(String),
-    Env(Vec<(String, String)>),
-    /// Names, each with its default if it has one.
-    Arg(Vec<(String, Option<String>)>),
-    Workdir(String),
-    User(String),
-    Copy {
-        sources: Vec<String>,
-        dest: String,
-        chown: Option<String>,
-        chmod: Option<String>,
-        /// `ADD` (which also unpacks local tar archives; URLs are refused).
-        add: bool,
-    },
-    Expose(Vec<u16>),
-    Entrypoint(Vec<String>),
-    Cmd(Vec<String>),
-    /// `LABEL`, `MAINTAINER`, `STOPSIGNAL`, `HEALTHCHECK`, `VOLUME`, `SHELL`:
-    /// metadata that does not change what runs at build time.
-    Metadata(String),
-}
-
-/// A parsed Dockerfile.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Dockerfile {
-    pub instructions: Vec<Instruction>,
-}
-
-/// Joins continuation lines, drops comments and blank lines. Nothing is put
-/// where two lines meet: a word may go on in the next one.
-pub fn logical_lines(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for raw in text.lines() {
-        let line = raw.trim_end_matches('\r');
-        let t = line.trim_start();
-        if cur.is_empty() && (t.is_empty() || t.starts_with('#')) {
-            continue;
-        }
-        if !cur.is_empty() && (t.starts_with('#') || t.is_empty()) {
-            // Comments and blank lines inside a continued instruction.
-            continue;
-        }
-        if let Some(stripped) = line.trim_end().strip_suffix('\\') {
-            cur.push_str(stripped);
-            continue;
-        }
-        cur.push_str(line);
-        out.push(std::mem::take(&mut cur).trim().to_string());
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
-    }
-    out
-}
-
-/// Shell-like word splitting with `'..'`, `".."` and backslash escapes.
-pub fn split_words(s: &str) -> Result<Vec<String>, String> {
-    unquote(s, true)
-}
-
-/// `s` without its quotes and escapes: its words, or all of it as one.
-fn unquote(s: &str, split: bool) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut have = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            c if split && c.is_whitespace() => {
-                if have {
-                    words.push(std::mem::take(&mut cur));
-                    have = false;
-                }
-            }
-            '\'' => {
-                have = true;
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(c) => cur.push(c),
-                        None => return Err("unterminated single quote".into()),
-                    }
-                }
-            }
-            '"' => {
-                have = true;
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => match chars.peek().copied() {
-                            Some(n @ ('"' | '\\' | '$' | '`')) => {
-                                cur.push(n);
-                                chars.next();
-                            }
-                            _ => cur.push('\\'),
-                        },
-                        Some(c) => cur.push(c),
-                        None => return Err("unterminated double quote".into()),
-                    }
-                }
-            }
-            '\\' => {
-                have = true;
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            }
-            c => {
-                have = true;
-                cur.push(c);
-            }
-        }
-    }
-    if have {
-        words.push(cur);
-    }
-    Ok(words)
-}
-
-fn json_array(arg: &str) -> Option<Vec<String>> {
-    let t = arg.trim();
-    if !t.starts_with('[') {
-        return None;
-    }
-    serde_json::from_str::<Vec<String>>(t).ok()
-}
-
-/// Splits `--flag=value` options off the front of an argument string.
-fn flags(arg: &str) -> (BTreeMap<String, String>, &str) {
-    let mut rest = arg.trim_start();
-    let mut m = BTreeMap::new();
-    while let Some(r) = rest.strip_prefix("--") {
-        let end = r.find(char::is_whitespace).unwrap_or(r.len());
-        let (f, tail) = r.split_at(end);
-        let (k, v) = f.split_once('=').unwrap_or((f, ""));
-        m.insert(k.to_ascii_lowercase(), v.to_string());
-        rest = tail.trim_start();
-    }
-    (m, rest)
-}
+pub use cua_image::dockerfile::shell_quote;
+use cua_image::dockerfile::{self, ArgDecl, Dockerfile, Exec, Instr, expand};
 
 /// Parses a Dockerfile.
 pub fn parse(text: &str) -> Result<Dockerfile, String> {
-    let mut instructions = Vec::new();
-    for line in logical_lines(text) {
-        let (kw, arg) = match line.split_once(char::is_whitespace) {
-            Some((k, a)) => (k.to_ascii_uppercase(), a.trim()),
-            None => (line.to_ascii_uppercase(), ""),
-        };
-        let need = |what: &str| -> Result<(), String> {
-            if arg.is_empty() {
-                Err(format!("{kw} needs {what}"))
-            } else {
-                Ok(())
-            }
-        };
-        let ins = match kw.as_str() {
-            "FROM" => {
-                need("an image")?;
-                let (fl, rest) = flags(arg);
-                let w = split_words(rest)?;
-                let image = w.first().cloned().ok_or("FROM needs an image")?;
-                let stage = match w.as_slice() {
-                    [_, as_, name] if as_.eq_ignore_ascii_case("as") => Some(name.clone()),
-                    [_] => None,
-                    _ => return Err(format!("invalid FROM: {line}")),
-                };
-                Instruction::From {
-                    image,
-                    platform: fl.get("platform").cloned(),
-                    stage,
-                }
-            }
-            "RUN" => {
-                need("a command")?;
-                let (fl, rest) = flags(arg);
-                if let Some(k) = fl.keys().next() {
-                    return Err(format!("RUN --{k} is not supported"));
-                }
-                if rest.contains("<<") && rest.lines().count() > 1 {
-                    return Err("RUN with a here-document is not supported".into());
-                }
-                match json_array(rest) {
-                    Some(argv) => Instruction::Run(
-                        argv.iter()
-                            .map(|a| shell_quote(a))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
-                    None => Instruction::Run(rest.to_string()),
-                }
-            }
-            "ENV" => {
-                need("a name and value")?;
-                Instruction::Env(parse_env(arg)?)
-            }
-            "ARG" => {
-                need("a name")?;
-                let args = split_words(arg)?
-                    .into_iter()
-                    .map(|w| match w.split_once('=') {
-                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                        None => (w, None),
-                    });
-                Instruction::Arg(args.collect())
-            }
-            "WORKDIR" => {
-                need("a path")?;
-                Instruction::Workdir(
-                    split_words(arg)?
-                        .first()
-                        .cloned()
-                        .ok_or("WORKDIR needs a path")?,
-                )
-            }
-            "USER" => {
-                need("a user")?;
-                Instruction::User(
-                    split_words(arg)?
-                        .first()
-                        .cloned()
-                        .ok_or("USER needs a user")?,
-                )
-            }
-            "COPY" | "ADD" => {
-                need("sources and a destination")?;
-                let (fl, rest) = flags(arg);
-                if fl.contains_key("from") {
-                    return Err(format!("{kw} --from (multi-stage builds) is not supported"));
-                }
-                for k in fl.keys() {
-                    if !["chown", "chmod", "link", "keep-git-dir"].contains(&k.as_str()) {
-                        return Err(format!("{kw} --{k} is not supported"));
-                    }
-                }
-                if rest.contains("<<") {
-                    return Err(format!("{kw} with a here-document is not supported"));
-                }
-                let mut w = json_array(rest).map_or_else(|| split_words(rest), Ok)?;
-                if w.len() < 2 {
-                    return Err(format!("{kw} needs sources and a destination"));
-                }
-                let dest = w.pop().expect("len checked");
-                if kw == "ADD" && w.iter().any(|s| s.contains("://")) {
-                    return Err("ADD from a URL is not supported".into());
-                }
-                Instruction::Copy {
-                    sources: w,
-                    dest,
-                    chown: fl.get("chown").cloned(),
-                    chmod: fl.get("chmod").cloned(),
-                    add: kw == "ADD",
-                }
-            }
-            "EXPOSE" => {
-                let mut ports = Vec::new();
-                for w in split_words(arg)? {
-                    let p = w.split('/').next().unwrap_or("");
-                    ports.push(
-                        p.parse::<u16>()
-                            .map_err(|_| format!("invalid port {w:?}"))?,
-                    );
-                }
-                Instruction::Expose(ports)
-            }
-            "ENTRYPOINT" | "CMD" => {
-                need("a command")?;
-                let argv = json_array(arg)
-                    .unwrap_or_else(|| vec!["/bin/sh".into(), "-c".into(), arg.to_string()]);
-                if kw == "CMD" {
-                    Instruction::Cmd(argv)
-                } else {
-                    Instruction::Entrypoint(argv)
-                }
-            }
-            "LABEL" | "MAINTAINER" | "STOPSIGNAL" | "HEALTHCHECK" | "VOLUME" | "SHELL" => {
-                Instruction::Metadata(kw)
-            }
-            "ONBUILD" => return Err("ONBUILD is not supported".into()),
-            other => return Err(format!("unknown instruction {other}")),
-        };
-        instructions.push(ins);
-    }
-    Ok(Dockerfile { instructions })
-}
-
-fn parse_env(arg: &str) -> Result<Vec<(String, String)>, String> {
-    let words = split_words(arg)?;
-    if words.first().is_some_and(|w| w.contains('=')) {
-        words
-            .iter()
-            .map(|w| {
-                w.split_once('=')
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .ok_or_else(|| format!("invalid ENV entry {w:?}"))
-            })
-            .collect()
-    } else {
-        // `ENV key value with spaces`
-        let (k, v) = arg
-            .split_once(char::is_whitespace)
-            .ok_or("ENV needs a value")?;
-        Ok(vec![(k.to_string(), unquote(v.trim(), false)?.concat())])
-    }
-}
-
-/// Single-quotes `s` for a POSIX shell.
-pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-./=:,@%+".contains(c))
-    {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Replaces `$NAME`, `${NAME}` and the `:-`, `-`, `:+` and `+` forms from
-/// `vars` (unknown names become empty, as Docker does), by the rules of Cua's
-/// own image builds.
-pub fn substitute(s: &str, vars: &BTreeMap<String, String>) -> String {
-    cua_image::dockerfile::expand(s, vars)
+    dockerfile::parse(text).map_err(|e| e.to_string())
 }
 
 /// What building the Dockerfile means for Cua.
@@ -378,78 +53,94 @@ pub enum Step {
     },
 }
 
+/// The variables a Dockerfile has set so far.
+#[derive(Default)]
+struct Scope {
+    args: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
+    /// Both, as `$NAME` sees them: an `ENV` wins over an `ARG`.
+    vars: BTreeMap<String, String>,
+}
+
+impl Scope {
+    fn expand(&self, s: &str) -> String {
+        expand(s, &self.vars)
+    }
+
+    fn declare(&mut self, decls: &[ArgDecl], build_args: &BTreeMap<String, String>) {
+        for ArgDecl { name, default } in decls {
+            // Without a default of its own it has the one declared before FROM.
+            let v = build_args
+                .get(name)
+                .cloned()
+                .or_else(|| default.as_ref().map(|d| self.expand(d)))
+                .or_else(|| self.args.get(name).cloned())
+                .unwrap_or_default();
+            if !self.env.contains_key(name) {
+                self.vars.insert(name.clone(), v.clone());
+            }
+            self.args.insert(name.clone(), v);
+        }
+    }
+}
+
+/// `path`, which is relative to `workdir` unless it is absolute.
+fn absolute(workdir: Option<&str>, path: String) -> String {
+    if path.starts_with('/') {
+        return path;
+    }
+    format!("{}/{path}", workdir.unwrap_or("/").trim_end_matches('/'))
+}
+
+fn argv(kw: &str, e: &Exec) -> Result<Vec<String>, String> {
+    match e {
+        Exec::Shell(line) if line.is_empty() => Err(format!("{kw} needs a command")),
+        Exec::Shell(line) => Ok(vec!["/bin/sh".into(), "-c".into(), line.clone()]),
+        Exec::Argv(argv) => Ok(argv.clone()),
+    }
+}
+
 /// Walks the instructions and resolves ARG/ENV/WORKDIR/USER into the steps.
 /// `build_args` are the values `ARG` may take (none from the SDK).
 pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Plan, String> {
-    let mut p = Plan::default();
-    let mut froms = 0;
-    let mut vars: BTreeMap<String, String> = BTreeMap::new();
-    let mut env: BTreeMap<String, String> = BTreeMap::new();
-    let mut args: BTreeMap<String, String> = BTreeMap::new();
-    for ins in &df.instructions {
-        match ins {
-            Instruction::From {
-                image, platform, ..
-            } => {
-                froms += 1;
-                if froms > 1 {
-                    return Err(
-                        "multi-stage Dockerfiles (more than one FROM) are not supported".into(),
-                    );
-                }
-                p.from = substitute(image, &vars);
-                p.platform = platform.clone();
+    let mut sc = Scope::default();
+    sc.declare(&df.global_args, build_args);
+    let mut p = Plan {
+        from: sc.expand(&df.from.reference),
+        platform: df.from.platform.clone(),
+        ..Plan::default()
+    };
+    for located in &df.instructions {
+        match &located.instr {
+            Instr::Arg(decls) => sc.declare(decls, build_args),
+            Instr::Env(kv) => {
+                // No value sees the others of its own instruction.
+                let set: Vec<_> = kv.iter().map(|(k, v)| (k.clone(), sc.expand(v))).collect();
+                sc.vars.extend(set.iter().cloned());
+                sc.env.extend(set);
             }
-            Instruction::Arg(declared) => {
-                for (k, default) in declared {
-                    // Without a default of its own it has the one declared
-                    // before FROM.
-                    let v = build_args
-                        .get(k)
-                        .cloned()
-                        .or_else(|| default.as_ref().map(|d| substitute(d, &vars)))
-                        .or_else(|| args.get(k).cloned())
-                        .unwrap_or_default();
-                    // An ENV of the same name always wins.
-                    if !env.contains_key(k) {
-                        vars.insert(k.clone(), v.clone());
-                    }
-                    args.insert(k.clone(), v);
-                }
-            }
-            _ if froms == 0 => return Err("a Dockerfile must start with FROM".into()),
-            Instruction::Env(kv) => {
-                for (k, v) in kv {
-                    let v = substitute(v, &vars);
-                    vars.insert(k.clone(), v.clone());
-                    env.insert(k.clone(), v);
-                }
-            }
-            Instruction::Workdir(w) => {
-                let w = substitute(w, &vars);
-                let abs = if w.starts_with('/') {
-                    w
-                } else {
-                    format!(
-                        "{}/{}",
-                        p.workdir.as_deref().unwrap_or("/").trim_end_matches('/'),
-                        w
-                    )
-                };
+            Instr::Workdir(w) => {
+                let w = absolute(p.workdir.as_deref(), sc.expand(w));
                 p.steps
-                    .push(Step::Run(format!("mkdir -p {}", shell_quote(&abs))));
-                p.workdir = Some(abs);
+                    .push(Step::Run(format!("mkdir -p {}", shell_quote(&w))));
+                p.workdir = Some(w);
             }
-            Instruction::User(u) => p.user = Some(substitute(u, &vars)),
-            Instruction::Run(cmd) => {
+            Instr::User(u) => p.user = Some(sc.expand(u)),
+            Instr::Run(command) => {
                 let mut script = String::new();
-                for (k, v) in args.iter().chain(env.iter()) {
+                for (k, v) in sc.args.iter().chain(&sc.env) {
                     script.push_str(&format!("export {k}={}; ", shell_quote(v)));
                 }
                 if let Some(w) = &p.workdir {
                     script.push_str(&format!("cd {} && ", shell_quote(w)));
                 }
-                script.push_str(cmd);
+                match command {
+                    Exec::Shell(line) => script.push_str(line),
+                    Exec::Argv(argv) => {
+                        let words: Vec<_> = argv.iter().map(|a| shell_quote(a)).collect();
+                        script.push_str(&words.join(" "));
+                    }
+                }
                 let line = match p.user.as_deref() {
                     Some(u) if u != "root" && u != "0" => format!(
                         "su -s /bin/sh {} -c {}",
@@ -460,43 +151,45 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
                 };
                 p.steps.push(Step::Run(line));
             }
-            Instruction::Copy {
-                sources,
-                dest,
-                chown,
-                chmod,
-                add,
-            } => {
-                let dest = substitute(dest, &vars);
-                let dest = if dest.starts_with('/') {
-                    dest
-                } else {
-                    format!(
-                        "{}/{}",
-                        p.workdir.as_deref().unwrap_or("/").trim_end_matches('/'),
-                        dest
-                    )
+            Instr::Copy(c) => {
+                let dest = absolute(p.workdir.as_deref(), sc.expand(&c.dest));
+                // One that expands to nothing is as good as not given.
+                let flag = |v: &Option<String>| {
+                    let v = v.as_ref().map(|v| sc.expand(v));
+                    v.filter(|v| !v.is_empty())
                 };
-                for s in sources {
+                for s in &c.sources {
                     p.steps.push(Step::Copy {
-                        source: substitute(s, &vars),
+                        source: sc.expand(s),
                         dest: dest.clone(),
-                        chown: chown.clone(),
-                        chmod: chmod.clone(),
-                        unpack: *add,
+                        chown: flag(&c.chown),
+                        chmod: flag(&c.chmod),
+                        unpack: c.add,
                     });
                 }
             }
-            Instruction::Expose(ports) => p.ports.extend(ports),
-            Instruction::Entrypoint(a) => p.entrypoint = Some(a.clone()),
-            Instruction::Cmd(a) => p.cmd = Some(a.clone()),
-            Instruction::Metadata(_) => {}
+            Instr::Expose(ports) => {
+                for port in ports {
+                    let port = sc.expand(port);
+                    let number = port.split('/').next().unwrap_or_default();
+                    p.ports.push(
+                        number
+                            .parse()
+                            .map_err(|_| format!("invalid port {port:?}"))?,
+                    );
+                }
+            }
+            Instr::Entrypoint(e) => p.entrypoint = Some(argv("ENTRYPOINT", e)?),
+            Instr::Cmd(e) => p.cmd = Some(argv("CMD", e)?),
+            // Metadata that does not change what runs at build time.
+            Instr::Shell(_)
+            | Instr::Label(_)
+            | Instr::Volume(_)
+            | Instr::StopSignal(_)
+            | Instr::Healthcheck(_) => {}
         }
     }
-    if froms == 0 {
-        return Err("a Dockerfile must start with FROM".into());
-    }
-    p.env = env;
+    p.env = sc.env;
     Ok(p)
 }
 
@@ -518,9 +211,7 @@ mod tests {
     fn what_the_sdk_emits() {
         // Image.debian_slim("3.12").pip_install("numpy").env({"A": "b c"}).workdir("/w")
         let t = "FROM python:3.12-slim-bookworm\nRUN python -m pip install numpy\nENV A='b c'\nWORKDIR /w\nCOPY home/u/f.txt /w/f.txt\nENTRYPOINT [\"sleep\", \"infinity\"]\n";
-        let df = parse(t).unwrap();
-        assert_eq!(df.instructions.len(), 6);
-        let p = plan(&df, &BTreeMap::new()).unwrap();
+        let p = planned(t);
         assert_eq!(p.from, "python:3.12-slim-bookworm");
         assert_eq!(p.env["A"], "b c");
         assert_eq!(p.workdir.as_deref(), Some("/w"));
@@ -537,9 +228,9 @@ mod tests {
     #[test]
     fn continuations_comments_and_json_forms() {
         let t = "# c\nFROM a:b\nRUN apt-get update && \\\n    apt-get install -y \\\n  # inner comment\n    curl\nCMD [\"echo\", \"it's\"]\nRUN [\"echo\", \"a b\"]\n";
-        let df = parse(t).unwrap();
-        let Instruction::Run(r) = &df.instructions[1] else {
-            panic!("{:?}", df.instructions[1])
+        let p = planned(t);
+        let [Step::Run(r), Step::Run(echo)] = p.steps.as_slice() else {
+            panic!("{:?}", p.steps)
         };
         assert!(
             r.starts_with("apt-get update &&")
@@ -548,7 +239,8 @@ mod tests {
             "{r}"
         );
         assert!(!r.contains("inner comment"), "{r}");
-        assert_eq!(df.instructions[3], Instruction::Run("echo 'a b'".into()));
+        assert_eq!(echo, "echo 'a b'");
+        assert_eq!(p.cmd.unwrap(), ["echo", "it's"]);
     }
 
     #[test]
@@ -561,6 +253,8 @@ mod tests {
             "FROM a\nFROM b",
             "RUN x",
             "FROM a\nBOGUS x",
+            "FROM a\nCMD",
+            "FROM a\nEXPOSE http",
         ] {
             let r = parse(bad).and_then(|d| plan(&d, &BTreeMap::new()).map(|_| ()));
             assert!(r.is_err(), "{bad:?} should be refused");
@@ -629,37 +323,121 @@ mod tests {
         assert!(s.ends_with("echo a   b"), "{s}");
     }
 
+    /// `Image.env({"PASSWORD": "pa$word"})` comes in single quotes: Docker
+    /// expands `$NAME` in double quotes and bare words only.
     #[test]
-    fn substitution_forms() {
-        let v: BTreeMap<String, String> = [("A".to_string(), "1".to_string())].into();
+    fn a_quoted_or_escaped_dollar_is_not_a_variable() {
+        for (word, value) in [
+            ("'pa$word'", "pa$word"),
+            ("'${word}'", "${word}"),
+            ("pa\\$word", "pa$word"),
+            ("\"pa\\$word\"", "pa$word"),
+            ("\"pa$word\"", "paW"),
+            ("pa$word'$word'", "paW$word"),
+        ] {
+            let p = planned(&format!(
+                "FROM a\nENV word=W\nENV NEW={word}\nENV OLD {word}\nARG ARG={word}\nENV FROM_ARG=$ARG\nCOPY {word} /{word}\nUSER {word}\nWORKDIR /{word}\n"
+            ));
+            for name in ["NEW", "OLD", "FROM_ARG"] {
+                assert_eq!(p.env[name], value, "{name} of {word}");
+            }
+            let Step::Copy { source, dest, .. } = &p.steps[0] else {
+                panic!("{:?}", p.steps)
+            };
+            assert_eq!((source.as_str(), dest), (value, &format!("/{value}")));
+            assert_eq!(p.user.as_deref(), Some(value), "{word}");
+            assert_eq!(p.workdir, Some(format!("/{value}")), "{word}");
+        }
+    }
+
+    #[test]
+    fn workdir_and_user_are_the_whole_line_without_its_quotes() {
+        for line in ["\"/my app\"", "'/my app'", "/my\\ app", "/my app"] {
+            let p = planned(&format!("FROM a\nWORKDIR {line}\n"));
+            assert_eq!(p.workdir.as_deref(), Some("/my app"), "{line}");
+            assert_eq!(p.steps, [Step::Run("mkdir -p '/my app'".into())]);
+        }
+        let p = planned("FROM a\nUSER \"app\"\n");
+        assert_eq!(p.user.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn copy_flags_are_unquoted_and_expanded() {
+        for (flags, owner, mode) in [
+            (
+                "--chown=\"app:app\" --chmod='755'",
+                Some("app:app"),
+                Some("755"),
+            ),
+            (
+                "--chown=$WHO:${WHO} --chmod=$MODE",
+                Some("app:app"),
+                Some("640"),
+            ),
+            (
+                "--chown=\"$WHO\" --chmod=\"${MODE}\"",
+                Some("app"),
+                Some("640"),
+            ),
+            ("--chown=\"${NONE:-a b}\"", Some("a b"), None),
+            ("--chown=$NONE --chmod=$NONE", None, None),
+        ] {
+            let p = planned(&format!(
+                "FROM a\nARG MODE=640\nENV WHO=app\nCOPY {flags} f /f\n"
+            ));
+            let [
+                Step::Copy {
+                    source,
+                    chown,
+                    chmod,
+                    ..
+                },
+            ] = p.steps.as_slice()
+            else {
+                panic!("{:?}", p.steps)
+            };
+            assert_eq!(source, "f", "{flags}");
+            assert_eq!(
+                (chown.as_deref(), chmod.as_deref()),
+                (owner, mode),
+                "{flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_escape_directive_is_followed() {
+        let p = planned("# escape=`\nFROM a\nENV P=C:\\app\nRUN echo a `\n  b\n");
+        assert_eq!(p.env["P"], "C:\\app");
         assert_eq!(
-            substitute("$A-${A}-${B:-x}-${A:-y}-\\$A-$B", &v),
-            "1-1-x-1-$A-"
+            p.steps,
+            [Step::Run("export P='C:\\app'; echo a   b".into())]
         );
     }
 
-    /// `:+` and `+` give the word when the name is set, `-` gives its default
-    /// only when it is not: a name set to nothing is set.
+    /// The Dockerfile reference's own example.
     #[test]
-    fn substitution_tells_an_empty_name_from_an_unset_one() {
-        let v: BTreeMap<String, String> = [("A", "1"), ("EMPTY", "")]
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .into();
-        for (word, value) in [
-            ("${A:+x}", "x"),
-            ("${A+x}", "x"),
-            ("${A-x}", "1"),
-            ("${EMPTY:+x}", ""),
-            ("${EMPTY+x}", "x"),
-            ("${EMPTY:-x}", "x"),
-            ("${EMPTY-x}", ""),
-            ("${UNSET:+x}", ""),
-            ("${UNSET+x}", ""),
-            ("${UNSET-x}", "x"),
-            ("${UNSET-a:-b}", "a:-b"),
-        ] {
-            assert_eq!(substitute(word, &v), value, "{word}");
-        }
+    fn values_of_one_env_do_not_see_each_other() {
+        let p = planned("FROM a\nENV abc=hello\nENV abc=bye def=$abc\nENV ghi=$abc\n");
+        assert_eq!(
+            (&*p.env["abc"], &*p.env["def"], &*p.env["ghi"]),
+            ("bye", "hello", "bye")
+        );
+    }
+
+    #[test]
+    fn ports_are_expanded() {
+        let p = planned("FROM a\nARG PORT=8080\nEXPOSE $PORT 53/udp\n");
+        assert_eq!(p.ports, [8080, 53]);
+    }
+
+    #[test]
+    fn a_shift_in_quotes_is_not_a_here_document() {
+        let p = planned("FROM a\nRUN python -c 'n = 3; print(1 <<n)'\n");
+        assert_eq!(
+            p.steps,
+            [Step::Run("python -c 'n = 3; print(1 <<n)'".into())]
+        );
     }
 
     #[test]
@@ -678,10 +456,13 @@ mod tests {
             let _ = parse(&s).and_then(|d| plan(&d, &BTreeMap::new()));
         }
 
+        /// Whatever the value, `Image.env` and `Image.workdir` give it back.
         #[test]
-        fn split_words_roundtrips_quoted(words in proptest::collection::vec("[ -~]{0,12}", 0..6)) {
-            let line = words.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
-            prop_assert_eq!(split_words(&line).unwrap(), words);
+        fn shell_quoted_values_come_back_whole(v in "[ -~]{1,24}") {
+            let q = shell_quote(&v);
+            let p = planned(&format!("FROM a\nENV V={q}\nWORKDIR /{q}\n"));
+            prop_assert_eq!(&p.env["V"], &v);
+            prop_assert_eq!(p.workdir, Some(format!("/{v}")));
         }
 
         #[test]

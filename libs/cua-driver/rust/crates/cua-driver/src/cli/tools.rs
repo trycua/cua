@@ -251,35 +251,45 @@ pub fn call(call: CallArgs) {
         return;
     };
 
-    let mut image = None;
-    for item in result["content"].as_array().into_iter().flatten() {
-        let Some(data) = item["data"].as_str().filter(|_| item["type"] == "image") else {
-            continue;
-        };
-        match &call.screenshot_out_file {
-            Some(path) => write_screenshot(path, data),
-            None => image = Some((data, item["mimeType"].as_str().unwrap_or("image/png"))),
-        }
-    }
-    if let Some(out) = render_call_stdout(&result, image, call.text) {
+    let image = first_image(&result);
+    let out_file = call.screenshot_out_file.as_deref();
+    let unsaved = out_file.and_then(|path| save_screenshot(path, image).err());
+    let inline = image.filter(|_| out_file.is_none());
+    if let Some(out) = render_call_stdout(&result, inline, call.text) {
         println!("{out}");
     }
-    if result["isError"] == true {
+    let failed = result["isError"] == true;
+    // A failed tool already says why it has no image.
+    let unsaved = unsaved.filter(|_| !failed || image.is_some());
+    if let Some(reason) = &unsaved {
+        // The caller must not mistake this for a tool that did not run.
+        eprintln!(
+            "--screenshot-out-file: '{tool}' ran, but its screenshot was not saved: {reason}"
+        );
+    }
+    if failed || unsaved.is_some() {
         exit(1);
     }
 }
 
-fn write_screenshot(path: &std::path::Path, base64: &str) {
-    let shown = path.display();
+/// The `(base64, mime)` of the first image block in a tool result.
+fn first_image(result: &Value) -> Option<(&str, &str)> {
+    let mut content = result["content"].as_array()?.iter();
+    content.find_map(|item| {
+        let data = item["data"].as_str().filter(|_| item["type"] == "image")?;
+        Some((data, item["mimeType"].as_str().unwrap_or("image/png")))
+    })
+}
+
+/// Write `image` to `path`, or say why the file does not hold it.
+fn save_screenshot(path: &std::path::Path, image: Option<(&str, &str)>) -> Result<(), String> {
     use base64::Engine as _;
-    match base64::engine::general_purpose::STANDARD.decode(base64) {
-        Ok(bytes) => {
-            if let Err(error) = std::fs::write(path, bytes) {
-                eprintln!("--screenshot-out-file: failed to write {shown}: {error}");
-            }
-        }
-        Err(error) => eprintln!("--screenshot-out-file: base64 decode failed: {error}"),
-    }
+    let (data, _) = image.ok_or("the result has no image")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| format!("the image is not valid base64: {error}"))?;
+    std::fs::write(path, bytes)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
 /// What `call` prints for one tool result: `structuredContent` as JSON with
@@ -391,6 +401,33 @@ mod tests {
             printed(with_image),
             json!({"x": 1, "screenshot_png_b64": "QUJD", "screenshot_mime_type": "image/png"})
         );
+    }
+
+    #[test]
+    fn a_screenshot_is_saved_or_the_reason_it_was_not_is_returned() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shot.png");
+        let image = |data: &str| json!({"type": "image", "data": data, "mimeType": "image/png"});
+        let text = json!({"type": "text", "text": "done"});
+        let save = |path: &std::path::Path, content: Value| {
+            save_screenshot(path, first_image(&json!({ "content": content })))
+        };
+
+        // The option is documented to write the first image.
+        save(&path, json!([text, image("Zmlyc3Q="), image("c2Vjb25k")])).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        let missing = directory.path().join("missing").join("shot.png");
+        let error = save(&missing, json!([image("Zmlyc3Q=")])).unwrap_err();
+        assert!(error.contains("could not write"), "{error}");
+        assert!(error.contains("shot.png"), "{error}");
+
+        let error = save(&path, json!([image("not base64!")])).unwrap_err();
+        assert!(error.contains("not valid base64"), "{error}");
+        let error = save(&path, json!([text])).unwrap_err();
+        assert_eq!(error, "the result has no image");
+        // A failed save leaves the earlier file as it was.
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
     }
 
     /// #4802: `call` does not start a daemon. Its hint names a start that

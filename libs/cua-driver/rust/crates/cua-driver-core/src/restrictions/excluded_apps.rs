@@ -4,7 +4,7 @@
 //! Application exclusions are a ceiling on every permission mode. A caller
 //! may further narrow a capture, but cannot replace any host or session rule.
 
-use super::{manifest::Resources, Restrictions, Rule};
+use super::{Arguments, Decision, Evidence, Policy, Restrictions, Rule};
 use crate::{
     os::{Os, Refusal, RefusalCode},
     CaptureFilter,
@@ -70,16 +70,39 @@ impl std::fmt::Debug for ExclusionRule {
     }
 }
 
+impl ExclusionRule {
+    pub(super) fn matches(&self, args: Arguments<'_>, facts: &Evidence<'_>) -> bool {
+        let pid = facts.pid.or_else(|| match args {
+            Arguments::Kill(pid) => Some(pid),
+            Arguments::Wire(v, _) => v["pid"].as_u64().and_then(|id| id.try_into().ok()),
+            _ => None,
+        });
+        // Inventory and redacted context have no single recipient. Native
+        // admission verifies each resolved recipient, including aliases.
+        pid.is_some_and(|p| self.filter.exclude_pids.contains(&p))
+            || facts
+                .names
+                .iter()
+                .map(String::as_str)
+                .chain(facts.bundle)
+                .any(|name| self.filter.excludes_id(name))
+    }
+}
+
 impl Restrictions {
-    pub fn with_excluded_apps(mut self, policy: ExcludedAppsPolicy) -> Result<Self, String> {
-        self.rules
-            .push(Rule::Manifest(Arc::new(Resources::ExcludedApps(
-                ExclusionRule {
-                    filter: policy.capture_filter()?,
-                    source: None,
-                },
-            ))));
-        Ok(self)
+    pub fn with_excluded_apps(self, policy: ExcludedAppsPolicy) -> Result<Self, String> {
+        let mut rule = Rule::new("*", Decision::Deny);
+        rule.when.excluded = Some(Arc::new(ExclusionRule {
+            filter: policy.capture_filter()?,
+            source: None,
+        }));
+        Ok(self.intersect(
+            &Policy {
+                rules: vec![rule, Rule::new("*", Decision::Allow)],
+                ..Default::default()
+            }
+            .into(),
+        ))
     }
 
     pub fn from_policy_file(path: &Path) -> Result<Self, String> {
@@ -101,40 +124,31 @@ impl Restrictions {
         })?;
         let mut policy =
             Self::parse(&source).map_err(|e| format!("invalid policy {}: {e}", path.display()))?;
-        if let Some(Rule::Manifest(rule)) = policy.rules.last_mut() {
-            if let Resources::ExcludedApps(exclusions) = Arc::make_mut(rule) {
-                // YAML accepts some damaged JSON (e.g. trailing commas).
-                if path.extension().is_some_and(|ext| ext == "json") {
-                    serde_json::from_str::<serde_json::Value>(&source)
-                        .map_err(|e| format!("invalid JSON policy {}: {e}", path.display()))?;
-                }
-                let path =
-                    std::path::absolute(path).map_err(|e| format!("resolve policy path: {e}"))?;
-                exclusions.source = Some((path, source.into()));
+        if let Some(exclusions) = Arc::make_mut(&mut policy.0)
+            .iter_mut()
+            .flat_map(|p| &mut Arc::make_mut(p).rules)
+            .find_map(|r| r.when.excluded.as_mut())
+        {
+            // YAML accepts some damaged JSON (e.g. trailing commas).
+            if path.extension().is_some_and(|ext| ext == "json") {
+                serde_json::from_str::<serde_json::Value>(&source)
+                    .map_err(|e| format!("invalid JSON policy {}: {e}", path.display()))?;
             }
+            let path =
+                std::path::absolute(path).map_err(|e| format!("resolve policy path: {e}"))?;
+            Arc::make_mut(exclusions).source = Some((path, source.into()));
         }
         Ok(policy)
     }
 
     pub(crate) fn exclusions(&self) -> Option<Arc<Exclusions>> {
-        fn collect(r: &Restrictions, out: &mut Exclusions) {
-            for rule in &r.rules {
-                match rule {
-                    Rule::Layer(layer) => collect(layer, out),
-                    Rule::Manifest(resource) => {
-                        if let Resources::ExcludedApps(rule) = resource.as_ref() {
-                            out.filter.add_exclusions(&rule.filter);
-                            if let Some(source) = &rule.source {
-                                out.files.push(source.clone());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+        let mut out = Exclusions::default();
+        for rule in self.rules().filter_map(|r| r.when.excluded.as_ref()) {
+            out.filter.add_exclusions(&rule.filter);
+            if let Some(source) = &rule.source {
+                out.files.push(source.clone());
             }
         }
-        let mut out = Exclusions::default();
-        collect(self, &mut out);
         (!out.filter.is_empty()).then(|| Arc::new(out))
     }
 }

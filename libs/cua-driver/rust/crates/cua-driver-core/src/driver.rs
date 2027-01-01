@@ -576,6 +576,7 @@ impl<O: Os> Session<O> {
             process: process.as_ref(),
             internal_view: cmd.internal_view,
             bundle: bundle.as_deref(),
+            ..Default::default()
         };
         let decision = self
             .restrictions
@@ -1359,10 +1360,7 @@ resources:
     async fn approval_matches_only_the_request_and_generation() {
         let driver = Arc::new(Driver::new(
             Fake::default(),
-            Restrictions {
-                default_decision: Decision::Ask,
-                ..Default::default()
-            },
+            Restrictions::parse("default_decision: ask").unwrap(),
         ));
         let a = driver.session(Default::default());
         let b = driver.session(Default::default());

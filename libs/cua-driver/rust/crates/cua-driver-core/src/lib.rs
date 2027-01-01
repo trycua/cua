@@ -100,7 +100,7 @@ pub mod driver;
 pub use driver::{
     Command, Driver, Grant, KillApp, ListApps, Outcome, Refusal, Request, Session, SnapshotRing,
 };
-pub use restrictions::{Decision, DeliveryPolicy, ExcludedAppsPolicy, Restrictions, Rule};
+pub use restrictions::{Decision, Delivery, ExcludedAppsPolicy, Match, Policy, Restrictions, Rule};
 pub mod config_file;
 pub mod config_tools;
 pub mod coordinate_space;

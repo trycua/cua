@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! A rule is evaluated in its original document. In particular the allow
-//! list of a session cannot fill a hole in the driver's allow list.
+//! A policy is one ordered decision list. The machine and each client own
+//! independent lists. The most restrictive of their first matches wins.
 mod admission;
 mod excluded_apps;
-pub use excluded_apps::ExcludedAppsPolicy;
-pub(crate) use excluded_apps::{excluded_target, Exclusions};
+mod legacy;
 mod manifest;
 mod startup;
+
 pub use crate::browser::grants::*;
 use crate::{
     action_record::RequestedDelivery,
@@ -16,53 +16,95 @@ use crate::{
     command::Target,
     os::{Launch, PermissionRequest},
 };
-use serde::Deserialize;
+pub use excluded_apps::ExcludedAppsPolicy;
+pub(crate) use excluded_apps::{excluded_target, Exclusions};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use startup::*;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub type ToolId = String;
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
-    #[default]
     Allow,
     Ask,
+    #[default]
     Deny,
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DeliveryPolicy {
-    BackgroundOnly,
-    ForegroundOnly,
-    #[default]
-    Both,
+pub enum Delivery {
+    Background,
+    Foreground,
 }
+
+/// Fields in a rule are conjunctive. Native identity and live browser origins
+/// come from the adapter. They cannot be supplied as evidence by a caller.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Restrictions {
-    pub delivery: DeliveryPolicy,
-    pub disabled_tools: BTreeSet<ToolId>,
-    pub default_decision: Decision,
-    pub rules: Vec<Rule>,
+#[serde(deny_unknown_fields)]
+pub struct Match {
+    pub tool: ToolId,
+    pub delivery: Option<Delivery>,
+    pub app: Option<String>,
+    #[serde(alias = "bundle")]
+    pub bundle_id: Option<String>,
+    pub pid: Option<u32>,
+    #[serde(alias = "window")]
+    pub window_id: Option<u64>,
+    #[serde(alias = "target_id")]
+    pub browser: Option<String>,
+    #[serde(alias = "tab", alias = "tab_ref")]
+    pub tab_id: Option<String>,
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub constraints: BTreeMap<String, Constraint>,
+    // Only trusted document compilers can install native resource predicates.
+    #[serde(skip)]
+    outside: Option<Arc<manifest::CapabilityManifest>>,
+    #[serde(skip)]
+    excluded: Option<Arc<excluded_apps::ExclusionRule>>,
 }
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum Rule {
-    Tool {
-        tool: ToolId,
-        decision: Decision,
-        #[serde(default)]
-        constraints: BTreeMap<String, Constraint>,
-    },
-    #[serde(skip)]
-    Layer(Arc<Restrictions>),
-    #[serde(skip)]
-    Manifest(Arc<manifest::Resources>),
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub decision: Decision,
+    #[serde(flatten)]
+    pub when: Match,
+}
+
+impl Rule {
+    pub fn new(tool: impl Into<String>, decision: Decision) -> Self {
+        Self {
+            when: Match {
+                tool: tool.into(),
+                ..Default::default()
+            },
+            decision,
+        }
+    }
+}
+
+/// Missing matches, including the empty policy, deny. Durations start when
+/// installed. A capability manifest additionally keeps its original deadline.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    pub rules: Vec<Rule>,
+    pub ttl: Option<Duration>,
+    pub idle_timeout: Option<Duration>,
+}
+
+/// Flat intersection of independently authored documents. The absence of an
+/// optional ceiling is the identity. A present empty document is never one.
+#[derive(Debug, Clone, Default)]
+pub struct Restrictions(Arc<[Arc<Policy>]>);
+
+impl From<Policy> for Restrictions {
+    fn from(policy: Policy) -> Self {
+        Self(Arc::new([Arc::new(policy)]))
+    }
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,44 +207,232 @@ pub(crate) struct Evidence<'a> {
     pub launched: bool,
     pub internal_view: bool,
     pub bundle: Option<&'a str>,
+    pub names: &'a [String],
+    pub pid: Option<u32>,
+    pub window_id: Option<u64>,
+    pub origin: Option<&'a str>,
 }
-impl Restrictions {
-    pub fn intersect(&self, other: &Self) -> Self {
-        use DeliveryPolicy::*;
-        let delivery = match (self.delivery, other.delivery) {
-            (Both, x) | (x, Both) => x,
-            (a, b) if a == b => a,
-            // The two singleton delivery sets are disjoint.
-            _ => {
-                return Self {
-                    default_decision: Decision::Deny,
-                    disabled_tools: self
-                        .disabled_tools
-                        .union(&other.disabled_tools)
-                        .cloned()
-                        .collect(),
-                    ..Default::default()
-                }
-            }
+
+impl Arguments<'_> {
+    pub(crate) fn delivery(self, tool: &str) -> Option<Delivery> {
+        let requested = match self {
+            Self::Wire(_, mode) => mode,
+            _ => None,
         };
-        Self {
-            delivery,
-            disabled_tools: self
-                .disabled_tools
-                .union(&other.disabled_tools)
-                .cloned()
-                .collect(),
-            default_decision: self.default_decision.max(other.default_decision),
-            rules: vec![
-                Rule::Layer(Arc::new(self.clone())),
-                Rule::Layer(Arc::new(other.clone())),
-            ],
+        if matches!(tool, "bring_to_front" | "select_browser_tab")
+            || requested == Some(RequestedDelivery::Foreground)
+        {
+            Some(Delivery::Foreground)
+        } else if requested.is_some() || crate::lanes::is_physical_desktop_action(tool) {
+            Some(Delivery::Background)
+        } else {
+            None
         }
     }
+}
+
+impl Match {
+    fn for_tool(&self, tool: &str) -> bool {
+        self.tool == "*" || self.tool == tool
+    }
+
+    fn conditional(&self) -> bool {
+        self.delivery.is_some()
+            || self.app.is_some()
+            || self.bundle_id.is_some()
+            || self.pid.is_some()
+            || self.window_id.is_some()
+            || self.browser.is_some()
+            || self.tab_id.is_some()
+            || self.origin.is_some()
+            || !self.constraints.is_empty()
+            || self.outside.is_some()
+            || self.excluded.is_some()
+    }
+
+    fn matches(&self, tool: &str, args: Arguments<'_>, facts: &Evidence<'_>) -> bool {
+        if !self.for_tool(tool) {
+            return false;
+        }
+        if !self.conditional() {
+            return true;
+        }
+        if self
+            .delivery
+            .is_some_and(|d| Some(d) != args.delivery(tool))
+            || !args.satisfies(&self.constraints)
+        {
+            return false;
+        }
+        if self
+            .outside
+            .as_ref()
+            .is_some_and(|scope| scope.contains(tool, args, facts))
+        {
+            return false;
+        }
+        if let Some(exclusion) = &self.excluded {
+            return exclusion.matches(args, facts);
+        }
+        let raw = match args {
+            Arguments::Wire(v, _) => v,
+            _ => &Value::Null,
+        };
+        let pid = facts.pid.or_else(|| match args {
+            Arguments::Kill(id) => Some(id),
+            _ => raw["pid"].as_u64().and_then(|v| v.try_into().ok()),
+        });
+        let window = facts.window_id.or_else(|| raw["window_id"].as_u64());
+        if self.pid.is_some_and(|id| Some(id) != pid)
+            || self.window_id.is_some_and(|id| Some(id) != window)
+            || self
+                .browser
+                .as_deref()
+                .is_some_and(|id| raw["target_id"] != id)
+            || self
+                .tab_id
+                .as_deref()
+                .is_some_and(|id| raw["tab_id"] != id && raw["tab_ref"] != id)
+        {
+            return false;
+        }
+        if let Some(id) = self.bundle_id.as_deref() {
+            let bundle = if tool == "launch_app" {
+                match args {
+                    Arguments::Launch(app) => app.bundle_id.as_deref(),
+                    _ => raw["bundle_id"].as_str(),
+                }
+            } else {
+                facts.bundle
+            };
+            if bundle != Some(id) {
+                return false;
+            }
+        }
+        if let Some(name) = self.app.as_deref() {
+            if !facts.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                return false;
+            }
+        }
+        if let Some(origin) = self.origin.as_deref() {
+            if facts.origin != Some(origin)
+                || raw["method"] == "Page.navigate"
+                    && raw["params"]["url"]
+                        .as_str()
+                        .and_then(manifest::origin)
+                        .as_deref()
+                        != Some(origin)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Policy {
+    /// The live format is deliberately separate from the legacy file syntax.
+    pub fn from_json(value: Value) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            rules: Vec<Rule>,
+            ttl_ms: Option<u64>,
+            idle_timeout_ms: Option<u64>,
+        }
+        let Input {
+            mut rules,
+            ttl_ms,
+            idle_timeout_ms,
+        } = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if ttl_ms == Some(0)
+            || idle_timeout_ms == Some(0)
+            || ttl_ms
+                .zip(idle_timeout_ms)
+                .is_some_and(|(ttl, idle)| idle > ttl)
+        {
+            return Err("invalid policy lifetime".into());
+        }
+        for rule in &mut rules {
+            let m = &mut rule.when;
+            if m.tool.trim().is_empty()
+                || m.pid == Some(0)
+                || m.window_id == Some(0)
+                || [&m.app, &m.bundle_id, &m.browser, &m.tab_id]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v.trim().is_empty())
+                || !m.constraints.values().all(Constraint::valid)
+            {
+                return Err("invalid policy rule or constraint".into());
+            }
+            if let Some(origin) = &mut m.origin {
+                *origin = manifest::origin(origin).ok_or("expected an HTTP or HTTPS origin")?;
+            }
+        }
+        Ok(Self {
+            rules,
+            ttl: ttl_ms.map(Duration::from_millis),
+            idle_timeout: idle_timeout_ms.map(Duration::from_millis),
+        })
+    }
+
+    fn first(&self, tool: &str, args: Arguments<'_>, facts: &Evidence) -> Option<&Rule> {
+        self.rules
+            .iter()
+            .find(|rule| rule.when.matches(tool, args, facts))
+    }
+
+    pub fn decision(&self, tool: &str, args: &Value) -> Decision {
+        self.first(tool, Arguments::wire(args), &Evidence::default())
+            .map_or(Decision::Deny, |rule| rule.decision)
+    }
+
+    fn listable(&self, tool: &str) -> bool {
+        self.rules
+            .iter()
+            .filter(|r| r.when.for_tool(tool))
+            .find(|r| r.decision != Decision::Deny || !r.when.conditional())
+            .is_some_and(|r| r.decision != Decision::Deny)
+    }
+
+    fn manifest(&self) -> Option<&manifest::CapabilityManifest> {
+        self.rules.iter().find_map(|r| r.when.outside.as_deref())
+    }
+}
+
+impl Restrictions {
+    pub fn intersect(&self, other: &Self) -> Self {
+        if self.0.is_empty() {
+            return other.clone();
+        }
+        if other.0.is_empty() {
+            return self.clone();
+        }
+        // Legacy singleton delivery sets with an empty intersection denied
+        // even tools without a delivery mode and advertised an empty roster.
+        let blocked = |r: &Self| {
+            r.0.iter().find_map(|p| {
+                let first = p.rules.first()?;
+                (first.when.tool == "*" && first.decision == Decision::Deny)
+                    .then_some(first.when.delivery)
+                    .flatten()
+            })
+        };
+        if blocked(self)
+            .zip(blocked(other))
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Policy::default().into();
+        }
+        Self(self.0.iter().chain(other.0.iter()).cloned().collect())
+    }
+
     pub fn decision(&self, tool: &str, args: &Value) -> Decision {
         self.check(tool, args, &Evidence::default())
             .unwrap_or(Decision::Deny)
     }
+
     pub(crate) fn check(
         &self,
         tool: &str,
@@ -211,19 +441,7 @@ impl Restrictions {
     ) -> Result<Decision, String> {
         self.check_under(self, tool, Arguments::wire(args), facts)
     }
-    /// Registration alone is not authority. Only a named, matching allow
-    /// in the driver's policy can admit an extension to the reviewed catalog.
-    fn allows_extension(&self, tool: &str, args: Arguments<'_>) -> bool {
-        self.rules.iter().any(|r| match r {
-            Rule::Tool {
-                tool: name,
-                decision: Decision::Allow,
-                constraints,
-            } => name == tool && name != "*" && args.satisfies(constraints),
-            Rule::Layer(r) => r.allows_extension(tool, args),
-            _ => false,
-        })
-    }
+
     pub(crate) fn check_under(
         &self,
         base: &Self,
@@ -231,122 +449,42 @@ impl Restrictions {
         args: Arguments<'_>,
         facts: &Evidence,
     ) -> Result<Decision, String> {
-        if crate::wire::reviewed_class(tool).is_none() && !base.allows_extension(tool, args) {
+        // Only an explicit matching allow from the trusted base admits extensions.
+        if crate::wire::reviewed_class(tool).is_none()
+            && !base.rules().any(|r| {
+                r.when.tool != "*"
+                    && r.decision == Decision::Allow
+                    && r.when.matches(tool, args, facts)
+            })
+        {
             return Err(format!("Permission denied: unreviewed tool '{tool}'"));
         }
-        self.evaluate(tool, args, facts)
-    }
-    /// Preserve the reason from the denying document, including in a
-    /// driver/session intersection. Never re-run resource checks for diagnostics.
-    fn evaluate(
-        &self,
-        tool: &str,
-        args: Arguments<'_>,
-        facts: &Evidence,
-    ) -> Result<Decision, String> {
-        use Decision::*;
-        let denial = |explicit| {
-            if !self
-                .rules
-                .iter()
-                .any(|r| matches!(r, Rule::Manifest(m) if m.capabilities().is_some()))
-            {
-                format!("Permission denied: tool '{tool}' denied by policy")
-            } else if explicit {
-                format!("capability manifest denies tool '{tool}'")
-            } else {
-                format!("tool '{tool}' is outside the capability manifest")
+        let mut verdict = Decision::Allow;
+        for policy in self.0.iter() {
+            let first = policy.first(tool, args, facts);
+            let decision = first.map_or(Decision::Deny, |rule| rule.decision);
+            if decision == Decision::Deny {
+                return Err(if policy.manifest().is_none() {
+                    format!("Permission denied: tool '{tool}' denied by policy")
+                } else if first.is_some_and(|r| r.when.outside.is_none()) {
+                    format!("capability manifest denies tool '{tool}'")
+                } else {
+                    format!("tool '{tool}' is outside the capability manifest")
+                });
             }
-        };
-        let delivery = match args {
-            Arguments::Wire(_, mode) => mode,
-            _ => None,
-        };
-        let foreground = matches!(tool, "bring_to_front" | "select_browser_tab")
-            || delivery == Some(RequestedDelivery::Foreground);
-        if (self.delivery == DeliveryPolicy::BackgroundOnly && foreground)
-            || (self.delivery == DeliveryPolicy::ForegroundOnly
-                && !foreground
-                && (delivery.is_some() || crate::lanes::is_physical_desktop_action(tool)))
-        {
-            return Err(denial(false));
+            verdict = verdict.max(decision);
         }
-        let disabled = self.disabled_tools.contains(tool);
-        let mut matched = None;
-        let mut ceiling = Allow;
-        let mut grouped = false;
-        for rule in &self.rules {
-            match rule {
-                Rule::Tool {
-                    tool: name,
-                    decision,
-                    constraints,
-                } if (name == tool || name == "*") && args.satisfies(constraints) => {
-                    if *decision == Deny {
-                        return Err(denial(true));
-                    }
-                    matched = Some(matched.unwrap_or(Allow).max(*decision))
-                }
-                Rule::Layer(layer) => {
-                    grouped = true;
-                    ceiling = ceiling.max(layer.evaluate(tool, args, facts)?);
-                }
-                Rule::Manifest(m)
-                    if !disabled
-                        && m.capabilities()
-                            .is_some_and(|c| !c.permits(tool, args, facts)) =>
-                {
-                    return Err(denial(false))
-                }
-                _ => {}
-            }
-        }
-        if disabled {
-            return Err(denial(true));
-        }
-        let decision = ceiling.max(matched.unwrap_or(if grouped {
-            Allow
-        } else {
-            self.default_decision
-        }));
-        if decision == Deny {
-            Err(denial(false))
-        } else {
-            Ok(decision)
-        }
+        Ok(verdict)
     }
+
     pub fn listable(&self, tool: &str) -> bool {
-        !self.disabled_tools.contains(tool)
-            && self.rules.iter().all(|r| match r {
-                Rule::Layer(layer) => layer.listable(tool),
-                Rule::Tool {
-                    tool: name,
-                    decision: Decision::Deny,
-                    constraints,
-                } => !(name == tool || name == "*") || !constraints.is_empty(),
-                _ => true,
-            })
-            && (self.default_decision != Decision::Deny
-                || self.rules.iter().any(|r| match r {
-                    Rule::Layer(_) => true,
-                    Rule::Tool {
-                        tool: name,
-                        decision,
-                        ..
-                    } => (name == tool || name == "*") && *decision != Decision::Deny,
-                    _ => false,
-                }))
+        self.0.iter().all(|p| p.listable(tool))
     }
-    fn manifests(&self) -> Box<dyn Iterator<Item = &manifest::CapabilityManifest> + '_> {
-        Box::new(self.rules.iter().flat_map(
-            |rule| -> Box<dyn Iterator<Item = &manifest::CapabilityManifest> + '_> {
-                match rule {
-                    Rule::Layer(layer) => layer.manifests(),
-                    Rule::Manifest(m) => Box::new(m.capabilities().into_iter()),
-                    _ => Box::new(std::iter::empty()),
-                }
-            },
-        ))
+    fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.0.iter().flat_map(|policy| &policy.rules)
+    }
+    fn manifests(&self) -> impl Iterator<Item = &manifest::CapabilityManifest> {
+        self.0.iter().filter_map(|p| p.manifest())
     }
     pub fn bounded(&self) -> bool {
         self.manifests().next().is_some()
@@ -362,7 +500,7 @@ impl Restrictions {
         }
     }
     pub fn idle_timeout(&self) -> Option<Duration> {
-        self.manifests().filter_map(|m| m.idle).min()
+        self.0.iter().filter_map(|p| p.idle_timeout).min()
     }
     pub fn is_expired(&self) -> bool {
         self.manifests()
@@ -386,107 +524,75 @@ impl Restrictions {
         }
         Ok(())
     }
-    pub fn parse(source: &str) -> Result<Self, String> {
-        // Parse through a YAML mapping so duplicate keys cannot erase an exclusion.
-        let raw: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(source).map_err(|e| e.to_string())?;
-        let mut doc = serde_json::to_value(raw).map_err(|e| e.to_string())?;
-        if !doc.as_object().is_some_and(|o| !o.is_empty()) {
-            return Err("expected a nonempty restrictions document".into());
-        }
-        let excluded = doc.as_object_mut().and_then(|o| o.remove("excluded_apps"));
-        let mut policy: Self = if doc.get("allow").is_some()
-            || doc.get("deny").is_some()
-            || doc.get("ask").is_some()
-        {
-            if !doc.as_object().is_some_and(|o| {
-                o.keys()
-                    .all(|k| matches!(k.as_str(), "allow" | "deny" | "ask"))
-            }) {
-                return Err("unknown policy field".into());
-            }
-            Self::lists(&doc)?
-        } else {
-            serde_json::from_value(doc).map_err(|e| e.to_string())?
-        };
-        if let Some(value) = excluded {
-            policy = policy.with_excluded_apps(
-                serde_json::from_value(value).map_err(|e| format!("invalid excluded_apps: {e}"))?,
-            )?;
-        }
-        for rule in &policy.rules {
-            if let Rule::Tool {
-                tool, constraints, ..
-            } = rule
-            {
-                if tool.trim().is_empty() || !constraints.values().all(Constraint::valid) {
-                    return Err("invalid policy rule or constraint".into());
-                }
-            }
-        }
-        Ok(policy)
-    }
-    fn lists(doc: &Value) -> Result<Self, String> {
-        let mut result = Self {
-            default_decision: Decision::Deny,
-            ..Default::default()
-        };
-        for (key, decision) in [
-            ("allow", Decision::Allow),
-            ("ask", Decision::Ask),
-            ("deny", Decision::Deny),
-        ] {
-            let Some(section) = doc.get(key) else {
-                continue;
-            };
-            let entries = if let Some(list) = section.as_array() {
-                list.clone()
-            } else {
-                let mut list = vec![];
-                for (field, values) in section.as_object().ok_or("invalid policy section")? {
-                    if !matches!(field.as_str(), "tools" | "rules") {
-                        return Err("unknown policy list".into());
-                    }
-                    list.extend_from_slice(values.as_array().ok_or("expected tool list")?);
-                }
-                list
-            };
-            for entry in entries {
-                let (tool, constraints) = if let Some(name) = entry.as_str() {
-                    (name.to_owned(), BTreeMap::new())
-                } else {
-                    #[derive(Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct Entry {
-                        tool: String,
-                        #[serde(default)]
-                        constraints: BTreeMap<String, Constraint>,
-                    }
-                    let e: Entry = serde_json::from_value(entry).map_err(|e| e.to_string())?;
-                    (e.tool, e.constraints)
-                };
-                if tool.trim().is_empty() {
-                    return Err("empty tool name".into());
-                }
-                if decision == Decision::Deny && tool != "*" && constraints.is_empty() {
-                    result.disabled_tools.insert(tool);
-                } else {
-                    result.rules.push(Rule::Tool {
-                        tool,
-                        decision,
-                        constraints,
-                    });
-                }
-            }
-        }
-        Ok(result)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn live_rules_are_ordered_and_empty_or_invalid_input_cannot_grant() {
+        let policy = Policy::from_json(json!({"rules":[
+            {"tool":"click", "delivery":"background", "pid":7, "window_id":11, "decision":"allow"},
+            {"tool":"click", "delivery":"background", "decision":"ask"},
+            {"tool":"*", "decision":"deny"}
+        ]}))
+        .unwrap();
+        let verdict = |pid, window, mode| {
+            policy.decision(
+                "click",
+                &json!({"pid":pid, "window_id":window, "delivery_mode":mode}),
+            )
+        };
+        assert_eq!(verdict(7, 11, "background"), Decision::Allow);
+        assert_eq!(verdict(7, 12, "background"), Decision::Ask);
+        assert_eq!(verdict(9, 11, "foreground"), Decision::Deny);
+        assert_eq!(
+            Policy::default().decision("list_apps", &json!({})),
+            Decision::Deny
+        );
+        for bad in [
+            json!(null),
+            json!({}),
+            json!({"rules":[{"tool":"*","decision":"allow","pidz":1}]}),
+            json!({"rules":[{"tool":"*","decision":"allow","delivery":"both"}]}),
+            json!({"rules":[{"tool":"*","decision":"allow","constraints":{"x":{"min":2,"max":1}}}]}),
+            json!({"rules":[],"ttl_ms":0}),
+        ] {
+            assert!(Policy::from_json(bad.clone()).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn origin_and_app_scopes_require_native_evidence() {
+        let policy = Policy::from_json(json!({"rules":[
+            {"tool":"browser_cdp","tab_id":"a","browser":"b","origin":"https://example.org","decision":"allow"},
+            {"tool":"click","bundle_id":"example.editor","decision":"allow"}
+        ]})).unwrap();
+        let rules = Restrictions::from(policy);
+        let mut tab = json!({"target_id":"b","tab_id":"a","origin":"https://example.org"});
+        assert_eq!(rules.decision("browser_cdp", &tab), Decision::Deny);
+        let facts = Evidence {
+            origin: Some("https://example.org"),
+            bundle: Some("example.editor"),
+            ..Default::default()
+        };
+        assert_eq!(
+            rules.check("browser_cdp", &tab, &facts),
+            Ok(Decision::Allow)
+        );
+        tab["method"] = json!("Page.navigate");
+        tab["params"] = json!({"url":"https://other.example"});
+        assert!(rules.check("browser_cdp", &tab, &facts).is_err());
+        assert_eq!(
+            rules.decision("click", &json!({"bundle_id":"example.editor"})),
+            Decision::Deny
+        );
+        assert_eq!(
+            rules.check("click", &json!({}), &facts),
+            Ok(Decision::Allow)
+        );
+    }
+
     #[tokio::test]
     async fn an_unreviewed_handler_requires_an_explicit_driver_allow() {
         use crate::{
@@ -539,16 +645,15 @@ mod tests {
         let rules = [Allow, Ask, Deny];
         for first in rules {
             for second in rules {
-                let base = Restrictions {
-                    default_decision: first,
-                    disabled_tools: ["click".into()].into(),
-                    ..Default::default()
+                let legacy = |decision, tool| {
+                    Restrictions::parse(
+                        &format!("default_decision: {decision:?}\ndisabled_tools: [{tool}]")
+                            .to_lowercase(),
+                    )
+                    .unwrap()
                 };
-                let session = Restrictions {
-                    default_decision: second,
-                    disabled_tools: ["drag".into()].into(),
-                    ..Default::default()
-                };
+                let base = legacy(first, "click");
+                let session = legacy(second, "drag");
                 for effective in [base.intersect(&session), session.intersect(&base)] {
                     assert_eq!(
                         effective.decision("list_apps", &json!({})),
@@ -578,14 +683,9 @@ mod tests {
         for op in ["launch_app", "list_apps"] {
             assert_eq!(effective.decision(op, &json!({})), Decision::Deny)
         }
-        let contradictory = Restrictions {
-            delivery: DeliveryPolicy::ForegroundOnly,
-            ..Default::default()
-        }
-        .intersect(&Restrictions {
-            delivery: DeliveryPolicy::BackgroundOnly,
-            ..Default::default()
-        });
+        let contradictory = Restrictions::parse("delivery: foreground_only")
+            .unwrap()
+            .intersect(&Restrictions::parse("delivery: background_only").unwrap());
         for mode in ["background", "foreground"] {
             assert_eq!(
                 contradictory.decision("click", &json!({"delivery_mode":mode})),

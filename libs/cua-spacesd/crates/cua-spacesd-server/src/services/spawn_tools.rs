@@ -507,8 +507,8 @@ mod tests {
     #[test]
     fn disabled_child_tools_respect_the_driver_ceiling() {
         for tool in TOOLS {
-            let mut base = cua_driver_core::Restrictions::default();
-            base.disabled_tools.insert(tool.to_string());
+            let base =
+                cua_driver_core::Restrictions::parse(&format!("disabled_tools: [{tool}]")).unwrap();
             let session = base.intersect(&Default::default());
             assert!(!session.listable(tool));
             assert_eq!(

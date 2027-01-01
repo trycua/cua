@@ -392,10 +392,8 @@ impl Wire {
         wire
     }
     pub(crate) fn build<B: Os>(os: B) -> Self {
-        let base = restrictions::configured_restrictions().unwrap_or_else(|_| Restrictions {
-            default_decision: restrictions::Decision::Deny,
-            ..Default::default()
-        });
+        let base = restrictions::configured_restrictions()
+            .unwrap_or_else(|_| restrictions::Policy::default().into());
         let mut driver = Driver::new(os, base);
         driver.services.instance = current_dispatch_runtime_scope()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());

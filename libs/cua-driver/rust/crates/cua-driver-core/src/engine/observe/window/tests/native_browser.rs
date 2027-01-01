@@ -5,7 +5,6 @@ use super::*;
 use crate::{
     browser::tabs::{BrowserQuery, BrowserReport, TabDecision, TabStrip},
     default_apps::{Candidate, Category},
-    restrictions::Decision,
     Driver, Refusal as Rejected, Restrictions, Session,
 };
 use cua_driver_contract::{BrowserEngineFamily, BrowserTabsStatus};
@@ -391,13 +390,7 @@ async fn default_launch_requires_a_native_handler_and_an_unchanged_recipient() {
 async fn confirmation_covers_the_exact_urls_and_native_recipient() {
     let os = desktop::<WINDOWS>();
     let fixture = os.0.browser.as_ref().unwrap();
-    let s = session(
-        &os,
-        Restrictions {
-            default_decision: Decision::Ask,
-            ..Default::default()
-        },
-    );
+    let s = session(&os, Restrictions::parse("default_decision: ask").unwrap());
     let Err(Rejected::NeedsConsent(prompt)) = s.run(launch()).await else {
         panic!("no prompt")
     };

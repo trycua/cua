@@ -7,23 +7,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// The existing manifest rule carries compiled resource guards. Keeping its
-/// public shape preserves exhaustive matches on Rule in downstream clients.
-#[derive(Clone, Debug)]
-pub enum Resources {
-    Capabilities(CapabilityManifest),
-    ExcludedApps(excluded_apps::ExclusionRule),
-}
-
-impl Resources {
-    pub(super) fn capabilities(&self) -> Option<&CapabilityManifest> {
-        match self {
-            Self::Capabilities(manifest) => Some(manifest),
-            Self::ExcludedApps(_) => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct CapabilityManifest {
     pub(super) version: u64,
@@ -142,7 +125,7 @@ fn entries(v: &Value) -> impl Iterator<Item = &Value> {
 fn contains(v: &Value, item: &Value) -> bool {
     !item.is_null() && entries(v).any(|x| x == item)
 }
-fn origin(url: &str) -> Option<String> {
+pub(super) fn origin(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
@@ -201,14 +184,7 @@ impl Restrictions {
         {
             return Err("invalid manifest lifetime".into());
         }
-        let mut policy = Self::lists(&doc)?;
-        for rule in &policy.rules {
-            if let Rule::Tool { constraints, .. } = rule {
-                if !constraints.values().all(Constraint::valid) {
-                    return Err("invalid capability constraint".into());
-                }
-            }
-        }
+        let mut policy = Policy::lists(&doc)?;
         // Read from the file again: this error names the field and its line.
         let Document { resources } = serde_yaml_ng::from_slice(&bytes)
             .map_err(|e| format!("invalid capability manifest: {e}"))?;
@@ -263,34 +239,38 @@ impl Restrictions {
                 .chain_update(bytes)
                 .finalize()
         );
-        policy
+        policy.ttl = ttl;
+        policy.idle_timeout = idle;
+        // Evaluate the resource predicate once, after explicit denials and
+        // before the first possible allow/ask. Fallthrough still denies.
+        let mut guard = Rule::new("*", Decision::Deny);
+        guard.when.outside = Some(Arc::new(CapabilityManifest {
+            version,
+            expires: ttl.map(|d| now_unix_ms() + d.as_millis()),
+            idle,
+            digest,
+            data,
+        }));
+        let first = policy
             .rules
-            .push(Rule::Manifest(Arc::new(Resources::Capabilities(
-                CapabilityManifest {
-                    version,
-                    expires: ttl.map(|d| now_unix_ms() + d.as_millis()),
-                    idle,
-                    digest,
-                    data,
-                },
-            ))));
-        Ok(policy)
+            .partition_point(|r| r.decision == Decision::Deny);
+        policy.rules.insert(first, guard);
+        Ok(policy.into())
     }
 }
 impl CapabilityManifest {
     pub(super) fn status(&self, policy: &Restrictions) -> Value {
         let count = |kind| {
             policy
-                .rules
-                .iter()
-                .filter(|r| matches!(r,Rule::Tool{decision,..} if *decision==kind))
+                .rules()
+                .filter(|r| r.decision == kind && r.when.outside.is_none())
                 .count()
         };
         serde_json::json!({
            "version":self.version,"sha256":self.digest,
            "expires_unix_ms":self.expires,"idle_timeout_seconds":self.idle.map(|d|d.as_secs()),
            "expired":policy.is_expired(),"idle_expired":false,
-           "allow_count":count(Decision::Allow),"deny_count":policy.disabled_tools.len()+count(Decision::Deny),
+           "allow_count":count(Decision::Allow),"deny_count":count(Decision::Deny),
            "ask_count":count(Decision::Ask)
         })
     }
@@ -361,7 +341,7 @@ impl CapabilityManifest {
                 .any(|x| x.as_str().and_then(origin).is_some_and(|s| s == o))
         })
     }
-    pub(super) fn permits(&self, tool: &str, args: Arguments<'_>, f: &Evidence) -> bool {
+    pub(super) fn contains(&self, tool: &str, args: Arguments<'_>, f: &Evidence) -> bool {
         let a = match args {
             Arguments::Wire(value, _) => value,
             _ => &Value::Null,

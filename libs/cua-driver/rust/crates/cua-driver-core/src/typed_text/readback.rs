@@ -47,14 +47,25 @@ pub enum ReadbackVerdict {
 }
 
 /// Numeric-aware equality for read-back comparison (`"40"` == `"40.0"`).
+///
+/// The tolerance absorbs the rounding of a control that stores an `f32` or
+/// shows six decimals. It stays below half a unit however large the number, so
+/// two different phone numbers or ids never agree.
 pub fn values_agree(wanted: &str, observed: &str) -> bool {
     let wanted = wanted.trim();
     let observed = observed.trim();
     if wanted == observed {
         return true;
     }
+    // f64 cannot tell neighbouring integers apart above 2^53.
+    if let (Ok(a), Ok(b)) = (wanted.parse::<i128>(), observed.parse::<i128>()) {
+        return a == b;
+    }
     match (wanted.parse::<f64>(), observed.parse::<f64>()) {
-        (Ok(a), Ok(b)) => (a - b).abs() <= 1e-6 * a.abs().max(1.0),
+        (Ok(a), Ok(b)) => {
+            let difference = (a - b).abs();
+            difference <= (1e-7 * a.abs()).max(1e-6) && difference < 0.5
+        }
         _ => false,
     }
 }
@@ -479,6 +490,44 @@ mod tests {
         assert!(values_agree("abc", "abc"));
         assert!(!values_agree("40", "41"));
         assert!(!values_agree("40", "forty"));
+    }
+
+    #[test]
+    fn large_numbers_agree_only_when_they_show_the_same_value() {
+        for (wanted, observed) in [
+            ("5551234568", "5551234567"),
+            ("-10000001", "-10000002"),
+            ("1234567.25", "1234567.75"),
+            ("100000.01", "100000.05"),
+            // Adjacent integers that round to the same f64.
+            ("9007199254740993", "9007199254740992"),
+        ] {
+            assert!(!values_agree(wanted, observed), "{wanted} != {observed}");
+        }
+        for (wanted, observed) in [
+            ("5551234568", "5551234568.0"),
+            ("10000000", "1e7"),
+            ("0010000001", "10000001"),
+            // The nearest f32, as toolkits that store one report it.
+            ("99.9", "99.9000015258789"),
+            ("1234567.9", "1234567.875"),
+            ("3.14159265358979", "3.1415927410125732"),
+            ("0.1234567890123", "0.123457"),
+        ] {
+            assert!(values_agree(wanted, observed), "{wanted} == {observed}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_write_of_a_neighbouring_large_number_is_a_mismatch() {
+        let before = ReadbackValue::Complete("5551234567".into());
+        assert_eq!(
+            classify_readback("5551234568", &ReadbackValue::Unavailable, before),
+            ReadbackVerdict::Mismatch {
+                seen: "5551234567".into(),
+                unchanged: false,
+            }
+        );
     }
 
     #[test]

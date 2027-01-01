@@ -390,7 +390,14 @@ class QMPTransport(Transport):
         except BaseException:
             await self._release_button(last_x, last_y, button)
             raise
-        await self._mouse_up(ex, ey, button)
+        # Cancellation can arrive while mouse_up is queued behind another QMP command.
+        # Finish that same release before returning control to the caller.
+        release = asyncio.create_task(self._mouse_up(ex, ey, button))
+        try:
+            await asyncio.shield(release)
+        except asyncio.CancelledError:
+            await asyncio.gather(release, return_exceptions=True)
+            raise
 
     async def _release_button(self, x: int, y: int, button: str) -> None:
         """Release the button of a drag that failed."""

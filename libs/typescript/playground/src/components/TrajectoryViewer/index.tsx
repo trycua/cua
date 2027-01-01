@@ -15,6 +15,7 @@ import { getErrorMessage } from '../../utils/errors';
 import { fetchBounded } from '../../utils/boundedFetch';
 import { describeAction } from '../../utils/describeAction';
 import { toAction, toText } from '../../utils/messageProcessing';
+import { locateTurn } from '../../utils/trajectory';
 import { loadTrajectoryZip } from '../../utils/trajectoryZip';
 
 const MIB = 1024 * 1024;
@@ -487,22 +488,14 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       setLoadError(null);
       const turnFolders = createTurnFolders();
 
-      // First identify the trajectory folder structure
-      let trajectoryFolderName = '';
-
-      // Find the first turn_001 folder to identify the trajectory folder
-      for (const file of files) {
+      // The first file in a turn folder tells which trajectory to show
+      const located = files.map((file) => {
         const path = file.webkitRelativePath || file.name;
-        const pathParts = path.split('/');
+        return { file, path, location: locateTurn(path) };
+      });
+      const first = located.find(({ location }) => location)?.location;
 
-        // Looking for paths like: trajectory_folder/turn_001/...
-        if (pathParts.length >= 2 && pathParts[1].startsWith('turn_')) {
-          trajectoryFolderName = pathParts[0];
-          break;
-        }
-      }
-
-      if (!trajectoryFolderName) {
+      if (!first) {
         const message = 'Could not find a valid trajectory folder with turn_XXX subfolders';
         console.error(message);
         setLoadError(message);
@@ -513,21 +506,11 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       const responses: Promise<[string, TurnFolder['agentResponse']]>[] = [];
 
       // Now process all files within the turn folders
-      for (const file of files) {
-        const path = file.webkitRelativePath || file.name;
-        const pathParts = path.split('/');
+      for (const { file, path, location } of located) {
+        if (location?.trajectory !== first.trajectory) continue;
 
-        // We're looking for files inside turn folders (depth 2 or more)
-        if (
-          pathParts.length < 3 ||
-          pathParts[0] !== trajectoryFolderName ||
-          !pathParts[1].startsWith('turn_')
-        ) {
-          continue; // Skip files not in a proper turn folder
-        }
-
-        const turnFolder = pathParts[1]; // This is the turn_XXX folder name
-        const fileName = pathParts[pathParts.length - 1];
+        const turnFolder = location.turn;
+        const fileName = path.split('/').pop() ?? '';
 
         // Initialize folder if it doesn't exist
         if (!turnFolders[turnFolder]) {

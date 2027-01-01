@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.39](https://github.com/trycua/cua/compare/cua-sdk-v0.36.38...cua-sdk-v0.36.39) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-compat:** keep standard JWT claims when extra claims collide ([#11949](https://github.com/trycua/cua/issues/11949)) ([23d1c11](https://github.com/trycua/cua/commit/23d1c11d1030dd06b994f31e5441fc808e682988))
+* **cua-spaces:** refuse a bad send_file subdirectory before reading files ([#11950](https://github.com/trycua/cua/issues/11950)) ([6e652ac](https://github.com/trycua/cua/commit/6e652ac0cf2288a192b1980a1083b99d8e08d99d))
+
 ## [0.36.38](https://github.com/trycua/cua/compare/cua-sdk-v0.36.37...cua-sdk-v0.36.38) (2027-01-01)
 
 

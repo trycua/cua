@@ -153,9 +153,8 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
     normalize_set_config_args(tool_name, args)
 }
 
-/// Models frequently spell `click`'s `count` argument as `click_count` (1–3).
-/// Rewrite `click_count` into `count` before closed-schema validation, refusing
-/// conflicting values when both are supplied.
+/// Check every click before dispatch, including platforms whose schema
+/// describes the count range without enforcing it.
 fn normalize_click_args(tool_name: &str, args: &mut Value) -> Result<(), String> {
     if tool_name != "click" {
         return Ok(());
@@ -163,15 +162,12 @@ fn normalize_click_args(tool_name: &str, args: &mut Value) -> Result<(), String>
     let Some(object) = args.as_object_mut() else {
         return Ok(());
     };
-    if !object.contains_key("click_count") {
-        return Ok(());
-    }
-    let resolved = crate::tool_args::resolve_click_count_value(object)
-        .map_err(str::to_owned)?
-        .cloned();
-    object.remove("click_count");
-    if let Some(count) = resolved {
-        object.insert("count".to_owned(), count);
+    let (count, _) = crate::tool_args::click_press(object).map_err(str::to_owned)?;
+    let had_alias = object.remove("click_count").is_some();
+    if let Some(n) = count {
+        if had_alias || matches!(object.get("count"), Some(Value::String(_))) {
+            object.insert("count".to_owned(), Value::from(n));
+        }
     }
     Ok(())
 }

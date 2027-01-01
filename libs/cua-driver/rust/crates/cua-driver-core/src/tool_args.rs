@@ -91,21 +91,52 @@ pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
     parse_typed_input(tool_name, Value::Object(projected))
 }
 
-/// Resolve `click`'s `count` / `click_count` alias from an argument object,
-/// refusing conflicting non-null values.
-pub(crate) fn resolve_click_count_value<'a>(
-    object: &'a serde_json::Map<String, Value>,
-) -> Result<Option<&'a Value>, &'static str> {
-    let count = object.get("count").filter(|v| !v.is_null());
-    let alias = object.get("click_count").filter(|v| !v.is_null());
-    match (count, alias) {
+/// A null count is treated as omitted for an ordinary click. A hold rejects
+/// explicit nulls in either spelling before normalization can erase them.
+pub(crate) fn click_press(
+    object: &serde_json::Map<String, Value>,
+) -> Result<(Option<u64>, Option<crate::os::Hold>), &'static str> {
+    use crate::os::Hold;
+
+    const INVALID_COUNT: &str =
+        "click.count must be an integer from 1 to 3 (1 = single, 2 = double, 3 = triple click).";
+    let parse_count = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
+            .filter(|n| (1..=3).contains(n))
+            .map(Some)
+            .ok_or(INVALID_COUNT),
+    };
+    let raw_count = object.get("count");
+    let raw_alias = object.get("click_count");
+    let count = match (parse_count(raw_count)?, parse_count(raw_alias)?) {
         (Some(c), Some(a)) if c != a => {
-            Err("click accepts either `count` or `click_count` (1-3), not conflicting values.")
+            return Err(
+                "click accepts either `count` or `click_count` (1-3), not conflicting values.",
+            );
         }
-        (Some(c), _) => Ok(Some(c)),
-        (None, Some(a)) => Ok(Some(a)),
-        (None, None) => Ok(None),
+        (count, alias) => count.or(alias),
+    };
+    let hold = match object.get("hold") {
+        None => None,
+        Some(v) if v == "down" => Some(Hold::Down),
+        Some(v) if v == "up" => Some(Hold::Up),
+        _ => return Err("click.hold must be down or up."),
+    };
+    if hold.is_some()
+        && (matches!(raw_count, Some(Value::Null))
+            || matches!(raw_alias, Some(Value::Null))
+            || count.is_some_and(|n| n != 1)
+            || object.get("action").is_some_and(|v| v != "press")
+            || object
+                .get("modifier")
+                .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())))
+    {
+        return Err("click.hold requires one unmodified press.");
     }
+    Ok((count, hold))
 }
 
 /// Keep the released desktop-coordinate wire parser independent of the SDK's
@@ -113,25 +144,20 @@ pub(crate) fn resolve_click_count_value<'a>(
 pub fn parse_legacy_click_input(
     args: &Value,
 ) -> Result<cua_driver_contract::LegacyClickInput, ToolResult> {
-    const FIELDS: &[&str] = &["x", "y", "target", "session", "button", "count"];
+    const FIELDS: &[&str] = &["x", "y", "target", "session", "button"];
     let Some(source) = args.as_object() else {
         return parse_typed_input("click", args.clone());
     };
+    let (count, _) = click_press(source).map_err(|msg| {
+        ToolResult::error(msg).with_structured(serde_json::json!({"code": "invalid_arguments"}))
+    })?;
     let mut projected: serde_json::Map<String, Value> = source
         .iter()
         .filter(|(name, _)| FIELDS.contains(&name.as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    if source.contains_key("click_count") {
-        let resolved = resolve_click_count_value(source)
-            .map_err(|msg| {
-                ToolResult::error(msg)
-                    .with_structured(serde_json::json!({"code": "invalid_arguments"}))
-            })?
-            .cloned();
-        if let Some(count) = resolved {
-            projected.insert("count".to_owned(), count);
-        }
+    if let Some(n) = count {
+        projected.insert("count".to_owned(), Value::from(n));
     }
     parse_typed_input("click", Value::Object(projected))
 }
@@ -270,6 +296,38 @@ mod reserved_args_tests {
                 .and_then(|value| value.get("code")),
             Some(&json!("invalid_arguments"))
         );
+    }
+
+    #[test]
+    fn legacy_click_projection_validates_counts_before_deserialization() {
+        for args in [
+            json!({"x": 5, "y": 6, "click_count": 3}),
+            json!({"x": 5, "y": 6, "click_count": "3"}),
+            json!({"x": 5, "y": 6, "count": "3", "click_count": 3}),
+            json!({"x": 5, "y": 6, "count": 3, "click_count": " 3 "}),
+        ] {
+            let input = parse_legacy_click_input(&args).unwrap();
+            assert_eq!(input.count, Some(3), "{args}");
+        }
+        for args in [
+            json!({"x": 5, "y": 6, "count": 0}),
+            json!({"x": 5, "y": 6, "count": 4}),
+            json!({"x": 5, "y": 6, "click_count": 0}),
+            json!({"x": 5, "y": 6, "click_count": 4}),
+            json!({"x": 5, "y": 6, "click_count": 3.0}),
+            json!({"x": 5, "y": 6, "count": "two"}),
+            json!({"x": 5, "y": 6, "count": 1, "click_count": 3}),
+            json!({"x": 5, "y": 6, "count": "1", "click_count": 3}),
+            json!({"x": 5, "y": 6, "hold": "down", "count": null}),
+            json!({"x": 5, "y": 6, "hold": "down", "click_count": 2}),
+        ] {
+            let error = parse_legacy_click_input(&args).unwrap_err();
+            assert_eq!(
+                error.structured_content.unwrap()["code"],
+                "invalid_arguments",
+                "{args}"
+            );
+        }
     }
 }
 

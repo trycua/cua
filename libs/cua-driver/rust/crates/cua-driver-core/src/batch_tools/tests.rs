@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_contract::Platform;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::{
     protocol::ToolResult,
-    wire::{ToolDef, Wire},
+    wire::{Operation, ToolDef, Wire},
 };
 
 /// A stand-in platform tool that records every call it receives and fails
@@ -60,18 +61,12 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let mut registry = Wire::for_batch_probes();
-        let mut calls = std::collections::HashMap::new();
-        let pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>> = Arc::default();
-        for name in super::BATCHABLE_TOOLS
+        let definitions = super::BATCHABLE_TOOLS
             .iter()
             .copied()
             .chain(["get_window_state"])
-        {
-            let log = Arc::new(Mutex::new(Vec::new()));
-            calls.insert(name, log.clone());
-            let probe = Arc::new(Probe {
-                def: ToolDef {
+            .map(|name| {
+                let def = ToolDef {
                     name: name.into(),
                     description: "probe".into(),
                     input_schema: json!({
@@ -112,7 +107,27 @@ impl Harness {
                     destructive: false,
                     idempotent: false,
                     open_world: false,
-                },
+                };
+                (name, def)
+            });
+        Self::with_definitions(definitions)
+    }
+
+    fn for_clicks(platform: Platform) -> Self {
+        Self::with_definitions(
+            [Operation::Click, Operation::Window].map(|op| (op.name(), op.definition(platform))),
+        )
+    }
+
+    fn with_definitions(definitions: impl IntoIterator<Item = (&'static str, ToolDef)>) -> Self {
+        let mut registry = Wire::for_batch_probes();
+        let mut calls = std::collections::HashMap::new();
+        let pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>> = Arc::default();
+        for (name, def) in definitions {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            calls.insert(name, log.clone());
+            let probe = Arc::new(Probe {
+                def,
                 calls: log,
                 pacings: pacings.clone(),
             });
@@ -394,6 +409,129 @@ async fn validates_every_step_before_running_any() {
         "a rejected batch must execute nothing"
     );
     assert_eq!(harness.hits("press_key"), 0);
+}
+
+fn window_click(mut args: Value) -> Value {
+    args["pid"] = json!(42);
+    args["window_id"] = json!(7);
+    args["x"] = json!(1);
+    args["y"] = json!(2);
+    args
+}
+
+#[tokio::test]
+async fn direct_and_batched_clicks_dispatch_the_same_count_and_hold() {
+    for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
+        let harness = Harness::for_clicks(platform);
+        for (fields, count) in [
+            (json!({"click_count": "3"}), 3),
+            (json!({"count": "3", "click_count": 3}), 3),
+            (json!({"count": 3, "click_count": "3"}), 3),
+            (json!({"count": " 2 "}), 2),
+            (json!({"count": null, "click_count": " 3 "}), 3),
+            (json!({"count": 2, "click_count": null}), 2),
+            (json!({"hold": "down", "count": 1}), 1),
+            (json!({"hold": "down", "click_count": "1"}), 1),
+        ] {
+            let args = window_click(fields);
+            let direct = harness.registry.invoke("click", args.clone()).await;
+            let batch = harness.run(json!({"steps": [{"click": args}]})).await;
+            for result in [direct, batch] {
+                assert_ne!(
+                    result.is_error,
+                    Some(true),
+                    "{platform:?} {args}: {result:?}"
+                );
+            }
+            let calls = std::mem::take(&mut *harness.calls["click"].lock().unwrap());
+            assert_eq!(calls.len(), 2, "{platform:?} {args}");
+            for call in calls {
+                assert_eq!(call["count"], count, "{platform:?} {args}");
+                assert_eq!(call.get("hold"), args.get("hold"), "{platform:?} {args}");
+                assert!(call.get("click_count").is_none(), "{platform:?} {args}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_clicks_are_refused_before_any_batch_input() {
+    const COUNT: &str =
+        "click.count must be an integer from 1 to 3 (1 = single, 2 = double, 3 = triple click).";
+    const CONFLICT: &str =
+        "click accepts either `count` or `click_count` (1-3), not conflicting values.";
+    const PRESS: &str = "click.hold requires one unmodified press.";
+    for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
+        let harness = Harness::for_clicks(platform);
+        let first = window_click(json!({}));
+        for (fields, reason) in [
+            (json!({"count": "1", "click_count": 3}), CONFLICT),
+            (json!({"count": 1, "click_count": "3"}), CONFLICT),
+            (json!({"count": 0}), COUNT),
+            (json!({"count": 4}), COUNT),
+            (json!({"count": 3.0}), COUNT),
+            (json!({"click_count": 0}), COUNT),
+            (json!({"click_count": 3.0}), COUNT),
+            (json!({"click_count": 4}), COUNT),
+            (json!({"count": 3, "click_count": "3.0"}), COUNT),
+            (json!({"hold": null}), "click.hold must be down or up."),
+            (json!({"hold": "down", "count": 2}), PRESS),
+            (json!({"hold": "down", "click_count": 2}), PRESS),
+            (json!({"hold": "down", "count": null}), PRESS),
+            (json!({"hold": "down", "click_count": null}), PRESS),
+            (
+                json!({"hold": "up", "count": 1, "click_count": null}),
+                PRESS,
+            ),
+            (
+                json!({"hold": "up", "count": null, "click_count": 1}),
+                PRESS,
+            ),
+            (json!({"hold": "down", "action": null}), PRESS),
+            (json!({"hold": "down", "modifier": null}), PRESS),
+        ] {
+            let args = window_click(fields);
+            let direct = harness.registry.invoke("click", args.clone()).await;
+            assert_eq!(direct.is_error, Some(true), "{platform:?} {args}");
+            let refusal = direct.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_arguments");
+            assert_eq!(refusal["detail"], reason, "{platform:?} {args}");
+
+            let batch = harness
+                .run(json!({"steps": [
+                    {"click": first}, {"tool": "click", "args": args}
+                ]}))
+                .await;
+            assert_eq!(batch.is_error, Some(true), "{platform:?} {args}");
+            let refusal = batch.structured_content.unwrap();
+            assert_eq!(refusal["code"], "invalid_batch");
+            assert_eq!(
+                refusal["detail"],
+                format!("click: {reason}"),
+                "{platform:?} {args}"
+            );
+            assert_eq!(refusal["failed_step"], 1);
+            assert_eq!(refusal["executed"], 0);
+            assert_eq!(harness.hits("click"), 0, "{platform:?} {args}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn observe_coerces_a_string_image_dimension_before_validation() {
+    let harness = Harness::for_clicks(Platform::Linux);
+    let result = harness
+        .run(json!({
+            "steps": [{"click": window_click(json!({}))}],
+            "observe": {"max_image_dimension": "1024"}
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(harness.hits("click"), 1);
+    assert_eq!(
+        harness.last("get_window_state")["max_image_dimension"],
+        1024
+    );
 }
 
 #[tokio::test]

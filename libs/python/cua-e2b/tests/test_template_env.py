@@ -14,6 +14,7 @@ import pytest
 from e2b._backend import CuaMachine
 from e2b.sandbox_async.main import AsyncSandbox
 from e2b.template import _engine
+from e2b.template.main import TemplateBase
 
 
 def _archive(**files):
@@ -225,6 +226,59 @@ async def test_a_file_copied_to_a_directory_lands_inside_it(build, tmp_path):
     there.mkdir()
     await build(("COPY", "a.txt", str(there)), files={"a.txt": _archive(**{"a.txt": b"A"})})
     assert (there / "a.txt").read_bytes() == b"A"
+
+
+async def test_a_dockerfile_can_name_its_paths_and_users_with_variables(build, tmp_path):
+    """As in Docker and E2B: WORKDIR, USER and the target and owner of a COPY."""
+    sandbox = await AsyncSandbox.create()
+    run, calls = sandbox.commands.run, []
+
+    async def recorded(command, *, user=None, **kw):
+        calls.append((command, user))
+        if command.startswith("chown "):  # there is no such user here
+            return None
+        return await run(command, **kw)
+
+    sandbox.commands.run = recorded
+    app = tmp_path / "my app"
+    template = TemplateBase(file_context_path=tmp_path).from_dockerfile(
+        "FROM ubuntu:24.04\n"
+        "ARG APP_USER=bob\n"
+        f'ENV APP_HOME="{app}"\n'
+        "WORKDIR $APP_HOME\n"
+        "COPY --chown=$APP_USER:staff a.txt ${APP_HOME}/conf/\n"
+        "USER ${APP_USER}\n"
+        "WORKDIR ${SUB:-src}\n"
+        "COPY a.txt .\n"
+        "RUN pwd > where\n"
+    )
+    probe = await build(
+        *((step["type"], *step["args"]) for step in template._template._instructions),
+        files={"a.txt": _archive(**{"a.txt": b"A"})},
+    )
+    assert (app / "conf" / "a.txt").read_bytes() == b"A"
+    assert (app / "src" / "a.txt").read_bytes() == b"A"
+    assert (app / "src" / "where").read_text().strip() == str(app / "src")
+    assert probe("pwd").strip() == str(app / "src")
+    assert ("pwd > where", "bob") in calls
+    assert [c for c, _ in calls if c.startswith("chown ")] == [
+        f"chown bob:staff '{app}/conf/a.txt'",
+        f"chown bob '{app}/src/a.txt'",
+    ]
+
+
+async def test_paths_never_run_a_command(build, tmp_path):
+    marker = tmp_path / "ran"
+    odd = f"$(touch {marker.name}) `touch {marker.name}` \"q\" 'q'"
+    await build(
+        ("WORKDIR", f"{tmp_path}/{odd}"),
+        ("COPY", "a.txt", f"{tmp_path}/{odd}/b.txt"),
+        ("RUN", "pwd > where"),
+        files={"a.txt": _archive(**{"a.txt": b"A"})},
+    )
+    assert (tmp_path / odd / "where").read_text().strip() == f"{tmp_path}/{odd}"
+    assert (tmp_path / odd / "b.txt").read_bytes() == b"A"
+    assert not list(tmp_path.rglob("ran"))
 
 
 class _Sandboxes:

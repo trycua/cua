@@ -21,6 +21,8 @@ forks:
   cua-spacesd), not OCI root filesystems;
 - a relative `WORKDIR` or `COPY` destination is below the current `WORKDIR`,
   as in Docker;
+- `$VAR` in a `WORKDIR`, a `USER`, or the destination or owner of a `COPY` is
+  the value of the `ENV` steps before it, as in Docker;
 - `COPY` archives are made by the same code as e2b's (`tar_file_stream`),
   "uploaded" to this module, and unpacked in the VM with Docker's rules
   (a directory source copies its contents; several sources, a destination
@@ -560,10 +562,11 @@ async def _copy_step(
     user: Optional[str],
     log,
     cwd: Optional[str] = None,
+    envs: Optional[Dict[str, str]] = None,
 ) -> None:
     args = step["args"]
-    src, dest = args[0], args[1]
-    owner = (args[2] if len(args) > 2 and args[2] else None) or user
+    src, dest = args[0], await _evaluate_env(sb, args[1], envs or {})
+    owner = await _evaluate_env(sb, args[2] if len(args) > 2 else "", envs or {}) or user
     mode = int(args[3], 8) if len(args) > 3 and args[3] else None
     data = files.get(step.get("filesHash") or "")
     if data is None:
@@ -612,9 +615,9 @@ async def _copy_step(
 
 
 async def _evaluate_env(sb, value: str, envs: Dict[str, str]) -> str:
-    """An ENV value with its `$VAR` references replaced from the guest's root
-    environment and the ENV steps before it, as e2b's build service does.
-    Nothing in it is run as a command."""
+    """An ENV value, or the path or user of another step, with its `$VAR`
+    references replaced from the guest's root environment and the ENV steps
+    before it, as e2b's build service does. Nothing in it is run as a command."""
     if "$" not in value:
         return value
     quoted = value
@@ -692,10 +695,10 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         timeout=60,
                     )
                 elif kind == InstructionType.WORKDIR:
-                    cwd = await _guest_path(sb, args[0], cwd, user)
+                    cwd = await _guest_path(sb, await _evaluate_env(sb, args[0], envs), cwd, user)
                     await sb.commands.run(f"sudo mkdir -p {shlex.quote(cwd)}", timeout=60)
                 elif kind == InstructionType.USER:
-                    user = args[0]
+                    user = await _evaluate_env(sb, args[0], envs)
                 elif kind == InstructionType.RUN:
                     await sb.commands.run(
                         args[0],
@@ -707,7 +710,7 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
                         on_stderr=lambda o: log("info", o),
                     )
                 elif kind == InstructionType.COPY:
-                    await _copy_step(sb, step, build.files, user, log, cwd)
+                    await _copy_step(sb, step, build.files, user, log, cwd, envs)
             except _StepFailed:
                 raise
             except Exception as e:  # noqa: BLE001

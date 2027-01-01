@@ -148,7 +148,9 @@ fn run_web_case_with_preparation<P, F, R, O>(
             std::thread::sleep(Duration::from_millis(100));
         };
         driver.reaper().push(app);
-        let journal_deadline = Instant::now() + Duration::from_secs(5);
+        // Electron sets the window title before the renderer loads the page.
+        // Let the journal use any time left in the window startup budget.
+        let journal_deadline = deadline + Duration::from_secs(5);
         while !journal.contains("WEB_HARNESS_MARKER_v1") {
             assert!(
                 Instant::now() < journal_deadline,
@@ -216,9 +218,7 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
         webview_exe(),
         "CuaTestHarness WebView [ready",
         |pid, wid, driver, journal| {
-            let state = page_snapshot(driver, pid, wid);
-            let index = ax::element_index_by_id(state.tree_text(), "txt-input")
-                .expect("text input missing from WebView2 snapshot");
+            let (state, index) = wait_for_page_element(driver, pid, wid, "txt-input");
             let element = state.element_token(index);
             // An intentional value write stays supported. Its DOM value is
             // separate from the payload consumed by an input-event editor.
@@ -238,9 +238,7 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
                 wait_for_journal_text(journal, "lbl-input-mirror", &format!("mirror={value}"));
             }
             payload.replace(journal.text("lbl-input-payload").unwrap_or_default());
-            let state = page_snapshot(driver, pid, wid);
-            let index = ax::element_index_by_id(state.tree_text(), "txt-input")
-                .expect("text input missing from fresh WebView2 snapshot");
+            let (state, index) = wait_for_page_element(driver, pid, wid, "txt-input");
             token.replace(Some(state.element_token(index).to_owned()));
             let index = ax::element_index_by_id(state.tree_text(), "keyboard-input")
                 .expect("fence input missing from fresh WebView2 snapshot");
@@ -295,19 +293,23 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
     );
 }
 
-/// A snapshot that includes the page. Chromium builds its accessibility tree
-/// lazily after the first UIA client touches it, so early snapshots can come
-/// back without the page.
-fn page_snapshot(driver: &mut McpDriver, pid: i64, wid: u64) -> ToolResponse {
+/// Chromium builds its accessibility tree lazily. An early snapshot may
+/// include the start of the page but stop before the requested element.
+fn wait_for_page_element(
+    driver: &mut McpDriver,
+    pid: i64,
+    wid: u64,
+    id: &str,
+) -> (ToolResponse, u64) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let state = snapshot(driver, pid, wid);
-        if ax::element_index_by_id(state.tree_text(), "txt-input").is_some() {
-            return state;
+        if let Some(index) = ax::element_index_by_id(state.tree_text(), id) {
+            return (state, index);
         }
         assert!(
             Instant::now() < deadline,
-            "WebView2 page missing from the accessibility tree: {}",
+            "{id:?} missing from the accessibility tree: {}",
             state.tree_text()
         );
         std::thread::sleep(Duration::from_millis(250));
@@ -732,9 +734,7 @@ fn harness_electron_scroll_plain_box_background() {
         electron_exe(),
         "CuaTestHarness Electron",
         |pid, wid, driver, _| {
-            let state = page_snapshot(driver, pid, wid);
-            let index = ax::element_index_by_id(state.tree_text(), "scroll-plain")
-                .unwrap_or_else(|| panic!("the plain box has no row: {}", state.tree_text()));
+            let (state, index) = wait_for_page_element(driver, pid, wid, "scroll-plain");
             token.replace(state.element_token(index).to_owned());
         },
         |pid, wid, driver, journal| {
@@ -773,9 +773,7 @@ fn harness_electron_scroll_px_background_visible() {
         electron_exe(),
         "CuaTestHarness Electron",
         |pid, wid, driver, _| {
-            let state = page_snapshot(driver, pid, wid);
-            let index = ax::element_index_by_id(state.tree_text(), "scroll-tall")
-                .expect("scroll container missing from the Electron snapshot");
+            let (state, index) = wait_for_page_element(driver, pid, wid, "scroll-tall");
             let frame = state.structured()["elements"]
                 .as_array()
                 .and_then(|elements| elements.iter().find(|e| e["element_index"] == index))

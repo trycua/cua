@@ -22,6 +22,15 @@ export function hostFailure(f: HostSetupFailure): Failure {
 const isHostFailure = (e: unknown): e is HostSetupFailure =>
   !!e && typeof e === "object" && typeof (e as HostSetupFailure).kind === "string" && typeof (e as HostSetupFailure).details === "string";
 
+/** Runs a change to this machine; the worded failure it throws is answered as the page shows it. */
+async function change(run: Promise<void>): Promise<void> {
+  try {
+    await run;
+  } catch (error) {
+    throw isHostFailure(error) ? hostFailure(error) : error;
+  }
+}
+
 /** The page's setup request (`AppHostSetupRequest`); empty strings are absent. */
 export function hostRequest(r: BridgeArgs): AppHostSetupRequest {
   const mode = r.mode;
@@ -66,19 +75,14 @@ export function hostSetupMethods({ model, platform, system }: BridgeContext): Ha
   return {
     "host.setUp": async (args) => {
       if (!model.host.host) throw unavailable();
-      const request = hostRequest(object(args, "request"));
-      try {
-        await model.host.setUp(request);
-      } catch (error) {
-        throw isHostFailure(error) ? hostFailure(error) : error;
-      }
+      await change(model.host.setUp(hostRequest(object(args, "request"))));
       return hostStatus(model);
     },
     "host.action": async (args) => {
       if (!model.host.host) throw unavailable();
       const word = string(args, "action");
       if (!Object.hasOwn(HOST_ACTIONS, word)) throw Failure.badArgs(`${word} is not a host action`);
-      await model.host.run(model.native.AppHostActionId[HOST_ACTIONS[word as keyof typeof HOST_ACTIONS]] as AppHostActionId);
+      await change(model.host.run(model.native.AppHostActionId[HOST_ACTIONS[word as keyof typeof HOST_ACTIONS]] as AppHostActionId));
       if (model.host.actionFailure) throw hostFailure(model.host.actionFailure);
       return hostStatus(model);
     },
@@ -90,12 +94,14 @@ export function hostSetupMethods({ model, platform, system }: BridgeContext): Ha
         if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 1_000_000) throw Failure.badArgs(`${k}: a whole number, 0 or more`);
         return v;
       };
-      await model.host.setLimits({
-        maxSpaces: count("maxSpaces"),
-        maxMemoryGb: count("maxMemoryGb"),
-        maxDiskGb: count("maxDiskGb"),
-        maxRunMinutes: count("maxRunMinutes"),
-      });
+      await change(
+        model.host.setLimits({
+          maxSpaces: count("maxSpaces"),
+          maxMemoryGb: count("maxMemoryGb"),
+          maxDiskGb: count("maxDiskGb"),
+          maxRunMinutes: count("maxRunMinutes"),
+        }),
+      );
       if (model.host.actionFailure) throw hostFailure(model.host.actionFailure);
       return hostStatus(model);
     },

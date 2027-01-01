@@ -772,7 +772,7 @@ async fn the_pool_spends_the_monthly_budget_and_stops_at_it() {
     half["c"] = json!("A".repeat(left as usize * 6 / 10));
     let ask = json!({"method": "submit", "params": {"sealed": half}});
     let take = || {
-        let body = json!({"epoch": e, "wait_ms": 0});
+        let body = json!({"epoch": e, "wait_ms": 5_000});
         holder.post(&base, "/v1/pool/rpc/take", body)
     };
     let holder_side = async {
@@ -819,6 +819,76 @@ async fn the_pool_spends_the_monthly_budget_and_stops_at_it() {
     let body = json!({"epoch": e, "wait_ms": 0});
     let (s, v) = holder.post(&base, "/v1/pool/rpc/take", body).await;
     assert_eq!((s, &v["requests"]), (StatusCode::OK, &json!([])));
+}
+
+/// A request fits in what is left of the month, and the answer that would hand
+/// it to the holder does not, by one byte: its sender hears that at once, and
+/// does not wait for a holder that cannot be given it.
+#[tokio::test]
+async fn a_request_the_holder_could_not_be_given_is_refused_at_once() {
+    use cua_relay::egress::{Class, Refusal};
+    const CAP: u64 = 24 << 20;
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::new(RelayConfig {
+        oidc: Some(Arc::new(OidcValidator::with_jwks(
+            OidcConfig::new(ISSUER),
+            issuer.jwks(),
+        ))),
+        state_file: Some(dir.path().join("relay.json")),
+        storage_limits: StorageLimits {
+            reserve_percent: 0,
+            reserve_min_bytes: 0,
+            ..StorageLimits::default()
+        },
+        monthly_cap_bytes: CAP,
+        ..RelayConfig::default()
+    });
+    let budget = relay.budget().clone();
+    let used = || budget.snapshot().used_bytes;
+    let base = serve(relay).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let client = device(&issuer, &base, "ada").await;
+    keys(&base, &holder, &[&holder, &client]).await;
+    let (_, v) = holder.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let mut data = sealed(1);
+    data["c"] = json!("A".repeat(200_000));
+    let ask = json!({"method": "submit", "params": {"sealed": data}});
+
+    // What handing it over costs.
+    let before = used();
+    let taken = tokio::select! {
+        r = client.post(&base, "/v1/pool/rpc", ask.clone()) => panic!("{r:?}"),
+        taken = async {
+            let body = json!({"epoch": e, "wait_ms": 10_000});
+            let (_, v) = holder.post(&base, "/v1/pool/rpc/take", body).await;
+            assert_eq!(v["requests"].as_array().unwrap().len(), 1, "{v}");
+            used() - before
+        } => taken,
+    };
+    assert!(taken > 200_000);
+
+    // Leave one byte less. A packet of up to 1,400 bytes costs 80 more.
+    let mut rest = CAP - CAP / 100 - used() - (taken - 1);
+    while rest > 0 {
+        let cost = match rest {
+            2960.. => 1480,
+            1481.. => rest / 2,
+            _ => rest,
+        };
+        match budget.reserve(Class::Data, cost as usize - 80) {
+            Ok(_) => rest -= cost,
+            Err(Refusal::Claiming) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(refusal) => panic!("{refusal}"),
+        }
+    }
+    let answer = client.post(&base, "/v1/pool/rpc", ask);
+    let (s, v) = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("waits for the holder");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["code"], cua_relay::egress::LIMIT_REACHED);
 }
 
 #[tokio::test]

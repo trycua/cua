@@ -44,6 +44,7 @@ pub mod devices;
 pub mod directory;
 pub mod egress;
 pub mod erasure;
+mod fair;
 pub mod grants;
 pub mod handover;
 pub mod ident;

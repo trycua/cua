@@ -21,7 +21,8 @@
 //!   token; the machine checks the proof and approves (the relay only
 //!   passes it along);
 //! - **distributes keys and endpoints** (the network map), recomputed when
-//!   any of that changes;
+//!   any of that changes, and sent to the nodes whose map it changes, on the
+//!   relay's monthly budget and at each account's own pace ([`crate::fair`]);
 //! - **relays packets** between two peers only, and only WireGuard or
 //!   disco ciphertext: it never holds a session key, so it cannot read
 //!   or alter a session;
@@ -82,12 +83,12 @@
 //! 4. `pairs`
 //! 5. `conns`
 //! 6. one leaf at a time: a connection's `allowed`, `joining`, `pending`,
-//!    `denied`, `pair_seen`, `new_nodes`, and the locks inside the directory,
-//!    the device store (its audit log too), `grants` and [`crate::erasure`],
-//!    which never call back into the mesh.
+//!    `denied`, `pair_seen`, `new_nodes`, `endpoint_changes`, `fair`, and the
+//!    locks inside the directory, the device store (its audit log too),
+//!    `grants`, [`crate::erasure`] and [`crate::egress`], which never call
+//!    back into the mesh.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::{Hash as _, Hasher as _};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -109,6 +110,7 @@ use tokio_util::sync::CancellationToken;
 use crate::devices::AuditEvent;
 use crate::directory::MACHINE_TOKEN_PREFIX;
 use crate::egress::{self, Class};
+use crate::fair;
 use crate::meter::MeterStream;
 use crate::oidc::Identity;
 use crate::server::{account_token, bearer, Machine, Registrant, Relay};
@@ -197,10 +199,9 @@ enum LimitedLog {
 /// not matter; a clean shutdown writes it anyway.
 pub const LAST_SEEN_SAVE_EVERY: Duration = Duration::from_secs(300);
 
-/// What a node says about itself goes into the network map of every peer, and
-/// the maps do not count as relayed traffic. So each field has a fixed form
-/// or a small size (the keys are fixed by their type), and may change only so
-/// often: too little to carry traffic around the cap.
+/// What a node says about itself goes into the network map of every peer. So
+/// each field has a fixed form or a small size (the keys are fixed by their
+/// type), and may change only so often: too little to carry traffic.
 ///
 /// Hex digits of a [`ClientMsg::Hello`]'s `quic_pin`, a SHA-256.
 const QUIC_PIN_LEN: usize = 64;
@@ -209,7 +210,7 @@ const NAME_MAX: usize = 64;
 /// Endpoints of a node that are passed on.
 const MAX_ENDPOINTS: usize = 32;
 /// Times a node may change its endpoints per [`CONNECT_WINDOW`], over all its
-/// connections. A node looks for changes every 2 seconds and rarely finds
+/// connections and with what it says when it connects. A node looks for changes every 2 seconds and rarely finds
 /// one; past this the latest ones wait for their turn.
 const MAX_ENDPOINT_CHANGES_PER_WINDOW: usize = 20;
 
@@ -551,15 +552,16 @@ struct Conn {
     since: Instant,
     /// Peer keys this node may send relayed packets to.
     allowed: Arc<RwLock<HashSet<PublicKey>>>,
-    /// Hash of the last network map successfully queued to `tx` (`None` until
-    /// the initial map has been queued, so a `0` hash or a transiently full
-    /// queue never suppresses delivery).
-    netmap_hash: Option<u64>,
-    /// Whether the most recent delivery attempt deferred because `tx` was full.
+    /// The last network map queued to `tx` (`None` until the first one was).
+    netmap: Option<Arc<fair::Map>>,
+    /// Whether the most recent delivery attempt deferred because `tx` was full
+    /// or the budget's next block was being saved.
     /// Only the `false -> true` transition kicks an immediate recompute so a
     /// persistently stalled client falls back to the 2 s periodic tick instead
     /// of pinning the relay in a ~4 Hz full-fleet recompute loop.
     netmap_deferred: bool,
+    /// Its map changed and waits for its account's pace or the budget.
+    netmap_held: bool,
 }
 
 impl Conn {
@@ -578,8 +580,9 @@ impl Conn {
             generation,
             since: Instant::now(),
             allowed,
-            netmap_hash: None,
+            netmap: None,
             netmap_deferred: false,
+            netmap_held: false,
         }
     }
 
@@ -694,8 +697,14 @@ pub struct MeshState {
     reconnects_limited: AtomicU64,
     /// Duration of the most recent network map recomputation in microseconds.
     recompute_last_us: AtomicU64,
-    /// Network maps deferred for retry because the connection's queue was full.
+    /// Network maps deferred for retry because the connection's queue was full
+    /// or the budget's next block was being saved.
     netmap_deferred: AtomicU64,
+    /// Network maps held back ([`fair`]) since start.
+    netmap_held: AtomicU64,
+    /// What each account's maps and discovery packets used lately.
+    fair: Mutex<fair::Ledger>,
+    hashes: fair::Hashes,
     /// Per node: when its refusals were last logged, and how many came since.
     limited_logs: Mutex<HashMap<PublicKey, (Instant, u64)>>,
     /// Where write failures are counted and reported.
@@ -781,6 +790,9 @@ impl MeshState {
             reconnects_limited: AtomicU64::new(0),
             recompute_last_us: AtomicU64::new(0),
             netmap_deferred: AtomicU64::new(0),
+            netmap_held: AtomicU64::default(),
+            fair: Mutex::default(),
+            hashes: fair::Hashes::default(),
             limited_logs: Mutex::default(),
             storage,
             save_asked: AtomicU64::new(0),
@@ -1158,11 +1170,15 @@ impl MeshState {
              # HELP cua_relay_mesh_recompute_duration_seconds Duration of the last mesh network map recomputation.\n\
              # TYPE cua_relay_mesh_recompute_duration_seconds gauge\n\
              cua_relay_mesh_recompute_duration_seconds {recompute_secs:.6}\n\
-             # HELP cua_relay_mesh_netmap_deferred_total Mesh network maps deferred for retry because the outbound queue was full.\n\
+             # HELP cua_relay_mesh_netmap_deferred_total Mesh network maps deferred for retry because the outbound queue was full or the traffic count was being saved.\n\
              # TYPE cua_relay_mesh_netmap_deferred_total counter\n\
-             cua_relay_mesh_netmap_deferred_total {}\n",
+             cua_relay_mesh_netmap_deferred_total {}\n\
+             # HELP cua_relay_mesh_netmap_held_total Changed mesh network maps that had to wait because their account's changed too much or the monthly cap is reached.\n\
+             # TYPE cua_relay_mesh_netmap_held_total counter\n\
+             cua_relay_mesh_netmap_held_total {}\n",
             self.reconnects_limited.load(Ordering::Relaxed),
             self.netmap_deferred.load(Ordering::Relaxed),
+            self.netmap_held.load(Ordering::Relaxed),
         )
     }
 
@@ -1886,37 +1902,93 @@ fn peers_for(
     out
 }
 
-/// One connection's new network map, computed off the locks.
+/// What came of one connection's new network map.
+enum Delivered {
+    /// The node has it already.
+    Same,
+    Sent(fair::Map),
+    /// There was no room for it just now.
+    Deferred,
+    /// It waits for its turn ([`fair`]) or for the budget.
+    Held,
+}
+
+/// What one connection's entry in the table is updated with.
 struct MapUpdate {
     key: PublicKey,
     generation: u64,
-    /// The map to send and its hash, or why the connection is cut.
-    outcome: Result<(String, u64), (u16, &'static str)>,
+    /// Or why the connection is cut.
+    outcome: Result<Delivered, (u16, &'static str)>,
 }
 
-/// Queues `json` on `conn` when `hash` differs from the last queued map,
-/// updating `netmap_hash` only if `try_send` accepted it and tracking
-/// `conn.netmap_deferred`. Returns `true` when the map was deferred because
-/// `conn.tx` was full.
-fn deliver_netmap(conn: &mut Conn, json: String, hash: u64) -> bool {
-    if conn.netmap_hash == Some(hash) {
-        conn.netmap_deferred = false;
-        return false;
-    }
-    match conn.tx.try_send(Message::Text(json.into())) {
-        Ok(()) => {
-            conn.netmap_hash = Some(hash);
-            conn.netmap_deferred = false;
-            false
+/// Queues the network map `peers` on `tx` if it says anything else than
+/// `sent`, the last one queued there, and may be sent now. `shared`: whether
+/// the node is of an account, among others on this relay.
+fn deliver_netmap(
+    relay: &Relay,
+    tx: &mpsc::Sender<Message>,
+    sent: Option<&fair::Map>,
+    map: fair::Map,
+    mut peers: Vec<PeerInfo>,
+    shared: bool,
+) -> Delivered {
+    let now = relay.budget.clock().now();
+    let mut ledger = relay.mesh.fair.lock().expect("fair");
+    let mut reserve = None;
+    let mut map = map;
+    loop {
+        let mut granted = match ledger.judge(map, sent, reserve, now) {
+            fair::Verdict::Same => return Delivered::Same,
+            fair::Verdict::Later => return Delivered::Held,
+            fair::Verdict::Send(granted) => granted,
+        };
+        let Ok(slot) = tx.try_reserve() else {
+            return if tx.is_closed() {
+                Delivered::Same
+            } else {
+                Delivered::Deferred
+            };
+        };
+        if peers.len() != granted.map.len() {
+            peers.retain(|p| granted.map.has(&p.node_key));
         }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            conn.netmap_deferred = true;
-            true
+        let message = ServerMsg::Netmap { peers };
+        let json = serde_json::to_string(&message).expect("netmap json");
+        let ServerMsg::Netmap { peers: named } = message else {
+            unreachable!("made above");
+        };
+        peers = named;
+        if !peers.is_empty() {
+            let class = match reserve {
+                None => Class::Data,
+                Some(_) if granted.urgent => Class::Revocation,
+                Some(_) => Class::Map,
+            };
+            match relay.budget.try_reserve(class, json.len()) {
+                // All of it is sent.
+                Ok(_) => ledger.charge(&granted, egress::wire_bytes(json.len()), reserve, now),
+                Err(egress::Refusal::Claiming) => return Delivered::Deferred,
+                Err(egress::Refusal::LimitReached { period, .. }) if reserve.is_none() => {
+                    reserve = Some(fair::Reserve {
+                        period,
+                        bytes: relay.budget.reserve_bytes(),
+                        shared,
+                    });
+                    map = granted.map;
+                    continue;
+                }
+                // Not even the reserve has room to say who is left. A node
+                // that may have lost a peer is told that it has none.
+                Err(egress::Refusal::LimitReached { .. }) if granted.urgent => {
+                    granted.map = granted.map.emptied();
+                    slot.send(text(&ServerMsg::Netmap { peers: Vec::new() }));
+                    return Delivered::Sent(granted.map);
+                }
+                Err(_) => return Delivered::Held,
+            }
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            conn.netmap_deferred = false;
-            false
-        }
+        slot.send(Message::Text(json.into()));
+        return Delivered::Sent(granted.map);
     }
 }
 
@@ -1925,8 +1997,8 @@ fn deliver_netmap(conn: &mut Conn, json: String, hash: u64) -> bool {
 ///
 /// Blocking: it snapshots the relay's stores and runs indexed peer resolution
 /// on the blocking pool. The connection table is locked only to take a
-/// snapshot and to apply the result, never while maps are computed: every
-/// relayed packet looks its destination up in that table (CUA-2323).
+/// snapshot and to note the result, never while maps are computed and sent:
+/// every relayed packet looks its destination up in that table (CUA-2323).
 fn recompute(relay: &Relay) {
     recompute_at(relay, Instant::now());
 }
@@ -1943,7 +2015,10 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             conns.keys().copied().collect(),
             conns
                 .iter()
-                .map(|(k, c)| (*k, c.generation, c.since, c.allowed.clone()))
+                .map(|(k, c)| {
+                    let (tx, netmap) = (c.tx.clone(), c.netmap.clone());
+                    (*k, c.generation, c.since, c.allowed.clone(), tx, netmap)
+                })
                 .collect(),
         )
     };
@@ -1960,8 +2035,13 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             d.clone()
         };
         let inputs = MapInputs::gather(relay, &nodes, &pairs);
+        let accounts: HashMap<PublicKey, u64> = nodes
+            .iter()
+            .filter_map(|(k, n)| Some((*k, mesh.hashes.account(&n.owner.registrant()?))))
+            .collect();
+        let of = |key: &PublicKey| accounts.get(key).copied();
         let mut updates = Vec::with_capacity(conn_count);
-        for (key, generation, since, allowed) in conns {
+        for (key, generation, since, allowed, tx, sent) in conns {
             let Some(node) = nodes.get(&key) else {
                 continue;
             };
@@ -1994,13 +2074,16 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             // limit nowhere else, so the same rule holds for a modified client.
             peers.retain(|p| !denied.contains_key(&(key, p.node_key)));
             *allowed.write().expect("allowed") = peers.iter().map(|p| p.node_key).collect();
-            let json = serde_json::to_string(&ServerMsg::Netmap { peers }).expect("netmap json");
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            json.hash(&mut h);
-            let hash = h.finish();
-            update(Ok((json, hash)));
+            let map = mesh.hashes.map(node.kind, of(&key), &peers, of);
+            let shared = match &node.owner {
+                Owner::Machine { registrant, .. } => is_account(registrant),
+                Owner::Account { .. } => true,
+                Owner::Static => false,
+            };
+            let sent = sent.as_deref();
+            update(Ok(deliver_netmap(relay, &tx, sent, map, peers, shared)));
         }
-        let mut deferred = 0u64;
+        let (mut deferred, mut held) = (0u64, 0u64);
         let mut newly_deferred = false;
         {
             let mut conns = mesh.conns.lock().expect("conns");
@@ -2014,13 +2097,16 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
                     continue;
                 };
                 match u.outcome {
-                    Ok((json, hash)) => {
-                        let was_deferred = conn.netmap_deferred;
-                        if deliver_netmap(conn, json, hash) {
-                            deferred += 1;
-                            if !was_deferred {
-                                newly_deferred = true;
-                            }
+                    Ok(delivered) => {
+                        let now_deferred = matches!(delivered, Delivered::Deferred);
+                        let now_held = matches!(delivered, Delivered::Held);
+                        deferred += u64::from(now_deferred);
+                        newly_deferred |= now_deferred && !conn.netmap_deferred;
+                        held += u64::from(now_held && !conn.netmap_held);
+                        conn.netmap_deferred = now_deferred;
+                        conn.netmap_held = now_held;
+                        if let Delivered::Sent(map) = delivered {
+                            conn.netmap = Some(Arc::new(map));
                         }
                     }
                     Err((code, reason)) => {
@@ -2033,6 +2119,9 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
         }
         if deferred > 0 {
             mesh.netmap_deferred.fetch_add(deferred, Ordering::Relaxed);
+        }
+        if held > 0 {
+            mesh.netmap_held.fetch_add(held, Ordering::Relaxed);
         }
         if newly_deferred {
             mesh.changed();
@@ -2674,6 +2763,10 @@ fn register_node(relay: &Relay, joining: &Joining, mut node: Node) -> Result<Reg
                 }
             }
         }
+        // Until the session says where it can be reached now.
+        if let Some(old) = locks.nodes.get(&key) {
+            node.endpoints = old.endpoints.clone();
+        }
         let generation = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
         node.generation = generation;
         node.joining = true;
@@ -2852,7 +2945,8 @@ async fn session(
             kind,
             owner: owner.clone(),
             name: short_name(&name),
-            endpoints: endpoints.into_iter().take(MAX_ENDPOINTS).collect(),
+            // Those of a hello are a change like any other, below.
+            endpoints: Vec::new(),
             version,
             last_seen: crate::assertion::now_secs(),
             ephemeral,
@@ -2945,6 +3039,7 @@ async fn session(
         );
     }
     tracing::info!(node = %node_key.short(), ?kind, "mesh node connected");
+    let mut later = change_endpoints(&relay, &node_key, endpoints, Instant::now());
     mesh.changed();
     let mut writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
@@ -2971,12 +3066,15 @@ async fn session(
     });
     let source = PairSource::new(&owner, ip, node_key);
     let mut sender = Sender::new(node_key, disco_key, tx.clone());
+    sender.account = owner
+        .registrant()
+        .filter(|account| is_account(account))
+        .map(|account| mesh.hashes.account(&account));
     let mut pairing = Bucket::full(PAIRING_BURST, relay.budget.clock().now());
     // A node that joins while nothing is forwarded hears it at once.
     if let Err(refusal) = relay.budget.check() {
         sender.notice(&refusal, relay.budget.clock().now());
     }
-    let mut later: Option<LaterEndpoints> = None;
     let mut attribute = tokio::time::interval(ATTRIBUTE_EVERY);
     attribute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
@@ -3096,6 +3194,9 @@ struct Sender {
     discovery: HashMap<PublicKey, Bucket>,
     /// When the node was last told that the relay forwards nothing.
     noticed: Option<Instant>,
+    /// The account whose share of the reserve its discovery packets use
+    /// (`None`: a static relay's node, which shares it with no other account).
+    account: Option<u64>,
 }
 
 impl Sender {
@@ -3107,6 +3208,7 @@ impl Sender {
             marks: HashMap::new(),
             discovery: HashMap::new(),
             noticed: None,
+            account: None,
         }
     }
 
@@ -3155,6 +3257,32 @@ fn unavailable(refusal: &egress::Refusal) -> ServerMsg {
             egress::Refusal::Unsaved | egress::Refusal::Claiming => None,
         },
     }
+}
+
+/// The budget for a discovery packet of `account`: out of the reserve once
+/// there is no other, and then no more than its share, which leaves the rest
+/// to everyone else.
+fn pay_for_discovery(
+    relay: &Relay,
+    account: Option<u64>,
+    bytes: usize,
+) -> Result<egress::Reservation, egress::Refusal> {
+    let refusal = match relay.budget.try_reserve(Class::Data, bytes) {
+        Err(refusal @ egress::Refusal::LimitReached { .. }) => refusal,
+        other => return other,
+    };
+    if let (Some(account), egress::Refusal::LimitReached { period, .. }) = (account, refusal) {
+        let reserve = fair::Reserve {
+            period,
+            bytes: relay.budget.reserve_bytes(),
+            shared: true,
+        };
+        let mut ledger = relay.mesh.fair.lock().expect("fair");
+        if !ledger.discover(account, egress::wire_bytes(bytes), reserve) {
+            return Err(refusal);
+        }
+    }
+    relay.budget.reserve(Class::Discovery, bytes)
 }
 
 fn relay_packet(
@@ -3215,7 +3343,11 @@ fn relay_packet(
         mesh.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if let Err(refusal) = relay.budget.reserve(class, bytes) {
+    let paid = match class {
+        Class::Discovery => pay_for_discovery(relay, sender.account, bytes),
+        class => relay.budget.reserve(class, bytes),
+    };
+    if let Err(refusal) = paid {
         queued.fetch_sub(bytes, Ordering::AcqRel);
         return refuse(sender, refusal);
     }
@@ -3400,7 +3532,10 @@ fn control(
             let size = request.to_text().map_or(0, str::len) + PAIR_ANSWER_MAX;
             // A request that is not passed on waits for no answer.
             let forget = || mesh.take_pair(&id, &machine_id, &machine.node_key, now);
-            let reserved = match relay.budget.reserve(Class::Discovery, size) {
+            let account = owner
+                .registrant()
+                .map(|account| mesh.hashes.account(&account));
+            let reserved = match pay_for_discovery(relay, account, size) {
                 Ok(reserved) => reserved,
                 Err(refusal) => {
                     forget();
@@ -3829,7 +3964,7 @@ mod tests {
         worker.join().unwrap();
         // And the map still goes out once the store answers.
         assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
     }
 
     /// A live connection; its owner matters only to joins and revocations.
@@ -4416,7 +4551,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_initial_netmap_and_zero_hash_sentinel_are_delivered() {
+    fn an_empty_first_netmap_is_delivered_once() {
         let relay = Relay::new(crate::server::RelayConfig::default());
         let mesh = relay.mesh.clone();
         let client = node(
@@ -4443,17 +4578,9 @@ mod tests {
         };
         let msg: ServerMsg = serde_json::from_str(&raw).unwrap();
         assert_eq!(msg, ServerMsg::Netmap { peers: Vec::new() });
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
+        recompute(&relay);
         assert!(rx.try_recv().is_err(), "no duplicate map when unchanged");
-
-        // A netmap whose hash collides with 0 is still delivered once.
-        let (tx0, mut rx0) = mpsc::channel(2);
-        let mut conn0 = test_conn(tx0, 1, Arc::default());
-        assert!(!deliver_netmap(&mut conn0, raw.to_string(), 0));
-        assert_eq!(conn0.netmap_hash, Some(0));
-        assert!(matches!(rx0.try_recv(), Ok(Message::Text(_))));
-        assert!(!deliver_netmap(&mut conn0, raw.to_string(), 0));
-        assert!(rx0.try_recv().is_err());
     }
 
     #[test]
@@ -4482,7 +4609,7 @@ mod tests {
 
         recompute(&relay);
         assert_eq!(
-            mesh.conns.lock().unwrap()[&key].netmap_hash,
+            mesh.conns.lock().unwrap()[&key].netmap,
             None,
             "deferred map must not be marked delivered"
         );
@@ -4500,7 +4627,7 @@ mod tests {
             serde_json::from_str::<ServerMsg>(&raw).unwrap(),
             ServerMsg::Netmap { peers: Vec::new() }
         );
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
     }
 
     #[test]
@@ -4585,7 +4712,7 @@ mod tests {
         recompute(&relay);
         assert!(take_kick(&mesh).await, "first deferral kicks recompute");
         assert!(mesh.conns.lock().unwrap()[&key].netmap_deferred);
-        assert_eq!(mesh.conns.lock().unwrap()[&key].netmap_hash, None);
+        assert_eq!(mesh.conns.lock().unwrap()[&key].netmap, None);
 
         // Subsequent deferral while still full must not re-kick `changed()`.
         recompute(&relay);
@@ -4601,7 +4728,7 @@ mod tests {
         assert!(!take_kick(&mesh).await);
         assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
         assert!(!mesh.conns.lock().unwrap()[&key].netmap_deferred);
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
 
         // A later netmap change hitting a full queue triggers one retry again.
         let machine = node(
@@ -5694,27 +5821,225 @@ mod tests {
         allowed: Arc<RwLock<HashSet<PublicKey>>>,
     }
 
+    /// A relay with a monthly cap of which `used` is used, its clock and the
+    /// directory of its count.
+    fn capped(cap: u64, used: u64) -> (tempfile::TempDir, crate::clock::Clock, Relay) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = crate::clock::Clock::default();
+        let file = dir.path().join("egress.json");
+        let month = crate::clock::period_of(clock.unix_secs());
+        let count = format!(r#"{{"period":"{month}","relayed_bytes":{used}}}"#);
+        std::fs::write(&file, count).unwrap();
+        let relay = Relay::new(crate::server::RelayConfig {
+            monthly_cap_bytes: cap,
+            egress_file: Some(file),
+            egress_clock: clock.clone(),
+            ..crate::server::RelayConfig::default()
+        });
+        (dir, clock, relay)
+    }
+
+    /// An account's connected machine, which its clients peer with.
+    struct Hosted {
+        relay: Relay,
+        account: String,
+        rx: mpsc::Receiver<Message>,
+    }
+
+    impl Hosted {
+        fn new(relay: &Relay, account: &str, clients: usize) -> Self {
+            let id = format!("m-{account}");
+            let record = machine_record(&id, account, true, None, &[], &[]);
+            relay.directory.insert_for_test(record);
+            let registrant = format!("account:{account}");
+            let machine = node(NodeKind::Machine, Owner::Machine { id, registrant });
+            let key = machine.node_key;
+            relay.mesh.nodes.lock().unwrap().insert(key, machine);
+            let (tx, rx) = mpsc::channel(8);
+            let conn = test_conn(tx, 1, Arc::default());
+            relay.mesh.conns.lock().unwrap().insert(key, conn);
+            let hosted = Self {
+                relay: relay.clone(),
+                account: account.into(),
+                rx,
+            };
+            for _ in 0..clients {
+                hosted.join();
+            }
+            hosted
+        }
+
+        /// A new client of the account.
+        fn join(&self) -> PublicKey {
+            let client = node(NodeKind::Client, client_of(&self.account, None));
+            let key = client.node_key;
+            self.relay.mesh.nodes.lock().unwrap().insert(key, client);
+            key
+        }
+
+        fn leave(&self, client: &PublicKey) {
+            self.relay.mesh.nodes.lock().unwrap().remove(client);
+        }
+
+        fn moves(&self, client: &PublicKey, port: u16) {
+            let mut nodes = self.relay.mesh.nodes.lock().unwrap();
+            nodes.get_mut(client).unwrap().endpoints =
+                vec![SocketAddr::from(([203, 0, 113, 10], port)); MAX_ENDPOINTS];
+        }
+
+        /// The map the machine gets now, and its size.
+        fn told(&mut self) -> Option<(Vec<PeerInfo>, usize)> {
+            recompute(&self.relay);
+            let Ok(Message::Text(map)) = self.rx.try_recv() else {
+                return None;
+            };
+            assert!(self.rx.try_recv().is_err(), "more than one map");
+            match serde_json::from_str(map.as_str()).unwrap() {
+                ServerMsg::Netmap { peers } => Some((peers, map.len())),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn names(&mut self, client: &PublicKey) -> Option<bool> {
+            let (peers, _) = self.told()?;
+            Some(peers.iter().any(|p| p.node_key == *client))
+        }
+    }
+
+    /// Every map is counted for what it takes, and one that says nothing new
+    /// is not sent.
+    #[tokio::test]
+    async fn network_maps_spend_the_monthly_budget() {
+        let (_dir, _, relay) = capped(1 << 30, 0);
+        let mut ada = Hosted::new(&relay, "ada", 20);
+        let client = ada.join();
+        let used = || relay.budget.snapshot().used_bytes;
+        let (peers, size) = ada.told().unwrap();
+        assert_eq!(peers.len(), 21);
+        assert_eq!(used(), egress::wire_bytes(size));
+        assert!(ada.told().is_none());
+        ada.moves(&client, 1);
+        let before = used();
+        let (_, size) = ada.told().unwrap();
+        assert_eq!(used() - before, egress::wire_bytes(size));
+    }
+
+    /// The nodes of one account change without end. The relay sends it so
+    /// much and no more, and another account hears of its own changes as if
+    /// nothing else went on.
+    #[tokio::test]
+    async fn one_account_cannot_make_the_relay_send_maps_without_end() {
+        let (_dir, clock, relay) = capped(0, 0);
+        let mut ada = Hosted::new(&relay, "ada", MAX_CLIENTS_PER_ACCOUNT - 1);
+        let client = ada.join();
+        let nodes = relay.mesh.nodes.lock().unwrap().clone();
+        for (port, key) in (1..).zip(nodes.keys()) {
+            ada.moves(key, port);
+        }
+        let mut sent = 0;
+        let mut passes = 0;
+        while let Some((_, size)) = {
+            ada.moves(&client, 1000 + passes);
+            ada.told()
+        } {
+            sent += size;
+            passes += 1;
+            assert!(sent < 80 << 20, "no end");
+        }
+        assert!(sent > 32 << 20, "{sent} is too little for a large account");
+        let metrics = relay.mesh.metrics();
+        assert!(metrics.contains("\ncua_relay_mesh_netmap_held_total 1\n"));
+
+        let mut bob = Hosted::new(&relay, "bob", 1);
+        assert!(bob.told().is_some());
+        let his = bob.join();
+        assert_eq!(bob.names(&his), Some(true));
+        // What takes access away is sent at once, with what waited.
+        ada.leave(&client);
+        assert_eq!(ada.names(&client), Some(false));
+        // The rest when its turn comes.
+        let late = ada.join();
+        assert_eq!(ada.names(&late), None);
+        clock.advance(Duration::from_secs(120));
+        assert_eq!(ada.names(&late), Some(true));
+    }
+
+    /// Relayed traffic has used the month up. Maps go on for peers that are
+    /// new or gone, out of the reserve, and never past the cap; when that is
+    /// empty a machine that lost a peer is told that it has none.
+    #[tokio::test]
+    async fn at_the_monthly_limit_maps_go_on_until_the_cap() {
+        const CAP: u64 = 1 << 30;
+        let (_dir, _, relay) = capped(CAP, CAP - CAP / 100);
+        let used = || relay.budget.snapshot().used_bytes;
+        let mut ada = Hosted::new(&relay, "ada", 2);
+        let client = ada.join();
+        assert_eq!(ada.names(&client), Some(true));
+        // Peers that know each other need no map for new endpoints.
+        ada.moves(&client, 1);
+        assert!(ada.told().is_none());
+        let late = ada.join();
+        assert_eq!(ada.names(&late), Some(true));
+        assert!(used() > CAP - CAP / 100);
+
+        // One account's share is used up long before the reserve is.
+        let mut joined = 0;
+        while {
+            let more = ada.join();
+            ada.moves(&more, 2);
+            ada.told().is_some()
+        } {
+            joined += 1;
+            assert!(joined < 200, "no end");
+        }
+        assert!(used() < CAP - CAP / 100 / 10 * 9, "{}", used());
+        let mut bob = Hosted::new(&relay, "bob", 1);
+        assert!(bob.told().is_some());
+        let his = bob.join();
+        assert_eq!(bob.names(&his), Some(true));
+        ada.leave(&late);
+        assert_eq!(ada.names(&late), Some(false));
+
+        // Nothing is left at all.
+        loop {
+            match relay.budget.reserve(Class::Revocation, 500) {
+                Ok(_) => {}
+                Err(egress::Refusal::Claiming) => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(_) => break,
+            }
+        }
+        let new = bob.join();
+        assert_eq!(bob.names(&new), None);
+        bob.leave(&his);
+        let (peers, _) = bob.told().unwrap();
+        assert!(peers.is_empty());
+        assert!(bob.told().is_none());
+        assert!(used() <= CAP);
+    }
+
+    /// Discovery goes on at the limit, for each account out of its own share.
+    #[tokio::test]
+    async fn one_account_cannot_use_up_the_reserve_with_discovery() {
+        let mut c = Capped::new();
+        let real = c.call_me_maybe(&c.disco);
+        let mut passed = [0; 2];
+        for (account, passed) in (1..).zip(&mut passed) {
+            c.sender.account = Some(account);
+            for _ in 0..2000 {
+                c.clock.advance(Duration::from_secs(1));
+                *passed += usize::from(c.passes(&real));
+            }
+        }
+        assert!(passed[0] > 10 && passed[0] < 100, "{passed:?}");
+        assert_eq!(passed[0], passed[1]);
+    }
+
     impl Capped {
         fn new() -> Self {
             const CAP: u64 = 64 << 20;
-            let dir = tempfile::tempdir().unwrap();
-            let clock = crate::clock::Clock::default();
-            let file = dir.path().join("egress.json");
-            std::fs::write(
-                &file,
-                format!(
-                    r#"{{"period":"{}","relayed_bytes":{}}}"#,
-                    crate::clock::period_of(clock.unix_secs()),
-                    CAP - CAP / 100
-                ),
-            )
-            .unwrap();
-            let relay = Relay::new(crate::server::RelayConfig {
-                monthly_cap_bytes: CAP,
-                egress_file: Some(file),
-                egress_clock: clock.clone(),
-                ..crate::server::RelayConfig::default()
-            });
+            let (dir, clock, relay) = capped(CAP, CAP - CAP / 100);
             let dst = SecretKey::generate().public();
             let allowed = Arc::new(RwLock::new(HashSet::from([dst])));
             let (dst_tx, to_dst) = mpsc::channel(QUEUE);

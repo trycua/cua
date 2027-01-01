@@ -58,13 +58,15 @@ async fn connect_raw_node(
     disco: &SecretKey,
     headers: &[(&str, &str)],
 ) -> WsStream {
-    match say_hello(base, kind, key, disco, headers, &"0".repeat(64)).await {
+    let pin = "0".repeat(64);
+    match say_hello(base, kind, key, disco, headers, &pin, &[]).await {
         (ws, ServerMsg::Welcome { .. }) => ws,
         (_, other) => panic!("expected welcome, got {other:?}"),
     }
 }
 
-/// Connects as `key` with `quic_pin`, and returns what the relay says to it.
+/// Connects as `key` with `quic_pin`, to be reached at `endpoints`, and
+/// returns what the relay says to it.
 async fn say_hello(
     base: &str,
     kind: NodeKind,
@@ -72,6 +74,7 @@ async fn say_hello(
     disco: &SecretKey,
     headers: &[(&str, &str)],
     quic_pin: &str,
+    endpoints: &[SocketAddr],
 ) -> (WsStream, ServerMsg) {
     let url = format!(
         "{}{}",
@@ -102,7 +105,7 @@ async fn say_hello(
         disco_key: disco.public(),
         quic_pin: quic_pin.into(),
         name: "node".into(),
-        endpoints: Vec::new(),
+        endpoints: endpoints.to_vec(),
         proof: proto::hello_proof(key, &server_key, &nonce),
         ephemeral: false,
     };
@@ -115,8 +118,8 @@ async fn say_hello(
     }
 }
 
-/// Every peer gets a node's pin in its network map, uncounted: it is a
-/// SHA-256 in hex, as real nodes send, or the node is turned away.
+/// Every peer gets a node's pin in its network map: it is a SHA-256 in hex,
+/// as real nodes send, or the node is turned away.
 #[tokio::test]
 async fn a_pin_that_is_no_hash_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -126,7 +129,7 @@ async fn a_pin_that_is_no_hash_is_refused() {
         let base = base.clone();
         async move {
             let (key, disco) = (SecretKey::generate(), SecretKey::generate());
-            say_hello(&base, NodeKind::Client, &key, &disco, &[], &pin)
+            say_hello(&base, NodeKind::Client, &key, &disco, &[], &pin, &[])
                 .await
                 .1
         }
@@ -232,6 +235,65 @@ async fn pair_and_wait_netmaps(
             other => panic!("expected netmap on machine, got {other:?}"),
         }
     }
+}
+
+/// A node that changed its endpoints as often as it may does not get around
+/// that by connecting again: its peers keep the last ones until its turn.
+#[tokio::test]
+async fn a_hello_is_held_to_the_endpoint_limit_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = relay_at(dir.path(), &Clock::default());
+    let (base, _stop, _task) = serve_relay(&relay).await;
+    let (machine, client) = (SecretKey::generate(), SecretKey::generate());
+    let disco = SecretKey::generate();
+    let headers = [
+        ("authorization", "Bearer reg-token"),
+        (proto::MACHINE_ID_HEADER, MESH_ID),
+    ];
+    let mut m_ws = connect_raw_node(&base, NodeKind::Machine, &machine, &disco, &headers).await;
+    let other = SecretKey::generate();
+    let mut c_ws = connect_raw_node(&base, NodeKind::Client, &client, &other, &[]).await;
+    let (m, c) = (machine.public(), client.public());
+    pair_and_wait_netmaps(&mut m_ws, m, &mut c_ws, c, MESH_ID).await;
+    let at = |port: u16| SocketAddr::from(([203, 0, 113, 10], port));
+
+    // The endpoints the client has of the machine, each time it is told.
+    let mut told = async |wait: Duration, until: Option<SocketAddr>| {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut all = Vec::new();
+        while let Ok(Some(Ok(m))) = tokio::time::timeout_at(deadline, c_ws.next()).await {
+            let WsMessage::Text(t) = m else { continue };
+            if let ServerMsg::Netmap { peers } = serde_json::from_str(&t).unwrap() {
+                all.extend(peers.into_iter().flat_map(|p| p.endpoints));
+            }
+            if until.is_some_and(|last| all.last() == Some(&last)) {
+                break;
+            }
+        }
+        all
+    };
+    for port in 1..=20 {
+        let endpoints = vec![at(port)];
+        let change = serde_json::to_string(&ClientMsg::Endpoints { endpoints }).unwrap();
+        m_ws.send(WsMessage::Text(change)).await.unwrap();
+    }
+    assert_eq!(told(WAIT, Some(at(20))).await.last(), Some(&at(20)));
+
+    let pin = "0".repeat(64);
+    let again = [at(1000)];
+    let (_m_ws, answer) = say_hello(
+        &base,
+        NodeKind::Machine,
+        &machine,
+        &disco,
+        &headers,
+        &pin,
+        &again,
+    )
+    .await;
+    assert!(matches!(answer, ServerMsg::Welcome { .. }), "{answer:?}");
+    let after = told(Duration::from_secs(3), None).await;
+    assert!(!after.contains(&at(1000)), "{after:?}");
 }
 
 /// The next relayed packet, or the notice that there will be none.
@@ -685,6 +747,7 @@ mod binary {
             &[devices, (CAP_VAR, "1000000000"), (FILE_VAR, "bad.json")],
         )
         .await;
+        std::fs::create_dir(dir.path().join("counts")).unwrap();
         // Nothing, a directory and one that does not exist yet are no file to
         // keep it in, with a cap or without one.
         for (cap, file) in [
@@ -693,6 +756,9 @@ mod binary {
             ("0", "."),
             ("1000000000", "new/"),
             ("0", "new/"),
+            ("1000000000", "new/."),
+            ("0", "new/."),
+            ("0", "counts"),
         ] {
             refuses_to_start(dir.path(), &[devices, (CAP_VAR, cap), (FILE_VAR, file)]).await;
         }

@@ -12,12 +12,14 @@
 //! only move the traffic to the others.
 //!
 //! - **What counts.** Each forwarded chunk plus an estimate of its framing
-//!   ([`wire_bytes`]), per UTC calendar month. STUN answers, the relay's own
-//!   API answers and its control messages are not forwarded traffic and do
-//!   not count.
-//! - **Discovery.** The last 1% of the cap is kept for path discovery
-//!   ([`Class::Discovery`]), so peers still find direct paths once relaying
-//!   stopped. Discovery counts too: the total never passes the cap.
+//!   ([`wire_bytes`]), per UTC calendar month, and the network maps the mesh
+//!   coordinator sends ([`crate::fair`]): each names every peer of a node, so
+//!   they add up. STUN answers, the relay's own API answers and its other
+//!   control messages are small, and do not count.
+//! - **The reserve.** The last 1% of the cap is kept for what direct paths
+//!   need once relaying stopped: path discovery, network maps, and maps that
+//!   take access away ([`Class`]). They count too: the total never passes the
+//!   cap.
 //! - **Saved before it is spent.** With a cap, the file always names an
 //!   amount at or above what was forwarded: the budget claims a block on
 //!   disk first and forwards only within it. A crash can therefore lose part
@@ -29,6 +31,7 @@
 //! - **Per instance.** The count is this process's own. Several relays
 //!   spend a budget each.
 
+use std::collections::BTreeMap;
 use std::future::Future as _;
 use std::path::{is_separator, Path, PathBuf};
 use std::pin::Pin;
@@ -61,8 +64,8 @@ pub fn wire_bytes(payload: usize) -> u64 {
     n.saturating_add(n.div_ceil(PACKET_PAYLOAD).saturating_mul(PACKET_OVERHEAD))
 }
 
-/// The share of the cap kept for discovery: one part in this many.
-const DISCOVERY_SHARE: u64 = 100;
+/// The reserve: one part of the cap in this many.
+const RESERVE_SHARE: u64 = 100;
 
 /// Bounds of the block claimed on disk ahead of use (1% of the cap within
 /// them).
@@ -88,13 +91,21 @@ pub const LIMIT_REACHED: &str = "relay_monthly_limit_reached";
 /// The refusal code while usage cannot be saved.
 pub const USAGE_UNSAVED: &str = "relay_usage_unsaved";
 
-/// What a reservation is for.
+/// What a reservation is for. Each class may go further into the reserve than
+/// the one before it, so the less needed one stops first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// Relayed traffic.
+    /// Relayed traffic: none of the reserve.
     Data,
-    /// A path discovery packet the caller validated and rate-limited.
+    /// A network map with new peers: the first 40% of the reserve. Peers that
+    /// know each other do without.
+    Map,
+    /// A path discovery packet the caller validated and rate-limited: the
+    /// first 90%.
     Discovery,
+    /// A network map that takes access away, or the first one of a
+    /// connection, which may: all of it.
+    Revocation,
 }
 
 /// The bits of a [`Tally`] that hold the amount (64 PiB a month); the ones
@@ -250,6 +261,39 @@ struct Claim {
     upto: u64,
 }
 
+/// A reservation of more than half a block, which waits for its own claim.
+/// Smaller ones always fit in a claim once it is written, whatever others took
+/// meanwhile; a large one would find it used up, and claim again and again.
+/// So it gets its bytes when the claim is written, before anyone else may use
+/// it.
+struct Large {
+    bytes: u64,
+    taken: Option<Reservation>,
+}
+
+/// A [`Large`] reservation's place in the line; gives back what it got if the
+/// waiter leaves.
+struct InLine<'a> {
+    budget: &'a Budget,
+    id: u64,
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        let mut s = self.budget.state.lock().expect("budget");
+        let left = s.large.remove(&self.id);
+        let others = !s.large.is_empty();
+        drop(s);
+        if let Some(unused) = left.and_then(|l| l.taken) {
+            self.budget.settle(unused, 0);
+        }
+        if others {
+            // It may have been in their way.
+            self.budget.waiters.wake_all();
+        }
+    }
+}
+
 /// What changes now and then. The count itself is [`Budget::used`].
 struct State {
     period: u32,
@@ -259,6 +303,9 @@ struct State {
     claim_after: Option<Instant>,
     /// The last claim that ended could not be written.
     claim_failed: bool,
+    /// Large reservations waiting for a claim, oldest first.
+    large: BTreeMap<u64, Large>,
+    last_large: u64,
     /// Without a cap: what the last write said, and when it was queued.
     saved: u64,
     saved_at: Instant,
@@ -266,6 +313,9 @@ struct State {
     limit_logged: bool,
     unsaved_logged: bool,
 }
+
+#[cfg(test)]
+type OnLook = Box<dyn FnMut(&Budget) + Send>;
 
 /// This relay's monthly traffic budget. See the module docs.
 pub struct Budget {
@@ -284,6 +334,9 @@ pub struct Budget {
     /// Unix seconds at which the month ends; written under the lock.
     resets_at: AtomicU64,
     state: Mutex<State>,
+    /// Tests: runs at every look at the count, as another thread might.
+    #[cfg(test)]
+    on_look: Mutex<Option<OnLook>>,
 }
 
 impl std::fmt::Debug for Budget {
@@ -310,12 +363,19 @@ pub fn preflight(path: Option<&Path>, cap: u64) -> std::io::Result<()> {
     // Also without a cap, which still writes the count. An empty path reads
     // like a file that does not exist yet.
     if let Some(path) = path {
-        let bytes = path.as_os_str().as_encoded_bytes();
-        if path.file_name().is_none() || bytes.last().is_some_and(|b| is_separator(*b as char)) {
+        // As written: `Path::file_name` of `new/` and `new/.` is `new`.
+        let name = path
+            .as_os_str()
+            .as_encoded_bytes()
+            .rsplit(|b| is_separator(*b as char))
+            .next()
+            .unwrap_or_default();
+        let other = std::fs::metadata(path).is_ok_and(|m| !m.is_file());
+        if matches!(name, b"" | b"." | b"..") || path.file_name().is_none() || other {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "the monthly relay usage file {path:?} is not a file name: \
+                    "the monthly relay usage file {path:?} is not a file: \
                      check CUA_RELAY_EGRESS_FILE and CUA_RELAY_STATE_FILE"
                 ),
             ));
@@ -408,6 +468,8 @@ impl Budget {
             claim: None,
             claim_after: None,
             claim_failed: false,
+            large: BTreeMap::new(),
+            last_large: 0,
             saved: used,
             saved_at,
             limit_logged: false,
@@ -428,6 +490,8 @@ impl Budget {
             open_to: AtomicU64::new(0),
             resets_at: AtomicU64::new(next_period_start(period)),
             state: Mutex::new(state),
+            #[cfg(test)]
+            on_look: Mutex::new(None),
         };
         budget.open_up(&budget.state.lock().expect("budget"));
         Ok(budget)
@@ -441,14 +505,20 @@ impl Budget {
     /// Takes the budget for forwarding `payload` bytes, before they are
     /// forwarded: concurrent callers can never pass the cap together.
     pub fn reserve(&self, class: Class, payload: usize) -> Result<Reservation, Refusal> {
-        if let Some(taken) = self.take_open(payload) {
-            return Ok(taken);
-        }
-        let taken = self.take(&mut self.current(), class, payload);
+        let taken = self.try_reserve(class, payload);
         if taken.is_err() {
             self.refused.fetch_add(1, Ordering::Relaxed);
         }
         taken
+    }
+
+    /// [`Budget::reserve`] for a caller that has another class to try: a
+    /// refusal is not counted.
+    pub(crate) fn try_reserve(&self, class: Class, payload: usize) -> Result<Reservation, Refusal> {
+        if let Some(taken) = self.take_open(payload) {
+            return Ok(taken);
+        }
+        self.take(&mut self.current(), class, payload)
     }
 
     /// [`Budget::reserve`] for relayed traffic that can wait: pending while
@@ -461,9 +531,18 @@ impl Budget {
         if let Some(taken) = self.take_open(payload) {
             return Poll::Ready(Ok(taken));
         }
+        self.poll_taken(cx, |s| self.take(s, Class::Data, payload))
+    }
+
+    /// What `take` says, once it no longer waits for a claim.
+    fn poll_taken(
+        &self,
+        cx: &mut Context<'_>,
+        mut take: impl FnMut(&mut State) -> Result<Reservation, Refusal>,
+    ) -> Poll<Result<Reservation, Refusal>> {
         let mut s = self.current();
         loop {
-            let taken = self.take(&mut s, Class::Data, payload);
+            let taken = take(&mut s);
             let (Err(Refusal::Claiming), Some(claim)) = (&taken, &mut s.claim) else {
                 if taken.is_err() {
                     self.refused.fetch_add(1, Ordering::Relaxed);
@@ -480,9 +559,62 @@ impl Budget {
         }
     }
 
-    /// [`Budget::poll_reserve`], awaited.
+    /// [`Budget::poll_reserve`], awaited, for any size: a large one waits for
+    /// one claim made for it, or for two if one was under way.
     pub async fn reserve_when_claimed(&self, payload: usize) -> Result<Reservation, Refusal> {
-        std::future::poll_fn(|cx| self.poll_reserve(cx, payload)).await
+        let bytes = wire_bytes(payload);
+        if self.cap == 0 || bytes <= self.block / 2 {
+            return std::future::poll_fn(|cx| self.poll_reserve(cx, payload)).await;
+        }
+        if let Some(taken) = self.take_open(payload) {
+            return Ok(taken);
+        }
+        let place = {
+            let mut s = self.current();
+            s.last_large += 1;
+            let id = s.last_large;
+            s.large.insert(id, Large { bytes, taken: None });
+            InLine { budget: self, id }
+        };
+        std::future::poll_fn(|cx| self.poll_taken(cx, |s| self.take_large(s, place.id))).await
+    }
+
+    /// What the [`Large`] reservation `id` got, if its turn came.
+    fn take_large(&self, s: &mut State, id: u64) -> Result<Reservation, Refusal> {
+        self.note_claim(s);
+        self.serve_large(s);
+        let used = self.look();
+        let Some(large) = s.large.get_mut(&id) else {
+            return Err(Refusal::Unsaved);
+        };
+        // A new month took the count, and with it what it had got.
+        match large.taken.take() {
+            Some(taken) if taken.generation == used.generation => return Ok(taken),
+            _ => {}
+        }
+        let bytes = large.bytes;
+        self.within_limit(s, Class::Data, used, bytes)?;
+        // Others may use all that is claimed now before this is written.
+        let waiting = s.large.values().filter(|l| l.taken.is_none());
+        let waiting = waiting.fold(0u64, |sum, l| sum.saturating_add(l.bytes));
+        let after = used.amount.max(s.claimed).saturating_add(waiting);
+        if s.claim.is_none() && self.claim_is_due(s) {
+            self.claim(s, after);
+        }
+        Err(self.awaiting_claim(s))
+    }
+
+    /// Gives the [`Large`] reservations what is claimed, in order.
+    fn serve_large(&self, s: &mut State) {
+        let claimed = s.claimed;
+        let limit = self.limit(Class::Data);
+        for large in s.large.values_mut().filter(|l| l.taken.is_none()) {
+            let up_to = Tally::load(&self.used).with(claimed.min(limit));
+            match self.take_within(up_to, large.bytes) {
+                Some(taken) => large.taken = Some(taken),
+                None => return,
+            }
+        }
     }
 
     /// Takes the budget without the lock, while the month goes on and there
@@ -514,20 +646,13 @@ impl Budget {
     fn take(&self, s: &mut State, class: Class, payload: usize) -> Result<Reservation, Refusal> {
         let bytes = wire_bytes(payload);
         loop {
-            let used = Tally::load(&self.used);
+            // Everything below is decided on this one look: the count moves on
+            // meanwhile, and then the exchange fails and it is decided again.
+            let used = self.look();
             let after = used.amount.saturating_add(bytes);
             if self.cap > 0 {
-                let limit = match class {
-                    Class::Data => self.data_limit(),
-                    Class::Discovery => self.cap,
-                };
-                if (class == Class::Data && self.exhausted(used.amount)) || after > limit {
-                    return Err(self.limit_reached(s));
-                }
-                self.claimed_for(s, bytes)?;
-                if after > s.claimed {
-                    continue;
-                }
+                self.within_limit(s, class, used, bytes)?;
+                self.claimed_for(s, after)?;
             }
             // Others add to the count without the lock.
             if self
@@ -548,18 +673,39 @@ impl Budget {
         }
     }
 
-    /// Whether `bytes` more are claimed on disk, claiming ahead as needed.
-    fn claimed_for(&self, s: &mut State, bytes: u64) -> Result<(), Refusal> {
-        self.top_up(s, bytes);
-        if self.used().saturating_add(bytes) <= s.claimed {
+    /// Whether `class` may take `bytes` more on top of `used`.
+    fn within_limit(
+        &self,
+        s: &mut State,
+        class: Class,
+        used: Tally,
+        bytes: u64,
+    ) -> Result<(), Refusal> {
+        let over = used.amount.saturating_add(bytes) > self.limit(class);
+        if over || (class == Class::Data && self.exhausted(used.amount)) {
+            return Err(self.limit_reached(s));
+        }
+        Ok(())
+    }
+
+    /// Whether the count may go up to `after`, as far as the disk knows,
+    /// claiming ahead as needed.
+    fn claimed_for(&self, s: &mut State, after: u64) -> Result<(), Refusal> {
+        self.top_up(s, after);
+        if after <= s.claimed {
             return Ok(());
         }
+        Err(self.awaiting_claim(s))
+    }
+
+    /// What someone hears who needs more than is claimed.
+    fn awaiting_claim(&self, s: &mut State) -> Refusal {
         let now = self.clock.now();
         if s.claim
             .as_ref()
             .is_some_and(|c| now.saturating_duration_since(c.since) < CLAIM_LATE)
         {
-            return Err(Refusal::Claiming);
+            return Refusal::Claiming;
         }
         if !std::mem::replace(&mut s.unsaved_logged, true) {
             tracing::error!(
@@ -567,7 +713,7 @@ impl Budget {
                 "relay usage cannot be saved; relaying stops until it can"
             );
         }
-        Err(Refusal::Unsaved)
+        Refusal::Unsaved
     }
 
     /// Gives back what `reservation` took beyond the `payload` bytes that
@@ -607,10 +753,11 @@ impl Budget {
             return Ok(());
         }
         let mut s = self.current();
-        let refusal = if self.used().saturating_add(bytes) > self.data_limit() {
+        let after = self.look().amount.saturating_add(bytes);
+        let refusal = if after > self.limit(Class::Data) {
             self.limit_reached(&mut s)
         } else {
-            match self.claimed_for(&mut s, bytes) {
+            match self.claimed_for(&mut s, after) {
                 Ok(()) => return Ok(()),
                 Err(Refusal::Claiming) if !s.claim_failed => return Ok(()),
                 Err(Refusal::Claiming) => Refusal::Unsaved,
@@ -656,7 +803,8 @@ impl Budget {
             // Traffic claims what it needs; an idle relay only settles or
             // retries what is under way.
             if s.claim.is_some() || s.claim_after.is_some() {
-                self.top_up(&mut s, 0);
+                let used = self.used();
+                self.top_up(&mut s, used);
             }
             // Streams that wait for a claim that is late now hear it.
             drop(s);
@@ -683,6 +831,12 @@ impl Budget {
         });
     }
 
+    /// Holds every save until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn stall(&self) -> crate::persist::StallGuard<'_> {
+        self.file.stall()
+    }
+
     /// Prometheus text for `/metrics`.
     pub(crate) fn metrics(&self) -> String {
         let s = self.snapshot();
@@ -706,19 +860,45 @@ impl Budget {
         )
     }
 
-    fn data_limit(&self) -> u64 {
-        self.cap - self.cap / DISCOVERY_SHARE
+    /// How far `class` may take the count.
+    fn limit(&self, class: Class) -> u64 {
+        let reserve = self.reserve_bytes();
+        match class {
+            Class::Data => self.cap - reserve,
+            Class::Map => self.cap - reserve / 10 * 6,
+            Class::Discovery => self.cap - reserve / 10,
+            Class::Revocation => self.cap,
+        }
+    }
+
+    /// What is kept for direct paths once relayed traffic stopped.
+    pub(crate) fn reserve_bytes(&self) -> u64 {
+        self.cap / RESERVE_SHARE
+    }
+
+    /// The count, to decide on.
+    fn look(&self) -> Tally {
+        #[cfg(test)]
+        {
+            // Out of its place while it runs: it may look itself.
+            let hook = self.on_look.lock().expect("hook").take();
+            if let Some(mut hook) = hook {
+                hook(self);
+                *self.on_look.lock().expect("hook") = Some(hook);
+            }
+        }
+        Tally::load(&self.used)
     }
 
     /// Too little is left for a full-size chunk. Deciding it on that, and not
     /// on the chunk at hand, means small ones do not keep passing after a
     /// large one was refused.
     fn exhausted(&self, used: u64) -> bool {
-        self.cap > 0 && self.data_limit().saturating_sub(used) < wire_bytes(MAX_CHUNK)
+        self.cap > 0 && self.limit(Class::Data).saturating_sub(used) < wire_bytes(MAX_CHUNK)
     }
 
     fn used(&self) -> u64 {
-        Tally::load(&self.used).amount
+        self.look().amount
     }
 
     /// Starts a new generation of the count, under the lock, at what `amount`
@@ -751,7 +931,10 @@ impl Budget {
             } else {
                 s.claimed.saturating_sub(self.block / 2)
             };
-            claim_due.min(self.data_limit().saturating_sub(wire_bytes(MAX_CHUNK)))
+            let last = self
+                .limit(Class::Data)
+                .saturating_sub(wire_bytes(MAX_CHUNK));
+            claim_due.min(last)
         };
         let open_to = Tally::load(&self.used).with(amount);
         self.open_to.store(open_to.word(), Ordering::Release);
@@ -806,28 +989,28 @@ impl Budget {
         s
     }
 
-    /// What has to be claimed for `bytes` more to leave half a block.
-    fn needed(&self, bytes: u64) -> u64 {
-        self.used()
-            .saturating_add(bytes)
-            .saturating_add(self.block / 2)
-            .min(self.cap)
-    }
-
     /// Notes a finished claim, and queues the next once less than half a
-    /// block is left after `bytes` more.
-    fn top_up(&self, s: &mut State, bytes: u64) {
-        let need = self.needed(bytes);
+    /// block is left past `after`.
+    fn top_up(&self, s: &mut State, after: u64) {
+        let need = after.saturating_add(self.block / 2).min(self.cap);
         if s.claimed >= need {
             return;
         }
+        self.note_claim(s);
+        if s.claim.is_none() && self.claim_is_due(s) && s.claimed < need {
+            self.claim(s, after);
+        }
+    }
+
+    fn note_claim(&self, s: &mut State) {
         if let Some(result) = s.claim.as_mut().and_then(|c| c.durable.try_result()) {
             self.claim_done(s, result.is_ok());
         }
-        let due = s.claim_after.is_none_or(|at| self.clock.now() >= at);
-        if s.claim.is_none() && due && s.claimed < need {
-            self.claim(s, bytes);
-        }
+    }
+
+    /// Not right after one failed.
+    fn claim_is_due(&self, s: &State) -> bool {
+        s.claim_after.is_none_or(|at| self.clock.now() >= at)
     }
 
     fn claim_done(&self, s: &mut State, written: bool) {
@@ -838,15 +1021,18 @@ impl Budget {
         } else if claim.period == s.period {
             s.claimed = s.claimed.max(claim.upto);
             s.unsaved_logged = false;
+            // Before anyone else may use it.
+            self.serve_large(s);
             self.open_up(s);
         }
     }
 
-    /// Claims a block, or more when the `bytes` waiting for it are more: with
-    /// less they would wait for one claim after another and never fit.
-    fn claim(&self, s: &mut State, bytes: u64) {
-        let block = self.used().saturating_add(self.block).min(self.cap);
-        let upto = block.max(self.needed(bytes));
+    /// Claims a block, or up to half a block past `after` when that is more.
+    fn claim(&self, s: &mut State, after: u64) {
+        let block = self.used().saturating_add(self.block);
+        let upto = block
+            .max(after.saturating_add(self.block / 2))
+            .min(self.cap);
         s.claim_after = None;
         s.claim = Some(Claim {
             durable: self.queue(s.period, upto),
@@ -893,6 +1079,13 @@ impl<B> Prepaid<B> {
             reserved: Some(reserved),
             budget,
         }
+    }
+}
+
+impl Prepaid<()> {
+    /// What was kept for a body that is known only now.
+    pub(crate) fn into_reserved(mut self) -> Option<Reservation> {
+        self.reserved.take()
     }
 }
 
@@ -1039,8 +1232,8 @@ mod tests {
         let s = b.snapshot();
         assert_eq!(s.used_bytes, taken.into_inner());
         assert!(s.exhausted);
-        assert!(s.used_bytes <= CAP - CAP / DISCOVERY_SHARE);
-        assert!(s.used_bytes + wire_bytes(MAX_CHUNK) > CAP - CAP / DISCOVERY_SHARE);
+        assert!(s.used_bytes <= CAP - CAP / RESERVE_SHARE);
+        assert!(s.used_bytes + wire_bytes(MAX_CHUNK) > CAP - CAP / RESERVE_SHARE);
         // Small chunks are refused like large ones.
         assert!(b.reserve(Class::Data, 1).is_err());
     }
@@ -1295,11 +1488,147 @@ mod tests {
         flush(&b);
         assert!(b.reserve(Class::Data, LARGE).is_ok());
         // More than the month has left is refused, with room for less.
-        let left = (b.data_limit() - b.used()) as usize;
+        let left = (b.limit(Class::Data) - b.used()) as usize;
         for refused in [b.check_for(left), b.reserve(Class::Data, left).map(drop)] {
             assert_eq!(refused.unwrap_err().code(), LIMIT_REACHED);
         }
         assert!(b.check().is_ok());
+    }
+
+    fn large(b: &Budget, payload: usize) -> Reservation {
+        loop {
+            match b.reserve(Class::Data, payload) {
+                Ok(taken) => return taken,
+                Err(Refusal::Claiming) => flush(b),
+                Err(refusal) => panic!("{refusal:?}"),
+            }
+        }
+    }
+
+    /// Others give back what they did not send and take it again without the
+    /// lock, between any two looks at the count: whoever then needs more than is
+    /// claimed waits for a claim, and does not hear that the disk fails.
+    #[test]
+    fn a_healthy_disk_is_not_called_broken_whenever_others_spend() {
+        const LARGE: usize = 12 * MIB as usize;
+        type Ask = fn(&Budget) -> Result<(), Refusal>;
+        let asks: [Ask; 2] = [
+            |b| {
+                let taken = b.reserve(Class::Data, LARGE)?;
+                assert_eq!(taken.bytes, wire_bytes(LARGE));
+                Ok(())
+            },
+            |b| b.check_for(LARGE),
+        ];
+        let moments = (0..5).flat_map(|back| (back + 1..6).map(move |again| (back, again)));
+        for (back, again) in moments {
+            for ask in asks {
+                let f = Fixture::new();
+                let b = f.open(1024 * MIB).unwrap();
+                // Enough is claimed for it, but for what others hold.
+                let unsent = large(&b, 2 * LARGE);
+                b.settle(unsent, 0);
+                let take_all = |b: &Budget| -> Vec<_> {
+                    std::iter::from_fn(|| b.take_open(MAX_CHUNK)).collect()
+                };
+                let mut held = take_all(&b);
+                let mut looks = 0;
+                *b.on_look.lock().unwrap() = Some(Box::new(move |b: &Budget| {
+                    if looks == back {
+                        for unsent in held.drain(..) {
+                            b.settle(unsent, 0);
+                        }
+                    } else if looks == again {
+                        held = take_all(b);
+                    }
+                    looks += 1;
+                }));
+                let heard = ask(&b);
+                assert_ne!(heard, Err(Refusal::Unsaved), "{back} {again}");
+                *b.on_look.lock().unwrap() = None;
+                assert_eq!(large(&b, LARGE).bytes, wire_bytes(LARGE));
+            }
+        }
+    }
+
+    /// Others take every byte they can, before and after each claim is
+    /// written: the large one still gets what was claimed for it.
+    #[test]
+    fn a_large_reservation_waits_for_its_own_claim_only() {
+        const LARGE: usize = 40 * MIB as usize;
+        let f = Fixture::new();
+        let b = f.open(1024 * MIB).unwrap();
+        let spend = || while b.reserve(Class::Data, MAX_CHUNK).is_ok() {};
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut waiting = std::pin::pin!(b.reserve_when_claimed(LARGE));
+        let mut stall = b.file.stall();
+        let mut claims = 0;
+        let taken = loop {
+            if let Poll::Ready(taken) = waiting.as_mut().poll(&mut cx) {
+                break taken.unwrap();
+            }
+            claims += 1;
+            assert!(claims <= 2, "claims again and again");
+            spend();
+            drop(stall);
+            flush(&b);
+            stall = b.file.stall();
+            spend();
+        };
+        assert_eq!(taken.bytes, wire_bytes(LARGE));
+        assert!(b.used() <= f.saved().relayed_bytes);
+        assert!(f.saved().relayed_bytes <= wire_bytes(LARGE) + 3 * b.block);
+        drop(stall);
+    }
+
+    /// Its sender left while it waited: nothing stays taken, and the next in
+    /// line gets its turn.
+    #[test]
+    fn a_large_reservation_that_is_given_up_takes_nothing() {
+        const LARGE: usize = 40 * MIB as usize;
+        let f = Fixture::new();
+        let b = f.open(1024 * MIB).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(b.reserve_when_claimed(LARGE));
+        let mut second = Box::pin(b.reserve_when_claimed(LARGE));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        flush(&b);
+        b.reserve(Class::Data, MAX_CHUNK).map(drop).unwrap();
+        drop(first);
+        let taken = loop {
+            match second.as_mut().poll(&mut cx) {
+                Poll::Ready(taken) => break taken.unwrap(),
+                Poll::Pending => flush(&b),
+            }
+        };
+        drop(second);
+        b.settle(taken, 0);
+        assert_eq!(b.used(), wire_bytes(MAX_CHUNK));
+        assert!(b.state.lock().unwrap().large.is_empty());
+    }
+
+    /// What peers need least stops first, and revocations never before the cap.
+    #[test]
+    fn the_reserve_keeps_room_for_what_matters_more() {
+        let f = Fixture::new();
+        let b = f.open(1024 * MIB).unwrap();
+        let mut spent = Vec::new();
+        for class in [Class::Data, Class::Map, Class::Discovery, Class::Revocation] {
+            loop {
+                match b.reserve(class, 1000) {
+                    Ok(_) => {}
+                    Err(Refusal::Claiming) => flush(&b),
+                    Err(refusal) => {
+                        assert_eq!(refusal.code(), LIMIT_REACHED);
+                        break;
+                    }
+                }
+            }
+            spent.push(b.used());
+        }
+        assert!(spent.windows(2).all(|s| s[0] < s[1]), "{spent:?}");
+        assert!(spent[3] <= b.cap && spent[3] + wire_bytes(1000) > b.cap);
     }
 
     #[test]
@@ -1333,11 +1662,18 @@ mod tests {
     /// None of these is a count that does not exist yet.
     #[test]
     fn a_path_that_names_no_file_is_refused_before_anything_is_locked() {
+        let f = Fixture::new();
+        let directory = f._dir.path().to_str().unwrap();
         for cap in [0, CAP] {
-            for bad in ["", "/", ".", "..", "state/"] {
-                let e = preflight(Some(Path::new(bad)), cap).unwrap_err();
+            for bad in [
+                "", "/", ".", "..", "state/", "state/.", "state//.", "state/./", "state/..",
+                directory,
+            ] {
+                let e = preflight(Some(Path::new(bad)), cap).expect_err(bad);
                 assert!(e.to_string().contains("CUA_RELAY_EGRESS_FILE"), "{e}");
             }
+            assert!(preflight(Some(&f.path), cap).is_ok());
+            assert!(preflight(Some(Path::new("./.count")), cap).is_ok());
             for good in ["no-such-count.json", "no-such-dir/count.json"] {
                 assert!(preflight(Some(Path::new(good)), cap).is_ok(), "{good}");
             }

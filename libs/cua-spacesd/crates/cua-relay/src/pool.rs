@@ -465,7 +465,7 @@ impl Mailbox {
         pay: impl FnOnce(usize) -> Result<P, E>,
     ) -> Result<Option<(JsonParts, P)>, E> {
         let mut out = JsonParts::default();
-        out.push(Bytes::from_static(b"{\"requests\":["));
+        out.push(Bytes::from_static(JSON_START));
         let mut ids = Vec::new();
         let mut q = self.queue();
         q.waiting.retain(|_, w| !w.reply.is_closed());
@@ -564,7 +564,15 @@ impl Drop for Ticket {
     }
 }
 
+const JSON_START: &[u8] = b"{\"requests\":[";
 const JSON_END: &[u8] = b"]}";
+
+/// The most the holder's answer takes that hands it a request of `len` bytes
+/// alone: [`Mailbox::take`] puts the request's id in it, and it in a list.
+fn taken_alone(len: usize) -> usize {
+    const LONGEST_ID: usize = "{\"id\":18446744073709551615,".len();
+    JSON_START.len() + LONGEST_ID + len.saturating_sub(1) + JSON_END.len()
+}
 
 /// A JSON response body in parts, each freed (and its charge with it) once
 /// it is handed to the connection.
@@ -2067,7 +2075,7 @@ async fn rpc(
     });
     drop(params);
     // One the holder could not be given would only wait for its time-out.
-    let size = request.as_ref().map_or(0, Bytes::len);
+    let size = request.as_ref().map_or(0, |r| taken_alone(r.len()));
     if let Err(r) = admit(&relay, size) {
         return r;
     }
@@ -2136,6 +2144,9 @@ async fn take(
     };
     let notify = relay.pool.notifier(&who.account);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(body.wait_ms.min(25_000));
+    let none = || Json(json!({"requests": []})).into_response();
+    // Budget that was waited for, and how many bytes it is for.
+    let mut held: Option<(usize, Prepaid<()>)> = None;
     loop {
         let notified = notify.notified();
         let mut size = 0;
@@ -2149,11 +2160,17 @@ async fn take(
                 )
                     .into_response();
             }
+            let most = held.as_ref().map_or(TAKE_MAX_BYTES, |(bytes, _)| *bytes);
             let mut pay = |bytes| {
                 size = bytes;
-                relay.budget.reserve(egress::Class::Data, bytes)
+                // Other requests may wait by now than it was for.
+                let kept = held.take().filter(|(enough, _)| bytes <= *enough);
+                match kept.and_then(|(_, room)| room.into_reserved()) {
+                    Some(room) => Ok(room),
+                    None => relay.budget.reserve(egress::Class::Data, bytes),
+                }
             };
-            match a.mailbox.take(TAKE_MAX_BYTES, &mut pay) {
+            match a.mailbox.take(most, &mut pay) {
                 // What is left may still do for the first one alone.
                 Err(egress::Refusal::LimitReached { .. }) => a.mailbox.take(0, &mut pay),
                 taken => taken,
@@ -2161,19 +2178,23 @@ async fn take(
         };
         match taken {
             Ok(Some((requests, paid))) => return requests.response(&relay, StatusCode::OK, paid),
-            Ok(None) => {}
+            Ok(None) => held = None,
             // Waits for the disk without the account's lock, then looks again.
             Err(egress::Refusal::Claiming) => {
-                match relay.budget.reserve_when_claimed(size).await {
-                    Ok(room) => relay.budget.settle(room, 0),
-                    Err(refusal) => return over_budget(&relay, &refusal),
+                let room = relay.budget.reserve_when_claimed(size);
+                match tokio::time::timeout_at(deadline, room).await {
+                    Ok(Ok(room)) => {
+                        held = Some((size, Prepaid::new((), room, relay.budget.clone())));
+                    }
+                    Ok(Err(refusal)) => return over_budget(&relay, &refusal),
+                    Err(_) => return none(),
                 }
                 continue;
             }
             Err(refusal) => return over_budget(&relay, &refusal),
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            return Json(json!({"requests": []})).into_response();
+            return none();
         }
     }
 }
@@ -2856,5 +2877,76 @@ mod mailbox_tests {
             assert_eq!(used(&m.answers.relay), 0);
         }
         assert_eq!(used(&relay), 0);
+    }
+
+    /// A request is let in by what the holder's answer takes, not by its own
+    /// size: else one could wait for an answer that never fits.
+    #[test]
+    fn a_request_is_admitted_for_all_that_taking_it_sends() {
+        let relay = Budget::new(1_000_000);
+        let m = mailbox(1_000_000, &relay);
+        for last_id in [0, 9, 12_345, u64::MAX - 1] {
+            m.queue().last_id = last_id;
+            let _ticket = send(&m, 5000).unwrap();
+            let sent = take(&m, 0).unwrap().left;
+            let admitted = taken_alone(5000);
+            assert!(
+                sent <= admitted && admitted < sent + 20,
+                "{sent} {admitted}"
+            );
+        }
+    }
+
+    /// A holder asks for at most `wait_ms`, also while the relay's disk is
+    /// slow; the request is there when it asks again.
+    #[tokio::test]
+    async fn a_take_ends_in_time_while_the_budget_is_being_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Relay::new(crate::server::RelayConfig {
+            monthly_cap_bytes: 1 << 30,
+            egress_file: Some(dir.path().join("egress.json")),
+            ..crate::server::RelayConfig::default()
+        });
+        let who = Identity {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        let pool = pool_of(&relay, &who).await.ok().unwrap();
+        let mailbox = {
+            let mut a = pool.lock().await;
+            a.lease.holder = Some(Holder {
+                device: "d".into(),
+                name: String::new(),
+                machine: String::new(),
+                priority: 0,
+            });
+            a.mailbox.clone()
+        };
+        let epoch = pool.lock().await.lease.epoch;
+        let ask = |wait_ms| {
+            let (relay, who) = (relay.clone(), who.clone());
+            async move {
+                let body = Json(TakeBody { epoch, wait_ms });
+                let asked = super::take(State(relay), PoolCaller(who, "d".into()), body);
+                let r = tokio::time::timeout(Duration::from_secs(10), asked).await;
+                read(r.expect("waits past wait_ms").into_body()).await
+            }
+        };
+        let stall = relay.budget.stall();
+        for size in [egress::MAX_CHUNK, 1000] {
+            while relay.budget.reserve(egress::Class::Data, size).is_ok() {}
+        }
+        let ticket = send(&mailbox, 5000).unwrap();
+        assert_eq!(ids(&ask(100).await), Vec::<u64>::new());
+        assert_eq!(mailbox.len(), 1);
+        drop(stall);
+        assert_eq!(ids(&ask(5000).await), [ticket.id]);
     }
 }

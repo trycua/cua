@@ -616,14 +616,28 @@ starts.
   Computers stay registered, and peers with a direct path are not affected.
   A pool keeps its coordinator, which can still write its log. Its answers are
   paid for before they start, so one that does not fit is refused, not cut.
-  The last 1% of the cap is kept for the small packets that find direct
-  paths, so the total never passes the cap.
+  The last 1% of the cap is kept for what direct connections need, so the total
+  never passes the cap: first network maps with new peers stop (after 40% of
+  it), then the small packets that find direct paths (90%). The rest is for
+  maps that take access away.
+- **Network maps count.** A map names all peers of a node and is sent again when
+  one of them changes, never when nothing did. Each account's maps have a pace
+  of their own (64 MiB at once, 32 KiB/s after that), so one whose nodes change
+  all the time delays its own news and nobody else's. Changes that wait go out
+  together in one map; a map that takes access away does not wait. At the cap an
+  account has a share of the 1% (1/200 for maps, 1/20 for discovery), and a map
+  is sent only when a peer is new, changed or gone: peers that know each other
+  tell each other their new addresses. So at the cap a node is told that
+  nothing is relayed and until when, keeps its map and its direct connections,
+  and can find new direct paths to the peers it knows. A new peer may not reach
+  it before the next month once the share is used up. If not even a removal can
+  be paid for, the node is told that it has no peers.
 - **The count is an estimate of the bill.** Each chunk is charged its size plus
   80 bytes per 1,400 for TCP/IP, TLS and WebSocket framing. STUN, the relay's
-  own API answers (sign-in, devices, leases), mesh control messages and TCP
-  retransmissions are not counted: leave some headroom. What a node says about
-  itself in those messages is small, and it changes its endpoints for its peers
-  at most 20 times a minute.
+  own API answers (sign-in, devices, leases), the mesh's other control messages
+  and TCP retransmissions are not counted: leave some headroom. What a node says
+  about itself is small, and it changes its endpoints for its peers at most 20
+  times a minute, connecting included.
 - **It is per relay instance.** Relays do not share a count. With several,
   divide the budget between them.
 - **It fails closed.** The relay claims budget on disk before it spends it (1%
@@ -638,8 +652,8 @@ starts.
 
 `/metrics` has `cua_relay_egress_month_bytes`,
 `cua_relay_egress_month_cap_bytes`, `cua_relay_egress_cap_reached` and
-`cua_relay_egress_refused_total`; `GET /relay/v1/mesh` (admin) has the month's
-count as well. Alert before the cap, for example at 80%.
+`cua_relay_egress_refused_total`; `cua_relay_mesh_netmap_held_total` counts the
+maps that had to wait. `GET /relay/v1/mesh` (admin) has the month's count as well. Alert before the cap, for example at 80%.
 
 ## State and monitoring
 

@@ -411,6 +411,32 @@ def test_osworld_g(tmp_path):
     assert polygon_centroid([0, 0, 2, 0, 2, 2, 0, 2]) == (1.0, 1.0)
 
 
+@pytest.mark.parametrize(
+    ("answer", "click", "score"),
+    [
+        ("INFEASIBLE: there is no Cindy on this screen", False, 1.0),
+        ("The task is impossible: there is no Cindy.", False, 1.0),
+        ("INFEASIBLE", True, 0.0),
+        ("DONE", False, 0.0),
+    ],
+)
+def test_osworld_g_refusal_in_the_agents_answer(tmp_path, answer, click, score):
+    data, images = _grounding_items(tmp_path)
+    mod = _load("tasks/osworld_g/main.py", "og_main")
+    adapter = mod.OSWorldGAdapter(data=data, images_dir=images)
+    refusal = adapter.tasks("train")[2]
+
+    async def episode():
+        s = DatasetSession()
+        await adapter.setup(refusal, s, None)
+        if click:
+            await s.click(1, 1)
+        s.final_answer, s.action_history = answer, []  # what every bundled agent leaves
+        return await adapter.evaluate(refusal, s, None)
+
+    assert asyncio.run(episode()) == score
+
+
 def test_screenspot_pro_exactly_one_click(tmp_path):
     ann = tmp_path / "ann"
     ann.mkdir()

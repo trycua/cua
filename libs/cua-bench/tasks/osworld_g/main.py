@@ -5,8 +5,8 @@ xlang-ai/OSWorld-G (Apache-2.0) at a pinned commit: ``benchmark/OSWorld-G.json``
 declare ``provider: "dataset"``: ``cb run`` starts no sandbox, the agent sees
 the screenshot and clicks; the first click must land in the target box
 (``bbox`` x, y, w, h) or polygon. Refusal items (54) score only when the
-agent reports the task infeasible (``session.report_infeasible()``) without
-clicking.
+agent reports the task infeasible (``session.report_infeasible()``, or an answer
+that :mod:`cua_bench.adapters.infeasible` reads as such) without clicking.
 
 ::
 
@@ -22,6 +22,7 @@ from typing import Any, Optional
 import cua_bench as cb
 from cua_bench.adapters.datasets import cache_dir, fetch_url
 from cua_bench.adapters.grounding import GroundingAdapter, clicks, in_polygon, in_xyxy, polygon_centroid
+from cua_bench.adapters.infeasible import reported_infeasible
 
 COMMIT = "daa6bd8e0e629f0917ad2984df930bf0bd967540"
 RAW = f"https://raw.githubusercontent.com/xlang-ai/OSWorld-G/{COMMIT}/benchmark"
@@ -77,7 +78,7 @@ class OSWorldGAdapter(GroundingAdapter):
     async def evaluate(self, task: cb.Task, session: Any, ep: Any) -> float:
         points = clicks(session)
         if task.metadata["box_type"] == "refusal":
-            return 1.0 if session.infeasible and not points else 0.0
+            return 1.0 if reported_infeasible(session) and not points else 0.0
         return 1.0 if points and self.point_ok(task, points[0]) else 0.0
 
 

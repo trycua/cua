@@ -281,6 +281,33 @@ def test_infeasible_and_no_oracle(fixture_root, guest):
         asyncio.run(adapter.oracle(chrome, session, ep))
 
 
+@pytest.mark.parametrize(
+    ("answer", "infeasible_score", "feasible_score"),
+    [
+        ({"final_answer": "INFEASIBLE: this machine has no Bluetooth"}, 1.0, 0.0),
+        ({"final_answer": "I looked everywhere.\nFAIL"}, 1.0, 0.0),
+        ({"action_history": ["click(1, 2)", "FAIL"]}, 1.0, 0.0),
+        ({"final_answer": "It is not infeasible after all: done."}, 0.0, 1.0),
+        ({"final_answer": "", "action_history": ["FAIL", "click(1, 2)"]}, 0.0, 1.0),
+    ],
+)
+def test_an_agents_answer_ends_the_task_as_upstream_does(
+    fixture_root, guest, answer, infeasible_score, feasible_score
+):
+    """Agents leave ``final_answer`` and ``action_history``; none sets ``session.infeasible``."""
+    adapter = _load_main().ADAPTER
+    tasks = {t.metadata["osworld_id"]: t for t in adapter.tasks("train")}
+    session = _session(guest)
+    vars(session).update(answer)
+    ep = Endpoints(session, adapter.server)
+
+    async def run():
+        await adapter.oracle(tasks[PARITY_ID], session, ep)  # the feasible task is solved
+        return [await adapter.evaluate(tasks[i], session, ep) for i in ("inf-1", PARITY_ID)]
+
+    assert asyncio.run(run()) == [infeasible_score, feasible_score]
+
+
 REAL = os.environ.get("CUA_BENCH_OSWORLD_ROOT_REAL")
 
 

@@ -193,7 +193,7 @@ public actor ClipboardWatcher {
         resetFailureState()
     }
 
-    private func currentPollInterval() -> TimeInterval {
+    func currentPollInterval() -> TimeInterval {
         consecutiveFailures >= Self.errorLogThreshold
             ? Self.backoffInterval
             : Self.pollInterval
@@ -251,9 +251,13 @@ public actor ClipboardWatcher {
             guard !manualTransferRequested else { return }
             guard let previousChangeCount = lastVMChangeCount else {
                 lastVMChangeCount = currentChangeCount
+                resetFailureState()
                 return
             }
-            guard currentChangeCount != previousChangeCount else { return }
+            guard currentChangeCount != previousChangeCount else {
+                resetFailureState()
+                return
+            }
 
             let payload: ClipboardPayload
             do {
@@ -266,6 +270,7 @@ public actor ClipboardWatcher {
             }
             guard !manualTransferRequested else { return }
             lastVMChangeCount = currentChangeCount
+            resetFailureState()
             guard payload != lastVMPayload,
                   payload != lastHostPayload,
                   isValidSize(payload) else {
@@ -275,7 +280,6 @@ public actor ClipboardWatcher {
             lastVMPayload = payload
             lastHostChangeCount = await writeHostClipboard(payload)
             lastHostPayload = payload
-            resetFailureState()
             Logger.debug("Clipboard synced from VM", metadata: [
                 "vm": vmName,
                 "kind": payload.kind,
@@ -573,6 +577,8 @@ public actor ClipboardWatcher {
         }
     }
 
+    /// Call when a poll got its answers from the guest, also when there was
+    /// nothing to copy: the slower polling is only for a guest that fails.
     private func resetFailureState() {
         if consecutiveFailures >= Self.errorLogThreshold {
             Logger.debug("Clipboard sync recovered", metadata: ["vm": vmName])

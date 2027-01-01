@@ -127,3 +127,55 @@ func oversizedGuestReadIsNotRetried() async {
     for _ in 0..<4 { await watcher.syncBidirectional() }
     #expect(await guest.readCount == 1)
 }
+
+/// A guest that fails to answer while `isReachable` is false, as one does
+/// until it has booted, and whose clipboard never changes.
+private actor UnreliableGuest {
+    var isReachable = false
+
+    func setReachable(_ reachable: Bool) { isReachable = reachable }
+
+    func run() throws -> SSHResult {
+        guard isReachable else { throw SSHError.connectionFailed("refused") }
+        return SSHResult(exitCode: 0, output: "1")
+    }
+}
+
+@Test("Polling slows down while the guest fails, and speeds up once it answers")
+func pollingRecoversWithoutACopy() async {
+    let guest = UnreliableGuest()
+    let watcher = ClipboardWatcher(
+        vmName: "vm", storage: nil, macAddress: nil,
+        guestCommand: { _, _ in try await guest.run() })
+    await watcher.initializeState()
+    let normal = await watcher.currentPollInterval()
+
+    // Before the first answer (the guest boots), then after it (a reboot).
+    for _ in 0..<2 {
+        await guest.setReachable(false)
+        for _ in 0..<3 { await watcher.syncBidirectional() }
+        #expect(await watcher.currentPollInterval() > normal)
+
+        await guest.setReachable(true)
+        await watcher.syncBidirectional()
+        #expect(await watcher.currentPollInterval() == normal)
+    }
+}
+
+@Test("Failures with answers in between do not slow polling down")
+func isolatedFailuresDoNotAddUp() async {
+    let guest = UnreliableGuest()
+    let watcher = ClipboardWatcher(
+        vmName: "vm", storage: nil, macAddress: nil,
+        guestCommand: { _, _ in try await guest.run() })
+    await watcher.initializeState()
+    let normal = await watcher.currentPollInterval()
+
+    for _ in 0..<4 {
+        await guest.setReachable(false)
+        await watcher.syncBidirectional()
+        await guest.setReachable(true)
+        await watcher.syncBidirectional()
+    }
+    #expect(await watcher.currentPollInterval() == normal)
+}

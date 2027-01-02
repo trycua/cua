@@ -5,8 +5,9 @@ name: "Release gate: Cua Driver signatures"
 #
 #   macOS    every CuaDriver.app is Developer ID signed by the pinned team,
 #            accepted by Gatekeeper as "Notarized Developer ID", and stapled;
-#            bare Mach-O binaries, including the Node runtime addon, carry the
-#            same hardened-runtime signature.
+#            every Mach-O file outside the app, including the Node runtime
+#            addon, carries the same hardened-runtime signature and is
+#            notarized.
 #   Windows  every PE file in every zip has a valid, timestamped Authenticode
 #            signature from Cua AI, Inc.
 #
@@ -49,8 +50,8 @@ on:
         required: false
         default: pass
         type: string
-      legacy_unsigned_node_runtime:
-        description: "Skip cua_driver_node_runtime.node, which releases published before #4168 left unsigned"
+      legacy_bare_binaries:
+        description: "Check a release up to 0.92.0, whose bare macOS binaries were not notarized (and whose Node runtime was unsigned before #4168)"
         required: false
         default: false
         type: boolean
@@ -99,14 +100,14 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           EXPECT: ${{ inputs.expect_macos }}
-          LEGACY_UNSIGNED_NODE_RUNTIME: ${{ inputs.legacy_unsigned_node_runtime }}
+          LEGACY_BARE_BINARIES: ${{ inputs.legacy_bare_binaries }}
         run: |
           set -euo pipefail
           ls -l signature-artifacts
           OPTIONS=()
           if [[ "$EXPECT" == "fail" ]]; then OPTIONS+=(--no-annotations); fi
-          if [[ "$LEGACY_UNSIGNED_NODE_RUNTIME" == "true" ]]; then
-            OPTIONS+=(--legacy-unsigned-node-runtime)
+          if [[ "$LEGACY_BARE_BINARIES" == "true" ]]; then
+            OPTIONS+=(--legacy-bare-binaries)
           fi
           STATUS=0
           python3 .github/scripts/verify_cua_driver_release_signatures.py macos \

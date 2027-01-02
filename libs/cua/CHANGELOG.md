@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.37.0](https://github.com/trycua/cua/compare/cua-sdk-v0.36.39...cua-sdk-v0.37.0) (2027-01-02)
+
+
+### Features
+
+* **cua-relay:** cap all relayed traffic per month ([#11989](https://github.com/trycua/cua/issues/11989)) ([24fe780](https://github.com/trycua/cua/commit/24fe7809bad7f7a7e1d4556218803d79977852c2))
+* **cua-sdk:** download a byte range of a guest file ([#11986](https://github.com/trycua/cua/issues/11986)) ([b67177a](https://github.com/trycua/cua/commit/b67177ac5fab1aaf79f0919c40e2d5f4dafb4911))
+
+
+### Bug Fixes
+
+* **cua-sdk:** report agent links without their Markdown markers ([#11966](https://github.com/trycua/cua/issues/11966)) ([330b733](https://github.com/trycua/cua/commit/330b73328e7efa796cbc57f3e7a96fb65c966dde))
+
 ## [0.36.39](https://github.com/trycua/cua/compare/cua-sdk-v0.36.38...cua-sdk-v0.36.39) (2027-01-01)
 
 

@@ -184,10 +184,7 @@ fn parse_header_line(line: &[u8], limit: usize) -> Result<Option<HeaderLine>> {
 /// non-empty JSONL line at EOF without a trailing newline and reports lines
 /// that hit `limit` without a newline as [`Input::TooLong`] after discarding
 /// through the next newline.
-pub fn read_sync_input(
-    reader: &mut impl std::io::BufRead,
-    limit: usize,
-) -> Result<Option<Input>> {
+pub fn read_sync_input(reader: &mut impl std::io::BufRead, limit: usize) -> Result<Option<Input>> {
     use std::io::{BufRead as _, Read as _};
     let mut buf = Vec::new();
     loop {

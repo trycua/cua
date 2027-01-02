@@ -296,6 +296,23 @@ impl BrowserEngine {
         Some((window.pid.try_into().ok()?, window.window_id))
     }
 
+    /// True when the command targets a driver-launched isolated browser owned
+    /// by the same session. False for existing-profile browsers, cross-session
+    /// targets, and browser_prepare itself (which creates rather than targets).
+    pub(crate) fn is_driver_isolated(
+        &self,
+        BrowserCommand(caller, action): &BrowserCommand,
+    ) -> bool {
+        use super::session::EndpointAccessClass;
+        match action {
+            Action::Cdp { target, .. } => self
+                .window(&caller.session, target)
+                .is_ok_and(|w| w.access == EndpointAccessClass::DriverOwned),
+            Action::State(pid, ..) => self.pid_is_driver_isolated(&caller.session, *pid),
+            Action::Prepare(..) => false,
+        }
+    }
+
     pub(crate) async fn run(
         &self,
         BrowserCommand(caller, action): BrowserCommand,

@@ -318,6 +318,18 @@ impl BrowserEngine {
         connected.is_some_and(|(_, access)| access == EndpointAccessClass::DriverOwned)
     }
 
+    /// True when the session has a driver-launched isolated connection for pid.
+    /// Used by tools.rs to evaluate browser_view/get_browser_state commands.
+    pub(super) fn pid_is_driver_isolated(&self, session: &str, pid: i64) -> bool {
+        let caller = Caller {
+            session: session.to_owned(),
+            transport: None,
+            existing_profiles: false,
+        };
+        self.connected(&caller, pid)
+            .is_some_and(|(_, access)| access == EndpointAccessClass::DriverOwned)
+    }
+
     pub(super) fn window(&self, session: &str, id: &str) -> Refused<Arc<Window>> {
         let found = {
             let sessions = self.sessions.lock().unwrap();
@@ -1763,5 +1775,69 @@ mod tests {
                 "{var} must be removed so isolated Chromium does not inherit parent app_id"
             );
         }
+    }
+
+    /// isolated_browser is session-scoped: a different session targeting the
+    /// same pid must not inherit the first session's DriverOwned status.
+    #[tokio::test]
+    async fn isolated_browser_is_false_for_a_different_session() {
+        use crate::browser::mock_cdp::{MockCdpServer, MockReply};
+
+        struct NoPlatform;
+        #[async_trait::async_trait]
+        impl BrowserPlatform for NoPlatform {
+            fn executables(&self) -> Vec<std::path::PathBuf> {
+                vec![]
+            }
+            fn default_profile(&self, _: BrowserProduct) -> Option<std::path::PathBuf> {
+                None
+            }
+            async fn process(&self, _: i64) -> Option<BrowserProcess> {
+                None
+            }
+            async fn process_fingerprint(&self, _: i64) -> Option<ProcessFingerprint> {
+                None
+            }
+            async fn windows(&self, _: i64) -> Option<Vec<NativeWindow>> {
+                None
+            }
+            async fn listening_ports(&self, _: i64) -> Vec<u16> {
+                vec![]
+            }
+        }
+
+        let server = MockCdpServer::start(std::sync::Arc::new(|_| {
+            MockReply::ok(serde_json::json!({}))
+        }))
+        .await;
+        let cdp = std::sync::Arc::new(
+            CdpConnection::connect_within(&server.ws_url(), DIAL_TIMEOUT)
+                .await
+                .expect("connect to mock"),
+        );
+        let engine = BrowserEngine::new(std::sync::Arc::new(NoPlatform));
+        let caller_a = Caller {
+            session: "session-A".into(),
+            transport: None,
+            existing_profiles: false,
+        };
+        engine.add(
+            &caller_a,
+            1234,
+            EndpointAccessClass::DriverOwned,
+            server.ws_url(),
+            cdp,
+            None,
+        );
+        // The owning session sees it as driver-isolated.
+        assert!(
+            engine.pid_is_driver_isolated("session-A", 1234),
+            "session-A should see its own isolated browser"
+        );
+        // A different session does not.
+        assert!(
+            !engine.pid_is_driver_isolated("session-B", 1234),
+            "session-B must not inherit session-A's isolated browser status"
+        );
     }
 }

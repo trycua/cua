@@ -43,6 +43,7 @@ impl Exclusions {
         self: &Arc<Self>,
         os: &B,
         command: &Command<B>,
+        browser_pid: Option<u32>,
     ) -> Result<(), Refusal> {
         self.verify()?;
         let filter = &self.filter;
@@ -82,12 +83,12 @@ impl Exclusions {
         }
         // These paths can obtain arbitrary desktop pixels or operate on an
         // unauthenticated process. Do not let them bypass the filtered reader.
+        // browser_prepare in isolated mode (no pid yet) is safe: the engine
+        // will start the browser and app-name args were already checked above.
+        // browser_cdp is only safe when its bound browser session is known.
         if name == "start_recording"
             || args.get("debug_image_out").is_some()
-            || matches!(
-                name,
-                "browser_cdp" | "get_browser_state" | "browser_prepare"
-            ) && pid.is_none()
+            || name == "browser_cdp" && pid.is_none() && browser_pid.is_none()
             || matches!(command.body, Body::Host(..))
                 && matches!(
                     name,
@@ -105,6 +106,14 @@ impl Exclusions {
                 "This operation cannot guarantee application exclusion.",
             )
             .reason("exclusion_unavailable"));
+        }
+        // For browser_cdp with a known bound browser, verify the browser itself
+        // is not excluded. For isolated launches with a specific pid, the
+        // admit_recipient call above already covered it.
+        if name == "browser_cdp" {
+            if let Some(bound_pid) = browser_pid {
+                self.admit_recipient(os, Some(bound_pid), None)?;
+            }
         }
         Ok(())
     }
@@ -157,5 +166,122 @@ impl CaptureFilter {
             .pid
             .is_some_and(|pid| !self.excludes_target(os, pid.0, Some(window.id.0)))
             && !self.excludes_id(&window.app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        browser::BrowserCommand,
+        command::Target,
+        cursor_events::Activity,
+        driver::{Body, Command, Source},
+        os::RefusalCode,
+        policy::HostPolicy,
+    };
+    use serde_json::{json, Value};
+
+    type Fake = crate::engine::observe::window::tests::Fake<'l'>;
+
+    fn exclusions(yaml: &str) -> Arc<Exclusions> {
+        HostPolicy::parse(yaml).unwrap().exclusions().unwrap()
+    }
+
+    fn browser_cmd<O: Os>(name: &str, args: Value) -> Command<O> {
+        let cmd = BrowserCommand::decode(name, &args, "test-session", "owner", false)
+            .expect("BrowserCommand::decode failed");
+        let pid = args.get("pid").and_then(Value::as_i64);
+        Command {
+            name: name.into(),
+            body: Body::Browser(cmd),
+            cursor: Activity::ACTION,
+            source: Source::Wire(args),
+            target: Target {
+                pid,
+                ..Default::default()
+            },
+            prompts_os_permission: false,
+            expected_ui_tree_revision: None,
+            read_only: false,
+            internal_view: false,
+        }
+    }
+
+    /// Isolated browser launch is admitted when excluded_apps only targets
+    /// an unrelated app (e.g. a password manager at pid 9001). Cua Live always
+    /// has excluded_apps for apps like 1Password; agents must still be able to
+    /// start an isolated browser in that configuration.
+    #[tokio::test]
+    async fn isolated_browser_launch_admitted_when_unrelated_app_excluded() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> = browser_cmd(
+            "browser_prepare",
+            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
+        );
+        let result = policy.admit(&os, &cmd, None).await;
+        assert!(
+            result.is_ok(),
+            "isolated launch should be admitted: {result:?}"
+        );
+    }
+
+    /// browser_cdp targeting a browser not in excluded_apps is admitted when
+    /// the bound session pid is known and not excluded.
+    #[tokio::test]
+    async fn browser_cdp_admitted_when_bound_browser_not_excluded() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> = browser_cmd(
+            "browser_cdp",
+            json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
+                   "params": {"url": "about:blank"}}),
+        );
+        // browser_pid=8000 is not in excluded_apps (9001 is)
+        let result = policy.admit(&os, &cmd, Some(8000)).await;
+        assert!(
+            result.is_ok(),
+            "CDP to non-excluded browser should be admitted: {result:?}"
+        );
+    }
+
+    /// browser_cdp targeting an excluded browser is refused with app_excluded.
+    #[tokio::test]
+    async fn browser_cdp_refused_when_bound_browser_is_excluded() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [8000]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> = browser_cmd(
+            "browser_cdp",
+            json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
+                   "params": {"url": "about:blank"}}),
+        );
+        // browser_pid=8000 matches excluded_apps
+        let err = policy.admit(&os, &cmd, Some(8000)).await.unwrap_err();
+        assert!(err.is(RefusalCode::PermissionDenied), "wrong code: {err:?}");
+        assert_eq!(
+            err.fault().and_then(|f| f.reason),
+            Some("app_excluded"),
+            "wrong reason: {err:?}"
+        );
+    }
+
+    /// browser_cdp without a known bound session is fail-closed: exclusion_unavailable.
+    #[tokio::test]
+    async fn browser_cdp_without_bound_session_is_fail_closed() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> = browser_cmd(
+            "browser_cdp",
+            json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
+                   "params": {"url": "about:blank"}}),
+        );
+        // browser_pid=None means the session has not bound a browser yet
+        let err = policy.admit(&os, &cmd, None).await.unwrap_err();
+        assert_eq!(
+            err.fault().and_then(|f| f.reason),
+            Some("exclusion_unavailable"),
+            "wrong reason: {err:?}"
+        );
     }
 }

@@ -567,9 +567,11 @@ impl<O: Os> Session<O> {
     fn describe(&self, cmd: &Command<O>) -> HostAction {
         use NativeCommand as N;
         // A tab command names a bound target. Say whose window that is.
-        let bound = match (&cmd.body, &self.driver.services.browser) {
-            (Body::Browser(command), Some(engine)) => engine.bound_to(command),
-            _ => None,
+        let (bound, isolated_browser) = match (&cmd.body, &self.driver.services.browser) {
+            (Body::Browser(command), Some(engine)) => {
+                (engine.bound_to(command), engine.is_driver_isolated(command))
+            }
+            _ => (None, false),
         };
         let mut action = HostAction {
             verb: if cmd.page_view() {
@@ -586,6 +588,7 @@ impl<O: Os> Session<O> {
             foreground: cmd.foreground(),
             read_only: cmd.read_only || cmd.page_view(),
             arguments: cmd.arguments().into_owned(),
+            isolated_browser,
             ..Default::default()
         };
         if let Body::Native(N::Launch(_, Some(app))) = &cmd.body {
@@ -641,9 +644,15 @@ impl<O: Os> Session<O> {
             .exclusions
             .as_ref()
             .filter(|_| !matches!(command.name.as_str(), "stop_recording" | "screen_lock"));
+        // For browser_cdp, resolve the bound browser pid now so admission can
+        // check it against excluded_apps in both the pre- and post-auth gates.
+        let browser_bound_pid = match (&command.body, &self.driver.services.browser) {
+            (Body::Browser(cmd), Some(engine)) => engine.bound_to(cmd).map(|(pid, _)| pid),
+            _ => None,
+        };
         if let Some(policy) = policy {
             policy
-                .admit(&self.os, &command)
+                .admit(&self.os, &command, browser_bound_pid)
                 .await
                 .map_err(ToolResult::from)?;
             policy.bind(&mut command);
@@ -655,7 +664,7 @@ impl<O: Os> Session<O> {
         // a native window.
         if let Some(policy) = policy.filter(|_| physical || confirmed) {
             policy
-                .admit(&self.os, &command)
+                .admit(&self.os, &command, browser_bound_pid)
                 .await
                 .map_err(ToolResult::from)?;
         }

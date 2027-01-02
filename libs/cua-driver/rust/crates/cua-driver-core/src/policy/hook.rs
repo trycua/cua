@@ -36,6 +36,10 @@ pub struct HostAction {
     pub read_only: bool,
     /// The normalized arguments, for anything the fields above leave out.
     pub arguments: Value,
+    /// The target is a driver-launched isolated browser owned by this session.
+    /// False for existing-profile browsers, other sessions' browsers, and the
+    /// browser_prepare action itself (which launches rather than targets).
+    pub isolated_browser: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

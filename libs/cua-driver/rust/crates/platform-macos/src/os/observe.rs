@@ -450,10 +450,27 @@ mod tests {
 
     #[test]
     fn verify_uses_cached_preflight_without_windowserver_ipc() {
-        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::windows::invalidate_window_description_cache();
+        // Observer installation and even refused clicks invalidate the process-wide
+        // cache. Run this check with its own cache, keeping the real verify path.
+        const CHILD: &str = "CUA_TEST_CACHED_PREFLIGHT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("cached preflight verified"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         // Layer-8 modal panel requires no Space query for cached preflight.
         let wid = 0x7FFF_0455;
         let desc = crate::windows::fixture(wid, 4242, 8, [10.0, 20.0, 320.0, 200.0]);
@@ -466,5 +483,6 @@ mod tests {
         assert_eq!(verified.seen, desc);
         assert!(verified.seen_at >= before && verified.seen_at <= after);
         assert_eq!(verified.on_current_space, None);
+        println!("cached preflight verified");
     }
 }

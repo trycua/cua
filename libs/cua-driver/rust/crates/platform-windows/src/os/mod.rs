@@ -121,7 +121,11 @@ impl Os for Native {
         }
     }
     const TARGETS: Option<TargetResolver> = Some(TargetResolver {
-        window_owner: Some(crate::win32::window_owner_pid),
+        window_owner: Some(|hwnd| {
+            cua_driver_core::window_target::WindowOwnerLookup::from_option(
+                crate::win32::window_owner_pid(hwnd),
+            )
+        }),
         token_owner: true,
         front_app: Some(windows::front_app),
         ..TargetResolver::new(crate::registry::native::pid_window_target_candidates)

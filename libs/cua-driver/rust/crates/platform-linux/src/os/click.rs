@@ -11,8 +11,8 @@ use super::{
     budget::foreground_budget,
     cursor,
     element::{
-        checked_local_center, desktop_input_space, element_local_center, local_point,
-        parse_mouse_button, prove_token_element, refuse_if_disabled, rounded, screen_point,
+        checked_local_center, checked_x11_screen_point, desktop_input_space, element_local_center,
+        local_point, parse_mouse_button, prove_token_element, refuse_if_disabled, rounded,
         screenshot_scale, window_local_to_screen,
     },
     reach,
@@ -317,11 +317,15 @@ impl Native {
         };
         let (screen, output) = if is_wayland() {
             let (x, y) = rounded(local);
-            let output = window_local_to_output(xid, x, y).map_err(input_refusal)?;
-            let screen = (f64::from(output.point.0), f64::from(output.point.1));
-            (Some(screen), Some(output))
+            if is_inject_mode() {
+                (None, None)
+            } else {
+                let output = window_local_to_output(xid, x, y).map_err(input_refusal)?;
+                let screen = (f64::from(output.point.0), f64::from(output.point.1));
+                (Some(screen), Some(output))
+            }
         } else {
-            (screen_point(xid, local).await, None)
+            (Some(checked_x11_screen_point(xid, local).await?), None)
         };
         Ok(Aim {
             xid,

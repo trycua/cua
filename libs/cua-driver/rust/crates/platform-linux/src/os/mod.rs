@@ -83,6 +83,7 @@ impl Os for Native {
     const TARGETS: Option<TargetResolver> = Some(TargetResolver {
         point: Some(crate::window_target::at_point),
         fallback: Some(crate::window_target::fallback),
+        window_owner: Some(crate::window_target::window_owner_lookup),
         not_found_note: Some(|pid| crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)),
         token_owner: true,
         snapshot_window: true,

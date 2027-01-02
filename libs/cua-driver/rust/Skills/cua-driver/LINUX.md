@@ -379,6 +379,18 @@ Enter such text with `set_value`, or `clipboard_write` and then `press_key({key:
 - A long text waits as long as it keeps moving. Text with line breaks that needs
   `ei_text` takes about 100 ms per line. If EIS stops acknowledging for 5 s, the
   error says how far the text got, so read the field before retrying.
+- **Pure-Wayland CJK and non-keymap Unicode input (platform boundary).** On pure
+  Wayland compositors without `ei_text` (such as GNOME Shell / Mutter, where the
+  Remote Desktop EIS portal exposes hardware keycode `ei_keyboard` devices rather
+  than an input-method commit channel) and without an active compositor IME
+  (`zwp_text_input_v3` / IBus / Fcitx5), `type_text` cannot synthesize arbitrary
+  CJK or non-keymap Unicode code points directly through kernel/Mutter keycodes.
+  Instead of relying on direct `type_text` for CJK or emoji on pure Wayland:
+  1. Write the UTF-8 payload with `clipboard_write` and paste via `press_key`
+     (`{"key": "v", "modifiers": ["ctrl"]}` in standard GUI apps, or
+     `{"key": "v", "modifiers": ["ctrl", "shift"]}` in terminals such as Ptyxis
+     and GNOME Terminal); or
+  2. Use `set_value` when targeting a native AT-SPI editable text control.
 
 Sway recording works through the wlroots recorder path and is exercised by the
 canonical harness runner. Compositors that expose no wlr-screencopy protocol,

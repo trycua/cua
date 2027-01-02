@@ -27,8 +27,15 @@ pub(super) async fn place(
     token: TokenElement,
     delivery: DeliveryMode,
 ) -> Result<((f64, f64), Option<AimedPoint>), Refusal> {
+    let index = token.index;
     let placed = spawn_blocking(move || find(pid, xid, &token)).await;
     placed.map_err(Refusal::task)?.map_err(|error| {
+        if error.is::<Refusal>() {
+            return error.into();
+        }
+        if let Some(stale) = crate::os::refuse::stale_element(index, &error) {
+            return stale.target(pid, Some(xid));
+        }
         if !delivery.is_foreground() {
             return BackgroundUnavailable::FocusedInputOnly.refusal();
         }

@@ -17,7 +17,8 @@ pub mod state;
 pub mod tools;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 pub use host::{
@@ -97,10 +98,31 @@ pub struct CursorRecord {
     pub position: Option<(f64, f64)>,
 }
 
+// Looking up a session can drop its last owner and run cursor cleanup. Do
+// that outside the lock and retry if a removal raced the lookup. Writers
+// advance the counter under the same lock, even for a cursor not yet drawn.
+fn lock_for_update<'a, T>(
+    id: &str,
+    removals: &AtomicU64,
+    lock: impl Fn() -> MutexGuard<'a, T>,
+) -> Option<MutexGuard<'a, T>> {
+    loop {
+        let before = removals.load(Ordering::Acquire);
+        if cua_driver_core::session::is_session_ending(id) {
+            return None;
+        }
+        let guard = lock();
+        if removals.load(Ordering::Relaxed) == before {
+            return Some(guard);
+        }
+    }
+}
+
 /// Every session's [`CursorRecord`].
 #[derive(Default)]
 pub struct CursorRegistry {
     records: Mutex<HashMap<SessionKey, CursorRecord>>,
+    removals: AtomicU64,
 }
 
 impl CursorRegistry {
@@ -108,14 +130,13 @@ impl CursorRegistry {
         Self::default()
     }
 
-    // Check the tombstone under the lock. Input still in flight when a session
-    // ends cannot bring its cursor back after cleanup removed it.
     fn update(&self, id: &str, change: impl FnOnce(&mut CursorRecord)) {
         if id.is_empty() || !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
             return;
         }
-        let mut records = self.records.lock().unwrap();
-        if !cua_driver_core::session::is_session_ended(id) {
+        if let Some(mut records) =
+            lock_for_update(id, &self.removals, || self.records.lock().unwrap())
+        {
             change(records.entry(id.to_owned()).or_insert(CursorRecord {
                 enabled: true,
                 position: None,
@@ -153,7 +174,7 @@ impl CursorRegistry {
         };
         if cursor_hook_enabled()
             && !id.is_empty()
-            && !cua_driver_core::session::is_session_ended(id)
+            && !cua_driver_core::session::is_session_ending(id)
         {
             push_cursor_event(CursorHookEvent {
                 cursor_id: id.to_owned(),
@@ -243,7 +264,9 @@ impl CursorRegistry {
     /// Forget an ended session. The anonymous cursor stays.
     pub fn remove(&self, id: &str) {
         if id != DEFAULT_CURSOR_KEY {
-            self.records.lock().unwrap().remove(id);
+            let mut records = self.records.lock().unwrap();
+            self.removals.fetch_add(1, Ordering::Release);
+            records.remove(id);
         }
     }
 }

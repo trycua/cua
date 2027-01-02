@@ -23,7 +23,6 @@ use cua_driver_core::agent_cursor::{
     DEFAULT_OVERLAY_STARTUP_TIMEOUT,
 };
 use cua_driver_core::cursor_events::{install_cursor_event_sink, CursorEvent};
-use cua_driver_core::session;
 
 use crate::raster::{rasterize, sane_scale, session_fill, Look, Pose, Raster, Tile};
 use crate::settings::{self, BadgeMode};
@@ -158,6 +157,7 @@ impl Model {
 /// The overlay of this process. Tools use it from any thread.
 pub struct OverlayHost {
     model: Mutex<Option<Model>>,
+    removals: AtomicU64,
     control: OnceLock<Sender<Control>>,
     /// A tool asked for the surface, maybe before there was a thread to ask.
     open_requested: AtomicBool,
@@ -200,6 +200,7 @@ impl OverlayHost {
     pub const fn new() -> Self {
         Self {
             model: Mutex::new(None),
+            removals: AtomicU64::new(0),
             control: OnceLock::new(),
             open_requested: AtomicBool::new(false),
             waking: AtomicBool::new(false),
@@ -291,12 +292,14 @@ impl OverlayHost {
     /// Change `key`'s cursor. Returns whether an overlay took the command.
     pub fn send(&self, key: &str, command: OverlayCommand) -> bool {
         let stopped = matches!(self.state.state(), OverlayHostState::Unavailable(_));
-        // Input queued before its session ended must not bring the cursor back.
-        if stopped || !draws_cursor(key) || session::is_session_ended(key) {
+        if stopped || !draws_cursor(key) {
             return false;
         }
         {
-            let mut model = lock(&self.model);
+            let Some(mut model) = crate::lock_for_update(key, &self.removals, || lock(&self.model))
+            else {
+                return false;
+            };
             let Some(model) = model.as_mut().filter(|model| model.config.enabled) else {
                 return false;
             };
@@ -323,9 +326,13 @@ impl OverlayHost {
 
     /// Drop an ended session's cursor, and nobody else's.
     pub fn remove(&self, key: &str) {
-        let removed = lock(&self.model)
-            .as_mut()
-            .is_some_and(|model| model.cursors.remove(key));
+        let removed = {
+            let mut model = lock(&self.model);
+            self.removals.fetch_add(1, Ordering::Release);
+            model
+                .as_mut()
+                .is_some_and(|model| model.cursors.remove(key))
+        };
         if removed {
             self.wake();
         }
@@ -1023,13 +1030,42 @@ mod tests {
         assert_eq!(host.position("multi-a"), Some((10.0, 50.0)));
     }
 
+    #[tokio::test]
+    async fn a_late_move_cannot_restore_a_cursor_during_session_cleanup() {
+        let (host, screen) = running(CursorConfig::default());
+        let mut wire = cua_driver_core::wire::Wire::new();
+        wire.register_session_tools();
+        let records = Arc::new(crate::CursorRegistry::new());
+        crate::tools::bind_sessions(&mut wire, records.clone());
+        wire.on_session_end(move |id| host.remove(id));
+        let late = records.clone();
+        wire.on_session_end(move |id| {
+            late.update_position(id, 2.0, 2.0);
+            host.send(id, SnapTo { x: 2.0, y: 2.0 });
+        });
+        let started = wire
+            .invoke("start_session", serde_json::json!({"session":"work"}))
+            .await;
+        assert_ne!(started.is_error, Some(true));
+        let id = wire.runtime_session_key("work");
+        records.update_position(&id, 1.0, 1.0);
+        assert_eq!(records.position(&id), Some((1.0, 1.0)));
+        assert!(host.send(&id, SnapTo { x: 1.0, y: 1.0 }));
+        assert_eq!(sessions(&screen.settled()), [id.as_str()]);
+
+        assert_eq!(wire.revoke_session("work").unwrap(), 1);
+        assert_eq!(records.position(&id), None);
+        assert_eq!(host.position(&id), None);
+        assert!(screen.settled().is_empty());
+    }
+
     #[test]
     fn an_ended_or_human_session_draws_nothing() {
         use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
         let (host, screen) = running(CursorConfig::default());
         host.send("late-ended", SnapTo { x: 1.0, y: 1.0 });
         screen.settled();
-        session::fire_session_end("late-ended");
+        cua_driver_core::session::fire_session_end("late-ended");
         host.remove("late-ended");
         assert!(!host.send("late-ended", SnapTo { x: 2.0, y: 2.0 }));
         assert!(screen.settled().is_empty());

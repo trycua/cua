@@ -350,6 +350,58 @@ impl BrowserProduct {
     }
 }
 
+/// Resolve a browser identity directly from an executable path without going
+/// through the lossy `BrowserProduct` enum. Returns `None` for unrecognized
+/// executables (Electron shells, unknown programs). Callers that need
+/// fail-closed semantics must treat `None` as excluded.
+///
+/// Canonicalizes symlinks when the path exists on disk.
+pub(crate) fn from_executable(path: &std::path::Path) -> Option<BrowserIdentity> {
+    use std::path::Component;
+    // Resolve symlinks so /usr/bin/google-chrome -> real path
+    let canonical;
+    let resolved = if path.exists() {
+        match std::fs::canonicalize(path) {
+            Ok(c) => {
+                canonical = c;
+                &canonical as &std::path::Path
+            }
+            Err(_) => path,
+        }
+    } else {
+        path
+    };
+    let path_str = resolved.to_string_lossy();
+    let path_lower = path_str.to_ascii_lowercase();
+    let file_lower = path_lower.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = file_lower.strip_suffix(".exe").unwrap_or(file_lower);
+    // For chrome/chrome.exe files, check the three nearest parent directories
+    // only — using the full path causes false positives from ancestor dir names
+    // (e.g. ~/arc/google/chrome would wrongly match Arc).
+    if stem == "chrome" {
+        return BrowserProduct::chrome_distribution(&path_lower);
+    }
+    // Try the file stem directly (handles most executables: brave, msedge, ...)
+    let by_stem = BrowserProduct::identify(stem);
+    if by_stem.is_some() {
+        return by_stem;
+    }
+    // On macOS and paths inside .app bundles, check the bundle name.
+    // E.g. /Applications/Dia.app/Contents/MacOS/Dia -> bundle stem "Dia" -> Dia browser.
+    for component in resolved.components() {
+        if let Component::Normal(name) = component {
+            if let Some(name_str) = name.to_str() {
+                if let Some(bundle_stem) = name_str.strip_suffix(".app") {
+                    if let Some(id) = BrowserProduct::identify(bundle_stem) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Some derivatives install a generic chrome binary. Prefer a specific
 /// package or app identity. Do not inspect the title or browser command line.
 pub(super) fn native(names: &[String], executable: Option<&str>) -> Option<BrowserIdentity> {

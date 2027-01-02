@@ -7,7 +7,7 @@
 pub mod cdp;
 mod observe;
 pub mod platform;
-mod products;
+pub(crate) mod products;
 pub use products::BrowserIdentity;
 mod session;
 pub mod tabs;

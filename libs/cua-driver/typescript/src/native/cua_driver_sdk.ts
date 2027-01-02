@@ -707,6 +707,10 @@ export type DriverPolicyAction = {
     foreground: boolean,
     readOnly: boolean,
     /**
+     * The target is a driver-launched isolated browser owned by this session.
+     */
+    isolatedBrowser: boolean,
+    /**
      * The normalized arguments as JSON.
      */
     argumentsJson: string
@@ -746,6 +750,7 @@ const FfiConverterTypeDriverPolicyAction = (() => {
                 desktop: FfiConverterBool.read(from),
                 foreground: FfiConverterBool.read(from),
                 readOnly: FfiConverterBool.read(from),
+                isolatedBrowser: FfiConverterBool.read(from),
                 argumentsJson: FfiConverterString.read(from)
             };
         }
@@ -763,6 +768,7 @@ const FfiConverterTypeDriverPolicyAction = (() => {
             FfiConverterBool.write(value.desktop, into);
             FfiConverterBool.write(value.foreground, into);
             FfiConverterBool.write(value.readOnly, into);
+            FfiConverterBool.write(value.isolatedBrowser, into);
             FfiConverterString.write(value.argumentsJson, into);
         }
         allocationSize(value: TypeName): number {
@@ -779,6 +785,7 @@ const FfiConverterTypeDriverPolicyAction = (() => {
              FfiConverterBool.allocationSize(value.desktop) +
              FfiConverterBool.allocationSize(value.foreground) +
              FfiConverterBool.allocationSize(value.readOnly) +
+             FfiConverterBool.allocationSize(value.isolatedBrowser) +
              FfiConverterString.allocationSize(value.argumentsJson);
 
         }

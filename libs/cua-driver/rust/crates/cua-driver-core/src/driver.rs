@@ -660,15 +660,15 @@ impl<O: Os> Session<O> {
         let Authorized { process, confirmed } = self.authorize(&mut command).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
-        // Re-resolve the browser target after confirmation: the bound
-        // window may have changed during up to 120 s of confirmation wait.
-        let browser_bound_target = match (&command.body, &self.driver.services.browser) {
-            (Body::Browser(cmd), Some(engine)) => engine.bound_to(cmd),
-            _ => None,
-        };
         // A queued or held action can outlive the policy file, its process or
         // a native window.
         if let Some(policy) = policy.filter(|_| physical || confirmed) {
+            // Re-resolve the browser target after confirmation: the bound
+            // window may have changed during up to 120 s of confirmation wait.
+            let browser_bound_target = match (&command.body, &self.driver.services.browser) {
+                (Body::Browser(cmd), Some(engine)) => engine.bound_to(cmd),
+                _ => None,
+            };
             policy
                 .admit(&self.os, &command, browser_bound_target)
                 .await

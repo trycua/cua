@@ -307,9 +307,47 @@ impl BrowserEngine {
         });
     }
 
-    /// True when `session` is the launching session of a DriverOwned browser
-    /// at `pid`. Checks ONLY `owners[0]` (the launching session), never the
-    /// transport, so a same-transport session B cannot claim session A's browser.
+    /// Single-lock isolation check for `get_browser_state` (`Action::State`).
+    ///
+    /// Verifies on the **same** `BrowserSession` entry that the session owns
+    /// the DriverOwned browser at `pid` **and** that `window_id` is bound to
+    /// it — preventing a TOCTOU gap between two separate lock acquisitions.
+    pub(super) fn is_isolated_state(&self, session: &str, pid: i64, window_id: u64) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.iter().any(|s| {
+            s.owners.first().map(String::as_str) == Some(session)
+                && s.pid == pid
+                && s.access == EndpointAccessClass::DriverOwned
+                && !s.cdp.is_closed()
+                && s.windows
+                    .iter()
+                    .any(|w| w.window_id == window_id && w.session == session && !w.cdp.is_closed())
+        })
+    }
+
+    /// Single-lock isolation check for `browser_cdp` (`Action::Cdp`).
+    ///
+    /// Verifies on the **same** `BrowserSession` entry that the session owns
+    /// the DriverOwned browser and that the window identified by `target` is
+    /// bound to it — preventing a TOCTOU gap.
+    pub(super) fn is_isolated_cdp(&self, session: &str, target: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.iter().any(|s| {
+            s.owners.first().map(String::as_str) == Some(session)
+                && s.access == EndpointAccessClass::DriverOwned
+                && !s.cdp.is_closed()
+                && s.windows.iter().any(|w| {
+                    w.id == target
+                        && w.session == session
+                        && w.access == EndpointAccessClass::DriverOwned
+                        && !w.cdp.is_closed()
+                })
+        })
+    }
+
+    /// Pid-only isolation check used by tests.  Production code uses
+    /// `is_isolated_state` / `is_isolated_cdp` (single-lock, window-verified).
+    #[cfg(test)]
     pub(super) fn pid_is_driver_isolated(&self, session: &str, pid: i64) -> bool {
         let sessions = self.sessions.lock().unwrap();
         sessions.iter().any(|s| {
@@ -317,17 +355,6 @@ impl BrowserEngine {
                 && s.pid == pid
                 && s.access == EndpointAccessClass::DriverOwned
                 && !s.cdp.is_closed()
-        })
-    }
-
-    /// True when `window_id` is bound to `session` for the browser at `pid`.
-    pub(super) fn window_bound_to_session(&self, session: &str, pid: i64, window_id: u64) -> bool {
-        let sessions = self.sessions.lock().unwrap();
-        sessions.iter().any(|s| {
-            s.pid == pid
-                && s.windows
-                    .iter()
-                    .any(|w| w.window_id == window_id && w.session == session)
         })
     }
 
@@ -409,15 +436,20 @@ impl BrowserEngine {
             )
             .with_detail(json!({"reason":"app_excluded"})));
         }
-        let installed = || {
-            self.platform
-                .executables()
-                .into_iter()
-                .find(|p| p.is_file() && !excluded(p))
-        };
-        let executable = executable.map(PathBuf::from).or_else(installed);
+        // Track whether at least one browser is installed on disk so that a
+        // zero-browsers-installed situation is not misreported as "excluded".
+        let mut found_any_installed = false;
+        let found_executable = self.platform.executables().into_iter().find(|p| {
+            if p.is_file() {
+                found_any_installed = true;
+                !excluded(p)
+            } else {
+                false
+            }
+        });
+        let executable = executable.map(PathBuf::from).or(found_executable);
         let executable = executable.ok_or_else(|| {
-            if exclusions.is_some() {
+            if exclusions.is_some() && found_any_installed {
                 refuse(
                     Code::BrowserWrongTargetRefused,
                     "every installed browser is excluded by the host policy",
@@ -1802,8 +1834,8 @@ mod tests {
         }
     }
 
-    /// isolated_browser is session-scoped: a different session targeting the
-    /// same pid must not inherit the first session's DriverOwned status.
+    /// isolated_browser is session-scoped: a different session on the same
+    /// transport must not inherit the first session's DriverOwned status.
     #[tokio::test]
     async fn isolated_browser_is_false_for_a_different_session() {
         use crate::browser::mock_cdp::{MockCdpServer, MockReply};
@@ -1841,9 +1873,11 @@ mod tests {
                 .expect("connect to mock"),
         );
         let engine = BrowserEngine::new(std::sync::Arc::new(NoPlatform));
+
+        // Use a real transport ("t1") shared between session-A and session-B.
         let caller_a = Caller {
             session: "session-A".into(),
-            transport: None,
+            transport: Some("t1".into()),
             existing_profiles: false,
         };
         engine.add(
@@ -1859,19 +1893,15 @@ mod tests {
             engine.pid_is_driver_isolated("session-A", 1234),
             "session-A should see its own isolated browser"
         );
-        // A different session does not.
+        // A different session on the same transport does not.
         assert!(
             !engine.pid_is_driver_isolated("session-B", 1234),
-            "session-B must not inherit session-A's isolated browser status"
+            "session-B must not inherit session-A's isolated browser status even on transport t1"
         );
-        // A session whose id matches the transport of session-A must not
-        // inherit the isolated browser status either.
-        let transport = caller_a.transport.clone().unwrap_or_default();
-        if !transport.is_empty() {
-            assert!(
-                !engine.pid_is_driver_isolated(&transport, 1234),
-                "transport id must not grant isolated browser ownership"
-            );
-        }
+        // The transport id itself must not grant isolated browser ownership.
+        assert!(
+            !engine.pid_is_driver_isolated("t1", 1234),
+            "transport id must not grant isolated browser ownership"
+        );
     }
 }

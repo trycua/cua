@@ -209,13 +209,28 @@ impl BrowserClassification {
     }
 
     /// Classify an executable on Linux or Windows by its file name. Several
-    /// products call theirs `chrome`, so then the whole path decides.
+    /// products call theirs `chrome`, so then the nearby directory components decide.
     pub fn of_executable(executable: &Path, args: &[String]) -> Self {
         let path = executable.to_string_lossy().to_ascii_lowercase();
         let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
         let generic = matches!(file, "chrome" | "chrome.exe");
-        let identity = if generic { &path } else { file };
-        Self::of(identity, is_electron_app_layout(executable), args)
+        if generic {
+            // Only check the three parent directory components to avoid false
+            // positives from unrelated ancestor directories (e.g. ~/arc/chrome ≠ Arc).
+            if let Some(id) = BrowserProduct::chrome_distribution(&path) {
+                return Self {
+                    engine: id.family,
+                    product_kind: id.kind,
+                    process_role: BrowserProcessRole::StandaloneConsumer,
+                };
+            }
+            return Self {
+                engine: BrowserEngineFamily::Chromium,
+                product_kind: BrowserProduct::GoogleChrome,
+                process_role: BrowserProcessRole::StandaloneConsumer,
+            };
+        }
+        Self::of(file, is_electron_app_layout(executable), args)
     }
 
     pub fn is_browser(&self) -> bool {

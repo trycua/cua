@@ -3053,7 +3053,7 @@ class DriverPolicyAction:
     It can hold typed text and control labels. Hosts must not log it or hand it
     to a model.
 """
-    def __init__(self, *, verb:str, session:typing.Optional[str], pid:typing.Optional[int], window_id:typing.Optional[int], element_role:typing.Optional[str], element_label:typing.Optional[str], points:typing.List[DriverPolicyPoint], text:typing.Optional[str], key:typing.Optional[str], modifiers:typing.List[str], desktop:bool, foreground:bool, read_only:bool, arguments_json:str):
+    def __init__(self, *, verb:str, session:typing.Optional[str], pid:typing.Optional[int], window_id:typing.Optional[int], element_role:typing.Optional[str], element_label:typing.Optional[str], points:typing.List[DriverPolicyPoint], text:typing.Optional[str], key:typing.Optional[str], modifiers:typing.List[str], desktop:bool, foreground:bool, read_only:bool, isolated_browser:bool, arguments_json:str):
         self.verb = verb
         self.session = session
         self.pid = pid
@@ -3067,13 +3067,14 @@ class DriverPolicyAction:
         self.desktop = desktop
         self.foreground = foreground
         self.read_only = read_only
+        self.isolated_browser = isolated_browser
         self.arguments_json = arguments_json
 
 
 
 
     def __str__(self):
-        return "DriverPolicyAction(verb={}, session={}, pid={}, window_id={}, element_role={}, element_label={}, points={}, text={}, key={}, modifiers={}, desktop={}, foreground={}, read_only={}, arguments_json={})".format(self.verb, self.session, self.pid, self.window_id, self.element_role, self.element_label, self.points, self.text, self.key, self.modifiers, self.desktop, self.foreground, self.read_only, self.arguments_json)
+        return "DriverPolicyAction(verb={}, session={}, pid={}, window_id={}, element_role={}, element_label={}, points={}, text={}, key={}, modifiers={}, desktop={}, foreground={}, read_only={}, isolated_browser={}, arguments_json={})".format(self.verb, self.session, self.pid, self.window_id, self.element_role, self.element_label, self.points, self.text, self.key, self.modifiers, self.desktop, self.foreground, self.read_only, self.isolated_browser, self.arguments_json)
     def __eq__(self, other):
         if self.verb != other.verb:
             return False
@@ -3101,6 +3102,8 @@ class DriverPolicyAction:
             return False
         if self.read_only != other.read_only:
             return False
+        if self.isolated_browser != other.isolated_browser:
+            return False
         if self.arguments_json != other.arguments_json:
             return False
         return True
@@ -3122,6 +3125,7 @@ class _UniffiFfiConverterTypeDriverPolicyAction(_UniffiConverterRustBuffer):
             desktop=_UniffiFfiConverterBoolean.read(buf),
             foreground=_UniffiFfiConverterBoolean.read(buf),
             read_only=_UniffiFfiConverterBoolean.read(buf),
+            isolated_browser=_UniffiFfiConverterBoolean.read(buf),
             arguments_json=_UniffiFfiConverterString.read(buf),
         )
 
@@ -3140,6 +3144,7 @@ class _UniffiFfiConverterTypeDriverPolicyAction(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.check_lower(value.desktop)
         _UniffiFfiConverterBoolean.check_lower(value.foreground)
         _UniffiFfiConverterBoolean.check_lower(value.read_only)
+        _UniffiFfiConverterBoolean.check_lower(value.isolated_browser)
         _UniffiFfiConverterString.check_lower(value.arguments_json)
 
     @staticmethod
@@ -3157,6 +3162,7 @@ class _UniffiFfiConverterTypeDriverPolicyAction(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.desktop, buf)
         _UniffiFfiConverterBoolean.write(value.foreground, buf)
         _UniffiFfiConverterBoolean.write(value.read_only, buf)
+        _UniffiFfiConverterBoolean.write(value.isolated_browser, buf)
         _UniffiFfiConverterString.write(value.arguments_json, buf)
 
 @dataclass

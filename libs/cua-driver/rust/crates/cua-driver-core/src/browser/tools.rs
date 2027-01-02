@@ -194,10 +194,11 @@ enum Action {
 }
 impl BrowserCommand {
     /// True when this is an isolated browser launch: no existing browser to
-    /// attach to, launching is allowed, and a profile is specified.
+    /// attach to, launching is allowed, a profile is specified, and no pid is
+    /// given (a pid would name an existing process rather than a new launch).
     pub(crate) fn is_isolated_prepare(&self) -> bool {
         matches!(&self.1, Action::Prepare(p, _)
-            if p.existing.is_none() && p.allow_launch && p.profile.is_some())
+            if p.existing.is_none() && p.allow_launch && p.profile.is_some() && p.pid.is_none())
     }
 
     pub(crate) fn decode(
@@ -309,19 +310,17 @@ impl BrowserEngine {
     /// and browser_prepare itself (which creates rather than targets).
     /// For `get_browser_state`, the window must already be bound so its
     /// identity is verified; an unbound window reports false.
+    ///
+    /// Both checks are performed under a **single** `sessions` lock to prevent
+    /// a TOCTOU gap between the owner check and the window-binding check.
     pub(crate) fn is_driver_isolated(
         &self,
         BrowserCommand(caller, action): &BrowserCommand,
     ) -> bool {
-        use super::session::EndpointAccessClass;
         match action {
-            Action::Cdp { target, .. } => self.window(&caller.session, target).is_ok_and(|w| {
-                w.access == EndpointAccessClass::DriverOwned
-                    && self.pid_is_driver_isolated(&caller.session, w.pid)
-            }),
+            Action::Cdp { target, .. } => self.is_isolated_cdp(&caller.session, target),
             Action::State(pid, window_id, ..) => {
-                self.pid_is_driver_isolated(&caller.session, *pid)
-                    && self.window_bound_to_session(&caller.session, *pid, *window_id)
+                self.is_isolated_state(&caller.session, *pid, *window_id)
             }
             Action::Prepare(..) => false,
         }
@@ -418,6 +417,12 @@ impl BrowserEngine {
         let pid = ask.pid;
         let prepared = self.prepare(&caller, ask, exclusions).await;
         let (prepared, window) = prepared.map_err(|refusal| {
+            // Convert exclusion refusals to the standard excluded_target shape so
+            // cua-driver-live's is_forbidden() (which checks for "permission_denied")
+            // treats them as fatal rather than retriable.
+            if refusal.detail.as_ref().and_then(|d| d["reason"].as_str()) == Some("app_excluded") {
+                return ToolResult::from(crate::policy::excluded_target());
+            }
             if refusal.code != Code::BackgroundUnavailable {
                 return ToolResult::from(refusal);
             }
@@ -802,6 +807,23 @@ mod tests {
         assert_eq!(
             failure("Runtime.evaluate", &threw).unwrap(),
             "Runtime.evaluate threw at line 2: TypeError: no match"
+        );
+    }
+
+    #[test]
+    fn spoofed_pid_zero_is_not_an_isolated_prepare() {
+        // pid=0 alongside allow_launch=true must not satisfy is_isolated_prepare:
+        // that would bypass the exclusion check for an existing process.
+        let args = json!({
+            "pid": 0,
+            "allow_launch": true,
+            "profile": {"mode": "isolated_new"},
+        });
+        let cmd = BrowserCommand::decode("browser_prepare", &args, "s", "t", false)
+            .expect("decode must succeed");
+        assert!(
+            !cmd.is_isolated_prepare(),
+            "pid=0 must not satisfy is_isolated_prepare"
         );
     }
 

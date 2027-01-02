@@ -149,37 +149,50 @@ check(
     (err, text[:200], got),
 )
 
-# 3. Focus stolen mid-typing: the call fails, nothing reaches B.
+# 3. Request focus for B after A receives the first letter. Only a prefix may reach A.
 activate("B")
 fresh()
+letters = "abcdefghijklmnopqrst"
+expected = [f"A key {letter}" for letter in letters]
 stop = threading.Event()
+focus_requested = threading.Event()
 
 
 def thief():
-    time.sleep(0.5)
+    while not stop.wait(0.02):
+        with open(LOG) as events:
+            if expected[0] + "\n" in events:
+                break
     while not stop.is_set():
         activate("B")
+        focus_requested.set()
 
 
+args = {"pid": A["pid"], "window_id": A["window_id"], "text": letters, "delay_ms": 120, **fg}
 t = threading.Thread(target=thief)
 t.start()
-err, text = d.call(
-    "type_text",
-    {
-        "pid": A["pid"],
-        "window_id": A["window_id"],
-        "text": "abcdefghijklmnopqrst",
-        "delay_ms": 120,
-        **fg,
-    },
-)
-stop.set()
-t.join()
+try:
+    result = d.rpc("tools/call", {"name": "type_text", "arguments": args})["result"]
+finally:
+    stop.set()
+    t.join()
 got = log()
+# Ignore only A's Shift_L as in check 1. Any event on B or X breaks the prefix.
+received = [event for event in got if event != "A key Shift_L"]
+err = result.get("isError")
+details = result.get("structuredContent")
+if not isinstance(details, dict):
+    details = {}
+reason, effect = details.get("reason"), details.get("effect")
 check(
-    "3 focus stolen mid-typing: refused, B gets nothing",
-    err and "input_interrupted" in text and not any(x.startswith("B key") for x in got),
-    (err, text[:300], got),
+    "3 focus requested for B mid-typing: interrupted, only A gets a prefix",
+    focus_requested.is_set()
+    and err is True
+    and reason == "input_interrupted"
+    and effect == "unknown"
+    and 0 < len(received) < len(expected)
+    and received == expected[: len(received)],
+    (focus_requested.is_set(), err, reason, effect, got),
 )
 
 # 4. Hotkey into A while B is active.

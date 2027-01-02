@@ -144,7 +144,9 @@ impl Os for Native {
     fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         Ok(observe::facts(window))
     }
-    const FRAME_ROUTE: ActionTransport = ActionTransport::LinuxX11ConfigureWindow;
+    fn frame_route(&self) -> ActionTransport {
+        frame::route()
+    }
     fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         frame::set(window, to)
     }

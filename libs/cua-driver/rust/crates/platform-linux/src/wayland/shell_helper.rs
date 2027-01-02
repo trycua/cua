@@ -22,6 +22,8 @@
 //! - `CaptureWindow(id,pid)` (API 9) / `CaptureWindowPreview(id,pid,max)`
 //!   (API 10) — snapshot one window's own actor, so a covering window never
 //!   shows; the preview variant downscales on the GPU first.
+//! - `MoveResize(id,pid,x,y,width,height)` (API 15) — atomically verify the
+//!   owner PID and move/resize a top-level window frame in stage pixels.
 //!
 //! Everything here is **best-effort**: if the extension isn't installed/enabled
 //! the calls return `None` / no-op and callers keep the prior behaviour (no
@@ -65,6 +67,8 @@ pub const WINDOW_PREVIEW_API_VERSION: u32 = 10;
 pub const POSE_CURSOR_API_VERSION: u32 = 11;
 /// `GetKeyboard()`: the active layout, the lock keys and held modifiers.
 pub const KEYBOARD_API_VERSION: u32 = 14;
+/// `MoveResize(id, pid, x, y, width, height)`: structured top-level frame geometry mutation.
+pub const MOVE_RESIZE_API_VERSION: u32 = 15;
 
 #[derive(Debug, Clone)]
 struct ShellWindow {
@@ -721,6 +725,157 @@ fn window_is_focused(window_id: u32, deadline: Instant) -> bool {
     parse_shell_windows(&raw, None).is_some_and(|windows| exact_window_focused(&windows, window_id))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WindowFrameFailure {
+    HelperUnavailable,
+    HelperTooOld {
+        api: Option<u32>,
+    },
+    InvalidArguments(String),
+    WindowNotFound,
+    WindowPidMismatch {
+        actual: Option<u32>,
+        detail: Option<String>,
+    },
+    WindowMinimized(String),
+    FrameNotSettable {
+        reason: &'static str,
+        detail: String,
+    },
+    Failed(String),
+}
+
+fn window_frame_owner<P: ShellOwnerProbe>(probe: &P) -> Result<String, WindowFrameFailure> {
+    match attest_shell_owner(probe, true) {
+        Some((owner, Some(api))) if api >= MOVE_RESIZE_API_VERSION => Ok(owner),
+        Some((_owner, api)) => Err(WindowFrameFailure::HelperTooOld { api }),
+        None => Err(WindowFrameFailure::HelperUnavailable),
+    }
+}
+
+fn verify_frame_target_owner(
+    windows: &[ShellWindow],
+    window_id: u32,
+    expected_pid: u32,
+) -> Result<(), WindowFrameFailure> {
+    let Some(window) = sole(
+        windows
+            .iter()
+            .filter(|window| window.info.xid == u64::from(window_id)),
+    ) else {
+        return Err(WindowFrameFailure::WindowNotFound);
+    };
+    match window.info.pid {
+        Some(actual) if actual == expected_pid => {}
+        Some(actual) => {
+            return Err(WindowFrameFailure::WindowPidMismatch {
+                actual: Some(actual),
+                detail: None,
+            });
+        }
+        None => return Err(WindowFrameFailure::WindowNotFound),
+    }
+    if window.popup {
+        return Err(WindowFrameFailure::FrameNotSettable {
+            reason: "frame_not_settable",
+            detail: "popup window cannot be moved or resized".into(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_move_resize_reply(raw: &str) -> Result<(), WindowFrameFailure> {
+    let reply: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
+        WindowFrameFailure::Failed(format!(
+            "WinRects MoveResize returned invalid JSON: {error}"
+        ))
+    })?;
+    if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let code = reply
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("move_resize_failed");
+    let detail = reply
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|msg| !msg.is_empty())
+        .unwrap_or(code)
+        .to_owned();
+    match code {
+        "window_not_found" => Err(WindowFrameFailure::WindowNotFound),
+        "owner_mismatch" => {
+            let actual = reply
+                .get("actual_pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            Err(WindowFrameFailure::WindowPidMismatch {
+                actual,
+                detail: Some(detail),
+            })
+        }
+        "invalid_size" => Err(WindowFrameFailure::InvalidArguments(detail)),
+        "minimized" => Err(WindowFrameFailure::WindowMinimized(detail)),
+        "fullscreen" => Err(WindowFrameFailure::FrameNotSettable {
+            reason: "window_fullscreen",
+            detail,
+        }),
+        "not_movable" | "not_resizable" => Err(WindowFrameFailure::FrameNotSettable {
+            reason: "frame_not_settable",
+            detail,
+        }),
+        _ => Err(WindowFrameFailure::Failed(detail)),
+    }
+}
+
+/// Move and resize one exact top-level window frame through the verified GNOME
+/// Shell WinRects helper (`org.cua.WinRects.MoveResize`).
+///
+/// Pre-checks the attested `GetRects` snapshot (rejecting popups and owner
+/// mismatches) and passes `pid` to `MoveResize` so GNOME Shell re-verifies
+/// ownership atomically before mutating the window.
+pub(crate) fn request_window_frame(
+    window_id: u64,
+    pid: u32,
+    [x, y, width, height]: [i32; 4],
+) -> Result<(), WindowFrameFailure> {
+    let id = shell_sequence_id(window_id).ok_or(WindowFrameFailure::WindowNotFound)?;
+    let deadline = operation_deadline(CALL_CAP);
+    let probe = SessionShellProbe {
+        deadline,
+        recheck_after_version_timeout: true,
+    };
+    let owner = window_frame_owner(&probe)?;
+    let rects_raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)
+        .ok_or_else(|| {
+            WindowFrameFailure::Failed("GNOME Shell helper GetRects call failed".into())
+        })?;
+    let windows = parse_shell_windows(&rects_raw, None).ok_or_else(|| {
+        WindowFrameFailure::Failed("GNOME Shell helper GetRects returned invalid data".into())
+    })?;
+    verify_frame_target_owner(&windows, id, pid)?;
+    let args = [
+        id.to_string(),
+        pid.to_string(),
+        x.to_string(),
+        y.to_string(),
+        width.to_string(),
+        height.to_string(),
+    ];
+    let reply = transport::call(
+        &owner,
+        PATH,
+        &format!("{IFACE}.MoveResize"),
+        &args,
+        deadline,
+    )
+    .ok_or_else(|| {
+        WindowFrameFailure::Failed("GNOME Shell helper MoveResize call failed".into())
+    })?;
+    parse_move_resize_reply(&reply)
+}
+
 fn parse_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
     Some(
         parse_shell_windows(raw, filter_pid)?
@@ -1318,13 +1473,141 @@ mod tests {
     }
 
     #[test]
+    fn window_frame_needs_a_verified_helper_at_api_15_and_exact_owner() {
+        let with_api = |version| FakeShellBus {
+            version,
+            ..FakeShellBus::genuine()
+        };
+        assert_eq!(
+            window_frame_owner(&with_api(Some(MOVE_RESIZE_API_VERSION))).as_deref(),
+            Ok(":1.97")
+        );
+        assert_eq!(
+            window_frame_owner(&with_api(Some(14))),
+            Err(WindowFrameFailure::HelperTooOld { api: Some(14) })
+        );
+        assert_eq!(
+            window_frame_owner(&with_api(None)),
+            Err(WindowFrameFailure::HelperTooOld { api: None })
+        );
+        let no_helper = FakeShellBus::genuine().with_names(vec![], vec![":1.97"]);
+        assert_eq!(
+            window_frame_owner(&no_helper),
+            Err(WindowFrameFailure::HelperUnavailable)
+        );
+
+        let windows = parse_shell_windows(SIBLINGS, None).unwrap();
+        assert_eq!(verify_frame_target_owner(&windows, 438, 6079), Ok(()));
+        assert_eq!(
+            verify_frame_target_owner(&windows, 47, 6079),
+            Err(WindowFrameFailure::WindowPidMismatch {
+                actual: Some(6080),
+                detail: None,
+            })
+        );
+        assert_eq!(
+            verify_frame_target_owner(&windows, 999, 6079),
+            Err(WindowFrameFailure::WindowNotFound)
+        );
+        let popup_raw = r#"[{"id":21,"pid":275,"title":"Main","x":0,"y":0,"w":640,"h":480,"popup":false},{"id":22,"pid":275,"title":"","x":10,"y":20,"w":140,"h":26,"popup":true}]"#;
+        let with_popup = parse_shell_windows(popup_raw, None).unwrap();
+        assert_eq!(verify_frame_target_owner(&with_popup, 21, 275), Ok(()));
+        assert_eq!(
+            verify_frame_target_owner(&with_popup, 22, 275),
+            Err(WindowFrameFailure::FrameNotSettable {
+                reason: "frame_not_settable",
+                detail: "popup window cannot be moved or resized".into(),
+            })
+        );
+
+        assert_eq!(
+            parse_move_resize_reply(r#"{"ok":true,"id":438,"x":-120,"y":-40,"w":760,"h":560}"#),
+            Ok(())
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"owner_mismatch","actual_pid":6080,"message":"Window 47 belongs to pid 6080, not pid 6079"}"#
+            ),
+            Err(WindowFrameFailure::WindowPidMismatch {
+                actual: Some(6080),
+                detail: Some("Window 47 belongs to pid 6080, not pid 6079".into()),
+            })
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"owner_mismatch","message":"owner mismatch"}"#
+            ),
+            Err(WindowFrameFailure::WindowPidMismatch {
+                actual: None,
+                detail: Some("owner mismatch".into()),
+            })
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"fullscreen","message":"Fullscreen window cannot be moved or resized"}"#
+            ),
+            Err(WindowFrameFailure::FrameNotSettable {
+                reason: "window_fullscreen",
+                detail: "Fullscreen window cannot be moved or resized".into(),
+            })
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"not_movable","message":"Window does not allow moving"}"#
+            ),
+            Err(WindowFrameFailure::FrameNotSettable {
+                reason: "frame_not_settable",
+                detail: "Window does not allow moving".into(),
+            })
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"not_resizable","message":"Window does not allow resizing"}"#
+            ),
+            Err(WindowFrameFailure::FrameNotSettable {
+                reason: "frame_not_settable",
+                detail: "Window does not allow resizing".into(),
+            })
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"minimized","message":"Minimized window cannot be moved or resized"}"#
+            ),
+            Err(WindowFrameFailure::WindowMinimized(
+                "Minimized window cannot be moved or resized".into()
+            ))
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"window_not_found","message":"Window 999 is not mapped"}"#
+            ),
+            Err(WindowFrameFailure::WindowNotFound)
+        );
+        assert_eq!(
+            parse_move_resize_reply(
+                r#"{"ok":false,"error":"invalid_size","message":"Window coordinates must be integers and width and height must be positive integers"}"#
+            ),
+            Err(WindowFrameFailure::InvalidArguments(
+                "Window coordinates must be integers and width and height must be positive integers"
+                    .into()
+            ))
+        );
+        assert!(matches!(
+            parse_move_resize_reply("not json"),
+            Err(WindowFrameFailure::Failed(_))
+        ));
+    }
+
+    #[test]
     fn bundled_helper_uses_host_owned_modifier_badge_chips() {
         assert!(EXTENSION_SOURCE.contains("GetVersion()"));
-        // v14 adds GetKeyboard() and marks popups in GetRects().
+        // v14 adds GetKeyboard() and marks popups in GetRects(); v15 adds MoveResize().
         assert_eq!(KEYBOARD_API_VERSION, 14);
-        assert!(EXTENSION_SOURCE.contains("return 14;"));
+        assert_eq!(MOVE_RESIZE_API_VERSION, 15);
+        assert!(EXTENSION_SOURCE.contains("return 15;"));
         assert!(EXTENSION_SOURCE.contains("<method name=\"GetKeyboard\">"));
         assert!(EXTENSION_SOURCE.contains("<method name=\"Move\">"));
+        assert!(EXTENSION_SOURCE.contains("<method name=\"MoveResize\">"));
         assert!(EXTENSION_SOURCE.contains("PlayCursorPath(trackJson)"));
         assert!(EXTENSION_SOURCE.contains("SetCursorLook(lookJson)"));
         assert!(EXTENSION_SOURCE.contains("function drawCursorHalo"));
@@ -1354,7 +1637,7 @@ mod tests {
         assert!(!EXTENSION_SOURCE.contains("function drawModifiers"));
         let metadata: serde_json::Value =
             serde_json::from_str(EXTENSION_METADATA).expect("valid bundled helper metadata");
-        assert_eq!(metadata["version"], KEYBOARD_API_VERSION);
+        assert_eq!(metadata["version"], MOVE_RESIZE_API_VERSION);
 
         for action in [
             "idle", "observe", "click", "drag", "scroll", "text", "key", "navigate", "app",

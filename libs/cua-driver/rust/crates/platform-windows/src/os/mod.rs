@@ -164,7 +164,9 @@ impl Os for Native {
         Some(crate::input::mouse::root_of(window).0 as u64)
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
-    const FRAME_ROUTE: ActionTransport = ActionTransport::WindowsSetWindowPos;
+    fn frame_route(&self) -> ActionTransport {
+        ActionTransport::WindowsSetWindowPos
+    }
     type Window = observe::Window;
     fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         frame::set(window, to)

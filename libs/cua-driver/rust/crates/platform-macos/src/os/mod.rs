@@ -291,7 +291,9 @@ impl Os for Native {
     fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         observe::facts(window)
     }
-    const FRAME_ROUTE: ActionTransport = ActionTransport::MacosAxWindowFrame;
+    fn frame_route(&self) -> ActionTransport {
+        ActionTransport::MacosAxWindowFrame
+    }
     fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         frame::set(window, to)

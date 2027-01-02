@@ -68,6 +68,7 @@ pub enum ActionTransport {
     LinuxHyprlandIsolatedInput,
     LinuxHyprlandForegroundInput,
     LinuxX11ConfigureWindow,
+    LinuxWaylandShellHelper,
     BrowserCdpInputMouse,
 }
 
@@ -103,9 +104,10 @@ impl ActionTransport {
             | Self::LinuxWaylandVirtualPointer
             | Self::LinuxHyprlandForegroundInput
             | Self::LinuxCuaCompositorInject => ActionRoute::GlobalInput,
-            Self::WindowsSetWindowPos | Self::LinuxX11ConfigureWindow | Self::MacosAppleEvent => {
-                ActionRoute::SystemApi
-            }
+            Self::WindowsSetWindowPos
+            | Self::LinuxX11ConfigureWindow
+            | Self::LinuxWaylandShellHelper
+            | Self::MacosAppleEvent => ActionRoute::SystemApi,
             Self::BrowserCdpInputMouse => ActionRoute::TrustedInput,
         }
     }
@@ -875,6 +877,10 @@ mod tests {
                 "delivery": {"mode": "not_applicable"},
                 "evidence": [{"kind": "value_readback", "detail": "GetWindowRect matched exact HWND geometry"}]
             })
+        );
+        assert_eq!(
+            ActionTransport::LinuxWaylandShellHelper.route(),
+            ActionRoute::SystemApi
         );
     }
 

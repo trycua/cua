@@ -553,12 +553,13 @@ impl CaptureLookupError {
 }
 
 /// Recovery hint for a capture the caller's session cannot see. Captures
-/// belong to the session that took them, an unnamed one-shot CLI call's
-/// session ends with that call, and an admitted action spends its capture.
+/// belong to the session that took them, an unnamed CLI call's session can
+/// end with that call, and an admitted action spends its capture.
 pub const CAPTURE_SESSION_HINT: &str =
-    "Captures belong to the session that took them, and an unnamed one-shot CLI call's \
-     session ends with that call, so pass the same \"session\" label to the capture read and \
-     to this call. If both already share a label, take a fresh capture in that session.";
+    "Captures belong to the session that took them, and a CLI call without a session name may \
+     get one that ends with the call. On the CLI, pass the same --session <name> to the capture \
+     read and to this call, or set CUA_DRIVER_SESSION. Elsewhere, pass both the same \"session\" \
+     label. If both already share a label, take a fresh capture in that session.";
 
 impl CaptureLookupError {
     /// Session recovery hint for misses a missing or mismatched `session`

@@ -102,6 +102,9 @@ impl Driver for CliDriver {
             .arg("call")
             .arg(tool)
             .args(["--socket", &daemon.socket])
+            // A call without a `session` stays unnamed, also when the tests
+            // run in a terminal, which would otherwise name it.
+            .env("CUA_DRIVER_SESSION", "default")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -141,35 +141,9 @@ fn request_inspector(pid: i32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `pid` has a handler for `signal`, from `kp_proc.p_sigcatch` in the
-/// `kinfo_proc` that `KERN_PROC_PID` returns. False when it cannot be read.
+/// Whether `pid` has a handler for `signal`. False when it cannot be read.
 fn catches_signal(pid: i32, signal: libc::c_int) -> bool {
-    // sizeof(struct kinfo_proc) and offsetof(kp_proc.p_sigcatch) in
-    // <sys/sysctl.h>, the same on arm64 and x86_64. libc does not define it.
-    const KINFO_PROC_SIZE: usize = 648;
-    const P_SIGCATCH: usize = 236;
-
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
-    let mut info = [0_u8; KINFO_PROC_SIZE];
-    let mut size = KINFO_PROC_SIZE;
-    // SAFETY: `info` holds `size` writable bytes, on a stack MIB of length 4.
-    let status = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            4,
-            info.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 || size != KINFO_PROC_SIZE {
-        return false;
-    }
-    let caught = info[P_SIGCATCH..P_SIGCATCH + 4]
-        .try_into()
-        .map_or(0, u32::from_ne_bytes);
-    caught & (1 << (signal - 1)) != 0
+    crate::kinfo::Kinfo::read(pid).is_some_and(|info| info.catches(signal))
 }
 
 #[cfg(test)]

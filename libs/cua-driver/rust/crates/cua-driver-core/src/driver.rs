@@ -556,7 +556,9 @@ impl<O: Os> Session<O> {
         if kill && self.mode == PermissionMode::Standard && !launched {
             return Err(protected_refusal(
                 "foreign_process_termination_denied",
-                "only a process launched by this session can be terminated in standard mode",
+                "only a process launched by this session can be terminated in standard mode. If an \
+                 earlier CLI call launched it, pass the same --session <name> to launch_app and \
+                 kill_app, or set CUA_DRIVER_SESSION for both",
             )
             .into());
         }
@@ -1403,6 +1405,30 @@ resources:
             .is_err());
         driver.os.0.generation.fetch_add(1, Ordering::Release);
         assert!(session.authorize(&mut kill()).await.is_err());
+    }
+    #[tokio::test]
+    async fn only_standard_mode_limits_kill_app_to_launched_processes() {
+        let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
+        let session = |mode| {
+            let life = Life::new("kill".into(), "kill".into(), None, None, None);
+            driver.open(life, Default::default(), mode)
+        };
+        let kill = || command("kill_app", json!({"pid":42}));
+
+        let unrestricted = session(PermissionMode::Unrestricted);
+        assert!(unrestricted.authorize(&mut kill()).await.is_ok());
+
+        let standard = session(PermissionMode::Standard);
+        let Err(Refusal::Failed(refused)) = standard.authorize(&mut kill()).await else {
+            panic!("a foreign process must not be killed in standard mode");
+        };
+        let structured = refused.structured_content.unwrap();
+        let refusal = &structured["refusal"];
+        assert_eq!(refusal["code"], "foreign_process_termination_denied");
+        let message = refusal["message"].as_str().unwrap();
+        for way in ["--session", "CUA_DRIVER_SESSION"] {
+            assert!(message.contains(way), "{message}");
+        }
     }
     /// The fake desktop panics on an inventory read, so this also covers that
     /// an installed resolver replaces it.

@@ -139,6 +139,7 @@ fn whois_with(bins: &[String], peer: SocketAddr, limit: Duration) -> Option<WhoI
 fn run_whois(bin: &str, peer: SocketAddr, deadline: Instant) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
     let mut child = std::process::Command::new(bin)
+        .env("TAILSCALE_BE_CLI", "1")
         .args(["whois", "--json", &peer.to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -539,5 +540,31 @@ mod tests {
         assert!(is_tailnet("fd7a:115c:a1e0::1".parse().unwrap()));
         assert!(!is_tailnet("100.128.0.1".parse().unwrap()));
         assert!(!is_tailnet("10.0.0.1".parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whois_sets_tailscale_be_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tailscale");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$TAILSCALE_BE_CLI" != "1" ]; then
+    echo "The Tailscale GUI failed to start: Cannot run Tailscale GUI. Another instance is already running."
+    exit 0
+fi
+echo '{"Node":{"Name":"laptop.example.ts.net.","Tags":null},"UserProfile":{"ID":1,"LoginName":"alice@example.com","DisplayName":"Alice"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let peer: SocketAddr = "100.101.1.1:50000".parse().unwrap();
+        let who = whois_with(&[script.to_string_lossy().into_owned()], peer, WHOIS_LIMIT).unwrap();
+        assert_eq!(who.login, "alice@example.com");
+        assert_eq!(who.name, "Alice");
     }
 }

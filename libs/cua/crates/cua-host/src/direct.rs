@@ -87,13 +87,18 @@ const TAILSCALE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// This machine's Tailscale IPv4 address, when the `tailscale` CLI is
 /// installed and answers (`tailscale ip -4`).
 pub fn tailscale_ip() -> Option<IpAddr> {
-    let candidates = [
+    tailscale_ip_with(&[
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    ];
+    ])
+}
+
+fn tailscale_ip_with(candidates: &[&str]) -> Option<IpAddr> {
     for bin in candidates {
         let Ok(out) = crate::service::output_within(
-            std::process::Command::new(bin).args(["ip", "-4"]),
+            std::process::Command::new(bin)
+                .env("TAILSCALE_BE_CLI", "1")
+                .args(["ip", "-4"]),
             TAILSCALE_TIMEOUT,
         ) else {
             continue;
@@ -140,19 +145,26 @@ pub fn authority(ip: IpAddr, port: u16) -> String {
 /// the `Self` node's user), with Tailscale or a Headscale-coordinated
 /// client alike. `None` when no tailnet client answers.
 pub fn tailnet_login() -> Option<String> {
-    let candidates = [
+    tailnet_login_with(&[
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    ];
+    ])
+}
+
+fn tailnet_login_with(candidates: &[&str]) -> Option<String> {
     for bin in candidates {
         let Ok(out) = crate::service::output_within(
-            std::process::Command::new(bin).args(["status", "--json"]),
+            std::process::Command::new(bin)
+                .env("TAILSCALE_BE_CLI", "1")
+                .args(["status", "--json"]),
             TAILSCALE_TIMEOUT,
         ) else {
             continue;
         };
-        if out.status.success() {
-            return self_login(&String::from_utf8_lossy(&out.stdout));
+        if out.status.success()
+            && let Some(login) = self_login(&String::from_utf8_lossy(&out.stdout))
+        {
+            return Some(login);
         }
     }
     None
@@ -208,6 +220,40 @@ mod tests {
         assert_eq!(
             tailnet_pairing_command("100.101.1.2:3211", "mini", true),
             "cua spaces add 100.101.1.2:3211 --host --name mini"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tailscale_commands_set_tailscale_be_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tailscale");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$TAILSCALE_BE_CLI" != "1" ]; then
+    echo "The Tailscale GUI failed to start: Cannot run Tailscale GUI. Another instance is already running."
+    exit 0
+fi
+case "$1" in
+    ip) echo "100.64.0.42" ;;
+    status) echo '{"Self":{"UserID":1,"HostName":"mini"},"User":{"1":{"ID":1,"LoginName":"alice@example.com"}}}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = script.to_str().unwrap();
+
+        assert_eq!(
+            tailscale_ip_with(&[bin]),
+            Some("100.64.0.42".parse().unwrap())
+        );
+        assert_eq!(
+            tailnet_login_with(&[bin]).as_deref(),
+            Some("alice@example.com")
         );
     }
 

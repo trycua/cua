@@ -103,6 +103,9 @@ The gate determines the required sign-off from the pull request's source.
 - **A branch of this repository** (members and agents) needs a successful `local-ci` status. Our Mac runner
   can post it after `bin/ci --quick` (`ci-remote-sweep` starts that run for each such PR). You can also
   post it yourself with `bin/ci --quick --signoff`.
+  The Cua Spaces driver pin pull request needs the same status. `release-spaces-bundle-cua-driver.yml`, running
+  from `main`, sets it after it proves the head is a `main` commit plus only the pin it generated and
+  `bin/ci --quick` passes on that commit.
   A two-parent merge of `main` can reuse the first parent's green status only if the head has no
   `local-ci` status and passed `CI: Quick`. The second parent must be on `main`, and the PR's entire
   change against it must match the signed change against the common ancestor, including file modes

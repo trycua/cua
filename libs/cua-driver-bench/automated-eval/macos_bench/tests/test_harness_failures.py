@@ -687,9 +687,7 @@ class RecorderClientTest(TempDirTest):
                 client = self.recorder_with([], usage)
                 client.start(self.tmp / "out")
                 client.close()
-                self.assertEqual(
-                    (self.tmp / "args").read_text(), f"mcp {flags}--socket socket\n"
-                )
+                self.assertEqual((self.tmp / "args").read_text(), f"mcp {flags}--socket socket\n")
 
     def test_failed_recordings_leave_no_client_behind(self) -> None:
         for n in range(3):

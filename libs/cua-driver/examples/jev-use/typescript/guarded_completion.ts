@@ -25,6 +25,7 @@ export type GuardedCompletionPlan = Readonly<{
 }>;
 
 type DeclineReason =
+  | 'invalid_settle_ms'
   | 'session_mismatch'
   | 'tab_mismatch'
   | 'task_mismatch'
@@ -33,12 +34,22 @@ type DeclineReason =
   | 'submit_not_unique'
   | 'handle_reused'
   | 'candidate_not_unique'
-  | 'candidate_mismatch';
+  | 'candidate_mismatch'
+  | 'settle_unobserved'
+  | 'state_unstable'
+  | 'settle_handle_reused';
+
+export type GuardedCompletionSettleOptions = Readonly<{
+  settleMs?: number;
+  settledSources?: TaskSources;
+  settledCandidates?: readonly Candidate[];
+}>;
 
 export type GuardedCompletionTelemetry = Readonly<
   | {
       status: 'accepted';
       fresh_handle: true;
+      settle_ms?: number;
       verification_field: 'contains_required_token';
       submit_matches: 1;
       session: string;
@@ -104,12 +115,15 @@ export function resolveGuardedCompletion(
   task: Task,
   sources: TaskSources,
   candidates: readonly Candidate[],
-  session: string
+  session: string,
+  options?: GuardedCompletionSettleOptions
 ): GuardedCompletionResult {
   const decline = (reason: DeclineReason): GuardedCompletionResult => ({
     candidate: undefined,
     telemetry: { status: 'declined', reason },
   });
+  const settleMs = options?.settleMs ?? 0;
+  if (!Number.isInteger(settleMs) || settleMs < 0) return decline('invalid_settle_ms');
   if (!session || session !== plan.session) {
     return decline('session_mismatch');
   }
@@ -146,11 +160,72 @@ export function resolveGuardedCompletion(
     )
   )
     return decline('candidate_mismatch');
+
+  if (settleMs === 0) {
+    return {
+      candidate,
+      telemetry: {
+        status: 'accepted',
+        fresh_handle: true,
+        verification_field: 'contains_required_token',
+        submit_matches: 1,
+        session,
+      },
+    };
+  }
+
+  const settledSources = options?.settledSources;
+  const settledCandidates = options?.settledCandidates;
+  if (!settledSources || !settledCandidates) return decline('settle_unobserved');
+  if (!settledSources.page) return decline('state_unstable');
+  if (
+    settledSources.page.snapshot.target_id !== plan.targetId ||
+    settledSources.page.snapshot.tab_id !== plan.tabId
+  ) {
+    return decline('tab_mismatch');
+  }
+
+  const settledState = task.stateSummary(settledSources);
+  if (settledState.verification_field !== 'contains_required_token') {
+    return decline('state_unstable');
+  }
+
+  const settledMatches = matchingControls(
+    settledSources.page.snapshot,
+    plan.targetRole,
+    plan.targetName
+  );
+  if (settledMatches.length !== 1) return decline('state_unstable');
+  const settledObjectId = String(settledMatches[0].objectId);
+  if (settledObjectId === plan.priorObjectId) return decline('handle_reused');
+  if (settledObjectId === freshObjectId) return decline('settle_handle_reused');
+
+  const settledExecutable = settledCandidates.filter(
+    (item) =>
+      item.id === plan.completionCandidateId &&
+      item.tool === 'browser_cdp' &&
+      item.source === 'page'
+  );
+  if (settledExecutable.length !== 1) return decline('candidate_not_unique');
+  const settledCandidate = settledExecutable[0];
+  const settledButton = settledSources.page.find(plan.targetRole, plan.targetName);
+  if (
+    !settledButton ||
+    !isDeepStrictEqual(
+      settledCandidate.arguments,
+      settledSources.page.click(settledButton, settledCandidate.id, settledCandidate.description)
+        .arguments
+    )
+  ) {
+    return decline('candidate_mismatch');
+  }
+
   return {
-    candidate,
+    candidate: settledCandidate,
     telemetry: {
       status: 'accepted',
       fresh_handle: true,
+      settle_ms: settleMs,
       verification_field: 'contains_required_token',
       submit_matches: 1,
       session,

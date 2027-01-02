@@ -903,7 +903,7 @@
       "case": "34 offers: an Intel Mac with QEMU adds Omarchy",
       "offers": [
         "linux linux (582 MB download; about 2 min)",
-        "omarchy linux (1.8 GB download; about 3 min the first time)"
+        "omarchy linux (1.9 GB download; about 3 min the first time)"
       ],
       "prompts": {
         "caps": {
@@ -930,7 +930,7 @@
           "action": "not-now:Not now",
           "choices": [
             "linux Linux: Ready in about 2 min",
-            "omarchy Omarchy: 1.8 GB download · about 3 min the first time"
+            "omarchy Omarchy: 1.9 GB download · about 3 min the first time"
           ],
           "footnote": null,
           "note": "A separate computer on this Mac. Pick a system to start it.",
@@ -950,7 +950,7 @@
       "case": "35 offers: an amd64 Linux PC shows Linux and Omarchy",
       "offers": [
         "linux linux (582 MB download; about 2 min)",
-        "omarchy linux (1.8 GB download; about 3 min the first time)"
+        "omarchy linux (1.9 GB download; about 3 min the first time)"
       ],
       "prompts": {
         "caps": {
@@ -978,7 +978,7 @@
           "action": "not-now:Not now",
           "choices": [
             "linux Linux: Ready in about 2 min",
-            "omarchy Omarchy: 1.8 GB download · about 3 min the first time"
+            "omarchy Omarchy: 1.9 GB download · about 3 min the first time"
           ],
           "footnote": null,
           "note": "A separate computer on this computer. Pick a system to start it.",

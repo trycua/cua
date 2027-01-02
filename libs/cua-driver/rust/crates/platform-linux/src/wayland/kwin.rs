@@ -23,9 +23,9 @@ impl WaylandCompositor for Adapter {
         super::is_wayland() && kwin_capture::may_be_session()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
         Outcome::optional(windows())
-            .map(|(windows, note): Listing| (super::windows::apply_pid_filter(windows, pid), note))
+            .map(|(ws, note, frame)| (super::windows::apply_pid_filter(ws, pid), note, frame))
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
@@ -191,7 +191,7 @@ fn windows() -> Result<Option<Listing>> {
         match kwin_capture::list_windows() {
             Ok(ws) => {
                 kwin_capture::mark_session_recognized();
-                return Ok(Some((ws, None)));
+                return Ok(Some((ws, None, None)));
             }
             Err(error) => Some(error),
         }
@@ -210,7 +210,7 @@ fn windows() -> Result<Option<Listing>> {
             tracing::warn!("KWin window enumeration unavailable ({error:#}); fell back to the read-only KWin helper. {}", hint.as_deref().unwrap_or_default());
             hint.map(|hint| crate::kwin_registration::helper_fallback_note(&hint))
         });
-        return Ok(Some((ws, note)));
+        return Ok(Some((ws, note, None)));
     }
     if let Some(error) = failure {
         if kwin_capture::is_confirmed_session() {

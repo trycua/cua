@@ -32,9 +32,11 @@ impl WaylandCompositor for Adapter {
         is_session()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, with_frame: bool) -> Outcome<Listing> {
         here(|| {
-            let windows = list_windows().context("niri window enumeration unavailable")?;
+            let unavailable = "niri window enumeration unavailable";
+            let scene = ipc().scene().context(unavailable)?;
+            let windows = scene.windows().context(unavailable)?;
             let windows = windows
                 .into_iter()
                 .map(|w| {
@@ -42,7 +44,8 @@ impl WaylandCompositor for Adapter {
                     window_info(w.id, w.pid, w.app_id, w.title, w.on_screen, bounds)
                 })
                 .collect();
-            Ok((apply_pid_filter(windows, pid), None))
+            let windows = apply_pid_filter(windows, pid);
+            Ok((windows, None, with_frame.then(|| frame_origin_in(&scene))))
         })
     }
 
@@ -144,19 +147,8 @@ impl WaylandCompositor for Adapter {
         )?)
     }
 
-    fn aim(&self, id: u64, local: Option<(i32, i32)>) -> Outcome<AimedPoint> {
-        let (x, y) = match local {
-            Some(point) => point,
-            None => match window_for_id(id).ok().as_ref().and_then(bounds) {
-                Some((_, _, width, height)) => ((width / 2) as i32, (height / 2) as i32),
-                None => {
-                    return Outcome::Refused(anyhow!(
-                        "foreground_unavailable: niri reports no on-screen place for window {id}; pass a point inside a floating window"
-                    ))
-                }
-            },
-        };
-        aim(id, x, y).into()
+    fn aim(&self, id: u64, local: Option<(i32, i32)>, report: bool) -> Outcome<FramedPoint> {
+        aim(id, local, report).into()
     }
 
     /// The pointer gate focuses the window once the action is admitted.

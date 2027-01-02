@@ -265,7 +265,7 @@ impl WaylandCompositor for Adapter {
         !matches!(list_windows_checked(), Ok(None))
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
         let listing = || {
             let Some(sway) =
                 list_windows_checked().context("Sway IPC window enumeration unavailable")?
@@ -274,7 +274,8 @@ impl WaylandCompositor for Adapter {
             };
             let windows = list_windows_with_sway(&sway)
                 .context("Sway/wlroots window enumeration unavailable")?;
-            anyhow::Ok(Some((foreign_windows(windows, pid, Backend::Sway), None)))
+            let windows = foreign_windows(windows, pid, Backend::Sway);
+            anyhow::Ok(Some((windows, None, None)))
         };
         Outcome::optional(listing())
     }

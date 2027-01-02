@@ -8,7 +8,7 @@ use crate::{
     input::delivery::{BackgroundUnavailable, DeliveryMode},
     os::element::{checked_local_center, element_local_center, element_screen_center},
     wayland::{
-        compositor, element_pointer_gap, is_inject_mode, window_local_to_output, AimedPoint,
+        aim_window, compositor, element_pointer_gap, is_inject_mode, window_origins, AimedPoint,
     },
 };
 use anyhow::{Error, Result};
@@ -16,6 +16,14 @@ use cua_driver_core::{
     desktop_state::spawn_blocking,
     os::{Refusal, RefusalCode},
 };
+
+type Placement = (Option<(f64, f64)>, Option<(f64, f64)>, Option<AimedPoint>);
+
+pub(super) fn aim(xid: u64, local: (f64, f64)) -> Result<Placement> {
+    let (aim, frame) = aim_window(xid, super::rounded(local), true)?;
+    let point = |(x, y)| (f64::from(x), f64::from(y));
+    Ok((Some(point(aim.point)), frame.map(point), Some(aim)))
+}
 
 /// The centre of an element in its window, and on the output unless the nested
 /// compositor's control socket takes window-local points. An element without
@@ -26,8 +34,12 @@ pub(super) async fn place(
     xid: u64,
     token: TokenElement,
     delivery: DeliveryMode,
-) -> Result<((f64, f64), Option<AimedPoint>), Refusal> {
-    let placed = spawn_blocking(move || find(pid, xid, &token)).await;
+    seat: bool,
+) -> Result<((f64, f64), Placement), Refusal> {
+    let placed = spawn_blocking(move || find(pid, xid, &token, seat)).await;
+    if seat {
+        return super::worked(placed);
+    }
     placed.map_err(Refusal::task)?.map_err(|error| {
         if !delivery.is_foreground() {
             return BackgroundUnavailable::FocusedInputOnly.refusal();
@@ -43,13 +55,19 @@ fn no_pointer(error: &Error) -> Refusal {
     Refusal::new(RefusalCode::ForegroundUnavailable, detail).reason("no_pointer_fallback")
 }
 
-fn find(pid: u32, xid: u64, token: &TokenElement) -> Result<((f64, f64), Option<AimedPoint>)> {
+fn find(pid: u32, xid: u64, token: &TokenElement, seat: bool) -> Result<((f64, f64), Placement)> {
     // Refuses empty bounds, whose centre is a corner and not the element.
-    element_screen_center(pid, token, Some(xid))?;
+    let point = element_screen_center(pid, token, Some(xid))?;
+    if seat {
+        let (window, frame) = window_origins(xid, true)?;
+        let relative = |(x, y)| (point.0 - f64::from(x), point.1 - f64::from(y));
+        return Ok((relative(window), (Some(point), frame.map(relative), None)));
+    }
     if is_inject_mode() {
         // The control socket may report a content size smaller than the
         // surface it clicks, so the centre is not held to that size.
-        return Ok((element_local_center(pid, token, xid)?, None));
+        let local = element_local_center(pid, token, xid)?;
+        return Ok((local, (Some(point), Some(point), None)));
     }
     if let Some(gap) = element_pointer_gap(xid) {
         anyhow::bail!("{gap}");
@@ -57,9 +75,8 @@ fn find(pid: u32, xid: u64, token: &TokenElement) -> Result<((f64, f64), Option<
     if let Some(unplaced) = compositor::unplaced_refusal(xid) {
         return Err(unplaced);
     }
-    let (x, y) = checked_local_center(pid, token, xid)?;
-    let output = window_local_to_output(xid, x.round() as i32, y.round() as i32)?;
-    Ok(((x, y), Some(output)))
+    let local = checked_local_center(pid, token, xid)?;
+    Ok((local, aim(xid, local)?))
 }
 
 #[cfg(test)]

@@ -104,8 +104,11 @@ pub(crate) use pointer::tests::vptr_output_mode_tests as fake_pointer;
 pub(crate) use pointer::{click_focused, element_pointer_gap, PointerButton};
 pub use pointer::{drag, last_synth_cursor_pos, scroll, scroll_at};
 pub(crate) use text_keys::NOTHING_TYPED;
+#[cfg(test)]
+pub(crate) use windows::tests::remember_foreign_handle;
 pub(crate) use windows::{
-    focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
+    aim_window, focused_pid, list_windows_checked_with_note, window_for_recording, window_origins,
+    window_pid,
 };
 pub use windows::{
     list_windows_checked, list_windows_dispatch, window_geometry, window_local_to_output,
@@ -241,7 +244,7 @@ pub fn ensure_nested_session() {
 
 /// Retain a real in-flight operation for the worker cancellation tests.
 #[cfg(test)]
-async fn admitted_worker() -> (
+pub(crate) async fn admitted_worker() -> (
     cua_driver_core::wire::Wire,
     String,
     cua_driver_core::session::WorkerLease,

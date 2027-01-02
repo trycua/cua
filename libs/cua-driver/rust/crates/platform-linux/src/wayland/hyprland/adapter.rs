@@ -19,11 +19,16 @@ impl WaylandCompositor for Adapter {
         crate::wayland::is_wayland() && is_session()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, pid: Option<u32>, with_frame: bool) -> Outcome<Listing> {
         Outcome::when(is_session(), || {
-            let windows = list_windows().context("Hyprland window enumeration unavailable")?;
+            let (windows, frame) =
+                list_windows_with_frame().context("Hyprland window enumeration unavailable")?;
             let windows = windows.into_iter().map(listed).collect();
-            Ok((apply_pid_filter(windows, pid), None))
+            Ok((
+                apply_pid_filter(windows, pid),
+                None,
+                with_frame.then_some(frame),
+            ))
         })
     }
 

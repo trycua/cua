@@ -240,12 +240,16 @@ where
         };
         let deadline = deadline.min(Instant::now() + ATTESTED_ROUNDTRIP_TIMEOUT);
         let answered = self.sync();
-        if !poll_until(&mut self.queue, &mut self.state, deadline, |_| {
+        if !poll_until(&mut self.queue, &mut self.state, deadline, true, |_| {
             answered.is_set()
         })? {
-            return Err(RoundTripTimedOut.into());
+            anyhow::bail!("Wayland compositor did not answer a round trip in time");
         }
         Ok(())
+    }
+
+    pub(super) fn drain(&mut self, deadline: Instant) -> bool {
+        poll_until(&mut self.queue, &mut self.state, deadline, false, |_| false).unwrap_or(false)
     }
 
     /// `count` round trips: an object bound in one sends its state in the next.
@@ -265,7 +269,7 @@ where
         done: impl Fn(&S) -> bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            poll_until(&mut self.queue, &mut self.state, deadline, done)?,
+            poll_until(&mut self.queue, &mut self.state, deadline, true, done)?,
             "wayland capture timed out waiting for {what}"
         );
         Ok(())
@@ -299,18 +303,6 @@ const ATTESTED_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(1);
 /// with one (see [`crate::input::action`]).
 pub(super) const ATTESTED_POINTER_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// The connection may still be usable after a timeout.
-#[derive(Debug)]
-pub(super) struct RoundTripTimedOut;
-
-impl std::fmt::Display for RoundTripTimedOut {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("niri did not answer a Wayland round trip in time")
-    }
-}
-
-impl std::error::Error for RoundTripTimedOut {}
-
 /// Set when the `wl_display.sync` it was sent with is answered.
 #[derive(Clone, Default)]
 pub(super) struct Answered(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -341,6 +333,7 @@ fn poll_until<S: 'static>(
     queue: &mut wayland_client::EventQueue<S>,
     state: &mut S,
     deadline: Instant,
+    wait: bool,
     done: impl Fn(&S) -> bool,
 ) -> anyhow::Result<bool> {
     use anyhow::Context as _;
@@ -363,11 +356,11 @@ fn poll_until<S: 'static>(
         let fd = guard.connection_fd().as_raw_fd();
         let mut pfd = libc::pollfd {
             fd,
-            events: libc::POLLIN,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
             revents: 0,
         };
         let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        let n = unsafe { libc::poll(&mut pfd, 1, if wait { timeout_ms } else { 0 }) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -375,10 +368,14 @@ fn poll_until<S: 'static>(
             }
             return Err(err).context("poll on wayland fd failed");
         }
+        if !wait && (n == 0 || pfd.revents != libc::POLLIN) {
+            return Ok(n == 0);
+        }
         if n == 0 {
             continue;
         }
         match guard.read() {
+            Ok(0) if !wait => return Ok(false),
             Ok(_) => {}
             // Another reader (none in practice — one connection per capture)
             // or a spurious wakeup; loop and retry.
@@ -586,7 +583,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             stalled.to_string(),
-            "niri did not answer a Wayland round trip in time"
+            "Wayland compositor did not answer a round trip in time"
         );
         assert!(started.elapsed() < Duration::from_secs(1));
     }

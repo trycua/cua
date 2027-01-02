@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 /// `(x, y, width, height)` in layout coordinates.
 pub(super) type Bounds = (i32, i32, u32, u32);
 
-/// Enumerated windows, and a note for the caller when the list is degraded.
-pub(super) type Listing = (Vec<WindowInfo>, Option<String>);
+pub(crate) type Listing = (Vec<WindowInfo>, Option<String>, Option<Result<(i32, i32)>>);
+pub(super) type FramedPoint<T = AimedPoint> = (T, Option<(i32, i32)>);
 
 /// The input an adapter runs while it holds an input gate.
 pub(super) type Body<'a> = dyn FnMut(Request<'_>) -> Result<()> + 'a;
@@ -56,7 +56,7 @@ pub(super) trait WaylandCompositor: Sync {
 
     // ── Windows ──────────────────────────────────────────────────────────
 
-    fn list_windows(&self, _pid: Option<u32>) -> Outcome<Listing> {
+    fn list_windows(&self, _pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
         Outcome::NotApplicable
     }
 
@@ -232,7 +232,7 @@ pub(super) trait WaylandCompositor: Sync {
     }
 
     /// Layout point of window-local `(x, y)`; `None` aims at the centre.
-    fn aim(&self, _id: u64, _local: Option<(i32, i32)>) -> Outcome<AimedPoint> {
+    fn aim(&self, _id: u64, _local: Option<(i32, i32)>, _report: bool) -> Outcome<FramedPoint> {
         Outcome::NotApplicable
     }
 

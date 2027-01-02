@@ -4,13 +4,15 @@
 //! What a window handle resolves to: its process, geometry, class and output
 //! position.
 
-use super::compositor::{ask, owner, owner_route, Bounds};
+use super::compositor::{ask, owner, owner_route, Bounds, FramedPoint, Listing};
 use super::compositor_peer::session;
 use super::cua_compositor::{apply_inject_geometry, inject_geometry, is_inject_mode};
 use super::gate::AimedPoint;
 use super::identity::identity_for;
 use super::identity::remember_listed_windows;
 use super::identity::windows as ids;
+use super::identity::{lookup_identity, ToplevelIdentity as Label};
+use super::logical_layout::desktop_frame;
 use super::{compositor_peer, ext_toplevel, hyprland, is_wayland, kwin, sway_ipc, window_tree};
 use crate::foreign_toplevel_pid::{
     match_atspi_exact, AtspiCandidate, ToplevelInput, ToplevelMatch,
@@ -18,7 +20,7 @@ use crate::foreign_toplevel_pid::{
 use crate::routes::{Backend, Outcome, LISTING_ROUTES, WINDOW_PID_ROUTES};
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use crate::x11::WindowInfo;
-use anyhow::Context as _;
+use anyhow::{anyhow, bail, Context as _, Result};
 use std::collections::HashSet;
 
 /// Translate window-local screenshot coordinates into compositor output
@@ -27,18 +29,40 @@ use std::collections::HashSet;
 /// carries the rectangle used, so the pointer gate refuses if the window moved
 /// before the input is sent.
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
+    aim_window(window_id, (x, y), false).map(|(point, _)| point)
+}
+
+pub(crate) fn aim_window(window_id: u64, (x, y): (i32, i32), report: bool) -> Result<FramedPoint> {
     let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
-        owner.aim(window_id, Some((x, y)))
+        owner.aim(window_id, Some((x, y)), report)
     });
     match aimed {
         Outcome::Done(point) => Ok(point),
         Outcome::Refused(error) => Err(error),
-        Outcome::NotApplicable => Ok(window_geometry(window_id)
-            .map_or((x, y), |(window_x, window_y, _, _)| {
-                (window_x.saturating_add(x), window_y.saturating_add(y))
-            })
-            .into()),
+        Outcome::NotApplicable => {
+            let ((left, top), origin) = window_origins(window_id, report)?;
+            let (x, y) = (left.saturating_add(x), top.saturating_add(y));
+            let frame = origin.map(|(ox, oy)| (x.saturating_sub(ox), y.saturating_sub(oy)));
+            Ok(((x, y).into(), frame))
+        }
     }
+}
+
+pub(crate) fn window_origins(id: u64, report: bool) -> Result<FramedPoint<(i32, i32)>> {
+    let Some((backend, owner)) = owner_route() else {
+        let (x, y, ..) = window_geometry(id).unwrap_or_default();
+        let frame = report.then(desktop_frame).and_then(Result::ok);
+        return Ok(((x, y), frame.map(|f| f.map_or((0, 0), |f| (f.x, f.y)))));
+    };
+    let missing = || anyhow!("foreground_unavailable: window {id} has no on-screen geometry");
+    let (windows, _, frame) = match owner.list_windows(None, report) {
+        Outcome::Done(listing) => listing,
+        Outcome::Refused(e) => bail!("foreground_unavailable: window {id} geometry: {e:#}"),
+        Outcome::NotApplicable => return Err(missing()),
+    };
+    let label = || (backend == Backend::Umbriel).then(|| lookup_identity(id, false))?;
+    let (x, y, ..) = bounds(id, &windows, label).ok_or_else(missing)?;
+    Ok(((x, y), frame.and_then(Result::ok)))
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
@@ -61,16 +85,19 @@ pub fn window_geometry(window_id: u64) -> Option<Bounds> {
         }
     }
 
-    let mut windows = list_windows_dispatch(None);
-    windows.retain(|window| window.width > 0 && window.height > 0);
-    let listed = windows.iter().find(|window| window.xid == window_id);
+    bounds(window_id, &list_windows_dispatch(None), || identity)
+}
+
+fn bounds(id: u64, list: &[WindowInfo], label: impl FnOnce() -> Option<Label>) -> Option<Bounds> {
+    let listed = list.iter().find(|window| window.xid == id);
     let window = listed.or_else(|| {
-        identity.as_ref()?.find(
-            windows.iter(),
+        label()?.find(
+            list.iter().filter(|w| w.width > 0 && w.height > 0),
             |window| (undecorated_native_title(window), &window.app_name),
             true,
         )
     })?;
+    (window.width > 0 && window.height > 0).then_some(())?;
     Some((window.x, window.y, window.width, window.height))
 }
 
@@ -187,7 +214,7 @@ pub(super) fn apply_pid_filter(
 /// `Err` instead of collapsing them to an empty list, so security-critical
 /// guards (such as [`crate::security_prompt`]) fail closed.
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
-    list_windows_checked_with_note(filter_pid).map(|(windows, _)| windows)
+    list_windows_checked_with_note(filter_pid, false).map(|(windows, ..)| windows)
 }
 
 fn check_missing_wayland_display() -> Option<String> {
@@ -258,18 +285,19 @@ fn check_missing_wayland_display() -> Option<String> {
 /// helper because of a desktop-entry mismatch).
 pub(crate) fn list_windows_checked_with_note(
     filter_pid: Option<u32>,
-) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
+    with_frame: bool,
+) -> anyhow::Result<Listing> {
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
     if !is_wayland() {
         return crate::x11::list_windows_checked(filter_pid)
-            .map(|windows| (windows, None))
+            .map(|windows| (windows, None, None))
             .context("X11 window enumeration unavailable");
     }
     let full_since = filter_pid.is_none().then(std::time::Instant::now);
     let result = ask(&LISTING_ROUTES, |compositor| {
-        compositor.list_windows(filter_pid)
+        compositor.list_windows(filter_pid, with_frame)
     })
     .unwrap_or_refuse(|| {
         anyhow::anyhow!("no Linux window enumeration route applies to this desktop")
@@ -498,7 +526,7 @@ fn native_windows_for_pid(windows: Vec<WindowInfo>, pid: u32) -> Option<Vec<Wind
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(in crate::wayland) fn window(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {
@@ -514,6 +542,41 @@ pub(super) mod tests {
             width: 0,
             height: 0,
         }
+    }
+
+    pub(crate) fn remember_foreign_handle(id: u64, title: &str, app: &str) {
+        ids().name(id, title, app);
+    }
+
+    #[test]
+    fn a_foreign_handle_needs_one_sized_match_and_cannot_override_a_listed_id() {
+        let label = || {
+            Some(Label {
+                title: "Editor".into(),
+                app_id: "app".into(),
+            })
+        };
+        let placed = |id, title: &str| {
+            window_info(
+                id,
+                None,
+                "app".into(),
+                title.into(),
+                true,
+                (10, 20, 300, 200),
+            )
+        };
+        let mut windows = [
+            placed(7, "Editor [app]"),
+            placed(8, "Editor"),
+            placed(9, "Other"),
+        ];
+        windows[1].width = 0;
+        assert_eq!(bounds(10, &windows, label), Some((10, 20, 300, 200)));
+        assert_eq!(bounds(10, &windows, || None), None);
+        assert!(bounds(8, &windows, || panic!("an existing id is final")).is_none());
+        windows[2].title = "Editor".into();
+        assert_eq!(bounds(10, &windows, label), None);
     }
 
     #[test]

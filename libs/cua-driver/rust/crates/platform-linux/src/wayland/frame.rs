@@ -5,7 +5,7 @@
 
 use super::geometry::Rect;
 use crate::routes::Backend;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use cua_driver_core::os::Monitor;
 
 const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
@@ -93,20 +93,22 @@ impl DesktopFrame {
 }
 
 impl Backend {
-    pub(super) fn desktop_frame(self, outputs: Vec<FrameOutput>) -> Result<DesktopFrame> {
-        let first = outputs
-            .first()
-            .with_context(|| format!("{self:?} has no enabled output"))?;
-        let (mut x, mut y) = (first.x, first.y);
+    pub(super) fn frame_bounds(
+        self,
+        rects: impl IntoIterator<Item = Result<(i32, i32, u32, u32)>>,
+    ) -> Result<(i32, i32, u32, u32)> {
+        let (mut x, mut y, mut any) = (i32::MAX, i32::MAX, false);
         let (mut right, mut bottom) = (i64::MIN, i64::MIN);
-        let mut scale = first.scale;
-        for output in &outputs {
-            x = x.min(output.x);
-            y = y.min(output.y);
-            right = right.max(output.rect().right());
-            bottom = bottom.max(output.rect().bottom());
-            scale = scale.max(output.scale);
+        for rect in rects {
+            let (rx, ry, rw, rh) = rect?;
+            (x, y, any) = (x.min(rx), y.min(ry), true);
+            right = right.max(i64::from(rx) + i64::from(rw));
+            bottom = bottom.max(i64::from(ry) + i64::from(rh));
         }
+        if !any && self == Self::Umbriel {
+            bail!("Umbriel has no enabled powered output");
+        }
+        anyhow::ensure!(any, "{self:?} has no enabled output");
         let width = u32::try_from(right - i64::from(x))?;
         let height = u32::try_from(bottom - i64::from(y))?;
         let valid = match self {
@@ -116,6 +118,13 @@ impl Backend {
         if !valid {
             bail!("{self:?} outputs span {width}x{height} logical pixels, too large for one desktop frame");
         }
+        Ok((x, y, width, height))
+    }
+
+    pub(super) fn desktop_frame(self, outputs: Vec<FrameOutput>) -> Result<DesktopFrame> {
+        let rects = outputs.iter().map(|o| Ok((o.x, o.y, o.width, o.height)));
+        let (x, y, width, height) = self.frame_bounds(rects)?;
+        let scale = outputs.iter().fold(outputs[0].scale, |s, o| s.max(o.scale));
         Ok(DesktopFrame {
             x,
             y,

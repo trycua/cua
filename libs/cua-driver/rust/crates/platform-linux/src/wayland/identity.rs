@@ -291,10 +291,15 @@ impl ToplevelIdentity {
 }
 
 pub(super) fn identity_for(id: u64) -> Option<ToplevelIdentity> {
+    lookup_identity(id, true)
+}
+
+pub(super) fn lookup_identity(id: u64, read_tree: bool) -> Option<ToplevelIdentity> {
     windows()
         .label(id)
         .or_else(|| {
-            window_tree::by_id(id).map(|window| ToplevelIdentity {
+            let window = read_tree.then(|| window_tree::by_id(id))??;
+            Some(ToplevelIdentity {
                 title: window.title,
                 app_id: window.app_id,
             })

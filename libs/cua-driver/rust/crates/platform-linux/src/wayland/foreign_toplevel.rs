@@ -7,7 +7,7 @@
 use super::capture::{capture_output, oriented_output, surface_identity_unproven};
 use super::compositor::{Focused, Listing, WaylandCompositor, FOCUS_CONFIRM_CAP};
 use super::compositor_peer::session;
-use super::connection::{exposed, Client, ProtocolUnsupported, RoundTripTimedOut, State};
+use super::connection::{exposed, Client, ProtocolUnsupported, State};
 use super::cua_compositor::is_inject_mode;
 use super::geometry::{crop_to_rect, Rect};
 use super::identity::windows as ids;
@@ -104,13 +104,7 @@ fn unplaced(tl: &LiveToplevel) -> WindowInfo {
 
 /// Why a round trip of a foreground transaction failed.
 fn unanswered(error: anyhow::Error) -> anyhow::Error {
-    if error.is::<RoundTripTimedOut>() {
-        anyhow::anyhow!(
-            "foreground_unavailable: Wayland compositor did not answer a round trip in time"
-        )
-    } else {
-        anyhow::anyhow!("foreground_unavailable: {error:#}")
-    }
+    anyhow::anyhow!("foreground_unavailable: {error:#}")
 }
 
 fn snapshot_toplevels(state: &State) -> Vec<LiveToplevel> {
@@ -421,8 +415,8 @@ impl WaylandCompositor for Adapter {
         super::is_wayland()
     }
 
-    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
-        generic_windows(pid).map(|windows| (windows, None)).into()
+    fn list_windows(&self, pid: Option<u32>, _with_frame: bool) -> Outcome<Listing> {
+        generic_windows(pid).map(|ws| (ws, None, None)).into()
     }
 
     fn activate(&self, req: Request<'_>, id: u64, _pid: Option<u32>) -> Outcome<()> {

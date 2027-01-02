@@ -83,6 +83,7 @@ fn an_element_click_moves_the_cursor_and_skips_empty_bounds() {
     let show = |bounds| {
         let token = token(bounds);
         let place = placement(element_screen_center(42, &token, Some(7)), 7);
+        let screen = place.expect("bounds never refuse the click");
         let aim = Aim {
             xid: 7,
             press: Press {
@@ -91,7 +92,8 @@ fn an_element_click_moves_the_cursor_and_skips_empty_bounds() {
                 modifiers: Vec::new(),
             },
             seat: None,
-            screen: place.expect("bounds never refuse the click"),
+            screen,
+            reported_screen: screen,
             target: Target::Element {
                 token: Box::new(token),
                 way: Way::Act,

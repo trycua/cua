@@ -89,7 +89,7 @@ pub use cua_compositor::{
     inject_press_key, inject_scroll, inject_type_text, is_inject_mode, InjectDrag,
 };
 pub use gate::AimedPoint;
-pub(crate) use identity::without_popups;
+pub(crate) use identity::{listed_window_owner, without_popups};
 pub use identity::{
     observed_window_origin, remember_observed_window_origins, window_was_listed_for_pid,
 };

@@ -3,12 +3,23 @@
 
 //! What lies over the point a pointer action names, from the window list.
 
-use crate::windows::{on_screen_descriptions, OnScreenWindows, WindowDescription};
+use super::px_frame;
+use crate::{
+    input::ax_actions::wait_for_ax,
+    windows::{self, on_screen_descriptions, Cover, OnScreenWindows, WindowDescription},
+};
 use cua_driver_core::{
     action_record::EscalationKind,
     desktop_pointer::{self, WindowUnderPoint},
-    os::{Refusal, RefusalCode},
+    desktop_state::Window,
+    os::{PixelPoint, Refusal, RefusalCode},
+    security_prompt::PromptInput,
 };
+use std::time::{Duration, Instant};
+
+/// How long a window that was brought forward may take to come over the point,
+/// also with a switch to its Space.
+const RAISE_SETTLE: Duration = Duration::from_secs(1);
 
 /// The topmost ordinary window at a screen point, the driver's own left out. `windows` is front to
 /// back.
@@ -117,6 +128,80 @@ fn own_popup_refusal(window_id: u32, cover: &WindowDescription, host: Option<u32
     .target(cover.pid as u32, u64::from(window_id))
 }
 
+/// Wait until a real press at `point` reaches `window`. Its app orders it to
+/// the front in a run-loop turn of its own, after it reports the focus, and a
+/// press sent before that goes to the window still on top. `raise` asks once
+/// more. A window that stays covered is refused.
+pub(super) fn await_reachable(
+    prompt: PromptInput,
+    (pid, window): (i32, u32),
+    point: (f64, f64),
+    raise: impl FnOnce(),
+) -> Result<(), Refusal> {
+    let reaches = || windows::press_cover(pid, window, point.0, point.1) == Cover::Uncovered;
+    if reaches() {
+        return Ok(());
+    }
+    // A security prompt over the point keeps its own refusal.
+    crate::security_prompt::refuse_point(prompt, point.0, point.1)?;
+    if raised_within(RAISE_SETTLE, reaches, raise) {
+        return Ok(());
+    }
+    refuse_unreachable((pid, window), point)
+}
+
+fn raised_within(cap: Duration, reaches: impl Fn() -> bool, raise: impl FnOnce()) -> bool {
+    raise();
+    wait_for_ax(Instant::now() + cap, || reaches().then_some(())).is_some()
+}
+
+/// Refuse a real press at `point` that would not reach `window` now.
+pub(super) fn refuse_unreachable(
+    (pid, window): (i32, u32),
+    (x, y): (f64, f64),
+) -> Result<(), Refusal> {
+    let cover = windows::press_cover(pid, window, x, y);
+    if cover == Cover::Uncovered {
+        return Ok(());
+    }
+    let bounds = windows::window_bounds_by_id(window).ok_or_else(|| windows::gone(window))?;
+    let local = (x - bounds.x, y - bounds.y);
+    uncovered((pid, window, &bounds), (x, y), local, cover, app_of)
+}
+
+pub(super) fn app_of(window: Window) -> Option<String> {
+    let id = u32::try_from(window.id).ok()?;
+    windows::describe_window(id).map(|window| window.app_name)
+}
+
+/// Whether the real pointer reaches window `id` at `screen`. The `cover` was
+/// read just now; `app_of` names the app of the window on top.
+pub(super) fn uncovered(
+    (pid, id, bounds): (i32, u32, &windows::WindowBounds),
+    screen: (f64, f64),
+    local: (f64, f64),
+    cover: Cover,
+    app_of: impl FnOnce(Window) -> Option<String>,
+) -> Result<(), Refusal> {
+    let refusal = match cover {
+        Cover::Uncovered => return Ok(()),
+        // Closed, minimized, hidden or on another Space.
+        Cover::TargetMissing => windows::gone(id),
+        Cover::PointOutsideTarget => px_frame::outside(id, local, bounds),
+        Cover::Covered(by) => {
+            let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
+            let app = app_of(by).filter(|name| !name.is_empty() && by.pid != pid as u32);
+            let owner = app.unwrap_or_else(|| "the same app".into());
+            let detail = format!("window {} of {owner} lies over the point", by.id);
+            Refusal::new(RefusalCode::TargetOccluded, detail).at(PixelPoint {
+                window: whole(local),
+                screen: Some(whole(screen)),
+            })
+        }
+    };
+    Err(refusal.target(pid as u32, u64::from(id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +236,54 @@ mod tests {
         assert!(hosted.to_string().contains("window 77 lists"), "{hosted}");
         let alone = own_popup_refusal(77, &menu, None).to_string();
         assert!(alone.contains("501") && !alone.contains("lists"), "{alone}");
+    }
+
+    #[test]
+    fn the_real_pointer_moves_only_to_a_point_the_window_shows() {
+        let bounds = windows::WindowBounds {
+            x: 100.0,
+            y: 200.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let check = |cover, app: Option<&str>| {
+            let target = (42, 7, &bounds);
+            uncovered(target, (120.0, 240.0), (20.0, 40.0), cover, |_| {
+                app.map(str::to_owned)
+            })
+        };
+        assert!(check(Cover::Uncovered, None).is_ok());
+        let over = |pid, id| Cover::Covered(Window { pid, id });
+        for (cover, app, code, said) in [
+            (Cover::TargetMissing, None, "window_not_found", "closed"),
+            (
+                Cover::PointOutsideTarget,
+                None,
+                "invalid_arguments",
+                "outside window 7",
+            ),
+            (over(99, 55), Some("Finder"), "target_occluded", "Finder"),
+            (over(99, 55), Some("Finder"), "target_occluded", "window 55"),
+            (over(42, 9), Some(""), "target_occluded", "the same app"),
+        ] {
+            let refusal = check(cover, app).expect_err("the point does not show the window");
+            assert_eq!(refusal.code(), code, "{cover:?}");
+            assert!(refusal.to_string().contains(said), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_window_still_covered_after_its_raise_is_not_pressed() {
+        use std::cell::Cell;
+        let (raised, reads) = (Cell::new(0), Cell::new(0));
+        let raise = || raised.set(raised.get() + 1);
+        let on_third_read = || {
+            reads.set(reads.get() + 1);
+            raised.get() == 1 && reads.get() == 3
+        };
+        assert!(raised_within(Duration::from_secs(5), on_third_read, raise));
+        assert_eq!((raised.get(), reads.get()), (1, 3));
+        assert!(!raised_within(Duration::ZERO, || false, raise));
+        assert_eq!(raised.get(), 2);
     }
 }

@@ -26,8 +26,8 @@ pub(crate) use cache::{
     thread_ipc_counters_for_test, thread_presence_lookups_for_test, WINDOW_CACHE_TEST_LOCK,
 };
 pub(crate) use covering::{
-    is_visible_window, same_app_surface_over_in, same_app_surface_over_targeted, window_covering,
-    Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
+    is_visible_window, press_cover, same_app_surface_over_in, same_app_surface_over_targeted,
+    window_covering, Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
 };
 #[cfg(test)]
 pub(crate) use services::{

@@ -84,12 +84,10 @@ class SandboxHandler:
         return ""
 
     async def left_mouse_down(self, x: Optional[int] = None, y: Optional[int] = None) -> None:
-        if x is not None and y is not None:
-            await self._sb.mouse.mouse_down(x, y)
+        await self._sb.mouse.mouse_down(x, y)
 
     async def left_mouse_up(self, x: Optional[int] = None, y: Optional[int] = None) -> None:
-        if x is not None and y is not None:
-            await self._sb.mouse.mouse_up(x, y)
+        await self._sb.mouse.mouse_up(x, y)
 
 
 def is_sandbox(obj: Any) -> bool:

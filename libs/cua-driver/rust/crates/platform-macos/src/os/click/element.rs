@@ -571,6 +571,10 @@ impl AdmittedClick {
         }
         let center = self.pointer_center()?;
         click.prove().map_err(|error| click.failed(error))?;
+        if !click.modifiers.is_empty() {
+            front.await_reachable(click.prompt, center)?;
+        }
+        let reachable = || front.prove_reachable(center);
         let sent = front.send(|| {
             if click.modifiers.is_empty() {
                 return click.routed_click(center, None);
@@ -578,7 +582,7 @@ impl AdmittedClick {
             let modifiers: Vec<&str> = click.modifiers.iter().map(String::as_str).collect();
             let button = super::pointer(&click.button);
             let (prompt, count) = (click.prompt, click.count);
-            click_desktop(prompt, center, button, count, &modifiers, true, &|| Ok(()))
+            click_desktop(prompt, center, button, count, &modifiers, true, &reachable)
         });
         sent.map_err(|error| click.failed(error))?;
         let mut sent = click.clicked(center);

@@ -19,6 +19,7 @@ mod parent;
 mod pixels;
 mod sck;
 mod shared_display;
+mod shared_window;
 mod tool;
 mod visibility;
 
@@ -323,6 +324,103 @@ fn shared_display_hands_off(skip: &ShotAttempt) -> bool {
     skip.outcome != AttemptOutcome::SkippedBudget
 }
 
+/// Try a caller-staged single-window frame first, then a caller-staged display
+/// crop, returning immediately on acceptance. Declined attempts are recorded
+/// and handed back so the caller can continue with the full `deadline` intact.
+#[allow(clippy::type_complexity)]
+fn try_staged_frames<W, D, FWindow, FDisplay>(
+    window_handoff: Option<W>,
+    display_handoff: Option<D>,
+    deadline: Instant,
+    recorder: &ShotRecorder,
+    try_window: FWindow,
+    try_display: FDisplay,
+) -> Result<(ShotRead, Option<WindowDescription>), (Option<ShotAttempt>, Option<ShotAttempt>)>
+where
+    FWindow: FnOnce(W) -> Result<(RawCapture, WindowDescription), shared_display::SkipReason>,
+    FDisplay: FnOnce(
+        D,
+        Instant,
+    ) -> Result<
+        (RawCapture, WindowDescription, shared_display::StepTimings),
+        (shared_display::SkipReason, shared_display::StepTimings),
+    >,
+{
+    let mut shared_window_skip = None;
+    if let Some(handoff) = window_handoff {
+        let attempt_started = Instant::now();
+        let _stage = recorder.begin(shared_window::BACKEND_NAME);
+        let elapsed_ms =
+            || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match try_window(handoff) {
+            Ok((pixels, now)) => {
+                let attempt = shared_window::ok_attempt(elapsed_ms());
+                recorder.record(attempt.clone());
+                let b = now.bounds.clone();
+                return Ok((
+                    ShotRead {
+                        shot: Ok(WindowShot {
+                            pixels,
+                            extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
+                            composited: false,
+                            overlay: None,
+                        }),
+                        attempts: vec![attempt],
+                    },
+                    Some(now),
+                ));
+            }
+            Err(reason) => {
+                let skip = shared_window::skip_attempt(reason, elapsed_ms());
+                recorder.record(skip.clone());
+                shared_window_skip = Some(skip);
+            }
+        }
+    }
+    let mut shared_display_skip = None;
+    if let Some(handoff) = display_handoff {
+        let attempt_started = Instant::now();
+        let _stage = recorder.begin(shared_display::BACKEND_NAME);
+        let elapsed_ms =
+            || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match try_display(handoff, deadline) {
+            Ok((pixels, now, timings)) => {
+                // `try_crop_window` already resolved and cached `seen`'s parent
+                // via `parent::query_window_parent_cached_within` and confirmed
+                // `now` matches `seen` (`window_id`, `pid`, `layer`, bounds),
+                // so skip calling `parent::prewarm_if_eligible` a second time.
+                let attempt = shared_display::ok_attempt(elapsed_ms(), &timings);
+                recorder.record(attempt.clone());
+                let b = now.bounds.clone();
+                let mut attempts = Vec::with_capacity(2);
+                if let Some(skip) = shared_window_skip {
+                    attempts.push(skip);
+                }
+                attempts.push(attempt);
+                return Ok((
+                    ShotRead {
+                        shot: Ok(WindowShot {
+                            pixels,
+                            extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
+                            composited: true,
+                            overlay: None,
+                        }),
+                        attempts,
+                    },
+                    Some(now),
+                ));
+            }
+            Err((reason, timings)) => {
+                let skip =
+                    shared_display::skip_attempt_with_timings(reason, elapsed_ms(), Some(&timings));
+                recorder.record(skip.clone());
+                shared_display_skip = Some(skip);
+            }
+        }
+    }
+    Err((shared_window_skip, shared_display_skip))
+}
+
 /// Run native capture routing after a `shared_display` attempt, unless it
 /// was declined because WindowServer is saturated (see
 /// [`shared_display_hands_off`]). With no staged frame (`None`) native
@@ -356,7 +454,10 @@ fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duratio
     // A `shared_display` budget skip ends the capture without native
     // fallback, so it counts as `timed_out` when no native backend ran; once
     // native backends ran, their own outcomes decide.
-    let is_native = |attempt: &ShotAttempt| attempt.backend != shared_display::BACKEND_NAME;
+    let is_native = |attempt: &ShotAttempt| {
+        attempt.backend != shared_display::BACKEND_NAME
+            && attempt.backend != shared_window::BACKEND_NAME
+    };
     let native_ran = attempts
         .iter()
         .any(|attempt| is_native(attempt) && attempt.outcome != Disabled);
@@ -440,49 +541,45 @@ fn capture_window(
             );
         }
     }
-    let mut shared_display_skip = None;
-    if let Some(handoff) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
-        let attempt_started = Instant::now();
-        let _stage = recorder.begin(shared_display::BACKEND_NAME);
-        let elapsed_ms =
-            || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match shared_display::try_crop_window(
-            seen,
-            off_space,
-            &handoff.root,
-            &handoff.path,
-            handoff.info.as_ref(),
-            deadline,
-        ) {
-            Ok((pixels, now, timings)) => {
-                // `try_crop_window` already resolved and cached `seen`'s parent
-                // via `parent::query_window_parent_cached_within` and confirmed
-                // `now` matches `seen` (`window_id`, `pid`, `layer`, bounds),
-                // so skip calling `parent::prewarm_if_eligible` a second time.
-                let attempt = shared_display::ok_attempt(elapsed_ms(), &timings);
-                recorder.record(attempt.clone());
-                let b = now.bounds.clone();
-                return (
-                    ShotRead {
-                        shot: Ok(WindowShot {
-                            pixels,
-                            extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
-                            composited: true,
-                            overlay: None,
-                        }),
-                        attempts: vec![attempt],
-                    },
-                    Some(now),
-                );
-            }
-            Err((reason, timings)) => {
-                let skip =
-                    shared_display::skip_attempt_with_timings(reason, elapsed_ms(), Some(&timings));
-                recorder.record(skip.clone());
-                shared_display_skip = Some(skip);
-            }
-        }
-    }
+    // Consume both single-use handoffs up front so a later retake cannot reuse
+    // an older staged display frame after a staged window frame was returned.
+    let window_handoff = cua_driver_core::desktop_state::Dispatch::take_window_frame();
+    let display_handoff = cua_driver_core::desktop_state::Dispatch::take_display_frame();
+    let (shared_window_skip, shared_display_skip) = match try_staged_frames(
+        window_handoff,
+        display_handoff,
+        deadline,
+        recorder,
+        |handoff| {
+            let info = handoff
+                .info
+                .as_ref()
+                .ok_or(shared_display::SkipReason::InvalidFrame)?;
+            let now_uptime =
+                shared_window::current_uptime_ns().ok_or(shared_display::SkipReason::Stale)?;
+            shared_window::try_use_window_frame(
+                seen,
+                off_space,
+                &handoff.root,
+                &handoff.path,
+                info,
+                now_uptime,
+            )
+        },
+        |handoff, d| {
+            shared_display::try_crop_window(
+                seen,
+                off_space,
+                &handoff.root,
+                &handoff.path,
+                handoff.info.as_ref(),
+                d,
+            )
+        },
+    ) {
+        Ok(done) => return done,
+        Err(skips) => skips,
+    };
     let id = seen.window_id;
     let unplaced = |image: RgbaFrame| {
         let native = image.dimensions().map_err(Miss::error)?;
@@ -513,7 +610,7 @@ fn capture_window(
             ))
         }
     };
-    let (taken, attempts) = route_after_shared_display(
+    let (taken, mut attempts) = route_after_shared_display(
         off_space,
         tool::disabled(),
         deadline,
@@ -522,6 +619,9 @@ fn capture_window(
         ask,
         recorder,
     );
+    if let Some(skip) = shared_window_skip {
+        attempts.insert(0, skip);
+    }
     let (read, verified) = finalize_capture(
         id,
         off_space,

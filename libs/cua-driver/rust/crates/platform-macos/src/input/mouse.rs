@@ -2335,6 +2335,21 @@ mod tests {
         }
     }
 
+    /// A window that is no longer on top takes no press, and no click is
+    /// reported.
+    #[test]
+    fn a_failed_check_before_the_press_leaves_only_the_pointer_move() {
+        let capture = Capture::start(true);
+        let (allow, left) = (PromptInput::Allow, PointerButton::Left);
+        let covered = || -> anyhow::Result<()> { anyhow::bail!("another window lies over it") };
+        let sent = click_desktop(allow, (5.0, 5.0), left, 2, &[], false, &covered);
+        assert!(sent.unwrap_err().to_string().contains("lies over"));
+        assert_eq!(
+            capture.posted(),
+            [Posted::new("MouseMoved", PostRoute::Hid, 0)]
+        );
+    }
+
     #[test]
     fn window_less_right_click_posts_one_down_up_pair() {
         let capture = Capture::start(true);

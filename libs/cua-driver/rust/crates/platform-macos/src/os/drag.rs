@@ -249,6 +249,7 @@ impl Native {
 impl Native {
     fn real_drag(&self, front: &Guard, act: &Act) -> anyhow::Result<DeliveryOutcome> {
         let (pid, prompt) = (act.input.pid as i32, act.input.call.prompt);
+        front.await_reachable(prompt, act.aim.from().screen)?;
         front.send(|| {
             posted(self, act, |gesture, observe| {
                 drag_foreground(prompt, gesture, observe)

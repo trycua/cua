@@ -5,7 +5,7 @@
 //! action opened is read after that.
 
 use super::{
-    front,
+    cover, front,
     menu::MenuHold,
     text::{is_browser_pid, SELECTED_RANGE},
 };
@@ -29,6 +29,7 @@ use crate::{
 use cua_driver_core::{
     desktop_state::{DesktopMode, Dispatch, Window},
     os::{AfterRelease, Refusal, RefusalCode},
+    security_prompt::PromptInput,
 };
 use std::{
     cell::Cell,
@@ -181,6 +182,28 @@ impl Guard {
             Some(hold) => hold.send(action),
             None => action(),
         }
+    }
+
+    /// Wait until a real press at `point` reaches the window that came forward,
+    /// before any pointer moves. Call it outside [`Self::send`], whose proof of
+    /// the focus must follow the wait.
+    pub(crate) fn await_reachable(
+        &self,
+        prompt: PromptInput,
+        point: (f64, f64),
+    ) -> Result<(), Refusal> {
+        match &self.hold {
+            Some(hold) => cover::await_reachable(prompt, hold.window(), point, || hold.raise()),
+            None => Ok(()),
+        }
+    }
+
+    /// The same proof with no wait, right before the press.
+    pub(crate) fn prove_reachable(&self, point: (f64, f64)) -> anyhow::Result<()> {
+        if let Some(hold) = &self.hold {
+            cover::refuse_unreachable(hold.window(), point)?;
+        }
+        Ok(())
     }
 
     /// Whether the window did come forward. Otherwise the input is addressed

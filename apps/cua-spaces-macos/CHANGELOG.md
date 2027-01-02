@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.47.1](https://github.com/trycua/cua/compare/cua-spaces-v0.47.0...cua-spaces-v0.47.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-web:** keep command blocks and nested lists inside list items in chat ([#12003](https://github.com/trycua/cua/issues/12003)) ([9a0c9bf](https://github.com/trycua/cua/commit/9a0c9bf8bb5f55133b76fc0692bf8163e75077b7))
+
+## [0.47.0](https://github.com/trycua/cua/compare/cua-spaces-v0.46.80...cua-spaces-v0.47.0) (2027-01-01)
+
+
+### Features
+
+* **cua-relay:** cap all relayed traffic per month ([#11989](https://github.com/trycua/cua/issues/11989)) ([24fe780](https://github.com/trycua/cua/commit/24fe7809bad7f7a7e1d4556218803d79977852c2))
+* **cua-sdk:** download a byte range of a guest file ([#11986](https://github.com/trycua/cua/issues/11986)) ([b67177a](https://github.com/trycua/cua/commit/b67177ac5fab1aaf79f0919c40e2d5f4dafb4911))
+
+
+### Bug Fixes
+
+* **cua-sdk:** report agent links without their Markdown markers ([#11966](https://github.com/trycua/cua/issues/11966)) ([330b733](https://github.com/trycua/cua/commit/330b73328e7efa796cbc57f3e7a96fb65c966dde))
+* **cua-spaces-desktop:** keep the notifications poll alive and bounded when the daemon hangs ([#11984](https://github.com/trycua/cua/issues/11984)) ([71a8a57](https://github.com/trycua/cua/commit/71a8a57e17a0f7abdf3b68861797e8260ca815b4))
+
 ## [0.46.80](https://github.com/trycua/cua/compare/cua-spaces-v0.46.79...cua-spaces-v0.46.80) (2027-01-01)
 
 

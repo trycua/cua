@@ -2494,6 +2494,91 @@ fn run_web_type_text_verification(spec: &BrowserSpec) {
     });
 }
 
+/// A foreground pixel click on a window that another app covers brings it
+/// forward and presses the page once, every time. The press used to go out
+/// while the browser still was inactive or behind, so the page only showed the
+/// hover, in more than half of the clicks. One round would often miss that.
+#[cfg(target_os = "macos")]
+fn run_foreground_covered_pixel_click(spec: &BrowserSpec) {
+    const ROUNDS: usize = 10;
+    let scenario = format!("macos-{}-standalone-foreground-covered-click", spec.name);
+    let case = CaseSpec::delivered(
+        scenario.clone(),
+        spec.name.clone(),
+        "standalone-chromium",
+        "foreground_covered_pixel_click",
+        Targeting::Px,
+        Delivery::Foreground,
+        Scope::Window,
+        DriverRoute::MacosCgEventHid,
+        vec![OracleKind::FixtureState],
+    );
+    execute_case(case, |evidence| {
+        let mut fixture = launch_browser_with_html(spec, &scenario, standalone_canvas_html());
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        wait_for_text(&fixture.server, "canvas-point", "canvas=idle");
+        let sentinel = ForegroundSentinel::launch(&mut fixture.driver);
+        let target = TargetWindow {
+            pid: fixture.pid,
+            native_id: fixture.window_id,
+        };
+        let session = format!("standalone-foreground-covered-click-{}", fixture.pid);
+        fixture.driver.start_behavior_recording();
+        for round in 1..=ROUNDS {
+            sentinel
+                .prepare_background_observation(&mut fixture.driver, target)
+                .expect("cover the browser window");
+            let state = fixture.driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": fixture.pid as i64,
+                    "window_id": fixture.window_id,
+                    "session": session,
+                }),
+            );
+            assert!(!state.is_error(), "window capture: {}", state.raw);
+            let shot = state.structured();
+            let at = |key: &str, fraction: f64| {
+                let size = shot[key]
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("window capture has no {key}: {}", state.raw));
+                (size * fraction).round()
+            };
+            let click = fixture.driver.call(
+                "click",
+                serde_json::json!({
+                    "session": session,
+                    "pid": fixture.pid as i64,
+                    "window_id": fixture.window_id,
+                    "x": at("screenshot_width", 0.5),
+                    "y": at("screenshot_height", 0.75),
+                    "capture_id": shot["capture_id"].as_str().expect("capture_id"),
+                    "delivery_mode": "foreground",
+                }),
+            );
+            assert!(!click.is_error(), "click {round}: {}", click.raw);
+            assert_eq!(click.action_route(), Some("global_input"), "{}", click.raw);
+            // The canvas counts every press, so a lost or repeated one in any
+            // round leaves the count wrong.
+            let expected = format!("canvas={round}:");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let seen = fixture.server.text("canvas-point").unwrap_or_default();
+                if seen.starts_with(&expected) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "click {round} of {ROUNDS} was reported as sent, but the page saw {seen}: {}",
+                    click.raw
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+    });
+}
+
 /// The element token of the page control labelled `label`, read again for a
 /// bounded time while Chrome finishes building the page tree.
 #[cfg(target_os = "macos")]
@@ -4919,6 +5004,11 @@ standalone_browser_test!(standalone_browser_state_snapshot, run_browser_state);
 standalone_browser_test!(
     standalone_browser_native_omnibox_select_all,
     run_native_omnibox_select_all
+);
+#[cfg(target_os = "macos")]
+standalone_browser_test!(
+    standalone_browser_foreground_covered_pixel_click,
+    run_foreground_covered_pixel_click
 );
 #[cfg(target_os = "macos")]
 standalone_browser_test!(

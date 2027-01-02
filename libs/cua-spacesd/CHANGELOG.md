@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.29.1...cua-spacesd-v0.29.2) (2027-01-01)
+
+
+### Reverts
+
+* **cua-driver:** revert the 2-layer permissioning change ([#11928](https://github.com/trycua/cua/issues/11928)) ([#11996](https://github.com/trycua/cua/issues/11996)) ([cee408b](https://github.com/trycua/cua/commit/cee408ba6de55ea7a330f8a38b4bb33f1732656b))
+
 ## [0.29.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.29.0...cua-spacesd-v0.29.1) (2027-01-01)
 
 

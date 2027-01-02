@@ -290,8 +290,11 @@ class QMPTransport(Transport):
 
     # ── Mouse actions ─────────────────────────────────────────────────────
 
-    async def _position(self, x: int, y: int) -> List[Dict]:
-        """The events that put the pointer on the pixel (x, y)."""
+    async def _position(self, x: Optional[int], y: Optional[int]) -> List[Dict]:
+        """The events that put the pointer on the pixel (x, y): none without one,
+        which leaves the pointer where it is."""
+        if x is None or y is None:
+            return []
         if self._screen_w is None or self._screen_h is None:
             await self._screendump()
         assert self._screen_w is not None and self._screen_h is not None
@@ -333,7 +336,9 @@ class QMPTransport(Transport):
     async def _mouse_right_click(self, x: int, y: int, **_: Any) -> None:
         await self._mouse_click(x, y, "right")
 
-    async def _mouse_down(self, x: int, y: int, button: str = "left", **_: Any) -> None:
+    async def _mouse_down(
+        self, x: Optional[int] = None, y: Optional[int] = None, button: str = "left", **_: Any
+    ) -> None:
         btn = _qmp_btn(button)
         await self._execute(
             "input-send-event",
@@ -345,7 +350,9 @@ class QMPTransport(Transport):
             },
         )
 
-    async def _mouse_up(self, x: int, y: int, button: str = "left", **_: Any) -> None:
+    async def _mouse_up(
+        self, x: Optional[int] = None, y: Optional[int] = None, button: str = "left", **_: Any
+    ) -> None:
         btn = _qmp_btn(button)
         await self._execute(
             "input-send-event",

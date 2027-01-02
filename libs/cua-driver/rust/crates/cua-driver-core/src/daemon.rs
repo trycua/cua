@@ -50,6 +50,16 @@ pub struct DaemonMetadata {
     /// `display_frame_path`. Present only when `display_frame_handoff` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_frame_info_version: Option<u32>,
+    /// Whether this daemon accepts an optional `window_frame_path` on
+    /// `get_window_state` calls pointing at a verified, pre-captured window
+    /// PNG beneath the socket directory. Present only when
+    /// `display_frame_handoff` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_frame_handoff: Option<bool>,
+    /// Highest `window_frame_info` version this daemon accepts alongside
+    /// `window_frame_path`. Present only when `window_frame_handoff` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_frame_info_version: Option<u32>,
 }
 
 pub fn current_daemon_metadata() -> DaemonMetadata {
@@ -70,6 +80,8 @@ pub fn current_daemon_metadata() -> DaemonMetadata {
         capture_warmup_ms: None,
         display_frame_handoff: None,
         display_frame_info_version: None,
+        window_frame_handoff: None,
+        window_frame_info_version: None,
     }
 }
 
@@ -127,6 +139,22 @@ pub struct DaemonRequest {
     /// this additive field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_frame_info: Option<serde_json::Value>,
+    /// Optional path to a caller-staged, pre-captured single-window PNG from a
+    /// trusted caller that already captures the desktop, for a
+    /// `get_window_state` call. Ignored unless the daemon explicitly enables
+    /// display-frame handoff on a custom socket and the file passes ownership,
+    /// containment, metadata, freshness, and content checks. Older peers ignore
+    /// this additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_frame_path: Option<String>,
+    /// Optional window metadata and capture timestamp paired with the frame at
+    /// `window_frame_path` (see
+    /// [`crate::window_frame_info::WindowFrameInfo`]). Kept as raw JSON so a
+    /// malformed value never fails the request: it is validated only when a
+    /// window frame is considered, and ignored otherwise. Older peers ignore
+    /// this additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_frame_info: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,6 +180,8 @@ impl DaemonRequest {
             client_kind: None,
             display_frame_path: None,
             display_frame_info: None,
+            window_frame_path: None,
+            window_frame_info: None,
         }
     }
 
@@ -476,6 +506,8 @@ mod tests {
             client_kind: Some(DaemonClientKind::TypescriptSdk),
             display_frame_path: None,
             display_frame_info: None,
+            window_frame_path: None,
+            window_frame_info: None,
         };
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["client_kind"], "typescript_sdk");
@@ -502,6 +534,56 @@ mod tests {
         assert_eq!(metadata.capture_warmup_ms, None);
         assert_eq!(metadata.display_frame_handoff, None);
         assert_eq!(metadata.display_frame_info_version, None);
+        assert_eq!(metadata.window_frame_handoff, None);
+        assert_eq!(metadata.window_frame_info_version, None);
+    }
+
+    #[test]
+    fn window_frame_fields_are_additive_and_never_fail_decoding() {
+        let bare = serde_json::to_value(DaemonRequest::new("call")).unwrap();
+        assert!(bare.get("window_frame_path").is_none());
+        assert!(bare.get("window_frame_info").is_none());
+
+        let legacy: DaemonRequest = serde_json::from_value(
+            serde_json::json!({"method": "call", "name": "get_window_state"}),
+        )
+        .unwrap();
+        assert_eq!(legacy.window_frame_path, None);
+        assert_eq!(legacy.window_frame_info, None);
+
+        let with_frame = DaemonRequest {
+            window_frame_path: Some("/var/tmp/sock/stage/window.png".into()),
+            ..DaemonRequest::new("call")
+        };
+        let encoded = serde_json::to_value(&with_frame).unwrap();
+        assert_eq!(
+            encoded["window_frame_path"],
+            "/var/tmp/sock/stage/window.png"
+        );
+        let decoded: DaemonRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            decoded.window_frame_path.as_deref(),
+            Some("/var/tmp/sock/stage/window.png")
+        );
+
+        for info in [
+            serde_json::json!({"version": 1, "window": {}}),
+            serde_json::json!("not an object"),
+            serde_json::json!({"version": 99}),
+        ] {
+            let decoded: DaemonRequest = serde_json::from_value(serde_json::json!({
+                "method": "call",
+                "name": "get_window_state",
+                "window_frame_path": "/var/tmp/sock/stage/window.png",
+                "window_frame_info": info,
+            }))
+            .unwrap();
+            assert_eq!(decoded.window_frame_info, Some(info));
+        }
+
+        let bare_meta = serde_json::to_value(current_daemon_metadata()).unwrap();
+        assert!(bare_meta.get("window_frame_handoff").is_none());
+        assert!(bare_meta.get("window_frame_info_version").is_none());
     }
 
     #[test]

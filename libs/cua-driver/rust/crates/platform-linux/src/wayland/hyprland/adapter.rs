@@ -87,6 +87,10 @@ impl WaylandCompositor for Adapter {
         single_output_transform()
     }
 
+    fn preferred_output(&self) -> Option<String> {
+        preferred_output_name()
+    }
+
     fn desktop_snapshot(&self) -> Result<DesktopSnapshot> {
         desktop_snapshot()
     }

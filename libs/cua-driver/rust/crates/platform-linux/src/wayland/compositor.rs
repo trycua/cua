@@ -180,6 +180,12 @@ pub(super) trait WaylandCompositor: Sync {
 
     // ── Layout ───────────────────────────────────────────────────────────
 
+    /// Preferred enabled output name for single-output recording: focused,
+    /// else primary or active, else the first enabled output.
+    fn preferred_output(&self) -> Option<String> {
+        None
+    }
+
     /// The desktop frame and the pointer layout from one snapshot.
     fn desktop_snapshot(&self) -> Result<DesktopSnapshot> {
         anyhow::bail!("this compositor reports no desktop layout")
@@ -530,6 +536,18 @@ pub(crate) fn pointer_probe() -> Option<&'static dyn PointerProbe> {
     owner()?.pointer_probe()
 }
 
+fn preferred_output_with(
+    owner: Option<&dyn WaylandCompositor>,
+    sway: Option<&dyn WaylandCompositor>,
+) -> Option<String> {
+    owner.or(sway)?.preferred_output()
+}
+
+/// Preferred enabled output name from the session's compositor IPC, if any.
+pub(crate) fn preferred_output() -> Option<String> {
+    preferred_output_with(owner(), Backend::Sway.compositor())
+}
+
 /// See [`WaylandCompositor::records_desktop`].
 pub(crate) fn records_desktop() -> bool {
     owner().is_some_and(|owner| owner.records_desktop())
@@ -540,4 +558,62 @@ pub(crate) fn records_desktop() -> bool {
 pub(crate) fn recorded_desktop() -> Option<Result<DesktopFrame>> {
     let owner = owner().filter(|owner| owner.records_desktop())?;
     Some(owner.desktop_snapshot().map(|desktop| desktop.frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubCompositor {
+        output: Option<&'static str>,
+        panic_on_query: bool,
+    }
+
+    impl WaylandCompositor for StubCompositor {
+        fn detect(&self) -> bool {
+            true
+        }
+
+        fn preferred_output(&self) -> Option<String> {
+            assert!(
+                !self.panic_on_query,
+                "Sway fallback must not run when a session owner is present"
+            );
+            self.output.map(str::to_owned)
+        }
+    }
+
+    #[test]
+    fn preferred_output_uses_sway_only_when_no_session_owner_claims_the_session() {
+        let sway = StubCompositor {
+            output: Some("DP-2"),
+            panic_on_query: false,
+        };
+        assert_eq!(
+            preferred_output_with(None, Some(&sway)),
+            Some("DP-2".to_owned())
+        );
+
+        let guarded_sway = StubCompositor {
+            output: Some("DP-2"),
+            panic_on_query: true,
+        };
+        let niri = StubCompositor {
+            output: Some("eDP-1"),
+            panic_on_query: false,
+        };
+        assert_eq!(
+            preferred_output_with(Some(&niri), Some(&guarded_sway)),
+            Some("eDP-1".to_owned())
+        );
+
+        let umbriel = StubCompositor {
+            output: None,
+            panic_on_query: false,
+        };
+        assert_eq!(
+            preferred_output_with(Some(&umbriel), Some(&guarded_sway)),
+            None
+        );
+    }
 }

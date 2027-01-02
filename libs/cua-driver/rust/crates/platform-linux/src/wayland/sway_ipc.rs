@@ -11,6 +11,7 @@
 //! that check, return no data.
 
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -27,6 +28,7 @@ use cua_driver_core::desktop_state::foreground::operation_deadline;
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;
+const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
 const QUERY_CAP: Duration = Duration::from_secs(1);
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
@@ -62,14 +64,29 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
-/// Send one `kind` request over a newly attested `SWAYSOCK` connection and
-/// read its reply by `deadline`.
-fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
+struct DeadlineReader(UnixStream, Instant);
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0
+            .set_read_timeout(Some(self.1.saturating_duration_since(Instant::now())))?;
+        self.0.read(buf)
+    }
+}
+
+fn send(kind: u32, payload: &[u8], deadline: Instant) -> Result<UnixStream> {
     let path = std::env::var_os("SWAYSOCK").context("missing SWAYSOCK")?;
     let ipc = Sway.connect(std::path::Path::new(&path), deadline);
     let mut stream = Sway.checked(ipc, declares_desktop("sway"), deadline)?;
     stream.set_write_timeout(Some(Sway.remaining(deadline)?))?;
     stream.write_all(&frame(kind, payload))?;
+    Ok(stream)
+}
+
+/// Send one `kind` request over a newly attested `SWAYSOCK` connection and
+/// read its reply by `deadline`.
+fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
+    let mut stream = send(kind, payload, deadline)?;
     stream.set_read_timeout(Some(Sway.remaining(deadline)?))?;
     read_reply(&mut stream, kind)
 }
@@ -252,6 +269,39 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct SwayOutput {
+    name: String,
+    #[serde(default)]
+    active: bool,
+    #[serde(default = "default_visible")]
+    dpms: bool,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    primary: bool,
+}
+
+fn parse_preferred_output(bytes: &[u8]) -> Option<String> {
+    let outputs: Vec<SwayOutput> = serde_json::from_slice(bytes).ok()?;
+    outputs
+        .into_iter()
+        .filter(|o| o.active && !o.name.trim().is_empty())
+        .min_by_key(|o| (!o.dpms, !o.focused, !o.primary))
+        .map(|o| o.name)
+}
+
+/// Best active output name for single-output video recording: focused, else
+/// primary, else the first awake active output reported by Sway IPC.
+pub fn preferred_output_name() -> Option<String> {
+    if Sway.known() == Some(false) || std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
+        return None;
+    }
+    let deadline = operation_deadline(QUERY_CAP);
+    let stream = send(GET_OUTPUTS, b"", deadline).ok()?;
+    parse_preferred_output(&read_reply(&mut DeadlineReader(stream, deadline), GET_OUTPUTS).ok()?)
+}
+
 fn configured() -> bool {
     std::env::var_os("SWAYSOCK").is_some()
 }
@@ -288,6 +338,10 @@ impl WaylandCompositor for Adapter {
 
     fn focused_pid(&self) -> Outcome<Option<u32>> {
         Outcome::when(configured(), || Ok(focused_pid(focused)))
+    }
+
+    fn preferred_output(&self) -> Option<String> {
+        preferred_output_name()
     }
 
     fn focus(
@@ -453,5 +507,70 @@ mod tests {
         assert_eq!(windows[1].pid, 200);
         assert_eq!(windows[1].title, "XTerm");
         assert_eq!(windows[1].app_id, "XTerm");
+    }
+
+    #[test]
+    fn preferred_output_prefers_focused_then_primary_then_first_active() {
+        let focused = br#"[
+            {"name": "HDMI-A-1", "active": false, "focused": true, "primary": true},
+            {"name": "DP-1", "active": true, "focused": false, "primary": true},
+            {"name": "DP-2", "active": true, "focused": true, "primary": false}
+        ]"#;
+        assert_eq!(parse_preferred_output(focused), Some("DP-2".to_owned()));
+
+        let primary = br#"[
+            {"name": "DP-1", "active": true, "focused": false, "primary": false},
+            {"name": "DP-2", "active": true, "focused": false, "primary": true}
+        ]"#;
+        assert_eq!(parse_preferred_output(primary), Some("DP-2".to_owned()));
+
+        let first_active = br#"[
+            {"name": "HDMI-A-1", "active": false},
+            {"name": "HEADLESS-1", "active": true},
+            {"name": "HEADLESS-2", "active": true}
+        ]"#;
+        assert_eq!(
+            parse_preferred_output(first_active),
+            Some("HEADLESS-1".to_owned())
+        );
+
+        let dpms_standby = br#"[
+            {"name": "DP-1", "active": true, "dpms": false, "focused": true},
+            {"name": "DP-2", "active": true, "dpms": true, "focused": false}
+        ]"#;
+        assert_eq!(
+            parse_preferred_output(dpms_standby),
+            Some("DP-2".to_owned())
+        );
+
+        let all_standby = br#"[
+            {"name": "DP-1", "active": true, "dpms": false, "focused": false},
+            {"name": "DP-2", "active": true, "dpms": false, "focused": true}
+        ]"#;
+        assert_eq!(parse_preferred_output(all_standby), Some("DP-2".to_owned()));
+    }
+
+    #[test]
+    fn partial_sway_reply_respects_total_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let reply = frame(GET_OUTPUTS, br#"[{"name":"DP-1","active":true}]"#);
+        let peer = std::thread::spawn(move || {
+            let _ = server.write_all(&reply[..6]);
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = server.write_all(&reply[6..14]);
+            std::thread::sleep(Duration::from_millis(180));
+            let _ = server.write_all(&reply[14..]);
+        });
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(250);
+        let result = read_reply(&mut DeadlineReader(client, deadline), GET_OUTPUTS);
+        assert!(result.is_err(), "partial trickled reply should time out");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "DeadlineReader exceeded deadline: {:?}",
+            started.elapsed()
+        );
+        let _ = peer.join();
     }
 }

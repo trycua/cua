@@ -155,6 +155,41 @@ pub fn output_transforms() -> Result<HashMap<String, u32>> {
         .collect()
 }
 
+/// Best enabled output name for single-output video recording: the output of
+/// the focused workspace, else an active workspace, else the first enabled
+/// output in the layout.
+pub fn preferred_output_name() -> Option<String> {
+    let mut ipc = ipc();
+    let deadline = operation_deadline(QUERY_TIMEOUT);
+    let workspaces: Vec<IpcWorkspace> = ipc.query_until(Request::Workspaces, deadline).ok()?;
+    let outputs: BTreeMap<String, IpcOutput> = ipc.query_until(Request::Outputs, deadline).ok()?;
+    preferred_output_from(&workspaces, &outputs)
+}
+
+fn preferred_output_from(
+    workspaces: &[IpcWorkspace],
+    outputs: &BTreeMap<String, IpcOutput>,
+) -> Option<String> {
+    let enabled = |o: &IpcOutput| o.logical.is_some() && !o.name.trim().is_empty();
+    workspaces
+        .iter()
+        .filter_map(|ws| {
+            let tier = if ws.is_focused {
+                0
+            } else if ws.is_active {
+                1
+            } else {
+                return None;
+            };
+            let out = outputs.get(ws.output.as_deref()?)?;
+            enabled(out).then_some((tier, &out.name))
+        })
+        .min_by_key(|&(tier, _)| tier)
+        .map(|(_, name)| name)
+        .or_else(|| outputs.values().find(|o| enabled(o)).map(|o| &o.name))
+        .cloned()
+}
+
 /// Doctor note for a configured or discovered niri session, including
 /// the compositor version and the single-output limit.
 pub fn health_note() -> Option<String> {
@@ -335,5 +370,62 @@ mod tests {
         assert!(inactive_health(Ok(())).starts_with(
             "niri: NIRI_SOCKET is this session's niri, but this process does not use"
         ));
+    }
+
+    #[test]
+    fn preferred_output_picks_focused_workspace_and_skips_disabled_outputs() {
+        let mut disabled = output("HDMI-A-1", 0, 0, (1920, 1080), 1.0, "Normal");
+        disabled["logical"] = Value::Null;
+        let focused = scene(
+            vec![],
+            vec![
+                json!({"id": 1, "idx": 1, "name": null, "output": "HDMI-A-1", "is_urgent": false,
+                    "is_active": true, "is_focused": true, "active_window_id": null}),
+                json!({"id": 2, "idx": 2, "name": null, "output": "DP-1", "is_urgent": false,
+                    "is_active": true, "is_focused": false, "active_window_id": null}),
+                workspace(3, "DP-2", true, None),
+            ],
+            vec![
+                disabled,
+                output("DP-1", 0, 0, (1920, 1080), 1.0, "Normal"),
+                output("DP-2", 1920, 0, (2560, 1440), 1.0, "Normal"),
+            ],
+            false,
+        );
+        assert_eq!(
+            preferred_output_from(&focused.workspaces, &focused.outputs),
+            Some("DP-2".to_owned())
+        );
+
+        let active_fallback = scene(
+            vec![],
+            vec![
+                json!({"id": 1, "idx": 1, "name": null, "output": "DP-2", "is_urgent": false,
+                "is_active": true, "is_focused": false, "active_window_id": null}),
+            ],
+            vec![
+                output("DP-1", 0, 0, (1920, 1080), 1.0, "Normal"),
+                output("DP-2", 1920, 0, (2560, 1440), 1.0, "Normal"),
+            ],
+            false,
+        );
+        assert_eq!(
+            preferred_output_from(&active_fallback.workspaces, &active_fallback.outputs),
+            Some("DP-2".to_owned())
+        );
+
+        let first_enabled = scene(
+            vec![],
+            vec![],
+            vec![
+                output("DP-1", 0, 0, (1920, 1080), 1.0, "Normal"),
+                output("DP-2", 1920, 0, (2560, 1440), 1.0, "Normal"),
+            ],
+            false,
+        );
+        assert_eq!(
+            preferred_output_from(&first_enabled.workspaces, &first_enabled.outputs),
+            Some("DP-1".to_owned())
+        );
     }
 }

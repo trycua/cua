@@ -31,6 +31,7 @@ pub(super) struct OutputRect {
     pub(super) height: i32,
     mode_width: i32,
     mode_height: i32,
+    has_mode: bool,
     pub(super) transform: u32,
 }
 
@@ -192,9 +193,12 @@ where
                 height,
                 ..
             } => {
-                if super::connection::is_current_output_mode(flags) && width > 0 && height > 0 {
-                    rect.mode_width = width;
-                    rect.mode_height = height;
+                if width > 0 && height > 0 {
+                    rect.has_mode = true;
+                    if super::connection::is_current_output_mode(flags) {
+                        rect.mode_width = width;
+                        rect.mode_height = height;
+                    }
                 }
             }
             wl_output::Event::Name { name } => rect.name = name,
@@ -507,6 +511,39 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monito
     Ok(Some(frame.screen_report()))
 }
 
+fn preferred_output_from_rects<'a>(
+    outputs: impl IntoIterator<Item = &'a OutputRect>,
+) -> Option<String> {
+    outputs
+        .into_iter()
+        .filter(|o| !o.name.trim().is_empty())
+        .min_by_key(|o| (!(o.mode_width > 0 && o.mode_height > 0), !o.has_mode))
+        .map(|o| o.name.trim().to_owned())
+}
+
+fn preferred_output_on(
+    connection: Connection,
+    deadline: Option<std::time::Instant>,
+) -> Option<String> {
+    let mut client = Client::open(connection, Report::default(), deadline).ok()?;
+    let qh = client.qh();
+    client.state.outputs.ask_logical(&qh);
+    client.roundtrip(deadline).ok()?;
+    preferred_output_from_rects(client.state.outputs.all.iter().map(|o| &o.rect))
+}
+
+/// Probe advertised `wl_output`s and return the first enabled output's name.
+pub(crate) fn preferred_output_name() -> Option<String> {
+    let timeout = std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + timeout;
+    let conn = match super::connection::attested() {
+        Some(c) => c.connect(),
+        None => super::compositor_peer::wayland_connection_with_timeout(timeout),
+    }
+    .ok()?;
+    preferred_output_on(conn, Some(deadline))
+}
+
 const UNASKED: &str =
     "the Wayland compositor could not be asked whether it is KWin or GNOME Mutter";
 
@@ -576,6 +613,7 @@ mod tests {
             height,
             mode_width: mode.0,
             mode_height: mode.1,
+            has_mode: mode.0 > 0 && mode.1 > 0,
             transform: 0,
         }
     }
@@ -1131,5 +1169,100 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.to_string(), UNASKED);
+    }
+
+    #[test]
+    fn preferred_output_prefers_current_mode_then_any_mode_and_non_empty_names() {
+        let mut blank = output(0, 0, 0, 0, (1920, 1080));
+        blank.name = "   ".to_owned();
+
+        let mut any_mode = output(0, 0, 0, 0, (0, 0));
+        any_mode.name = "DP-1".to_owned();
+        any_mode.has_mode = true;
+
+        let mut current = output(0, 0, 0, 0, (2560, 1440));
+        current.name = "DP-2".to_owned();
+
+        assert_eq!(
+            preferred_output_from_rects(&[blank, any_mode, current]),
+            Some("DP-2".to_owned())
+        );
+
+        let mut unnamed = output(0, 0, 0, 0, (1920, 1080));
+        unnamed.name = String::new();
+
+        let mut named_no_mode = output(0, 0, 0, 0, (0, 0));
+        named_no_mode.name = "HEADLESS-1".to_owned();
+
+        assert_eq!(
+            preferred_output_from_rects(&[unnamed, named_no_mode]),
+            Some("HEADLESS-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn preferred_output_on_reads_wl_output_names_with_or_without_xdg_output() {
+        let with_xdg = Script {
+            globals: vec!["wl_output", "wl_output", "zxdg_output_manager_v1"],
+            modes: vec![("DP-1", 1920, 1080), ("DP-2", 2560, 1440)],
+            logical: vec![(0, 0, 1920, 1080), (1920, 0, 2560, 1440)],
+            ..Script::default()
+        };
+        assert_eq!(
+            with_compositor(with_xdg, |conn| preferred_output_on(conn, None)),
+            Some("DP-1".to_owned())
+        );
+
+        let wl_only = Script {
+            globals: vec!["wl_output"],
+            modes: vec![("HEADLESS-1", 1280, 720)],
+            ..Script::default()
+        };
+        assert_eq!(
+            with_compositor(wl_only, |conn| preferred_output_on(conn, None)),
+            Some("HEADLESS-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn preferred_output_probe_stays_bounded_when_compositor_stalls() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_backend(Backend::connect(client).unwrap());
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(150);
+        assert_eq!(preferred_output_on(connection, Some(deadline)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // A listening socket with a full backlog must also fail or time out
+        // within the caller's deadline rather than blocking indefinitely.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wayland-stalled");
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(&path).unwrap())
+            .unwrap();
+        listener.listen(1).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            match super::super::compositor_peer::connect_unix(
+                &path,
+                std::time::Duration::from_millis(50),
+            ) {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        let connect_start = std::time::Instant::now();
+        let result = super::super::compositor_peer::connect_unix(
+            &path,
+            std::time::Duration::from_millis(150),
+        );
+        assert!(
+            result.is_err(),
+            "full backlog should not succeed immediately"
+        );
+        assert!(connect_start.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
     }
 }

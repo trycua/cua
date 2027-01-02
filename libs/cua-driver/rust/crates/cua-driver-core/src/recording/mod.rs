@@ -267,16 +267,22 @@ impl RecordingInner {
         // Single monotonic anchor shared by video, cursor sampler, and
         // per-turn `t_ms_from_session_start` math in `finish_turn()` — so all
         // three timelines line up at the millisecond. Read the wall clock here
-        // because video backends may wait through a 1.5 s startup probe.
-        let monotonic_start = Instant::now();
-        let started_at_ms = now_ms();
+        // because video backends may wait through a 1.5 s startup probe; if a
+        // backend reports a later capture start (e.g. after output discovery),
+        // advance both anchors together so turns and cursor samples match frame 0.
+        let mut monotonic_start = Instant::now();
+        let mut started_at_ms = now_ms();
 
         let mut video = None;
         let mut video_error: Option<String> = None;
         if record_video {
             let path = dir.join("recording.mp4");
             match video::start_video(&path) {
-                Ok(rec) => video = Some(rec),
+                Ok(rec) => {
+                    (monotonic_start, started_at_ms) =
+                        align_session_start(monotonic_start, started_at_ms, rec.started_at());
+                    video = Some(rec);
+                }
                 Err(e) => {
                     video_error = Some(e.to_string());
                     tracing::warn!(target: "recording",
@@ -997,5 +1003,43 @@ impl RecordingSession {
             }
             self.begin_turn_with_capture(name, &args, now_ms(), caller, options)
         })
+    }
+}
+
+fn align_session_start(
+    monotonic_start: Instant,
+    started_at_ms: u64,
+    video_start: Option<Instant>,
+) -> (Instant, u64) {
+    match video_start {
+        Some(actual) if actual > monotonic_start => (
+            actual,
+            started_at_ms.saturating_add(actual.duration_since(monotonic_start).as_millis() as u64),
+        ),
+        _ => (monotonic_start, started_at_ms),
+    }
+}
+
+#[cfg(test)]
+mod start_anchor_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn align_session_start_shifts_both_anchors_to_actual_video_start() {
+        let base = Instant::now();
+        let actual = base + Duration::from_millis(800);
+        let (mono, wall) = align_session_start(base, 1_000_000, Some(actual));
+        assert_eq!(mono, actual);
+        assert_eq!(wall, 1_000_800);
+
+        assert_eq!(
+            align_session_start(base, 1_000_000, None),
+            (base, 1_000_000)
+        );
+        assert_eq!(
+            align_session_start(actual, 1_000_000, Some(base)),
+            (actual, 1_000_000)
+        );
     }
 }

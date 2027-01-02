@@ -15,6 +15,8 @@
 //! screencopy route leaves the pointer out, and those compositors do not say
 //! where it is, so it could not be drawn back in.
 
+use std::cell::Cell;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -38,7 +40,12 @@ pub(crate) fn start(output_path: &Path) -> Video {
     if !crate::wayland::is_wayland() {
         return record(output_path, X11_FPS, x11_desktop()?);
     }
-    let routes = video_routes(|| crate::wayland::probe_managers().ok().map(|m| m.screencopy));
+    let output_count = Cell::new(None);
+    let routes = video_routes(|| {
+        let (screencopy, outputs) = crate::wayland::probe_video_registry().ok()?;
+        output_count.set(Some(outputs));
+        Some(screencopy)
+    });
     first_route("video capture", routes, |backend| match backend {
         Backend::Gnome => {
             use crate::wayland::shell_helper::trusted_screenshot_display;
@@ -54,7 +61,7 @@ pub(crate) fn start(output_path: &Path) -> Video {
             })
             .into()
         }
-        Backend::Wlr => WfRecorder::start(output_path).into(),
+        Backend::Wlr => WfRecorder::start(output_path, output_count.get()).into(),
         Backend::Portal => record_portal(output_path).into(),
         _ => Outcome::NotApplicable,
     })
@@ -123,6 +130,41 @@ fn draw_pointer(frame: &mut RgbaFrame, pointer: &GetCursorImageReply) {
     }
 }
 
+fn select_wf_recorder_output(
+    env_override: Option<OsString>,
+    output_count: Option<usize>,
+    compositor_output: impl FnOnce() -> Option<String>,
+    wl_output: impl FnOnce() -> Option<String>,
+) -> Option<OsString> {
+    if let Some(output) =
+        env_override.filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+    {
+        return Some(output);
+    }
+    if output_count == Some(1) {
+        return None;
+    }
+    compositor_output()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| wl_output().filter(|name| !name.trim().is_empty()))
+        .map(OsString::from)
+}
+
+fn configure_wf_recorder_command(
+    command: &mut Command,
+    output_path: &Path,
+    output_name: Option<&OsStr>,
+) {
+    command
+        .arg("-f")
+        .arg(output_path)
+        .args(["--no-damage", "-c", "libx264", "-x", "yuv420p"])
+        .stdin(Stdio::null());
+    if let Some(output) = output_name {
+        command.arg("-o").arg(output);
+    }
+}
+
 struct WfRecorder {
     recorder: Recorder,
     output_path: std::path::PathBuf,
@@ -130,17 +172,26 @@ struct WfRecorder {
 }
 
 impl WfRecorder {
-    fn start(output_path: &Path) -> Video {
+    fn start(output_path: &Path, output_count: Option<usize>) -> Video {
+        Self::start_with(output_path, OsStr::new("wf-recorder"), || {
+            select_wf_recorder_output(
+                std::env::var_os("CUA_WAYLAND_RECORDING_OUTPUT"),
+                output_count,
+                crate::wayland::compositor::preferred_output,
+                crate::wayland::logical_layout::preferred_output_name,
+            )
+        })
+    }
+
+    fn start_with(
+        output_path: &Path,
+        program: &OsStr,
+        resolve_output: impl FnOnce() -> Option<OsString>,
+    ) -> Video {
+        let selected_output = resolve_output();
+        let mut command = Command::new(program);
+        configure_wf_recorder_command(&mut command, output_path, selected_output.as_deref());
         let started_at = Instant::now();
-        let mut command = Command::new("wf-recorder");
-        command
-            .arg("-f")
-            .arg(output_path)
-            .args(["--no-damage", "-c", "libx264", "-x", "yuv420p"])
-            .stdin(Stdio::null());
-        if let Some(output) = std::env::var_os("CUA_WAYLAND_RECORDING_OUTPUT") {
-            command.arg("-o").arg(output);
-        }
         let mut recorder = Recorder::spawn("wf-recorder", &mut command)?;
         recorder.probe()?;
         Ok(Box::new(Self {
@@ -152,6 +203,10 @@ impl WfRecorder {
 }
 
 impl VideoBackend for WfRecorder {
+    fn started_at(&self) -> Option<Instant> {
+        Some(self.started_at)
+    }
+
     fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata> {
         let elapsed = self.started_at.elapsed();
         // SAFETY: plain libc call on a child this backend has not reaped.
@@ -360,6 +415,147 @@ mod tests {
                 .copied()
                 .eq([Backend::Gnome, Backend::Wlr]));
         }
+    }
+
+    #[test]
+    fn explicit_recording_output_override_wins_over_auto_selection() {
+        for count in [None, Some(1), Some(2)] {
+            let selected = select_wf_recorder_output(
+                Some(OsString::from("HDMI-A-1")),
+                count,
+                || panic!("compositor probe must not run when env override is set"),
+                || panic!("wl_output probe must not run when env override is set"),
+            );
+            assert_eq!(selected, Some(OsString::from("HDMI-A-1")));
+        }
+    }
+
+    #[test]
+    fn confirmed_single_output_skips_auto_selection_probes() {
+        let selected = select_wf_recorder_output(
+            None,
+            Some(1),
+            || panic!("compositor probe must not run on a confirmed single output"),
+            || panic!("wl_output probe must not run on a confirmed single output"),
+        );
+        assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn empty_or_whitespace_recording_output_override_falls_back_to_auto_selection() {
+        for unset_like in [None, Some(OsString::from("")), Some(OsString::from("   "))] {
+            let selected = select_wf_recorder_output(
+                unset_like,
+                Some(2),
+                || Some("DP-2".to_owned()),
+                || Some("DP-1".to_owned()),
+            );
+            assert_eq!(selected, Some(OsString::from("DP-2")));
+        }
+    }
+
+    #[test]
+    fn auto_selection_falls_back_to_wl_output_when_compositor_ipc_returns_none() {
+        let selected = select_wf_recorder_output(
+            None,
+            None,
+            || Some("   ".to_owned()),
+            || Some("HEADLESS-1".to_owned()),
+        );
+        assert_eq!(selected, Some(OsString::from("HEADLESS-1")));
+
+        let none = select_wf_recorder_output(None, Some(2), || None, || None);
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn wf_recorder_command_passes_output_flag_only_when_resolved() {
+        let mut with_output = Command::new("wf-recorder");
+        configure_wf_recorder_command(
+            &mut with_output,
+            Path::new("/tmp/out.mp4"),
+            Some(OsStr::new("DP-1")),
+        );
+        let args: Vec<String> = with_output
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-f",
+                "/tmp/out.mp4",
+                "--no-damage",
+                "-c",
+                "libx264",
+                "-x",
+                "yuv420p",
+                "-o",
+                "DP-1",
+            ]
+        );
+
+        let mut without_output = Command::new("wf-recorder");
+        configure_wf_recorder_command(&mut without_output, Path::new("/tmp/out.mp4"), None);
+        let args: Vec<String> = without_output
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "-o"), "{args:?}");
+    }
+
+    #[test]
+    fn wf_recorder_duration_excludes_output_discovery_delay() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-wf-recorder");
+        let args_log = dir.path().join("args.txt");
+        let output_path = dir.path().join("recording.mp4");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ntrap 'kill $child 2>/dev/null; exit 0' INT\nsleep 10 &\nchild=$!\nwait $child\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let before_discovery = Instant::now();
+        let mut after_discovery = None;
+        let video = WfRecorder::start_with(&output_path, script.as_os_str(), || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            after_discovery = Some(Instant::now());
+            Some(OsString::from("DP-2"))
+        })
+        .unwrap();
+        let after = after_discovery.unwrap();
+        let reported_start = video
+            .started_at()
+            .expect("WfRecorder must expose its post-discovery start instant");
+        assert!(
+            reported_start >= after,
+            "WfRecorder::started_at must not precede output discovery completion"
+        );
+        let metadata = video.stop().unwrap();
+        let total_ms = before_discovery.elapsed().as_millis() as u64;
+        let recorder_window_ms = after.elapsed().as_millis() as u64;
+
+        assert!(
+            metadata.duration_ms <= recorder_window_ms + 50,
+            "duration_ms={} exceeded post-discovery window {}ms",
+            metadata.duration_ms,
+            recorder_window_ms
+        );
+        assert!(
+            metadata.duration_ms + 250 <= total_ms,
+            "duration_ms={} appears to include discovery delay (total={}ms)",
+            metadata.duration_ms,
+            total_ms
+        );
+        let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(recorded_args.contains("-o\nDP-2\n"), "{recorded_args:?}");
     }
 
     #[cfg(not(feature = "portal-capture"))]

@@ -554,6 +554,14 @@ def is_permission_dialog(
     return False, ""
 
 
+def unescape(text: str) -> str:
+    """Tree rows hold text escaped as in JSON (`tree_escaping: 1`)."""
+    try:
+        return json.loads(f'"{text}"', strict=False)
+    except ValueError:
+        return text
+
+
 def dialog_summary(title: str, tree_markdown: str) -> str:
     """The dialog's own words, for the log, out of the markdown tree."""
     texts = []
@@ -563,8 +571,8 @@ def dialog_summary(title: str, tree_markdown: str) -> str:
             continue
         if "AXStaticText" in line or "StaticText" in line:
             # Rows render roughly as: AXStaticText "the message"
-            quoted = re.findall(r'"([^"]{4,})"', line)
-            texts.extend(quoted)
+            quoted = re.findall(r'"((?:[^"\\]|\\.){4,})"', line)
+            texts.extend(unescape(text) for text in quoted)
     body = " / ".join(texts[:4]) or title
     return body[:300]
 

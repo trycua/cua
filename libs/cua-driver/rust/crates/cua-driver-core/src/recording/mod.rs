@@ -113,6 +113,7 @@ pub fn app_state_json(
         "window_id": window_id,
         "element_count": element_count,
         "tree_markdown": tree_markdown,
+        "tree_escaping": crate::accessibility::TREE_ESCAPING,
     });
     walk.apply(&mut payload);
     serde_json::to_vec_pretty(&payload).ok()

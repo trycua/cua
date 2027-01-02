@@ -90,7 +90,7 @@ fn wait_for_winui3_ready(driver: &mut McpDriver, pid: u32, window_id: u64) {
         let last_state = state.text();
         if !state.is_error()
             && last_state.contains("HARNESS_TEXT_MARKER_v1")
-            && last_state.contains("id=chk-agreed")
+            && last_state.contains("id=\"chk-agreed\"")
         {
             return;
         }
@@ -177,7 +177,7 @@ fn harness_winui3_smoke() {
                 "btn-exit",
             ] {
                 assert!(
-                    text.contains(&format!("id={aid}")),
+                    text.contains(&format!("id=\"{aid}\"")),
                     "missing AutomationId {aid} in WinUI3 UIA snapshot"
                 );
             }

@@ -10,6 +10,7 @@
 //! only projects the protocol response to the indexed rows the filtered tree
 //! renders.
 
+use crate::accessibility::unescape;
 use cua_driver_contract::WindowObservation;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -19,9 +20,9 @@ pub const MAX_OBSERVATIONS: usize = 500;
 
 /// Publish a walk's display-only rows as `observations`.
 ///
-/// A `query` read keeps the rows whose role, label or value contains the
-/// query (case-insensitive, `a|b` for either), as its filtered Markdown does. The
-/// list stops at [`MAX_OBSERVATIONS`] and then says so with
+/// A `query` read keeps the rows whose role or one of whose texts contains the
+/// query (case-insensitive, `a|b` for either), as its filtered Markdown does.
+/// The list stops at [`MAX_OBSERVATIONS`] and then says so with
 /// `observations_truncated: true`.
 pub fn publish_observations(
     structured: &mut Value,
@@ -37,6 +38,8 @@ pub fn publish_observations(
                     Some(row.role.as_str()),
                     row.label.as_deref(),
                     row.value.as_deref(),
+                    row.description.as_deref(),
+                    row.help.as_deref(),
                 ])
             })
         })
@@ -82,15 +85,20 @@ impl Query {
         row.lines().any(|line| self.matches(line))
     }
 
-    /// Whether one of a display-only row's role, label and value matches.
-    pub(crate) fn matches_any(&self, texts: [Option<&str>; 3]) -> bool {
-        texts.into_iter().flatten().any(|text| self.matches(text))
+    /// Whether the role or one of the texts of a display-only row matches.
+    pub(crate) fn matches_any(&self, texts: [Option<&str>; 5]) -> bool {
+        texts.into_iter().flatten().any(|text| self.found_in(text))
     }
 
-    /// Whether `line` contains any alternative, ignoring case.
+    /// Whether `line` of a row contains any alternative, ignoring case. A
+    /// query may write app text as it is or as the row escapes it.
     pub fn matches(&self, line: &str) -> bool {
-        let line = line.to_lowercase();
-        self.0.iter().any(|alt| line.contains(alt.as_str()))
+        self.found_in(line) || (line.contains('\\') && self.found_in(&unescape(line)))
+    }
+
+    fn found_in(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        self.0.iter().any(|alt| text.contains(alt.as_str()))
     }
 }
 
@@ -292,6 +300,15 @@ mod tests {
         assert_eq!(matching_rows(&filtered, "Build | plugin|"), 2);
     }
 
+    #[test]
+    fn a_query_finds_escaped_text_as_the_app_wrote_it() {
+        let row = r#"- [1] AXTextField "Say \"hi\"" = "C:\\Users\\me""#;
+        for query in [r#"say "hi""#, r"c:\users", r"c:\\users", "\"say"] {
+            assert!(Query::parse(query).matches_row(row), "{query}");
+        }
+        assert!(!Query::parse(r"c:\me").matches_row(row));
+    }
+
     fn rows(rows: &[(usize, &str)]) -> Vec<(usize, String)> {
         rows.iter().map(|(d, r)| (*d, (*r).to_owned())).collect()
     }
@@ -403,6 +420,8 @@ mod tests {
             automation_id: None,
             label: Some(value.into()),
             value: Some(value.into()),
+            description: None,
+            help: None,
             frame: None,
             parent_index: Some(0),
             in_web_content: None,

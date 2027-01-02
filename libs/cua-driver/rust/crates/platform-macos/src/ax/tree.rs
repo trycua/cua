@@ -70,7 +70,7 @@ pub struct AXNode {
     pub title: Option<String>,
     /// AXValue — shown as `= "value"` in the tree line.
     pub value: Option<String>,
-    /// AXDescription — shown as `(description)` in the tree line.
+    /// AXDescription — shown as `(description "...")` in the tree line.
     /// Kept separate from `title` so `_find_calc_button("2")` can find
     /// Calculator buttons where AXTitle="" but AXDescription="2".
     pub description: Option<String>,
@@ -1744,10 +1744,8 @@ unsafe fn read_row(
     known_label: impl FnOnce(&Ax) -> Option<String>,
 ) -> Option<AXNode> {
     // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
-    // the Swift reference: title → "title", description → (description).
-    // This is critical for Calculator where AXTitle="" but AXDescription="2"
-    // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
-    // (parens), breaking _find_calc_button which searches for "(2)".
+    // the Swift reference: title → "title", description → (description "...").
+    // Calculator's digit buttons have AXTitle="" and AXDescription="2".
     let title = normalized_label(attrs.string(NodeAttr::Title));
     // Read AXValue once with enough type information to preserve the existing
     // string-only text while also exposing numeric/boolean control state.
@@ -2337,7 +2335,7 @@ mod tests {
         };
         assert_eq!(
             format_node_line(&node),
-            "- [7] AXCheckBox \"Reset\" [enabled=false actions=[press]]"
+            "- [7] AXCheckBox \"Reset\" [enabled=false actions=[\"press\"]]"
         );
     }
 
@@ -2374,7 +2372,7 @@ mod tests {
         };
         let rendered = format_node_line(&node);
         assert_eq!(rendered.lines().count(), 1, "{rendered}");
-        assert!(rendered.contains("actions=[press]"), "{rendered}");
+        assert!(rendered.contains("actions=[\"press\"]"), "{rendered}");
         assert!(
             rendered.contains("custom_actions=[\"Pin List\",\"Move Down\"]"),
             "{rendered}"
@@ -2507,7 +2505,7 @@ mod tests {
         };
         assert_eq!(
             format_node_line(&inline_link),
-            "- [2] AXLink \"Manage Hide My Email...\" (Opens Hide My Email)"
+            "- [2] AXLink \"Manage Hide My Email...\" (description \"Opens Hide My Email\")"
         );
         let disabled_link = AXNode {
             element_index: Some(3),
@@ -2519,7 +2517,7 @@ mod tests {
         };
         assert_eq!(
             format_node_line(&disabled_link),
-            "- [3] AXLink \"Unavailable\" [enabled=false actions=[press]]"
+            "- [3] AXLink \"Unavailable\" [enabled=false actions=[\"press\"]]"
         );
     }
 
@@ -2571,11 +2569,11 @@ mod tests {
     fn placeholder_renders_as_metadata_not_as_the_value() {
         assert_eq!(
             format_node_line(&text_field(None, Some("Type here…"))),
-            "- [3] AXTextField [id=txt-input placeholder=\"Type here…\" actions=[confirm]]"
+            "- [3] AXTextField [id=\"txt-input\" placeholder=\"Type here…\" actions=[\"confirm\"]]"
         );
         assert_eq!(
             format_node_line(&text_field(Some("hello"), Some("Type here…"))),
-            "- [3] AXTextField = \"hello\" [id=txt-input actions=[confirm]]"
+            "- [3] AXTextField = \"hello\" [id=\"txt-input\" actions=[\"confirm\"]]"
         );
     }
 

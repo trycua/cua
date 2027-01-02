@@ -5235,6 +5235,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                     depth: v.depth,
                     label: Some(&v.name),
                     value: v.value.as_deref(),
+                    description: Some(&v.description),
                     parent: parent_element_index,
                     in_web_content: v.in_web_doc,
                     ..Default::default()
@@ -15021,8 +15022,8 @@ mod coord_tests {
             .text(cua_driver_contract::Platform::Linux)
         };
         let click = vec!["click".to_owned()];
-        assert!(row(Some(false), &click).ends_with("[enabled=false actions=[click]]"));
-        assert!(row(Some(true), &click).ends_with("[actions=[click]]"));
+        assert!(row(Some(false), &click).ends_with("[enabled=false actions=[\"click\"]]"));
+        assert!(row(Some(true), &click).ends_with("[actions=[\"click\"]]"));
         assert!(row(None, &[]).ends_with("[actions=[]]"));
     }
 
@@ -15144,7 +15145,7 @@ mod coord_tests {
         .text(cua_driver_contract::Platform::Linux);
         assert_eq!(
             &*row,
-            "- [4] menu \"File\" (description \"Apply the changes\") [actions=[click]] \
+            "- [4] menu \"File\" (description \"Apply the changes\") [actions=[\"click\"]] \
              (closed menu, 7 items; click it to open)"
         );
         for query in ["closed menu", "[4]", "menu \"file"] {

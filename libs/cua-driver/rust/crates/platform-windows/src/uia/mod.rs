@@ -4,8 +4,8 @@
 //! UI Automation (UIA) tree walking for Windows.
 //!
 //! Produces the same text rows as the macOS AX tree:
-//!   `INDENT- [N] ControlType "Name" [value="..." id=... selected=true actions=[...]]`
-//!   `INDENT- ControlType "Name" = "Value" [id=... enabled=false]` (non-indexed read-only elements)
+//!   `INDENT- [N] ControlType "Name" [value="..." id="..." selected=true actions=[...]]`
+//!   `INDENT- ControlType "Name" = "Value" [id="..." enabled=false]` (non-indexed read-only elements)
 //!
 //! `selected=true|false` appears when the element exposes a toggle or
 //! selection state (TogglePattern or SelectionItemPattern), matching the

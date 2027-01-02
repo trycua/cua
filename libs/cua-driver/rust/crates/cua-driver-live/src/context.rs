@@ -5,6 +5,7 @@
 //! Deep indentation and repeated lists of toolkit actions otherwise crowd
 //! actual labels, values and document text out of a turn.
 
+use cua_driver_core::accessibility::{only_quoted, segments};
 use serde_json::Value;
 
 const LIMIT: usize = 8_000;
@@ -51,6 +52,23 @@ fn outline(elements: &Value) -> String {
         .join("\n")
 }
 
+/// `row` without a trailing ` [actions=[...]]` that holds nothing else.
+fn without_actions(row: &str) -> &str {
+    const OPEN: &str = " [actions=[";
+    let mut at = 0;
+    for (bare, text) in segments(row) {
+        if let Some(found) = bare.find(OPEN) {
+            let start = at + found;
+            let names = segments(&row[start + OPEN.len()..]);
+            let syntax: String = names.map(|(bare, _)| bare).collect();
+            let only = syntax.trim_start_matches(',') == "]]";
+            return if only { &row[..start] } else { row };
+        }
+        at += bare.len() + text.map_or(0, |text| text.len() + 2);
+    }
+    row
+}
+
 pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
     let dense = tree.len() > 2_000;
     let mut out = if dense {
@@ -81,11 +99,7 @@ pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
                 .and_then(|s| s.rsplit_once(" (closed menu, "))
                 .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                 .map_or((body, None), |(s, n)| (s, Some(n)));
-            let body = body
-                .strip_suffix("]]")
-                .and_then(|s| s.rsplit_once(" [actions=["))
-                .filter(|(_, names)| !names.contains(['"', '[', ']']))
-                .map_or(body, |(prefix, _)| prefix);
+            let body = without_actions(body);
             // Chromium containers often expose only object replacement
             // characters for their children. Don't spend the text budget
             // on wrappers or drop a real control, value or state flag.
@@ -112,7 +126,7 @@ pub(super) fn compact(tree: &str, elements: &Value) -> (String, bool) {
             }
             if let Some(start) = body.find('"') {
                 let label = &body[start..];
-                if label.ends_with('"') && label.matches('"').count() == 2 {
+                if only_quoted(label).is_some() {
                     previous = Some((depth, label));
                 }
             }
@@ -157,9 +171,9 @@ mod tests {
     #[test]
     fn labels_state_and_coordinates_survive_compaction_without_renumbering() {
         let tree = concat!(
-            "  - [3] button \"Save [actions=[press]]\" [actions=[press,showContextMenu]] @(12,22) 32x14\n",
+            "  - [3] button \"Save [actions=[press]]\" [actions=[\"press\",\"showContextMenu\"]] @(12,22) 32x14\n",
             "    - static = \"copy [actions=[press]]\"\n",
-            "  - [84] AXButton \"Close\" [enabled=false actions=[press]]\n",
+            "  - [84] AXButton \"Close\" [enabled=false actions=[\"press\"]]\n",
             "  - [87] entry \"Key\" = \"文\" [actions=[]]"
         );
         let (text, truncated) = compact(tree, &Value::Null);
@@ -169,13 +183,33 @@ mod tests {
             concat!(
                 " - [3] button \"Save [actions=[press]]\" @(12,22) 32x14\n",
                 "  - static = \"copy [actions=[press]]\"\n",
-                " - [84] AXButton \"Close\" [enabled=false actions=[press]]\n",
+                " - [84] AXButton \"Close\" [enabled=false actions=[\"press\"]]\n",
                 " - [87] entry \"Key\" = \"文\""
             )
         );
         let (long, cut) = compact(&format!("{tree}{}", "文".repeat(LIMIT)), &Value::Null);
         assert!(cut && long.ends_with('…'));
         assert_eq!(long.chars().count(), LIMIT);
+    }
+
+    #[test]
+    fn escaped_text_never_ends_a_row_early() {
+        let tree = concat!(
+            r#"- [1] button "a\" [actions=[\"x\"]]" [actions=["press","say \"]]\""]]"#,
+            "\n",
+            r#"  - static = "a\" [actions=[\"x\"]]""#,
+            "\n",
+            r#"- [2] button "b" [actions=["press"] custom_actions=["Pin"]]"#,
+        );
+        let (text, _) = compact(tree, &Value::Null);
+        assert_eq!(
+            text,
+            concat!(
+                r#"- [1] button "a\" [actions=[\"x\"]]""#,
+                "\n",
+                r#"- [2] button "b" [actions=["press"] custom_actions=["Pin"]]"#,
+            )
+        );
     }
 
     #[test]
@@ -202,7 +236,7 @@ mod tests {
                 "- [91] entry \"City\" value=\"London\" @(22,33) 44x21\n",
                 "- [93] button \"\" @(23,36) 44x22\n",
                 "- [95] list item \"\u{fffc}\" [selected=true]\n",
-                "- [97] panel \"\u{fffc}\" [actions=[press]]"
+                "- [97] panel \"\u{fffc}\" [actions=[\"press\"]]"
             )
         );
         let (text, cut) = compact(&tree, &Value::Null);
@@ -222,7 +256,7 @@ mod tests {
     fn only_an_immediate_static_echo_is_folded() {
         let (text, cut) = compact(
             concat!(
-                "- [2] menu \"Edit\" [actions=[click]] (closed menu, 12 items; click it to open)\n",
+                "- [2] menu \"Edit\" [actions=[\"click\"]] (closed menu, 12 items; click it to open)\n",
                 "- [7] button \"Text\" @(30,30) 20x20\n",
                 "  - static = \"Text\" @(30,30) 20x20\n",
                 "- [9] button \"Text\"\n",

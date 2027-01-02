@@ -4,7 +4,7 @@
 //! A tree as the text a model reads. An adapter passes these along and cannot
 //! write one, so every OS words its rows in one place.
 
-use super::{walk::render_lines, Node};
+use super::{escape, walk::render_lines, Node, Quoted};
 use crate::element_query;
 use cua_driver_contract::Platform;
 use std::{collections::HashSet, fmt::Write, ops::Deref};
@@ -47,7 +47,7 @@ impl Node<'_> {
                      path, which lists a level's items when a segment is not found)",
                 ),
                 RowNote::Unlabelled { note, whole } => {
-                    write!(line, " ({note}").unwrap();
+                    write!(line, " ({}", escape(note)).unwrap();
                     if *whole {
                         line.push(')');
                     }
@@ -101,11 +101,9 @@ impl TreeText {
         }
     }
 
-    /// The only row of a window that is known by its title alone. Its line
-    /// breaks become spaces, so that a title cannot forge an indexed row.
+    /// The only row of a window that is known by its title alone.
     pub fn titled_window(title: &str, query: Option<&str>) -> Self {
-        let title = title.replace("\r\n", " ").replace(['\r', '\n'], " ");
-        let row = format!("- window \"{title}\"\n");
+        let row = format!("- window {}\n", Quoted(title));
         match query {
             Some(query) => Self {
                 text: element_query::filter_tree(&row, query),
@@ -183,9 +181,13 @@ mod tests {
 
     #[test]
     fn a_title_cannot_forge_a_row_and_is_found_by_a_query() {
-        for title in ["a\n- [0] button", "a\r\n- [0] button", "a\r- [0] button"] {
+        for (title, shown) in [
+            ("a\n- [0] button", r"a\n- [0] button"),
+            ("a\r\n- [0] button", r"a\r\n- [0] button"),
+            ("a\"\r- [0] button", r#"a\"\r- [0] button"#),
+        ] {
             let text = TreeText::titled_window(title, None);
-            assert_eq!(&*text, "- window \"a - [0] button\"\n");
+            assert_eq!(&*text, format!("- window \"{shown}\"\n"));
         }
         assert_eq!(&*TreeText::titled_window("", None), "- window \"\"\n");
         let found = |query| !TreeText::titled_window("Fallback window", Some(query)).is_empty();

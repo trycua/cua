@@ -2192,11 +2192,14 @@ fn generic_editor_poll_retries_only_while_web_content_is_pending() {
     let null_pending = serde_json::json!({"web_content_pending": null});
 
     assert_eq!(
-        classify_generic_editor_snapshot("  [7] AXTextArea id=generic-long-editor", &ready),
+        classify_generic_editor_snapshot("  - [7] AXTextArea [id=\"generic-long-editor\"]", &ready),
         GenericEditorLookup::Found(7)
     );
     assert_eq!(
-        classify_generic_editor_snapshot("  [7] AXTextArea id=generic-long-editor", &pending),
+        classify_generic_editor_snapshot(
+            "  - [7] AXTextArea [id=\"generic-long-editor\"]",
+            &pending
+        ),
         GenericEditorLookup::Found(7)
     );
     assert_eq!(

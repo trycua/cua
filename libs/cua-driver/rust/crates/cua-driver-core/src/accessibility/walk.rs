@@ -4,7 +4,7 @@
 //! Depth-first walks share admission, indexing and rendering. A reader asks
 //! for the next child only while this branch can still yield a usable node.
 
-use super::{RowText, TreeText};
+use super::{only_quoted, segments, unescape, RowText, TreeText};
 use crate::walk_budget::WalkBudget;
 
 /// Raw depth bounds recursion even when transparent layout containers spend
@@ -99,8 +99,7 @@ impl<'a, N, const RAW_LIMIT: usize> Walk<'a, N, RAW_LIMIT> {
                     let (at, parent) = &self.lines[i];
                     *at + 1 == depth
                         && parent.starts_with("- [")
-                        && echo_text_of(&line)
-                            .is_some_and(|text| quoted_text_contains(parent, text))
+                        && echo_text_of(&line).is_some_and(|text| shows_text(parent, text))
                 });
             }
             if !self.pending_echo {
@@ -237,24 +236,27 @@ impl ParentChain {
     }
 }
 
-/// The text of a bare static-text row: `- [N] AXStaticText = "text"` with
-/// nothing else on the row.
+/// The text of a bare static-text row, still escaped: `- [N] AXStaticText =
+/// "text"` with nothing else on the row.
 fn echo_text_of(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("- ")?;
     let rest = match rest.strip_prefix('[') {
         Some(after) => after.split_once("] ")?.1,
         None => rest,
     };
-    let text = rest.strip_prefix("AXStaticText = \"")?.strip_suffix('"')?;
-    (!text.is_empty() && !text.contains('"')).then_some(text)
+    only_quoted(rest.strip_prefix("AXStaticText = ")?).filter(|text| !text.is_empty())
 }
 
-/// Whether one of the double-quoted strings on `line` contains `text`.
-fn quoted_text_contains(line: &str, text: &str) -> bool {
-    line.split('"')
-        .skip(1)
-        .step_by(2)
-        .any(|quoted| quoted.contains(text))
+/// Whether the name, value, help or placeholder on `line` contains `text`.
+fn shows_text(line: &str, text: &str) -> bool {
+    let text = unescape(text);
+    segments(line).any(|(before, shown)| {
+        // An identifier, an action name and a description do not stand in for
+        // the text of a child.
+        let other = ["id=", "[", ",", "(description "];
+        let other = other.iter().any(|end| before.ends_with(end));
+        shown.is_some_and(|shown| !other && unescape(shown).contains(&*text))
+    })
 }
 
 #[cfg(test)]
@@ -655,10 +657,10 @@ mod lean_row_tests {
     #[test]
     fn echo_text_rows_under_a_labelled_parent_are_dropped() {
         let lines = rows(&[
-            (0, "- [0] AXWindow \"Mail\" [actions=[raise]]"),
+            (0, "- [0] AXWindow \"Mail\" [actions=[\"raise\"]]"),
             (
                 1,
-                "- [8] AXButton \"Atrium plant service CM-199\" [actions=[press]]",
+                "- [8] AXButton \"Atrium plant service CM-199\" [actions=[\"press\"]]",
             ),
             (2, "- [9] AXStaticText = \"Atrium plant service\""),
             (2, "- [10] AXStaticText = \"CM-199\""),
@@ -670,12 +672,29 @@ mod lean_row_tests {
         assert_eq!(
             kept,
             [
-                "- [0] AXWindow \"Mail\" [actions=[raise]]",
-                "- [8] AXButton \"Atrium plant service CM-199\" [actions=[press]]",
+                "- [0] AXWindow \"Mail\" [actions=[\"raise\"]]",
+                "- [8] AXButton \"Atrium plant service CM-199\" [actions=[\"press\"]]",
                 "- [11] AXHeading \"Messages\"",
                 "- [12] AXStaticText = \"Inbox\"",
             ]
         );
+    }
+
+    #[test]
+    fn an_echo_is_found_behind_escapes_but_not_in_an_identifier_or_action() {
+        let lines = rows(&[
+            (
+                0,
+                r#"- [0] AXButton "Say \"hi\" \\" [id="save" actions=["press"]]"#,
+            ),
+            (1, r#"- [1] AXStaticText = "\"hi\"""#),
+            (1, r#"- [2] AXStaticText = "press""#),
+            (1, r#"- [3] AXStaticText = "save""#),
+            (0, r#"- [4] AXButton "two\nlines""#),
+            (1, r#"- [5] AXStaticText = "nlines""#),
+        ]);
+        let kept: Vec<_> = lines.iter().map(|(_, l)| l.as_bytes()[3]).collect();
+        assert_eq!(kept, *b"02345");
     }
 
     #[test]
@@ -684,7 +703,7 @@ mod lean_row_tests {
         // row repeating its name is the only addressable carrier (a web
         // scroll region labelled by its own text).
         let lines = rows(&[
-            (0, "- [0] AXWindow \"Harness\" [actions=[raise]]"),
+            (0, "- [0] AXWindow \"Harness\" [actions=[\"raise\"]]"),
             (1, "- AXGroup \"scroll-tall\""),
             (2, "- [33] AXStaticText = \"top marker\""),
             (2, "- [34] AXStaticText = \"scroll-tall\""),
@@ -697,7 +716,7 @@ mod lean_row_tests {
     fn rows_with_children_or_other_fields_are_kept() {
         let lines = rows(&[
             (0, "- [1] AXLink \"Docs\""),
-            (1, "- [2] AXStaticText = \"Docs\" [actions=[press]]"),
+            (1, "- [2] AXStaticText = \"Docs\" [actions=[\"press\"]]"),
             (1, "- [3] AXStaticText = \"Docs\""),
             (2, "- [4] AXStaticText = \"child\""),
         ]);

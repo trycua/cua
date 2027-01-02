@@ -4,7 +4,7 @@
 //! Accessibility-snapshot text helpers.
 //!
 //! `get_window_state` renders the AX/UIA tree as indented text lines like
-//! `  [12] AXButton id=btn-ok "OK"`. The harness tests parse that text to find
+//! `- [12] AXButton "OK" [id="btn-ok"]`. The harness tests parse that text to find
 //! an element's index or assert a control is present — logic that was
 //! copy-pasted across the per-app harness files.
 
@@ -18,14 +18,19 @@ pub fn looks_empty(text: &str) -> bool {
         || text.contains("TCC permission")
 }
 
-/// True when an element with `id=<id>` appears in the snapshot.
-pub fn has_id(text: &str, id: &str) -> bool {
-    text.contains(&format!("id={id}"))
+/// How a row starts the identifier `id`.
+fn id_attribute(id: &str) -> String {
+    format!("id=\"{id}")
 }
 
-/// The `[index]` of the first element line carrying `id=<id>`.
+/// True when an element with `id="<id>"` appears in the snapshot.
+pub fn has_id(text: &str, id: &str) -> bool {
+    text.contains(&id_attribute(id))
+}
+
+/// The `[index]` of the first element line carrying `id="<id>"`.
 pub fn element_index_by_id(text: &str, id: &str) -> Option<u64> {
-    index_on_line_matching(text, &format!("id={id}"))
+    index_on_line_matching(text, &id_attribute(id))
 }
 
 /// The `[index]` of the first element line containing `needle` (case-insensitive).

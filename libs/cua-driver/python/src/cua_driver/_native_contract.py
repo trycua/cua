@@ -6911,6 +6911,63 @@ class _UniffiFfiConverterTypeStartSessionOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeCursorBadgeSelection.write(value.cursor_badge, buf)
 
 @dataclass
+class TreeChange:
+    """
+    One change of a `since` read.
+"""
+    def __init__(self, *, change:str, element_index:typing.Optional[int], last_element_index:typing.Optional[int], new_element_index:typing.Optional[int], row:typing.Optional[str]):
+        self.change = change
+        self.element_index = element_index
+        self.last_element_index = last_element_index
+        self.new_element_index = new_element_index
+        self.row = row
+
+
+
+
+    def __str__(self):
+        return "TreeChange(change={}, element_index={}, last_element_index={}, new_element_index={}, row={})".format(self.change, self.element_index, self.last_element_index, self.new_element_index, self.row)
+    def __eq__(self, other):
+        if self.change != other.change:
+            return False
+        if self.element_index != other.element_index:
+            return False
+        if self.last_element_index != other.last_element_index:
+            return False
+        if self.new_element_index != other.new_element_index:
+            return False
+        if self.row != other.row:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeTreeChange(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return TreeChange(
+            change=_UniffiFfiConverterString.read(buf),
+            element_index=_UniffiFfiConverterOptionalUInt64.read(buf),
+            last_element_index=_UniffiFfiConverterOptionalUInt64.read(buf),
+            new_element_index=_UniffiFfiConverterOptionalUInt64.read(buf),
+            row=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.change)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.element_index)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.last_element_index)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.new_element_index)
+        _UniffiFfiConverterOptionalString.check_lower(value.row)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.change, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.element_index, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.last_element_index, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.new_element_index, buf)
+        _UniffiFfiConverterOptionalString.write(value.row, buf)
+
+@dataclass
 class TypeTextInput:
     def __init__(self, *, text:str, target:typing.Optional[ActionTarget], session:typing.Optional[str]):
         self.text = text
@@ -7465,12 +7522,14 @@ class WindowObservation:
     `element_index` or `element_token`, and no action tool accepts it.
     `parent_index` names the nearest addressable ancestor in `elements`.
 """
-    def __init__(self, *, role:str, depth:int, automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], frame:typing.Optional[ElementFrame], parent_index:typing.Optional[int], in_web_content:typing.Optional[bool]):
+    def __init__(self, *, role:str, depth:int, automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], description:typing.Optional[str], help:typing.Optional[str], frame:typing.Optional[ElementFrame], parent_index:typing.Optional[int], in_web_content:typing.Optional[bool]):
         self.role = role
         self.depth = depth
         self.automation_id = automation_id
         self.label = label
         self.value = value
+        self.description = description
+        self.help = help
         self.frame = frame
         self.parent_index = parent_index
         self.in_web_content = in_web_content
@@ -7479,7 +7538,7 @@ class WindowObservation:
 
 
     def __str__(self):
-        return "WindowObservation(role={}, depth={}, automation_id={}, label={}, value={}, frame={}, parent_index={}, in_web_content={})".format(self.role, self.depth, self.automation_id, self.label, self.value, self.frame, self.parent_index, self.in_web_content)
+        return "WindowObservation(role={}, depth={}, automation_id={}, label={}, value={}, description={}, help={}, frame={}, parent_index={}, in_web_content={})".format(self.role, self.depth, self.automation_id, self.label, self.value, self.description, self.help, self.frame, self.parent_index, self.in_web_content)
     def __eq__(self, other):
         if self.role != other.role:
             return False
@@ -7490,6 +7549,10 @@ class WindowObservation:
         if self.label != other.label:
             return False
         if self.value != other.value:
+            return False
+        if self.description != other.description:
+            return False
+        if self.help != other.help:
             return False
         if self.frame != other.frame:
             return False
@@ -7508,6 +7571,8 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
             automation_id=_UniffiFfiConverterOptionalString.read(buf),
             label=_UniffiFfiConverterOptionalString.read(buf),
             value=_UniffiFfiConverterOptionalString.read(buf),
+            description=_UniffiFfiConverterOptionalString.read(buf),
+            help=_UniffiFfiConverterOptionalString.read(buf),
             frame=_UniffiFfiConverterOptionalTypeElementFrame.read(buf),
             parent_index=_UniffiFfiConverterOptionalUInt64.read(buf),
             in_web_content=_UniffiFfiConverterOptionalBoolean.read(buf),
@@ -7520,6 +7585,8 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.automation_id)
         _UniffiFfiConverterOptionalString.check_lower(value.label)
         _UniffiFfiConverterOptionalString.check_lower(value.value)
+        _UniffiFfiConverterOptionalString.check_lower(value.description)
+        _UniffiFfiConverterOptionalString.check_lower(value.help)
         _UniffiFfiConverterOptionalTypeElementFrame.check_lower(value.frame)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.parent_index)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.in_web_content)
@@ -7531,6 +7598,8 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.automation_id, buf)
         _UniffiFfiConverterOptionalString.write(value.label, buf)
         _UniffiFfiConverterOptionalString.write(value.value, buf)
+        _UniffiFfiConverterOptionalString.write(value.description, buf)
+        _UniffiFfiConverterOptionalString.write(value.help, buf)
         _UniffiFfiConverterOptionalTypeElementFrame.write(value.frame, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.parent_index, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.in_web_content, buf)
@@ -7631,6 +7700,54 @@ class _UniffiFfiConverterOptionalSequenceTypeWindowObservation(_UniffiConverterR
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterSequenceTypeTreeChange(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeTreeChange.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeTreeChange.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeTreeChange.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterOptionalSequenceTypeTreeChange(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterSequenceTypeTreeChange.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterSequenceTypeTreeChange.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterSequenceTypeTreeChange.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 class _UniffiFfiConverterOptionalTypeWindowBounds(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -7681,7 +7798,7 @@ class _UniffiFfiConverterSequenceTypeSnapshotImage(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowStateOutput:
-    def __init__(self, *, pid:int, window_id:int, snapshot_id:typing.Optional[str], app_name:typing.Optional[str], window_title:typing.Optional[str], tree_markdown:typing.Optional[str], elements:typing.Optional[typing.List[WindowElement]], observations:typing.Optional[typing.List[WindowObservation]], observations_truncated:typing.Optional[bool], element_count:typing.Optional[int], total_element_count:typing.Optional[int], returned_element_count:typing.Optional[int], filtered_element_count:typing.Optional[int], elements_complete:typing.Optional[bool], degraded:typing.Optional[bool], degraded_reason:typing.Optional[str], truncated:typing.Optional[bool], truncation_reason:typing.Optional[str], truncation_hint:typing.Optional[str], tree_format:typing.Optional[str], since:typing.Optional[str], since_status:typing.Optional[str], tree_diff:typing.Optional[str], screenshot_width:typing.Optional[int], screenshot_height:typing.Optional[int], screenshot_scale:typing.Optional[float], screenshot_mime_type:typing.Optional[str], screenshot_file_path:typing.Optional[str], screenshot_frame_valid:typing.Optional[bool], window_bounds:typing.Optional[WindowBounds], images:typing.List[SnapshotImage]):
+    def __init__(self, *, pid:int, window_id:int, snapshot_id:typing.Optional[str], app_name:typing.Optional[str], window_title:typing.Optional[str], tree_markdown:typing.Optional[str], elements:typing.Optional[typing.List[WindowElement]], observations:typing.Optional[typing.List[WindowObservation]], observations_truncated:typing.Optional[bool], element_count:typing.Optional[int], total_element_count:typing.Optional[int], returned_element_count:typing.Optional[int], filtered_element_count:typing.Optional[int], elements_complete:typing.Optional[bool], degraded:typing.Optional[bool], degraded_reason:typing.Optional[str], truncated:typing.Optional[bool], truncation_reason:typing.Optional[str], truncation_hint:typing.Optional[str], tree_format:typing.Optional[str], tree_escaping:typing.Optional[int], since:typing.Optional[str], since_status:typing.Optional[str], tree_diff:typing.Optional[str], tree_changes:typing.Optional[typing.List[TreeChange]], screenshot_width:typing.Optional[int], screenshot_height:typing.Optional[int], screenshot_scale:typing.Optional[float], screenshot_mime_type:typing.Optional[str], screenshot_file_path:typing.Optional[str], screenshot_frame_valid:typing.Optional[bool], window_bounds:typing.Optional[WindowBounds], images:typing.List[SnapshotImage]):
         self.pid = pid
         self.window_id = window_id
         self.snapshot_id = snapshot_id
@@ -7702,9 +7819,11 @@ class WindowStateOutput:
         self.truncation_reason = truncation_reason
         self.truncation_hint = truncation_hint
         self.tree_format = tree_format
+        self.tree_escaping = tree_escaping
         self.since = since
         self.since_status = since_status
         self.tree_diff = tree_diff
+        self.tree_changes = tree_changes
         self.screenshot_width = screenshot_width
         self.screenshot_height = screenshot_height
         self.screenshot_scale = screenshot_scale
@@ -7718,7 +7837,7 @@ class WindowStateOutput:
 
 
     def __str__(self):
-        return "WindowStateOutput(pid={}, window_id={}, snapshot_id={}, app_name={}, window_title={}, tree_markdown={}, elements={}, observations={}, observations_truncated={}, element_count={}, total_element_count={}, returned_element_count={}, filtered_element_count={}, elements_complete={}, degraded={}, degraded_reason={}, truncated={}, truncation_reason={}, truncation_hint={}, tree_format={}, since={}, since_status={}, tree_diff={}, screenshot_width={}, screenshot_height={}, screenshot_scale={}, screenshot_mime_type={}, screenshot_file_path={}, screenshot_frame_valid={}, window_bounds={}, images={})".format(self.pid, self.window_id, self.snapshot_id, self.app_name, self.window_title, self.tree_markdown, self.elements, self.observations, self.observations_truncated, self.element_count, self.total_element_count, self.returned_element_count, self.filtered_element_count, self.elements_complete, self.degraded, self.degraded_reason, self.truncated, self.truncation_reason, self.truncation_hint, self.tree_format, self.since, self.since_status, self.tree_diff, self.screenshot_width, self.screenshot_height, self.screenshot_scale, self.screenshot_mime_type, self.screenshot_file_path, self.screenshot_frame_valid, self.window_bounds, self.images)
+        return "WindowStateOutput(pid={}, window_id={}, snapshot_id={}, app_name={}, window_title={}, tree_markdown={}, elements={}, observations={}, observations_truncated={}, element_count={}, total_element_count={}, returned_element_count={}, filtered_element_count={}, elements_complete={}, degraded={}, degraded_reason={}, truncated={}, truncation_reason={}, truncation_hint={}, tree_format={}, tree_escaping={}, since={}, since_status={}, tree_diff={}, tree_changes={}, screenshot_width={}, screenshot_height={}, screenshot_scale={}, screenshot_mime_type={}, screenshot_file_path={}, screenshot_frame_valid={}, window_bounds={}, images={})".format(self.pid, self.window_id, self.snapshot_id, self.app_name, self.window_title, self.tree_markdown, self.elements, self.observations, self.observations_truncated, self.element_count, self.total_element_count, self.returned_element_count, self.filtered_element_count, self.elements_complete, self.degraded, self.degraded_reason, self.truncated, self.truncation_reason, self.truncation_hint, self.tree_format, self.tree_escaping, self.since, self.since_status, self.tree_diff, self.tree_changes, self.screenshot_width, self.screenshot_height, self.screenshot_scale, self.screenshot_mime_type, self.screenshot_file_path, self.screenshot_frame_valid, self.window_bounds, self.images)
     def __eq__(self, other):
         if self.pid != other.pid:
             return False
@@ -7760,11 +7879,15 @@ class WindowStateOutput:
             return False
         if self.tree_format != other.tree_format:
             return False
+        if self.tree_escaping != other.tree_escaping:
+            return False
         if self.since != other.since:
             return False
         if self.since_status != other.since_status:
             return False
         if self.tree_diff != other.tree_diff:
+            return False
+        if self.tree_changes != other.tree_changes:
             return False
         if self.screenshot_width != other.screenshot_width:
             return False
@@ -7808,9 +7931,11 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
             truncation_reason=_UniffiFfiConverterOptionalString.read(buf),
             truncation_hint=_UniffiFfiConverterOptionalString.read(buf),
             tree_format=_UniffiFfiConverterOptionalString.read(buf),
+            tree_escaping=_UniffiFfiConverterOptionalUInt32.read(buf),
             since=_UniffiFfiConverterOptionalString.read(buf),
             since_status=_UniffiFfiConverterOptionalString.read(buf),
             tree_diff=_UniffiFfiConverterOptionalString.read(buf),
+            tree_changes=_UniffiFfiConverterOptionalSequenceTypeTreeChange.read(buf),
             screenshot_width=_UniffiFfiConverterOptionalUInt32.read(buf),
             screenshot_height=_UniffiFfiConverterOptionalUInt32.read(buf),
             screenshot_scale=_UniffiFfiConverterOptionalFloat64.read(buf),
@@ -7843,9 +7968,11 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.truncation_reason)
         _UniffiFfiConverterOptionalString.check_lower(value.truncation_hint)
         _UniffiFfiConverterOptionalString.check_lower(value.tree_format)
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.tree_escaping)
         _UniffiFfiConverterOptionalString.check_lower(value.since)
         _UniffiFfiConverterOptionalString.check_lower(value.since_status)
         _UniffiFfiConverterOptionalString.check_lower(value.tree_diff)
+        _UniffiFfiConverterOptionalSequenceTypeTreeChange.check_lower(value.tree_changes)
         _UniffiFfiConverterOptionalUInt32.check_lower(value.screenshot_width)
         _UniffiFfiConverterOptionalUInt32.check_lower(value.screenshot_height)
         _UniffiFfiConverterOptionalFloat64.check_lower(value.screenshot_scale)
@@ -7877,9 +8004,11 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.truncation_reason, buf)
         _UniffiFfiConverterOptionalString.write(value.truncation_hint, buf)
         _UniffiFfiConverterOptionalString.write(value.tree_format, buf)
+        _UniffiFfiConverterOptionalUInt32.write(value.tree_escaping, buf)
         _UniffiFfiConverterOptionalString.write(value.since, buf)
         _UniffiFfiConverterOptionalString.write(value.since_status, buf)
         _UniffiFfiConverterOptionalString.write(value.tree_diff, buf)
+        _UniffiFfiConverterOptionalSequenceTypeTreeChange.write(value.tree_changes, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.screenshot_width, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.screenshot_height, buf)
         _UniffiFfiConverterOptionalFloat64.write(value.screenshot_scale, buf)
@@ -8167,6 +8296,7 @@ __all__ = [
     "SnapshotImage",
     "StartSessionInput",
     "StartSessionOutput",
+    "TreeChange",
     "TypeTextInput",
     "VisualParseError",
     "WindowElement",

@@ -246,6 +246,24 @@ Updates…**. The Cua Driver inside the `cua-driver` Python package updates with
 and channel commands refuse and say this. If you also use the standalone
 installer, the copy that comes first on your `PATH` is the one that runs.
 
+### Before updating to a release with `tree_escaping`
+
+App text in the rows of `tree_markdown` and `tree_diff` is now quoted and
+escaped as in JSON, so text in a window cannot pass for another row or for a
+changed row. Responses written this way carry `tree_escaping: 1`. Programs that
+read only `elements` are not affected.
+
+1. **Rows look different to a parser.** `[id=save actions=[press]]` is now
+   `[id="save" actions=["press"]]`, and a description on macOS and Windows is
+   `(description "text")` instead of `(text)`. A line break, quote or backslash
+   in a name or value is `\n`, `\"` or `\\`, and a row is always one line.
+   Unescape a quoted text as a JSON string. A `query` such as `id=save` no
+   longer matches; search for `save`.
+2. **A `since` read also returns `tree_changes`,** the same changes as
+   structured rows. Read it instead of parsing `tree_diff`.
+3. **`observations` can hold more rows.** Rows without an index now report
+   `description` and `help`, and a row that has only one of these is listed.
+
 ### Before updating to 0.88
 
 The command line is smaller, and its options are stricter. Restart the daemon

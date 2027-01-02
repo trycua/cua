@@ -11,7 +11,7 @@
 //!
 //! # Tree format
 //! ```text
-//!   - [0] AXButton "OK" [actions=[press]]
+//!   - [0] AXButton "OK" [actions=["press"]]
 //!     - AXStaticText = "OK"
 //!   - [1] AXTextField "Name" [value="John"]
 //! ```

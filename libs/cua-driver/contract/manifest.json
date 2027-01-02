@@ -1885,6 +1885,12 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "frame": {
                   "properties": {
                     "h": {
@@ -1908,6 +1914,12 @@
                   ],
                   "type": [
                     "object",
+                    "null"
+                  ]
+                },
+                "help": {
+                  "type": [
+                    "string",
                     "null"
                   ]
                 },
@@ -2031,9 +2043,60 @@
               "null"
             ]
           },
+          "tree_changes": {
+            "items": {
+              "properties": {
+                "change": {
+                  "type": "string"
+                },
+                "element_index": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "last_element_index": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "new_element_index": {
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "row": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "change"
+              ],
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "tree_diff": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "tree_escaping": {
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },

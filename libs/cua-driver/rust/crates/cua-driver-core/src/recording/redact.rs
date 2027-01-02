@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::typed_text::normalize_newlines;
+use crate::{accessibility::escape, typed_text::normalize_newlines};
 
 /// Secret values given to `start_recording` that must never reach the
 /// recording's files. They live only in memory for the recording's lifetime
@@ -20,8 +20,9 @@ pub struct Redactions(Arc<Vec<String>>);
 /// Placeholder written in place of a redacted value.
 pub const REDACTED: &str = "[redacted]";
 
-/// The inside of a quoted string. Messages quote the values they name, so one
-/// with a quote, a backslash or a line break can also appear escaped.
+/// The inside of a quoted string. Messages and tree rows quote the values they
+/// name, so one with a quote, a backslash or a line break can also appear
+/// escaped.
 fn quoted(literal: &str) -> String {
     literal[1..literal.len() - 1].to_owned()
 }
@@ -45,7 +46,15 @@ impl Redactions {
             .into_iter()
             .flat_map(spellings)
             .filter(|v| !v.is_empty())
-            .flat_map(|v| [quoted(&format!("{v:?}")), quoted(&json!(v).to_string()), v])
+            .flat_map(|v| {
+                let row = escape(&v).into_owned();
+                [
+                    quoted(&format!("{v:?}")),
+                    quoted(&json!(v).to_string()),
+                    row,
+                    v,
+                ]
+            })
             .collect();
         // Longest first, so a value that contains another is replaced whole.
         values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -344,6 +353,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_value_is_scrubbed_from_a_tree_row_that_escapes_it() {
+        let secret = "a\"b\\c\u{85}d\u{2028}e\u{b}f";
+        let redactions = Redactions::new([secret.to_owned()]);
+        let row = format!("- [1] Edit [value=\"{}\"]", escape(secret));
+        assert_eq!(
+            redactions.scrub_str(&row).as_deref(),
+            Some("- [1] Edit [value=\"[redacted]\"]")
+        );
     }
 
     #[test]

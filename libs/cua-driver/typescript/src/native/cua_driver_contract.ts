@@ -5296,6 +5296,83 @@ const FfiConverterTypeStartSessionOutput = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * One change of a `since` read.
+ */
+export type TreeChange = {
+    /**
+     * `added`, `changed`, `removed`, or `reindexed` for a run of unchanged
+     * rows whose indices moved together.
+     */
+    change: string,
+    /**
+     * The row's index: of this read for `added` and `changed`, of the
+     * baseline for `removed` and for the first row of `reindexed`. Absent for
+     * a display-only row.
+     */
+    elementIndex?: bigint,
+    /**
+     * `reindexed` only: the baseline index of the last row.
+     */
+    lastElementIndex?: bigint,
+    /**
+     * `reindexed` only: the index of the first row in this read.
+     */
+    newElementIndex?: bigint,
+    /**
+     * The row as `tree_markdown` prints it, without indentation or its
+     * leading `- `. Absent for `reindexed`.
+     */
+    row?: string
+}
+
+/**
+ * Generated factory for {@link TreeChange} record objects.
+ */
+export const TreeChange = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<TreeChange, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<TreeChange>,
+    });
+})();
+
+const FfiConverterTypeTreeChange = (() => {
+    type TypeName = TreeChange;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                change: FfiConverterString.read(from),
+                elementIndex: FfiConverterOptionalUInt64.read(from),
+                lastElementIndex: FfiConverterOptionalUInt64.read(from),
+                newElementIndex: FfiConverterOptionalUInt64.read(from),
+                row: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.change, into);
+            FfiConverterOptionalUInt64.write(value.elementIndex, into);
+            FfiConverterOptionalUInt64.write(value.lastElementIndex, into);
+            FfiConverterOptionalUInt64.write(value.newElementIndex, into);
+            FfiConverterOptionalString.write(value.row, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.change) +
+             FfiConverterOptionalUInt64.allocationSize(value.elementIndex) +
+             FfiConverterOptionalUInt64.allocationSize(value.lastElementIndex) +
+             FfiConverterOptionalUInt64.allocationSize(value.newElementIndex) +
+             FfiConverterOptionalString.allocationSize(value.row);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 export type TypeTextInput = {
     text: string,
     /**
@@ -5676,6 +5753,14 @@ export type WindowObservation = {
     automationId?: string,
     label?: string,
     value?: string,
+    /**
+     * The accessibility description. It can repeat the label.
+     */
+    description?: string,
+    /**
+     * The row's help text or tooltip.
+     */
+    help?: string,
     frame?: ElementFrame,
     parentIndex?: bigint,
     inWebContent?: boolean
@@ -5707,6 +5792,8 @@ const FfiConverterTypeWindowObservation = (() => {
                 automationId: FfiConverterOptionalString.read(from),
                 label: FfiConverterOptionalString.read(from),
                 value: FfiConverterOptionalString.read(from),
+                description: FfiConverterOptionalString.read(from),
+                help: FfiConverterOptionalString.read(from),
                 frame: FfiConverterOptionalTypeElementFrame.read(from),
                 parentIndex: FfiConverterOptionalUInt64.read(from),
                 inWebContent: FfiConverterOptionalBoolean.read(from)
@@ -5718,6 +5805,8 @@ const FfiConverterTypeWindowObservation = (() => {
             FfiConverterOptionalString.write(value.automationId, into);
             FfiConverterOptionalString.write(value.label, into);
             FfiConverterOptionalString.write(value.value, into);
+            FfiConverterOptionalString.write(value.description, into);
+            FfiConverterOptionalString.write(value.help, into);
             FfiConverterOptionalTypeElementFrame.write(value.frame, into);
             FfiConverterOptionalUInt64.write(value.parentIndex, into);
             FfiConverterOptionalBoolean.write(value.inWebContent, into);
@@ -5728,6 +5817,8 @@ const FfiConverterTypeWindowObservation = (() => {
              FfiConverterOptionalString.allocationSize(value.automationId) +
              FfiConverterOptionalString.allocationSize(value.label) +
              FfiConverterOptionalString.allocationSize(value.value) +
+             FfiConverterOptionalString.allocationSize(value.description) +
+             FfiConverterOptionalString.allocationSize(value.help) +
              FfiConverterOptionalTypeElementFrame.allocationSize(value.frame) +
              FfiConverterOptionalUInt64.allocationSize(value.parentIndex) +
              FfiConverterOptionalBoolean.allocationSize(value.inWebContent);
@@ -5773,6 +5864,12 @@ export type WindowStateOutput = {
      */
     treeFormat?: string,
     /**
+     * How rows in `tree_markdown`, `tree_diff` and `tree_changes` hold app
+     * text. 1: in double quotes, escaped as in a JSON string, one row to a
+     * line. Absent from drivers that did not escape it.
+     */
+    treeEscaping?: number,
+    /**
      * The `since` snapshot_id the caller asked to diff against.
      */
     since?: string,
@@ -5786,6 +5883,10 @@ export type WindowStateOutput = {
      * Added/changed/removed rows against `since`, one per line.
      */
     treeDiff?: string,
+    /**
+     * The same changes as structured rows. Empty for `no_change`.
+     */
+    treeChanges?: Array<TreeChange>,
     screenshotWidth?: number,
     screenshotHeight?: number,
     screenshotScale?: number,
@@ -5840,9 +5941,11 @@ const FfiConverterTypeWindowStateOutput = (() => {
                 truncationReason: FfiConverterOptionalString.read(from),
                 truncationHint: FfiConverterOptionalString.read(from),
                 treeFormat: FfiConverterOptionalString.read(from),
+                treeEscaping: FfiConverterOptionalUInt32.read(from),
                 since: FfiConverterOptionalString.read(from),
                 sinceStatus: FfiConverterOptionalString.read(from),
                 treeDiff: FfiConverterOptionalString.read(from),
+                treeChanges: FfiConverterOptionalSequenceTypeTreeChange.read(from),
                 screenshotWidth: FfiConverterOptionalUInt32.read(from),
                 screenshotHeight: FfiConverterOptionalUInt32.read(from),
                 screenshotScale: FfiConverterOptionalFloat64.read(from),
@@ -5874,9 +5977,11 @@ const FfiConverterTypeWindowStateOutput = (() => {
             FfiConverterOptionalString.write(value.truncationReason, into);
             FfiConverterOptionalString.write(value.truncationHint, into);
             FfiConverterOptionalString.write(value.treeFormat, into);
+            FfiConverterOptionalUInt32.write(value.treeEscaping, into);
             FfiConverterOptionalString.write(value.since, into);
             FfiConverterOptionalString.write(value.sinceStatus, into);
             FfiConverterOptionalString.write(value.treeDiff, into);
+            FfiConverterOptionalSequenceTypeTreeChange.write(value.treeChanges, into);
             FfiConverterOptionalUInt32.write(value.screenshotWidth, into);
             FfiConverterOptionalUInt32.write(value.screenshotHeight, into);
             FfiConverterOptionalFloat64.write(value.screenshotScale, into);
@@ -5907,9 +6012,11 @@ const FfiConverterTypeWindowStateOutput = (() => {
              FfiConverterOptionalString.allocationSize(value.truncationReason) +
              FfiConverterOptionalString.allocationSize(value.truncationHint) +
              FfiConverterOptionalString.allocationSize(value.treeFormat) +
+             FfiConverterOptionalUInt32.allocationSize(value.treeEscaping) +
              FfiConverterOptionalString.allocationSize(value.since) +
              FfiConverterOptionalString.allocationSize(value.sinceStatus) +
              FfiConverterOptionalString.allocationSize(value.treeDiff) +
+             FfiConverterOptionalSequenceTypeTreeChange.allocationSize(value.treeChanges) +
              FfiConverterOptionalUInt32.allocationSize(value.screenshotWidth) +
              FfiConverterOptionalUInt32.allocationSize(value.screenshotHeight) +
              FfiConverterOptionalFloat64.allocationSize(value.screenshotScale) +
@@ -6150,6 +6257,12 @@ const FfiConverterSequenceTypeWindowObservation = new FfiConverterArray(FfiConve
 // FfiConverter for Array<WindowObservation> | undefined
 const FfiConverterOptionalSequenceTypeWindowObservation = new FfiConverterOptional(FfiConverterSequenceTypeWindowObservation);
 
+// FfiConverter for Array<TreeChange>
+const FfiConverterSequenceTypeTreeChange = new FfiConverterArray(FfiConverterTypeTreeChange);
+
+// FfiConverter for Array<TreeChange> | undefined
+const FfiConverterOptionalSequenceTypeTreeChange = new FfiConverterOptional(FfiConverterSequenceTypeTreeChange);
+
 // FfiConverter for WindowBounds | undefined
 const FfiConverterOptionalTypeWindowBounds = new FfiConverterOptional(FfiConverterTypeWindowBounds);
 
@@ -6263,6 +6376,7 @@ export default Object.freeze({
     FfiConverterTypeSnapshotImage,
     FfiConverterTypeStartSessionInput,
     FfiConverterTypeStartSessionOutput,
+    FfiConverterTypeTreeChange,
     FfiConverterTypeTypeTextInput,
     FfiConverterTypeVisualActionCoordinateSpace,
     FfiConverterTypeVisualCaptureProvenance,

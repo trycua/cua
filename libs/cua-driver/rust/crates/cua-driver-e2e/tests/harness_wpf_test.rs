@@ -2269,7 +2269,7 @@ fn harness_wpf_checkbox_toggle() {
             // The Markdown row carries the toggle state next to the ID (#6385).
             let chk_row = |text: &str| {
                 text.lines()
-                    .find(|l| l.contains("id=chk-agreed"))
+                    .find(|l| l.contains("id=\"chk-agreed\""))
                     .unwrap_or_default()
                     .to_owned()
             };

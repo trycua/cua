@@ -1380,7 +1380,7 @@ async fn approval_cannot_follow_a_redirected_output_directory() {
         async fn show_prompt(&self, _: AskRequest) -> AskReply {
             std::fs::remove_dir(&self.0).unwrap();
             symlink(self.0.parent().unwrap().parent().unwrap(), &self.0).unwrap();
-            AskReply::AllowFor { ttl_ms: 60_000 }
+            AskReply::Allow
         }
     }
     let dir = tempfile::tempdir().unwrap();

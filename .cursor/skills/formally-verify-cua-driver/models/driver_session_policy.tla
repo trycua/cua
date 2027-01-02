@@ -5,12 +5,12 @@ EXTENDS Naturals
 CONSTANT Fault
 \* One driver, two sessions, one recycled pid, two generations, one
 \* transferable token. A second call may overlap the first during end.
-VARIABLES held, phase, busy, cleaned, approved, pid, launched, token, sweep, last
-vars == <<held, phase, busy, cleaned, approved, pid, launched, token, sweep, last>>
+VARIABLES held, phase, busy, cleaned, pid, launched, token, sweep, last
+vars == <<held, phase, busy, cleaned, pid, launched, token, sweep, last>>
 Buttons == {"left","middle","right"}
 Init == /\ held = {}
         /\ phase = "open" /\ busy = 0 /\ cleaned = FALSE
-        /\ approved = FALSE /\ pid = 1 /\ launched = 0 /\ token = 0
+        /\ pid = 1 /\ launched = 0 /\ token = 0
         /\ last = "none" /\ sweep = "idle"
 
 \* The host denies "base". No client rule matches "disabled".
@@ -18,29 +18,30 @@ Admit == /\ (phase = "open" \/ Fault = "late_admit") /\ busy < 2
          /\ busy' = busy + 1
          /\ last' = IF phase # "open" THEN "late" ELSE last
          /\ sweep' = IF sweep = "picked" THEN "used" ELSE sweep
-         /\ UNCHANGED <<held, phase, cleaned, approved, pid, launched, token>>
+         /\ UNCHANGED <<held, phase, cleaned, pid, launched, token>>
 
 \* An idle candidate may be used and drain before the sweep gets the lock.
 \* Ending for idleness rechecks both in_flight and the refreshed last use.
 PickIdle == /\ phase = "open" /\ busy = 0 /\ sweep = "idle"
             /\ sweep' = "picked"
-            /\ UNCHANGED <<held, phase, busy, cleaned, approved, pid, launched, token, last>>
+            /\ UNCHANGED <<held, phase, busy, cleaned, pid, launched, token, last>>
 Sweep == /\ phase = "open" /\ sweep # "idle" /\ busy = 0
          /\ phase' = IF sweep = "picked" \/ Fault = "stale_sweep" THEN "ending" ELSE phase
          /\ last' = IF phase' = "ending" /\ sweep = "used" THEN "stale" ELSE last
          /\ sweep' = "idle"
-         /\ UNCHANGED <<held, busy, cleaned, approved, pid, launched, token>>
-Run(op, button) ==
+         /\ UNCHANGED <<held, busy, cleaned, pid, launched, token>>
+\* The host reply belongs only to this Run.
+Run(op, button, allow) ==
     /\ busy > 0
     /\ CASE op = "down" -> button \notin held
          [] op = "up" -> button \in held
          [] op = "base" -> Fault = "bypass_base"
          [] op = "disabled" -> Fault = "run_disabled"
-         [] op = "ask" -> approved \/ Fault = "skip_consent"
+         [] op = "ask" -> allow \/ Fault = "skip_consent"
          [] op = "kill" -> launched = pid \/ (launched # 0 /\ Fault = "pid_reuse")
          [] op = "resolve" -> token = 1 \/ (token = 2 /\ Fault = "cross_session_tok")
          [] OTHER -> TRUE
-    /\ last' = CASE op = "ask" /\ ~approved -> "unapproved"
+    /\ last' = CASE op = "ask" /\ ~allow -> "unapproved"
                  [] op = "kill" /\ launched # pid -> "wrongProcess"
                  [] op = "resolve" /\ token # 1 -> "wrongSession"
                  [] OTHER -> op
@@ -51,26 +52,25 @@ Run(op, button) ==
     /\ held' = CASE op = "down" -> held \cup {button}
                  [] op = "up" -> held \ {button}
                  [] OTHER -> held
-    /\ UNCHANGED <<phase, cleaned, approved, pid, token, sweep>>
-Grant == /\ phase = "open" /\ approved' = TRUE
-         /\ UNCHANGED <<held, phase, busy, cleaned, pid, launched, token, sweep, last>>
+    /\ UNCHANGED <<phase, cleaned, pid, token, sweep>>
 Recycle == /\ pid = 1 /\ pid' = 2
-           /\ UNCHANGED <<held, phase, busy, cleaned, approved, launched, token, sweep, last>>
+           /\ UNCHANGED <<held, phase, busy, cleaned, launched, token, sweep, last>>
 Publish == /\ phase = "open" /\ token' \in {1,2}
-           /\ UNCHANGED <<held, phase, busy, cleaned, approved, pid, launched, sweep, last>>
+           /\ UNCHANGED <<held, phase, busy, cleaned, pid, launched, sweep, last>>
 End == /\ phase = "open" /\ phase' = "ending"
-       /\ UNCHANGED <<held, busy, cleaned, approved, pid, launched, token, sweep, last>>
+       /\ UNCHANGED <<held, busy, cleaned, pid, launched, token, sweep, last>>
 Cleanup == /\ phase = "ending" /\ (busy = 0 \/ Fault = "early_cleanup")
            /\ phase' = "ended" /\ cleaned' = TRUE
-           /\ approved' = FALSE /\ launched' = 0 /\ token' = 0
+           /\ launched' = 0 /\ token' = 0
            /\ held' = CASE Fault = "skip_release" -> held
                         [] Fault = "release_one" /\ held # {} ->
                               held \ {CHOOSE b \in held : TRUE}
                         [] OTHER -> {}
            /\ UNCHANGED <<busy, pid, sweep, last>>
-Next == PickIdle \/ Sweep \/ Admit \/ Grant \/ Recycle \/ Publish \/ End \/ Cleanup
-        \/ (\E b \in Buttons : Run("down", b) \/ Run("up", b))
-        \/ (\E op \in {"base","disabled","ask","launch","kill","resolve","cancel"} : Run(op, "none"))
+Next == PickIdle \/ Sweep \/ Admit \/ Recycle \/ Publish \/ End \/ Cleanup
+        \/ (\E b \in Buttons : Run("down", b, FALSE) \/ Run("up", b, FALSE))
+        \/ (\E allow \in BOOLEAN : Run("ask", "none", allow))
+        \/ (\E op \in {"base","disabled","launch","kill","resolve","cancel"} : Run(op, "none", FALSE))
         \/ (phase = "ended" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 CeilingHolds == last # "base"

@@ -94,10 +94,10 @@ pub struct AskRequest {
     pub target: String,
     pub delivery: Option<String>,
 }
+/// The host decides only the pending call. Each ask requires a new reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskReply {
-    AllowOnce,
-    AllowFor { ttl_ms: u64 },
+    Allow,
     Deny,
 }
 
@@ -106,15 +106,8 @@ pub trait PermissionUI: Send + Sync + 'static {
     async fn show_prompt(&self, request: AskRequest) -> AskReply;
 }
 
-#[derive(Debug, Hash, PartialEq, Eq)]
-enum Key {
-    Profile(GrantScope),
-    Call(String, [u8; 32]),
-}
 #[derive(Debug)]
 struct Grant {
-    // A timed prompt approval belongs to the exact floor it was issued under.
-    floor: Option<Weak<Policy>>,
     until: Option<Instant>,
     issued: u64,
     source: GrantSource,
@@ -122,10 +115,6 @@ struct Grant {
 impl Grant {
     fn active(&self) -> bool {
         self.until.is_none_or(|t| t > Instant::now())
-            && self
-                .floor
-                .as_ref()
-                .is_none_or(|f| f.upgrade().is_some_and(|p| !p.expired()))
     }
     fn status(&self, scope: &GrantScope) -> GrantStatus {
         let (scope, products) = match scope {
@@ -156,7 +145,7 @@ impl Grant {
 #[derive(Debug)]
 struct ClientState {
     policy: Arc<Policy>,
-    grants: HashMap<Key, Grant>,
+    grants: HashMap<GrantScope, Grant>,
     revocations: u64,
 }
 
@@ -213,11 +202,8 @@ impl Client {
             && s.grants.iter().any(|(k, g)| {
                 g.active()
                     && match k {
-                        Key::Profile(GrantScope::All) => true,
-                        Key::Profile(GrantScope::Products(p)) => {
-                            product.is_none_or(|x| p.contains(&x))
-                        }
-                        _ => false,
+                        GrantScope::All => true,
+                        GrantScope::Products(p) => product.is_none_or(|x| p.contains(&x)),
                     }
             })
     }
@@ -252,22 +238,21 @@ impl Client {
             return Err("policy changed or expired during confirmation".into());
         }
         let g = Grant {
-            floor: None,
             until: ttl.map(|t| Instant::now() + t),
             issued: policy::now_unix_ms() as u64,
             source,
         };
         let status = g.status(&scope);
         if scope == GrantScope::All && ttl.is_none() {
-            s.grants.retain(|k, _| !matches!(k, Key::Profile(_)));
+            s.grants.clear();
         }
-        s.grants.insert(Key::Profile(scope), g);
+        s.grants.insert(scope, g);
         Ok(status)
     }
     pub fn revoke(&self, products: Option<&BTreeSet<BrowserProduct>>) -> Result<usize, String> {
         let mut s = self.state.lock().unwrap();
         s.grants.retain(|_, g| g.active());
-        if products.is_some() && s.grants.contains_key(&Key::Profile(GrantScope::All)) {
+        if products.is_some() && s.grants.contains_key(&GrantScope::All) {
             return Err("cannot revoke specific browsers while an 'all' grant is active; revoke the 'all' grant first".into());
         }
         // A revoke also cancels a confirmation still waiting for the operator.
@@ -277,11 +262,11 @@ impl Client {
             .into_iter()
             .filter_map(|(mut k, g)| {
                 match (&mut k, products) {
-                    (Key::Profile(_), None) => {
+                    (_, None) => {
                         removed += 1;
                         return None;
                     }
-                    (Key::Profile(GrantScope::Products(p)), Some(targets)) => {
+                    (GrantScope::Products(p), Some(targets)) => {
                         let n = p.len();
                         p.retain(|b| !targets.contains(b));
                         removed += n - p.len();
@@ -308,14 +293,7 @@ impl Client {
     }
     pub fn active_grants(&self) -> Vec<GrantStatus> {
         let s = self.active();
-        let mut out: Vec<_> = s
-            .grants
-            .iter()
-            .filter_map(|(k, g)| match k {
-                Key::Profile(scope) => Some(g.status(scope)),
-                Key::Call(..) => None,
-            })
-            .collect();
+        let mut out: Vec<_> = s.grants.iter().map(|(scope, g)| g.status(scope)).collect();
         out.sort_by(|a, b| (&a.scope, &a.products).cmp(&(&b.scope, &b.products)));
         out
     }
@@ -863,15 +841,14 @@ impl<O: Os> Session<O> {
         Ok(CallGuard(self))
     }
 
-    /// Validate and (optionally) cache a reply in the same critical section.
     /// Even replacing a policy by identical text invalidates the pending ask.
-    fn confirm(&self, policies: &Policies, grant: Option<(Key, Instant)>) -> Result<(), Refusal> {
+    fn confirm(&self, policies: &Policies) -> Result<(), Refusal> {
         let current = self.policies();
         let state = self.life.state.lock().unwrap();
         if state.phase != Phase::Open {
             return Err(Refusal::SessionEnded);
         }
-        let mut client = self.life.client.state.lock().unwrap();
+        let client = self.life.client.state.lock().unwrap();
         if !Arc::ptr_eq(&client.policy, policies.client())
             || client.revocations != policies.revocations
             || !policies.is_current(&current)
@@ -880,18 +857,6 @@ impl<O: Os> Session<O> {
             return Err(Refusal::Denied(
                 "policy changed or expired during the call".into(),
             ));
-        }
-        if let Some((key, until)) = grant {
-            client.grants.retain(|_, g| g.active());
-            client.grants.insert(
-                key,
-                Grant {
-                    floor: Some(Arc::downgrade(&policies.documents[1])),
-                    until: Some(until),
-                    issued: policy::now_unix_ms() as u64,
-                    source: GrantSource::Live,
-                },
-            );
         }
         Ok(())
     }
@@ -946,7 +911,7 @@ impl<O: Os> Session<O> {
     }
 
     // The policy can be unchanged while the filesystem or app identity
-    // changes. Reapply the same rules before caching an approval and again
+    // changes. Reapply the same rules after the prompt and again
     // after queuing. Bound CDP calls recheck their live origin separately.
     fn recheck(
         &self,
@@ -969,7 +934,7 @@ impl<O: Os> Session<O> {
         &self,
         cmd: &mut Command<O>,
         policies: &Policies,
-    ) -> Result<(Option<ProcessFingerprint>, Option<Instant>, Decision), Refusal> {
+    ) -> Result<(Option<ProcessFingerprint>, Decision), Refusal> {
         let name = cmd.name.as_str();
         let pid = cmd.resolved_pid().map(i64::from);
         let attach = cmd.existing_profile();
@@ -1024,7 +989,7 @@ impl<O: Os> Session<O> {
                 decision = decision.max(policies.decision(name, &args));
             }
             if let Body::Browser(browser) = &mut cmd.body {
-                browser.approved(None, Some(live.clone()));
+                browser.approved(Some(live.clone()));
             }
             origins = Some((live, destination));
         }
@@ -1120,7 +1085,7 @@ impl<O: Os> Session<O> {
             .into());
         }
         if decision == Decision::Allow {
-            return Ok((process, None, decision));
+            return Ok((process, decision));
         }
 
         let refused = || {
@@ -1141,104 +1106,69 @@ impl<O: Os> Session<O> {
                     .map_err(Refusal::Denied)?,
             );
         }
-        use sha2::{Digest, Sha256};
-        let arguments = cmd.arguments().json();
-        let key = Key::Call(
-            self.life.generation.clone(),
-            Sha256::digest(
-                serde_json::to_vec(&(name, &*arguments, &process, &resolved_app, &origins))
-                    .expect("serializable call"),
+        let target = if let Some(app) = resolved_app.as_ref() {
+            app.identifier.clone()
+        } else if let Some((origin, destination)) = &origins {
+            destination
+                .as_ref()
+                .map_or_else(|| origin.clone(), |to| format!("{origin} → {to}"))
+        } else if let Some(pid) = process.as_ref().map(|p| p.pid) {
+            cmd.window().map_or_else(
+                || format!("pid {pid}"),
+                |window| format!("pid {pid}, window {window}"),
             )
-            .into(),
-        );
-        let cached = self
-            .life
-            .client
-            .state
-            .lock()
-            .unwrap()
-            .grants
-            .get(&key)
-            .filter(|g| {
-                g.active()
-                    && g.floor
-                        .as_ref()
-                        .is_some_and(|f| f.as_ptr() == Arc::as_ptr(&policies.documents[1]))
-            })
-            .and_then(|g| g.until);
-        let until = if let Some(end) = cached {
-            Some(end)
         } else {
-            let target = if let Some(app) = resolved_app.as_ref() {
-                app.identifier.clone()
-            } else if let Some((origin, destination)) = &origins {
-                destination
-                    .as_ref()
-                    .map_or_else(|| origin.clone(), |to| format!("{origin} → {to}"))
-            } else if let Some(pid) = process.as_ref().map(|p| p.pid) {
-                cmd.window().map_or_else(
-                    || format!("pid {pid}"),
-                    |window| format!("pid {pid}, window {window}"),
-                )
-            } else {
-                ["bundle_id", "name", "path", "launch_path"]
-                    .iter()
-                    .find_map(|k| arguments[*k].as_str())
-                    .unwrap_or("desktop")
-                    .to_owned()
-            };
-            let tool = if attach {
-                "browser_prepare.existing_profile"
-            } else {
-                name
-            };
-            let prompt = AskRequest {
-                tool: tool.to_owned(),
-                summary: format!("Allow {tool} on {target}?"),
-                target,
-                delivery: cmd.arguments().delivery(name).map(|d| {
-                    match d {
-                        Delivery::Foreground => "foreground",
-                        Delivery::Background => "background",
-                    }
-                    .into()
-                }),
-            };
-            use futures_util::FutureExt;
-            let reply = std::panic::AssertUnwindSafe(ui.show_prompt(prompt)).catch_unwind();
-            let reply = tokio::time::timeout(Duration::from_secs(120), reply)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(AskReply::Deny);
-            let end = match reply {
-                AskReply::AllowOnce => None,
-                AskReply::AllowFor { ttl_ms } if (1..=86_400_000).contains(&ttl_ms) => {
-                    Some(Instant::now() + Duration::from_millis(ttl_ms))
+            let arguments = cmd.arguments().json();
+            ["bundle_id", "name", "path", "launch_path"]
+                .iter()
+                .find_map(|k| arguments[*k].as_str())
+                .unwrap_or("desktop")
+                .to_owned()
+        };
+        let tool = if attach {
+            "browser_prepare.existing_profile"
+        } else {
+            name
+        };
+        let prompt = AskRequest {
+            tool: tool.to_owned(),
+            summary: format!("Allow {tool} on {target}?"),
+            target,
+            delivery: cmd.arguments().delivery(name).map(|d| {
+                match d {
+                    Delivery::Foreground => "foreground",
+                    Delivery::Background => "background",
                 }
-                _ => return Err(refused().into()),
-            };
-            if self.recipient(cmd).await? != process {
+                .into()
+            }),
+        };
+        use futures_util::FutureExt;
+        let reply = std::panic::AssertUnwindSafe(ui.show_prompt(prompt)).catch_unwind();
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(120), reply).await,
+            Ok(Ok(AskReply::Allow))
+        ) {
+            return Err(refused().into());
+        }
+        if self.recipient(cmd).await? != process {
+            return Err(denied());
+        }
+        if let (Some(tab), Some(origins)) = (cmd.browser_tab(), &origins) {
+            if &tab
+                .origins(self.id(), services.browser.as_ref().ok_or_else(denied)?)
+                .await
+                .map_err(Refusal::Denied)?
+                != origins
+            {
                 return Err(denied());
             }
-            if let (Some(tab), Some(origins)) = (cmd.browser_tab(), &origins) {
-                if &tab
-                    .origins(self.id(), services.browser.as_ref().ok_or_else(denied)?)
-                    .await
-                    .map_err(Refusal::Denied)?
-                    != origins
-                {
-                    return Err(denied());
-                }
-            }
-            self.recheck(cmd, policies, process.as_ref(), decision)?;
-            self.confirm(policies, end.map(|until| (key, until)))?;
-            end
-        };
-        if let Body::Browser(browser) = &mut cmd.body {
-            browser.approved(until, origins.map(|o| o.0));
         }
-        Ok((process, until, decision))
+        self.recheck(cmd, policies, process.as_ref(), decision)?;
+        self.confirm(policies)?;
+        if let Body::Browser(browser) = &mut cmd.body {
+            browser.approved(origins.map(|o| o.0));
+        }
+        Ok((process, decision))
     }
 
     /// Admission and end linearize on the same lock. No lock is held while
@@ -1261,7 +1191,7 @@ impl<O: Os> Session<O> {
             policy.admit(&self.os, &command).map_err(ToolResult::from)?;
             policy.bind(&mut command);
         }
-        let (process, until, decision) = self.authorize(&mut command, &policies).await?;
+        let (process, decision) = self.authorize(&mut command, &policies).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
         // A queued action can outlive the policy file or a native window.
@@ -1325,11 +1255,8 @@ impl<O: Os> Session<O> {
                 "approval target changed while queued".into(),
             ));
         }
-        if until.is_some_and(|t| t <= Instant::now()) {
-            return Err(Refusal::Denied("grant expired while queued".into()));
-        }
         self.recheck(&command, &policies, process.as_ref(), decision)?;
-        self.confirm(&policies, None)?;
+        self.confirm(&policies)?;
         let name = &command.name;
         if name != "end_session" && (name != "check_permissions" || command.prompts_os_permission) {
             crate::tool_activity::note_tool_activity()
@@ -1362,7 +1289,7 @@ impl<O: Os> Session<O> {
         // Shutdown drains work already dispatched. An ordinary policy change
         // must still withhold a read that completed under the old rules.
         if command_read_only {
-            match self.confirm(&policies, None) {
+            match self.confirm(&policies) {
                 Err(Refusal::SessionEnded)
                     if self.life.reason() == SessionEndReason::ProcessExit => {}
                 other => other?,
@@ -1762,7 +1689,7 @@ pub(crate) mod tests {
             let mut prompts = self.0.lock().unwrap();
             prompts.push(prompt);
             if prompts.len() == 1 {
-                AskReply::AllowFor { ttl_ms: 60_000 }
+                AskReply::Allow
             } else {
                 AskReply::Deny
             }
@@ -1946,15 +1873,12 @@ pub(crate) mod tests {
             creates_new_instance: false,
             webkit_inspector_port: None,
         };
-        for _ in 0..2 {
-            let mut identical = Request::<Native>::command(launch(false));
-            assert!(matches!(identical.arguments(), Arguments::Launch(_)));
-            session
-                .authorize(&mut identical, &session.policies())
-                .await
-                .unwrap();
-        }
-        assert_eq!(ui.0.lock().unwrap().len(), 1);
+        let mut call = Request::<Native>::command(launch(false));
+        assert!(matches!(call.arguments(), Arguments::Launch(_)));
+        session
+            .authorize(&mut call, &session.policies())
+            .await
+            .unwrap();
         assert!(session.run(launch(true)).await.is_err());
         assert_eq!(ui.0.lock().unwrap().len(), 2);
         let mut different = launch(false);
@@ -1966,7 +1890,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn approval_matches_only_the_request_and_generation() {
+    async fn identical_calls_each_require_an_answer_even_in_the_same_session() {
         let mut driver = Driver::new(Fake::default(), Policy::allow_all());
         let ui = Arc::new(ApproveFirst::default());
         driver.services.ui = Some(ui.clone());
@@ -1976,8 +1900,9 @@ pub(crate) mod tests {
         let b = driver.session(ask.clone());
         let request = || command("launch_app", json!({"name":"editor"}));
         a.run(request()).await.unwrap();
-        a.run(request()).await.unwrap();
-        assert_eq!(ui.0.lock().unwrap().len(), 1);
+        assert_eq!(a.life.client.grant_count(), 0);
+        assert!(a.run(request()).await.is_err());
+        assert_eq!(ui.0.lock().unwrap().len(), 2);
         assert!(b.run(request()).await.is_err());
         assert!(a
             .run(command("launch_app", json!({"name":"other"})))
@@ -1986,7 +1911,7 @@ pub(crate) mod tests {
         a.set_policy(ask);
         assert_eq!(a.life.client.grant_count(), 0);
         assert!(a.run(request()).await.is_err());
-        assert_eq!(ui.0.lock().unwrap().len(), 4);
+        assert_eq!(ui.0.lock().unwrap().len(), 5);
         a.end();
         assert!(matches!(a.run(request()).await, Err(Refusal::SessionEnded)));
     }
@@ -2029,7 +1954,7 @@ pub(crate) mod tests {
             async fn show_prompt(&self, prompt: AskRequest) -> AskReply {
                 assert_eq!(prompt.target, "pid 4, window 9");
                 self.os.0.generation.fetch_add(1, Ordering::Release);
-                AskReply::AllowFor { ttl_ms: 60_000 }
+                AskReply::Allow
             }
         }
         let mut driver = Driver::new(Fake::default(), Policy::allow_all());

@@ -47,9 +47,9 @@ NativeCuaDriver.createWithPermissionUi = (ui, observer) =>
   createWithUI(ui && {
     async showPrompt(request, options) {
       try {
-        return (await ui.showPrompt(request, options)) ?? new AskReply.Deny()
+        return (await ui.showPrompt(request, options)) === AskReply.Allow ? AskReply.Allow : AskReply.Deny
       } catch {
-        return new AskReply.Deny()
+        return AskReply.Deny
       }
     },
   }, observer, SdkClientKind.Typescript)

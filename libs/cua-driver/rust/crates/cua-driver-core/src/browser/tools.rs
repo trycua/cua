@@ -202,7 +202,6 @@ impl BrowserCommand {
             transport: Some(owner.to_owned()),
             client,
             policies,
-            until: None,
             origin: None,
             approved: false,
             host,
@@ -286,9 +285,8 @@ impl BrowserCommand {
             _ => None,
         }
     }
-    pub(crate) fn approved(&mut self, until: Option<std::time::Instant>, origin: Option<String>) {
+    pub(crate) fn approved(&mut self, origin: Option<String>) {
         self.0.approved = true;
-        self.0.until = until;
         self.0.origin = origin;
     }
 }

@@ -107,13 +107,14 @@ for discovery, token selection, verification, and shutdown.
 Pass a [JSON policy](https://cua.ai/docs/cua-driver/guides/permissions)
 string to `setPolicy` on an embedded driver or a connected daemon client.
 Replacing a policy clears the client's grants. `daemonStatus` reports the OS
-permission gate and grant count without running an action.
+permission gate and the number of active operator grants for existing browser profiles.
 
 Use `createWithPermissionUi(ui, observer)` to install optional callbacks in an embedded runtime.
 Implement `showPrompt(request)` in a trusted `PermissionUI`. The request carries
-the tool, summary, target and requested delivery. Return
-`new AskReply.AllowOnce()`, `new AskReply.AllowFor({ ttlMs: 30_000n })` or `new AskReply.Deny()`. The activity observer receives content-free events and cannot
-change a decision.
+the tool, summary, target and requested delivery. Return `AskReply.Allow` or
+`AskReply.Deny` for this call. The driver asks again on every matching call.
+If your app offers timed approvals, keep their scope and expiry in the host.
+The activity observer receives content-free events and cannot change a decision.
 
 `CuaDriver.connect(socketPath)` remains available while existing applications
 migrate. It exposes the same methods over the installed daemon, but it does not

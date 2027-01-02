@@ -303,7 +303,7 @@ impl PermissionUI for Host {
         if self.declines {
             AskReply::Deny
         } else {
-            AskReply::AllowOnce
+            AskReply::Allow
         }
     }
 }
@@ -524,6 +524,24 @@ async fn an_unattached_browser_names_the_prepare_call_that_then_works() {
         ]
     );
     assert!(!state.to_string().contains("\"page\""), "no CDP target ids");
+}
+
+#[tokio::test]
+async fn replacing_the_policy_closes_a_prompt_approved_profile_without_another_call() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    assert_eq!(f.attach(&session("prompt")).await["status"], "ok");
+    assert!(f.host.asked.load(Ordering::SeqCst));
+    assert_eq!(f.engine.wire.permissions.local.grant_count(), 0);
+    assert_eq!(f.server.active_connections(), 1);
+
+    f.engine.wire.set_policy(Policy::allow_all());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while f.server.active_connections() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("policy replacement should close the WebSocket");
 }
 
 #[tokio::test]
@@ -1587,7 +1605,6 @@ async fn policy_omits_prepare_target_when_get_browser_state_is_not_allowed() {
                     .permissions
                     .policies(&no_state.registry.permissions.local),
                 origin: None,
-                until: None,
                 approved: false,
                 host: false
             },
@@ -2072,7 +2089,6 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         client: grants.clone(),
         policies: engine.wire.permissions.policies(&grants),
         origin: None,
-        until: None,
         approved: false,
         host: false,
     };
@@ -2140,7 +2156,6 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
             client: grants.clone(),
             policies: engine.wire.permissions.policies(&grants),
             origin: None,
-            until: None,
             approved: false,
             host: false,
         };

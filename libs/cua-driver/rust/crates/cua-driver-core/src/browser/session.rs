@@ -138,7 +138,6 @@ pub(super) struct Caller {
     pub transport: Option<String>,
     pub client: Arc<Client>,
     pub policies: Policies,
-    pub until: Option<Instant>,
     pub origin: Option<String>,
     pub approved: bool,
     pub host: bool,
@@ -158,18 +157,14 @@ pub(super) enum EndpointAccessClass {
 pub(super) enum ExistingProfileAuthSource {
     Independent,
     Operator(Arc<Client>, Arc<crate::Policy>),
-    Prompt(Arc<Client>, Arc<crate::Policy>, Option<Instant>),
+    Prompt(Arc<Client>, Arc<crate::Policy>),
 }
 impl ExistingProfileAuthSource {
     fn active(&self, product: Option<BrowserProduct>) -> bool {
         match self {
             Self::Independent => true,
             Self::Operator(c, p) => c.covers_at(product, Some(p)),
-            Self::Prompt(c, p, until) => {
-                Arc::ptr_eq(&c.policy(), p)
-                    && !p.expired()
-                    && until.is_none_or(|t| t > Instant::now())
-            }
+            Self::Prompt(c, p) => Arc::ptr_eq(&c.policy(), p) && !p.expired(),
         }
     }
 }
@@ -687,11 +682,7 @@ impl BrowserEngine {
             return Ok(ExistingProfileAuthSource::Operator(client.clone(), policy));
         }
         if caller.approved {
-            return Ok(ExistingProfileAuthSource::Prompt(
-                client.clone(),
-                policy,
-                caller.until,
-            ));
+            return Ok(ExistingProfileAuthSource::Prompt(client.clone(), policy));
         }
         let browser_cli = product.and_then(|p| p.cli_name());
         let message = if let (Some(browser), true) = (browser_cli, client.covers(None)) {
@@ -1083,7 +1074,6 @@ impl BrowserEngine {
         };
         if !Arc::ptr_eq(&caller.client.policy(), caller.policies.client())
             || caller.policies.expired()
-            || caller.until.is_some_and(|t| t <= Instant::now())
         {
             return Err(denied());
         }

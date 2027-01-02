@@ -176,7 +176,7 @@ function normalizePythonPermissionUI(source) {
   const checked = prompt.slice(0, before) + `            call_result = await make_call()
             _UniffiFfiConverterTypeAskReply.check_lower(call_result)
         except (Exception, asyncio.CancelledError):
-            call_result = AskReply.DENY()
+            call_result = AskReply.DENY
         handle_success(call_result)
 ` + prompt.slice(after)
   const helper = replaceExact(checked,
@@ -187,7 +187,7 @@ function normalizePythonPermissionUI(source) {
     except RuntimeError:
         coroutine.close()
         eventloop, task = None, None
-        handle_success(AskReply.DENY())`)
+        handle_success(AskReply.DENY)`)
   return output.slice(0, start) + helper + output.slice(end)
 }
 

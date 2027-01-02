@@ -358,7 +358,7 @@ test(
 )
 
 test(
-  "a timed permission UI approval is scoped to the current policy",
+  "each ask needs an explicit allow and creates no grant",
   { skip: !existsSync(library), timeout: 10_000 },
   async () => {
     const { CuaDriver, AskReply } = await import("@trycua/cua-driver")
@@ -366,21 +366,21 @@ test(
     const driver = CuaDriver.createWithPermissionUi({
       async showPrompt(request) {
         prompts.push(request.tool)
-        if (prompts.length > 1) throw new Error("prompt dismissed")
-        return new AskReply.AllowFor({ ttlMs: 30_000n })
+        if (prompts.length === 1) return AskReply.Allow
+        if (prompts.length === 2) return AskReply.Deny
+        if (prompts.length === 3) throw new Error("prompt dismissed")
+        return undefined
       },
     })
     try {
-      const policy = JSON.stringify({ rules: [{ tool: "health_report", decision: "ask" }] })
-      await driver.setPolicy(policy)
-      for (let i = 0; i < 2; i++) {
-        assert.equal((await driver.callTool("health_report", "{}")).isError, false)
-      }
-      assert.deepEqual(prompts, ["health_report"])
-      assert.equal((await driver.daemonStatus()).grantCount, 1n)
-      await driver.setPolicy(policy)
+      await driver.setPolicy(JSON.stringify({ rules: [{ tool: "get_config", decision: "ask" }] }))
+      const call = () => driver.callTool("get_config", "{}")
+      assert.equal((await call()).isError, false)
       assert.equal((await driver.daemonStatus()).grantCount, 0n)
-      assert.equal((await driver.callTool("health_report", "{}")).errorCode, "authorization_required")
+      for (let i = 0; i < 3; i++) {
+        assert.equal((await call()).errorCode, "authorization_required")
+      }
+      assert.deepEqual(prompts, Array(4).fill("get_config"))
       assert.equal((await driver.daemonStatus()).grantCount, 0n)
     } finally {
       await driver.shutdown()

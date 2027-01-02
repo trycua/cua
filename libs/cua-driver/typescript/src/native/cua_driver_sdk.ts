@@ -2235,160 +2235,30 @@ const FfiConverterTypeActionCompletion = (() => {
     return new FFIConverter();
 })();
 
-
-// Enum: AskReply
-export enum AskReply_Tags {
-    AllowOnce = "AllowOnce",
-    AllowFor = "AllowFor",
-    Deny = "Deny"
+export enum AskReply {
+    Allow,
+    Deny
 }
-export const AskReply = (() => {
 
-    type AllowOnce__interface = {
-        tag: AskReply_Tags.AllowOnce
-    };
-    class AllowOnce_ extends UniffiEnum implements AllowOnce__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "AskReply";
-        readonly tag = AskReply_Tags.AllowOnce;
-        constructor() {
-            super("AskReply", "AllowOnce");
-        }
-
-        static new(): AllowOnce_ {
-            return new AllowOnce_();
-        }
-
-        static instanceOf(obj: any): obj is AllowOnce_ {
-            return obj.tag === AskReply_Tags.AllowOnce;
-        }
-
-    }
-
-    type AllowFor__interface = {
-        tag: AskReply_Tags.AllowFor;
-        inner:
-Readonly<{ttlMs: bigint}>
-    };
-    class AllowFor_ extends UniffiEnum implements AllowFor__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "AskReply";
-        readonly tag = AskReply_Tags.AllowFor;
-        readonly inner:
-Readonly<{ttlMs: bigint}>;
-        constructor(
-inner: {ttlMs: bigint }) {
-            super("AskReply", "AllowFor");
-
-            this.inner = Object.freeze(inner);
-        }
-        static new(
-inner: {ttlMs: bigint }): AllowFor_ {
-            return new AllowFor_(inner);
-        }
-
-        static instanceOf(obj: any): obj is AllowFor_ {
-            return obj.tag === AskReply_Tags.AllowFor;
-        }
-
-    }
-
-    type Deny__interface = {
-        tag: AskReply_Tags.Deny
-    };
-    class Deny_ extends UniffiEnum implements Deny__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "AskReply";
-        readonly tag = AskReply_Tags.Deny;
-        constructor() {
-            super("AskReply", "Deny");
-        }
-
-        static new(): Deny_ {
-            return new Deny_();
-        }
-
-        static instanceOf(obj: any): obj is Deny_ {
-            return obj.tag === AskReply_Tags.Deny;
-        }
-
-    }
-
-    function instanceOf(obj: any): obj is AskReply {
-        return obj[uniffiTypeNameSymbol] === "AskReply";
-    }
-
-    return Object.freeze({
-        instanceOf,
-  AllowOnce: AllowOnce_,
-  AllowFor: AllowFor_,
-  Deny: Deny_
-    });
-
-})();
-export type AskReply = InstanceType<
-    typeof AskReply['AllowOnce' | 'AllowFor' | 'Deny']
->;
-
-// FfiConverter for enum AskReply
 const FfiConverterTypeAskReply = (() => {
     const ordinalConverter = FfiConverterInt32;
     type TypeName = AskReply;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
             switch (ordinalConverter.read(from)) {
-                case 1: return new AskReply.AllowOnce();
-                case 2: return new AskReply.AllowFor({ttlMs: FfiConverterUInt64.read(from) });
-                case 3: return new AskReply.Deny();
+                case 1: return AskReply.Allow;
+                case 2: return AskReply.Deny;
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
         write(value: TypeName, into: RustBuffer): void {
-            switch (value.tag) {
-                case AskReply_Tags.AllowOnce: {
-                    ordinalConverter.write(1, into);
-                    return;
-                }
-                case AskReply_Tags.AllowFor: {
-                    ordinalConverter.write(2, into);
-                    const inner = value.inner;
-                    FfiConverterUInt64.write(inner.ttlMs, into);
-                    return;
-                }
-                case AskReply_Tags.Deny: {
-                    ordinalConverter.write(3, into);
-                    return;
-                }
-                default:
-                    // Throwing from here means that AskReply_Tags hasn't matched an ordinal.
-                    throw new UniffiInternalError.UnexpectedEnumCase();
+            switch (value) {
+                case AskReply.Allow: return ordinalConverter.write(1, into);
+                case AskReply.Deny: return ordinalConverter.write(2, into);
             }
         }
         allocationSize(value: TypeName): number {
-            switch (value.tag) {
-                case AskReply_Tags.AllowOnce: {
-                    return ordinalConverter.allocationSize(1);
-                }
-                case AskReply_Tags.AllowFor: {
-                    const inner = value.inner;
-                    let size = ordinalConverter.allocationSize(2);
-                    size += FfiConverterUInt64.allocationSize(inner.ttlMs);
-                    return size;
-                }
-                case AskReply_Tags.Deny: {
-                    return ordinalConverter.allocationSize(3);
-                }
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
+            return ordinalConverter.allocationSize(0);
         }
     }
     return new FFIConverter();

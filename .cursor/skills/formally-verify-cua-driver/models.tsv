@@ -217,3 +217,5 @@ policy_session.tla	policy_session_late.cfg	CurrentAsk
 policy_session.tla	policy_session_replace.cfg	ReplaceClears
 policy_session.tla	policy_session_eof.cfg	EndClears
 policy_session.tla	policy_session_shared.cfg	Isolated
+policy_session.tla	policy_session_reuse.cfg	EveryAsk
+policy_session.tla	policy_session_deny.cfg	DenyRefused

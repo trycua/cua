@@ -2061,7 +2061,7 @@ def _uniffi_trait_interface_call_async(eventloop, make_call, uniffi_out_dropped_
             call_result = await make_call()
             _UniffiFfiConverterTypeAskReply.check_lower(call_result)
         except (Exception, asyncio.CancelledError):
-            call_result = AskReply.DENY()
+            call_result = AskReply.DENY
         handle_success(call_result)
     coroutine = make_call_and_call_callback()
     try:
@@ -2069,7 +2069,7 @@ def _uniffi_trait_interface_call_async(eventloop, make_call, uniffi_out_dropped_
     except RuntimeError:
         coroutine.close()
         eventloop, task = None, None
-        handle_success(AskReply.DENY())
+        handle_success(AskReply.DENY)
     handle = _UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert((eventloop, task))
     uniffi_out_dropped_callback[0] = _UniffiForeignFutureDroppedCallbackStruct(handle, _uniffi_future_dropped_callback)
 
@@ -4420,98 +4420,11 @@ class _UniffiFfiConverterTypeActionCompletion(_UniffiConverterRustBuffer):
 
 
 
-class AskReply:
-    def __init__(self):
-        raise RuntimeError("AskReply cannot be instantiated directly")
+class AskReply(enum.Enum):
 
-    # Each enum variant is a nested class of the enum itself.
-    @dataclass
-    class ALLOW_ONCE:
+    ALLOW = 0
 
-        def __init__(self, ):
-            pass
-
-
-
-
-
-        def __str__(self):
-            return "AskReply.ALLOW_ONCE()".format()
-        def __eq__(self, other):
-            if not isinstance(other, AskReply):
-                return NotImplemented
-            if not other.is_ALLOW_ONCE():
-                return False
-            return True
-
-    @dataclass
-    class ALLOW_FOR:
-
-        def __init__(self, ttl_ms:int):
-            self.ttl_ms = ttl_ms
-
-
-            pass
-
-
-
-
-
-        def __str__(self):
-            return "AskReply.ALLOW_FOR(ttl_ms={})".format(self.ttl_ms)
-        def __eq__(self, other):
-            if not isinstance(other, AskReply):
-                return NotImplemented
-            if not other.is_ALLOW_FOR():
-                return False
-            if self.ttl_ms != other.ttl_ms:
-                return False
-            return True
-
-    @dataclass
-    class DENY:
-
-        def __init__(self, ):
-            pass
-
-
-
-
-
-        def __str__(self):
-            return "AskReply.DENY()".format()
-        def __eq__(self, other):
-            if not isinstance(other, AskReply):
-                return NotImplemented
-            if not other.is_DENY():
-                return False
-            return True
-
-
-
-    # For each variant, we have `is_NAME` and `is_name` methods for easily checking
-    # whether an instance is that variant.
-    def is_ALLOW_ONCE(self) -> bool:
-        return isinstance(self, AskReply.ALLOW_ONCE)
-    def is_allow_once(self) -> bool:
-        return isinstance(self, AskReply.ALLOW_ONCE)
-    def is_ALLOW_FOR(self) -> bool:
-        return isinstance(self, AskReply.ALLOW_FOR)
-    def is_allow_for(self) -> bool:
-        return isinstance(self, AskReply.ALLOW_FOR)
-    def is_DENY(self) -> bool:
-        return isinstance(self, AskReply.DENY)
-    def is_deny(self) -> bool:
-        return isinstance(self, AskReply.DENY)
-
-
-# Now, a little trick - we make each nested variant class be a subclass of the main
-# enum class, so that method calls and instance checks etc will work intuitively.
-# We might be able to do this a little more neatly with a metaclass, but this'll do.
-AskReply.ALLOW_ONCE = type("AskReply.ALLOW_ONCE", (AskReply.ALLOW_ONCE, AskReply,), {})  # type: ignore
-AskReply.ALLOW_FOR = type("AskReply.ALLOW_FOR", (AskReply.ALLOW_FOR, AskReply,), {})  # type: ignore
-AskReply.DENY = type("AskReply.DENY", (AskReply.DENY, AskReply,), {})  # type: ignore
-
+    DENY = 1
 
 
 
@@ -4520,37 +4433,25 @@ class _UniffiFfiConverterTypeAskReply(_UniffiConverterRustBuffer):
     def read(buf):
         variant = buf.read_i32()
         if variant == 1:
-            return AskReply.ALLOW_ONCE(
-            )
+            return AskReply.ALLOW
         if variant == 2:
-            return AskReply.ALLOW_FOR(
-                _UniffiFfiConverterUInt64.read(buf),
-            )
-        if variant == 3:
-            return AskReply.DENY(
-            )
+            return AskReply.DENY
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
     def check_lower(value):
-        if value.is_ALLOW_ONCE():
+        if value == AskReply.ALLOW:
             return
-        if value.is_ALLOW_FOR():
-            _UniffiFfiConverterUInt64.check_lower(value.ttl_ms)
-            return
-        if value.is_DENY():
+        if value == AskReply.DENY:
             return
         raise ValueError(value)
 
     @staticmethod
     def write(value, buf):
-        if value.is_ALLOW_ONCE():
+        if value == AskReply.ALLOW:
             buf.write_i32(1)
-        if value.is_ALLOW_FOR():
+        if value == AskReply.DENY:
             buf.write_i32(2)
-            _UniffiFfiConverterUInt64.write(value.ttl_ms, buf)
-        if value.is_DENY():
-            buf.write_i32(3)
 
 
 

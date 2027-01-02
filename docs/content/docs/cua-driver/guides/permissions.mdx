@@ -78,16 +78,20 @@ managed floor, update the launch configuration and restart the daemon.
 
 An embedded app can supply `PermissionUI` with
 `create_with_permission_ui`. Its `show_prompt` callback receives the tool,
-summary, target and requested delivery. Reply with `AllowOnce`, `AllowFor`
-with a lifetime of 1 to 86,400,000 milliseconds, or `Deny`. An unanswered
-ask fails closed. The driver checks the approval against the pending call
-and the current policy before dispatch.
+summary, target and requested delivery. Return `Allow` or `Deny` for the
+pending call. An unanswered ask fails closed. Even an identical call
+requires a new reply.
+
+If your app offers “Allow for 5 minutes”, the host decides which requests
+the approval covers and when it expires. The driver still enforces every
+policy and rechecks the recipient and any live browser origin before dispatch.
 
 Use `set_policy` on a connected SDK client to replace its rules and clear
 its grants in one operation. Even replacing a document with identical text
 invalidates pending approvals. A disconnect, session end or expiry also
 clears the grants. `daemon_status` reports the OS permission gate and the
-client's active grant count. Neither control is an MCP tool. See
+number of active operator grants for existing browser profiles. Prompt
+replies never increase this count. Neither control is an MCP tool. See
 [Use the SDK](/cua-driver/guides/use-the-sdk#constructors).
 
 ## Grant browser access

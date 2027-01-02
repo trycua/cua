@@ -108,13 +108,14 @@ for discovery, token selection, verification, and shutdown.
 Pass a [JSON policy](https://cua.ai/docs/cua-driver/guides/permissions)
 string to `set_policy` on an embedded driver or a connected daemon client.
 Replacing a policy clears the client's grants. `daemon_status` reports the OS
-permission gate and grant count without running an action.
+permission gate and the number of active operator grants for existing browser profiles.
 
 Use `create_with_permission_ui(ui, observer)` to install optional callbacks in an embedded runtime.
 Implement `show_prompt(request)` in a trusted `PermissionUI`. The request carries
-the tool, summary, target and requested delivery. Return
-`AskReply.ALLOW_ONCE()`, `AskReply.ALLOW_FOR(ttl_ms=30_000)` or `AskReply.DENY()`. The activity observer receives content-free events and cannot
-change a decision.
+the tool, summary, target and requested delivery. Return `AskReply.ALLOW` or
+`AskReply.DENY` for this call. The driver asks again on every matching call.
+If your app offers timed approvals, keep their scope and expiry in the host.
+The activity observer receives content-free events and cannot change a decision.
 Create the UI host inside its running asyncio event loop.
 
 `CuaDriver.connect(socket_path)` remains available while existing applications

@@ -17,8 +17,7 @@ struct AskRequest {
 
 #[uniffi::remote(Enum)]
 enum AskReply {
-    AllowOnce,
-    AllowFor { ttl_ms: u64 },
+    Allow,
     Deny,
 }
 

@@ -379,7 +379,7 @@ except FileNotFoundError:
         self.assertEqual(captured[4]["name"], "select_browser_tab")
         self.assertEqual(captured[4]["args"], {"pid": 42, "window_id": 123, "tab_ref": "native-tab"})
 
-    def test_permission_ui_and_grant_lifetime(self) -> None:
+    def test_each_ask_needs_an_explicit_allow_and_creates_no_grant(self) -> None:
         from cua_driver import AskReply, AskRequest, CuaDriver, PermissionUI
 
         prompts: list[AskRequest] = []
@@ -387,27 +387,25 @@ except FileNotFoundError:
         class UI(PermissionUI):
             async def show_prompt(self, request: AskRequest) -> AskReply:
                 prompts.append(request)
+                if len(prompts) == 1:
+                    return AskReply.ALLOW
                 if len(prompts) == 2:
-                    raise RuntimeError("prompt dismissed")
+                    return AskReply.DENY
                 if len(prompts) == 3:
-                    return AskReply.ALLOW_FOR(ttl_ms=-1)
-                return AskReply.ALLOW_FOR(ttl_ms=30_000)
+                    raise RuntimeError("prompt dismissed")
+                return None  # type: ignore[return-value]  # malformed reply
 
         async def scenario() -> None:
             driver = CuaDriver.create_with_permission_ui(UI())
             try:
-                policy = '{"rules":[{"tool":"health_report","decision":"ask"}]}'
-                await driver.set_policy(policy)
-                for _ in range(2):
-                    self.assertFalse((await driver.call_tool("health_report", "{}")).is_error)
-                self.assertEqual([req.tool for req in prompts], ["health_report"])
-                self.assertEqual((await driver.daemon_status()).grant_count, 1)
-                await driver.set_policy(policy)
+                await driver.set_policy('{"rules":[{"tool":"get_config","decision":"ask"}]}')
+                self.assertFalse((await driver.call_tool("get_config", "{}")).is_error)
                 self.assertEqual((await driver.daemon_status()).grant_count, 0)
-                for _ in range(2):
-                    refused = await asyncio.wait_for(driver.call_tool("health_report", "{}"), 5)
+                for _ in range(3):
+                    refused = await asyncio.wait_for(driver.call_tool("get_config", "{}"), 5)
                     self.assertEqual(refused.error_code, "authorization_required")
-                    self.assertEqual((await driver.daemon_status()).grant_count, 0)
+                self.assertEqual([req.tool for req in prompts], ["get_config"] * 4)
+                self.assertEqual((await driver.daemon_status()).grant_count, 0)
             finally:
                 await driver.shutdown()
 

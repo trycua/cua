@@ -25,16 +25,15 @@ impl PermissionUI for Host {
         self.entered.notify_one();
         match self.asked.fetch_add(1, Ordering::SeqCst) {
             0 => self.ready.notified().await,
-            1 => return AskReply::AllowOnce,
-            2 => {}
+            1 => {}
             _ => return AskReply::Deny,
         }
-        AskReply::AllowFor { ttl_ms: 30_000 }
+        AskReply::Allow
     }
 }
 
 #[tokio::test]
-async fn changing_a_policy_during_an_ask_neither_executes_nor_caches_the_reply() {
+async fn policy_replacement_invalidates_the_pending_reply_and_each_call_asks_again() {
     let host = Host::default();
     let driver =
         CuaDriver::create_with_permission_ui(Some(Box::new(host.clone())), None, None).unwrap();
@@ -53,21 +52,19 @@ async fn changing_a_policy_during_an_ask_neither_executes_nor_caches_the_reply()
     assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
     assert!(!call().await.unwrap().is_error);
     assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
-    assert!(!call().await.unwrap().is_error);
-    assert!(!call().await.unwrap().is_error);
-    assert_eq!(host.asked.load(Ordering::SeqCst), 3);
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 1);
+    driver.local_permissions().unwrap().launch_grant();
     assert!(matches!(
         driver.set_policy("{}".into()).await,
         Err(DriverError::Configuration { .. })
     ));
     assert_eq!(driver.daemon_status().await.unwrap().grant_count, 1);
-    driver.set_policy(ASK.into()).await.unwrap();
-    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
     assert_eq!(
         call().await.unwrap().error_code.as_deref(),
         Some("authorization_required")
     );
+    assert_eq!(host.asked.load(Ordering::SeqCst), 3);
+    driver.set_policy(ASK.into()).await.unwrap();
+    assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
     driver.shutdown().await.unwrap();
 }
 
@@ -93,23 +90,25 @@ async fn no_ui_fails_closed_and_managed_rules_survive_replacement() {
 }
 
 #[tokio::test]
-async fn idle_deadline_clears_timed_approval_before_status_or_reuse() {
-    let host = Host::default();
-    host.asked.store(2, Ordering::SeqCst);
-    let driver = CuaDriver::create_with_permission_ui(Some(Box::new(host)), None, None).unwrap();
+async fn idle_deadline_clears_operator_grants_before_status() {
+    let driver = CuaDriver::create_with_permission_ui(None, None, None).unwrap();
     driver
-        .set_policy(r#"{"idle_timeout":1,"rules":[{"tool":"get_config","decision":"ask"}]}"#.into())
+        .set_policy(
+            r#"{"idle_timeout":1,"rules":[{"tool":"get_config","decision":"allow"}]}"#.into(),
+        )
         .await
         .unwrap();
-    let call = || driver.call_tool("get_config".into(), "{}".into());
-    assert!(!call().await.unwrap().is_error);
+    driver.local_permissions().unwrap().launch_grant();
+    assert!(
+        !driver
+            .call_tool("get_config".into(), "{}".into())
+            .await
+            .unwrap()
+            .is_error
+    );
     assert_eq!(driver.daemon_status().await.unwrap().grant_count, 1);
     tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
     assert_eq!(driver.daemon_status().await.unwrap().grant_count, 0);
-    assert_eq!(
-        call().await.unwrap().error_code.as_deref(),
-        Some("authorization_required")
-    );
     driver.shutdown().await.unwrap();
     assert!(matches!(
         driver.set_policy(ASK.into()).await,

@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import uuid
 
 import httpx
 import pytest
@@ -44,7 +45,7 @@ def test_streamable_http_is_stateless_and_post_only(server_env, public):  # noqa
         assert result["structuredContent"] == {"result": [{"c": 2}]}
         for method in ("GET", "DELETE"):
             assert client.request(method, "/mcp").status_code == 405
-        assert client.post("/messages/").status_code == 400  # SSE still routed
+        assert client.post("/messages/").status_code == 404  # no such SSE session
         slash = client.post(
             "/mcp/", headers=MCP_INIT_HEADERS, json=MCP_INIT_BODY, follow_redirects=False
         )
@@ -158,10 +159,38 @@ def test_unread_sse_responses_are_bounded(server_env, public):  # noqa: F811
             await sse.read_until(lambda: sse.received.count(b"event: message") == accepted + 1)
             await asyncio.sleep(0.05)
             ((_, pending),) = app.sessions.values()
-            assert pending == {}
+            assert pending == set()
             assert (await sse.call(1000)).status_code == 202
-            invalid = {"jsonrpc": "2.0", "id": 1.5, "method": "ping"}
-            assert (await sse.post(invalid)).status_code == 400
+
+    asyncio.run(run())
+
+
+def test_sse_accepts_only_what_the_server_answers(server_env, public):  # noqa: F811
+    app = public.create_public_app(server_env.main)
+    refused = [
+        {"x": "y"},
+        {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": "y"},
+        {"jsonrpc": "2.0", "id": 1.5, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 1, "result": {}},
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "x"}},
+        {"jsonrpc": "2.0", "id": 0, "method": "ping", "error": {"code": 1, "message": "x"}},
+        {"jsonrpc": "2.0", "id": 7, "method": 123, "result": {}},
+    ]
+
+    async def run():
+        async with _SseSession(app) as sse:
+            ((_, pending),) = app.sessions.values()
+            await asyncio.sleep(0.05)
+            for body in refused:
+                assert (await sse.post(body)).status_code == 400, body
+            assert pending == set()
+            url = f"/messages/?session_id={sse.session}"
+            assert (await sse.http.put(url, json=MCP_INIT_BODY)).status_code == 405
+            unknown = f"/messages/?session_id={'0' * 32}"
+            assert (await sse.http.post(unknown, json=MCP_INIT_BODY)).status_code == 404
+            ping = {"jsonrpc": "2.0", "id": 5, "method": "ping"}
+            assert (await sse.post(ping)).status_code == 202
+            await sse.read_until(lambda: b'"id":5' in sse.received)
 
     asyncio.run(run())
 
@@ -180,6 +209,30 @@ def test_a_stalled_sse_stream_is_dropped(server_env, public, monkeypatch):  # no
             sse.stream.exception()  # the send timeout; retrieved, not asserted
 
     asyncio.run(run())
+
+
+def test_a_post_that_fails_after_202_is_not_left_pending(public):
+    async def accept(scope, receive, send):
+        await send({"type": "http.response.start", "status": 202, "headers": []})
+        await send({"type": "http.response.body", "body": b"Accepted"})
+
+    app = public.RequestLimits(accept)
+    session = uuid.uuid4().hex
+    app.sessions[session] = ("192.0.2.1", set())
+    scope = _sse_scope() | {"method": "POST", "path": "/messages/"}
+    scope["query_string"] = f"session_id={session}".encode()
+    body = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": body}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("gone")
+
+    with pytest.raises(OSError):
+        asyncio.run(app(scope, receive, send))
+    assert app.sessions[session][1] == set()
 
 
 def test_a_stalled_streamable_response_waits_once(server_env, public, monkeypatch):  # noqa: F811

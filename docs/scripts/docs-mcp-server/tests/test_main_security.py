@@ -1260,6 +1260,6 @@ def test_modal_endpoint_serves_the_hardened_tools(server_env, monkeypatch):
 
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
-        response = client.post("/messages/", headers={"Origin": "https://evil.example"})
+        response = client.get("/sse", headers={"Origin": "https://evil.example"})
         assert response.status_code == 403
         assert "access-control-allow-origin" not in response.headers

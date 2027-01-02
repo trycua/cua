@@ -284,7 +284,7 @@ def test_reader_writer_dependency_pins_match():
         assert index.WRITER_VERSIONS[dependency] == versions[dependency]
     # The Modal image serves docs-mcp-server/main.py and wraps it in
     # docs_mcp_public.py, so it runs the locked FastMCP and MCP SDK.
-    for dependency in ("fastmcp", "mcp"):
+    for dependency in ("fastmcp", "mcp", "sse-starlette"):
         assert f"{dependency}=={versions[dependency]}" in strings
 
 

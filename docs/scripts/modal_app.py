@@ -59,6 +59,7 @@ image = (
         # on how these wrap errors and requests, so keep them in step with uv.lock.
         "fastmcp==3.4.16",
         "mcp==1.30.0",
+        "sse-starlette==3.4.8",
         "pydantic>=2.0.0",
         "pandas>=2.0.0",
         "markdown-it-py>=3.0.0",

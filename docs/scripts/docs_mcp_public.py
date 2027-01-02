@@ -29,6 +29,7 @@ from uuid import UUID
 import fastmcp
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
+from mcp.types import JSONRPCMessage, JSONRPCNotification, JSONRPCRequest
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Mount
@@ -100,7 +101,7 @@ class RequestLimits:
         self.active: Counter[str] = Counter()
         self.streams: Counter[str] = Counter()
         # SSE session id -> (client holding the stream, unanswered request ids)
-        self.sessions: dict[str, tuple[str, Counter]] = {}
+        self.sessions: dict[str, tuple[str, set]] = {}
 
     def _admit(self, client: str) -> int:
         """Record a request, or return the seconds to wait before retrying."""
@@ -119,51 +120,48 @@ class RequestLimits:
         return 0
 
     def _queue(self, scope, body: bytes):
-        """Count an SSE request before the transport accepts it.
+        """Check an SSE message, and count it if the server will answer it.
 
         Returns (status to reject with, or 0; function that takes the count back).
         """
         query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
         try:
-            session = self.sessions[UUID(hex=query["session_id"][-1]).hex]
+            owner, pending = self.sessions[UUID(hex=query["session_id"][-1]).hex]
         except (KeyError, ValueError):
-            return 0, None  # no such session: the transport refuses it
-        message = _json_object(body)
-        if message is None:
+            return 404, None
+        # The transport's own parser. It would also pass what it rejects, and
+        # unsolicited responses, on to the server, which queues a log event for
+        # each on the stream; this server sends no requests to be answered.
+        try:
+            message = JSONRPCMessage.model_validate_json(body).root
+        except ValueError:
             return 400, None
-        if "method" not in message or "id" not in message:
-            return 0, None  # notifications and responses are not answered
-        request_id = message["id"]
-        if type(request_id) not in (int, str):
+        if isinstance(message, JSONRPCNotification) and "id" not in (message.model_extra or {}):
+            return 0, None
+        if not isinstance(message, JSONRPCRequest) or message.id in pending:
             return 400, None
-        owner, pending = session
-        queued = sum(ids.total() for client, ids in self.sessions.values() if client == owner)
-        total = sum(ids.total() for _, ids in self.sessions.values())
+        queued = sum(len(ids) for client, ids in self.sessions.values() if client == owner)
+        total = sum(len(ids) for _, ids in self.sessions.values())
         if queued >= MAX_PENDING_PER_CLIENT or total >= MAX_PENDING:
             return 429, None
-        pending[request_id] += 1
-        return 0, lambda: self._answered(pending, request_id)
+        pending.add(message.id)
+        return 0, lambda: pending.discard(message.id)
 
-    @staticmethod
-    def _answered(pending: Counter, request_id) -> None:
-        if pending[request_id] > 1:
-            pending[request_id] -= 1
-        else:
-            pending.pop(request_id, None)
+    def _sending(self, session_id: str | None, client: str, chunk: bytes):
+        """Follow one SSE event about to be written.
 
-    def _sent(self, session_id: str | None, client: str, chunk: bytes) -> str | None:
-        """Follow one written SSE event; return the stream's session id."""
+        Returns (the stream's session id, id of the request it answers or None).
+        """
         event, _, data = chunk.partition(b"\r\ndata: ")
         if event == b"event: endpoint" and session_id is None:
+            # Registered before the caller can learn the id and post to it.
             session_id = UUID(hex=data.strip().rpartition(b"=")[2].decode()).hex
-            self.sessions[session_id] = (client, Counter())
-        elif event == b"event: message" and session_id in self.sessions:
+            self.sessions[session_id] = (client, set())
+        elif event == b"event: message":
             message = _json_object(data)
             if message is not None and "method" not in message:
-                request_id = message.get("id")
-                if type(request_id) in (int, str):
-                    self._answered(self.sessions[session_id][1], request_id)
-        return session_id
+                return session_id, message.get("id")
+        return session_id, None
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
@@ -194,6 +192,9 @@ class RequestLimits:
             return await reject(429, "Too many requests", {"Retry-After": str(retry_after)})
         if len(scope.get("query_string", b"")) > MAX_QUERY_STRING_BYTES:
             return await reject(414, "Query string too long")
+        # The SSE transport reads a message from any method.
+        if scope["path"].startswith("/messages/") and scope["method"] != "POST":
+            return await reject(405, "Method not allowed", {"Allow": "POST"})
         if scope["path"] in STREAMABLE_PATHS and scope["method"] not in ("POST", "OPTIONS"):
             # Stateless: there is no server stream to GET and no session to DELETE.
             return await reject(405, "Method not allowed", {"Allow": "POST, OPTIONS"})
@@ -206,15 +207,19 @@ class RequestLimits:
 
         session_id = None
         undo = None
+        accepted = False
 
         async def app_send(message) -> None:
-            nonlocal session_id
+            nonlocal session_id, accepted
             # The transport answers 202 only for a message it will process.
-            if undo and message["type"] == "http.response.start" and message["status"] != 202:
-                undo()
-            await bounded_send(message)
+            if message["type"] == "http.response.start":
+                accepted = message["status"] == 202
+            answered = None
             if stream and message["type"] == "http.response.body":
-                session_id = self._sent(session_id, client, message.get("body", b""))
+                session_id, answered = self._sending(session_id, client, message.get("body", b""))
+            await bounded_send(message)
+            if answered is not None and session_id in self.sessions:
+                self.sessions[session_id][1].discard(answered)
 
         self.active[client] += 1
         self.streams[client] += stream
@@ -241,6 +246,8 @@ class RequestLimits:
                 status, undo = self._queue(scope, bytes(body))
                 if status == 429:
                     return await reject(429, "Too many unanswered requests", {"Retry-After": "1"})
+                if status == 404:
+                    return await reject(404, "Could not find session")
                 if status:
                     return await reject(status, "Invalid request")
 
@@ -254,7 +261,11 @@ class RequestLimits:
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
 
             await self.app(scope, replay, app_send)
+            if accepted:
+                undo = None  # handed to the server, which will answer it
         finally:
+            if undo:
+                undo()
             CLIENT.reset(token)
             if session_id:
                 self.sessions.pop(session_id, None)

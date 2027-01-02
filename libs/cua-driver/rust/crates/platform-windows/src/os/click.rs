@@ -21,7 +21,7 @@ use crate::uia::{
         explicit_action_pattern, multi_invoke, ClickPattern, PatternAction,
     },
     snapshot::SnapshotKind,
-    windows_enum::{self, PointInvokeOutcome},
+    windows_enum::{self, PointInvokeOutcome, QtLiveClickTarget},
 };
 use cua_driver_core::os::{Button, Sent, WindowTarget};
 use cua_driver_core::{
@@ -41,6 +41,9 @@ pub(crate) struct Aim {
     /// An opening dialog can finish animating after the snapshot. This
     /// button's enabled state and center are read together after the glide.
     live: bool,
+    /// Only a verified live Qt button can bypass a potentially modal Invoke.
+    qt_live: bool,
+    qt_post_ready: bool,
     /// The UIA calls that failed, any of which may still have clicked.
     failed: Vec<ActionTransport>,
     /// Keeps the window from activating until a background click is done.
@@ -117,7 +120,17 @@ impl Native {
                 && element.cached_control_type() == Some(UIA_ButtonControlTypeId)
                 && crate::input::is_chromium_target_window(hwnd)
         });
-        if !live {
+        let qt_live = !live
+            && input.action.hold.is_none()
+            && is_qt_native_element_click(background, &input.action)
+            && target.element().is_some_and(|e| {
+                e.is_uia()
+                    && !e.in_web_content
+                    && !e.read_while_minimized
+                    && e.cached_control_type() == Some(UIA_ButtonControlTypeId)
+            })
+            && delivery::is_qt_native_window(hwnd);
+        if !live && !qt_live {
             target.refuse_unready(true).await?;
         }
         if background && !input.action.modifiers.is_empty() {
@@ -157,6 +170,8 @@ impl Native {
             at,
             pixel,
             live,
+            qt_live,
+            qt_post_ready: false,
             failed: Vec::new(),
             _still: still,
         })
@@ -186,6 +201,19 @@ impl Native {
         if aim.live {
             // Use the live center for both the pulse and the post.
             aim.read_live_center(action).await?;
+        } else if aim.qt_live {
+            aim.read_qt_live_center(action, |t: Target| async move {
+                spawn_blocking(move || {
+                    windows_enum::qt_native_live_click_target_bounded(
+                        t.pid,
+                        t.hwnd,
+                        t.element().expect("a Qt button is an element"),
+                    )
+                })
+                .await
+                .unwrap_or(Err(()))
+            })
+            .await?;
         }
         self.pulse(&input.call, aim.at);
         if aim.pixel.is_some() {
@@ -259,6 +287,10 @@ fn admitted_centers_round_once_at_native_dispatch_boundary() {
 }
 fn plain(action: &Click) -> bool {
     action.modifiers.is_empty() && action.count == 1 && action.button == "left"
+}
+
+fn is_qt_native_element_click(background: bool, action: &Click) -> bool {
+    background && plain(action) && matches!(action.action.as_str(), "" | "press")
 }
 
 /// The pattern behind an `action` that names one of the actions exposed in the
@@ -375,6 +407,29 @@ impl Aim {
         Ok(())
     }
 
+    async fn read_qt_live_center(
+        &mut self,
+        action: &Click,
+        mut read: impl AsyncFnMut(Target) -> Result<QtLiveClickTarget, ()>,
+    ) -> Result<(), Refusal> {
+        use QtLiveClickTarget::*;
+        // Moving the recorded point can take a screenshot. Recheck after capture.
+        for pass in 0..2 {
+            match read(self.target.clone()).await {
+                Err(()) => return Err(self.target.silent("say whether it is enabled")),
+                Ok(Disabled) => return self.target.refuse_enabled_read(Ok(Some(false)), true),
+                Ok(OffscreenOrClipped) => return Ok(()),
+                Ok(Onscreen(live)) if live == self.at => {
+                    self.qt_post_ready = true;
+                    return Ok(());
+                }
+                Ok(Onscreen(live)) if pass == 0 => self.move_to(live, action),
+                Ok(Onscreen(_) | Unreadable) => break,
+            }
+        }
+        Err(self.target.out_of_view(self.at))
+    }
+
     /// Run the pattern an explicit `action` names. [`Attempt::Fallback`] when
     /// the action is an ordinary click.
     async fn run_explicit(
@@ -440,10 +495,12 @@ impl Aim {
         if let Some(done) = self.winui3_gesture(action).await {
             return done.map(Attempt::Done);
         }
-        if crate::input::is_chromium_target_window(self.target.hwnd) {
+        if !self.qt_live && crate::input::is_chromium_target_window(self.target.hwnd) {
             return self.select_tab(action).await;
         }
-        if !click_uses_patterns(&action.action, &action.button, action.count, plain(action)) {
+        if self.qt_post_ready
+            || !click_uses_patterns(&action.action, &action.button, action.count, plain(action))
+        {
             return Ok(Attempt::Fallback);
         }
         let dialog =
@@ -451,6 +508,10 @@ impl Aim {
         let (target, at) = (self.target.clone(), self.at);
         let (done, failed) = blocking(move || run_patterns(&target, at, dialog)).await?;
         self.failed = failed;
+        if self.qt_live && matches!(done, Ok(Attempt::Fallback)) {
+            let refusal = self.target.out_of_view(self.at);
+            return Err(after_failed_calls(refusal, &self.failed));
+        }
         done
     }
 
@@ -551,17 +612,23 @@ impl Aim {
         // without changing foreground, z-order, or the real cursor. Every other
         // click on a surface known to drop posted ones is injected, which lands
         // while the point is visible and is refused while it is covered.
+        let qt = self.qt_post_ready;
         let inject = !msaa
+            && !qt
             && if chromium {
                 !single
             } else {
                 !delivery::posted_input_reaches(hwnd, Event::Click)
             };
-        let page = chromium && single && !msaa;
-        if page {
+        let posted_live = qt || (chromium && single && !msaa);
+        if posted_live {
             // Posted at the center as it is, so check it here.
             self.refuse_stale_center()?;
-            if self.live {
+            if qt {
+                self.target.refuse_minimized()?;
+                self.target.refuse_blocked_window()?;
+                self.target.refuse_covered(self.at)?;
+            } else if self.live {
                 self.target.refuse_blocked()?;
                 self.target.refuse_covered(self.at)?;
             }
@@ -571,6 +638,9 @@ impl Aim {
             }
             // A failed pattern or a scroll can outlive the original owner state.
             self.target.refuse_blocked_window()?;
+        }
+        if let Some(pixel) = self.pixel {
+            pixel.recheck(&self.target)?;
         }
         let ((x, y), pid) = (self.at, self.target.pid);
         let sent = blocking(move || {
@@ -584,8 +654,13 @@ impl Aim {
                 return inject::inject_click(hwnd, (x, y), *count, button);
             }
             anyhow::ensure!(
-                !page || crate::win32::window_owner_pid(hwnd) == Some(pid),
+                !posted_live || crate::win32::window_owner_pid(hwnd) == Some(pid),
                 "the window closed before the click"
+            );
+            anyhow::ensure!(
+                !qt || (!crate::win32::window_closed_or_hidden(hwnd)
+                    && delivery::is_qt_native_window(hwnd)),
+                "the Qt window changed before the click"
             );
             mouse::post_click_screen(hwnd, x, y, *count, button)
         });
@@ -772,5 +847,92 @@ mod tests {
 
         let record = background_click(invoke, &[]).record;
         assert!(record.attempts.is_empty() && record.fallbacks.is_empty());
+    }
+
+    fn left_click() -> Click {
+        Click {
+            hold: None,
+            button: "left".into(),
+            count: 1,
+            modifiers: vec![],
+            action: String::new(),
+            debug_image_out: None,
+            recorded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn qt_rechecks_a_moved_button_after_recording_the_new_point() {
+        use QtLiveClickTarget::*;
+        let initial = (210, 110);
+        let moved = (210, 170);
+        for (at, second, error, post) in [
+            (initial, None, None, true),
+            (moved, Some(Ok(Onscreen(moved))), None, true),
+            (
+                moved,
+                Some(Ok(Onscreen((210, 230)))),
+                Some("element_not_visible"),
+                false,
+            ),
+            (moved, Some(Ok(Disabled)), Some("element_disabled"), false),
+            (moved, Some(Ok(OffscreenOrClipped)), None, false),
+            (
+                moved,
+                Some(Ok(Unreadable)),
+                Some("element_not_visible"),
+                false,
+            ),
+            (moved, Some(Err(())), Some("app_unresponsive"), false),
+        ] {
+            let mut aim = Aim {
+                target: Target {
+                    pid: 1,
+                    hwnd: 2,
+                    element: None,
+                },
+                at: initial,
+                pixel: None,
+                live: false,
+                qt_live: true,
+                qt_post_ready: false,
+                failed: vec![],
+                _still: None,
+            };
+            let mut reads = std::iter::once(Ok(Onscreen(at))).chain(second);
+            let result = aim
+                .read_qt_live_center(&left_click(), async |_| {
+                    reads.next().expect("at most one recheck after move_to")
+                })
+                .await;
+            assert!(reads.next().is_none(), "missed recheck after move_to");
+            assert_eq!(result.as_ref().err().map(Refusal::code), error);
+            assert_eq!(aim.at, at);
+            assert_eq!(aim.qt_post_ready, post);
+        }
+    }
+
+    #[test]
+    fn qt_native_element_click_requires_a_plain_background_press() {
+        let mut click = left_click();
+        assert!(is_qt_native_element_click(true, &click));
+        click.action = "press".into();
+        assert!(is_qt_native_element_click(true, &click));
+        assert!(!is_qt_native_element_click(false, &click));
+        for action in ["invoke", "toggle", "expand", "select", "collapse", "focus"] {
+            click.action = action.into();
+            assert!(!is_qt_native_element_click(true, &click), "{action}");
+        }
+        click.action.clear();
+        for button in ["middle", "right"] {
+            click.button = button.into();
+            assert!(!is_qt_native_element_click(true, &click), "{button}");
+        }
+        click.button = "left".into();
+        click.count = 2;
+        assert!(!is_qt_native_element_click(true, &click));
+        click.count = 1;
+        click.modifiers.push("shift".into());
+        assert!(!is_qt_native_element_click(true, &click));
     }
 }

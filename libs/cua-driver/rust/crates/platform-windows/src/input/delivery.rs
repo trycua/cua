@@ -207,6 +207,18 @@ pub(crate) fn is_winui3_target_window(hwnd: u64) -> bool {
     read_class_name(hwnd) == "WinUIDesktopWin32WindowClass"
 }
 
+pub(crate) fn is_qt_window_icon_class(name: &str) -> bool {
+    name.strip_prefix("Qt")
+        .and_then(|s| s.strip_suffix("QWindowIcon"))
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A `QWebEngineView` can use a windowless `QQuickWidget`. Snapshots and point
+/// hits check UIA Document ancestry separately from Chromium child HWNDs.
+pub(crate) fn is_qt_native_window(hwnd: u64) -> bool {
+    is_qt_window_icon_class(&read_class_name(hwnd)) && !crate::input::has_chromium_descendant(hwnd)
+}
+
 /// Detect GTK/GDK top-level windows.
 ///
 /// GTK 3 on Windows uses class `gdkWindowToplevel`; GTK 4 uses
@@ -315,6 +327,31 @@ pub(crate) fn chromium_occluded(hwnd: u64) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qt_window_icon_class_matches_strict_versioned_pattern_only() {
+        assert!(is_qt_window_icon_class("Qt6112QWindowIcon"));
+        assert!(is_qt_window_icon_class("Qt5152QWindowIcon"));
+        assert!(is_qt_window_icon_class("Qt6QWindowIcon"));
+        for invalid in [
+            "",
+            "QtQWindowIcon",
+            "QtfooQWindowIcon",
+            "Qt6.11QWindowIcon",
+            "Qt6112QWindow",
+            "Qt6112QWindowIconExtra",
+            "Qt6QQuickWidget",
+            "PrefixQt6112QWindowIcon",
+            "Qt\u{FF16}\u{FF11}\u{FF11}\u{FF12}QWindowIcon",
+            "Chrome_WidgetWin_1",
+            "HwndWrapper[app]",
+        ] {
+            assert!(
+                !is_qt_window_icon_class(invalid),
+                "should reject {invalid:?}"
+            );
+        }
+    }
 
     #[test]
     fn native_occlusion_exemption_requires_the_exact_disabled_feature() {

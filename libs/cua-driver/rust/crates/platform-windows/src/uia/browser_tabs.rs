@@ -12,17 +12,7 @@ use cua_driver_core::{
     os::Refusal,
 };
 use std::time::Duration;
-use windows::Win32::{
-    Foundation::HWND,
-    System::{
-        Ole::{
-            SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
-            SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
-        },
-        Variant::VT_I4,
-    },
-    UI::Accessibility::*,
-};
+use windows::Win32::{Foundation::HWND, System::Ole::SafeArrayDestroy, UI::Accessibility::*};
 
 // Runtime IDs are provider identities. Neither a COM pointer nor a tab's
 // index/name survives a new UIA client, a rename or a reorder reliably.
@@ -31,26 +21,7 @@ unsafe fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
     if array.is_null() {
         return None;
     }
-    let id = (|| {
-        if SafeArrayGetDim(array) != 1
-            || SafeArrayGetVartype(array).ok()? != VT_I4
-            || SafeArrayGetElemsize(array) != size_of::<i32>() as u32
-        {
-            return None;
-        }
-        let start = SafeArrayGetLBound(array, 1).ok()?;
-        let end = SafeArrayGetUBound(array, 1).ok()?;
-        if !(0..64).contains(&end.checked_sub(start)?) {
-            return None;
-        }
-        (start..=end)
-            .map(|index| {
-                let mut value = 0i32;
-                SafeArrayGetElement(array, &index, std::ptr::addr_of_mut!(value).cast()).ok()?;
-                Some(value)
-            })
-            .collect()
-    })();
+    let id = super::read_i32_safearray(array);
     let _ = SafeArrayDestroy(array);
     id
 }

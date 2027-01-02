@@ -24,7 +24,12 @@ use cua_driver_core::os::IntegrityBar;
 use cua_driver_core::walk_budget::WalkBudget;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, TRUE};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::Ole::{
+    SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayGetVartype,
+};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
@@ -532,7 +537,7 @@ unsafe fn walk_client(
 // ApplicationFrameHost can own multiple unrelated frames. A hosted
 // CoreWindow can also run in a different process from its parent frame.
 // Only native window ancestry establishes membership in either case.
-fn root_belongs_to_window(
+pub(crate) fn root_belongs_to_window(
     target: HWND,
     native: Option<HWND>,
     is_child: impl FnOnce(HWND, HWND) -> bool,
@@ -712,7 +717,7 @@ fn emit_cached_node(
         if win32_password {
             Some(true)
         } else {
-            read_cached_is_password(element)
+            read_cached_bool_strict(element, UIA_IsPasswordPropertyId)
         },
         &control_type,
     );
@@ -928,23 +933,37 @@ fn read_cached_bool(
     unsafe { variant_bool(&element.GetCachedPropertyValue(property_id).ok()?) }
 }
 
-/// UIA `IsPassword`, or `None` when the provider does not support it. The
-/// plain `GetCachedPropertyValue` substitutes the property's default `false`
-/// for an unsupported property, which would report an unknown field as known
-/// not to be a password field.
-fn read_cached_is_password(element: &IUIAutomationElement) -> Option<bool> {
-    unsafe {
-        variant_bool(
-            &element
-                .GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, TRUE.as_bool())
-                .ok()?,
-        )
+/// Keep unsupported properties distinct from the UIA default of `false`.
+fn read_cached_bool_strict(element: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<bool> {
+    unsafe { variant_bool(&element.GetCachedPropertyValueEx(id, true).ok()?) }
+}
+
+/// Copy a UIA runtime ID. The caller retains ownership of the array.
+pub(crate) unsafe fn read_i32_safearray(array: *const SAFEARRAY) -> Option<Vec<i32>> {
+    if array.is_null()
+        || SafeArrayGetDim(array) != 1
+        || SafeArrayGetVartype(array).ok()? != VT_I4
+        || SafeArrayGetElemsize(array) != size_of::<i32>() as u32
+    {
+        return None;
     }
+    let start = SafeArrayGetLBound(array, 1).ok()?;
+    let end = SafeArrayGetUBound(array, 1).ok()?;
+    if !(0..64).contains(&end.checked_sub(start)?) {
+        return None;
+    }
+    (start..=end)
+        .map(|index| {
+            let mut value = 0i32;
+            SafeArrayGetElement(array, &index, std::ptr::addr_of_mut!(value).cast()).ok()?;
+            Some(value)
+        })
+        .collect()
 }
 
 /// A `VT_BOOL` variant's value; `None` for any other type, including the
 /// not-supported sentinel.
-unsafe fn variant_bool(variant: &VARIANT) -> Option<bool> {
+pub(crate) unsafe fn variant_bool(variant: &VARIANT) -> Option<bool> {
     if variant.vt() == VT_BOOL {
         Some(variant.Anonymous.Anonymous.Anonymous.boolVal.as_bool())
     } else {
@@ -1105,6 +1124,16 @@ mod tests {
         assert!(!accepts(Some(HWND::default())));
         assert!(accepts(Some(settings)));
         assert!(accepts(Some(settings_core)));
+    }
+
+    #[test]
+    fn unsupported_visibility_is_not_false() {
+        unsafe {
+            assert_eq!(variant_bool(&VARIANT::default()), None);
+            assert_eq!(variant_bool(&VARIANT::from(0i32)), None);
+            assert_eq!(variant_bool(&VARIANT::from(false)), Some(false));
+            assert_eq!(variant_bool(&VARIANT::from(true)), Some(true));
+        }
     }
 
     #[test]

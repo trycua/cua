@@ -166,7 +166,9 @@ type Raw = *mut std::ffi::c_void;
 type Step = unsafe extern "system" fn(Raw, Raw, Raw, *mut Raw) -> HRESULT;
 
 /// The members of a UIA result array, where a null array means none.
-unsafe fn elements(array: Result<IUIAutomationElementArray>) -> Result<Vec<IUIAutomationElement>> {
+pub(super) unsafe fn elements(
+    array: Result<IUIAutomationElementArray>,
+) -> Result<Vec<IUIAutomationElement>> {
     let array = match array {
         Err(error) if error.code().is_ok() => return Ok(Vec::new()),
         array => array?,

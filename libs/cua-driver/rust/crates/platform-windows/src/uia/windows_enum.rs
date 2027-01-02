@@ -20,22 +20,15 @@ use cua_driver_core::single_flight::{run_within, Claim, Refusal, SingleFlight, U
 
 use anyhow::{bail, Context};
 use windows::core::Interface;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Variant::VT_BSTR;
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationTogglePattern, TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_PROPERTY_ID,
-};
+use windows::Win32::System::Variant::{VT_ARRAY, VT_BSTR, VT_I4};
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::IsChild;
 
-use super::snapshot::RetainedElement;
+use super::{read_cached_bool_strict, root_belongs_to_window, snapshot::RetainedElement};
 
 /// HRESULT for "COM already initialized in another mode on this thread."
 /// Returned by `CoInitializeEx` when something else (a previous call in the
@@ -388,59 +381,10 @@ fn probe_desktop_availability_unbounded() -> Result<(), String> {
     Ok(())
 }
 
-/// Hit-test screen point `(sx, sy)` against the UIA subtree rooted at
-/// `hwnd` and fire `Invoke` on the deepest descendant whose bounding
-/// rect contains the point AND which supports `InvokePattern`. Returns
-/// `true` iff such an element was found and `Invoke()` succeeded.
-///
-/// Why a windowed walk and not desktop-wide `ElementFromPoint`:
-///
-/// 1. Z-order — if the desktop's topmost element at `(sx, sy)` is some
-///    other window (a terminal, a chrome window covering the target),
-///    `ElementFromPoint` returns *that* element, not anything inside
-///    `hwnd`. The (x, y) caller already knows the intended HWND; we
-///    should trust it.
-///
-/// 2. UWP / packaged-app hosting — `ApplicationFrameHost.exe` is the
-///    outer host process; the actual UWP content lives in a separate
-///    process (e.g. `CalculatorApp.exe`). `ElementFromPoint` has been
-///    observed returning the frame's outer Pane (no `InvokePattern`)
-///    instead of descending into the cross-process child. Rooting the
-///    search at the frame's UIA element and walking with
-///    `TreeScope_Subtree` does cross that boundary.
-///
-/// 3. Vision-mode contract — the agent screenshotted a specific window
-///    and is addressing pixels of that window. We respect that
-///    intent: the click goes to that window's tree, period.
-///
-/// Used by the click tool's `(x, y)` path as the **no-focus-steal**
-/// route for UWP / WebView2 / packaged-app targets, where
-/// `PostMessage(WM_LBUTTONDOWN)` silently no-ops because UWP routes
-/// input through `Windows.UI.Input` rather than the HWND message
-/// queue. Callers fall back to PostMessage only after a completed miss
-/// (e.g. plain Win32 native controls with no UIA InvokePattern at
-/// the hit point, or apps with no useful UIA tree at all).
-///
-/// Implementation: `ElementFromHandle(hwnd)` resolves the root,
-/// `FindAll(TreeScope_Subtree, TrueCondition)` enumerates the
-/// subtree (including the root, so single-element windows are still
-/// hit-testable), and we pick the smallest-area element whose
-/// `CurrentBoundingRectangle` contains the point AND which exposes
-/// `InvokePattern`. Smallest-area approximates "deepest" without
-/// having to track tree depth explicitly.
-/// Returns `true` when the element's control type has a *coord-independent*
-/// primary action — i.e. a UIA `Invoke()` on it does something semantically
-/// equivalent to "click the element" regardless of where inside its bounding
-/// rectangle the click was requested.
-///
-/// Used by the `x, y` click path to decide whether to take the UIA Invoke
-/// route or fall through to PostMessage with the literal coords. The split
-/// matters for canvases, panes, and custom-drawn surfaces where Invoke would
-/// fire `mousedown` at the element centre — losing the caller's pixel
-/// precision (see #1621).
-fn is_coord_independent_action(elem: &IUIAutomationElement) -> windows::core::Result<bool> {
-    let ct: UIA_CONTROLTYPE_ID = unsafe { elem.CurrentControlType() }?;
-    Ok(matches!(
+/// Invoke on these roles preserves the requested action anywhere in the rect.
+/// A canvas or other surface needs the exact pixel instead (#1621).
+fn is_coord_independent_role(ct: UIA_CONTROLTYPE_ID) -> bool {
+    matches!(
         ct,
         UIA_ButtonControlTypeId
             | UIA_MenuItemControlTypeId
@@ -451,7 +395,7 @@ fn is_coord_independent_action(elem: &IUIAutomationElement) -> windows::core::Re
             | UIA_RadioButtonControlTypeId
             | UIA_SplitButtonControlTypeId
             | UIA_TreeItemControlTypeId
-    ))
+    )
 }
 
 fn point_pattern_available<T>(
@@ -460,12 +404,11 @@ fn point_pattern_available<T>(
     match result {
         Ok(_) => Ok(true),
         // GetCurrentPattern returns a null interface for an unsupported pattern;
-        // windows-rs 0.58 represents that successful null result as Error::empty().
+        // windows-rs represents that successful null result as Error::empty().
         Err(error)
             if error.code().is_ok()
                 || error.code() == windows::Win32::Foundation::E_NOINTERFACE
-                || error.code().0 as u32
-                    == windows::Win32::UI::Accessibility::UIA_E_NOTSUPPORTED =>
+                || error.code().0 as u32 == UIA_E_NOTSUPPORTED =>
         {
             Ok(false)
         }
@@ -493,6 +436,10 @@ impl PointInvokeOutcome {
     }
 }
 
+/// Search the requested HWND's subtree, including hosted UWP controls.
+/// Desktop hit-testing can pick a covering window or the outer host pane.
+/// The smallest actionable rectangle approximates the deepest match. Only
+/// a completed miss (including a verified native Qt button) permits posting.
 pub(crate) fn try_invoke_in_window_at_point(hwnd: isize, sx: i32, sy: i32) -> PointInvokeOutcome {
     if hwnd == 0 {
         return PointInvokeOutcome::Unavailable;
@@ -520,14 +467,14 @@ fn try_invoke_in_window_at_point_unbounded(
     cancelled: &AtomicBool,
 ) -> PointInvokeOutcome {
     use PointInvokeOutcome::{Invoked, Miss, Timeout, Unavailable};
+    use QtLiveClickTarget::*;
     // Keep this first so COM interfaces drop before CoUninitialize.
     let _com = ComInit::new();
     if hwnd == 0 {
         return Unavailable;
     }
-    let uia = match get_uia() {
-        Some(u) => u,
-        None => return Unavailable,
+    let Some(uia) = get_uia() else {
+        return Unavailable;
     };
     unsafe {
         let root = match uia.ElementFromHandle(HWND(hwnd as *mut _)) {
@@ -551,130 +498,104 @@ fn try_invoke_in_window_at_point_unbounded(
                 return Unavailable;
             }
         };
-        let n = match arr.Length() {
-            Ok(n) => n,
-            Err(_) => return Unavailable,
+        let Ok(n) = arr.Length() else {
+            return Unavailable;
         };
         let mut best: Option<(IUIAutomationElement, i64)> = None;
         for i in 0..n {
-            let elem = match arr.GetElement(i) {
-                Ok(e) => e,
-                Err(_) => return Unavailable,
+            if cancelled.load(Ordering::Acquire) {
+                return Timeout;
+            }
+            let Ok(elem) = arr.GetElement(i) else {
+                return Unavailable;
             };
-            let rect = match elem.CurrentBoundingRectangle() {
-                Ok(r) => r,
-                Err(_) => return Unavailable,
+            let Ok(rect) = elem.CurrentBoundingRectangle() else {
+                return Unavailable;
             };
-            if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
+            if !point_in_rect_half_open((sx, sy), rect) {
                 continue;
             }
-            // Accept elements that support EITHER InvokePattern OR
-            // ExpandCollapsePattern. Qt menu-bar items advertise both —
-            // Invoke does nothing on them, only Expand opens the submenu.
-            // (See FreeCAD finding 2026-05-21: clicking File menu via Invoke
-            // returned ✅ but the menu never opened.)
             let has_invoke =
                 match point_pattern_available(elem.GetCurrentPattern(UIA_InvokePatternId)) {
                     Ok(available) => available,
                     Err(outcome) => return outcome,
                 };
-            let has_expand =
-                match point_pattern_available(elem.GetCurrentPattern(
-                    windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId,
-                )) {
-                    Ok(available) => available,
-                    Err(outcome) => return outcome,
-                };
+            let has_expand = match point_pattern_available(
+                elem.GetCurrentPattern(UIA_ExpandCollapsePatternId),
+            ) {
+                Ok(available) => available,
+                Err(outcome) => return outcome,
+            };
             if !has_invoke && !has_expand {
                 continue;
             }
-            // For coordinate-addressed clicks, only accept elements whose
-            // control type has a *coord-independent* primary action. UIA
-            // `Invoke()` fires the element's default action at its centre,
-            // ignoring the requested (sx, sy). For container surfaces
-            // (Pane, Image, Custom, Document, Group, etc.) that means the
-            // caller's pixel precision is silently lost — see #1621, where
-            // `click(canvas, x=110, y=677)` reported success but actually
-            // fired the canvas's `mousedown` at its centre (152, 77).
-            // Buttons / MenuItems / Hyperlinks / TabItems / ListItems /
-            // CheckBoxes / RadioButtons / SplitButtons / TreeItems all
-            // have a single primary action whose location is the element
-            // itself — Invoke is the right path for those. Everything
-            // else falls through to PostMessage with the literal coords.
-            match is_coord_independent_action(&elem) {
-                Ok(true) => {}
-                Ok(false) => continue,
+            match elem.CurrentControlType() {
+                Ok(role) if is_coord_independent_role(role) => {}
+                Ok(_) => continue,
                 Err(_) => return Unavailable,
             }
-            let w = (rect.right - rect.left).max(0) as i64;
-            let h = (rect.bottom - rect.top).max(0) as i64;
+            let w = (i64::from(rect.right) - i64::from(rect.left)).max(0);
+            let h = (i64::from(rect.bottom) - i64::from(rect.top)).max(0);
             let area = w.saturating_mul(h);
-            match &best {
-                None => best = Some((elem, area)),
-                Some((_, prev)) if area < *prev => best = Some((elem, area)),
-                _ => {}
+            if best.as_ref().is_none_or(|(_, prev)| area < *prev) {
+                best = Some((elem, area));
             }
         }
-        let (winner, _) = match best {
-            Some(b) => b,
-            None => {
-                tracing::debug!(
-                    target: "click",
-                    "no Invoke/ExpandCollapse descendant of 0x{hwnd:x} contains screen ({sx},{sy}) (scanned {n} elems)"
-                );
-                return Miss;
-            }
+        let Some((winner, _)) = best else {
+            tracing::debug!(target: "click", "no Invoke/ExpandCollapse descendant of 0x{hwnd:x} contains screen ({sx},{sy}) (scanned {n} elems)");
+            return Miss;
         };
         if cancelled.load(Ordering::Acquire) {
             tracing::debug!(target: "click", "UIA hit-test invoke cancelled before activation");
             return Timeout;
         }
-        // Pattern preference for menu items: when both Invoke AND
-        // ExpandCollapse are advertised, the element is almost always a
-        // top-level MenuItem whose intended click behaviour is "open the
-        // submenu" — Invoke would be a no-op. Prefer ExpandCollapse.Expand
-        // in that case. Pure-Invoke leaves (buttons, links, etc.) go
-        // through Invoke as before.
-        let winner_has_expand = match point_pattern_available(
-            winner
-                .GetCurrentPattern(windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId),
-        ) {
-            Ok(available) => available,
-            Err(outcome) => return outcome,
-        };
+        // Qt menu items can expose both patterns, but only Expand opens the menu.
+        let winner_has_expand =
+            match point_pattern_available(winner.GetCurrentPattern(UIA_ExpandCollapsePatternId)) {
+                Ok(available) => available,
+                Err(outcome) => return outcome,
+            };
+        let qt = (!winner_has_expand && crate::input::delivery::is_qt_native_window(hwnd as u64))
+            .then(|| {
+                qt_native_cached_target(&uia, hwnd as u64, &winner, Some((sx, sy)), cancelled)
+            });
         if cancelled.load(Ordering::Acquire) {
             return Timeout;
         }
-        // UWP foreground-steal bypass: gate the entire activation block on
-        // `is_xaml_host_hwnd(hwnd)`. For non-XAML hosts the closure is a
-        // straight passthrough.
+        match qt {
+            Some(Onscreen(_)) => {
+                tracing::debug!(target: "click", "skipping Qt Invoke at ({sx},{sy})");
+                return Miss;
+            }
+            Some(Unreadable) => return Unavailable,
+            Some(Disabled | OffscreenOrClipped) | None => {}
+        }
         crate::uia::fg_bypass::run_with_uwp_bypass(hwnd, || {
             if cancelled.load(Ordering::Acquire) {
                 return Timeout;
             }
             if winner_has_expand {
                 // A failed activation may already have taken effect. Do not replay it.
-                if let Ok(pat) = winner.GetCurrentPattern(
-                    windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId,
-                ) {
-                    if let Ok(ec) = pat
-                        .cast::<windows::Win32::UI::Accessibility::IUIAutomationExpandCollapsePattern>()
-                    {
-                        if cancelled.load(Ordering::Acquire) {
-                            return Timeout;
-                        }
-                        return if ec.Expand().is_ok() { Invoked } else { Unavailable };
-                    }
+                let Ok(ec) = winner
+                    .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                    .and_then(|p| p.cast::<IUIAutomationExpandCollapsePattern>())
+                else {
+                    return Unavailable;
+                };
+                if cancelled.load(Ordering::Acquire) {
+                    return Timeout;
                 }
-                return Unavailable;
+                return if ec.Expand().is_ok() {
+                    Invoked
+                } else {
+                    Unavailable
+                };
             }
-            let pattern = match winner.GetCurrentPattern(UIA_InvokePatternId) {
-                Ok(p) => p,
-                Err(_) => return Unavailable,
-            };
-            let inv: IUIAutomationInvokePattern = match pattern.cast() {
-                Ok(i) => i,
-                Err(_) => return Unavailable,
+            let Ok(inv) = winner
+                .GetCurrentPattern(UIA_InvokePatternId)
+                .and_then(|p| p.cast::<IUIAutomationInvokePattern>())
+            else {
+                return Unavailable;
             };
             if cancelled.load(Ordering::Acquire) {
                 return Timeout;
@@ -688,6 +609,397 @@ fn try_invoke_in_window_at_point_unbounded(
             }
         })
     }
+}
+
+fn point_in_rect_half_open((x, y): (i32, i32), rect: RECT) -> bool {
+    (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+}
+
+#[derive(Clone)]
+struct QtScaleProbe {
+    j: i64,
+    dpi: u32,
+    left_edge: bool,
+    edge_point: (i32, i32),
+    edge_hit_runtime_id: Vec<i32>,
+    hit_runtime_id: Vec<i32>,
+}
+
+#[derive(Clone, Default)]
+struct QtCachedNode {
+    runtime_id: Option<Vec<i32>>,
+    rect: Option<RECT>,
+    offscreen: Option<bool>,
+    role: Option<UIA_CONTROLTYPE_ID>,
+    native: Option<HWND>,
+    enabled: Option<bool>,
+    invoke: Option<bool>,
+    toggle: Option<bool>,
+    selection: Option<bool>,
+    expand: Option<bool>,
+}
+
+struct QtCachedLevel {
+    node: QtCachedNode,
+    children: Vec<QtCachedNode>,
+}
+
+fn qt_ancestor_allows_posting(role: UIA_CONTROLTYPE_ID) -> bool {
+    !is_coord_independent_role(role)
+        && !matches!(
+            role,
+            UIA_DocumentControlTypeId
+                | UIA_TableControlTypeId
+                | UIA_DataGridControlTypeId
+                | UIA_ListControlTypeId
+                | UIA_TreeControlTypeId
+        )
+}
+
+fn evaluate_qt_cached_chain(
+    root_hwnd: HWND,
+    requested_point: Option<(i32, i32)>,
+    probe: Option<&QtScaleProbe>,
+    levels: &[QtCachedLevel],
+    in_bounds: impl Fn((i32, i32)) -> bool,
+    belongs_to_root: impl Fn(HWND) -> bool,
+) -> QtLiveClickTarget {
+    use QtLiveClickTarget::*;
+    let Some(button) = levels.last() else {
+        return OffscreenOrClipped;
+    };
+    let node = &button.node;
+    if node.enabled == Some(false) {
+        return Disabled;
+    }
+    let Some(pt) = node.rect.and_then(|r| {
+        requested_point
+            .or_else(|| control_center(r))
+            .filter(|&p| point_in_rect_half_open(p, r))
+    }) else {
+        return Unreadable;
+    };
+    let Some(parent) = levels.len().checked_sub(2).map(|i| &levels[i]) else {
+        return OffscreenOrClipped;
+    };
+    let Some(probe) = probe.filter(|p| {
+        (1..=i64::from(i32::MAX)).contains(&p.j)
+            && p.dpi >= 96
+            && !p.edge_hit_runtime_id.is_empty()
+            && !p.hit_runtime_id.is_empty()
+    }) else {
+        return OffscreenOrClipped;
+    };
+    let Some(probe_point) = i32::try_from(probe.j).ok().and_then(|j| {
+        if probe.left_edge {
+            probe
+                .edge_point
+                .0
+                .checked_sub(j)
+                .map(|x| (x, probe.edge_point.1))
+        } else {
+            probe
+                .edge_point
+                .1
+                .checked_sub(j)
+                .map(|y| (probe.edge_point.0, y))
+        }
+    }) else {
+        return OffscreenOrClipped;
+    };
+    let probe_ok = node.runtime_id.as_deref() == Some(probe.edge_hit_runtime_id.as_slice())
+        && node.runtime_id.as_deref() != Some(probe.hit_runtime_id.as_slice())
+        && node.rect.is_some_and(|r| {
+            if probe.left_edge {
+                r.left == probe.edge_point.0 && (r.top..r.bottom).contains(&probe.edge_point.1)
+            } else {
+                r.top == probe.edge_point.1 && (r.left..r.right).contains(&probe.edge_point.0)
+            }
+        })
+        && levels[..levels.len() - 1].iter().all(|l| {
+            l.node.rect.is_some_and(|r| {
+                point_in_rect_half_open(probe_point, r)
+                    && point_in_rect_half_open(probe.edge_point, r)
+            })
+        })
+        && (parent.node.runtime_id.as_deref() == Some(probe.hit_runtime_id.as_slice())
+            || parent.children.iter().any(|c| {
+                c.runtime_id.as_deref() == Some(probe.hit_runtime_id.as_slice())
+                    && c.offscreen != Some(true)
+                    && c.role.is_some_and(|role| {
+                        !matches!(
+                            role,
+                            UIA_CheckBoxControlTypeId | UIA_RadioButtonControlTypeId
+                        )
+                    })
+                    && c.rect
+                        .is_some_and(|sr| !point_in_rect_half_open(probe.edge_point, sr))
+            }));
+    if !probe_ok {
+        return OffscreenOrClipped;
+    }
+    // An accepted ElementFromPoint probe at `edge_point` (hitting the button) and
+    // `left - j` / `top - j` (leaving it) bounds Qt's effective scale by `2*j + 2`.
+    let scale = 2 * probe.j + 2;
+    let (pad, lead, trail, min_span) = (scale + 1, scale + 1, 2 * scale, 3 * scale + 2);
+    // QToolButton::MenuButtonPopup exposes the same UIA properties as a plain button;
+    // keep horizontal edges outside PM_MenuButtonIndicator on both LTR and RTL sides.
+    let menu_margin = (19 * i64::from(probe.dpi) + 95) / 96;
+    let (px, py) = (i64::from(pt.0), i64::from(pt.1));
+    let hit_with = |r: RECT, x_lead: i64, x_trail: i64| {
+        let (l, t, right, b) = (
+            i64::from(r.left),
+            i64::from(r.top),
+            i64::from(r.right),
+            i64::from(r.bottom),
+        );
+        right - l >= min_span
+            && b - t >= min_span
+            && (l + x_lead..right - x_trail).contains(&px)
+            && (t + lead..b - trail).contains(&py)
+    };
+    let button_hit = |r: RECT| hit_with(r, lead.max(menu_margin), trail.max(menu_margin));
+    let hit = |r: RECT| hit_with(r, lead, trail);
+    let overlaps = |r: RECT| {
+        (i64::from(r.left) - pad..i64::from(r.right) + pad).contains(&px)
+            && (i64::from(r.top) - pad..i64::from(r.bottom) + pad).contains(&py)
+    };
+
+    // QWidget containers can expose Invoke even when they have no primary action.
+    let plain = |n: &QtCachedNode| {
+        n.native
+            .is_some_and(|h| h.0.is_null() || belongs_to_root(h))
+            && [n.toggle, n.selection, n.expand] == [Some(false); 3]
+    };
+    // QCheckBox and QRadioButton report only their indicator+label rect, not
+    // the full QWidget geometry that intercepts pointer clicks.
+    let clear = |child: &QtCachedNode| {
+        child.rect.is_some_and(|r| {
+            child.offscreen == Some(true)
+                || (!overlaps(r)
+                    && child.role.is_some_and(|role| {
+                        !matches!(
+                            role,
+                            UIA_CheckBoxControlTypeId | UIA_RadioButtonControlTypeId
+                        )
+                    }))
+        })
+    };
+    if !in_bounds(pt)
+        || root_hwnd.0.is_null()
+        || levels[0].node.native != Some(root_hwnd)
+        || !node.rect.is_some_and(button_hit)
+        || !plain(node)
+        || node.enabled != Some(true)
+        || node.offscreen != Some(false)
+        || node.role != Some(UIA_ButtonControlTypeId)
+        || node.invoke != Some(true)
+        || node.runtime_id.as_ref().is_none_or(Vec::is_empty)
+        || !button.children.iter().all(clear)
+    {
+        return OffscreenOrClipped;
+    }
+    for [level, next] in levels.array_windows() {
+        let parent = &level.node;
+        if !plain(parent)
+            || !parent.role.is_some_and(qt_ancestor_allows_posting)
+            || !parent.rect.is_some_and(hit)
+        {
+            return OffscreenOrClipped;
+        }
+        let mut found = false;
+        for child in &level.children {
+            if child.runtime_id.as_ref().is_none_or(Vec::is_empty) {
+                return OffscreenOrClipped;
+            }
+            if child.runtime_id == next.node.runtime_id {
+                if !child.rect.is_some_and(hit) {
+                    return OffscreenOrClipped;
+                }
+                found = true;
+            } else if !clear(child) {
+                return OffscreenOrClipped;
+            }
+        }
+        if !found {
+            return OffscreenOrClipped;
+        }
+    }
+    Onscreen(pt)
+}
+
+unsafe fn variant_runtime_id(v: windows::Win32::System::Variant::VARIANT) -> Option<Vec<i32>> {
+    (v.vt() == (VT_ARRAY | VT_I4))
+        // The VARIANT owns this array.
+        .then(|| super::read_i32_safearray(v.Anonymous.Anonymous.Anonymous.parray))
+        .flatten()
+}
+
+unsafe fn qt_cached_hit(element: &IUIAutomationElement) -> QtCachedNode {
+    QtCachedNode {
+        runtime_id: element
+            .GetCachedPropertyValue(UIA_RuntimeIdPropertyId)
+            .ok()
+            .and_then(|v| variant_runtime_id(v)),
+        rect: element.CachedBoundingRectangle().ok(),
+        offscreen: read_cached_bool_strict(element, UIA_IsOffscreenPropertyId),
+        role: element.CachedControlType().ok(),
+        ..Default::default()
+    }
+}
+
+unsafe fn qt_cached_levels(
+    uia: &IUIAutomation,
+    element: &IUIAutomationElement,
+    root: HWND,
+    dpi: u32,
+    belongs: impl Fn(HWND) -> bool,
+    cancelled: &AtomicBool,
+) -> Option<(Vec<QtCachedLevel>, QtScaleProbe)> {
+    let check = || (!cancelled.load(Ordering::Acquire)).then_some(());
+    // Exclude documents and potentially huge item views before requesting any children.
+    check()?;
+    (!root.0.is_null()).then_some(())?;
+    let j = i64::from(dpi.div_ceil(96)) / 2 + 1;
+    let walker = uia.ControlViewWalker().ok()?;
+    let mut chain = Vec::new();
+    let mut node = element.clone();
+    loop {
+        check()?;
+        let role = node.CurrentControlType().ok()?;
+        if (chain.is_empty() && role != UIA_ButtonControlTypeId)
+            || (!chain.is_empty() && !qt_ancestor_allows_posting(role))
+        {
+            return None;
+        }
+        check()?;
+        let native = node.CurrentNativeWindowHandle().ok()?;
+        if !native.0.is_null() && !belongs(native) {
+            return None;
+        }
+        chain.push(node);
+        if native == root {
+            break;
+        }
+        if chain.len() == 64 {
+            return None;
+        }
+        check()?;
+        node = walker.GetParentElement(chain.last()?).ok()?;
+    }
+    let j_px = i32::try_from(j).ok()?;
+    let parent = chain.get(1)?;
+    check()?;
+    let parent_rect = parent.CurrentBoundingRectangle().ok()?;
+    check()?;
+    let btn_rect = element.CurrentBoundingRectangle().ok()?;
+    let mid = control_center(btn_rect)?;
+    let (left_edge, probe_pt, edge_point) = if let Some(x) = btn_rect
+        .left
+        .checked_sub(j_px)
+        .filter(|&x| point_in_rect_half_open((x, mid.1), parent_rect))
+    {
+        (true, (x, mid.1), (btn_rect.left, mid.1))
+    } else {
+        let y = btn_rect
+            .top
+            .checked_sub(j_px)
+            .filter(|&y| point_in_rect_half_open((mid.0, y), parent_rect))?;
+        (false, (mid.0, y), (mid.0, btn_rect.top))
+    };
+    let hit_id_at = |(x, y)| {
+        check()?;
+        let hit = uia
+            .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })
+            .ok()?;
+        check()?;
+        variant_runtime_id(hit.GetCurrentPropertyValue(UIA_RuntimeIdPropertyId).ok()?)
+    };
+    let probe = QtScaleProbe {
+        j,
+        dpi,
+        left_edge,
+        edge_point,
+        edge_hit_runtime_id: hit_id_at(edge_point)?,
+        hit_runtime_id: hit_id_at(probe_pt)?,
+    };
+    let cache = uia.CreateCacheRequest().ok()?;
+    let filter = uia.ControlViewCondition().ok()?;
+    let scope = TreeScope(TreeScope_Element.0 | TreeScope_Children.0);
+    cache.SetTreeScope(scope).ok()?;
+    cache.SetTreeFilter(&filter).ok()?;
+    for id in [
+        UIA_ControlTypePropertyId,
+        UIA_BoundingRectanglePropertyId,
+        UIA_IsEnabledPropertyId,
+        UIA_IsOffscreenPropertyId,
+        UIA_NativeWindowHandlePropertyId,
+        UIA_RuntimeIdPropertyId,
+        UIA_IsInvokePatternAvailablePropertyId,
+        UIA_IsTogglePatternAvailablePropertyId,
+        UIA_IsSelectionItemPatternAvailablePropertyId,
+        UIA_IsExpandCollapsePatternAvailablePropertyId,
+    ] {
+        cache.AddProperty(id).ok()?;
+    }
+
+    // One provider read per level, with the button's own state fetched last.
+    let mut levels = Vec::with_capacity(chain.len());
+    for node in chain.iter().rev() {
+        check()?;
+        let updated = node.BuildUpdatedCache(&cache).ok()?;
+        let cached = super::nav::elements(updated.GetCachedChildren()).ok()?;
+        let children = cached.iter().map(|c| qt_cached_hit(c)).collect();
+        let flag = |id| read_cached_bool_strict(&updated, id);
+        levels.push(QtCachedLevel {
+            node: QtCachedNode {
+                native: updated.CachedNativeWindowHandle().ok(),
+                enabled: flag(UIA_IsEnabledPropertyId),
+                invoke: flag(UIA_IsInvokePatternAvailablePropertyId),
+                toggle: flag(UIA_IsTogglePatternAvailablePropertyId),
+                selection: flag(UIA_IsSelectionItemPatternAvailablePropertyId),
+                expand: flag(UIA_IsExpandCollapsePatternAvailablePropertyId),
+                ..qt_cached_hit(&updated)
+            },
+            children,
+        });
+    }
+    Some((levels, probe))
+}
+
+unsafe fn qt_native_cached_target(
+    uia: &IUIAutomation,
+    hwnd: u64,
+    element: &IUIAutomationElement,
+    requested_point: Option<(i32, i32)>,
+    cancelled: &AtomicBool,
+) -> QtLiveClickTarget {
+    let root = HWND(hwnd as *mut _);
+    let dpi = match (
+        windows::Win32::UI::HiDpi::GetDpiForWindow(root),
+        crate::win32::window_monitor_dpi(root),
+    ) {
+        (w, Some((mx, my))) if w >= 96 && mx >= 96 && my >= 96 => w.max(mx).max(my),
+        _ => return QtLiveClickTarget::OffscreenOrClipped,
+    };
+    let belongs =
+        |native| root_belongs_to_window(root, Some(native), |p, c| IsChild(p, c).as_bool());
+    let Some((levels, probe)) = qt_cached_levels(uia, element, root, dpi, belongs, cancelled)
+    else {
+        return QtLiveClickTarget::OffscreenOrClipped;
+    };
+    let in_bounds = |(x, y)| {
+        crate::input::point_in_window_bounds(hwnd, x, y)
+            && crate::input::point_on_virtual_desktop(x, y)
+    };
+    evaluate_qt_cached_chain(
+        root,
+        requested_point,
+        Some(&probe),
+        &levels,
+        in_bounds,
+        belongs,
+    )
 }
 
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
@@ -1034,7 +1346,7 @@ fn read_element_bounded<T, F>(
 ) -> Result<Option<T>, ()>
 where
     T: Send + 'static,
-    F: FnOnce(&RetainedElement) -> Option<T> + Send + 'static,
+    F: FnOnce(&RetainedElement, &AtomicBool) -> Option<T> + Send + 'static,
 {
     if !element.is_uia() || element.as_ptr() == 0 {
         return Ok(None);
@@ -1045,11 +1357,11 @@ where
         stage,
         timeout,
         "a refusal before any input",
-        move |_| {
+        move |cancelled| {
             let _com = ComInit::new();
             // Moved in after `_com`, so its COM reference drops before CoUninitialize.
             let element = element;
-            read(&element)
+            read(&element, &cancelled)
         },
     )
     .map_err(|_| ())
@@ -1072,7 +1384,7 @@ pub(crate) fn enabled_center_bounded(
         target,
         "enabled and bounds read",
         ELEMENT_READ_TIMEOUT,
-        move |retained| {
+        move |retained, _| {
             // SAFETY: read_element_bounded owns a reference on this COM thread.
             let element = std::mem::ManuallyDrop::new(unsafe {
                 IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
@@ -1086,18 +1398,52 @@ pub(crate) fn enabled_center_bounded(
     .map(Option::unwrap_or_default)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QtLiveClickTarget {
+    Disabled,
+    Unreadable,
+    OffscreenOrClipped,
+    Onscreen((i32, i32)),
+}
+
+pub(crate) fn qt_native_live_click_target_bounded(
+    pid: u32,
+    hwnd: u64,
+    target: &RetainedElement,
+) -> Result<QtLiveClickTarget, ()> {
+    read_element_bounded(
+        pid,
+        target,
+        "Qt button read",
+        ELEMENT_READ_TIMEOUT,
+        move |retained, cancelled| unsafe {
+            let check = || (!cancelled.load(Ordering::Acquire)).then_some(());
+            check()?;
+            let enabled = retained.element_is_enabled();
+            check()?;
+            if enabled == Some(false) {
+                return Some(QtLiveClickTarget::Disabled);
+            }
+            let uia = get_uia()?;
+            let raw = retained.as_ptr() as *mut _;
+            let element = IUIAutomationElement::from_raw_borrowed(&raw)?;
+            let outcome = qt_native_cached_target(&uia, hwnd, element, None, cancelled);
+            check()?;
+            Some(outcome)
+        },
+    )
+    .map(|read| read.unwrap_or(QtLiveClickTarget::Unreadable))
+}
+
 fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i32)> {
     let (x, y) = control_center(unsafe { element.CurrentBoundingRectangle() }.ok()?)?;
     crate::input::point_in_window_bounds(hwnd, x, y).then_some((x, y))
 }
 
-fn control_center(rect: windows::Win32::Foundation::RECT) -> Option<(i32, i32)> {
-    (rect.right > rect.left && rect.bottom > rect.top).then(|| {
-        (
-            rect.left.midpoint(rect.right),
-            rect.top.midpoint(rect.bottom),
-        )
-    })
+fn control_center(rect: RECT) -> Option<(i32, i32)> {
+    let mid = |a: i32, b: i32| (i64::from(a) + i64::from(b)).div_euclid(2) as i32;
+    (rect.right > rect.left && rect.bottom > rect.top)
+        .then(|| (mid(rect.left, rect.right), mid(rect.top, rect.bottom)))
 }
 
 #[test]
@@ -1129,7 +1475,7 @@ pub(crate) fn element_is_enabled_bounded(
         element,
         "is-enabled read",
         ELEMENT_READ_TIMEOUT,
-        RetainedElement::element_is_enabled,
+        |element, _| element.element_is_enabled(),
     )
 }
 
@@ -1145,7 +1491,7 @@ pub(crate) fn element_is_offscreen_bounded(
         "off-screen read",
         ELEMENT_READ_TIMEOUT,
         // SAFETY: the worker's `element` holds its own reference for the whole call.
-        |element| unsafe { crate::uia::scroll::element_is_offscreen(element.as_ptr()) },
+        |element, _| unsafe { crate::uia::scroll::element_is_offscreen(element.as_ptr()) },
     )
 }
 
@@ -1161,7 +1507,7 @@ pub(crate) fn scroll_into_view_bounded(
         "scroll into view",
         SCROLL_INTO_VIEW_TIMEOUT,
         // SAFETY: the worker's `element` holds its own reference for the whole call.
-        move |element| unsafe {
+        move |element, _| unsafe {
             crate::uia::scroll::scroll_into_view_and_recenter(host_hwnd, element.as_ptr())
         },
     )
@@ -1170,9 +1516,6 @@ pub(crate) fn scroll_into_view_bounded(
 fn point_shape_chain_unbounded(sx: i32, sy: i32) -> Option<PointShapeChain> {
     use cua_driver_core::pointer_shape_map::{control_type, is_generic_control, UiaHitNode};
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::Accessibility::{
-        IUIAutomationValuePattern, UIA_TextPatternId, UIA_ValuePatternId,
-    };
 
     // Keep this first so COM interfaces drop before CoUninitialize.
     let _com = ComInit::new();
@@ -1714,5 +2057,550 @@ mod tests {
             thread::yield_now();
         }
         assert!(weak.upgrade().is_none());
+    }
+
+    mod qt {
+        use super::*;
+        use QtLiveClickTarget::*;
+
+        const ROOT: HWND = HWND(0x100 as *mut _);
+        const CHILD: HWND = HWND(0x200 as *mut _);
+        const BUTTON: RECT = rect(40, 50, 80, 74);
+        const VIEW: RECT = rect(-400, -100, 400, 200);
+
+        const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            }
+        }
+
+        fn chain() -> [QtCachedLevel; 3] {
+            let mut levels = [
+                UIA_WindowControlTypeId,
+                UIA_GroupControlTypeId,
+                UIA_ButtonControlTypeId,
+            ]
+            .map(|role| QtCachedLevel {
+                node: QtCachedNode {
+                    runtime_id: Some(vec![42, role.0]),
+                    rect: Some(VIEW),
+                    offscreen: Some(false),
+                    role: Some(role),
+                    native: Some(HWND::default()),
+                    enabled: Some(true),
+                    invoke: Some(true),
+                    toggle: Some(false),
+                    selection: Some(false),
+                    expand: Some(false),
+                },
+                children: vec![],
+            });
+            let [root, widget, button] = &mut levels;
+            root.node.native = Some(ROOT);
+            button.node.rect = Some(BUTTON);
+            root.children.push(widget.node.clone());
+            widget.children.push(button.node.clone());
+            levels
+        }
+
+        fn probe_for(levels: &[QtCachedLevel], j: i64, dpi: u32) -> Option<QtScaleProbe> {
+            let button = levels.last()?.node.rect?;
+            let btn_id = levels.last()?.node.runtime_id.clone()?;
+            let mid = control_center(button)?;
+            let parent = levels.len().checked_sub(2).map(|i| &levels[i])?;
+            let parent_rect = parent.node.rect?;
+            let parent_id = parent.node.runtime_id.clone()?;
+            let j_px = i32::try_from(j).ok()?;
+            let (left_edge, edge_point) = if button
+                .left
+                .checked_sub(j_px)
+                .is_some_and(|x| point_in_rect_half_open((x, mid.1), parent_rect))
+            {
+                (true, (button.left, mid.1))
+            } else {
+                button
+                    .top
+                    .checked_sub(j_px)
+                    .filter(|&y| point_in_rect_half_open((mid.0, y), parent_rect))?;
+                (false, (mid.0, button.top))
+            };
+            Some(QtScaleProbe {
+                j,
+                dpi,
+                left_edge,
+                edge_point,
+                edge_hit_runtime_id: btn_id,
+                hit_runtime_id: parent_id,
+            })
+        }
+
+        fn evaluate(levels: &[QtCachedLevel], point: Option<(i32, i32)>) -> QtLiveClickTarget {
+            let probe = probe_for(levels, 1, 96);
+            evaluate_with_probe(levels, point, probe.as_ref())
+        }
+
+        fn evaluate_with_probe(
+            levels: &[QtCachedLevel],
+            point: Option<(i32, i32)>,
+            probe: Option<&QtScaleProbe>,
+        ) -> QtLiveClickTarget {
+            evaluate_qt_cached_chain(
+                ROOT,
+                point,
+                probe,
+                levels,
+                |_| true,
+                |h| h == ROOT || h == CHILD,
+            )
+        }
+
+        #[track_caller]
+        fn semantic(change: impl FnOnce(&mut [QtCachedLevel; 3])) {
+            let mut levels = chain();
+            change(&mut levels);
+            assert_eq!(evaluate(&levels, None), OffscreenOrClipped);
+            assert_eq!(evaluate(&levels, Some((60, 62))), OffscreenOrClipped);
+        }
+
+        #[test]
+        fn invokable_qwidget_allows_a_plain_qtoolbutton_on_a_wide_toolbar() {
+            // #11784: QWidget exposes Invoke through QAccessibleActionInterface.
+            let mut levels = chain();
+            levels[1].node.native = Some(CHILD);
+            levels[1].children.extend((0..300).map(|x| QtCachedNode {
+                runtime_id: Some(vec![42, x]),
+                rect: Some(rect(x, 80, x + 1, 100)),
+                role: Some(UIA_ButtonControlTypeId),
+                ..Default::default()
+            }));
+            for role in [
+                UIA_GroupControlTypeId,
+                UIA_PaneControlTypeId,
+                UIA_ToolBarControlTypeId,
+            ] {
+                levels[1].node.role = Some(role);
+                assert_eq!(evaluate(&levels, None), Onscreen((60, 62)));
+                assert_eq!(evaluate(&levels, Some((59, 55))), Onscreen((59, 55)));
+            }
+        }
+
+        #[test]
+        fn earlier_and_later_siblings_and_button_children_can_cover_the_point() {
+            for (level, at) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0)] {
+                for (rect, offscreen, expected) in [
+                    (Some(BUTTON), Some(false), OffscreenOrClipped),
+                    (Some(BUTTON), None, OffscreenOrClipped),
+                    (Some(BUTTON), Some(true), Onscreen((60, 62))),
+                    (None, Some(true), OffscreenOrClipped),
+                ] {
+                    let mut levels = chain();
+                    let cover = QtCachedNode {
+                        runtime_id: Some(vec![42, 99]),
+                        rect,
+                        offscreen,
+                        role: Some(UIA_ButtonControlTypeId),
+                        ..Default::default()
+                    };
+                    levels[level].children.insert(at, cover);
+                    assert_eq!(
+                        evaluate(&levels, None),
+                        expected,
+                        "level {level}, index {at}, {offscreen:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn coverage_uses_the_requested_pixel_or_the_button_center() {
+            let mut levels = chain();
+            let wide = rect(40, 50, 120, 98);
+            levels[1].children[0].rect = Some(wide);
+            levels[2].node.rect = Some(wide);
+            levels[1].children.push(QtCachedNode {
+                runtime_id: Some(vec![42, 99]),
+                rect: Some(rect(40, 50, 65, 98)),
+                offscreen: Some(false),
+                role: Some(UIA_ButtonControlTypeId),
+                ..Default::default()
+            });
+            assert_eq!(evaluate(&levels, None), Onscreen((80, 74)));
+            assert_eq!(evaluate(&levels, Some((60, 74))), OffscreenOrClipped);
+        }
+
+        #[test]
+        fn checkbox_radio_and_unknown_role_siblings_keep_semantic_delivery() {
+            let far = Some(rect(10, 10, 20, 20));
+            for level in [0, 1, 2] {
+                for role in [
+                    Some(UIA_CheckBoxControlTypeId),
+                    Some(UIA_RadioButtonControlTypeId),
+                    None,
+                ] {
+                    for (offscreen, expected) in [
+                        (Some(false), OffscreenOrClipped),
+                        (None, OffscreenOrClipped),
+                        (Some(true), Onscreen((60, 62))),
+                    ] {
+                        let mut levels = chain();
+                        levels[level].children.push(QtCachedNode {
+                            runtime_id: Some(vec![42, 99]),
+                            rect: far,
+                            offscreen,
+                            role,
+                            ..Default::default()
+                        });
+                        assert_eq!(evaluate(&levels, None), expected);
+                        assert_eq!(
+                            evaluate(&levels, Some((60, 62))),
+                            expected,
+                            "level {level}, role {role:?}, offscreen {offscreen:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn half_open_bounds_select_adjacent_buttons_at_shared_edges() {
+            let left = rect(110, 110, 150, 135);
+            let right = rect(150, 110, 200, 135);
+            let below = rect(110, 135, 150, 165);
+            assert!(point_in_rect_half_open((149, 122), left));
+            assert!(!point_in_rect_half_open((150, 122), left));
+            assert!(point_in_rect_half_open((150, 122), right));
+            assert!(point_in_rect_half_open((130, 134), left));
+            assert!(!point_in_rect_half_open((130, 135), left));
+            assert!(point_in_rect_half_open((130, 135), below));
+        }
+
+        #[test]
+        fn clipped_or_interactive_ancestors_keep_semantic_delivery() {
+            for bottom in [VIEW.top, 60] {
+                semantic(|l| l[1].node.rect = Some(RECT { bottom, ..VIEW }));
+            }
+            semantic(|l| l[1].node.rect = None);
+            for role in [
+                UIA_DocumentControlTypeId,
+                UIA_TableControlTypeId,
+                UIA_DataGridControlTypeId,
+                UIA_ListControlTypeId,
+                UIA_TreeControlTypeId,
+                UIA_CheckBoxControlTypeId,
+                UIA_MenuItemControlTypeId,
+                UIA_ButtonControlTypeId,
+            ] {
+                semantic(|l| l[1].node.role = Some(role));
+            }
+            // Includes checkable QGroupBox and a QToolButton that became a toggle.
+            for i in 0..3 {
+                semantic(|l| l[i].node.role = None);
+                for value in [Some(true), None] {
+                    semantic(|l| l[i].node.toggle = value);
+                    semantic(|l| l[i].node.selection = value);
+                    semantic(|l| l[i].node.expand = value);
+                }
+            }
+        }
+
+        #[test]
+        fn every_parent_must_still_contain_the_same_child_and_pixel() {
+            assert_eq!(evaluate(&[], None), OffscreenOrClipped);
+            semantic(|l| l[0].node.native = Some(CHILD));
+            for i in 0..3 {
+                semantic(|l| l[i].node.native = Some(HWND(0x300 as *mut _)));
+                semantic(|l| l[i].node.native = None);
+            }
+            for i in 0..2 {
+                semantic(|l| l[i].children.clear());
+                semantic(|l| l[i].children[0].runtime_id = Some(vec![42, 99]));
+                semantic(|l| l[i].children[0].rect = Some(rect(40, 50, 50, 70)));
+                for id in [None, Some(vec![])] {
+                    semantic(|l| l[i + 1].node.runtime_id = id.clone());
+                    semantic(|l| l[i].children[0].runtime_id = id.clone());
+                    semantic(|l| {
+                        l[i].children.push(QtCachedNode {
+                            runtime_id: id,
+                            rect: Some(RECT::default()),
+                            role: Some(UIA_ButtonControlTypeId),
+                            ..Default::default()
+                        })
+                    });
+                }
+            }
+        }
+
+        #[test]
+        fn root_only_button_keeps_semantic_delivery_without_probe_parent() {
+            let [_, _, mut button] = chain();
+            button.node.native = Some(ROOT);
+            let levels = [button];
+            assert_eq!(evaluate(&levels, None), OffscreenOrClipped);
+        }
+
+        #[test]
+        fn last_button_read_controls_activation_and_refusal() {
+            semantic(|l| l[2].node.role = Some(UIA_CheckBoxControlTypeId));
+            semantic(|l| l[2].node.enabled = None);
+            for value in [Some(false), None] {
+                semantic(|l| l[2].node.invoke = value);
+            }
+            for value in [Some(true), None] {
+                semantic(|l| l[2].node.offscreen = value);
+            }
+            let mut levels = chain();
+            let probe = probe_for(&levels, 1, 96);
+            for point in [None, Some((60, 62))] {
+                assert_eq!(
+                    evaluate_qt_cached_chain(
+                        ROOT,
+                        point,
+                        probe.as_ref(),
+                        &levels,
+                        |_| false,
+                        |_| true,
+                    ),
+                    OffscreenOrClipped
+                );
+            }
+            for rect in [Some(BUTTON), None, Some(RECT::default())] {
+                levels[2].node.rect = rect;
+                levels[2].node.enabled = Some(false);
+                assert_eq!(evaluate(&levels, None), Disabled);
+                assert_eq!(evaluate(&levels, Some((60, 62))), Disabled);
+                if rect != Some(BUTTON) {
+                    levels[2].node.enabled = Some(true);
+                    assert_eq!(evaluate(&levels, None), Unreadable);
+                    assert_eq!(evaluate(&levels, Some((60, 62))), Unreadable);
+                }
+            }
+        }
+
+        #[test]
+        fn coordinates_must_remain_inside_the_last_half_open_button_rect() {
+            let mut levels = chain();
+            assert_eq!(evaluate(&levels, Some((60, 62))), Onscreen((60, 62)));
+            assert_eq!(evaluate(&levels, Some((79, 73))), OffscreenOrClipped);
+            for point in [(39, 62), (60, 49), (80, 62), (60, 74)] {
+                assert_eq!(evaluate(&levels, Some(point)), Unreadable);
+            }
+            levels[2].node.rect = Some(rect(61, 50, 101, 74));
+            assert_eq!(evaluate(&levels, Some((60, 62))), Unreadable);
+            assert_eq!(evaluate(&levels, None), OffscreenOrClipped);
+        }
+
+        #[test]
+        fn token_midpoint_rounds_down_without_overflow() {
+            assert_eq!(
+                control_center(rect(-358, -20, -357, -19)),
+                Some((-358, -20))
+            );
+            assert_eq!(
+                control_center(rect(i32::MIN, -1, i32::MAX, 0)),
+                Some((-1, -1))
+            );
+            for (rect, center) in [
+                (rect(-383, -35, -332, -4), (-358, -20)),
+                (rect(i32::MIN, -10, i32::MAX, 10), (-1, 0)),
+            ] {
+                let mut levels = chain();
+                levels[1].children[0].rect = Some(rect);
+                levels[2].node.rect = Some(rect);
+                assert_eq!(evaluate(&levels, None), Onscreen(center));
+            }
+        }
+
+        #[test]
+        fn scale_probe_and_padding_guard_independent_qt_scaling() {
+            let mut levels = chain();
+            let view = rect(0, 0, 500, 400);
+            let button = rect(224, 224, 304, 272);
+            levels[0].node.rect = Some(view);
+            levels[0].children[0].rect = Some(view);
+            levels[1].node.rect = Some(view);
+            levels[1].children[0].rect = Some(button);
+            levels[2].node.rect = Some(button);
+
+            // j=1 (96 DPI -> S=4, pad=5, h_margin=19, v_trail=8) guards both
+            // QT_SCALE_FACTOR=2 and MenuButtonPopup dropdown edges.
+            let p1 = probe_for(&levels, 1, 96).unwrap();
+            assert_eq!(
+                evaluate_with_probe(&levels, None, Some(&p1)),
+                Onscreen((264, 248))
+            );
+            for edge in [(242, 248), (285, 248), (302, 248), (264, 264), (264, 270)] {
+                assert_eq!(
+                    evaluate_with_probe(&levels, Some(edge), Some(&p1)),
+                    OffscreenOrClipped,
+                    "edge {edge:?}"
+                );
+            }
+            for safe in [(243, 248), (284, 248), (264, 263)] {
+                assert_eq!(
+                    evaluate_with_probe(&levels, Some(safe), Some(&p1)),
+                    Onscreen(safe),
+                    "safe {safe:?}"
+                );
+            }
+
+            // Probe hitting button at outside point, missing button at edge_point
+            // (e.g. textInterface ancestor or covering sibling), unknown window,
+            // invalid j/dpi, or stale edge keeps semantic delivery.
+            assert_eq!(evaluate_with_probe(&levels, None, None), OffscreenOrClipped);
+            for bad in [
+                QtScaleProbe {
+                    hit_runtime_id: levels[2].node.runtime_id.clone().unwrap(),
+                    ..p1.clone()
+                },
+                QtScaleProbe {
+                    edge_hit_runtime_id: levels[1].node.runtime_id.clone().unwrap(),
+                    ..p1.clone()
+                },
+                QtScaleProbe {
+                    hit_runtime_id: vec![99, 99],
+                    ..p1.clone()
+                },
+                QtScaleProbe {
+                    edge_point: (225, 248),
+                    ..p1.clone()
+                },
+                QtScaleProbe { j: 0, ..p1.clone() },
+                QtScaleProbe {
+                    dpi: 72,
+                    ..p1.clone()
+                },
+            ] {
+                assert_eq!(
+                    evaluate_with_probe(&levels, None, Some(&bad)),
+                    OffscreenOrClipped
+                );
+            }
+
+            // Top-edge probe on immediate parent is accepted; outer container
+            // (e.g. from a partly clipped button) is rejected.
+            let outer_probe = QtScaleProbe {
+                j: 1,
+                dpi: 96,
+                left_edge: true,
+                edge_point: (224, 248),
+                edge_hit_runtime_id: levels[2].node.runtime_id.clone().unwrap(),
+                hit_runtime_id: levels[0].node.runtime_id.clone().unwrap(),
+            };
+            assert_eq!(
+                evaluate_with_probe(&levels, None, Some(&outer_probe)),
+                OffscreenOrClipped
+            );
+            let top_probe = QtScaleProbe {
+                j: 1,
+                dpi: 96,
+                left_edge: false,
+                edge_point: (264, 224),
+                edge_hit_runtime_id: levels[2].node.runtime_id.clone().unwrap(),
+                hit_runtime_id: levels[1].node.runtime_id.clone().unwrap(),
+            };
+            assert_eq!(
+                evaluate_with_probe(&levels, None, Some(&top_probe)),
+                Onscreen((264, 248))
+            );
+            // Probe point clipped by an intermediate ancestor is rejected even
+            // if hit_runtime_id matches the immediate parent.
+            let mut clipped = chain();
+            clipped[0].node.rect = Some(view);
+            clipped[0].children[0].rect = Some(rect(224, 200, 500, 400));
+            clipped[1].node.rect = Some(rect(224, 200, 500, 400));
+            clipped[1].children[0].rect = Some(button);
+            clipped[2].node.rect = Some(button);
+            assert_eq!(
+                evaluate_with_probe(&clipped, None, Some(&p1)),
+                OffscreenOrClipped
+            );
+            let mut with_left_sib = chain();
+            with_left_sib[0].node.rect = Some(view);
+            with_left_sib[0].children[0].rect = Some(view);
+            with_left_sib[1].node.rect = Some(view);
+            with_left_sib[1].children[0].rect = Some(button);
+            with_left_sib[2].node.rect = Some(button);
+            with_left_sib[1].children.push(QtCachedNode {
+                runtime_id: Some(vec![42, 77]),
+                rect: Some(rect(144, 224, 224, 272)),
+                offscreen: Some(false),
+                role: Some(UIA_ButtonControlTypeId),
+                ..Default::default()
+            });
+            let sib_probe = QtScaleProbe {
+                hit_runtime_id: vec![42, 77],
+                ..p1.clone()
+            };
+            assert_eq!(
+                evaluate_with_probe(&with_left_sib, None, Some(&sib_probe)),
+                Onscreen((264, 248))
+            );
+            // Sibling overlapping the probed edge is rejected.
+            with_left_sib[1].children[1].rect = Some(rect(144, 224, 225, 272));
+            assert_eq!(
+                evaluate_with_probe(&with_left_sib, None, Some(&sib_probe)),
+                OffscreenOrClipped
+            );
+
+            // Odd-origin overlapping sibling B at 266 rejects A's midpoint (265,248)
+            // even at j=1 (96 DPI + QT_SCALE_FACTOR=2).
+            let mut overlap = chain();
+            let a = rect(224, 224, 306, 272);
+            overlap[0].node.rect = Some(view);
+            overlap[0].children[0].rect = Some(view);
+            overlap[1].node.rect = Some(view);
+            overlap[1].children[0].rect = Some(a);
+            overlap[2].node.rect = Some(a);
+            overlap[1].children.push(QtCachedNode {
+                runtime_id: Some(vec![42, 99]),
+                rect: Some(rect(266, 224, 306, 272)),
+                offscreen: Some(false),
+                role: Some(UIA_ButtonControlTypeId),
+                ..Default::default()
+            });
+            let p_overlap = probe_for(&overlap, 1, 96).unwrap();
+            assert_eq!(
+                evaluate_with_probe(&overlap, None, Some(&p_overlap)),
+                OffscreenOrClipped
+            );
+            assert_eq!(
+                evaluate_with_probe(&overlap, Some((265, 248)), Some(&p_overlap)),
+                OffscreenOrClipped
+            );
+            // Adjacent non-overlapping toolbar sibling still allows A's center.
+            overlap[1].children[1].rect = Some(rect(306, 224, 386, 272));
+            assert_eq!(
+                evaluate_with_probe(&overlap, None, Some(&p_overlap)),
+                Onscreen((265, 248))
+            );
+
+            // Narrow split-button candidates (20x24 MenuButtonPopup) and 1-2 px
+            // buttons keep semantic delivery on both routes.
+            for (thin, pt, j, dpi) in [
+                (rect(40, 50, 60, 74), (50, 62), 1, 96),
+                (rect(224, 224, 264, 272), (244, 248), 2, 192),
+                (rect(304, 224, 306, 272), (304, 248), 2, 192),
+                (rect(224, 224, 228, 272), (226, 248), 1, 96),
+                (rect(224, 272, 304, 274), (264, 272), 2, 192),
+                (rect(224, 224, 304, 228), (264, 226), 1, 96),
+                (rect(40, 50, 41, 70), (40, 60), 1, 96),
+                (rect(40, 50, 60, 51), (50, 50), 1, 96),
+            ] {
+                levels[1].children[0].rect = Some(thin);
+                levels[2].node.rect = Some(thin);
+                let pt_probe = probe_for(&levels, j, dpi);
+                assert_eq!(
+                    evaluate_with_probe(&levels, None, pt_probe.as_ref()),
+                    OffscreenOrClipped
+                );
+                assert_eq!(
+                    evaluate_with_probe(&levels, Some(pt), pt_probe.as_ref()),
+                    OffscreenOrClipped
+                );
+            }
+        }
     }
 }

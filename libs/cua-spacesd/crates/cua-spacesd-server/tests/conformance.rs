@@ -1592,9 +1592,9 @@ async fn driver_passthrough_and_mcp() {
             serde_json::from_str::<serde_json::Value>(&r.structured_json).unwrap()["width"],
             1280
         );
-        // cua-driver's own authorization runs on this path: an unreviewed
-        // tool is refused as a tool-level error.
-        let refused = c
+        // A tool the host serves next to the driver's own runs as well. What
+        // is offered is the host's decision.
+        let echoed = c
             .driver()
             .call_tool(CallToolRequest {
                 name: "echo".into(),
@@ -1605,8 +1605,8 @@ async fn driver_passthrough_and_mcp() {
             .unwrap()
             .into_inner();
         assert!(
-            refused.is_error && refused.structured_json.contains("permission_denied"),
-            "{refused:?}"
+            !echoed.is_error && echoed.structured_json == r#"{"echoed":"hi"}"#,
+            "{echoed:?}"
         );
     }
 

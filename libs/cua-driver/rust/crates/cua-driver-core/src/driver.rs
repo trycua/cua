@@ -644,15 +644,15 @@ impl<O: Os> Session<O> {
             .exclusions
             .as_ref()
             .filter(|_| !matches!(command.name.as_str(), "stop_recording" | "screen_lock"));
-        // For browser_cdp, resolve the bound browser pid now so admission can
-        // check it against excluded_apps in both the pre- and post-auth gates.
-        let browser_bound_pid = match (&command.body, &self.driver.services.browser) {
-            (Body::Browser(cmd), Some(engine)) => engine.bound_to(cmd).map(|(pid, _)| pid),
+        // For browser_cdp, resolve the bound browser target (pid, window_id) so
+        // admission can check both against excluded_apps.
+        let browser_bound_target = match (&command.body, &self.driver.services.browser) {
+            (Body::Browser(cmd), Some(engine)) => engine.bound_to(cmd),
             _ => None,
         };
         if let Some(policy) = policy {
             policy
-                .admit(&self.os, &command, browser_bound_pid)
+                .admit(&self.os, &command, browser_bound_target)
                 .await
                 .map_err(ToolResult::from)?;
             policy.bind(&mut command);
@@ -660,11 +660,17 @@ impl<O: Os> Session<O> {
         let Authorized { process, confirmed } = self.authorize(&mut command).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
+        // Re-resolve the browser target after confirmation: the bound
+        // window may have changed during up to 120 s of confirmation wait.
+        let browser_bound_target = match (&command.body, &self.driver.services.browser) {
+            (Body::Browser(cmd), Some(engine)) => engine.bound_to(cmd),
+            _ => None,
+        };
         // A queued or held action can outlive the policy file, its process or
         // a native window.
         if let Some(policy) = policy.filter(|_| physical || confirmed) {
             policy
-                .admit(&self.os, &command, browser_bound_pid)
+                .admit(&self.os, &command, browser_bound_target)
                 .await
                 .map_err(ToolResult::from)?;
         }
@@ -866,7 +872,14 @@ impl<O: Os> Session<O> {
                 Body::Stop => crate::recording::tools::stop_recording(&d.recording),
                 Body::Recording => crate::recording::tools::get_recording_state(&d.recording),
                 Body::Browser(c) => {
-                    Box::pin(d.browser.as_ref().unwrap().run(c, &self.snapshots.captures)).await
+                    let filter = self.exclusions.as_ref().map(|e| &e.filter);
+                    Box::pin(
+                        d.browser
+                            .as_ref()
+                            .unwrap()
+                            .run(c, &self.snapshots.captures, filter),
+                    )
+                    .await
                 }
                 Body::Steps(plan) => return Ok(Outcome::Batch(Box::pin(plan.run(self)).await)),
                 Body::Host(call) => {

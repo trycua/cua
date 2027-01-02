@@ -172,6 +172,30 @@ impl Exclusions {
 }
 
 impl CaptureFilter {
+    /// Whether an installed browser executable is excluded by bundle-ID rules.
+    /// Resolves the executable's full browser identity (product name, all known
+    /// bundle IDs and aliases) so that `exclude_bundle_ids: ["com.google.Chrome"]`
+    /// blocks Chrome even when the executable path is `/opt/google/chrome/chrome`.
+    pub(crate) fn excludes_browser_executable(&self, executable: &std::path::Path) -> bool {
+        if self.exclude_bundle_ids.is_empty() {
+            return false;
+        }
+        let class = crate::browser::BrowserClassification::of_executable(executable, &[]);
+        if let Some(identity) = class.product_kind.known_identity() {
+            for name in identity.all_names() {
+                if self.excludes_id(name) {
+                    return true;
+                }
+            }
+        }
+        if let Some(filename) = executable.file_name().and_then(|n| n.to_str()) {
+            if self.excludes_id(filename) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn add_exclusions(&mut self, other: &Self) {
         self.exclude_bundle_ids
             .extend_from_slice(&other.exclude_bundle_ids);

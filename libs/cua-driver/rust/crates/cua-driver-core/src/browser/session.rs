@@ -307,27 +307,28 @@ impl BrowserEngine {
         });
     }
 
-    #[cfg(test)]
-    pub(super) fn owns_browser(&self, session: &str, pid: i64) -> bool {
-        let caller = Caller {
-            session: session.to_owned(),
-            transport: None,
-            existing_profiles: false,
-        };
-        let connected = self.connected(&caller, pid);
-        connected.is_some_and(|(_, access)| access == EndpointAccessClass::DriverOwned)
+    /// True when `session` is the launching session of a DriverOwned browser
+    /// at `pid`. Checks ONLY `owners[0]` (the launching session), never the
+    /// transport, so a same-transport session B cannot claim session A's browser.
+    pub(super) fn pid_is_driver_isolated(&self, session: &str, pid: i64) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.iter().any(|s| {
+            s.owners.first().map(String::as_str) == Some(session)
+                && s.pid == pid
+                && s.access == EndpointAccessClass::DriverOwned
+                && !s.cdp.is_closed()
+        })
     }
 
-    /// True when the session has a driver-launched isolated connection for pid.
-    /// Used by tools.rs to evaluate browser_view/get_browser_state commands.
-    pub(super) fn pid_is_driver_isolated(&self, session: &str, pid: i64) -> bool {
-        let caller = Caller {
-            session: session.to_owned(),
-            transport: None,
-            existing_profiles: false,
-        };
-        self.connected(&caller, pid)
-            .is_some_and(|(_, access)| access == EndpointAccessClass::DriverOwned)
+    /// True when `window_id` is bound to `session` for the browser at `pid`.
+    pub(super) fn window_bound_to_session(&self, session: &str, pid: i64, window_id: u64) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.iter().any(|s| {
+            s.pid == pid
+                && s.windows
+                    .iter()
+                    .any(|w| w.window_id == window_id && w.session == session)
+        })
     }
 
     pub(super) fn window(&self, session: &str, id: &str) -> Refused<Arc<Window>> {
@@ -365,7 +366,12 @@ impl BrowserEngine {
 
     // ── Detached to connected ───────────────────────────────────────────
 
-    pub(super) async fn prepare(&self, caller: &Caller, ask: Preparation) -> Refused<Ready> {
+    pub(super) async fn prepare(
+        &self,
+        caller: &Caller,
+        ask: Preparation,
+        exclusions: Option<&crate::CaptureFilter>,
+    ) -> Refused<Ready> {
         if let Some((pid, window_id)) = ask.existing {
             let attached = self.attach_existing(caller, pid, window_id, ask.foreground);
             return attached.await;
@@ -392,16 +398,35 @@ impl BrowserEngine {
                  to a running one",
             )
         })?;
+        let excluded = |p: &PathBuf| exclusions.is_some_and(|f| f.excludes_browser_executable(p));
+        if executable
+            .as_ref()
+            .is_some_and(|e| excluded(&PathBuf::from(e)))
+        {
+            return Err(refuse(
+                Code::BrowserWrongTargetRefused,
+                "the browser at this pid is excluded by the host policy",
+            )
+            .with_detail(json!({"reason":"app_excluded"})));
+        }
         let installed = || {
             self.platform
                 .executables()
                 .into_iter()
-                .find(|p| p.is_file())
+                .find(|p| p.is_file() && !excluded(p))
         };
         let executable = executable.map(PathBuf::from).or_else(installed);
         let executable = executable.ok_or_else(|| {
-            let message = "no installed Chrome, Edge, Brave or Chromium was found";
-            refuse(Code::BrowserRouteUnavailable, message)
+            if exclusions.is_some() {
+                refuse(
+                    Code::BrowserWrongTargetRefused,
+                    "every installed browser is excluded by the host policy",
+                )
+                .with_detail(json!({"reason":"app_excluded"}))
+            } else {
+                let message = "no installed Chrome, Edge, Brave or Chromium was found";
+                refuse(Code::BrowserRouteUnavailable, message)
+            }
         })?;
         let path = profile.path().map_err(not_started)?;
         let created_profile = !path.exists();
@@ -1839,5 +1864,14 @@ mod tests {
             !engine.pid_is_driver_isolated("session-B", 1234),
             "session-B must not inherit session-A's isolated browser status"
         );
+        // A session whose id matches the transport of session-A must not
+        // inherit the isolated browser status either.
+        let transport = caller_a.transport.clone().unwrap_or_default();
+        if !transport.is_empty() {
+            assert!(
+                !engine.pid_is_driver_isolated(&transport, 1234),
+                "transport id must not grant isolated browser ownership"
+            );
+        }
     }
 }

@@ -40,6 +40,8 @@ pub struct DriverPolicyAction {
     /// Activates the target or moves the real pointer.
     pub foreground: bool,
     pub read_only: bool,
+    /// The target is a driver-launched isolated browser owned by this session.
+    pub isolated_browser: bool,
     /// The normalized arguments as JSON.
     pub arguments_json: String,
 }
@@ -126,6 +128,7 @@ fn export(action: &HostAction) -> DriverPolicyAction {
         desktop: action.desktop,
         foreground: action.foreground,
         read_only: action.read_only,
+        isolated_browser: action.isolated_browser,
         arguments_json: action.arguments.to_string(),
     }
 }
@@ -155,6 +158,28 @@ mod tests {
         ) -> Result<bool, DriverPolicyHookError> {
             Ok(reason == "agreed")
         }
+    }
+
+    #[test]
+    fn isolated_browser_maps_through_export() {
+        let action = cua_driver_core::HostAction {
+            isolated_browser: true,
+            ..Default::default()
+        };
+        let exported = export(&action);
+        assert!(
+            exported.isolated_browser,
+            "isolated_browser must round-trip through export"
+        );
+        let action = cua_driver_core::HostAction {
+            isolated_browser: false,
+            ..Default::default()
+        };
+        let exported = export(&action);
+        assert!(
+            !exported.isolated_browser,
+            "isolated_browser=false must also map"
+        );
     }
 
     #[tokio::test]

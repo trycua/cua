@@ -766,7 +766,7 @@ async fn an_isolated_browser_and_its_profile_end_with_the_session() {
     );
     assert_eq!(f.os.running.load(Ordering::SeqCst), 1);
 
-    let owned = |id: &str| f.engine.owns_browser(id, pid);
+    let owned = |id: &str| f.engine.pid_is_driver_isolated(id, pid);
     assert!(owned(&run));
     assert!(!owned("other"));
     crate::session::end_session(&run);
@@ -1280,7 +1280,7 @@ async fn a_tab_image_maps_to_the_viewport_and_never_to_native_input() {
     let request = json!({"pid":PID,"window_id":7,"include_screenshot":true,"region":{"x":10,"y":5,"width":40,"height":20}});
     let command =
         super::BrowserCommand::decode("get_browser_state", &request, &run, &run, true).unwrap();
-    let result = data(&f.engine.inner.run(command, &captures).await);
+    let result = data(&f.engine.inner.run(command, &captures, None).await);
     let id = result["capture_id"].as_str().unwrap().parse().unwrap();
     let read = |session: &str| captures.read(id, &captures.current_binding(session).unwrap());
     let shot = read(&run).unwrap();

@@ -43,7 +43,7 @@ impl Exclusions {
         self: &Arc<Self>,
         os: &B,
         command: &Command<B>,
-        browser_pid: Option<u32>,
+        browser_target: Option<(u32, u64)>,
     ) -> Result<(), Refusal> {
         self.verify()?;
         let filter = &self.filter;
@@ -83,12 +83,24 @@ impl Exclusions {
         }
         // These paths can obtain arbitrary desktop pixels or operate on an
         // unauthenticated process. Do not let them bypass the filtered reader.
-        // browser_prepare in isolated mode (no pid yet) is safe: the engine
-        // will start the browser and app-name args were already checked above.
-        // browser_cdp is only safe when its bound browser session is known.
+        //
+        // browser_prepare: only an isolated launch (no existing browser, allow_launch,
+        // profile set) is exempt — the engine checks the chosen executable against
+        // exclusions. Non-isolated prepare with an unverifiable pid must fail closed.
+        //
+        // get_browser_state: a missing or zero pid cannot be checked against exclusions.
+        //
+        // browser_cdp: only safe when the bound browser target (pid, window_id) is
+        // known. Check the bound target, not the caller-supplied pid.
+        let browser_prepare_unsafe = name == "browser_prepare"
+            && !matches!(&command.body, Body::Browser(cmd) if cmd.is_isolated_prepare())
+            && pid.is_none();
+        let browser_state_unsafe = name == "get_browser_state" && pid.is_none();
         if name == "start_recording"
             || args.get("debug_image_out").is_some()
-            || name == "browser_cdp" && pid.is_none() && browser_pid.is_none()
+            || name == "browser_cdp" && browser_target.is_none()
+            || browser_prepare_unsafe
+            || browser_state_unsafe
             || matches!(command.body, Body::Host(..))
                 && matches!(
                     name,
@@ -107,12 +119,12 @@ impl Exclusions {
             )
             .reason("exclusion_unavailable"));
         }
-        // For browser_cdp with a known bound browser, verify the browser itself
-        // is not excluded. For isolated launches with a specific pid, the
-        // admit_recipient call above already covered it.
+        // For browser_cdp with a known bound browser, verify both pid and
+        // window_id are not excluded. The window_id is needed so hosted-app
+        // checks and window-owner verification run.
         if name == "browser_cdp" {
-            if let Some(bound_pid) = browser_pid {
-                self.admit_recipient(os, Some(bound_pid), None)?;
+            if let Some((bound_pid, bound_window)) = browser_target {
+                self.admit_recipient(os, Some(bound_pid), Some(bound_window))?;
             }
         }
         Ok(())
@@ -228,7 +240,7 @@ mod tests {
     }
 
     /// browser_cdp targeting a browser not in excluded_apps is admitted when
-    /// the bound session pid is known and not excluded.
+    /// the bound session pid and window are known and not excluded.
     #[tokio::test]
     async fn browser_cdp_admitted_when_bound_browser_not_excluded() {
         let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
@@ -238,8 +250,9 @@ mod tests {
             json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
                    "params": {"url": "about:blank"}}),
         );
-        // browser_pid=8000 is not in excluded_apps (9001 is)
-        let result = policy.admit(&os, &cmd, Some(8000)).await;
+        // browser target pid=4 window=9: Fake::window_owner(9) -> Some(4),
+        // and pid 4 is not in excluded_apps (9001 is).
+        let result = policy.admit(&os, &cmd, Some((4, 9))).await;
         assert!(
             result.is_ok(),
             "CDP to non-excluded browser should be admitted: {result:?}"
@@ -249,15 +262,16 @@ mod tests {
     /// browser_cdp targeting an excluded browser is refused with app_excluded.
     #[tokio::test]
     async fn browser_cdp_refused_when_bound_browser_is_excluded() {
-        let policy = exclusions("excluded_apps: {exclude_pids: [8000]}");
+        let policy = exclusions("excluded_apps: {exclude_pids: [4]}");
         let os = Fake::default();
         let cmd: Command<Fake> = browser_cmd(
             "browser_cdp",
             json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
                    "params": {"url": "about:blank"}}),
         );
-        // browser_pid=8000 matches excluded_apps
-        let err = policy.admit(&os, &cmd, Some(8000)).await.unwrap_err();
+        // browser target pid=4, window=9: Fake::window_owner(9) -> Some(4),
+        // and pid 4 IS in excluded_apps.
+        let err = policy.admit(&os, &cmd, Some((4, 9))).await.unwrap_err();
         assert!(err.is(RefusalCode::PermissionDenied), "wrong code: {err:?}");
         assert_eq!(
             err.fault().and_then(|f| f.reason),
@@ -276,12 +290,108 @@ mod tests {
             json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
                    "params": {"url": "about:blank"}}),
         );
-        // browser_pid=None means the session has not bound a browser yet
+        // browser_target=None means the session has not bound a browser yet
         let err = policy.admit(&os, &cmd, None).await.unwrap_err();
         assert_eq!(
             err.fault().and_then(|f| f.reason),
             Some("exclusion_unavailable"),
             "wrong reason: {err:?}"
         );
+    }
+
+    /// browser_prepare with existing_profile and pid=0 fails closed.
+    #[tokio::test]
+    async fn existing_profile_with_zero_pid_is_fail_closed() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> = browser_cmd(
+            "browser_prepare",
+            json!({"pid": 0, "window_id": 0,
+                   "strategy": {"kind": "existing_profile"}}),
+        );
+        let err = policy.admit(&os, &cmd, None).await.unwrap_err();
+        assert_eq!(
+            err.fault().and_then(|f| f.reason),
+            Some("exclusion_unavailable"),
+            "existing_profile with pid 0 must fail closed: {err:?}"
+        );
+    }
+
+    /// get_browser_state with pid=0 fails closed under exclusions.
+    #[tokio::test]
+    async fn browser_state_with_zero_pid_is_fail_closed() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> =
+            browser_cmd("get_browser_state", json!({"pid": 0, "window_id": 42}));
+        let err = policy.admit(&os, &cmd, None).await.unwrap_err();
+        assert_eq!(
+            err.fault().and_then(|f| f.reason),
+            Some("exclusion_unavailable"),
+            "get_browser_state with pid 0 must fail closed: {err:?}"
+        );
+    }
+
+    /// Isolated browser_cdp with (pid, window_id) passes when unrelated app excluded.
+    #[tokio::test]
+    async fn isolated_browser_cdp_admitted_with_unrelated_exclusion() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> = browser_cmd(
+            "browser_cdp",
+            json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
+                   "params": {"url": "about:blank"}}),
+        );
+        // pid=4, window=9: Fake::window_owner(9) -> Some(4), pid 4 not excluded
+        let result = policy.admit(&os, &cmd, Some((4, 9))).await;
+        assert!(
+            result.is_ok(),
+            "CDP with unrelated exclusion should pass: {result:?}"
+        );
+    }
+
+    /// browser_cdp with a window whose owner doesn't match the bound pid is
+    /// refused with app_excluded (owner mismatch).
+    #[tokio::test]
+    async fn browser_cdp_refused_when_window_owner_mismatches_pid() {
+        let policy = exclusions("excluded_apps: {exclude_pids: [9001]}");
+        let os = Fake::default();
+        let cmd: Command<Fake> = browser_cmd(
+            "browser_cdp",
+            json!({"target_id": "t1", "tab_id": "tab1", "method": "Page.navigate",
+                   "params": {"url": "about:blank"}}),
+        );
+        // pid=99 but window=9 is owned by pid=4 (Fake::window_owner(9) -> Some(4)).
+        // The pid/window mismatch must fail closed.
+        let err = policy.admit(&os, &cmd, Some((99, 9))).await.unwrap_err();
+        assert!(err.is(RefusalCode::PermissionDenied), "wrong code: {err:?}");
+        assert_eq!(
+            err.fault().and_then(|f| f.reason),
+            Some("app_excluded"),
+            "wrong reason: {err:?}"
+        );
+    }
+
+    /// exclude_bundle_ids blocks isolated browser_prepare when the bundle matches
+    /// a known browser identity (e.g. "com.google.Chrome" blocks Chrome).
+    #[tokio::test]
+    async fn exclude_bundle_id_blocks_browser_identity() {
+        use crate::CaptureFilter;
+        let filter = CaptureFilter {
+            exclude_bundle_ids: vec!["com.google.Chrome".into()],
+            ..Default::default()
+        };
+        assert!(
+            filter.excludes_browser_executable(std::path::Path::new("/opt/google/chrome/chrome"))
+        );
+        assert!(!filter.excludes_browser_executable(std::path::Path::new("/usr/bin/brave-browser")));
+
+        let filter2 = CaptureFilter {
+            exclude_bundle_ids: vec!["Google Chrome".into()],
+            ..Default::default()
+        };
+        assert!(filter2.excludes_browser_executable(std::path::Path::new(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        )));
     }
 }

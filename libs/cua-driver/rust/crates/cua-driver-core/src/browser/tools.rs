@@ -193,6 +193,13 @@ enum Action {
     },
 }
 impl BrowserCommand {
+    /// True when this is an isolated browser launch: no existing browser to
+    /// attach to, launching is allowed, and a profile is specified.
+    pub(crate) fn is_isolated_prepare(&self) -> bool {
+        matches!(&self.1, Action::Prepare(p, _)
+            if p.existing.is_none() && p.allow_launch && p.profile.is_some())
+    }
+
     pub(crate) fn decode(
         name: &str,
         args: &Value,
@@ -296,19 +303,26 @@ impl BrowserEngine {
         Some((window.pid.try_into().ok()?, window.window_id))
     }
 
-    /// True when the command targets a driver-launched isolated browser owned
-    /// by the same session. False for existing-profile browsers, cross-session
-    /// targets, and browser_prepare itself (which creates rather than targets).
+    /// True when the command targets a driver-launched isolated browser whose
+    /// launching session is `caller.session`. False for existing-profile
+    /// browsers, cross-session targets (including same-transport session B),
+    /// and browser_prepare itself (which creates rather than targets).
+    /// For `get_browser_state`, the window must already be bound so its
+    /// identity is verified; an unbound window reports false.
     pub(crate) fn is_driver_isolated(
         &self,
         BrowserCommand(caller, action): &BrowserCommand,
     ) -> bool {
         use super::session::EndpointAccessClass;
         match action {
-            Action::Cdp { target, .. } => self
-                .window(&caller.session, target)
-                .is_ok_and(|w| w.access == EndpointAccessClass::DriverOwned),
-            Action::State(pid, ..) => self.pid_is_driver_isolated(&caller.session, *pid),
+            Action::Cdp { target, .. } => self.window(&caller.session, target).is_ok_and(|w| {
+                w.access == EndpointAccessClass::DriverOwned
+                    && self.pid_is_driver_isolated(&caller.session, w.pid)
+            }),
+            Action::State(pid, window_id, ..) => {
+                self.pid_is_driver_isolated(&caller.session, *pid)
+                    && self.window_bound_to_session(&caller.session, *pid, *window_id)
+            }
             Action::Prepare(..) => false,
         }
     }
@@ -317,12 +331,16 @@ impl BrowserEngine {
         &self,
         BrowserCommand(caller, action): BrowserCommand,
         captures: &CaptureService,
+        exclusions: Option<&crate::CaptureFilter>,
     ) -> ToolResult {
         match action {
             Action::State(pid, window, observation) => {
                 self.state(caller, pid, window, observation, captures).await
             }
-            Action::Prepare(ask, persists) => self.prepare_browser(caller, ask, persists).await,
+            Action::Prepare(ask, persists) => {
+                self.prepare_browser(caller, ask, persists, exclusions)
+                    .await
+            }
             Action::Cdp {
                 target,
                 tab,
@@ -395,9 +413,10 @@ impl BrowserEngine {
         caller: Caller,
         ask: Preparation,
         persists: bool,
+        exclusions: Option<&crate::CaptureFilter>,
     ) -> Result<ToolResult, ToolResult> {
         let pid = ask.pid;
-        let prepared = self.prepare(&caller, ask).await;
+        let prepared = self.prepare(&caller, ask, exclusions).await;
         let (prepared, window) = prepared.map_err(|refusal| {
             if refusal.code != Code::BackgroundUnavailable {
                 return ToolResult::from(refusal);

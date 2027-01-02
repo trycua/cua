@@ -20,6 +20,12 @@ impl BrowserIdentity {
     pub fn is_chromium(self) -> bool {
         self.family == BrowserEngineFamily::Chromium
     }
+
+    /// The product name and every known alias (bundle IDs, desktop file stems,
+    /// display names). Used to check a browser against exclusion rules.
+    pub fn all_names(self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.product).chain(self.aliases.iter().copied())
+    }
 }
 
 const fn product(
@@ -310,6 +316,11 @@ const PRODUCTS: &[BrowserIdentity] = {
 };
 
 impl BrowserProduct {
+    /// The identity entry for this product kind, if it is a known browser.
+    pub fn known_identity(self) -> Option<BrowserIdentity> {
+        PRODUCTS.iter().copied().find(|p| p.kind == self)
+    }
+
     /// Recognize a complete native bundle ID, desktop file ID, process image
     /// basename or app name. Arbitrary substrings and Electron shells don't count.
     pub fn identify(raw: &str) -> Option<BrowserIdentity> {

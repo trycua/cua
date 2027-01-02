@@ -489,6 +489,34 @@ mod tests {
         assert_eq!(bridge.decide(&typed(None)).await, HostDecision::Allow);
     }
 
+    /// The isolated_browser flag round-trips through the IPC protocol.
+    #[tokio::test]
+    async fn isolated_browser_flag_round_trips() {
+        struct CheckIsolated;
+        #[async_trait]
+        impl HostPolicyHook for CheckIsolated {
+            async fn decide(&self, action: &HostAction) -> HostDecision {
+                if action.isolated_browser {
+                    HostDecision::Allow
+                } else {
+                    HostDecision::Deny {
+                        reason: "not isolated".into(),
+                    }
+                }
+            }
+        }
+        let bridge = Bridge::new(true);
+        let _tasks = connect_with(&bridge, Arc::new(CheckIsolated));
+        let mut action = typed(None);
+        action.isolated_browser = true;
+        assert_eq!(bridge.decide(&action).await, HostDecision::Allow);
+        action.isolated_browser = false;
+        assert!(matches!(
+            bridge.decide(&action).await,
+            HostDecision::Deny { .. }
+        ));
+    }
+
     #[tokio::test]
     async fn a_host_that_attached_once_is_never_optional_again() {
         let bridge = Bridge::new(false);

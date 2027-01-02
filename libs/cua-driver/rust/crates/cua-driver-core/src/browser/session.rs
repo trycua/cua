@@ -1600,6 +1600,10 @@ const INHERITED_LAUNCHER_ENV_VARS: [&str; 8] = [
 ];
 
 fn command(executable: &Path, profile: &Path) -> Command {
+    command_for_os(executable, profile, std::env::consts::OS)
+}
+
+fn command_for_os(executable: &Path, profile: &Path, os: &str) -> Command {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     let on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
     let mut command = Command::new(executable);
@@ -1611,12 +1615,18 @@ fn command(executable: &Path, profile: &Path) -> Command {
         "--disable-default-apps",
         "--disable-component-update",
     ]);
-    if cfg!(target_os = "macos") {
+    if os == "macos" {
         // The profile holds no user data, so it never needs the user's
         // keychain, which would ask for a password.
         command.arg("--use-mock-keychain");
-    } else if cfg!(windows) {
-        command.args(["--window-position=40,40", "--window-size=900,640"]);
+    } else if os == "windows" {
+        // A covered window can acknowledge CDP input while its renderer is suspended.
+        let mut args = vec![
+            "--window-position=40,40".into(),
+            "--window-size=900,640".into(),
+        ];
+        crate::os::windows_target::keep_chromium_awake(&mut args);
+        command.args(args);
     } else {
         #[cfg(target_os = "linux")]
         for var in INHERITED_LAUNCHER_ENV_VARS {
@@ -2178,6 +2188,29 @@ mod tests {
             profile(&["chrome", "https://example.test/?--user-data-dir=/p"]),
             None
         );
+    }
+
+    #[test]
+    fn isolated_windows_launch_keeps_covered_chromium_rendering() {
+        let cmd = command_for_os(Path::new("msedge.exe"), Path::new("profile"), "windows");
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let features: Vec<_> = args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("--disable-features="))
+            .collect();
+        assert_eq!(features, ["CalculateNativeWinOcclusion"]);
+        assert!(args.contains(&"--disable-backgrounding-occluded-windows"));
+        assert!(args.contains(&"--disable-renderer-backgrounding"));
+    }
+
+    #[test]
+    fn isolated_launch_only_disables_native_occlusion_on_windows() {
+        for os in ["linux", "macos"] {
+            let cmd = command_for_os(Path::new("chromium"), Path::new("profile"), os);
+            assert!(!cmd.get_args().any(|arg| arg
+                .to_string_lossy()
+                .contains("CalculateNativeWinOcclusion")));
+        }
     }
 
     #[cfg(target_os = "linux")]

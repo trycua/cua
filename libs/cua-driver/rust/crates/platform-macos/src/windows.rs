@@ -32,14 +32,16 @@ pub(crate) use covering::{
 #[cfg(test)]
 pub(crate) use services::{
     has_cached_panel_negative_for_test, has_cached_panel_service_windows_for_test,
-    seed_panel_negative_for_test, seed_panel_service_windows_for_test, TestPanelServiceGate,
+    seed_panel_negative_for_test, seed_panel_service_windows_for_test, PanelCheckSource,
+    PanelPrewarmOutcome, TestPanelServiceGate,
 };
 pub(crate) use services::{
     invalidate_panel_negative_cache, invalidate_panel_negative_for_pid,
     invalidate_panel_negative_window, is_bounds_indicator_shaped, is_description_indicator_shaped,
-    is_indicator_shaped, is_open_save_panel_within, panel_key_recipient,
-    prewarm_panel_service_cache, prewarm_panel_service_for_pid, prewarm_panel_service_if_single,
-    window_sharing_indicator_ids, window_sharing_indicator_ids_in, PanelRoute,
+    is_indicator_shaped, is_open_save_panel_for_request_within, is_open_save_panel_within,
+    panel_key_recipient, prewarm_panel_classification, prewarm_panel_service_cache,
+    prewarm_panel_service_for_pid, prewarm_panel_service_if_single, window_sharing_indicator_ids,
+    window_sharing_indicator_ids_in, PanelCheckMeta, PanelRoute,
 };
 
 use crate::input::skylight::SpaceQuery;

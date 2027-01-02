@@ -34,8 +34,9 @@ use crate::{
     permissions::dock::Screen,
     windows::{
         all_descriptions, executable_for_pid, is_description_indicator_shaped,
-        is_open_save_panel_within, is_visible_window, on_screen_descriptions_since_within,
-        window_sharing_indicator_ids_in, WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
+        is_open_save_panel_for_request_within, is_visible_window,
+        on_screen_descriptions_since_within, window_sharing_indicator_ids_in, PanelCheckMeta,
+        WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
     },
 };
 use cua_driver_core::{
@@ -222,6 +223,7 @@ pub(super) struct StepTimings {
     dock_ms: u64,
     read_crop_ms: u64,
     verify_ms: u64,
+    panel: Option<PanelCheckMeta>,
     active: Option<CropStep>,
 }
 
@@ -240,7 +242,9 @@ impl StepTimings {
     }
 
     fn format_summary(self) -> String {
-        let base = format!(
+        use std::fmt::Write as _;
+
+        let mut summary = format!(
             "displays_ms={} parent_ms={} panel_ms={} winlist_ms={} dock_ms={} read_crop_ms={} verify_ms={}",
             self.displays_ms,
             self.parent_ms,
@@ -250,10 +254,20 @@ impl StepTimings {
             self.read_crop_ms,
             self.verify_ms,
         );
-        match self.active {
-            Some(step) => format!("{base} active={}", step.name()),
-            None => base,
+        if let Some(panel) = self.panel {
+            let _ = write!(
+                summary,
+                " panel_src={} panel_services={} fence_miss={} probe_ms={}",
+                panel.source.as_str(),
+                panel.services,
+                u8::from(panel.fence_miss),
+                panel.probe_ms,
+            );
         }
+        if let Some(step) = self.active {
+            let _ = write!(summary, " active={}", step.name());
+        }
+        summary
     }
 }
 
@@ -296,6 +310,10 @@ impl StepTracker {
                 state.timings.add_step(step, elapsed);
             }
         }
+    }
+
+    fn set_panel_meta(&self, meta: PanelCheckMeta) {
+        self.lock().timings.panel = Some(meta);
     }
 
     fn snapshot(&self, now: Instant) -> StepTimings {
@@ -498,6 +516,7 @@ where
 /// except [`SkipReason::TimedOut`].
 pub(super) fn try_crop_window(
     seen: &WindowDescription,
+    seen_at: Instant,
     off_space: bool,
     root: &Path,
     path: &Path,
@@ -534,7 +553,7 @@ pub(super) fn try_crop_window(
                 |d| on_screen_descriptions_since_within(Instant::now(), Some(d)),
             );
             let names_listed = sources.names_listed;
-            try_crop_window_with(
+            try_crop_window_with_panel_meta(
                 &seen,
                 off_space,
                 deadline,
@@ -559,9 +578,13 @@ pub(super) fn try_crop_window(
                         all_windows,
                     )
                 },
-                |window, d| match is_open_save_panel_within(window, Some(d)) {
-                    Bounded::Ready(Ok(is_panel)) => Bounded::Ready(is_panel),
-                    Bounded::Ready(Err(GaveUp)) | Bounded::TimedOut => Bounded::TimedOut,
+                |window, d| {
+                    let outcome = is_open_save_panel_for_request_within(window, seen_at, Some(d));
+                    let is_panel = match outcome.is_panel {
+                        Bounded::Ready(Ok(is_panel)) => Bounded::Ready(is_panel),
+                        Bounded::Ready(Err(GaveUp)) | Bounded::TimedOut => Bounded::TimedOut,
+                    };
+                    (is_panel, Some(outcome.meta))
                 },
             )
         },
@@ -732,6 +755,7 @@ pub(super) fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
 ///
 /// Every check still fails closed: a missing, moved, covered, off-screen,
 /// parented or panel window is refused, and a timed-out lookup is refused.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn try_crop_window_with<FDisplays, FParent, FRead, FOnScreen, FCheck, FPanel>(
     seen: &WindowDescription,
@@ -759,6 +783,50 @@ where
         Instant,
     ) -> Result<(), SkipReason>,
     FPanel: FnOnce(&WindowDescription, Instant) -> Bounded<bool>,
+{
+    try_crop_window_with_panel_meta(
+        seen,
+        off_space,
+        deadline,
+        now,
+        tracker,
+        verify_before_crop,
+        active_displays,
+        window_parent,
+        read_png,
+        on_screen,
+        check_occlusion,
+        |window, d| (is_panel(window, d), None),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_crop_window_with_panel_meta<FDisplays, FParent, FRead, FOnScreen, FCheck, FPanel>(
+    seen: &WindowDescription,
+    off_space: bool,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    tracker: &StepTracker,
+    verify_before_crop: bool,
+    active_displays: FDisplays,
+    window_parent: FParent,
+    read_png: FRead,
+    on_screen: FOnScreen,
+    check_occlusion: FCheck,
+    is_panel: FPanel,
+) -> Result<(RawCapture, WindowDescription), SkipReason>
+where
+    FDisplays: FnOnce(Instant) -> Bounded<Vec<displays::Display>>,
+    FParent: FnOnce(&WindowDescription, Instant) -> Bounded<Option<Option<u32>>>,
+    FRead: FnOnce() -> Option<Vec<u8>>,
+    FOnScreen: FnOnce(Instant) -> Bounded<Arc<[WindowDescription]>>,
+    FCheck: FnOnce(
+        &WindowDescription,
+        &WindowBounds,
+        &[WindowDescription],
+        Instant,
+    ) -> Result<(), SkipReason>,
+    FPanel: FnOnce(&WindowDescription, Instant) -> (Bounded<bool>, Option<PanelCheckMeta>),
 {
     check_deadline(now(), deadline)?;
     check_crop_candidate(seen, off_space)?;
@@ -830,9 +898,13 @@ where
     let panel_deadline = panel_started
         .checked_add(PANEL_CHECK_MAX_WAIT)
         .map_or(deadline, |cap| cap.min(deadline));
-    let Bounded::Ready(is_panel) = time_step(tracker, CropStep::Panel, &now, || {
+    let (panel_result, panel_meta) = time_step(tracker, CropStep::Panel, &now, || {
         is_panel(seen, panel_deadline)
-    }) else {
+    });
+    if let Some(meta) = panel_meta {
+        tracker.set_panel_meta(meta);
+    }
+    let Bounded::Ready(is_panel) = panel_result else {
         return Err(if panel_deadline < deadline && now() < deadline {
             SkipReason::PanelCheckTimedOut
         } else {
@@ -2388,6 +2460,7 @@ mod tests {
 
         let (declined, declined_timings) = try_crop_window(
             &seen,
+            Instant::now(),
             true,
             Path::new("/var/tmp/sockdir"),
             Path::new("/var/tmp/sockdir/stage/frame.png"),
@@ -2401,6 +2474,7 @@ mod tests {
 
         let (expired, expired_timings) = try_crop_window(
             &seen,
+            Instant::now(),
             false,
             Path::new("/var/tmp/sockdir"),
             Path::new("/var/tmp/sockdir/stage/frame.png"),
@@ -4983,5 +5057,209 @@ mod tests {
         let mut wrong_chunk = png.clone();
         wrong_chunk[12..16].copy_from_slice(b"IDAT");
         assert_eq!(png_dimensions(&wrong_chunk), None);
+    }
+
+    #[test]
+    fn panel_step_uses_request_classification_without_live_probe() {
+        use crate::windows::{PanelCheckSource, PanelPrewarmOutcome, TestPanelServiceGate};
+
+        const SERVICE_PID: i32 = 20;
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0 + Duration::from_millis(1)));
+        let gate = TestPanelServiceGate::with_clock(Arc::clone(&clock));
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
+
+        // Prewarm starts after `seen_at = t0` and finishes at t0 + 300 ms.
+        let clock_bg = Arc::clone(&clock);
+        assert_eq!(
+            gate.prewarm_classification(&target, t0, SERVICE_PID, move |_| {
+                *clock_bg.lock().unwrap() = t0 + Duration::from_millis(300);
+                Some(Vec::new())
+            }),
+            PanelPrewarmOutcome::Started
+        );
+        let wait_end = Instant::now() + Duration::from_secs(2);
+        while gate.has_active_flight() && Instant::now() < wait_end {
+            std::thread::yield_now();
+        }
+        assert!(!gate.has_active_flight());
+
+        // Occlusion / dock work completes past the 250 ms TTL (at t0 + 430 ms).
+        *clock.lock().unwrap() = t0 + Duration::from_millis(430);
+        let outer = t0 + Duration::from_secs(5);
+        let tracker = StepTracker::new();
+        let clock_crop = Arc::clone(&clock);
+        let (raw, confirmed) = try_crop_window_with_panel_meta(
+            &target,
+            false,
+            outer,
+            move || *clock_crop.lock().unwrap(),
+            &tracker,
+            false,
+            |_| Bounded::Ready(vec![main_display]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |window, d| {
+                let outcome =
+                    gate.is_open_save_panel_for_request(window, t0, SERVICE_PID, Some(d), |_| {
+                        panic!("panel step must reuse request classification without a live probe")
+                    });
+                let is_panel = match outcome.is_panel {
+                    Bounded::Ready(Ok(val)) => Bounded::Ready(val),
+                    Bounded::Ready(Err(GaveUp)) | Bounded::TimedOut => Bounded::TimedOut,
+                };
+                (is_panel, Some(outcome.meta))
+            },
+        )
+        .expect("crop succeeds using prewarmed request classification");
+        assert_eq!(raw.native, (30, 25));
+        assert_eq!(confirmed, target);
+
+        let timings = tracker.snapshot(*clock.lock().unwrap());
+        assert_eq!(
+            timings.panel.map(|m| m.source),
+            Some(PanelCheckSource::Request)
+        );
+        let detail = ok_attempt(600, &timings)
+            .detail
+            .expect("slow ok emits step timings");
+        assert!(
+            detail.contains("panel_src=request panel_services=1 fence_miss=0 probe_ms=0"),
+            "unexpected detail: {detail}"
+        );
+    }
+
+    #[test]
+    fn panel_timeout_detail_reports_source() {
+        use crate::windows::{PanelCheckSource, TestPanelServiceGate};
+        use std::sync::mpsc;
+
+        const SERVICE_PID: i32 = 20;
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
+
+        // 1. Live probe timeout records panel_src=probe (and fence_miss=0 on cold miss).
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0 + Duration::from_millis(1)));
+        let gate = TestPanelServiceGate::with_clock(Arc::clone(&clock));
+        let tracker = StepTracker::new();
+        let outer = t0 + Duration::from_secs(5);
+        let clock_crop = Arc::clone(&clock);
+        let err = try_crop_window_with_panel_meta(
+            &target,
+            false,
+            outer,
+            move || *clock_crop.lock().unwrap(),
+            &tracker,
+            false,
+            |_| Bounded::Ready(vec![main_display.clone()]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png.clone()),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |window, _d| {
+                // Use an already-expired wall deadline so the gate times out immediately
+                // on the probe path without blocking the test.
+                let expired = Instant::now() - Duration::from_millis(1);
+                let outcome = gate.is_open_save_panel_for_request(
+                    window,
+                    t0,
+                    SERVICE_PID,
+                    Some(expired),
+                    |_| None,
+                );
+                let is_panel = match outcome.is_panel {
+                    Bounded::Ready(Ok(val)) => Bounded::Ready(val),
+                    Bounded::Ready(Err(GaveUp)) | Bounded::TimedOut => Bounded::TimedOut,
+                };
+                (is_panel, Some(outcome.meta))
+            },
+        )
+        .err();
+        assert_eq!(err, Some(SkipReason::PanelCheckTimedOut));
+        let timings = tracker.snapshot(*clock.lock().unwrap());
+        let attempt =
+            skip_attempt_with_timings(SkipReason::PanelCheckTimedOut, 100, Some(&timings));
+        let detail = attempt.detail.as_deref().expect("timeout emits detail");
+        assert!(detail.starts_with("panel_check_timed_out ("), "{detail}");
+        assert!(
+            detail.contains("panel_src=probe panel_services=1 fence_miss=0 probe_ms="),
+            "unexpected probe timeout detail: {detail}"
+        );
+
+        // 2. Timeout while joined to an in-flight prewarm reports panel_src=joined.
+        let joined_gate = TestPanelServiceGate::new();
+        let seen_joined = Instant::now();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        assert!(joined_gate.try_start_prewarm(SERVICE_PID, move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Some(Vec::new())
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let tracker = StepTracker::new();
+        let outer = Instant::now() + Duration::from_secs(5);
+        let err = try_crop_window_with_panel_meta(
+            &target,
+            false,
+            outer,
+            Instant::now,
+            &tracker,
+            false,
+            |_| Bounded::Ready(vec![main_display]),
+            |_, _| Bounded::Ready(Some(None)),
+            || Some(png),
+            |_| Bounded::Ready(Arc::from([target.clone()])),
+            |_, _, _, _| Ok(()),
+            |window, _d| {
+                let short = Instant::now() + Duration::from_millis(15);
+                let outcome = joined_gate.is_open_save_panel_for_request(
+                    window,
+                    seen_joined,
+                    SERVICE_PID,
+                    Some(short),
+                    |_| panic!("must join active prewarm instead of starting a new probe"),
+                );
+                assert_eq!(outcome.meta.source, PanelCheckSource::Joined);
+                let is_panel = match outcome.is_panel {
+                    Bounded::Ready(Ok(val)) => Bounded::Ready(val),
+                    Bounded::Ready(Err(GaveUp)) | Bounded::TimedOut => Bounded::TimedOut,
+                };
+                (is_panel, Some(outcome.meta))
+            },
+        )
+        .err();
+        drop(release_tx);
+        let wait_end = Instant::now() + Duration::from_secs(2);
+        while joined_gate.has_active_flight() && Instant::now() < wait_end {
+            std::thread::yield_now();
+        }
+        assert_eq!(err, Some(SkipReason::PanelCheckTimedOut));
+        let timings = tracker.snapshot(Instant::now());
+        let attempt = skip_attempt_with_timings(SkipReason::PanelCheckTimedOut, 15, Some(&timings));
+        let detail = attempt.detail.as_deref().expect("timeout emits detail");
+        assert!(
+            detail.contains("panel_src=joined panel_services=1 fence_miss=0 probe_ms="),
+            "unexpected joined timeout detail: {detail}"
+        );
     }
 }

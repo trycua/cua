@@ -47,6 +47,9 @@ pub(crate) const WALK_LIMITS: WalkLimits = WalkLimits {
 pub(crate) struct Window {
     target: WindowTarget,
     seen: WindowDescription,
+    /// When `seen` was read in [`verify`], used to validate request-scoped
+    /// panel-classification prewarms.
+    seen_at: Instant,
     /// `None` when its Space can't be told, or it has none.
     on_current_space: Option<bool>,
     /// Post-capture WindowServer description confirmed during [`capture`], so
@@ -101,23 +104,27 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
         if let Some((WindowOwner::SamePid, on_current_space, Some(seen))) =
             try_cached_preflight_window_owner(pid, wid)
         {
+            let seen_at = Instant::now();
             crate::events::adopt_observed_window(&seen);
-            crate::windows::prewarm_panel_service_for_pid(seen.pid);
+            crate::windows::prewarm_panel_classification(&seen, seen_at);
             return Ok(Window {
                 target,
                 seen,
+                seen_at,
                 on_current_space,
                 captured: Mutex::new(None),
             });
         }
     }
     let seen = look_up(target)?;
+    let seen_at = Instant::now();
     crate::events::adopt_observed_window(&seen);
-    crate::windows::prewarm_panel_service_for_pid(seen.pid);
+    crate::windows::prewarm_panel_classification(&seen, seen_at);
     Ok(Window {
         target,
         on_current_space: on_current_space_for_description(&seen),
         seen,
+        seen_at,
         captured: Mutex::new(None),
     })
 }
@@ -198,8 +205,13 @@ pub(crate) fn capture_recording(
 ) -> ShotRead {
     *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let off_space = window.on_current_space == Some(false);
-    let (read, verified) =
-        crate::capture::window_with_description(&window.seen, off_space, request, recorder);
+    let (read, verified) = crate::capture::window_with_description(
+        &window.seen,
+        window.seen_at,
+        off_space,
+        request,
+        recorder,
+    );
     if read.shot.is_ok() {
         *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = verified;
     }
@@ -447,9 +459,12 @@ mod tests {
         let desc = crate::windows::fixture(wid, 4242, 8, [10.0, 20.0, 320.0, 200.0]);
         crate::windows::record_window_description_for_test(desc.clone());
         crate::windows::reset_thread_ipc_counters_for_test();
+        let before = Instant::now();
         let verified = verify(WindowTarget::new(4242, u64::from(wid))).expect("cached hit");
+        let after = Instant::now();
         assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
         assert_eq!(verified.seen, desc);
+        assert!(verified.seen_at >= before && verified.seen_at <= after);
         assert_eq!(verified.on_current_space, None);
     }
 }

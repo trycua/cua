@@ -10,6 +10,7 @@
 use super::inject::{target_visible_at_point, NoActivateGuard};
 use super::refuse_uipi;
 use crate::focus::{self, foreground_refused, window_label, Fronted};
+use crate::keyboard_turn::release_pending;
 use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch, Worker};
 use cua_driver_core::drag_path::{DragPath, CUT_SETTLE};
@@ -734,10 +735,38 @@ impl Drop for Raised {
     }
 }
 
+fn send_count(events: &[INPUT]) -> usize {
+    unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize }
+}
+
 fn insert(events: &[INPUT]) -> bool {
-    events.is_empty()
-        || unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize
-            == events.len()
+    events.is_empty() || send_count(events) == events.len()
+}
+
+fn press_modifiers<T>(downs: &[T], ups: &[T], mut send: impl FnMut(&[T]) -> usize) -> Result<()> {
+    debug_assert_eq!(downs.len(), ups.len());
+    if downs.is_empty() {
+        return Ok(());
+    }
+    let pressed = send(downs);
+    if pressed == downs.len() {
+        return Ok(());
+    }
+    // The matching ups for a prefix of downs are the suffix in reverse order.
+    if !release_pending(&ups[ups.len() - pressed..], send) {
+        return Err(Refusal::uncertain("the modifier keys may still be held").into());
+    }
+    bail!("SendInput did not insert the modifier keys, so no mouse input was sent")
+}
+
+/// Only the two-event prefix of [move, down, up] leaves a button pressed.
+/// Even successful cleanup cannot tell us whether the click took effect.
+fn insert_click<T>(events: &[T; 3], mut send: impl FnMut(&[T]) -> usize) -> Result<bool> {
+    let inserted = send(events);
+    if inserted == 2 && !release_pending(&events[2..], send) {
+        return Err(Refusal::uncertain("the mouse button may still be held").into());
+    }
+    Ok(inserted == events.len())
 }
 
 /// Modifier keys held through the system input queue, so that apps that poll
@@ -747,21 +776,16 @@ struct HeldKeys(Vec<INPUT>);
 impl HeldKeys {
     fn press(modifiers: &[String]) -> Result<Self> {
         let (downs, ups) = super::keyboard::modifier_hold_inputs(modifiers);
-        let held = Self(ups);
-        if !insert(&downs) {
-            bail!("SendInput did not insert the modifier keys, so no mouse input was sent");
-        }
+        press_modifiers(&downs, &ups, send_count)?;
         if !downs.is_empty() {
             sleep(Duration::from_millis(5));
         }
-        Ok(held)
+        Ok(Self(ups))
     }
 
-    /// Releasing twice is safe, and a chord inserted in part must not leave a
-    /// key held.
     fn release(mut self) -> Result<()> {
         let ups = std::mem::take(&mut self.0);
-        if !insert(&ups) && !insert(&ups) {
+        if !release_pending(&ups, send_count) {
             return Err(Refusal::uncertain("the modifier keys may still be held").into());
         }
         Ok(())
@@ -770,9 +794,7 @@ impl HeldKeys {
 
 impl Drop for HeldKeys {
     fn drop(&mut self) {
-        if !insert(&self.0) {
-            insert(&self.0);
-        }
+        release_pending(&self.0, send_count);
     }
 }
 
@@ -966,7 +988,7 @@ fn press_at(at: (i32, i32), press: Press<'_>) -> Result<()> {
         if i == 0 {
             dispatch.admit()?;
         }
-        if dispatch.admit().is_err() || !insert(&events) {
+        if dispatch.admit().is_err() || !insert_click(&events, send_count)? {
             let detail = format!("only {i} of {} clicks were sent", press.count.max(1));
             return Err(Refusal::uncertain(detail).into());
         }
@@ -1569,6 +1591,85 @@ mod pointer_move_tests {
             );
             assert_eq!(result, Err("cancelled"));
             assert_eq!(reads, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod short_insert_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pressed_button_gets_a_release_and_a_short_click_stays_incomplete() {
+        let click = ["move", "down", "up"];
+        for accepted in 0..=3 {
+            let mut calls = Vec::new();
+            let complete = insert_click(&click, |batch| {
+                calls.push(batch.to_vec());
+                if calls.len() == 1 {
+                    accepted
+                } else {
+                    batch.len()
+                }
+            })
+            .unwrap();
+            assert_eq!(complete, accepted == 3);
+            let mut expected = vec![click.to_vec()];
+            if accepted == 2 {
+                expected.push(vec!["up"]);
+            }
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn partial_modifier_press_releases_only_the_accepted_keys_in_reverse() {
+        let downs = ["ctrl", "shift", "alt"];
+        let ups = ["-alt", "-shift", "-ctrl"];
+        for accepted in 0..=3 {
+            let mut calls = Vec::new();
+            let result = press_modifiers(&downs, &ups, |batch| {
+                calls.push(batch.to_vec());
+                if calls.len() == 1 {
+                    accepted
+                } else {
+                    1
+                }
+            });
+            assert_eq!(result.is_ok(), accepted == 3);
+            assert_eq!(calls[0], downs);
+            match accepted {
+                1 => assert_eq!(calls[1..], [vec!["-ctrl"]]),
+                2 => assert_eq!(calls[1..], [vec!["-shift", "-ctrl"], vec!["-ctrl"]]),
+                _ => assert_eq!(calls.len(), 1),
+            }
+        }
+        press_modifiers::<u8>(&[], &[], |_| panic!("empty modifiers sent input")).unwrap();
+    }
+
+    #[test]
+    fn blocked_cleanup_stops_after_one_retry_and_reports_uncertainty() {
+        let mut calls = Vec::new();
+        let click = insert_click(&["move", "down", "up"], |batch| {
+            calls.push(batch.to_vec());
+            if calls.len() == 1 {
+                2
+            } else {
+                0
+            }
+        });
+        assert_eq!(calls[1..], [vec!["up"], vec!["up"]]);
+        let mut keys = Vec::new();
+        let press = press_modifiers(&["ctrl", "shift"], &["-shift", "-ctrl"], |batch| {
+            keys.push(batch.to_vec());
+            usize::from(keys.len() == 1)
+        });
+        assert_eq!(keys[1..], [vec!["-ctrl"], vec!["-ctrl"]]);
+        for error in [click.unwrap_err(), press.unwrap_err()] {
+            assert!(
+                matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Fault(f))
+                if f.effect == cua_driver_core::os::Effect::Uncertain)
+            );
         }
     }
 }

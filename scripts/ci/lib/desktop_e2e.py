@@ -35,6 +35,7 @@ menu_hotkey_windows_test launch_windows_test agent_cursor_windows_test
 """
 LINUX_CAPTURE = """
 desktop_scope_linux_test x11_unpublished_pid_linux_test x11_foreground_restore_linux_test
+x11_set_value_off_window_linux_test
 """
 
 

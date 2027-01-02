@@ -62,7 +62,10 @@ pub(crate) fn element_local_center(pid: u32, token: &TokenElement, xid: u64) -> 
 type Center = ((f64, f64), (u32, u32));
 
 fn local_center_and_size(pid: u32, token: &TokenElement, xid: u64) -> Result<Center> {
-    let (x, y, width, height) = crate::atspi::token_bounds(pid, Some(xid), token)?;
+    center_in_window(crate::atspi::token_bounds(pid, Some(xid), token)?, xid)
+}
+
+fn center_in_window((x, y, width, height): (i32, i32, u32, u32), xid: u64) -> Result<Center> {
     let ((left, top), size) = frame(xid)?;
     let x = f64::from(x) + f64::from(width) / 2.0 - left;
     let y = f64::from(y) + f64::from(height) / 2.0 - top;
@@ -86,12 +89,22 @@ pub(crate) struct ElementBoundsUnusable {
 
 /// [`element_local_center`], proven to lie inside the window it belongs to.
 pub(crate) fn checked_local_center(pid: u32, token: &TokenElement, xid: u64) -> Result<(f64, f64)> {
-    let (local, window) = local_center_and_size(pid, token, xid)?;
+    inside_window(token.index, local_center_and_size(pid, token, xid)?)
+}
+
+/// [`checked_local_center`] from where the element is now rather than where its
+/// snapshot saw it, for a click placed by coordinates: the window may have
+/// moved or shrunk, or the field scrolled, since.
+pub(crate) fn live_local_center(pid: u32, token: &TokenElement, xid: u64) -> Result<(f64, f64)> {
+    let bounds = crate::atspi::token_bounds_now(pid, Some(xid), token)?;
+    inside_window(token.index, center_in_window(bounds, xid)?)
+}
+
+fn inside_window(index: usize, (local, window): Center) -> Result<(f64, f64)> {
     let inside = |at: f64, size: u32| (0.0..f64::from(size)).contains(&at);
     if inside(local.0, window.0) && inside(local.1, window.1) {
         return Ok(local);
     }
-    let index = token.index;
     Err(ElementBoundsUnusable {
         index,
         local,

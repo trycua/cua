@@ -19,6 +19,7 @@ mod capture;
 pub(crate) mod compositor;
 mod compositor_peer;
 mod connection;
+mod cosmic;
 mod cua_compositor;
 mod cua_compositor_capture;
 mod dynamic_library;

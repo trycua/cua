@@ -316,6 +316,7 @@ impl Backend {
             Self::Sway => &super::sway_ipc::Adapter,
             Self::Gnome => &super::shell_helper::Adapter,
             Self::KWin => &super::kwin::Adapter,
+            Self::Cosmic => &super::cosmic::Adapter,
             Self::Injected => &super::cua_compositor::Adapter,
             Self::Wlr => &super::foreign_toplevel::Adapter,
             Self::Ext => &super::ext_toplevel::Adapter,
@@ -507,7 +508,7 @@ pub(crate) fn typing_budget(keys: usize) -> Option<Duration> {
 
 /// Whether a loaded helper lets the driver activate an exact window.
 pub(crate) fn activates_by_helper() -> bool {
-    [Backend::KWin, Backend::Gnome]
+    [Backend::KWin, Backend::Gnome, Backend::Cosmic]
         .into_iter()
         .filter_map(Backend::compositor)
         .any(|compositor| compositor.activates_by_helper())

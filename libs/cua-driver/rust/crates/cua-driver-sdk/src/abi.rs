@@ -1820,7 +1820,8 @@ mod tests {
         assert!(cua_driver_abi_is_compatible_v1(1, 1));
         assert!(cua_driver_abi_is_compatible_v1(1, 2));
         assert!(cua_driver_abi_is_compatible_v1(1, 3));
-        assert!(!cua_driver_abi_is_compatible_v1(1, 4));
+        assert!(cua_driver_abi_is_compatible_v1(1, 4));
+        assert!(!cua_driver_abi_is_compatible_v1(1, 5));
         assert!(!cua_driver_abi_is_compatible_v1(2, 0));
     }
 

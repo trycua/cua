@@ -804,7 +804,7 @@ pub(crate) fn send_key(
         }
     };
     let events = chord_inputs(modifiers, key_vk, key_scan);
-    turn(front, focus, |_, sent| insert_all(&events, sent))
+    turn(front, focus, |_, _, sent| insert_all(&events, sent))
 }
 
 /// Build the single-batch `SendInput` sequence for a chord: modifiers down in
@@ -884,9 +884,11 @@ pub(crate) fn send_text(
         return Ok(());
     }
     // Another window in front would get the rest of the text.
-    let lost = |read: usize| {
+    let exact = !DesktopMode::foreground();
+    let lost = |confirmed: HWND, read: usize| {
         let actual = unsafe { GetForegroundWindow() };
-        (!front.is(actual)).then(|| {
+        let kept = front.is(actual) && (!exact || actual == confirmed);
+        (!kept).then(|| {
             let detail = format!(
                 "{} took the foreground after {read} of {n} characters",
                 window_label(actual)
@@ -895,7 +897,7 @@ pub(crate) fn send_text(
             refusal.target(front.target.pid, front.hwnd.0 as u64)
         })
     };
-    turn(front, focus, |queue, sent| {
+    turn(front, focus, |confirmed, queue, sent| {
         let mut sends = foreground_events(&units, queue.is_some())?;
         let Some(queue) = queue else {
             // Without an attachment there is no way to observe a sentinel, and
@@ -904,10 +906,12 @@ pub(crate) fn send_text(
             return insert_all(&only[..2], sent);
         };
         for (read, events) in sends.enumerate() {
-            if let Some(refusal) = lost(read) {
-                *sent = Sent::Lost;
-                return Err(refusal.into());
-            }
+            front.validate(|| {
+                lost(confirmed, read).map_or(Ok(()), |refusal| {
+                    *sent = Sent::Lost;
+                    Err(refusal.into())
+                })
+            })?;
             Dispatch::current().admit()?;
             match queue.send_and_await_read(&events, READ_LIMIT) {
                 UnitRead::Read => *sent = Sent::Read,
@@ -920,11 +924,11 @@ pub(crate) fn send_text(
                 UnitRead::Stalled => {
                     *sent = Sent::Unread;
                     queue.log_stall(front.hwnd);
-                    // With a foreign window in front, that window swallowed
+                    // With another window in front, that window swallowed
                     // the input: name it.
                     let what = format!("character {} of {n}", read + 1);
                     let stall = || stalled(front, "text_delivery_stalled", what);
-                    return Err(lost(read).unwrap_or_else(stall).into());
+                    return Err(lost(confirmed, read).unwrap_or_else(stall).into());
                 }
             }
             if delay_ms > 0 && read + 1 < n {
@@ -942,7 +946,7 @@ pub(crate) fn send_text(
 fn turn(
     front: &Fronted,
     focus: impl FnOnce() -> Result<(), Refusal>,
-    body: impl FnOnce(Option<&InputQueueAttachment>, &mut Sent) -> Result<()>,
+    body: impl FnOnce(HWND, Option<&InputQueueAttachment>, &mut Sent) -> Result<()>,
 ) -> Result<(), Refusal> {
     let foreground = || unsafe { GetForegroundWindow() };
     let start = foreground();
@@ -964,7 +968,7 @@ fn turn(
     front.confirm(actual, true)?;
     let queue = InputQueueAttachment::attach(actual);
     let mut sent = Sent::Nothing;
-    let result = body(queue.as_ref(), &mut sent);
+    let result = body(actual, queue.as_ref(), &mut sent);
     // Keep the target's queue attached until it has read every inserted event:
     // detaching resets the shared key state, so an unread chord loses its
     // modifiers in foreground mode too, and restoring earlier in background
@@ -2229,6 +2233,7 @@ mod attached_wait_pumps_own_queue {
 mod busy_target_activation_tests {
     use super::*;
     use crate::focus::{caption_active, thread_activation_processed, wait_for_exact_foreground};
+    use cua_driver_core::desktop_state::{request, Event, Window};
     use std::sync::{mpsc, Mutex};
     use windows::core::w;
     use windows::Win32::Foundation::LRESULT;
@@ -2244,7 +2249,9 @@ mod busy_target_activation_tests {
 
     const WM_BUSY: u32 = WM_APP + 1;
     const WM_SELF_ACTIVATE: u32 = WM_APP + 2;
+    type OnChar = Box<dyn FnOnce(HWND) + Send>;
     static TYPED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    static ON_FIRST_CHAR: Mutex<Option<OnChar>> = Mutex::new(None);
 
     unsafe extern "system" fn window_proc(
         hwnd: HWND,
@@ -2255,6 +2262,10 @@ mod busy_target_activation_tests {
         match msg {
             WM_CHAR => {
                 TYPED.lock().unwrap().push(wparam.0 as u16);
+                let action = ON_FIRST_CHAR.lock().unwrap().take();
+                if let Some(action) = action {
+                    action(hwnd);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -2423,6 +2434,89 @@ mod busy_target_activation_tests {
             sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    async fn type_while(
+        target: &UiThread,
+        on_first_char: impl FnOnce(HWND) + Send + 'static,
+    ) -> (Result<(), Refusal>, String) {
+        bring_forward(target.hwnd);
+        TYPED.lock().unwrap().clear();
+        *ON_FIRST_CHAR.lock().unwrap() = Some(Box::new(on_first_char));
+        let hwnd = target.hwnd.0 as usize as u64;
+        let sent = request(async { type_abc(hwnd) })
+            .await
+            .expect("focus cleanup");
+        (sent, String::from_utf16_lossy(&TYPED.lock().unwrap()))
+    }
+
+    #[tokio::test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    async fn foreground_text_continues_when_the_target_opens_a_window_without_taking_focus() {
+        let target = UiThread::spawn(100);
+        let list = Window {
+            pid: std::process::id(),
+            id: 1,
+        };
+        let (sent, typed) =
+            type_while(&target, move |_| desktop().publish(Event::Open(list))).await;
+        sent.expect("foreground text delivery");
+        assert_eq!(typed, "abc");
+    }
+
+    #[tokio::test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    async fn foreground_text_stops_when_the_target_is_lost_or_opens_a_menu_or_modal() {
+        let target = UiThread::spawn(100);
+        let own = Window {
+            pid: std::process::id(),
+            id: target.hwnd.0 as usize as u64,
+        };
+        let foreign = Window { pid: 1, id: 1 };
+        for (event, reason) in [
+            (Event::Menu(own, true), "target opened a menu"),
+            (Event::Modal(own), "target opened a modal window"),
+            (Event::Focus(foreign), "focus moved away"),
+            (Event::Close(own), "target closed"),
+            (Event::Disconnected, "event stream disconnected"),
+        ] {
+            let (sent, typed) = type_while(&target, move |_| desktop().publish(event)).await;
+            let error = sent.expect_err("typing must stop").to_string();
+            assert!(error.contains(reason), "{event:?}: {error}");
+            assert_eq!(typed, "a", "{event:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    async fn foreground_text_stops_when_an_owned_window_takes_the_foreground() {
+        let target = UiThread::spawn(100);
+        let (sent, typed) = type_while(&target, |owner| unsafe {
+            let owned = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("CuaBusyTargetActivation"),
+                w!("cua owned window"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                150,
+                150,
+                200,
+                100,
+                Some(owner),
+                None,
+                Some(GetModuleHandleW(None).expect("module handle").into()),
+                None,
+            )
+            .expect("create owned window");
+            assert_eq!(GetForegroundWindow(), owned, "owned window is in front");
+            desktop().publish(Event::Open(Window {
+                pid: std::process::id(),
+                id: owned.0 as usize as u64,
+            }));
+        })
+        .await;
+        assert_eq!(typed, "a", "{sent:?}");
+        let error = sent.expect_err("typing must stop").to_string();
+        assert!(error.contains("took the foreground"), "{error}");
     }
 
     /// A target that activated itself while in the background (as WPF does

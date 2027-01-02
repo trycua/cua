@@ -410,11 +410,15 @@ fn list_processes_in(proc_dir: &Path) -> Vec<ProcessInfo> {
 /// candidate process to bound memory and latency on oversized entries.
 const MAX_PROC_READ_BYTES: u64 = 65_536;
 
-fn read_proc_bytes_capped(path: &str) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_proc_bytes_capped(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let file = fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(MAX_PROC_READ_BYTES).read_to_end(&mut buf)?;
+    // A partial field could turn wayland-10 into wayland-1.
+    if buf.len() == MAX_PROC_READ_BYTES as usize {
+        buf.truncate(buf.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1));
+    }
     Ok(buf)
 }
 
@@ -477,7 +481,7 @@ pub(crate) fn matching_process_candidates(
             .and_then(|n| n.to_str())
             .map(str::to_owned)
             .filter(|s| !s.is_empty());
-        let cmdline = read_proc_bytes_capped(&format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmdline = read_proc_bytes_capped(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         if cmdline.is_empty() && exe_path.is_none() {
             continue;
         }
@@ -522,16 +526,7 @@ pub(crate) fn matching_process_candidates(
 pub(crate) fn read_process_env_hint(
     pid: u32,
 ) -> Option<crate::foreign_toplevel_pid::ProcessEnvHint> {
-    let mut raw = read_proc_bytes_capped(&format!("/proc/{pid}/environ")).ok()?;
-    // If truncated mid-entry at the cap, drop the partial trailing entry so a
-    // chopped value (e.g. `wayland-1` from `wayland-10`) cannot mis-match.
-    if raw.len() == MAX_PROC_READ_BYTES as usize && !raw.ends_with(&[0]) {
-        if let Some(pos) = raw.iter().rposition(|&b| b == 0) {
-            raw.truncate(pos + 1);
-        } else {
-            raw.clear();
-        }
-    }
+    let raw = read_proc_bytes_capped(format!("/proc/{pid}/environ")).ok()?;
     Some(crate::foreign_toplevel_pid::parse_environ_hint(&raw, pid))
 }
 

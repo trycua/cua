@@ -36,7 +36,7 @@ globalThis.helperMocks = {
     ActorAlign: stub, AnimationMode: stub, ModifierType,
     get_default_backend: () => ({ get_default_seat: () => ({ get_keymap: () => keymap }) }),
   },
-  Meta: { WindowType }, Cogl: stub,
+  Meta: { WindowType, MaximizeFlags: { HORIZONTAL: 1, VERTICAL: 2, BOTH: 3 } }, Cogl: stub,
   keyboard: { _xkbOptions: [], _current: { groupIndex: 1 } },
   cairo: new Proxy(function () {}, {
     get: () => globalThis.helperMocks.cairo,
@@ -81,7 +81,7 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
     assert.deepEqual(counts, {});
   } else {
     helper.enable();
-    assert.equal(helper.GetVersion(), 14);
+    assert.equal(helper.GetVersion(), 15);
     assert.equal(counts.export, 1);
     assert.equal(counts.own, 1);
     assert.equal(counts.actor, 5);
@@ -248,4 +248,185 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   assert.equal(helper._path, null, 'hiding stops the path');
   helper.disable();
   delete globalThis.helperClock;
+}
+
+// API 15: MoveResize validates pid/args/state/capabilities before mutating and refuses maximized windows.
+{
+  const { default: Extension } = await import(`${extension}?move_resize`);
+  const helper = new Extension();
+  const moveResize = (...args) => JSON.parse(helper.MoveResize(...args));
+  const makeWindow = (id, opts = {}) => {
+    const state = {
+      pid: opts.pid ?? 100,
+      x: opts.x ?? 10,
+      y: opts.y ?? 20,
+      width: opts.width ?? 640,
+      height: opts.height ?? 480,
+      maximized: opts.maximized ?? false,
+      legacyMaxFlags: opts.legacyMaxFlags ?? 0,
+      fullscreen: opts.fullscreen ?? false,
+      minimized: opts.minimized ?? false,
+      movable: opts.movable ?? true,
+      resizable: opts.resizable ?? true,
+      calls: [],
+    };
+    const win = {
+      state,
+      get minimized() {
+        return state.minimized;
+      },
+      get_stable_sequence: () => id,
+      get_pid: () => state.pid,
+      is_fullscreen: () => state.fullscreen,
+      allows_move: () => state.movable,
+      allows_resize: () => state.resizable && !state.maximized && !state.fullscreen,
+      get_frame_rect: () => ({ x: state.x, y: state.y, width: state.width, height: state.height }),
+      move_frame: (userOp, x, y) => {
+        state.calls.push(['move_frame', userOp, x, y]);
+        state.x = x;
+        state.y = y;
+      },
+      move_resize_frame: (userOp, x, y, width, height) => {
+        state.calls.push(['move_resize_frame', userOp, x, y, width, height]);
+        state.x = x;
+        state.y = y;
+        state.width = width;
+        state.height = height;
+      },
+    };
+    if (opts.legacyMaximize) {
+      win.get_maximized = () =>
+        state.legacyMaxFlags || (state.maximized ? globalThis.helperMocks.Meta.MaximizeFlags.BOTH : 0);
+      win.unmaximize = flags => {
+        state.maximized = false;
+        state.legacyMaxFlags = 0;
+        state.calls.push(['unmaximize', flags]);
+      };
+    } else {
+      win.is_maximized = () => state.maximized;
+      win.unmaximize = () => {
+        state.maximized = false;
+        state.calls.push(['unmaximize']);
+      };
+    }
+    return win;
+  };
+
+  const normal = makeWindow(11, { pid: 101, x: 10, y: 20, width: 640, height: 480 });
+  const maxModern = makeWindow(12, { pid: 102, x: 0, y: 0, width: 1920, height: 1080, maximized: true });
+  const maxLegacy = makeWindow(13, {
+    pid: 103, x: 0, y: 0, width: 1920, height: 1080, maximized: true, legacyMaximize: true,
+  });
+  const halfTiledLegacy = makeWindow(14, {
+    pid: 104,
+    x: 0,
+    y: 0,
+    width: 960,
+    height: 1080,
+    legacyMaximize: true,
+    legacyMaxFlags: globalThis.helperMocks.Meta.MaximizeFlags.VERTICAL,
+  });
+  const fixed = makeWindow(15, { pid: 105, width: 400, height: 300, resizable: false });
+  const full = makeWindow(16, { pid: 106, fullscreen: true });
+  const pinned = makeWindow(17, { pid: 107, x: 10, y: 20, width: 640, height: 480, movable: false });
+  const minimized = makeWindow(18, { pid: 108, minimized: true });
+  const fixedByHints = makeWindow(19, { pid: 109 });
+  fixedByHints.allows_resize = () => false; // Equal minimum and maximum size hints.
+  const windows = [
+    normal, maxModern, maxLegacy, halfTiledLegacy, fixed, full, pinned, minimized, fixedByHints,
+  ];
+  const nodeGlobal = globalThis.global;
+  globalThis.global = {
+    get_window_actors: () => windows.map(meta_window => ({ meta_window })),
+  };
+
+  // Exact frame match leaves maximized windows untouched.
+  for (const win of [maxModern, maxLegacy]) {
+    const id = win.get_stable_sequence();
+    assert.deepEqual(moveResize(id, win.get_pid(), 0, 0, 1920, 1080), {
+      ok: true, id, x: 0, y: 0, w: 1920, h: 1080,
+    });
+    assert.deepEqual(win.state.calls, []);
+    assert.equal(win.state.maximized, true);
+  }
+
+  // Maximized windows (GNOME 45-48 and 49+) refuse moves and resizes without calling unmaximize().
+  for (const [win, target] of [
+    [maxModern, [180, 90, 760, 560]],
+    [maxModern, [100, 50, 1920, 1080]],
+    [maxLegacy, [180, 90, 760, 560]],
+    [maxLegacy, [100, 50, 1920, 1080]],
+    [halfTiledLegacy, [100, 50, 800, 600]],
+  ]) {
+    const reply = moveResize(win.get_stable_sequence(), win.get_pid(), ...target);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error, 'maximized');
+    assert.deepEqual(win.state.calls, []);
+  }
+  assert.equal(maxModern.state.maximized, true);
+  assert.equal(maxLegacy.state.maximized, true);
+
+  // Normal window moves and resizes cleanly, including negative multi-monitor coordinates.
+  assert.deepEqual(moveResize(11, 101, 180, 90, 760, 560), {
+    ok: true, id: 11, x: 180, y: 90, w: 760, h: 560,
+  });
+  assert.deepEqual(normal.state.calls, [['move_resize_frame', true, 180, 90, 760, 560]]);
+  assert.deepEqual(moveResize(11, 101, -120, -40, 760, 560), {
+    ok: true, id: 11, x: -120, y: -40, w: 760, h: 560,
+  });
+  assert.deepEqual(normal.state.calls.at(-1), ['move_frame', true, -120, -40]);
+  // Exact frame match on a normal window is a no-op.
+  assert.deepEqual(moveResize(11, 101, -120, -40, 760, 560), {
+    ok: true, id: 11, x: -120, y: -40, w: 760, h: 560,
+  });
+  assert.equal(normal.state.calls.length, 2);
+
+  // Atomic pid mismatch refuses without mutating; pid 0 skips the owner check.
+  const mismatch = moveResize(15, 999, 50, 60, 400, 300);
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.error, 'owner_mismatch');
+  assert.equal(mismatch.actual_pid, 105);
+  assert.deepEqual(fixed.state.calls, []);
+
+  assert.deepEqual(moveResize(15, 0, 50, 60, 400, 300), {
+    ok: true, id: 15, x: 50, y: 60, w: 400, h: 300,
+  });
+  assert.equal(moveResize(15, 105, 50, 60, 500, 300).error, 'not_resizable');
+  assert.deepEqual(fixed.state.calls, [['move_frame', true, 50, 60]]);
+
+  assert.equal(moveResize(19, 109, 10, 20, 800, 600).error, 'not_resizable');
+  assert.deepEqual(fixedByHints.state.calls, []);
+
+  // allows_move: false still permits resize-only at the current origin, while rejecting moves.
+  assert.deepEqual(moveResize(17, 107, 10, 20, 800, 600), {
+    ok: true, id: 17, x: 10, y: 20, w: 800, h: 600,
+  });
+  assert.deepEqual(pinned.state.calls, [['move_resize_frame', true, 10, 20, 800, 600]]);
+  assert.equal(moveResize(17, 107, 0, 0, 800, 600).error, 'not_movable');
+
+  // Fullscreen and minimized windows refuse without mutating.
+  assert.equal(moveResize(16, 106, 0, 0, 800, 600).error, 'fullscreen');
+  assert.deepEqual(full.state.calls, []);
+  const minReply = moveResize(18, 108, 0, 0, 800, 600);
+  assert.equal(minReply.ok, false);
+  assert.equal(minReply.error, 'minimized');
+  assert.deepEqual(minimized.state.calls, []);
+
+  // Missing window and non-integer / non-positive geometry arguments refuse cleanly.
+  assert.equal(moveResize(999, 101, 0, 0, 800, 600).error, 'window_not_found');
+  for (const args of [
+    [11, 101, 0, 0, 0, 600],
+    [11, 101, 0, 0, 800, -5],
+    [11, 101, 1.5, 0, 800, 600],
+    [11, 101, 0, 2.5, 800, 600],
+    [11, 101, 0, 0, 800.5, 600],
+    [11, 101, Number.NaN, 0, 800, 600],
+    [11, 101, 0, 0, Number.POSITIVE_INFINITY, 600],
+  ]) {
+    const reply = moveResize(...args);
+    assert.equal(reply.ok, false, JSON.stringify(args));
+    assert.equal(reply.error, 'invalid_size', JSON.stringify(args));
+  }
+
+  globalThis.global = nodeGlobal;
 }

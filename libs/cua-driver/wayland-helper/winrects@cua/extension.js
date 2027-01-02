@@ -23,6 +23,7 @@ const IFACE = `<node><interface name="org.cua.WinRects">
 <method name="CaptureWindowPreview"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="u" direction="in" name="max_dimension"/><arg type="s" direction="out" name="png_base64"/><arg type="u" direction="out" name="width"/><arg type="u" direction="out" name="height"/></method>
 <method name="Activate"><arg type="u" direction="in" name="id"/><arg type="b" direction="out" name="activated"/></method>
 <method name="Move"><arg type="u" direction="in" name="id"/><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/><arg type="b" direction="out" name="moved"/></method>
+<method name="MoveResize"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/><arg type="i" direction="in" name="width"/><arg type="i" direction="in" name="height"/><arg type="s" direction="out" name="json"/></method>
 <method name="MoveCursor"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
 <method name="ClickPulse"><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/></method>
 <method name="SetCursorColor"><arg type="s" direction="in" name="fill_color"/></method>
@@ -843,7 +844,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   GetVersion() {
-    return 14;
+    return 15;
   }
   GetRects() {
     const actors = global.get_window_actors();
@@ -1052,6 +1053,60 @@ export default class WinRectsExtension extends Extension {
     if (!window || !this._prepareForGeometry(window)) return false;
     window.move_frame(true, x, y);
     return true;
+  }
+  MoveResize(id, pid, x, y, width, height) {
+    const reply = payload => JSON.stringify(payload);
+    const replyFrame = frame => reply({
+      ok: true, id, x: frame.x, y: frame.y, w: frame.width, h: frame.height,
+    });
+    const refuse = (error, message) => reply({ ok: false, error, message });
+    if (
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      return refuse('invalid_size',
+        'Window coordinates must be integers and width and height must be positive integers');
+    }
+    const window = this._windowForId(id);
+    if (!window) return refuse('window_not_found', `Window ${id} is not mapped`);
+    if (pid > 0) {
+      const actualPid = window.get_pid();
+      if (actualPid !== pid) {
+        return reply({
+          ok: false,
+          error: 'owner_mismatch',
+          actual_pid: actualPid,
+          message: `Window ${id} belongs to pid ${actualPid}, not pid ${pid}`,
+        });
+      }
+    }
+    if (window.is_fullscreen())
+      return refuse('fullscreen', 'Fullscreen window cannot be moved or resized');
+    if (window.minimized)
+      return refuse('minimized', 'Minimized window cannot be moved or resized');
+    const before = window.get_frame_rect();
+    const sameSize = width === before.width && height === before.height;
+    const sameFrame = x === before.x && y === before.y && sameSize;
+    if (sameFrame) return replyFrame(before);
+    const maximized =
+      typeof window.is_maximized === 'function'
+        ? Boolean(window.is_maximized())
+        : Boolean(window.get_maximized?.());
+    if (maximized)
+      return refuse('maximized', 'Maximized window cannot be moved or resized; restore it first');
+    const wantsResize = !sameSize;
+    const wantsMove = x !== before.x || y !== before.y;
+    if (wantsResize && typeof window.allows_resize === 'function' && !window.allows_resize())
+      return refuse('not_resizable', 'Window does not allow resizing');
+    if (wantsMove && typeof window.allows_move === 'function' && !window.allows_move())
+      return refuse('not_movable', 'Window does not allow moving');
+    if (wantsResize) window.move_resize_frame(true, x, y, width, height);
+    else if (wantsMove) window.move_frame(true, x, y);
+    return replyFrame(window.get_frame_rect());
   }
   MoveCursor(x, y) {
     if (!this._cursor) return;

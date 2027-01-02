@@ -26,25 +26,31 @@ pub struct FrameReadback {
     pub after: Option<Rect>,
     /// How far apart two readings of the same rectangle may lie.
     pub tolerance: f64,
-    /// Writes the OS turned down.
+    /// Errors the window system reported during the write.
     pub errors: Vec<String>,
 }
 
 impl FrameReadback {
-    fn effect(&self) -> ActionEffect {
-        let same = |a: Rect, b: Rect| {
-            a.iter()
-                .zip(b)
+    fn after_matches(&self, frame: Rect) -> bool {
+        self.after.is_some_and(|after| {
+            after
+                .into_iter()
+                .zip(frame)
                 .all(|(a, b)| (a - b).abs() <= self.tolerance)
-        };
-        match self.after {
-            Some(after) if same(after, self.requested) => ActionEffect::Confirmed,
-            // A readback that shows no change is stronger evidence of a no-op
-            // than of an unknown outcome.
-            Some(after) if self.before.is_some_and(|before| same(before, after)) => {
-                ActionEffect::SuspectedNoop
-            }
-            _ => ActionEffect::Unverifiable,
+        })
+    }
+
+    fn matches_requested(&self) -> bool {
+        self.after_matches(self.requested)
+    }
+
+    fn effect(&self) -> ActionEffect {
+        if self.errors.is_empty() && self.matches_requested() {
+            ActionEffect::Confirmed
+        } else if self.before.is_some_and(|before| self.after_matches(before)) {
+            ActionEffect::SuspectedNoop
+        } else {
+            ActionEffect::Unverifiable
         }
     }
 
@@ -60,8 +66,13 @@ impl FrameReadback {
         if self.after.is_some() {
             let detail = if effect == ActionEffect::Confirmed {
                 "the window system reports the requested frame"
-            } else {
+            } else if self.errors.is_empty() {
                 "the window system reports another frame"
+            } else if self.matches_requested() {
+                "the window system reported a frame write error, though readback matches the \
+                 requested frame"
+            } else {
+                "the window system reported a frame write error"
             };
             record = record.evidence(ActionEvidence {
                 kind: EvidenceKind::ValueReadback,
@@ -105,6 +116,7 @@ pub(crate) async fn set_frame<B: Os>(
         pid: Pid(input.pid),
         window: WindowId(input.window_id),
     };
+    let route = os.frame_route();
     let os = os.clone();
     let write = move || {
         let window = os.verify_window(target)?;
@@ -114,15 +126,22 @@ pub(crate) async fn set_frame<B: Os>(
         .await
         .map_err(Refusal::task)?
         .map_err(|refusal| refusal.target(input.pid, input.window_id))?;
-    let text = match (readback.effect(), readback.after) {
+    Ok((frame_summary(&readback), readback.record(route)))
+}
+
+fn frame_summary(readback: &FrameReadback) -> &'static str {
+    match (readback.effect(), readback.after) {
         (ActionEffect::Confirmed, _) => "Set and verified the requested window frame.",
         (_, None) => {
             "The native window mutation was attempted, but its resulting frame could not be read \
              back."
         }
+        _ if !readback.errors.is_empty() && readback.matches_requested() => {
+            "The window system reported a frame write error, though the readback matches the \
+             requested geometry."
+        }
         _ => "The window frame did not settle at the requested geometry.",
-    };
-    Ok((text, readback.record(B::FRAME_ROUTE)))
+    }
 }
 
 #[cfg(test)]
@@ -152,8 +171,73 @@ mod tests {
             };
             let record = readback.record(ActionTransport::MacosAxWindowFrame);
             assert_eq!(record.effect, effect, "{before:?} {after:?}");
+            if effect == ActionEffect::Confirmed {
+                assert_eq!(
+                    frame_summary(&readback),
+                    "Set and verified the requested window frame."
+                );
+            }
             let shown = record.public_result().unwrap().evidence;
             assert_eq!(shown.is_some(), evidence, "{before:?} {after:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_readback_with_errors_never_claims_confirmed() {
+        use ActionEffect::{SuspectedNoop, Unverifiable};
+
+        let asked = [10.0, 20.0, 800.0, 600.0];
+        let near = [11.5, 20.0, 800.0, 601.0];
+        let old = [0.0, 0.0, 500.0, 400.0];
+        let other = [0.0, 0.0, 640.0, 480.0];
+        let matching = (
+            "The window system reported a frame write error, though the readback matches the \
+             requested geometry.",
+            Some(
+                "the window system reported a frame write error, though readback matches the \
+                 requested frame",
+            ),
+        );
+        let different = (
+            "The window frame did not settle at the requested geometry.",
+            Some("the window system reported a frame write error"),
+        );
+        let missing = (
+            "The native window mutation was attempted, but its resulting frame could not be read \
+             back.",
+            None,
+        );
+        for (before, after, tolerance, expected, (summary, detail)) in [
+            (Some(asked), Some(asked), 0.0, SuspectedNoop, matching),
+            (Some(old), Some(asked), 0.0, Unverifiable, matching),
+            (Some(old), Some(near), 2.0, Unverifiable, matching),
+            (Some(old), Some(near), 0.0, Unverifiable, different),
+            (None, Some(asked), 0.0, Unverifiable, matching),
+            (Some(old), Some(old), 0.0, SuspectedNoop, different),
+            (Some(old), Some(other), 0.0, Unverifiable, different),
+            (Some(old), None, 0.0, Unverifiable, missing),
+        ] {
+            let readback = FrameReadback {
+                requested: asked,
+                before,
+                after,
+                tolerance,
+                errors: vec!["write rejected".into()],
+            };
+            let record = readback.record(ActionTransport::LinuxWaylandShellHelper);
+            assert_eq!(record.effect, expected, "{before:?} {after:?}");
+            assert_eq!(record.transport, ActionTransport::LinuxWaylandShellHelper);
+            assert_eq!(frame_summary(&readback), summary, "{before:?} {after:?}");
+            let result = record.public_result().unwrap();
+            assert_eq!(result.route, cua_driver_contract::ActionRoute::SystemApi);
+            assert_eq!(
+                result.evidence,
+                detail.map(|text| vec![cua_driver_contract::ActionEvidence {
+                    kind: cua_driver_contract::ActionEvidenceKind::ValueReadback,
+                    detail: Some(text.into()),
+                }]),
+                "{before:?} {after:?}"
+            );
         }
     }
 

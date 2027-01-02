@@ -125,11 +125,14 @@ runs `.github/workflows/cd-cua-perception.yml`, which:
 2. verifies the reviewed OmniParser ONNX conversion against
    `scripts/artifacts.lock.json`;
 3. builds the worker on each target, assembles the bundle, and runs its health
-   check, self-test, and real parse;
+   check, self-test, and real parse. On macOS it first signs the worker and
+   ONNX Runtime with the Developer ID identity and the hardened runtime, and
+   afterwards has Apple notarize those exact files;
 4. re-verifies, packages, and signs each target in the reviewed candidate
    workflow, whose signing job runs in the `cua-perception-candidate-signing`
    environment;
-5. installs the published Cua Driver with its canonical installer on each
+5. requires every macOS binary in the packaged archive to be signed and
+   notarized, then installs the published Cua Driver with its canonical installer on each
    target, checks the archive against the signed catalog, and runs
    `perception install --local`, `status`, `parse`, and `remove`; and
 6. publishes the verified assets only when every job passed for the exact tag

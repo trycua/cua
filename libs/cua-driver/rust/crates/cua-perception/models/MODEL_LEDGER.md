@@ -90,6 +90,11 @@ extracts exactly one target member, and verifies its digest:
 - Windows x64 archive `6ebe99b5564bf4d029b6e93eac9ff423682b6212eade769e9ca3f685eaf500b4`; `onnxruntime.dll` `b2ba7ca16e0e4fe71ad5148744ab885a2f5809e52a0c3de4d9ba3853a03977f9`
 - Linux x64 archive `1254da24fb389cf39dc0ff3451ab48301740ffbfcbaf646849df92f80ee92c57`; `libonnxruntime.so` `5bd5bedf736fc501692435d0ec4f6e8b2bdf48cd30af8e6d00d61b3ddc9a7ab8`
 
+Release builds replace Microsoft's signature on the macOS library with Cua's,
+because a hardened worker loads only libraries signed by its own team. The
+shipped file therefore has another digest. The assembler checks the original
+first, and `unsigned_sha256` in the lock proves that only the signature changed.
+
 `scripts/artifacts.lock.json` is the machine-readable authority for URLs,
 archive members, sizes, target identities, and hashes. `SOURCE_OFFER.md` and
 `THIRD_PARTY_NOTICES.md` must accompany every assembled bundle.

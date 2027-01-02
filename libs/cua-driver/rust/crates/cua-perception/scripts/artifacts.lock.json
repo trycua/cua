@@ -14,6 +14,7 @@
         "filename": "libonnxruntime.dylib",
         "sha256": "cb0462c3fd35ad722e8772313030a33c182f3d4c6b33f4e5e1fcb2ce3199b86c",
         "size": 37310032,
+        "unsigned_sha256": "62e0a494f71bf406fef3606370c5ee2df6a16dd6d7241e134c19cc50b8782c91",
         "worker_filename": "cua-perception"
       },
       "x86_64-pc-windows-msvc": {

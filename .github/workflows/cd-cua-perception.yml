@@ -14,11 +14,14 @@ name: "CD: Cua Perception release"
 #   2. reviewed-model: fetch the reviewed OmniParser ONNX conversion and verify
 #      it against artifacts.lock.json.
 #   3. input: build the native worker and assemble, bind, and validate the
-#      release input on macOS arm64, Linux x64, and Windows x64.
+#      release input on macOS arm64, Linux x64, and Windows x64. On macOS, sign
+#      the worker and ONNX Runtime with the Developer ID identity before they
+#      are hashed and run, then notarize those exact files.
 #   4. candidate: the existing reviewed candidate workflow re-verifies the input
 #      at the exact tag, executes the worker release gates, packages, and signs
 #      each catalog in the cua-perception-candidate-signing environment.
 #   5. verify: on each target, check the signed catalog against the trust root,
+#      require every macOS binary in the archive to be signed and notarized,
 #      then install the published Cua Driver with its canonical installer and
 #      prove install, a real parse, and remove with the exact signed archive.
 #   6. release: publish the verified catalogs, archives, SBOMs, and provenance
@@ -36,6 +39,7 @@ on:
     paths:
       - ".github/workflows/cd-cua-perception.yml"
       - ".github/scripts/perception_release.py"
+      - ".github/scripts/verify_cua_perception_release_signatures.py"
       - ".github/scripts/perception_release_install_check.py"
       - ".github/releases/cua-perception/**"
       - "libs/cua-driver/rust/crates/cua-perception/scripts/**"
@@ -249,9 +253,50 @@ jobs:
           set -euo pipefail
           cargo build --manifest-path libs/cua-driver/rust/Cargo.toml \
             -p cua-perception --release --locked
+      - name: Verify the macOS signing team
+        if: needs.resolve.outputs.publish == 'true' && runner.os == 'macOS'
+        shell: bash
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          test "$TEAM_ID" = 'YCK386LBJ7' || {
+            echo "::error title=Release safety::Cua Perception releases must use the pinned YCK386LBJ7 signing team."
+            exit 1
+          }
+      - name: Import code-signing certificate
+        if: needs.resolve.outputs.publish == 'true' && runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLICATION_CERT_BASE64: ${{ secrets.APPLICATION_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: temporary-cd-keychain-pwd
+        run: |
+          set -euo pipefail
+          # The keychain is torn down with the runner when the job exits.
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -t 3600 -l build.keychain
+
+          CERTIFICATE="$RUNNER_TEMP/application.p12"
+          echo "$APPLICATION_CERT_BASE64" | base64 --decode > "$CERTIFICATE"
+          security import "$CERTIFICATE" -k build.keychain -P "$CERT_PASSWORD" \
+            -T /usr/bin/codesign > /dev/null 2>&1
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" build.keychain > /dev/null 2>&1
+          rm "$CERTIFICATE"
+
+          CERT_COUNT=$(security find-identity -v -p codesigning build.keychain | grep -c "Developer ID Application" || true)
+          if [ "$CERT_COUNT" -eq 0 ]; then
+            echo "::error title=Release safety::No Developer ID Application certificate was imported."
+            exit 1
+          fi
       - name: Assemble and execute native health, self-test, and real parse
         shell: bash
         env:
+          # Empty except for the macOS files of a release.
+          CODESIGN_IDENTITY: >-
+            ${{ needs.resolve.outputs.publish == 'true' && runner.os == 'macOS' && format('Developer ID Application: {0} ({1})', secrets.DEVELOPER_NAME, secrets.TEAM_ID) || '' }}
           SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -266,6 +311,7 @@ jobs:
             --real-parse-fixture libs/cua-driver/tests/fixtures/apps/cross-platform/tauri/src-tauri/icons/icon.png \
             --source-sha "$SOURCE_SHA" \
             --version "$VERSION" \
+            --codesign-identity "$CODESIGN_IDENTITY" \
             --output perception-input
       - name: Convert sealed assembler evidence to candidate input
         shell: bash
@@ -288,6 +334,53 @@ jobs:
             --manifest perception-input/release-input.json \
             --payload-root perception-input
           rm perception-input/artifact-manifest.json perception-input/SHA256SUMS
+      - name: Notarize the signed macOS files
+        if: needs.resolve.outputs.publish == 'true' && runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APP_SPECIFIC_PASSWORD: ${{ secrets.APP_SPECIFIC_PASSWORD }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # Submit the exact files that the candidate workflow packages. Their
+          # hashes are already in the release input, so nothing may re-sign or
+          # modify them from here on.
+          FILES=(cua-perception libonnxruntime.dylib)
+          mkdir notarize
+          for FILE in "${FILES[@]}"; do
+            cp "perception-input/$FILE" "notarize/$FILE"
+          done
+          /usr/bin/ditto -c -k --keepParent notarize notarize.zip
+
+          SUBMIT_FAILED=0
+          xcrun notarytool submit notarize.zip \
+            --apple-id "$APPLE_ID" \
+            --team-id "$TEAM_ID" \
+            --password "$APP_SPECIFIC_PASSWORD" \
+            --wait --timeout 20m > notary.log 2>&1 || SUBMIT_FAILED=1
+          cat notary.log
+          # notarytool can exit 0 for a submission that Apple rejected.
+          if [ "$SUBMIT_FAILED" -ne 0 ] ||
+            ! grep -Eq '^[[:space:]]*status: Accepted[[:space:]]*$' notary.log; then
+            echo "::error title=Release safety::Apple did not accept the notarization submission."
+            exit 1
+          fi
+
+          # Bare Mach-O files cannot be stapled: macOS looks their ticket up
+          # online. Wait for Apple to serve the new tickets, then fail.
+          for FILE in "${FILES[@]}"; do
+            for ATTEMPT in 1 2 3 4 5 6; do
+              if codesign -vvv -R="notarized" --check-notarization "perception-input/$FILE"; then
+                break
+              fi
+              if [ "$ATTEMPT" -eq 6 ]; then
+                echo "::error title=Release safety::$FILE is not notarized."
+                exit 1
+              fi
+              sleep 20
+            done
+          done
       - name: Preserve exact candidate packaging input
         if: needs.resolve.outputs.publish == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -465,6 +558,15 @@ jobs:
           }
           console.log(`verified ${payload.archive} for ${payload.target} (catalog ${payload.catalog_version})`);
           JS
+      - name: Verify that every packaged macOS binary is signed and notarized
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          python .github/scripts/verify_cua_perception_release_signatures.py \
+            "signed/cua-perception-$VERSION-$TARGET.tar.gz"
       - name: Install Cua Driver desktop libraries
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-install

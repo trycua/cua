@@ -288,7 +288,7 @@ def check_bare_notarized(path: Path, label: str, run: Runner, report: Report) ->
         report.ok(f"{label}: notarized")
 
 
-def _bare_macho_files(root: Path) -> set[str]:
+def bare_macho_files(root: Path) -> set[str]:
     """Relative paths of every Mach-O file under ``root`` outside CuaDriver.app."""
     found = set()
     for path in root.rglob("*"):
@@ -323,7 +323,7 @@ def _forget_extracted_apps(scratch: Path, run: Runner) -> None:
             return  # no lsregister here (not macOS); nothing was registered
 
 
-def _extract_tar(archive: Path, destination: Path, run: Runner) -> bool:
+def extract_tar(archive: Path, destination: Path, run: Runner) -> bool:
     # System tar matches what the installer runs and preserves bundle metadata.
     result = run(["tar", "-xzf", str(archive), "-C", str(destination)])
     return result.returncode == 0
@@ -410,7 +410,7 @@ def verify_macos(
                 continue
             destination = scratch / name.removesuffix(".tar.gz")
             destination.mkdir(parents=True)
-            if not _extract_tar(archive, destination, run):
+            if not extract_tar(archive, destination, run):
                 report.fail(f"{name}: could not be extracted")
                 continue
             if name.endswith("-binary.tar.gz"):
@@ -438,7 +438,7 @@ def verify_macos(
                     report,
                     legacy_bare_binaries=legacy_bare_binaries,
                 )
-            for file_name in sorted(_bare_macho_files(root) | set(required)):
+            for file_name in sorted(bare_macho_files(root) | set(required)):
                 if legacy_bare_binaries and file_name == NODE_RUNTIME:
                     continue
                 target = root / file_name

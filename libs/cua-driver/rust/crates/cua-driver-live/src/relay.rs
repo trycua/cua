@@ -136,8 +136,8 @@ fn local_refusal(req: &Request) -> Option<Response> {
 }
 
 /// Serve MCP stdio through the daemon on `path` until either side closes. The
-/// registry surface comes back after a daemon restart: `ensure_daemon` blocks
-/// until one listens again. A live session ends with its daemon.
+/// proxy comes back after a daemon restart: `ensure_daemon` blocks until one
+/// listens again, then the next request reconnects on the same stdio session.
 pub async fn proxy(
     path: &str,
     surface: Surface,
@@ -198,7 +198,6 @@ pub async fn proxy(
                         for (id, _) in pending.drain(..) {
                             error(Response::error(id, -32603, "Daemon disconnected. Earlier actions may have run. Do not replay."))?;
                         }
-                        if !tools { break; }
                     }
                 }
                 continue;
@@ -255,7 +254,7 @@ pub async fn proxy(
                     tokio::task::spawn_blocking(ensure_daemon.clone()).await??;
                     let mut client = connect(path, surface).await?;
                     if initialized {
-                        // Restore only a successful legacy negotiation. Never
+                        // Restore only a successful initialization. Never
                         // resend an action or a modern client's capabilities.
                         initialize(&mut client).await?;
                     }

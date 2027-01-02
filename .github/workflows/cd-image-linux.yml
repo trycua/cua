@@ -443,7 +443,7 @@ jobs:
         with:
           name: artifacts-linux-docker-amd64
           path: ${{ runner.temp }}/docker-tier
-      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up pasta (secure network)
         uses: ./.github/actions/setup-pasta
       - name: Host tools (QEMU, firmware, KVM)

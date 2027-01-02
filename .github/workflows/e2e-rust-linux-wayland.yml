@@ -140,7 +140,7 @@ jobs:
           sudo chmod a+rw /dev/dri/renderD* /dev/dri/card*
       - name: Install Nix for the nested compositor environments
         if: inputs.environment == 'cua-compositor' || inputs.environment == 'niri'
-        uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes

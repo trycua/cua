@@ -373,7 +373,7 @@ jobs:
       # answers then go through the web UI's webkit adapter.
       # pnpm from the Electron shell's packageManager (pnpm@11.20.0); the
       # root package.json pins pnpm 9 for the rest of the repo.
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: needs.ffi.result == 'success'
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
@@ -455,7 +455,7 @@ jobs:
         run: node libs/spaces-app-swift/scripts/generate-bindings.mjs --skip-build
       # pnpm from the Electron shell's packageManager (pnpm@11.20.0); the
       # root package.json pins pnpm 9 for the rest of the repo.
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

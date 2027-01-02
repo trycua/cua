@@ -234,14 +234,20 @@ fn standalone_browser_permission_prompt_html() -> String {
     standalone_fixture_html().replace(
         "</body>",
         r#"<fieldset style="position:fixed;left:16px;top:120px;z-index:10000;background:white">
-  <legend>browser-owned permission</legend>
+  <legend elementtiming="standalone-browser-permission">browser-owned permission</legend>
   <button id="standalone-browser-permission" data-cua-id="standalone-browser-permission"
           aria-label="Request browser permission">Request browser permission</button>
   <span id="standalone-browser-permission-state"
         data-cua-id="standalone-browser-permission-state"
         style="display:none">permission=idle</span>
+  <span data-cua-id="standalone-browser-permission-paint" style="display:none">paint=pending</span>
 </fieldset>
 <script>
+  // Chromium reports an element's first paint only after its frame is on screen.
+  new PerformanceObserver(() => {
+    document.querySelector('[data-cua-id="standalone-browser-permission-paint"]')
+      .textContent = 'paint=presented';
+  }).observe({ type: 'element', buffered: true });
   document.getElementById('standalone-browser-permission').addEventListener('click', () => {
     const state = document.getElementById('standalone-browser-permission-state');
     state.textContent = 'permission=requested';
@@ -4385,6 +4391,10 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         let after_window_session =
             format!("standalone-browser-permission-window-after-{}", fixture.pid);
         let browser_session = format!("standalone-browser-permission-page-{}", fixture.pid);
+        // The window title and the fixture journal can precede the page's first
+        // frame. A baseline taken then still shows about:blank, and the page's
+        // own paint counts as the permission surface in every later comparison.
+        wait_for_observed(&fixture.server, "paint=presented");
         let bounds = browser_window_bounds(&mut fixture.driver, fixture.pid, fixture.window_id);
         let before = fixture.driver.call(
             "get_window_state",
@@ -4707,6 +4717,9 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             "compared_pixels": compared_pixels,
             "pixel_channel_threshold": 32,
             "minimum_prompt_pixels": minimum_prompt_pixels,
+            // Near zero on macOS unless one of the two baselines is stale.
+            "baseline_window_to_desktop_changed_pixels":
+                changed_pixel_count(&window_before, &desktop_crop_before),
             "initial_desktop_changed_pixels": initial_desktop_changed_pixels,
             "desktop_changed_pixels": desktop_changed_pixels,
             "window_changed_pixels": window_changed_pixels,

@@ -217,8 +217,12 @@ pub fn send_virtual_pointer_hover(
     with_display(|display| {
         let probe = probe_after_sync(display)?;
         check_point(&probe, hover.target_window, hover.x, hover.y)?;
-        let ids =
-            ensure_hover_master_for_session(display, &mut pool, &key, crate::desktop::kde_x11())?;
+        let ids = ensure_hover_master_for_session(
+            display,
+            &mut pool,
+            &key,
+            crate::desktop::unsafe_mpx_hotplug_x11(),
+        )?;
         observe_hover(req, display, &probe, hover, Some(ids.pointer_id), |x, y| {
             warp_master_pointer(req, display, ids, x, y)
         })

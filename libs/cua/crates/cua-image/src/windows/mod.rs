@@ -40,6 +40,35 @@ pub fn installer_kind(host: cua_vmm::host::HostOs) -> InstallerKind {
     }
 }
 
+/// The Windows version a reference names (`ghcr.io/trycua/windows:11`,
+/// `ghcr.io/trycua/windows:2022`, with or without a digest), else `None`.
+fn windows_version_for(reference: &str) -> Option<&'static WindowsVersion> {
+    let r = reference.split('@').next().unwrap_or(reference);
+    let tag = r
+        .strip_prefix(crate::canonical::WINDOWS_REPO)?
+        .strip_prefix(':')?;
+    table::lookup(tag)
+}
+
+/// Errors when a Windows guest of `guest` architecture would only run under
+/// software emulation on `host`, unless `allowed` accepts that.
+fn refuse_windows_emulation(
+    guest: WindowsArch,
+    host: WindowsArch,
+    allowed: bool,
+) -> crate::error::Result<()> {
+    if guest == host || allowed {
+        return Ok(());
+    }
+    Err(crate::error::ImageError::Build {
+        step: "windows".into(),
+        detail: cua_vmm::qemu::windows_emulation_message(
+            native::vmm_arch(guest),
+            native::vmm_arch(host),
+        ),
+    })
+}
+
 /// The disk of a `windows:<version>` local build, building it first when it is
 /// not there (the first Space of that version). `None` when `reference` is
 /// not a Windows local build (a published image is pulled, not built).
@@ -47,9 +76,23 @@ pub async fn ensure_local_base(
     reference: &str,
     arch: WindowsArch,
 ) -> crate::error::Result<Option<std::path::PathBuf>> {
-    let Some(version) = build::local_build_target(reference) else {
+    let Some(version) = windows_version_for(reference) else {
         return Ok(None);
     };
+    if !version.builds_locally() {
+        // A pulled Windows image (`windows:2022`) can still be built for
+        // another architecture: refuse software emulation before the
+        // multi-gigabyte disk is downloaded, unless the person accepted it.
+        if !version.supports(arch) {
+            let guest = version
+                .iso_arch
+                .first()
+                .copied()
+                .unwrap_or(WindowsArch::Amd64);
+            refuse_windows_emulation(guest, arch, cua_vmm::qemu::software_emulation_allowed())?;
+        }
+        return Ok(None);
+    }
     let layout = build::Layout::default_root();
     let env = |k: &str| std::env::var(k).ok();
     let req = build::BuildRequest::from_env(version, arch, &layout, &env)?;
@@ -104,5 +147,20 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_published_x64_windows_image_is_refused_before_download_on_arm() {
+        if cua_vmm::qemu::software_emulation_allowed() {
+            return;
+        }
+        let e = ensure_local_base("ghcr.io/trycua/windows:2022", WindowsArch::Arm64)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("windows:11") && e.contains("CUA_ALLOW_SOFTWARE_EMULATION"),
+            "{e}"
+        );
     }
 }

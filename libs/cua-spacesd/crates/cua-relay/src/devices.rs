@@ -4124,7 +4124,7 @@ pub(crate) mod tests {
                 entry: &entry,
             })
             .unwrap();
-            assert!(line.len() as u64 + 1 <= AuditLog::size("a\"b", &entry));
+            assert!((line.len() as u64) < AuditLog::size("a\"b", &entry));
         }
     }
 

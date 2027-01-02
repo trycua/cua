@@ -60,7 +60,7 @@ fn file_len(path: &Path) -> io::Result<Option<u64>> {
     }
 }
 
-/// Tests: the order of the steps that must survive a power cut.
+// Tests: the order of the steps that must survive a power cut.
 #[cfg(test)]
 thread_local! {
     static STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };

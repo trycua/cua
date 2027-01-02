@@ -91,6 +91,14 @@ pub(crate) fn region_schema(description: &str) -> Value {
 /// every name in one retry instead of guessing one at a time.
 pub(crate) fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
     let schema = advertised_runtime_input_schema(&def.name, &def.input_schema);
+    unknown_argument_in_schema(def, &schema, args)
+}
+
+pub(crate) fn unknown_argument_in_schema(
+    def: &ToolDef,
+    schema: &Value,
+    args: &Value,
+) -> Option<String> {
     if schema["additionalProperties"] != false {
         return None;
     }

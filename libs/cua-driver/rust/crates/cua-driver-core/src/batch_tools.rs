@@ -11,6 +11,7 @@
 //! cannot reach any tool or argument that a single call could not. The batch
 //! itself is up-front validation, an ordered loop and one optional read.
 
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -283,9 +284,17 @@ impl Plan {
         let window = Window::named_by(args);
         let mut inherited = window;
         let mut steps = Vec::with_capacity(raw_steps.len());
+        let mut validators = BTreeMap::new();
         for (index, raw) in raw_steps.iter().enumerate() {
-            let step = parse_step(registry, raw, session, delivery, &mut inherited)
-                .map_err(|message| (Some(index), message))?;
+            let step = parse_step(
+                registry,
+                raw,
+                session,
+                delivery,
+                &mut inherited,
+                &mut validators,
+            )
+            .map_err(|message| (Some(index), message))?;
             steps.push(step);
         }
         let has_window = steps
@@ -644,6 +653,7 @@ fn parse_step(
     session: Option<&str>,
     delivery: &Value,
     inherited: &mut Option<Window>,
+    validators: &mut Validators,
 ) -> Result<Step, String> {
     let (name, mut args) = split_step(raw)?;
     let tool = BATCHABLE_TOOLS
@@ -669,7 +679,7 @@ fn parse_step(
     let window = bind_window(registry, &mut args, inherited);
     let explicit_window_id =
         own_explicit_window || window.is_some_and(|window| window.explicit_window_id);
-    validate(registry, tool, &args).map_err(|e| format!("{tool}: {e}"))?;
+    validate(registry, tool, &args, validators).map_err(|e| format!("{tool}: {e}"))?;
     Ok(Step {
         tool,
         args,
@@ -755,7 +765,12 @@ fn parse_observe(
     probe.entry("pid").or_insert(json!(1));
     probe.entry("window_id").or_insert(json!(1));
     let fields = std::mem::take(fields);
-    validate(registry, OBSERVE_TOOL, &Value::Object(probe))?;
+    validate(
+        registry,
+        OBSERVE_TOOL,
+        &Value::Object(probe),
+        &mut Validators::new(),
+    )?;
     Ok(fields)
 }
 
@@ -795,17 +810,35 @@ fn accepts(registry: &Session<impl Os>, tool: &str, field: &str) -> bool {
         .is_some_and(|def| def.input_schema["properties"].get(field).is_some())
 }
 
-fn validate(registry: &Session<impl Os>, tool: &str, args: &Value) -> Result<(), String> {
+struct Inputs {
+    schema: Value,
+    validator: jsonschema::Validator,
+}
+
+type Validators = BTreeMap<&'static str, Inputs>;
+
+fn validate(
+    registry: &Session<impl Os>,
+    tool: &'static str,
+    args: &Value,
+    validators: &mut Validators,
+) -> Result<(), String> {
     let def = registry
         .get_def(tool)
         .ok_or_else(|| format!("tool `{tool}` is not available on this platform"))?;
-    if let Some(detail) = crate::wire::unknown_argument(def, args) {
+    let inputs = match validators.entry(tool) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let schema = crate::wire::advertised_runtime_input_schema(&def.name, &def.input_schema);
+            let validator = jsonschema::validator_for(&schema)
+                .map_err(|error| format!("input schema is unusable: {error}"))?;
+            entry.insert(Inputs { schema, validator })
+        }
+    };
+    if let Some(detail) = crate::wire::unknown_argument_in_schema(def, &inputs.schema, args) {
         return Err(format!("unknown {detail}"));
     }
-    let schema = crate::wire::advertised_runtime_input_schema(&def.name, &def.input_schema);
-    let validator = jsonschema::validator_for(&schema)
-        .map_err(|error| format!("input schema is unusable: {error}"))?;
-    validator.validate(args).map_err(|error| {
+    inputs.validator.validate(args).map_err(|error| {
         let path = error.instance_path().to_string();
         if path.is_empty() {
             format!("invalid arguments: {error}")

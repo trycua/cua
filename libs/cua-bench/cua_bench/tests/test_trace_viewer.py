@@ -409,6 +409,32 @@ const press = (key) =>
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_full_screen_progress_width_tracks_single_event_trajectory():
+    rows = json.dumps(
+        [
+            {"meta": {"trajectory_id": tid, "timestamp": t}, "data": {}, "images": [str(t)]}
+            for tid, t in [("a", 0), ("a", 1000), ("b", 2000)]
+        ]
+    )
+    steps = """
+    image.clientWidth = 560;
+    listeners.click.forEach((call) => call({ target: images()[1] }));
+    const progress = byId('progressWrap');
+    const widths = [progress.style.width];
+    image.complete = false;
+    press('ArrowDown');
+    image.clientWidth = 360;
+    image.complete = true;
+    image.onload();
+    console.log(JSON.stringify([...widths, progress.style.width]));
+    """
+    source = f"const ROWS = {rows};\n{PAGE}\n{(WWW / 'trace_viewer.js').read_text()}\n{steps}"
+    done = subprocess.run(["node", "-"], input=source, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == ["560px", "360px"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
 def test_full_screen_boxes_belong_to_the_image_shown():
     def row(html=None):
         data = {"snapshot": {"windows": [{"html": html}]}} if html else {}

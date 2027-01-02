@@ -448,10 +448,6 @@
     curEl.textContent = fmtMMSS(elapsed);
     idEl.textContent = 'traj ' + tid;
     totalEl.textContent = fmtMMSS(total);
-    const w = overlayImg.clientWidth;
-    if (w && w > 0) {
-      progressWrap.style.width = w + 'px';
-    }
     const ticksEl2 = document.getElementById('progressTicks');
     if (ticksEl2) {
       const frag = document.createDocumentFragment();
@@ -491,6 +487,10 @@
       window.scrollTo(0, Math.max(0, top));
     }
   }
+  function syncProgressWidth() {
+    const width = overlayImg.clientWidth;
+    if (width > 0) progressWrap.style.width = width + 'px';
+  }
   function showOverlay(row, img) {
     const sel = 'img.trace-img[data-row="' + row + '"][data-img="' + img + '"]';
     const el = document.querySelector(sel);
@@ -506,8 +506,12 @@
 
     // Create overlays for full-screen preview, replacing those of the row shown before
     const allBboxData = rowBboxes(row);
-    overlayImg.onload = () => createFullScreenOverlays(overlayImg, allBboxData);
-    createFullScreenOverlays(overlayImg, overlayImg.complete ? allBboxData : []);
+    overlayImg.onload = () => {
+      syncProgressWidth();
+      createFullScreenOverlays(overlayImg, allBboxData);
+    };
+    if (overlayImg.complete) overlayImg.onload();
+    else createFullScreenOverlays(overlayImg, []);
   }
   function hideOverlay() {
     overlay.style.display = 'none';
@@ -521,8 +525,7 @@
   }
   window.addEventListener('resize', () => {
     if (overlay.style.display === 'flex' && progressWrap.style.display === 'block') {
-      const w = overlayImg.clientWidth;
-      if (w && w > 0) progressWrap.style.width = w + 'px';
+      syncProgressWidth();
 
       // Update full-screen overlays on resize
       if (current.row >= 0) {

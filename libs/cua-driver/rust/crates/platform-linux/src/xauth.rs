@@ -55,7 +55,7 @@ fn display_number(display: &OsStr) -> Option<u16> {
     let (host, local) = rest.rsplit_once(':')?;
     let is_local = matches!(
         (protocol, host),
-        (None, "" | "unix") | (Some("unix" | "local"), "")
+        (None, "" | "unix") | (Some("unix" | "local"), _)
     );
     is_local.then_some(())?;
     let (number, screen) = local.split_once('.').unwrap_or((local, "0"));
@@ -249,6 +249,10 @@ mod tests {
         );
         assert_eq!(
             f.discover(&[("DISPLAY", "unix/:173.0")]),
+            Some(auth173.clone())
+        );
+        assert_eq!(
+            f.discover(&[("DISPLAY", "unix/localhost:173.0")]),
             Some(auth173.clone())
         );
         assert_eq!(f.discover(&[("DISPLAY", "local/:173.0")]), Some(auth173));

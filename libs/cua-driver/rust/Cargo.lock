@@ -745,7 +745,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-ui-kit",
  "windows 0.59.0",
- "wl-clipboard-rs",
  "x11rb",
 ]
 
@@ -2941,6 +2940,7 @@ dependencies = [
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "wayland-scanner",
+ "wl-clipboard-rs",
  "x11",
  "x11rb",
  "xkeysym",

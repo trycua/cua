@@ -48,21 +48,56 @@ fn is_valid_xauthority_file(path: &Path, uid: u32) -> bool {
 }
 
 fn display_number(display: &OsStr) -> Option<u16> {
-    let (host, local) = display.to_str()?.split_once(':')?;
-    matches!(host, "" | "unix").then_some(())?;
+    let text = display.to_str()?;
+    let (protocol, rest) = text
+        .rsplit_once('/')
+        .map_or((None, text), |(p, r)| (Some(p), r));
+    let (host, local) = rest.rsplit_once(':')?;
+    let is_local = matches!(
+        (protocol, host),
+        (None, "" | "unix") | (Some("unix" | "local"), "")
+    );
+    is_local.then_some(())?;
     let (number, screen) = local.split_once('.').unwrap_or((local, "0"));
     screen.parse::<u16>().ok()?;
     number.parse().ok()
 }
 
-fn parse_xserver_cmdline(cmdline: &[u8]) -> (Option<&OsStr>, Option<&OsStr>) {
-    let args = cmdline.split(|&b| b == 0).skip(1).map(OsStr::from_bytes);
-    let display = args.clone().find(|arg| display_number(arg).is_some());
-    let auth = args
-        .skip_while(|arg| *arg != "-auth")
-        .nth(1)
-        .filter(|arg| !arg.is_empty());
-    (display, auth)
+struct ParsedServer<'a> {
+    display: Option<u16>,
+    raw_display: Option<&'a OsStr>,
+    has_displayfd: bool,
+    auth: Option<&'a OsStr>,
+}
+
+fn parse_xserver_cmdline(cmdline: &[u8]) -> ParsedServer<'_> {
+    let mut args = cmdline.split(|&b| b == 0).skip(1).map(OsStr::from_bytes);
+    let mut raw_display = None;
+    let mut display = None;
+    let mut has_displayfd = false;
+    let mut auth = None;
+    while let Some(arg) = args.next() {
+        if arg == "-auth" {
+            auth = args.next().filter(|v| !v.is_empty());
+        } else if arg == "-displayfd" {
+            has_displayfd = true;
+            let _ = args.next();
+        } else if display.is_none() {
+            if let Some(n) = display_number(arg) {
+                raw_display = Some(arg);
+                display = Some(n);
+            }
+        }
+    }
+    if display.is_none() && !has_displayfd {
+        display = Some(0);
+    }
+    ParsedServer {
+        display,
+        raw_display,
+        has_displayfd,
+        auth,
+    }
 }
 
 fn discover_xauthority_in(
@@ -80,7 +115,10 @@ fn discover_xauthority_in(
     let target = display_number(&display);
     let self_pid = std::process::id();
 
-    let mut servers = Vec::new();
+    let mut saw_target_server = false;
+    let mut dynamic_candidates = Vec::new();
+    let mut excluded = BTreeSet::new();
+
     for entry in fs::read_dir(proc_root).ok()?.flatten() {
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
@@ -96,45 +134,42 @@ fn discover_xauthority_in(
         if !matches!(comm.trim(), "Xwayland" | "Xorg" | "X") {
             continue;
         }
-        if dir.metadata().is_ok_and(|m| m.is_dir() && m.uid() == uid) {
-            servers.push((pid, dir));
+        if !dir.metadata().is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+            continue;
         }
-    }
-    servers.sort_unstable_by_key(|(pid, _)| *pid);
-
-    let mut matched = Vec::new();
-    let mut unknown_display = Vec::new();
-    let mut excluded = BTreeSet::new();
-    for (_, dir) in servers {
         let Ok(cmdline) = read_proc_bytes_capped(dir.join("cmdline")) else {
             continue;
         };
-        let (server_display, auth) = parse_xserver_cmdline(&cmdline);
-        let Some(auth_path) = auth.map(PathBuf::from) else {
-            continue;
-        };
-        match server_display {
-            Some(name) => {
-                let number = display_number(name);
-                if name == display.as_os_str() || (number.is_some() && number == target) {
-                    matched.push(auth_path);
-                } else if let Ok(canonical) = auth_path.canonicalize() {
-                    excluded.insert(canonical);
+        let parsed = parse_xserver_cmdline(&cmdline);
+        let is_target = parsed.raw_display == Some(display.as_os_str())
+            || (parsed.display.is_some() && parsed.display == target);
+        if is_target {
+            saw_target_server = true;
+            if let Some(auth_path) = parsed.auth.map(PathBuf::from) {
+                if is_valid_xauthority_file(&auth_path, uid) {
+                    return Some(auth_path);
                 }
             }
-            None => unknown_display.push(auth_path),
+            continue;
+        }
+        let Some(auth_path) = parsed.auth.map(PathBuf::from) else {
+            continue;
+        };
+        if parsed.has_displayfd && parsed.display.is_none() {
+            dynamic_candidates.push((pid, auth_path));
+        } else if is_valid_xauthority_file(&auth_path, uid) {
+            if let Ok(canonical) = auth_path.canonicalize() {
+                excluded.insert(canonical);
+            }
         }
     }
 
-    if let Some(path) = matched
-        .into_iter()
-        .find(|path| is_valid_xauthority_file(path, uid))
-    {
-        return Some(path);
+    if saw_target_server {
+        return None;
     }
-
+    dynamic_candidates.sort_unstable_by_key(|(pid, _)| *pid);
     let mut candidates = BTreeMap::new();
-    for path in unknown_display {
+    for (_, path) in dynamic_candidates {
         if !is_valid_xauthority_file(&path, uid) {
             continue;
         }
@@ -192,10 +227,10 @@ mod tests {
     }
 
     #[test]
-    fn pairs_matching_xserver_and_ignores_other_displays() {
+    fn pairs_matching_xserver_including_unix_transport_and_ignores_other_displays() {
         let f = FakeProc::new();
         let auth0 = f.auth("auth0");
-        let auth1 = f.auth("auth1");
+        let auth173 = f.auth("auth173");
         f.server(
             10,
             "Xwayland",
@@ -204,26 +239,32 @@ mod tests {
         f.server(
             20,
             "Xorg",
-            &["Xorg", ":1.0", "-auth", auth1.to_str().unwrap()],
+            &["Xorg", ":173", "-auth", auth173.to_str().unwrap()],
         );
 
-        assert_eq!(f.discover(&[("DISPLAY", ":1")]), Some(auth1.clone()));
-        assert_eq!(f.discover(&[("DISPLAY", "unix:1.0")]), Some(auth1));
+        assert_eq!(f.discover(&[("DISPLAY", ":173")]), Some(auth173.clone()));
+        assert_eq!(
+            f.discover(&[("DISPLAY", "unix:173.0")]),
+            Some(auth173.clone())
+        );
+        assert_eq!(
+            f.discover(&[("DISPLAY", "unix/:173.0")]),
+            Some(auth173.clone())
+        );
+        assert_eq!(f.discover(&[("DISPLAY", "local/:173.0")]), Some(auth173));
         assert_eq!(f.discover(&[("DISPLAY", ":0.0")]), Some(auth0));
         assert_eq!(f.discover(&[("DISPLAY", ":2")]), None);
+        assert_eq!(f.discover(&[("DISPLAY", "remote.host:173")]), None);
     }
 
     #[test]
-    fn supports_unambiguous_displayfd_and_rejects_ambiguous_or_excluded() {
+    fn requires_displayfd_for_dynamic_fallback_and_suppresses_when_target_identified() {
         let f = FakeProc::new();
         let auth0 = f.auth("auth0");
         let auth_fd1 = f.auth("auth_fd1");
         let auth_fd2 = f.auth("auth_fd2");
-        f.server(
-            10,
-            "Xwayland",
-            &["Xwayland", ":0", "-auth", auth0.to_str().unwrap()],
-        );
+        // Implicit :0 server (no positional display and no -displayfd) is treated as :0, not dynamic.
+        f.server(10, "Xorg", &["Xorg", "-auth", auth0.to_str().unwrap()]);
         f.server(
             20,
             "Xorg",
@@ -235,7 +276,14 @@ mod tests {
                 auth_fd1.to_str().unwrap(),
             ],
         );
+        assert_eq!(f.discover(&[("DISPLAY", ":0")]), Some(auth0));
         assert_eq!(f.discover(&[("DISPLAY", ":1")]), Some(auth_fd1.clone()));
+
+        // Identified target server with rejected symlink auth suppresses unrelated -displayfd fallback.
+        let link = f.root.path().join("bad_link");
+        symlink(&auth_fd1, &link).unwrap();
+        f.server(25, "Xorg", &["Xorg", ":2", "-auth", link.to_str().unwrap()]);
+        assert_eq!(f.discover(&[("DISPLAY", ":2")]), None);
 
         // Competing -displayfd server with a different auth file is ambiguous -> None.
         f.server(
@@ -290,7 +338,7 @@ mod tests {
         );
         assert_eq!(
             f.discover(&[("DISPLAY", ":2"), ("CUA_INJECT_SOCKET", "")]),
-            Some(real.clone())
+            Some(real)
         );
         assert_eq!(
             f.discover(&[("DISPLAY", ":2"), ("XAUTHORITY", "/already/set")]),

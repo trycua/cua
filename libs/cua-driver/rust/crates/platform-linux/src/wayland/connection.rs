@@ -9,6 +9,7 @@ use super::logical_layout::{track_outputs, Outputs};
 use super::primary_seat;
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::WlCallback;
@@ -310,6 +311,78 @@ impl std::fmt::Display for RoundTripTimedOut {
 }
 
 impl std::error::Error for RoundTripTimedOut {}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DataControlSupport {
+    Supported,
+    Unavailable,
+    Stalled(String),
+}
+
+#[derive(Default)]
+struct DataControlState {
+    ext_or_wlr_v2: bool,
+    wlr_v1: bool,
+    has_seat_v2: bool,
+}
+
+client_state!(DataControlState);
+
+impl Globals for DataControlState {
+    fn global(&mut self, global: Global<'_, Self>) {
+        match global.interface {
+            "ext_data_control_manager_v1" => self.ext_or_wlr_v2 = true,
+            "zwlr_data_control_manager_v1" if global.version >= 2 => self.ext_or_wlr_v2 = true,
+            "zwlr_data_control_manager_v1" => self.wlr_v1 = true,
+            "wl_seat" if global.version >= 2 => self.has_seat_v2 = true,
+            _ => {}
+        }
+    }
+}
+
+/// Probe data-control support within `timeout` using one bounded round trip.
+pub(crate) fn probe_data_control(socket: &Path, timeout: Duration) -> DataControlSupport {
+    use libc::{
+        EACCES, ECONNREFUSED, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, ENOTSOCK, EPROTOTYPE,
+    };
+    use std::io::ErrorKind::*;
+    use DataControlSupport::{Stalled, Supported, Unavailable};
+    let deadline = Instant::now() + timeout;
+    let stream = match super::compositor_peer::connect_unix(socket, timeout) {
+        Ok(stream) => stream,
+        Err(e) => {
+            return match (e.kind(), e.raw_os_error()) {
+                (
+                    NotFound | ConnectionRefused | PermissionDenied | InvalidInput | NotADirectory,
+                    _,
+                )
+                | (
+                    _,
+                    Some(
+                        ENOENT | ECONNREFUSED | EACCES | ENOTDIR | EISDIR | ENOTSOCK | ENAMETOOLONG
+                        | ELOOP | EPROTOTYPE,
+                    ),
+                ) => Unavailable,
+                _ => Stalled(format!("Wayland clipboard probe could not connect: {e}")),
+            };
+        }
+    };
+    let Ok(conn) = Connection::from_socket(stream) else {
+        return Unavailable;
+    };
+    match Client::open(conn, DataControlState::default(), Some(deadline)) {
+        Ok(client)
+            if (client.state.ext_or_wlr_v2 && client.state.has_seat_v2) || client.state.wlr_v1 =>
+        {
+            Supported
+        }
+        Ok(_) => Unavailable,
+        Err(e) if e.is::<RoundTripTimedOut>() => {
+            Stalled("Wayland clipboard initialization timed out".into())
+        }
+        Err(_) => Unavailable,
+    }
+}
 
 /// Set when the `wl_display.sync` it was sent with is answered.
 #[derive(Clone, Default)]

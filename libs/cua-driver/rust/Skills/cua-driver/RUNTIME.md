@@ -29,6 +29,8 @@ A session remembers the selected app, the latest view and an isolated browser. I
 | `--session mail`, or `CUA_DRIVER_SESSION=mail` | The session with that name, from any terminal |
 | An MCP connection | One session of its own, until it disconnects |
 
+On Windows, a command without a console of its own can't tell which terminal it belongs to. It then asks for `--session`.
+
 Two commands that run at the same time in one session would take each other's view. Give each task its own name.
 
 `cua-driver session` lists sessions, `session start NAME` opens one, and `session stop [NAME]` ends one and closes the isolated browser it started. A session also ends after 30 idle minutes. A later command with the same name then starts fresh, so select the app again.

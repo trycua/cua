@@ -225,7 +225,9 @@ Clicks, text and keys reach a covered window without raising it. These cases beh
 - **Hover.** Most Mac apps show hover-only controls and tooltips only for the real pointer. Look for the same command in a menu or the control's help text. With the user's agreement, use `--foreground`.
 - **Drag.** Works in the background for sliders, canvases and most lists. Look at the result. Some apps read the real pointer and refuse; they need `--foreground`.
 - **Games and 3D views** such as Blender and Unity ignore background input. They need `--foreground`.
+- **Parts of a window that another process draws**, such as System Settings panes and system panels, don't get background clicks at a point, and the click is refused. Use the control's row, or `--foreground` with the user's agreement.
 - **Minimized windows** can't take keys reliably. Use a control's row instead.
+- **A foreground click** is refused if the window can't come to the front, or if another window stays over the point. Nothing was pressed.
 - **Another Space.** A window on another Space can't be captured. `apps` says so.
 
 If the reply says the user is busy, wait a few seconds and repeat. Nothing was sent.

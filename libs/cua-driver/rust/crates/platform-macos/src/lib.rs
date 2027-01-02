@@ -48,7 +48,6 @@ pub mod focus;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
 #[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
 mod health_report;
 #[cfg(target_os = "macos")]
 pub mod hid_activity;

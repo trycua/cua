@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 
 import { parseBlocks, parseInline } from "./markdown";
 
+const para = (text: string) => ({ type: "paragraph", text });
+
 describe("parseBlocks", () => {
   it("reads the blocks agents write", () => {
     const blocks = parseBlocks(
@@ -13,8 +15,8 @@ describe("parseBlocks", () => {
     expect(blocks).toEqual([
       { type: "heading", level: 2, text: "Plan" },
       { type: "paragraph", text: "First a paragraph\nthat wraps." },
-      { type: "list", ordered: true, start: 1, items: ["one", "two"] },
-      { type: "list", ordered: false, start: 1, items: ["a", "b"] },
+      { type: "list", ordered: true, start: 1, items: [[para("one")], [para("two")]] },
+      { type: "list", ordered: false, start: 1, items: [[para("a")], [para("b")]] },
       { type: "quote", text: "quoted" },
       { type: "code", lang: "ts", code: "const a = 1;", open: false },
       { type: "rule" },
@@ -31,6 +33,77 @@ describe("parseBlocks", () => {
 
   it("ends a paragraph where a list starts", () => {
     expect(parseBlocks("Two things:\n- a\n- b").map((b) => b.block.type)).toEqual(["paragraph", "list"]);
+  });
+});
+
+describe("blocks inside a list item", () => {
+  const blocks = (text: string) => parseBlocks(text).map((b) => b.block);
+  const code = (text: string, lang = "bash", open = false) => ({ type: "code", lang, code: text, open });
+  const list = (ordered: boolean, ...items: unknown[][]) => ({ type: "list", ordered, start: 1, items });
+
+  it("keeps the lines of a command block under a step, and the steps in one list", () => {
+    const want = [list(true, [para("Install:"), code("cd app\n\nif true; then\n  pnpm i\nfi")], [para("Start it.")])];
+    const step = (pad: string, gap: string) =>
+      `1. Install:\n${gap}${pad}\`\`\`bash\n${pad}cd app\n\n${pad}if true; then\n${pad}  pnpm i\n${pad}fi\n${pad}\`\`\`\n${gap}2. Start it.`;
+    expect(blocks(step("   ", ""))).toEqual(want);
+    expect(blocks(step("   ", "\n"))).toEqual(want);
+  });
+
+  it("reads a block indented by 2 under a number, and one still streaming", () => {
+    expect(blocks("1. Run:\n  ```bash\n  ls\n  ```")).toEqual([list(true, [para("Run:"), code("ls")])]);
+    expect(blocks("- Run:\n  ```bash\n  l")).toEqual([list(false, [para("Run:"), code("l", "bash", true)])]);
+  });
+
+  it.each([
+    ["1. Run:", "  "],
+    ["1. Run:", "    "],
+    ["- Run:", "    "],
+  ])("keeps only the code's own indentation under %j indented by %j", (first, pad) => {
+    const source = ["```make", "all:", "\techo hi", "  x", "```"].map((l) => pad + l).join("\n");
+    expect(blocks(`${first}\n${source}`)).toEqual([list(first !== "- Run:", [para("Run:"), code("all:\n\techo hi\n  x", "make")])]);
+  });
+
+  it.each(["  ", "    ", "\t"])("nests a list indented by %j", (pad) => {
+    expect(blocks(`- a\n${pad}- b\n${pad}- c\n- d`)).toEqual([list(false, [para("a"), list(false, [para("b")], [para("c")])], [para("d")])]);
+  });
+
+  it("keeps wrapped words in their item and ends the list at words that are not indented", () => {
+    expect(blocks("1. one\n   wraps\n\n\n2. two\n\nAfter.")).toEqual([list(true, [para("one\nwraps")], [para("two")]), para("After.")]);
+  });
+
+  it.each([
+    ["  - a\n  wrapped\n  - b", false],
+    ["  1. a\n  wrapped\n  2. b", true],
+    ["   - a\n  wrapped\n   - b", false],
+    ["1. a\n  wrapped\n  2. b", true],
+  ])("keeps the items of an indented list side by side around wrapped words: %j", (text, ordered) => {
+    expect(blocks(text)).toEqual([list(ordered, [para("a\nwrapped")], [para("b")])]);
+  });
+
+  it.each(["  ", "    "])("does the same in a list nested by %j", (pad) => {
+    expect(blocks(`- outer\n${pad}- a\n${pad}wrapped\n${pad}- b`)).toEqual([list(false, [para("outer"), list(false, [para("a\nwrapped")], [para("b")])])]);
+  });
+
+  it("ends an indented list at a block no deeper than its marker", () => {
+    expect(blocks("  - a\n\n  after\n\n  - b")).toEqual([list(false, [para("a")]), para("after"), list(false, [para("b")])]);
+    expect(blocks("  - a\n  ```bash\n  ls\n  ```\n  - b")).toEqual([list(false, [para("a")]), code("ls"), list(false, [para("b")])]);
+  });
+
+  it("gives words after a nested item's code to the outer item", () => {
+    expect(blocks("- outer\n  - a\n    ```bash\n    ls\n    ```\n  after")).toEqual([
+      list(false, [para("outer"), list(false, [para("a"), code("ls")]), para("after")]),
+    ]);
+  });
+
+  it("keeps code lines that look like the next item in their fence", () => {
+    expect(blocks("1. Run:\n  ```bash\n  1. x\n  ```\n  2. b")).toEqual([list(true, [para("Run:"), code("1. x")], [para("b")])]);
+  });
+
+  it("stops nesting a line of markers, in linear time", () => {
+    const start = performance.now();
+    const text = JSON.stringify(blocks(`${"- ".repeat(16 * 1024)}x`));
+    expect(performance.now() - start).toBeLessThan(1000);
+    expect(text.match(/"list"/g)!.length).toBeLessThan(20);
   });
 });
 

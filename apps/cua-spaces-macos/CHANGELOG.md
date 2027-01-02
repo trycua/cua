@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.47.1](https://github.com/trycua/cua/compare/cua-spaces-v0.47.0...cua-spaces-v0.47.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cua-spaces-web:** keep command blocks and nested lists inside list items in chat ([#12003](https://github.com/trycua/cua/issues/12003)) ([9a0c9bf](https://github.com/trycua/cua/commit/9a0c9bf8bb5f55133b76fc0692bf8163e75077b7))
+
 ## [0.47.0](https://github.com/trycua/cua/compare/cua-spaces-v0.46.80...cua-spaces-v0.47.0) (2027-01-01)
 
 

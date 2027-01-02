@@ -195,7 +195,8 @@ pub(super) fn run(
         desktop: true,
         ..Grant::default()
     };
-    let session = terminal::session(call.session.as_deref());
+    let session = terminal::session(call.session.as_deref())
+        .unwrap_or_else(|error| usage(format!("error: {error}")));
     let socket = call.socket.path();
     client::require_daemon(&socket, || {
         format!(

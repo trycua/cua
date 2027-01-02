@@ -158,6 +158,9 @@ permission.
 | Commands with `--session <name>` | The one with that name, from any terminal |
 | The SDK | One per runtime, or one per name you pass |
 
+Windows can't always tell which terminal a command runs in. A command then asks for
+`--session`, or for `CUA_DRIVER_SESSION` in the environment.
+
 `cua-driver session` lists the sessions of the commands and stops them. They end by
 themselves after 30 idle minutes. All sessions still share one screen, keyboard and focus,
 and input is sent one action at a time.

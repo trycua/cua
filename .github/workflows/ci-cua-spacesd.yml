@@ -502,6 +502,13 @@ jobs:
       - name: Relay lane
         if: matrix.shard == 'tunnel'
         run: scripts/ci/relay-e2e.sh
+      # The kernel log names any process killed for memory, and the limit it hit.
+      - name: Memory and disk after a failure
+        if: failure()
+        run: |
+          free -h || true
+          df -h || true
+          sudo dmesg -T | grep -iE 'out of memory|oom|killed process|no space' | tail -40 || true
 
   # Always-run aggregator: skipped lanes pass, so this is the one check to
   # require if branch protection ever needs one.

@@ -13,13 +13,20 @@
 
 pub const SESSION_ENV: &str = "CUA_DRIVER_SESSION";
 
-/// `--session`, else [`SESSION_ENV`], else this terminal.
-pub fn session(given: Option<&str>) -> String {
+/// `--session`, else [`SESSION_ENV`], else this terminal. `Err` says what to
+/// pass when nothing here tells this caller from another: a shared fallback
+/// would let two agents act on each other's app.
+pub fn session(given: Option<&str>) -> Result<String, String> {
     let named = |name: &str| (!name.trim().is_empty()).then(|| name.to_owned());
     given
         .map(str::to_owned)
         .or_else(|| std::env::var(SESSION_ENV).ok().as_deref().and_then(named))
-        .unwrap_or_else(os::terminal)
+        .or_else(os::terminal)
+        .ok_or_else(|| {
+            format!(
+                "no terminal to name a session after. Pass --session <name> or set {SESSION_ENV}."
+            )
+        })
 }
 
 #[cfg(unix)]
@@ -63,9 +70,9 @@ fn name(own: u32, uid: u32, process: impl Fn(u32) -> Option<Process>) -> String 
 mod os {
     use super::Process;
 
-    pub fn terminal() -> String {
+    pub fn terminal() -> Option<String> {
         let uid = rustix::process::getuid().as_raw();
-        super::name(std::process::id(), uid, process)
+        Some(super::name(std::process::id(), uid, process))
     }
 
     #[cfg(target_os = "macos")]
@@ -119,20 +126,16 @@ mod os {
 #[cfg(windows)]
 mod os {
     /// Windows Terminal names each tab. Other consoles have a window.
-    pub fn terminal() -> String {
+    pub fn terminal() -> Option<String> {
         use windows::Win32::System::Console::GetConsoleWindow;
         if let Some(tab) = std::env::var("WT_SESSION")
             .ok()
             .filter(|tab| !tab.is_empty())
         {
-            return format!("tty-{tab}");
+            return Some(format!("tty-{tab}"));
         }
         let console = unsafe { GetConsoleWindow() };
-        if console.is_invalid() {
-            "default".into()
-        } else {
-            format!("tty-{:x}", console.0 as usize)
-        }
+        (!console.is_invalid()).then(|| format!("tty-{:x}", console.0 as usize))
     }
 }
 
@@ -182,8 +185,8 @@ mod tests {
         let own = os::process(std::process::id()).expect("own process");
         assert_eq!(own.parent, std::os::unix::process::parent_id());
         assert!(own.started > 0);
-        let name = os::terminal();
-        assert_eq!(name, os::terminal());
+        let name = os::terminal().expect("a name on every Unix");
+        assert_eq!(Some(&name), os::terminal().as_ref());
         assert!(cua_driver_live::valid_name(&name), "{name}");
     }
 

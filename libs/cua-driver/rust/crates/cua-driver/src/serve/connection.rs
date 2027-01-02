@@ -279,16 +279,23 @@ impl Connection {
             "call" => {
                 #[cfg(target_os = "macos")]
                 if request.name.as_deref() == Some("get_window_state") {
-                    if let (Some(root), Some(path)) = (
-                        self.service.display_frame_root.clone(),
-                        request.display_frame_path.as_deref(),
-                    ) {
-                        let handoff = display_frame_handoff(root, path, &request);
-                        return cua_driver_core::desktop_state::Dispatch::with_display_frame(
-                            handoff,
-                            cua_driver_live::invoke_daemon_tool(sdk, request),
-                        )
-                        .await;
+                    if let Some(root) = self.service.display_frame_root.clone() {
+                        let window = request
+                            .window_frame_path
+                            .as_deref()
+                            .map(|path| window_frame_handoff(root.clone(), path, &request));
+                        let display = request
+                            .display_frame_path
+                            .as_deref()
+                            .map(|path| display_frame_handoff(root.clone(), path, &request));
+                        if window.is_some() || display.is_some() {
+                            return run_with_frame_handoffs(
+                                window,
+                                display,
+                                cua_driver_live::invoke_daemon_tool(sdk, request),
+                            )
+                            .await;
+                        }
                     }
                 }
                 cua_driver_live::invoke_daemon_tool(sdk, request).await
@@ -452,6 +459,49 @@ fn display_frame_handoff(
     }
 }
 
+/// The per-request window-frame handoff for an accepted `window_frame_path`.
+/// `window_frame_info` is kept only when it validates as a supported version;
+/// otherwise it is dropped so the capture skips the staged window frame and
+/// falls through cleanly.
+#[cfg(target_os = "macos")]
+fn window_frame_handoff(
+    root: std::path::PathBuf,
+    path: &str,
+    request: &DaemonRequest,
+) -> cua_driver_core::desktop_state::WindowFrameHandoff {
+    cua_driver_core::desktop_state::WindowFrameHandoff {
+        root,
+        path: std::path::PathBuf::from(path),
+        info: request
+            .window_frame_info
+            .as_ref()
+            .and_then(cua_driver_core::window_frame_info::WindowFrameInfo::from_value),
+    }
+}
+
+/// Scope `future` with the optional single-use window-frame and display-frame
+/// handoffs. Nesting the inner scope inside an `async` block ensures it inherits
+/// the outer task-local dispatch context instead of overwriting it.
+#[cfg(target_os = "macos")]
+async fn run_with_frame_handoffs<F: std::future::Future>(
+    window: Option<cua_driver_core::desktop_state::WindowFrameHandoff>,
+    display: Option<cua_driver_core::desktop_state::DisplayFrameHandoff>,
+    future: F,
+) -> F::Output {
+    use cua_driver_core::desktop_state::Dispatch;
+    match (window, display) {
+        (Some(window), Some(display)) => {
+            Dispatch::with_window_frame_handoff(window, async move {
+                Dispatch::with_display_frame(display, future).await
+            })
+            .await
+        }
+        (Some(window), None) => Dispatch::with_window_frame_handoff(window, future).await,
+        (None, Some(display)) => Dispatch::with_display_frame(display, future).await,
+        (None, None) => future.await,
+    }
+}
+
 fn daemon_metadata_response(
     sdk: &SdkAdapter,
     #[cfg(target_os = "macos")] display_frame_handoff: bool,
@@ -468,6 +518,9 @@ fn daemon_metadata_response(
             metadata.display_frame_handoff = Some(true);
             metadata.display_frame_info_version =
                 Some(cua_driver_core::display_frame_info::DISPLAY_FRAME_INFO_VERSION);
+            metadata.window_frame_handoff = Some(true);
+            metadata.window_frame_info_version =
+                Some(cua_driver_core::window_frame_info::WINDOW_FRAME_INFO_VERSION);
         }
     }
     DaemonResponse::ok(serde_json::to_value(metadata).expect("daemon metadata is serializable"))
@@ -1278,6 +1331,8 @@ mod display_frame_metadata_tests {
         let without = without.result.unwrap();
         assert!(without.get("display_frame_handoff").is_none());
         assert!(without.get("display_frame_info_version").is_none());
+        assert!(without.get("window_frame_handoff").is_none());
+        assert!(without.get("window_frame_info_version").is_none());
 
         let (custom_service, _) = Service::new(Arc::clone(&sdk), None);
         let custom_service =
@@ -1288,6 +1343,8 @@ mod display_frame_metadata_tests {
         let with = with.result.unwrap();
         assert_eq!(with["display_frame_handoff"], true);
         assert_eq!(with["display_frame_info_version"], 1);
+        assert_eq!(with["window_frame_handoff"], true);
+        assert_eq!(with["window_frame_info_version"], 1);
     }
 
     #[test]
@@ -1327,6 +1384,69 @@ mod display_frame_metadata_tests {
                 "the frame itself is still used"
             );
         }
+    }
+
+    #[test]
+    fn handoff_keeps_only_valid_window_frame_info() {
+        use cua_driver_core::daemon::DaemonRequest;
+        let valid = serde_json::json!({
+            "version": 1,
+            "window": {
+                "window_id": 42, "pid": 1234, "layer": 0,
+                "x": 10.0, "y": 20.0, "width": 400.0, "height": 300.0
+            },
+            "pixel_width": 800,
+            "pixel_height": 600,
+            "scale": 2.0,
+            "captured_uptime_ns": 99_000_000u64
+        });
+        let request = |info: Option<serde_json::Value>| DaemonRequest {
+            window_frame_path: Some("/var/tmp/sockdir/stage/window.png".into()),
+            window_frame_info: info,
+            ..DaemonRequest::new("call")
+        };
+        let root = PathBuf::from("/var/tmp/sockdir");
+        let path = "/var/tmp/sockdir/stage/window.png";
+
+        let with = super::window_frame_handoff(root.clone(), path, &request(Some(valid.clone())));
+        assert_eq!(with.root, root);
+        assert_eq!(with.path, PathBuf::from(path));
+        assert_eq!(with.info.expect("valid info kept").pixel_width, 800);
+
+        let mut unsupported = valid;
+        unsupported["version"] = serde_json::json!(2);
+        for info in [None, Some(unsupported), Some(serde_json::json!("x"))] {
+            let handoff = super::window_frame_handoff(root.clone(), path, &request(info));
+            assert_eq!(handoff.info, None);
+            assert_eq!(handoff.path, PathBuf::from(path));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_with_frame_handoffs_preserves_both_when_present() {
+        use cua_driver_core::desktop_state::{
+            spawn_blocking, Dispatch, DisplayFrameHandoff, WindowFrameHandoff,
+        };
+        let root = PathBuf::from("/var/tmp/sockdir");
+        let win = WindowFrameHandoff {
+            root: root.clone(),
+            path: root.join("stage/window.png"),
+            info: None,
+        };
+        let disp = DisplayFrameHandoff {
+            root: root.clone(),
+            path: root.join("stage/display.png"),
+            info: None,
+        };
+        let (got_w, got_d) =
+            super::run_with_frame_handoffs(Some(win.clone()), Some(disp.clone()), async {
+                let w = spawn_blocking(Dispatch::take_window_frame).await.unwrap();
+                let d = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
+                (w, d)
+            })
+            .await;
+        assert_eq!(got_w, Some(win));
+        assert_eq!(got_d, Some(disp));
     }
 }
 

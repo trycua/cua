@@ -68,12 +68,10 @@ impl<T> ResolvedElement<T> {
 pub const STALE_TOKEN_WITHOUT_PID: &str =
     "element_token is stale or unknown; call get_window_state again to refresh";
 
-/// Why a process can have no current snapshot for the caller: snapshots are
-/// kept per session, and an unnamed one-shot CLI call's session ends with it.
+/// Why a process can have no current snapshot for the caller.
 pub const SESSION_SCOPED_SNAPSHOTS: &str =
-    "Snapshots belong to the session that read them, and an unnamed one-shot CLI call's \
-     session ends with that call, so pass the same \"session\" label to get_window_state \
-     and to this call.";
+    "Snapshots belong to the session that read them. Pass the same \"session\" label to \
+     get_window_state and to this call.";
 
 /// A snapshot a refusal names as current, so the caller can tell whether it
 /// already holds a newer one instead of re-reading blind.

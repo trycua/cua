@@ -254,7 +254,10 @@ fn run_finite(command: Cmd) {
         }
         Cmd::Session { daemon, command } => {
             let socket = daemon.socket.path();
-            let named = |name: Option<String>| terminal::session(name.as_deref());
+            let named = |name: Option<String>| {
+                terminal::session(name.as_deref())
+                    .unwrap_or_else(|error| usage(format!("error: {error}")))
+            };
             match command.unwrap_or_default() {
                 SessionCommand::List => crate::serve::run_session_list_cmd(&socket, daemon.json),
                 SessionCommand::Start { name } => {

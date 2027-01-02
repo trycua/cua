@@ -422,11 +422,6 @@ wrappers that act on elements before you update:
    current snapshots. Earlier releases reported a token from another runtime
    as `generation_mismatch`.
 
-Each one-shot `cua-driver call` without a `session` label runs in its own
-disposable session, and that session's snapshots are retired when the call
-returns. Pass the same `session` label to the read and to the actions that use
-its tokens or pixels.
-
 ### Channels
 
 Stable is the default. Nightlies are immutable builds of `main`.

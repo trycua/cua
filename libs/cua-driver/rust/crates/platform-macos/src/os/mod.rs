@@ -15,6 +15,7 @@ pub(crate) mod frame;
 pub(crate) mod front;
 pub(crate) mod gate;
 pub(crate) mod guarded;
+pub(crate) mod helper_surface;
 pub(crate) mod hover;
 pub(crate) mod key;
 pub(crate) mod key_scope;

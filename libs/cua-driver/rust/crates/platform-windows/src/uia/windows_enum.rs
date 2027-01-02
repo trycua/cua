@@ -21,18 +21,15 @@ use cua_driver_core::single_flight::{run_within, Claim, Refusal, SingleFlight, U
 use anyhow::{bail, Context};
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VT_BSTR;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationTogglePattern, TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_PROPERTY_ID,
+    IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTogglePattern,
+    TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_HyperlinkControlTypeId,
+    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
 };
 
 use super::snapshot::RetainedElement;
@@ -305,12 +302,12 @@ impl Drop for ComInit {
 }
 
 /// Build an IUIAutomation instance after COM is initialized.
-fn create_uia() -> windows::core::Result<IUIAutomation> {
-    let result = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) };
-    if let Err(ref e) = result {
-        tracing::warn!(target: "uia_windows_enum", "CoCreateInstance(CUIAutomation) failed: {e}");
-    }
-    result
+fn create_uia() -> Result<IUIAutomation, String> {
+    super::nav::new_automation().map_err(|(call, e)| {
+        let error = format!("{call}: {e}");
+        tracing::warn!(target: "uia_windows_enum", "{error}");
+        error
+    })
 }
 
 fn get_uia() -> Option<IUIAutomation> {
@@ -366,8 +363,7 @@ where
 fn probe_desktop_availability_unbounded() -> Result<(), String> {
     // Declared first so UIA interfaces are released before COM is uninitialized.
     let _com = ComInit::new();
-    let automation =
-        create_uia().map_err(|e| format!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
+    let automation = create_uia()?;
     unsafe {
         let cache_req = automation
             .CreateCacheRequest()

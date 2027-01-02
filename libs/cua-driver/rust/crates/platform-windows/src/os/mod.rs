@@ -323,18 +323,14 @@ impl Os for Native {
 #[cfg(test)]
 pub(crate) fn live_uia_root_snapshot() -> crate::uia::snapshot::UiaSnapshot {
     use ::windows::core::Interface;
-    use ::windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-    };
-    use ::windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    use ::windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     static ROOT_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serial = ROOT_READ
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let root = unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+        let uia = crate::uia::nav::new_automation().unwrap();
         uia.GetRootElement().unwrap()
     };
     let node = crate::uia::UiaNode {

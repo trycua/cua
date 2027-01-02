@@ -1079,6 +1079,12 @@ pub fn engine_ruleset(t: &EngineTarget, rules: &Rules) -> String {
 
 /// The `inet` table of [`engine_ruleset`] appended to `out`: packets from
 /// the sandbox's MAC on its bridge go through the policy.
+///
+/// The `verdict` chain's drops are what `cua network log` reports, so what
+/// opens no connection goes through `late`, the same rules without counters:
+/// a TCP segment that outlived its connection's record (the last ACK of one
+/// the host opened) and an ICMP error about a tracked connection (a DNS
+/// answer to a socket already closed).
 fn inet_table(out: &mut String, t: &EngineTarget, rules: &Rules) -> String {
     let table = &t.table;
     let mac = &t.mac;
@@ -1090,13 +1096,16 @@ fn inet_table(out: &mut String, t: &EngineTarget, rules: &Rules) -> String {
          \x20 }}\n\
          \x20 chain verdict {{\n\
          \x20   ct direction reply accept\n\
-         \x20   icmpv6 type {{ nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept\n",
+         \x20   icmpv6 type {{ nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept\n\
+         \x20   ct state {{ new, invalid }} tcp flags & (syn | ack) != syn goto late\n\
+         \x20   ct state related meta l4proto {{ icmp, ipv6-icmp }} goto late\n",
         bridge = t.bridge,
     ));
-    for rule in &rules.rules {
-        out.push_str(&nft_rule_for(rule, t));
-    }
-    out.push_str("  }\n}\n");
+    let policy: String = rules.rules.iter().map(|r| nft_rule_for(r, t)).collect();
+    let uncounted = policy.replace(" counter drop\n", " drop\n");
+    out.push_str(&format!(
+        "{policy}  }}\n  chain late {{\n{uncounted}  }}\n}}\n"
+    ));
     std::mem::take(out)
 }
 
@@ -1992,6 +2001,57 @@ mod tests {
             text[inet_start..].contains("iifname \"podman1\" ether saddr"),
             "{text}"
         );
+    }
+
+    /// A late TCP segment or an ICMP error opens no connection: it gets the
+    /// verdict of the rules, but not through a counted drop, which `cua
+    /// network log` would report as an attempt.
+    #[test]
+    fn late_replies_are_judged_without_being_counted() {
+        for fib in [true, false] {
+            let t = EngineTarget {
+                fib,
+                host_addrs: vec!["172.17.0.1".parse().unwrap(), "fe80::1".parse().unwrap()],
+                ..target(true)
+            };
+            let mut r = rules(&["1.1.1.1"], &["10.0.0.0/8", "all"]);
+            r.rules
+                .insert(0, Rule::host_local(false, Reason::DefaultHost));
+            let text = engine_ruleset(&t, &r);
+            let inet = &text[text.rfind("table inet").unwrap()..];
+            let chain = |name: &str| -> Vec<&str> {
+                inet.lines()
+                    .skip_while(|l| l.trim() != format!("chain {name} {{"))
+                    .skip(1)
+                    .take_while(|l| l.trim() != "}")
+                    .map(str::trim)
+                    .collect()
+            };
+            let verdict = chain("verdict");
+            let at = |needle: &str| {
+                verdict
+                    .iter()
+                    .position(|l| *l == needle)
+                    .unwrap_or_else(|| panic!("{needle}\n{text}"))
+            };
+            let first_drop = verdict.iter().position(|l| l.ends_with("drop")).unwrap();
+            // Only what cannot open a connection leaves the counted chain: a
+            // SYN without ACK, and any packet of a connection still tracked
+            // (one a new rule cuts off), stay in it.
+            assert!(
+                at("ct state { new, invalid } tcp flags & (syn | ack) != syn goto late")
+                    < first_drop
+            );
+            assert!(at("ct state related meta l4proto { icmp, ipv6-icmp } goto late") < first_drop);
+            // The same rules in the same order: nothing more gets out.
+            let judged: Vec<String> = verdict
+                .iter()
+                .filter(|l| !l.starts_with("ct ") && !l.starts_with("icmpv6 "))
+                .map(|l| l.replace(" counter drop", " drop"))
+                .collect();
+            assert!(judged.iter().any(|l| l.ends_with(" drop")), "{text}");
+            assert_eq!(chain("late"), judged, "{text}");
+        }
     }
 
     #[test]

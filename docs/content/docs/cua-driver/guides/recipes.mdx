@@ -211,7 +211,7 @@ Using cua-driver, fetch the last 30 days of AAPL daily closing prices. Open Numb
 ```
 
 The agent fetches data by driving Terminal (`curl`) or a browser, then drives
-Numbers with `launch_app`, `click`, `type_text`, and `set_value`. **Check:**
+Numbers with `apps` and `computer`. **Check:**
 open `~/reports/aapl-analysis.pdf` and confirm the table and chart.
 
 ## Automate a legacy Windows app behind a VPN
@@ -230,12 +230,11 @@ app traffic, and files stay there.
 
 Confirm the driver sees the app first:
 
-```powershell test="cli-shape" id="cua-driver-call"
-cua-driver call list_apps
-cua-driver call list_windows
+```powershell test="cli-shape" id="cua-driver-apps"
+cua-driver apps
 ```
 
-An empty `[]` means the driver is outside the interactive desktop; see
+If it lists no app, the driver is outside the interactive desktop; see
 [Windows over SSH](/cua-driver/guides/vms-and-remote#windows-over-ssh). Stage
 input files on that machine, then:
 

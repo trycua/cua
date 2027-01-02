@@ -42,8 +42,6 @@ REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "&>", "&>>", ">|", "<>"}
 PREFIXES = {"sudo", "env", "exec", "time", "command", "nohup", "&"}
 HELP = {"-h", "--help", "help"}
 VERSION = {"-v", "-V", "--version", "version"}
-# cua-driver runs any registered MCP tool by name: `cua-driver <tool> [json]`.
-DRIVER_TOOL = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$")
 
 
 def load_specs(root: Path = SPECS) -> dict[str, dict]:
@@ -276,8 +274,6 @@ def _validate(spec: dict, args: list[str], cli: str) -> None:
         ):
             sub = _find(node["subcommands"], tok)
             if sub is None:
-                if cli == "cua-driver" and len(path) == 1 and DRIVER_TOOL.match(tok):
-                    return  # `cua-driver <tool> [json]`: the tool registry decides
                 names = sorted(c["name"] for c in node["subcommands"] if not c.get("hidden"))
                 raise ShapeError(
                     f"{where}: unknown command {tok!r} (expected one of {', '.join(names)})"

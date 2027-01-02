@@ -112,8 +112,8 @@ from [Google AI Studio](https://aistudio.google.com/apikey) on a paid tier
 
 The loop has three parts:
 
-- **Tool declarations.** `list_tools_json()` returns each tool with a JSON
-  Schema, which Gemini accepts as a function declaration unchanged.
+- **Tool declarations.** `list_tools_json()` returns the SDK's typed primitives,
+  each with a JSON Schema, which Gemini accepts as a function declaration unchanged.
 - **Tool calls.** `call_tool(name, arguments_json)` runs one tool and returns a
   summary, structured details such as window IDs and element tokens, and
   screenshots.
@@ -240,8 +240,8 @@ Tips for long tasks:
   tasks, keep history yourself and drop old snapshots and screenshots.
 - Call `get_window_state` with `include_screenshot: false` when the agent only
   needs fresh element tokens.
-- Offer about a dozen tools, not all 50. Add the `browser_*` tools when the
-  task is in a web page.
+- Offer about a dozen tools, not all of them. Add `browser_prepare`,
+  `get_browser_state` and `browser_cdp` when the task is in a web page.
 - Run unattended agents in a separate macOS user account or a
   [VM](/cua-driver/guides/vms-and-remote), and keep purchases, messages,
   deletions, and credentials out of unattended tasks.

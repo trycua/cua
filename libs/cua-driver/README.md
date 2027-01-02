@@ -203,12 +203,8 @@ Register the standard MCP server:
 claude mcp add --transport stdio cua-driver -- cua-driver mcp
 ```
 
-The default MCP tools are `apps`, `browser`, and `computer`. Use
-`cua-driver mcp --legacy-mcp` for the full registry or `cua-driver recording`
-for trajectory recording. In the full registry, `get_window_state` returns a
-window tree and screenshot. `get_desktop_state` captures the full display.
-Pass `metadata_only: "display"` or `"pointer"` to read geometry or pointer
-position without taking a screenshot.
+The MCP tools are `apps`, `computer` and `browser`. Use `cua-driver recording` to record
+what an agent does.
 
 ### Text-only models
 
@@ -220,18 +216,15 @@ screenshot in the history ends the session. Start the server with
 claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
 ```
 
-The MCP process then sends every tool that accepts `include_screenshot` a
-`false` value and replaces any image the driver still returns (for example
-from `get_desktop_state`) with a text note. Text, `snapshot_id`, and
-`element_token` values are unchanged, so the model works from the
-accessibility tree.
+Every screenshot is then replaced by a text note, and the model works with the numbered
+controls.
 
 If the daemon stops or restarts, the standard stdio proxy keeps the MCP
 connection open. The next tool list or tool call reconnects using the same
 startup rules, including automatic launch of the installed app on standalone
 macOS. If reconnection fails, the request returns an error and a later request
-can try again. The proxy never replays an interrupted call. Refresh window
-state before using snapshot IDs or element tokens after a restart.
+can try again. The proxy never replays an interrupted call. After a restart, select
+the app again and look before you act.
 
 ## macOS process identity and permissions
 

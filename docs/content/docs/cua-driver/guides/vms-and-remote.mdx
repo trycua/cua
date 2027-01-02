@@ -32,13 +32,13 @@ display, install and grant consent:
 
 ```bash test="cli-shape" id="cua-driver-permissions-grant"
 /Users/lume/.local/bin/cua-driver permissions grant
-/Users/lume/.local/bin/cua-driver list_apps '{}'
-/Users/lume/.local/bin/cua-driver call get_desktop_state '{}' > /tmp/desktop.json
+/Users/lume/.local/bin/cua-driver apps
+/Users/lume/.local/bin/cua-driver computer desktop --out /tmp/desktop.png
 ```
 
 Approve three kinds of prompt: Accessibility and Screen Recording for
-CuaDriver, CuaDriver controlling System Events (from `list_apps`), and Tahoe's
-separate direct screen capture (from `get_desktop_state`). Rerun the last two
+CuaDriver, CuaDriver controlling System Events (from `apps`), and Tahoe's
+separate direct screen capture (from `computer desktop`). Rerun the last two
 commands; they must finish without prompts. Then confirm the daemon's grants:
 
 ```bash test="cli-shape" id="cua-driver-permissions-status"
@@ -83,15 +83,15 @@ Maintainers running the driver's macOS E2E suite in Lume follow
 
 ## Windows over SSH
 
-Windows OpenSSH runs in Session 0, which has no desktop, so window tools
-return empty results there. `cua-driver doctor` reports
+Windows OpenSSH runs in Session 0, which has no desktop, so the tools
+find no apps there. `cua-driver doctor` reports
 `running in Session 0 (services)`. Run the daemon in your interactive session
 and let the SSH side proxy to it over the named pipe:
 
 ```text output
 Session 1+ (RDP or console)   cua-driver serve (autostart task)
         ▲  \\.\pipe\cua-driver
-Session 0 (SSH)               cua-driver call …  /  cua-driver mcp --socket \\.\pipe\cua-driver
+Session 0 (SSH)               cua-driver apps, computer …  /  cua-driver mcp --socket \\.\pipe\cua-driver
 ```
 
 **1. From RDP or the local console**, register and start the task:
@@ -116,7 +116,7 @@ signed in with RDP, do it once.
 cua-driver status
 # Cua Driver daemon is running
 #   socket: \\.\pipe\cua-driver
-cua-driver call list_apps
+cua-driver apps
 ```
 
 If the endpoint exists but belongs to another Windows account, `status` reports
@@ -164,8 +164,7 @@ cua doctor local:drv --no-host --only build --expect cua-driver=git:<commit sha>
 cua sb exec local:drv cua-driver doctor --json
 ```
 
-`cua-driver doctor --json` and the `health_report` tool report the running
-build under `build`:
+`cua-driver doctor --json` reports the running build under `build`:
 
 - `git_sha`: the commit it was built from;
 - `exe_sha256`: the executable that actually runs.

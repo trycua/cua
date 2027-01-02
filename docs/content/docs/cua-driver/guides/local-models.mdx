@@ -1,30 +1,22 @@
 ---
 title: Run Cua Driver with local models
-description: Drive apps with a model on your own machine through Ollama or llama.cpp, and keep the tool list small enough for its context window.
+description: Drive apps with a model on your own machine through Ollama or llama.cpp, also with models that cannot see images.
 ---
 
 import { Tabs, Tab } from 'fumadocs-ui/components/tabs';
 
 Tested: Meta's Muse Glimmer 30B with Claude Code as the harness, served by
-Ollama or by llama.cpp with Unsloth's `UD-Q4_K_XL` GGUF. Every tool schema
-costs context, so hide unused tools with the filter:
+Ollama or by llama.cpp with Unsloth's `UD-Q4_K_XL` GGUF.
 
-```bash skip="host-install"
-curl -fsSL https://cua.ai/docs-assets/examples/local-models/cua-mcp-filter.py \
-  -o "$HOME/.local/bin/cua-mcp-filter" && chmod +x "$HOME/.local/bin/cua-mcp-filter"
-```
-
-Save as `muse-cua-mcp.json` (the filter hides tools; it does not authorize):
+Cua Driver has three tools, so their descriptions leave room in a small context
+window. Save this as `muse-cua-mcp.json`:
 
 ```json test="config" id="json-config-local-model" schema="mcp-client-config"
 {
   "mcpServers": {
     "cua-computer-use": {
-      "command": "cua-mcp-filter",
-      "args": [
-        "--allow",
-        "start_session,end_session,launch_app,list_apps,list_windows,get_window_state,click,type_text,press_key,invoke_menu"
-      ]
+      "command": "cua-driver",
+      "args": ["mcp", "--image-format", "jpeg", "--image-quality", "75"]
     }
   }
 }
@@ -60,23 +52,23 @@ claude --bare --strict-mcp-config --mcp-config ./muse-cua-mcp.json \
   </Tab>
 </Tabs>
 
-Keep context small: bound `get_window_state` with `max_elements` and
-`max_depth`, reuse `pid` and `window_id`, and batch text into one `type_text`.
-In the tested Calculator runs this cut uncached input from 71,088 to 12,251
-tokens. Use at least a 64K context window. To target a macOS VM, pass the
-guest's SSH MCP command ([Run in a VM](/cua-driver/guides/vms-and-remote#macos-lume-vm))
-to `cua-mcp-filter --driver`.
+Keep context small: tell the model to look with `query`, which lists only the matching
+controls, and to send the steps it already knows in one call. Use at least a 64K context
+window. To work in a macOS VM, use the guest's SSH command as the MCP server
+([Run in a VM](/cua-driver/guides/vms-and-remote#macos-lume-vm)).
 
 ## Text-only models
 
-For a model that cannot accept images, such as iFlytek Spark-X2.5 on the
-Astron Token Plan, add `--text-only` to the filter's `args`. The filter then
-requests `get_window_state` without a screenshot and replaces any remaining
-image content with a short text note, so the model works through the
-accessibility tree and its `element_token` values. Without `--text-only`, a
-provider that rejects images fails every request once a screenshot reaches
-the conversation. Apps that expose no usable accessibility elements (canvas,
-video, custom-drawn surfaces) need a vision model instead.
+For a model that can't accept images, such as iFlytek Spark-X2.5 on the Astron Token Plan,
+add `--text-only`:
+
+```bash test="cli-shape" id="cua-driver-mcp-text-only"
+cua-driver mcp --text-only
+```
+
+Every screenshot is then replaced by a short note, and the model works with the numbered
+controls. Apps that don't publish their controls, such as canvas, video and custom-drawn
+ones, need a model that can see.
 
 <div className="not-prose my-8 grid gap-5 md:grid-cols-2">
   <VideoDemo

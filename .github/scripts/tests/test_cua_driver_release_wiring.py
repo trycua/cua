@@ -225,11 +225,12 @@ fi
         self.assertIn('--force-with-lease="refs/heads/$BRANCH:$REMOTE_HEAD"', workflow)
         self.assertNotIn("git push --force ", workflow)
 
-    def test_driver_breaking_changes_remain_pre_major(self) -> None:
+    def test_driver_breaking_change_releases_a_major_version(self) -> None:
         config = json.loads(self.read("release-please-config.json"))
         driver = config["packages"]["libs/cua-driver"]
 
-        self.assertTrue(driver["bump-minor-pre-major"])
+        # A breaking commit on 0.x releases 1.0.0 instead of another minor.
+        self.assertNotIn("bump-minor-pre-major", driver)
         self.assertNotIn("bump-minor-pre-major", config["packages"]["libs/lume"])
 
     def test_required_release_metadata_check_runs_for_every_pull_request(self) -> None:

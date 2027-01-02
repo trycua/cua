@@ -1,4 +1,4 @@
-`cua-driver mcp` serves these three tools. The same tools are commands: [`cua-driver apps`](/cua-driver/reference/cli/tools#apps), [`computer`](/cua-driver/reference/cli/tools#computer) and [`browser`](/cua-driver/reference/cli/tools#browser). With `--json` a command prints the MCP result, and with `--args` it takes the MCP arguments.
+`cua-driver mcp` serves these three tools. The same tools are commands: [`cua-driver apps`](/cua-driver/reference/cli/tools#cua-driver-apps), [`computer`](/cua-driver/reference/cli/tools#cua-driver-computer) and [`browser`](/cua-driver/reference/cli/tools#cua-driver-browser). With `--json` a command prints the MCP result, and with `--args` it takes the MCP arguments.
 
 On Windows and Linux, bare `cua-driver mcp` owns its runtime and stops when its stdin closes. On macOS it connects to the installed `CuaDriver.app` daemon, so the Accessibility and Screen Recording permissions stay with the app. `--socket` selects a daemon on every platform. See [the process model](/cua-driver/concepts/how-cua-driver-works#processes-and-sessions).
 

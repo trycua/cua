@@ -269,16 +269,16 @@ gesture, use `drag`. To change a session's cursor, pass its label with `enabled`
 | Python / TypeScript | Use |
 | --- | --- |
 | `create()` | The default. On macOS, connects to (or starts) the `CuaDriver.app` daemon so the agent cursor and permissions work; elsewhere, or with `embedded=True` / `{ embedded: true }`, the same-process runtime. |
-| `create_configured(options)` / `createConfigured` | Trusted host sets an immutable permission ceiling and session TTLs. |
-| `create_configured_with_authorization_host(options, host)` | Adds a callback that approves residual boundaries, such as attaching to a logged-in browser profile. |
+| `create_configured(options)` / `createConfigured` | The host fixes limits for the whole runtime: desktop input, foreground input, your own browser, single tools, excluded apps. |
+| `create_configured_with_policy_hook(options, hook)` / `createConfiguredWithPolicyHook` | Adds a [policy hook](/cua-driver/guides/permissions#decide-in-your-own-application) that is asked about every action and can allow it, decline it, or ask a person. |
 | `create_configured_with_activity_observer(options, observer)` | Adds content-free activity events (tool, risk class, refusal code; never arguments or images). |
 | `create_private_worker(options)` / `createPrivateWorker` | One supervised child runtime over inherited pipes; no listener, closes with its channel. |
 | `connect(socket_path)` / `connect(socketPath)` | Connects to a running daemon without falling back. |
 
-Python uses `snake_case`, TypeScript `camelCase`. Desktop methods mirror the
-[MCP tools](/cua-driver/reference/mcp-tools) (`get_window_state`, `click`,
-`type_text`, …); `list_tools_json()` and `call_tool()` reach the full generic
-tool surface. Results are `ToolResult` (`text`, `images`, `structured_json`,
+Python uses `snake_case`, TypeScript `camelCase`. The methods are typed primitives
+(`get_window_state`, `click`, `type_text`, …), one step below the three
+[agent tools](/cua-driver/reference/mcp-tools); `list_tools_json()` and
+`call_tool()` reach every primitive by name. Results are `ToolResult` (`text`, `images`, `structured_json`,
 `is_error`, `error_code`, `action`, `degraded`, `raw_json`);
 for an action tool, `action.effect` says whether the change was confirmed.
 On macOS, a direct runtime
@@ -338,10 +338,13 @@ Python exposes the same objects:
   (`last_diagnostics()`) returns up to the last 65,536 bytes of daemon stderr,
   the exit code when there is one, and whether the tail was truncated. The text
   is raw stderr, so keep it out of telemetry.
-- **Check it.** Call `check_permissions`; on macOS embedded mode returns
-  `source.attribution: "host"` and never raises its own prompts. Call
-  `health_report` with `{"include":["bundle_identity"]}` to confirm the parent
-  app's bundle ID.
+- **Check it.** Run `cua-driver permissions status --json --socket <socketPath>`,
+  or call `check_permissions`. On macOS embedded mode returns
+  `source.attribution: "host"`, names your app as `source.responsible_bundle_id`,
+  and never raises its own prompts.
+- **Decide what the agent may do.** See
+  [Set permissions](/cua-driver/guides/permissions#decide-in-your-own-application).
+  An embedded driver sends no telemetry and never checks for updates.
 
 - **Bound post-action observation.** Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`
   in the launch environment or the `environment` option of

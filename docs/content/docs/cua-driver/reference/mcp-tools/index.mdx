@@ -9,7 +9,7 @@ description: "The three tools cua-driver serves over MCP on macOS, Linux and Win
   Source: cua-driver dump-docs --type mcp (macOS, Linux and Windows registries)
 */}
 
-`cua-driver mcp` serves these three tools. The same tools are commands: [`cua-driver apps`](/cua-driver/reference/cli/tools#apps), [`computer`](/cua-driver/reference/cli/tools#computer) and [`browser`](/cua-driver/reference/cli/tools#browser). With `--json` a command prints the MCP result, and with `--args` it takes the MCP arguments.
+`cua-driver mcp` serves these three tools. The same tools are commands: [`cua-driver apps`](/cua-driver/reference/cli/tools#cua-driver-apps), [`computer`](/cua-driver/reference/cli/tools#cua-driver-computer) and [`browser`](/cua-driver/reference/cli/tools#cua-driver-browser). With `--json` a command prints the MCP result, and with `--args` it takes the MCP arguments.
 
 On Windows and Linux, bare `cua-driver mcp` owns its runtime and stops when its stdin closes. On macOS it connects to the installed `CuaDriver.app` daemon, so the Accessibility and Screen Recording permissions stay with the app. `--socket` selects a daemon on every platform. See [the process model](/cua-driver/concepts/how-cua-driver-works#processes-and-sessions).
 
@@ -28,8 +28,8 @@ Some input can disturb the user, so it is off until the host starts the server w
 | Flag | Allows |
 | --- | --- |
 | `--allow-foreground` | Bringing windows forward with `apps` and `browser` |
-| `--foreground` | That, and foreground input and the real pointer in `computer` |
-| `--allow-desktop` | Input to a whole display |
+| `--allow-desktop` | Input to a whole display, with the real pointer |
+| `--foreground` | Both of these, and foreground input to an app in `computer` |
 
 Seeing a whole display needs no flag. A [host policy](/cua-driver/guides/permissions) can take away more.
 

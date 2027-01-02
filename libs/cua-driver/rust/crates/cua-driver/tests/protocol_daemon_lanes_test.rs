@@ -8,7 +8,7 @@ use cua_driver_core::ipc::{
     lanes::{self, Client, Message, Surface},
     ConnectPolicy, LocalIpcStream,
 };
-use cua_driver_testkit::CliDriver;
+use cua_driver_testkit::DaemonDriver;
 use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::time::{timeout, Duration};
@@ -47,16 +47,22 @@ fn default_and_foreground_grants_keep_the_released_wire_shape() {
 
 #[tokio::test]
 async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
-    let driver = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
-    let path = driver.daemon_socket().expect("test daemon");
-    let tools = json!({"version":1,"surface":{"kind":"tools","text_only":false}});
+    let driver = DaemonDriver::spawn_with_binary(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    let path = driver.socket();
+    let live = json!({"version":1,"surface":{"kind":"live","foreground":false}});
     for req in [
-        json!({"method":"session_begin","args":tools,"session_id":"forged"}),
-        json!({"method":"session_begin","args":{"version":2,"surface":tools["surface"]}}),
+        json!({"method":"session_begin","args":live,"session_id":"forged"}),
+        json!({"method":"session_begin","args":{"version":2,"surface":live["surface"]}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
             {"kind":"live","pid":"invalid","foreground":false}}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
-            {"kind":"tools","text_only":false,"trusted":true}}}),
+            {"kind":"live","foreground":false,"trusted":true}}}),
+        // The registry of primitives is not an agent surface.
+        json!({"method":"session_begin","args":{"version":1,"surface":
+            {"kind":"tools","text_only":false}}}),
+        json!({"method":"session_begin","args":{"version":1,"surface":{"kind":"cli"}}}),
+        json!({"method":"session_begin","args":{"version":1,"surface":
+            {"kind":"session","name":" "}}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
             {"kind":"live","foreground":false,"image":{"quality":96}}}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
@@ -82,11 +88,13 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
     let mut live = Client::connect(path, Surface::Live(Default::default()))
         .await
         .unwrap();
-    let mut registry = Client::connect(path, Surface::Tools { text_only: true })
-        .await
-        .unwrap();
-    assert!(live.frames.is_some() && registry.frames.is_some());
-    assert_ne!(live.session, registry.session);
+    let named = Surface::Session {
+        name: "lanes".into(),
+        grant: Default::default(),
+    };
+    let mut named = Client::connect(path, named).await.unwrap();
+    assert!(live.frames.is_some() && named.frames.is_some());
+    assert_ne!(live.session, named.session);
 
     for (id, method) in [
         (1, "initialize"),
@@ -104,109 +112,66 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
     assert_eq!(reply(&mut live, 4).await["result"]["stopped"], true);
     drop(live);
 
-    // The ledger, protocol era and surface are local to the other connection.
+    // The ledger and protocol era are local to the other connection.
     for (id, method) in [(1, "ping"), (2, "initialize"), (3, "desktop/watch")] {
-        lanes::send(&mut registry.writer, &request(id, method))
+        lanes::send(&mut named.writer, &request(id, method))
             .await
             .unwrap();
     }
-    assert_eq!(reply(&mut registry, 1).await["error"]["code"], -32602);
-    assert!(reply(&mut registry, 2).await["result"]["serverInfo"].is_object());
-    assert_eq!(reply(&mut registry, 3).await["error"]["code"], -32601);
+    assert_eq!(reply(&mut named, 1).await["error"]["code"], -32602);
+    assert!(reply(&mut named, 2).await["result"]["serverInfo"].is_object());
+    assert_eq!(reply(&mut named, 3).await["result"]["watching"], true);
     let mut command = request(4, "tools/call");
     command["params"] = json!({"name":"get_config","arguments":{}});
-    lanes::send(&mut registry.writer, &command).await.unwrap();
-    let config = reply(&mut registry, 4).await;
-    assert!(
-        config["result"]["structuredContent"].is_object(),
-        "{config}"
-    );
+    lanes::send(&mut named.writer, &command).await.unwrap();
+    let refused = reply(&mut named, 4).await;
+    assert_eq!(refused["error"]["message"], "unknown tool", "{refused}");
 }
 
+/// What a client asks for never adds to what the host allows.
 #[tokio::test]
-async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
+async fn a_client_cannot_widen_the_daemon_policy() {
     let directory = tempfile::tempdir().unwrap();
     let policy = directory.path().join("policy.yaml");
-    let manifest = directory.path().join("capabilities.yaml");
     std::fs::write(
         &policy,
-        "allow:\n  tools: [get_config, list_windows]\ndeny:\n  tools: [list_apps]\n",
+        "desktop: false\nforeground: false\ndisabled_tools: [browser_cdp]\n",
     )
     .unwrap();
-    std::fs::write(
-        &manifest,
-        "version: 3\nallow:\n  tools: [get_config, list_apps]\ndeny:\n  tools: [list_windows]\n",
-    )
-    .unwrap();
-    let driver = CliDriver::with_daemon_env(&[
-        ("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap()),
-        ("CUA_DRIVER_PERMISSION_MODE", "standard"),
-        (
-            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
-            manifest.to_str().unwrap(),
-        ),
-        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
-    ]);
-    let path = driver.daemon_socket().expect("policy daemon");
+    let env = [("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap())];
+    let driver = DaemonDriver::spawn_with_env(&env).unwrap();
+    let grant = lanes::LiveGrant {
+        foreground: true,
+        allow_foreground: true,
+        desktop: true,
+        ..Default::default()
+    };
     for surface in [
-        Surface::Tools { text_only: false },
-        Surface::Live(Default::default()),
-        Surface::Cli,
+        Surface::Live(grant),
+        Surface::Session {
+            name: "wide".into(),
+            grant,
+        },
     ] {
-        let mut client = Client::connect(path, surface).await.unwrap();
-        lanes::send(&mut client.writer, &request(1, "initialize"))
-            .await
-            .unwrap();
+        let mut client = Client::connect(driver.socket(), surface).await.unwrap();
+        for (id, method) in [(1, "initialize"), (2, "tools/list")] {
+            lanes::send(&mut client.writer, &request(id, method))
+                .await
+                .unwrap();
+        }
         assert!(reply(&mut client, 1).await["result"].is_object());
-        if matches!(surface, Surface::Tools { .. }) {
-            lanes::send(&mut client.writer, &request(2, "tools/list"))
-                .await
-                .unwrap();
-            let list = reply(&mut client, 2).await;
-            let tools = list["result"]["tools"].as_array().unwrap();
-            assert!(tools.iter().any(|tool| tool["name"] == "get_config"));
-            assert!(!tools.iter().any(|tool| tool["name"] == "list_apps"));
-        }
-        if matches!(surface, Surface::Live(_)) {
-            lanes::send(&mut client.writer, &request(2, "tools/list"))
-                .await
-                .unwrap();
-            let list = reply(&mut client, 2).await;
-            assert!(list["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|t| t["name"] != "browser" && t["name"] != "browser_cdp"));
-            let mut command = request(10, "tools/call");
-            command["params"] = json!({"name":"browser","arguments":{}});
-            lanes::send(&mut client.writer, &command).await.unwrap();
-            assert_eq!(reply(&mut client, 10).await["error"]["code"], -32602);
-        }
-        for (id, name) in [
-            (3, "get_config"),
-            (4, "list_apps"),
-            (5, "list_windows"),
-            (6, "get_config"),
-        ] {
+        let list = reply(&mut client, 2).await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
+        assert_eq!(names, ["apps", "computer"]);
+        for (id, name) in [(3, "browser"), (4, "browser_cdp"), (5, "click")] {
             let mut command = request(id, "tools/call");
             command["params"] = json!({"name":name,"arguments":{
                 "_session_id":"forged", "_transport_session_id":"forged"
             }});
             lanes::send(&mut client.writer, &command).await.unwrap();
-            let receipt = reply(&mut client, id).await;
-            let refused = receipt.get("error").is_some() || receipt["result"]["isError"] == true;
-            assert_eq!(
-                refused,
-                name != "get_config",
-                "{surface:?} {name}: {receipt}"
-            );
-            if refused {
-                let reason = receipt.to_string().to_lowercase();
-                assert!(
-                    reason.contains("denied") || reason.contains("denies"),
-                    "{surface:?} {name}: {receipt}"
-                );
-            }
+            let refused = reply(&mut client, id).await;
+            assert_eq!(refused["error"]["code"], -32602, "{name}: {refused}");
         }
     }
 }
@@ -214,8 +179,8 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
-    let driver = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
-    let socket = driver.daemon_socket().unwrap().to_owned();
+    let driver = DaemonDriver::spawn_with_binary(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    let socket = driver.socket().to_owned();
     let pid = tokio::task::spawn_blocking(move || {
         cua_driver_core::daemon::request_daemon_metadata(&socket)
             .unwrap()
@@ -232,12 +197,9 @@ async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
     };
     assert_eq!(count(), 0);
     for _ in 0..3 {
-        let client = Client::connect(
-            driver.daemon_socket().unwrap(),
-            Surface::Tools { text_only: false },
-        )
-        .await
-        .unwrap();
+        let client = Client::connect(driver.socket(), Surface::Live(Default::default()))
+            .await
+            .unwrap();
         assert_eq!(count(), 1);
         drop(client);
         timeout(Duration::from_secs(5), async {
@@ -251,18 +213,10 @@ async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
 }
 
 #[tokio::test]
-async fn browser_batches_respect_the_daemons_filtered_inventory() {
-    let directory = tempfile::tempdir().unwrap();
-    let policy = directory.path().join("policy.yaml");
-    std::fs::write(
-        &policy,
-        "allow:\n  tools: [get_browser_state, browser_cdp]\n",
-    )
-    .unwrap();
-    let driver =
-        CliDriver::with_daemon_env(&[("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap())]);
+async fn the_browser_tool_never_exposes_its_own_primitives() {
+    let driver = DaemonDriver::spawn_with_binary(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
     let mut client = Client::connect(
-        driver.daemon_socket().unwrap(),
+        driver.socket(),
         Surface::Live(lanes::LiveGrant {
             allow_foreground: true,
             ..Default::default()
@@ -292,8 +246,8 @@ async fn browser_batches_respect_the_daemons_filtered_inventory() {
     let properties = &tools[2]["inputSchema"]["properties"];
     assert!(properties.get("script").is_none());
     assert_eq!(properties["steps"]["type"], "array");
-    // The policy lets the packed browser dispatch its own CDP calls. It
-    // must not expose raw target/session routing or the old scripting API.
+    // The tool dispatches its own CDP calls. It must not expose raw target and
+    // session routing or the old scripting API.
     for (id, name, args) in [
         (3, "browser", json!({"script":"return 42"})),
         (4, "browser_cdp", json!({"method":"Page.reload"})),
@@ -306,10 +260,4 @@ async fn browser_batches_respect_the_daemons_filtered_inventory() {
         let result = reply(&mut client, id).await;
         assert_eq!(result["error"]["code"], -32602, "{result}");
     }
-    let mut command = request(7, "tools/call");
-    command["params"] = json!({"name":"apps","arguments":{"focus":true,"select":1}});
-    lanes::send(&mut client.writer, &command).await.unwrap();
-    let result = reply(&mut client, 7).await;
-    assert_eq!(result["result"]["isError"], true, "{result}");
-    assert!(result.to_string().contains("not enabled"), "{result}");
 }

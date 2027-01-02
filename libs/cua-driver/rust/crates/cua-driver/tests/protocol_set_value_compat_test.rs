@@ -6,15 +6,12 @@
 //! keyboard delivery. This certifies argument admission, not value delivery.
 #![cfg(target_os = "linux")]
 
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::DaemonDriver;
 use serde_json::{json, Value};
 
 #[test]
 fn numeric_set_value_reaches_the_same_handler_directly_and_in_a_batch() {
-    let mut driver =
-        RawDriver::spawn_explicit_direct().expect("spawn source-built direct MCP driver");
-    driver.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    assert!(driver.recv()["result"].is_object());
+    let mut driver = DaemonDriver::spawn().expect("spawn source-built driver");
     let expected = "set_value requires element_token to address the target element.";
     for value in [
         json!(0),
@@ -24,32 +21,20 @@ fn numeric_set_value_reaches_the_same_handler_directly_and_in_a_batch() {
         json!(" 004.50 "),
     ] {
         let arguments = json!({"pid":1,"window_id":1,"value":value});
-        driver.send(
-            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-                "name":"set_value","arguments":arguments
-            }}),
-        );
-        let direct = driver.recv();
+        let direct = driver.call_raw("set_value", json!(arguments));
         assert_eq!(direct["result"]["isError"], true, "{direct}");
         assert_eq!(direct["result"]["content"][0]["text"], expected, "{direct}");
-        driver.send(
-            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-                "name":"run_steps","arguments":{"steps":[{"tool":"set_value","args":arguments}]}
-            }}),
+        let batch = driver.call_raw(
+            "run_steps",
+            json!({"steps":[{"tool":"set_value","args":arguments}]}),
         );
-        let batch = driver.recv();
         let result = &batch["result"]["structuredContent"];
         assert_ne!(result["code"], "invalid_batch", "{batch}");
         assert_eq!(result["steps"][0]["phase"], "action", "{batch}");
         assert_eq!(result["steps"][0]["message"], expected, "{batch}");
     }
     for value in [Value::Null, json!(true), json!([]), json!({})] {
-        driver.send(
-            &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-                "name":"set_value","arguments":{"pid":1,"window_id":1,"value":value}
-            }}),
-        );
-        let direct = driver.recv();
+        let direct = driver.call_raw("set_value", json!({"pid":1,"window_id":1,"value":value}));
         assert_eq!(
             direct["result"]["structuredContent"]["code"], "invalid_arguments",
             "{direct}"

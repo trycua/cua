@@ -8,7 +8,7 @@ use crate::{
     accessibility::Frame,
     driver::{self, Body, Command, Outcome, Request, Session, Source},
     os::{Display, Os, Refusal, RefusalCode},
-    restrictions::Exclusions,
+    policy::Exclusions,
     screen_lock::LockState,
     ActiveContext, ActiveContextInput, CaptureFilter, ScreenLockInput, ScreenLockState,
     ScreenLockStatus,

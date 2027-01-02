@@ -353,7 +353,7 @@ class RecoveryTests(unittest.TestCase):
                 agent, observer, fresh = client(101), client(102), client(103)
                 observer.tool.return_value = {'structuredContent': {'screen_width': 1600, 'screen_height': 900}}
                 agent.tool.return_value = {}
-                stack.enter_context(patch.object(proof, 'DirectMCP', side_effect=[agent, observer, fresh]))
+                stack.enter_context(patch.object(proof, 'DirectDriver', side_effect=[agent, observer, fresh]))
                 stack.enter_context(patch.object(proof, 'grounded_snapshot', return_value={'window_bounds': BOUNDS}))
                 stack.enter_context(patch.object(proof, 'prepare_drag', return_value={'grounding': 'fresh'}))
                 stack.enter_context(patch.object(proof, 'call_drag', return_value=action()))

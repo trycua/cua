@@ -129,7 +129,6 @@ new workflow gates or permission to omit the final matrix.
 | --- | --- | --- |
 | Fast | `CI: Cua Driver quick feedback (non-certifying)`, focused local tests | Formatting and shared contracts; no native desktop behavior. |
 | Platform | `E2E: Rust Linux interactive`, `E2E: Rust Windows interactive`, the logged-in macOS Lume runner | Complete canonical desktop behavior at an exact source SHA when all required lanes and strict preflight pass. |
-| Live | Protected Jev evidence workflows | Bounded provider behavior with exact signed candidate and platform prerequisites; not a replacement for the canonical matrix. |
 | Release-evidence | Signed candidate, certification records, private evidence validation | Artifact provenance and final review material; a recording or upload alone is not a passing desktop test. |
 
 For a change after a certified candidate, compare the tested commit with the
@@ -303,9 +302,7 @@ artifact directories, calculate their SHA-256 digest, and dispatch
 `.github/workflows/e2e-rust-macos.yml` in `lume` mode at the exact candidate SHA
 with the harness run ID and digest. That protected `ubuntu-latest` job only
 registers the direct result as a machine-readable certification artifact. It
-does not execute macOS code or receive the live Jev credential. The separate
-protected evidence workflow verifies that exact-SHA registration before exposing
-its bounded credential.
+does not execute macOS code.
 
 The manual `.github/workflows/e2e-rust-macos.yml` workflow first probes a fresh
 GitHub-hosted macOS 26 runner. It records the image, SIP state, desktop session,

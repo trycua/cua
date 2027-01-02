@@ -32,10 +32,8 @@ def test_verify_mjs_syntax_and_node_unit_tests() -> None:
 def test_render_codex_config_toml_round_trips_through_tomllib() -> None:
     payload = {
         "command": 'C:\\runner\\work\\a "b"\\cua-driver.exe',
-        "args": ["mcp", "--direct", "--legacy-mcp", "line1\nline2\ttab\x00\x7f"],
+        "args": ["mcp", "--direct", "line1\nline2\ttab\x00\x7f"],
         "env": {
-            "CUA_DRIVER_PERMISSION_MODE": "unrestricted",
-            "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS": "1",
             "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
             "CUA_DRIVER_RS_UPDATE_CHECK": "false",
             "CUA_TELEMETRY": "0",

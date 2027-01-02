@@ -11,7 +11,7 @@ Discover an app window, preserve its process/window identity, and obtain an acce
 
 ## How to get to it (user POV)
 
-Call MCP `list_windows` followed by `get_window_state`, or use those tool names through the CLI `call` surface. The typed SDK exposes native-window discovery and state as well.
+Run `cua-driver apps`, then `cua-driver apps select PID` and `cua-driver computer`. MCP has the same tools. Underneath, the typed SDK exposes the primitives `list_windows` and `get_window_state`.
 
 ## Driving it with MCP/testkit
 

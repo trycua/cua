@@ -132,23 +132,6 @@ pub(crate) fn all_pids() -> Vec<i32> {
     }
 }
 
-fn running_pids_snapshot_from(pids: Vec<i32>) -> Option<Vec<i64>> {
-    let set: std::collections::BTreeSet<i64> = pids
-        .into_iter()
-        .filter(|pid| *pid > 0)
-        .map(i64::from)
-        .collect();
-    (!set.is_empty()).then(|| set.into_iter().collect())
-}
-
-/// Snapshot all positive currently running PIDs directly from the kernel
-/// process table (`proc_listallpids`), with zero WindowServer or `CGWindowList`
-/// IPC. Returns `None` when empty so `launch_app` ownership tracking fails
-/// closed.
-pub(crate) fn running_pids_snapshot() -> Option<Vec<i64>> {
-    running_pids_snapshot_from(all_pids())
-}
-
 /// The executable path of one live pid, via `proc_pidpath`. `None` when the
 /// process has already exited or its path is not readable.
 pub(crate) fn path_of_pid(pid: i32) -> Option<String> {
@@ -2721,22 +2704,6 @@ mod tests {
             );
             assert_eq!(names, vec![format!("App{pid}")]);
         }
-    }
-
-    #[test]
-    fn running_pids_snapshot_uses_all_pids_without_cgwindowlist_and_fails_closed() {
-        assert_eq!(super::running_pids_snapshot_from(Vec::new()), None);
-        assert_eq!(super::running_pids_snapshot_from(vec![0, -1]), None);
-        assert_eq!(
-            super::running_pids_snapshot_from(vec![-5, 0, 12, 42, 12]),
-            Some(vec![12, 42])
-        );
-
-        crate::windows::reset_thread_ipc_counters_for_test();
-        let snapshot = super::running_pids_snapshot().expect("kernel process table is non-empty");
-        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
-        assert!(snapshot.contains(&(std::process::id() as i64)));
-        assert!(snapshot.iter().all(|&pid| pid > 0));
     }
 
     #[test]

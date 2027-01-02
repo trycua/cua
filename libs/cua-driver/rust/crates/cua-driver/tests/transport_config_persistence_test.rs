@@ -4,15 +4,18 @@
 //! `cua-driver config` settings are validated, shared between shell processes
 //! through their daemon, and kept across a daemon restart.
 
-use cua_driver_testkit::CliDriver;
+use cua_driver_testkit::DaemonDriver;
 
 #[test]
 fn packed_image_preferences_validate_persist_and_reset_through_the_cli() {
     let home = tempfile::tempdir().unwrap();
-    let start = || CliDriver::with_daemon_env(&[("HOME", home.path().to_str().unwrap())]);
-    let config = |driver: &CliDriver, args: &[&str], ok: bool| {
+    let start = || {
+        DaemonDriver::spawn_with_env(&[("HOME", home.path().to_str().unwrap())])
+            .expect("test daemon")
+    };
+    let config = |driver: &DaemonDriver, args: &[&str], ok: bool| {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-            .args(["config", "--socket", driver.daemon_socket().unwrap()])
+            .args(["config", "--socket", driver.socket()])
             .args(args)
             .env("HOME", home.path())
             .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
@@ -57,22 +60,25 @@ fn packed_image_preferences_validate_persist_and_reset_through_the_cli() {
 fn a_screenshot_size_cap_is_refused_or_saved_and_reset_restores_the_built_in_one() {
     const KEY: &str = "max_image_dimension";
     let home = tempfile::tempdir().unwrap();
-    let start = || CliDriver::with_daemon_env(&[("HOME", home.path().to_str().unwrap())]);
-    let config = |driver: &CliDriver, args: &[&str]| {
+    let start = || {
+        DaemonDriver::spawn_with_env(&[("HOME", home.path().to_str().unwrap())])
+            .expect("test daemon")
+    };
+    let config = |driver: &DaemonDriver, args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-            .args(["config", "--socket", driver.daemon_socket().unwrap()])
+            .args(["config", "--socket", driver.socket()])
             .args(args)
             .env("HOME", home.path())
             .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
             .output()
             .unwrap()
     };
-    let cap = |driver: &CliDriver| {
+    let cap = |driver: &DaemonDriver| {
         let result = config(driver, &["get", KEY]);
         assert!(result.status.success(), "{result:?}");
         String::from_utf8(result.stdout).unwrap().trim().to_owned()
     };
-    let change = |driver: &CliDriver, args: &[&str]| {
+    let change = |driver: &DaemonDriver, args: &[&str]| {
         let result = config(driver, args);
         assert!(result.status.success(), "{args:?}: {result:?}");
     };

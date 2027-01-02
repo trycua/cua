@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! `cua-driver dump-docs --type cli`: the clap definition as JSON, in the
-//! schema `scripts/docs-generators/lib/cli-mdx.ts` renders.
+//! `cua-driver dump-docs`: the clap definition and the MCP tools as JSON, in
+//! the schema `scripts/docs-generators` renders.
 
 use clap::builder::StyledStr;
 use clap::{Arg, Command, CommandFactory};
@@ -11,8 +11,8 @@ use std::any::TypeId;
 
 const EXIT_CODES: [(i32, &str); 4] = [
     (0, "Success."),
-    (1, "Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error)."),
-    (2, "Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`."),
+    (1, "Failure: the daemon is not running or is incompatible, a tool returned an error, or the operation failed."),
+    (2, "Invalid input: an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`."),
     (64, "Usage error: an unknown or missing command, option or value, or conflicting options."),
 ];
 
@@ -25,6 +25,27 @@ pub(super) fn cli() -> Value {
         "abstract": text(root.get_about()),
         "commands": subcommands(&root),
         "exit_codes": EXIT_CODES.map(|(code, meaning)| json!({ "code": code, "meaning": meaning })),
+    })
+}
+
+/// The three MCP tools.
+pub(super) fn mcp() -> Value {
+    let inventory = cua_driver_live::tool_list();
+    let tools = inventory["tools"].as_array().into_iter().flatten();
+    let tools = tools.map(|tool| {
+        let hint = |name: &str| json!(tool["annotations"][name] == true);
+        json!({
+            "name": tool["name"],
+            "description": tool["description"],
+            "input_schema": tool["inputSchema"],
+            "read_only": hint("readOnlyHint"),
+            "destructive": hint("destructiveHint"),
+            "idempotent": hint("idempotentHint"),
+        })
+    });
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "tools": tools.collect::<Value>(),
     })
 }
 
@@ -126,6 +147,19 @@ fn text(styled: Option<&StyledStr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mcp_reference_is_the_three_tools() {
+        let docs = mcp();
+        let names: Vec<_> = docs["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["apps", "computer", "browser"]);
+        assert!(docs["tools"][1]["input_schema"]["properties"]["target"].is_object());
+    }
 
     /// The reference pages render one section per command from these fields.
     #[test]

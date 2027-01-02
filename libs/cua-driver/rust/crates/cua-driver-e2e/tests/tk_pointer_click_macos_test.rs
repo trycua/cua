@@ -32,7 +32,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{spawn_in_job, Driver, FixtureJournal, McpDriver};
+use cua_driver_testkit::{spawn_in_job, DaemonDriver, Driver, FixtureJournal};
 use serde_json::{json, Value};
 
 /// Canvas size and the Send card center from the fixture's `CARDS` table.
@@ -67,7 +67,7 @@ fn tk_unavailable() -> Option<String> {
 }
 
 struct TkFixture {
-    driver: McpDriver,
+    driver: DaemonDriver,
     journal: FixtureJournal,
     pid: i64,
     window_id: u64,
@@ -91,7 +91,7 @@ fn launch(label: &str) -> Option<TkFixture> {
     )
     .expect("start the Tk visual-only-canvas fixture");
     let mut driver =
-        McpDriver::spawn_macos_daemon_proxy_named(label).expect("connect to the macOS daemon");
+        DaemonDriver::spawn_macos_daemon_proxy_named(label).expect("connect to the macOS daemon");
     driver.reaper().push(child);
     wait_for(
         || journal.snapshot()["ready"].as_bool() == Some(true),

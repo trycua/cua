@@ -273,7 +273,7 @@ class OracleTests(unittest.TestCase):
             path = root / 'plan.json'
             path.write_text(json.dumps({**plan(), 'fault': {'kind': 'click'}}))
             args = SimpleNamespace(plan=path, evidence=root / 'evidence')
-            with patch.object(proof, 'ExactDesktop') as desktop, patch.object(proof, 'DirectMCP') as driver, patch('builtins.print'):
+            with patch.object(proof, 'ExactDesktop') as desktop, patch.object(proof, 'DirectDriver') as driver, patch('builtins.print'):
                 self.assertEqual(proof.run(args), 1)
             desktop.assert_not_called()
             driver.assert_not_called()
@@ -295,7 +295,7 @@ class OracleTests(unittest.TestCase):
             with patch.object(proof, 'ExactDesktop', return_value=desktop), \
                  patch.object(proof, 'app_process_identity'), \
                  patch.object(proof, 'provenance', return_value={'files': {}}), \
-                 patch.object(proof, 'DirectMCP') as driver, patch('builtins.print'):
+                 patch.object(proof, 'DirectDriver') as driver, patch('builtins.print'):
                 self.assertEqual(proof.run(args), 1)
             driver.assert_not_called()
             desktop.status.assert_called_once_with(unreserved=True, allow_passive=True)

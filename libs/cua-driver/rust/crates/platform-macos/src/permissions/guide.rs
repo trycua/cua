@@ -317,14 +317,6 @@ impl PollSchedule {
 /// the switch turning on; a marker older than this is stale.
 pub const RESUME_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-/// Flags never carried over to an automatic relaunch: the person must pass
-/// them again on purpose.
-const NOT_REPLAYED_FLAGS: &[&str] = &[
-    "--dangerously-bypass-approvals",
-    "--approve-capability-manifest",
-];
-const NOT_REPLAYED_VALUE_FLAGS: &[&str] = &["--grant"];
-
 /// A small file written while the Screen Recording step is open (and kept
 /// briefly after it finishes). When macOS's "Quit & Reopen" starts the app
 /// again with no arguments, the new process finds it, starts serving with
@@ -357,35 +349,14 @@ fn unix_secs(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// The `serve` arguments safe to replay, without approval-bypass flags.
-/// Anything that isn't a `serve` command becomes plain `serve`.
+/// The `serve` arguments to start again with. Anything that isn't a `serve`
+/// command becomes plain `serve`.
 pub fn replayable_serve_args(args: &[String]) -> Vec<String> {
-    if args.first().map(String::as_str) != Some("serve") {
-        return vec!["serve".to_owned()];
+    if args.first().map(String::as_str) == Some("serve") {
+        args.to_vec()
+    } else {
+        vec!["serve".to_owned()]
     }
-    let mut out = Vec::with_capacity(args.len());
-    let mut skip_value = false;
-    for arg in args {
-        if skip_value {
-            skip_value = false;
-            continue;
-        }
-        if NOT_REPLAYED_FLAGS.contains(&arg.as_str()) {
-            continue;
-        }
-        if NOT_REPLAYED_VALUE_FLAGS.contains(&arg.as_str()) {
-            skip_value = true;
-            continue;
-        }
-        if NOT_REPLAYED_VALUE_FLAGS
-            .iter()
-            .any(|flag| arg.starts_with(&format!("{flag}=")))
-        {
-            continue;
-        }
-        out.push(arg.clone());
-    }
-    out
 }
 
 /// Where the marker lives for the app this executable belongs to, e.g.
@@ -764,30 +735,9 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_replays_serve_args_without_approval_bypass() {
-        let args: Vec<String> = [
-            "serve",
-            "--socket",
-            "/tmp/s.sock",
-            "--dangerously-bypass-approvals",
-            "--grant",
-            "existing-profile",
-            "--grant=other",
-            "--approve-capability-manifest",
-            "--no-automation-prompts",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        assert_eq!(
-            replayable_serve_args(&args),
-            vec![
-                "serve",
-                "--socket",
-                "/tmp/s.sock",
-                "--no-automation-prompts"
-            ]
-        );
+    fn relaunch_replays_serve_args() {
+        let args = ["serve", "--socket", "/tmp/s.sock"].map(str::to_owned);
+        assert_eq!(replayable_serve_args(&args), args);
         // Anything but `serve` relaunches as plain `serve`.
         assert_eq!(
             replayable_serve_args(&["mcp".to_owned()]),

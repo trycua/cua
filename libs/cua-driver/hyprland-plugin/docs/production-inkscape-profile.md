@@ -9,10 +9,8 @@ Use `"app_profile": "inkscape-only"` in a reviewed
 `production_realapp_proof.py` plan. Its exact package inventory is
 `"package_versions": {"inkscape": "1.4.4-6"}`. Each agent must name
 `"app": "inkscape"`, an absolute synthetic `document` SVG path, and its exact
-`target: {pid, window_id}`. Keep the existing session, permission `profile`,
-window `bounds`, foreground fixture, phases, and action-grounding fields.
-The app qualification profile is separate from each Driver permission profile;
-unrestricted sessions still require `acknowledge_unrestricted: true`.
+`target: {pid, window_id}`. Keep the existing session, window `bounds`, foreground fixture, phases, and
+action-grounding fields.
 
 Prepare two distinct native Inkscape processes for `purpose: "apps"`, and
 three for `purpose: "capacity"`. This runner consumes prelaunched targets.

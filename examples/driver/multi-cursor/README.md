@@ -73,7 +73,7 @@ cargo build -p cua-driver --manifest-path ..\..\libs\cua-driver\rust\Cargo.toml
 
 The orchestrator starts the cua-driver daemon, launches + positions all five
 windows, and fans every center action out to the four corners over four
-concurrent `cua-driver call` sessions (`crimson` / `amber` / `aqua` /
+concurrent connections to the daemon (`crimson` / `amber` / `aqua` /
 `mint_lime` → four cursor colours). Close the center window (or kill the
 orchestrator) to tear everything down. A Windows Job Object kills the whole
 tree, so nothing is orphaned.

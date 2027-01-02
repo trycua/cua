@@ -5,7 +5,7 @@
 //! of the driver's own element projection, including non-integer DPI scaling.
 use cua_driver_testkit::ToolResponse;
 #[cfg(not(target_os = "macos"))]
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 pub type Rect = (f64, f64, f64, f64);
 
@@ -26,7 +26,7 @@ fn bounds(frame: &serde_json::Value) -> Rect {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn window_bounds(driver: &mut McpDriver, pid: u32, wid: u64) -> Rect {
+pub fn window_bounds(driver: &mut DaemonDriver, pid: u32, wid: u64) -> Rect {
     let response = driver.call("list_windows", serde_json::json!({"pid":pid}));
     let window = response.structured()["windows"]
         .as_array()

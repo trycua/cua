@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cua_driver_core::ipc::lanes;
-use cua_driver_live::SdkAdapter;
+use cua_driver_core::ipc::policy_host::{self, Bridge};
+use cua_driver_live::{SdkAdapter, Sessions};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::{oneshot, Mutex};
 
-use super::grants::{self, GrantCoordinator};
 use super::listener::Client;
 use super::{DaemonRequest, DaemonResponse};
 
@@ -24,20 +24,27 @@ pub(super) struct Service {
     sdk: Arc<SdkAdapter>,
     shutdown: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     resumable: TrustedResumeRegistry,
-    pub(super) grants: GrantCoordinator,
+    /// The sessions of CLI commands, which outlive each command.
+    sessions: Sessions,
+    /// Where the embedding app attaches its policy hook.
+    policy_host: Option<Arc<Bridge>>,
     #[cfg(target_os = "macos")]
     display_frame_root: Option<std::path::PathBuf>,
 }
 
 impl Service {
     /// The receiver resolves once a client asks the daemon to shut down.
-    pub(super) fn new(sdk: Arc<SdkAdapter>) -> (Self, oneshot::Receiver<()>) {
+    pub(super) fn new(
+        sdk: Arc<SdkAdapter>,
+        policy_host: Option<Arc<Bridge>>,
+    ) -> (Self, oneshot::Receiver<()>) {
         let (shutdown, requested) = oneshot::channel();
         let service = Self {
             sdk,
             shutdown: Arc::new(Mutex::new(Some(shutdown))),
             resumable: TrustedResumeRegistry::default(),
-            grants: GrantCoordinator::new(),
+            sessions: Sessions::default(),
+            policy_host,
             #[cfg(target_os = "macos")]
             display_frame_root: None,
         };
@@ -50,6 +57,12 @@ impl Service {
     pub(super) fn with_display_frame_root(mut self, root: Option<std::path::PathBuf>) -> Self {
         self.display_frame_root = root;
         self
+    }
+
+    /// End every session, then the runtime. Call once no connection is left.
+    pub(super) async fn shutdown(self) -> Result<(), String> {
+        self.sessions.stop_all().await;
+        self.sdk.shutdown().await.map_err(|error| error.to_string())
     }
 
     /// Serve one authenticated client until it disconnects.
@@ -144,9 +157,23 @@ impl Connection {
                 // protocol, so they never return here.
                 "session_begin" if request.args.is_some() => match self.lane_surface(request) {
                     Ok(surface) => {
-                        let sdk = self.service.sdk.clone();
-                        let _ = cua_driver_live::accept(sdk, surface, ahead.chain(reader), writer)
-                            .await;
+                        let Service { sdk, sessions, .. } = &self.service;
+                        let reader = ahead.chain(reader);
+                        let _ =
+                            cua_driver_live::accept(sdk.clone(), sessions, surface, reader, writer)
+                                .await;
+                        return;
+                    }
+                    Err(refusal) => refusal,
+                },
+                policy_host::METHOD => match self.policy_seat() {
+                    Ok(seat) => {
+                        let accepted = DaemonResponse::ok(json!({"policy_host": true}));
+                        if reply(&mut writer, accepted).await.is_ok() {
+                            if let Err(error) = seat.serve(ahead.chain(reader), writer).await {
+                                tracing::warn!("policy host channel closed: {error}");
+                            }
+                        }
                         return;
                     }
                     Err(refusal) => refusal,
@@ -177,6 +204,40 @@ impl Connection {
             if reply(&mut writer, response).await.is_err() {
                 return;
             }
+        }
+    }
+
+    /// The policy hook belongs to the app that started this daemon. Nothing
+    /// else on this account may answer for it.
+    fn policy_seat(&self) -> Result<policy_host::Seat, DaemonResponse> {
+        let bridge = self.service.policy_host.as_ref();
+        let bridge = bridge.filter(|_| self.is_embedded_host).ok_or_else(|| {
+            DaemonResponse::err(
+                "only the app that embeds this daemon can be its policy host",
+                77,
+            )
+        })?;
+        bridge
+            .claim()
+            .map_err(|error| DaemonResponse::err(error, 65))
+    }
+
+    /// `cua-driver session list|start|stop`.
+    async fn session(&self, args: Option<Value>) -> Result<Value, String> {
+        let Service { sdk, sessions, .. } = &self.service;
+        let args = args.unwrap_or_default();
+        let name = || args["name"].as_str().ok_or("session needs a name");
+        match args["action"].as_str() {
+            Some("list") => Ok(sessions.list()),
+            Some("start") => {
+                sessions.start(sdk, name()?)?;
+                Ok(json!({"session": name()?, "started": true}))
+            }
+            Some("stop") => {
+                let stopped = sessions.stop(name()?).await;
+                Ok(json!({"session": name()?, "stopped": stopped}))
+            }
+            _ => Err("session needs an action: list, start or stop".into()),
         }
     }
 
@@ -211,30 +272,10 @@ impl Connection {
                     .map(DaemonResponse::ok)
                     .unwrap_or_else(|| DaemonResponse::err(format!("Unknown tool: {name}"), 64))
             }
-            "authorization_status" => {
-                DaemonResponse::ok(service_authorization_status(self.is_embedded_host))
+            "policy_status" => {
+                DaemonResponse::ok(policy_status(self.service.policy_host.as_deref()))
             }
-            "grant_challenge" | "grant_authorization" => {
-                if let Err(refusal) = grants::check_grant_ipc_allowed(
-                    cua_driver_core::restrictions::configured_permission_mode(),
-                    cua_driver_core::embedded_mode(),
-                    self.is_embedded_host,
-                    self.is_fresh(),
-                ) {
-                    return refusal;
-                }
-                let args = request.args.unwrap_or_else(empty_object);
-                let result = if request.method == "grant_challenge" {
-                    self.service.grants.challenge(args).await
-                } else {
-                    self.service.grants.authorize(args).await
-                };
-                result.map_or_else(|refusal| refusal, DaemonResponse::ok)
-            }
-            "revoke_authorization" => {
-                let args = request.args.unwrap_or_default();
-                respond(grants::revoke(sdk, &args).await, 64)
-            }
+            "session" => respond(self.session(request.args).await, 64),
             "call" => {
                 #[cfg(target_os = "macos")]
                 if request.name.as_deref() == Some("get_window_state") {
@@ -485,32 +526,24 @@ fn daemon_metadata_response(
     DaemonResponse::ok(serde_json::to_value(metadata).expect("daemon metadata is serializable"))
 }
 
-fn service_authorization_status(trusted_host_connection: bool) -> Value {
-    let mut status = cua_driver_core::restrictions::status_json_with_provider(None);
-    let object = status
-        .as_object_mut()
-        .expect("authorization status is always an object");
+/// What `status`, `doctor` and an embedding app read about this daemon.
+fn policy_status(policy_host: Option<&Bridge>) -> Value {
+    let mut status = cua_driver_core::HostPolicy::status_json();
+    status["policy_host"] = json!(match policy_host {
+        None => "unavailable",
+        Some(bridge) if bridge.is_attached() => "attached",
+        Some(_) => "detached",
+    });
     #[cfg(target_os = "macos")]
     {
         let readiness = platform_macos::capture::capture_readiness();
-        object.insert("capture_ready".into(), json!(readiness.ready));
+        status["capture_ready"] = json!(readiness.ready);
         if let Some(reason) = readiness.reason {
-            object.insert("capture_ready_reason".into(), json!(reason));
+            status["capture_ready_reason"] = json!(reason);
         }
         if let Some(warmup_ms) = readiness.warmup_ms {
-            object.insert("capture_warmup_ms".into(), json!(warmup_ms));
+            status["capture_warmup_ms"] = json!(warmup_ms);
         }
-    }
-    if trusted_host_connection {
-        object.extend([
-            ("session_mode_delegation_enabled".into(), json!(true)),
-            ("session_mode_delegation_ready".into(), json!(true)),
-            ("session_mode_delegation_blocker".into(), Value::Null),
-            (
-                "session_mode_binding".into(),
-                json!("authenticated_embedded_host_connection"),
-            ),
-        ]);
     }
     status
 }
@@ -688,7 +721,7 @@ mod session_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ended_session_and_runtime_revocation_are_gated() {
+    async fn an_ended_session_is_gated_until_it_starts_again() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (_driver, sdk, calls) = crate::probe_sdk().await;
         let daemon = TestDaemon::start(sdk).await;
@@ -719,19 +752,6 @@ mod session_tests {
         assert!(ran(&daemon.send(probe(None, session)).await));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // Revoking everything ends the session for the adapter's own record
-        // as well, and suspends the runtime for calls without a label.
-        let revoke_all = DaemonRequest {
-            args: Some(json!({"all": true})),
-            ..DaemonRequest::new("revoke_authorization")
-        };
-        assert!(daemon.send(revoke_all).await.ok);
-        let revoked = refusal(&daemon.send(probe(None, session)).await);
-        assert_eq!(revoked["code"], "session_ended");
-        let anonymous = request("call", Some("list_windows"), None, None);
-        let suspended = refusal(&daemon.send(anonymous).await);
-        assert_eq!(suspended["code"], "authorization_suspended");
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a revoked call ran");
         daemon.stop().await;
     }
 
@@ -864,7 +884,7 @@ mod disconnect_tests {
 
         let _guard = crate::test_runtime_lock().lock().await;
         let (_driver, sdk) = crate::test_support::host_sdk(register).await;
-        let (service, _shutdown) = Service::new(sdk);
+        let (service, _shutdown) = Service::new(sdk, None);
         let dir = cua_driver_testkit::socket_tempdir().unwrap();
         let path = dir.path().join("d.sock");
         let mut listener = Listener::bind(path.to_str().unwrap(), None).unwrap();
@@ -878,10 +898,8 @@ mod disconnect_tests {
             if method == "trusted_session_call" {
                 let options = cua_driver_sdk::TrustedSessionOptions {
                     public_session: "eof-test".into(),
-                    mode: cua_driver_sdk::SessionPermissionMode::Standard,
                     ttl_seconds: 60,
                     idle_ttl_seconds: 30,
-                    capability_manifest_path: None,
                 };
                 let begin = json!({"method":"trusted_session_begin","args":options});
                 socket
@@ -1105,7 +1123,7 @@ mod permission_gate_tests {
     }
 
     /// A pending gate answers `permissions_pending` even for an unknown tool,
-    /// an ended session or a call authorization would refuse. Each of those
+    /// an ended session or a call policy would refuse. Each of those
     /// keeps its own answer once the gate opens.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1123,7 +1141,7 @@ mod permission_gate_tests {
         let probe = |session| call("list_windows", serde_json::json!({}), session);
         let ended = Some("pending-ended-session");
         let unknown = || call("no_such_tool", serde_json::json!({}), None);
-        let unauthorized = || {
+        let own_process_click = || {
             let own_process = serde_json::json!({"pid": std::process::id(), "x": 1, "y": 1});
             call("click", own_process, None)
         };
@@ -1145,7 +1163,7 @@ mod permission_gate_tests {
             refusal_code(&proxied.result.unwrap()),
             Some("permissions_pending")
         );
-        for request in [probe(None), unknown(), probe(ended), unauthorized()] {
+        for request in [probe(None), unknown(), probe(ended), own_process_click()] {
             let pending = daemon.send(request).await;
             assert_eq!((pending.ok, pending.exit_code), (false, Some(75)));
             let error = pending.error.unwrap();
@@ -1162,7 +1180,7 @@ mod permission_gate_tests {
         );
         for (request, code, text) in [
             (unknown(), 64, "Unknown tool: no_such_tool"),
-            (unauthorized(), 1, "own authorization process"),
+            (own_process_click(), 1, "input to its own process"),
         ] {
             let refused = daemon.send(request).await;
             assert_eq!(refused.exit_code, Some(code), "{:?}", refused.error);
@@ -1216,10 +1234,8 @@ mod permission_gate_tests {
         let (driver, sdk, calls) = crate::probe_sdk().await;
         let options = cua_driver_sdk::TrustedSessionOptions {
             public_session: "pending-trusted".into(),
-            mode: cua_driver_sdk::SessionPermissionMode::Standard,
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
-            capability_manifest_path: None,
         };
         // The `trusted_session_call` arm calls this bound session directly.
         let connection = bind_trusted_connection(&sdk, options, "trusted-pending".into())
@@ -1251,7 +1267,7 @@ mod permission_gate_tests {
 #[cfg(test)]
 mod trusted_resume_tests {
     use super::{take_trusted_resume_record, TrustedResumeRecord, TrustedResumeRegistry};
-    use cua_driver_sdk::{SessionPermissionMode, TrustedSessionOptions};
+    use cua_driver_sdk::TrustedSessionOptions;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1261,10 +1277,8 @@ mod trusted_resume_tests {
         TrustedResumeRecord {
             options: TrustedSessionOptions {
                 public_session: "public-test".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             },
             transport_session: transport_session.into(),
             expires_at,
@@ -1310,7 +1324,7 @@ mod display_frame_metadata_tests {
     async fn metadata_advertises_display_frame_handoff_only_when_enabled() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (_driver, sdk, _calls) = crate::probe_sdk().await;
-        let (default_service, _) = Service::new(Arc::clone(&sdk));
+        let (default_service, _) = Service::new(Arc::clone(&sdk), None);
         assert!(default_service.display_frame_root.is_none());
         let without = daemon_metadata_response(&sdk, false);
         assert!(without.ok);
@@ -1320,7 +1334,7 @@ mod display_frame_metadata_tests {
         assert!(without.get("window_frame_handoff").is_none());
         assert!(without.get("window_frame_info_version").is_none());
 
-        let (custom_service, _) = Service::new(Arc::clone(&sdk));
+        let (custom_service, _) = Service::new(Arc::clone(&sdk), None);
         let custom_service =
             custom_service.with_display_frame_root(Some(PathBuf::from("/var/tmp/sockdir")));
         assert!(custom_service.display_frame_root.is_some());
@@ -1436,27 +1450,149 @@ mod display_frame_metadata_tests {
     }
 }
 
-#[cfg(test)]
-mod service_authorization_status_tests {
-    use super::service_authorization_status;
+#[cfg(all(test, unix))]
+mod endpoint_tests {
+    use super::*;
+    use crate::test_support::TestDaemon;
 
-    #[test]
-    fn only_an_embedded_authenticated_service_reports_binding_ready() {
-        let standalone = service_authorization_status(false);
-        assert_eq!(standalone["session_mode_delegation_ready"], false);
-        #[cfg(target_os = "macos")]
-        assert_eq!(standalone["capture_ready"], false);
+    async fn ask(daemon: &TestDaemon, method: &str, args: Value) -> DaemonResponse {
+        let args = Some(args);
+        daemon
+            .send(DaemonRequest {
+                args,
+                ..DaemonRequest::new(method)
+            })
+            .await
+    }
 
-        let embedded = service_authorization_status(true);
-        assert_eq!(embedded["session_mode_delegation_enabled"], true);
-        assert_eq!(embedded["session_mode_delegation_ready"], true);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_are_listed_started_and_stopped_by_name() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        let names = async || -> Vec<String> {
+            let list = ask(&daemon, "session", json!({"action":"list"})).await;
+            let rows = list.result.unwrap()["sessions"].as_array().unwrap().clone();
+            let names = rows.iter().map(|row| row["session"].as_str().unwrap());
+            names.map(str::to_owned).collect()
+        };
+        assert!(names().await.is_empty());
+        let started = ask(&daemon, "session", json!({"action":"start","name":"mail"})).await;
         assert_eq!(
-            embedded["session_mode_delegation_blocker"],
-            serde_json::Value::Null
+            started.result.unwrap(),
+            json!({"session":"mail","started":true})
         );
+        assert_eq!(names().await, ["mail"]);
+        for stopped in [true, false] {
+            let reply = ask(&daemon, "session", json!({"action":"stop","name":"mail"})).await;
+            assert_eq!(reply.result.unwrap()["stopped"], stopped);
+        }
+        assert!(names().await.is_empty());
+        for bad in [
+            json!({}),
+            json!({"action":"start"}),
+            json!({"action":"start","name":" "}),
+            json!({"action":"end","name":"mail"}),
+        ] {
+            let refused = ask(&daemon, "session", bad.clone()).await;
+            assert_eq!(refused.exit_code, Some(64), "{bad}");
+        }
+        daemon.stop().await;
+    }
+
+    /// The permission engine is gone from the wire, not hidden behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retired_methods_are_unknown_and_policy_is_read_only() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        for method in [
+            "authorization_status",
+            "grant_challenge",
+            "grant_authorization",
+            "revoke_authorization",
+        ] {
+            let error = ask(&daemon, method, json!({})).await.error.unwrap();
+            assert_eq!(error, format!("Unknown method: {method}"));
+        }
+        let status = ask(&daemon, "policy_status", json!({}))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(status["policy_valid"], true);
+        assert_eq!(status["policy"]["desktop"], true);
+        assert_eq!(status["policy_host"], "unavailable");
+        // Any program of this user can connect. None can become the host.
+        let refused = ask(&daemon, policy_host::METHOD, json!({})).await;
+        assert_eq!(refused.exit_code, Some(77), "{refused:?}");
+        daemon.stop().await;
+    }
+
+    /// The same socket, answered by the app that embeds the daemon.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_embedding_app_decides_about_every_call_over_the_socket() {
+        use crate::serve::listener::Listener;
+        use cua_driver_core::{HostAction, HostDecision, HostPolicyHook};
+
+        struct NoLists;
+        #[async_trait::async_trait]
+        impl HostPolicyHook for NoLists {
+            async fn decide(&self, action: &HostAction) -> HostDecision {
+                match action.verb.as_str() {
+                    "list_windows" if action.read_only => HostDecision::Deny {
+                        reason: "not now".into(),
+                    },
+                    _ => HostDecision::Allow,
+                }
+            }
+        }
+
+        let _guard = crate::test_runtime_lock().lock().await;
+        let bridge = Bridge::new(false);
+        let (_driver, sdk, calls) = crate::test_support::hooked_sdk(bridge.clone()).await;
+        let (service, _shutdown) = Service::new(sdk.clone(), Some(bridge));
+        let dir = cua_driver_testkit::socket_tempdir().unwrap();
+        let path = dir.path().join("d.sock");
+        let path = path.to_str().unwrap().to_owned();
+        let mut listener = Listener::bind(&path, None).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let mut client = listener.accept().await.unwrap();
+                // Host and daemon share a process here.
+                client.is_embedded_host = true;
+                tokio::spawn(service.clone().serve(client));
+            }
+        });
+        let call = || {
+            let request = DaemonRequest {
+                name: Some("list_windows".into()),
+                args: Some(json!({})),
+                ..DaemonRequest::new("call")
+            };
+            cua_driver_live::invoke_daemon_tool(&sdk, request)
+        };
+        let refusal = |reply: DaemonResponse| {
+            let text = serde_json::to_string(&reply).unwrap();
+            assert!(text.contains("denied_by_host"), "{text}");
+            text
+        };
+        assert!(call().await.ok, "no host has asked to decide yet");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let answering = policy_host::attach(&path, Arc::new(NoLists)).await.unwrap();
+        let answering = tokio::spawn(answering);
+        assert!(refusal(call().await).contains("not now"));
+        assert!(policy_host::attach(&path, Arc::new(NoLists)).await.is_err());
+
+        answering.abort();
+        let _ = answering.await;
+        refusal(call().await);
         assert_eq!(
-            embedded["session_mode_binding"],
-            "authenticated_embedded_host_connection"
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a refused call ran"
         );
+        server.abort();
+        sdk.shutdown().await.unwrap();
     }
 }

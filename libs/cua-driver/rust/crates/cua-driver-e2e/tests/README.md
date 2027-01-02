@@ -168,7 +168,6 @@ desktop state outside the repo-local fixtures:
   handoff behavior. Run it through the cross-platform
   `scripts/ci/run-rust-standalone-browser-e2e.sh`, which stages the Electron
   foreground sentinel when needed and opts pure Wayland runs into the native
-  backend. Non-macOS runs prove that standard mode refuses existing-profile
-  attachment before running the authorized success rows with a disposable
-  unrestricted daemon. The macOS Lume `run-all.sh` acceptance run always
-  includes the success rows.
+  backend. Every run first proves that a host policy without
+  `existing_browser_profiles` refuses that attachment, then runs the success rows.
+  The macOS Lume `run-all.sh` acceptance run always includes them.

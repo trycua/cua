@@ -55,10 +55,10 @@ from desktop_faults import _identity, _same_compositor, _hypr
 from input_config_toggle import ENABLED, DISABLED
 from driver_input_live import state, wait_for, wm
 from primary_trace import Trace, analyze
-from production_cancel_proof import (PROFILE, active_drags, call_drag, close_owned,
+from production_cancel_proof import (active_drags, call_drag, close_owned,
     grounded_snapshot, poll_active, prepare_drag, stopped_prefix, verify_recovery_cleanup)
 from production_geometry_fault_proof import recover, fault_outcome, validate_plan as geometry_plan
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, primary_acknowledgement, provenance,
     require_primary_active, trace_interval)
 from realapp_proof import cleanup_all, released_synthetic_input
@@ -656,7 +656,7 @@ def run(args):
     def launch(name):
         directory = args.evidence / name
         directory.mkdir()
-        return DirectMCP(args.driver, directory, PROFILE)
+        return DirectDriver(args.driver, directory)
     try:
         plan = json.loads(args.plan.read_text())
         save('plan.json', plan)

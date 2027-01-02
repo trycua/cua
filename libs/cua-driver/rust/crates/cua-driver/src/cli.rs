@@ -8,6 +8,8 @@
 //! all derive from it.
 
 pub mod args;
+mod call;
+mod client;
 pub mod config;
 pub mod daemon;
 mod docs;
@@ -15,12 +17,12 @@ mod manifest;
 mod mcp_config;
 pub mod permissions;
 pub mod recording;
-mod session;
-pub mod tools;
+mod terminal;
 mod update;
-mod vnc;
 
-use args::{Cli, Cmd, KwinCommand, PermissionsCommand, TelemetryCommand};
+use args::{
+    AppsCommand, Cli, Cmd, KwinCommand, PermissionsCommand, SessionCommand, TelemetryCommand,
+};
 use clap::{CommandFactory as _, FromArgMatches as _};
 use std::sync::Mutex;
 
@@ -64,9 +66,6 @@ fn exit_with(error: clap::Error) -> ! {
     crate::broken_pipe::install();
     if error.use_stderr() {
         eprint!("{error}");
-        if let Some(hint) = args::serve_only_hint(&error) {
-            eprintln!("\n{hint}");
-        }
         exit(USAGE_EXIT);
     }
     print!("{error}");
@@ -74,7 +73,7 @@ fn exit_with(error: clap::Error) -> ! {
 }
 
 /// Parse `argv` (without the program name), and name the command for
-/// telemetry. Neither a tool name nor any argument is part of that name.
+/// telemetry. No argument is part of that name.
 fn parse(argv: Vec<String>) -> Result<(Cli, String), clap::Error> {
     let definition = Cli::command();
     let argv = argv
@@ -85,15 +84,12 @@ fn parse(argv: Vec<String>) -> Result<(Cli, String), clap::Error> {
     let matches =
         definition.try_get_matches_from(std::iter::once("cua-driver".into()).chain(argv))?;
     let cli = Cli::from_arg_matches(&matches)?;
-    let name = match (&cli.command, matches.subcommand_name()) {
-        (Some(Cmd::Tool(_)), _) => "call",
-        (_, name) => name.unwrap_or("mcp"),
-    };
+    let name = matches.subcommand_name().unwrap_or("mcp");
     Ok((cli, name.replace('-', "_")))
 }
 
 /// Saved MCP configurations put options before the command
-/// (`--socket /s mcp`) or leave `mcp` out (`--legacy-mcp`). Move such options
+/// (`--socket /s mcp`) or leave `mcp` out (`--embedded`). Move such options
 /// behind the innermost command that takes them, for clap to check there.
 fn options_after_command(root: &clap::Command, argv: Vec<String>) -> Vec<String> {
     let mut path: Vec<(String, &clap::Command, Vec<String>)> = Vec::new();
@@ -116,8 +112,8 @@ fn options_after_command(root: &clap::Command, argv: Vec<String>) -> Vec<String>
         let parent = path.last().map_or(root, |(_, command, _)| *command);
         let command = match parent.find_subcommand(&word) {
             Some(command) => command,
-            // Any other first word is a tool name.
-            None if path.is_empty() => root.find_subcommand("call").expect("`call` exists"),
+            // clap names the unknown command.
+            None if path.is_empty() => return argv,
             None => break,
         };
         words.next();
@@ -189,11 +185,8 @@ pub fn run() -> Option<Command> {
             }
             return Some(Command::Mcp(McpOptions::default()));
         }
-        Some(Cmd::Mcp(options) | Cmd::Live(options)) => {
+        Some(Cmd::Mcp(options)) => {
             options.export_environment();
-            if let Some(warning) = options.foreground_direct_warning(cfg!(target_os = "macos")) {
-                eprintln!("{warning}");
-            }
             return Some(Command::Mcp(options));
         }
         Some(Cmd::Serve(options)) => {
@@ -211,21 +204,44 @@ pub fn run() -> Option<Command> {
 }
 
 fn run_finite(command: Cmd) {
-    let inventory = crate::inspect_tools_without_runtime;
     match command {
-        Cmd::Mcp(_) | Cmd::Live(_) | Cmd::Serve(_) => unreachable!("long-lived commands return to main"),
+        Cmd::Mcp(_) | Cmd::Serve(_) => unreachable!("long-lived commands return to main"),
         Cmd::Version => println!("cua-driver {}", env!("CARGO_PKG_VERSION")),
-        Cmd::ListTools => tools::list(&inventory()),
-        Cmd::Describe { tool } => tools::describe(&inventory(), &tool),
-        Cmd::Call(call) => tools::call(call),
-        Cmd::Tool(words) => match args::shorthand_call(words) {
-            Ok(call) if tools::is_registered(&inventory(), &call.tool) => tools::call(call),
-            Ok(call) => usage(format!(
-                "error: '{}' is neither a command nor a tool. See `cua-driver --help` and `cua-driver list-tools`.",
-                call.tool
-            )),
-            Err(error) => exit_with(error),
-        },
+        Cmd::Apps { call, command } => {
+            let focus = matches!(
+                command,
+                Some(
+                    AppsCommand::Select { focus: true, .. }
+                        | AppsCommand::Launch { focus: true, .. }
+                        | AppsCommand::Open { focus: true, .. }
+                )
+            );
+            call::run(
+                "apps",
+                &call,
+                None,
+                focus,
+                call::apps_args(command.as_ref()),
+            );
+        }
+        Cmd::Computer {
+            call,
+            picture,
+            observe,
+            command,
+        } => {
+            let args = call::computer_args(command.as_ref(), &observe, &picture);
+            call::run("computer", &call, Some(&picture), false, args);
+        }
+        Cmd::Browser {
+            call,
+            picture,
+            page,
+            command,
+        } => {
+            let args = call::browser_args(command.as_ref(), &page, &picture);
+            call::run("browser", &call, Some(&picture), false, args);
+        }
         Cmd::Stop {
             socket,
             expected_pid,
@@ -236,33 +252,28 @@ fn run_finite(command: Cmd) {
         Cmd::Status { socket, pid_file } => {
             crate::serve::run_status_cmd(&socket.path(), pid_file.as_deref())
         }
-        Cmd::Sessions { daemon, command } => {
-            session::run(
-                &daemon.socket.path(),
-                daemon.json,
-                command.unwrap_or_default(),
-            );
+        Cmd::Session { daemon, command } => {
+            let socket = daemon.socket.path();
+            let named = |name: Option<String>| {
+                terminal::session(name.as_deref())
+                    .unwrap_or_else(|error| usage(format!("error: {error}")))
+            };
+            match command.unwrap_or_default() {
+                SessionCommand::List => crate::serve::run_session_list_cmd(&socket, daemon.json),
+                SessionCommand::Start { name } => {
+                    crate::serve::run_session_cmd(&socket, "start", &named(name), daemon.json)
+                }
+                SessionCommand::Stop { name } => {
+                    crate::serve::run_session_cmd(&socket, "stop", &named(name), daemon.json)
+                }
+            }
         }
-        Cmd::Grant { daemon, command } => crate::grant::run_grant_cmd(
-            command.unwrap_or_default(),
-            &daemon.socket.path(),
-            daemon.json,
-        ),
-        Cmd::Revoke(revoke) => crate::serve::run_revoke_cmd(
-            &revoke.daemon.socket.path(),
-            revoke.session.as_deref(),
-            revoke.all,
-            revoke.grant.as_deref(),
-            &revoke.browser,
-            revoke.daemon.json,
-        ),
         Cmd::Permissions { status, command } => {
             match command.unwrap_or(PermissionsCommand::Status(status)) {
                 PermissionsCommand::Status(daemon) => {
                     permissions::status(daemon.json, daemon.socket.as_deref())
                 }
                 PermissionsCommand::Grant => permissions::grant(),
-                PermissionsCommand::Vnc { server, command } => vnc::run(server, command),
             }
         }
         Cmd::Recording { socket, command } => {
@@ -284,14 +295,15 @@ fn run_finite(command: Cmd) {
         Cmd::Channel { json, command } => update::channel(command.unwrap_or_default(), json),
         Cmd::Connect(options) => crate::connect::run_connect(
             &[options.clients, options.client].concat(),
-            &inventory(),
+            &cua_driver_live::tool_list(),
             options.dry_run,
             options.replace,
             options.json,
         ),
-        Cmd::McpConfig(options) => {
-            mcp_config::run(options.name.or(options.client).as_deref(), options.no_skills)
-        }
+        Cmd::McpConfig(options) => mcp_config::run(
+            options.name.or(options.client).as_deref(),
+            options.no_skills,
+        ),
         Cmd::Skills { command } => crate::skills::run(command.unwrap_or_default()),
         Cmd::Manifest { pretty } => print_json(&manifest::build(), pretty),
         Cmd::Doctor(args) | Cmd::Test(args) | Cmd::Diagnose(args) => {
@@ -307,12 +319,11 @@ fn run_finite(command: Cmd) {
         }
         Cmd::Autostart { command } => crate::autostart::run_autostart_cmd(command),
         Cmd::KwinCapture { command } => run_kwin_capture_cmd(command.unwrap_or_default()),
-        Cmd::Perception { command } => crate::perception_cli::run(command),
         Cmd::DumpDocs { kind, pretty } => {
             let docs = match kind.as_str() {
                 "cli" => docs::cli(),
-                "mcp" => tools::docs(&inventory()),
-                _ => serde_json::json!({ "cli": docs::cli(), "mcp": tools::docs(&inventory()) }),
+                "mcp" => docs::mcp(),
+                _ => serde_json::json!({ "cli": docs::cli(), "mcp": docs::mcp() }),
             };
             print_json(&docs, pretty);
         }
@@ -351,7 +362,7 @@ cua-driver: bare invocation defaults to the MCP server, which reads
 JSON-RPC from stdin. From a terminal that looks like a hang.
 
 You probably meant one of:
-  cua-driver list-tools                           # available tools
+  cua-driver apps                                 # apps, windows, displays
   cua-driver status                               # check the daemon
   cua-driver --help                               # everything else
 
@@ -393,44 +404,41 @@ mod tests {
     fn launcher_argv_parses() {
         for line in [
             // EmbeddedCuaDriverHost::serve_args and the Spaces supervisor.
-            "serve --embedded --parent-liveness-stdio --no-permissions-gate --socket /s --host-bundle-id com.example --permission-mode standard --capability-manifest /m.yaml --approve-capability-manifest --dangerously-bypass-approvals --no-overlay",
-            "serve --no-automation-prompts --grant existing-profile --idle-hide-ms 0",
+            "serve --embedded --parent-liveness-stdio --socket /s --host-bundle-id com.example --no-overlay",
+            "serve --pid-file /p --idle-hide-ms 0",
             "serve -psn_0_12345",
             "-psn_0_12345",
             "mcp --embedded --socket /s --host-bundle-id com.example",
-            "mcp --legacy-mcp --socket /s",
+            // What Cua Live writes into agent configurations.
+            "mcp --live --embedded --socket /s",
             "mcp --direct --no-overlay --idle-hide-ms 200",
             "status --socket=-odd --pid-file /p",
             "stop --socket /s --expected-pid 42",
-            "sessions --json",
-            "sessions list --json --socket /s",
-            "session start",
-            "session start --session run-1 --json",
-            "sessions get --session run-1",
-            "session end --socket /s",
+            "apps --json --session mail --socket /s",
+            "apps select desktop --display 2 --json",
+            "computer --query a|b --image-only --json",
+            "computer click --row 4 --foreground --out a.png",
+            "computer --json click --point 1,2",
+            "computer desktop --display 2",
+            "computer --args -",
+            "browser click --selector #go --profile isolated:work",
+            "session",
+            "session list --json",
+            "session start mail",
+            "session stop",
             "permissions --json --socket /s",
             "permissions status --json",
             "permissions grant",
-            "permissions vnc shot s.png --server mac:5901",
-            "permissions vnc --server mac click 10 20 --label=Accessibility",
-            "permissions vnc type-env VM_PASSWORD",
             "recording",
             "recording render in out.mp4 --scale 2 --no-zoom --fast-forward",
             "config set max_image_dimension -1",
             "config --socket /s get image.format",
-            "grant",
-            "grant existing-profile --browser chrome --browser edge --ttl 30m",
-            "grant revoke existing-profile --json",
-            "revoke --grant existing-profile --browser chrome",
-            "perception parse --image a.png --capture c.json --json",
             "kwin-capture on --override-portal-deny",
             "autostart kick",
             // What the UAC relaunch in autostart.rs runs.
             "autostart enable --elevated",
             "telemetry install-event",
             "dump-docs --type cli -p",
-            "call click {} --socket /s --screenshot-out-file a.png",
-            "call click {} --session run-1",
             "update --apply --json",
             "check-update --json --no-cache",
             "channel",
@@ -466,45 +474,29 @@ mod tests {
         for line in [
             "status --sokcet /s",
             "status --socket",
-            "serve --permision-mode bounded",
+            "serve --pidfile /p",
             "serve -psn_0_x",
-            "sessions --json=yes",
-            "session start run-1",
-            "session list --session run-1",
-            "call click {} --session",
-            "call click {} --session=",
+            "session --json=yes",
             "stop --expected-pid 0",
             "permissions grant --socket /s",
             "permissions --socket /s grant",
-            "permissions vnc",
-            "permissions vnc --socket /s",
-            "permissions vnc paste x",
-            "permissions vnc shot",
-            "permissions vnc shot s.png --socket /s",
-            "permissions vnc shot s.png --label x",
-            // A password belongs in the environment, not in the process list.
-            "permissions vnc shot s.png --password x",
-            "permissions vnc click 1 2",
-            "permissions vnc click 1 2 --label=",
-            "permissions vnc click 1 -2 --label x",
-            "permissions vnc click 1 65536 --label x",
-            "revoke",
+            "session start a b",
+            "apps select TextEdit",
+            "computer click",
+            "computer click --row 1 --name Save",
+            "computer click --point 1",
+            "computer click --point -1,2",
+            "computer type x --replace",
+            "computer type x --point 1,2 --replace",
+            "computer scroll down",
+            "computer scroll sideways --at 1,2",
+            "browser click --selector a --point 1,2",
+            "browser cdp Page.reload []",
             // A misspelled guard must not stop the daemon without its check.
             "stop --expected-pidd 1",
-            "revoke --session s --grant existing-profile",
-            "revoke --all --grant existing-profile",
-            "revoke --session s --browser chrome",
-            "revoke --all --session s",
-            "revoke --all --browser chrome",
-            "grant status --ttl 5m",
-            "grant status --browser chrome",
-            "grant revoke",
-            "grant existing-profile --yes",
             "recording start",
-            "perception parse --image a.png --json",
             "autostart",
             "autostart bogus",
-            "perception parse --image a.png --capture c.json --json --bogus",
             "--bogus",
             "update --aply",
             "check-update --apply",
@@ -519,13 +511,117 @@ mod tests {
             "--bogus mcp",
             "--socket",
             "--json",
-            "--permission-mode bounded mcp",
             // `status` never had `--json`.
             "--json status",
-            "live",
         ] {
             assert!(parse_line(line).is_err(), "{line}");
         }
+    }
+
+    /// The host decides what the driver may do, so nothing here can. None of
+    /// these may come back as an accepted flag that does nothing.
+    /// Shell words of one line, without expansion. `None` for other programs.
+    fn driver_command(line: &str) -> Option<Vec<String>> {
+        let (mut words, mut word, mut quote, mut open) = (vec![], String::new(), None, false);
+        for c in line.trim().chars() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (None, '"' | '\'') => (quote, open) = (Some(c), true),
+                (None, '#') if word.is_empty() => break,
+                (None, c) if c.is_whitespace() => {
+                    if open || !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                        open = false;
+                    }
+                }
+                (_, c) => word.push(c),
+            }
+        }
+        if open || !word.is_empty() {
+            words.push(word);
+        }
+        (words.first()? == "cua-driver").then_some(words)
+    }
+
+    #[test]
+    fn every_command_in_the_skill_pack_parses() {
+        let mut checked = 0;
+        for (name, text) in cua_driver_core::mcp_skills::embedded_files() {
+            let mut code = false;
+            for line in text.lines() {
+                if line.starts_with("```") {
+                    code = !code;
+                    continue;
+                }
+                let inline = line.split('`').skip(1).step_by(2).filter(|_| !code);
+                for command in inline.chain(code.then_some(line)) {
+                    // Placeholders such as <path>, [NAME] and {a|b} are prose.
+                    let Some(mut words) = driver_command(command) else {
+                        continue;
+                    };
+                    if words.len() < 2 || command.contains(['<', '[', '…']) {
+                        continue;
+                    }
+                    if let Err(error) = parse(words.split_off(1)) {
+                        use clap::error::ErrorKind::*;
+                        assert!(
+                            matches!(error.kind(), DisplayHelp | DisplayVersion)
+                                || !code && error.kind() == MissingRequiredArgument,
+                            "{name}: {command}\n{error}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 60, "only {checked} commands found");
+    }
+
+    #[test]
+    fn retired_commands_and_flags_are_unknown() {
+        for line in [
+            "serve --permission-mode standard",
+            "serve --dangerously-bypass-approvals",
+            "serve --capability-manifest /m.yaml",
+            "serve --approve-capability-manifest",
+            "serve --grant existing-profile",
+            "serve --no-permissions-gate",
+            "serve --no-automation-prompts",
+            "serve --cursor-reduced-motion on",
+            "mcp --legacy-mcp",
+            "mcp --grant existing-profile",
+            "live --pid 5",
+            "grant",
+            "revoke --all",
+            "permissions vnc",
+            "perception status",
+            "list-tools",
+            "describe click",
+            "call click {}",
+            "click {}",
+            "sessions list",
+        ] {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+        let root = Cli::command();
+        let serve = root.find_subcommand("serve").unwrap();
+        let mut flags: Vec<_> = serve
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .collect();
+        flags.sort_unstable();
+        assert_eq!(
+            flags,
+            [
+                "embedded",
+                "host-bundle-id",
+                "idle-hide-ms",
+                "no-overlay",
+                "parent-liveness-stdio",
+                "pid-file",
+                "socket",
+            ]
+        );
     }
 
     /// Every spelling on the left is in saved MCP configurations and scripts.
@@ -535,23 +631,16 @@ mod tests {
             ("--socket /tmp/x mcp", "mcp --socket /tmp/x"),
             ("--socket=/tmp/x mcp", "mcp --socket=/tmp/x"),
             (
-                "--embedded --socket /s mcp --legacy-mcp",
-                "mcp --embedded --socket /s --legacy-mcp",
+                "--embedded --socket /s mcp --live",
+                "mcp --embedded --socket /s --live",
             ),
-            ("--legacy-mcp", "mcp --legacy-mcp"),
             ("--text-only", "mcp --text-only"),
             ("--socket /tmp/x", "mcp --socket /tmp/x"),
             ("--embedded", "mcp --embedded"),
             ("--direct", "mcp --direct"),
-            (
-                "--grant existing-profile --direct",
-                "mcp --grant existing-profile --direct",
-            ),
             ("--json doctor", "doctor --json"),
             ("--socket /s stop", "stop --socket /s"),
-            ("--json sessions list", "sessions list --json"),
-            ("session start", "sessions start"),
-            ("--session run-1 click {}", "click --session run-1 {}"),
+            ("--json session list", "session list --json"),
             (
                 "--json --socket /s permissions status",
                 "permissions status --json --socket /s",
@@ -563,8 +652,11 @@ mod tests {
                 "--socket /s config get image.format",
                 "config --socket /s get image.format",
             ),
-            ("--socket /s click {}", "click --socket /s {}"),
-            ("--socket /s call click {}", "call --socket /s click {}"),
+            (
+                "--socket /s computer click --row 1",
+                "computer click --socket /s --row 1",
+            ),
+            ("--session a apps", "apps --session a"),
         ] {
             let parsed = |line| {
                 let (cli, name) = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e}"));
@@ -598,45 +690,11 @@ mod tests {
     }
 
     #[test]
-    fn the_earlier_live_spellings_still_select_a_live_session() {
-        let pid = |line: &str| match parse_line(line).map(|(cli, _)| cli.command) {
-            Ok(Some(Cmd::Mcp(options) | Cmd::Live(options))) => {
-                assert!(options.owns_runtime() || options.pid.is_some(), "{line}");
-                options.live().expect("a live session")
-            }
-            other => panic!("{line}: {other:?}"),
-        };
-        let locked = Grant {
-            pid: Some(5),
-            ..Default::default()
-        };
-        assert_eq!(pid("live --pid 5"), locked);
-        assert_eq!(pid("mcp --live --pid 5"), locked);
-        let everything = pid("live --pid 5 --foreground --image-format jpeg --image-quality 75");
-        assert!(everything.foreground);
-        assert_eq!(everything.image.quality, Some(75));
-        assert_eq!(pid("mcp --live"), Grant::default());
-        for line in [
-            "live --foreground",
-            "live --pid 5 --socket /s",
-            "live --pid 5 --text-only",
-            "mcp --live --socket /s",
-            "mcp --live --legacy-mcp",
-            "mcp --live --text-only",
-            "mcp --live --embedded",
-        ] {
-            assert!(parse_line(line).is_err(), "{line}");
-        }
-    }
-
-    #[test]
-    fn a_finite_command_is_named_without_its_tool_or_arguments() {
+    fn a_finite_command_is_named_without_its_arguments() {
         for (line, name) in [
-            ("call click {}", "call"),
-            ("private_input", "call"),
+            ("computer click --name private", "computer"),
             ("recording start /private/path", "recording"),
-            ("session start --session private", "sessions"),
-            ("list-tools", "list_tools"),
+            ("check-update", "check_update"),
             ("", "mcp"),
         ] {
             assert_eq!(parse_line(line).unwrap().1, name, "{line}");
@@ -644,70 +702,67 @@ mod tests {
     }
 
     #[test]
-    fn mcp_options_choose_the_surface_and_the_runtime() {
-        for (line, live, legacy, direct) in [
-            ("mcp", None, false, false),
-            ("mcp --direct", None, false, true),
-            ("mcp --direct --legacy-mcp", None, true, true),
+    fn mcp_options_choose_the_grant_and_the_runtime() {
+        for (line, grant, direct) in [
+            ("mcp", Grant::default(), false),
+            ("mcp --live", Grant::default(), false),
+            ("mcp --direct", Grant::default(), true),
             (
-                "mcp --foreground --grant existing-profile",
-                Some(Grant {
+                "mcp --foreground",
+                Grant {
                     foreground: true,
                     ..Default::default()
-                }),
+                },
                 false,
-                true,
+            ),
+            (
+                "mcp --allow-desktop --text-only",
+                Grant {
+                    desktop: true,
+                    text_only: true,
+                    ..Default::default()
+                },
+                false,
             ),
             (
                 "mcp --pid 5 --foreground",
-                Some(Grant {
+                Grant {
                     pid: Some(5),
                     foreground: true,
                     ..Default::default()
-                }),
-                false,
+                },
                 true,
             ),
             (
                 "mcp --socket=/s --allow-foreground --image-format jpeg --image-quality=75",
-                Some(Grant {
+                Grant {
                     allow_foreground: true,
                     image: ImageDefaults {
                         format: Some(ImageFormat::Jpeg),
                         quality: Some(75),
                     },
                     ..Default::default()
-                }),
-                false,
+                },
                 false,
             ),
         ] {
             let options = mcp(line);
-            assert_eq!(options.live(), live, "{line}");
-            assert_eq!(options.legacy_mcp, legacy, "{line}");
+            assert_eq!(options.grant(), grant, "{line}");
             assert_eq!(options.owns_runtime(), direct, "{line}");
         }
         assert_eq!(mcp("mcp --socket /s").socket.as_deref(), Some("/s"));
     }
 
-    /// Each of these would silently change what the packed surface authorizes
-    /// or returns.
     #[test]
     fn conflicting_mcp_options_are_refused() {
         for line in [
             "mcp --direct --socket /s",
-            "mcp --foreground --socket /s",
-            "mcp --foreground --embedded",
-            "mcp --allow-foreground --legacy-mcp",
-            "mcp --image-format jpeg --text-only",
             "mcp --pid 0",
             "mcp --pid 2147483648",
             "mcp --pid 5 --pid 6",
             "mcp --pid 5 --socket /s",
-            "mcp --pid 5 --text-only",
-            "mcp --pid 5 --legacy-mcp",
             "mcp --pid 5 --embedded",
-            "mcp --pid 5 --grant existing-profile",
+            "mcp --pid 5 --allow-desktop",
             "mcp --image-format jpg",
             "mcp --image-quality 0",
             "mcp --image-quality 96",
@@ -717,37 +772,14 @@ mod tests {
     }
 
     #[test]
-    fn mcp_explains_where_authorization_options_belong() {
-        for flag in ["--permission-mode", "--no-automation-prompts"] {
-            let error = parse_line(&format!("mcp {flag}")).unwrap_err();
-            let hint = args::serve_only_hint(&error).unwrap();
-            assert!(hint.contains("cua-driver serve"), "{hint}");
-        }
-        assert!(args::serve_only_hint(&parse_line("mcp --bogus").unwrap_err()).is_none());
-    }
-
-    #[test]
-    fn foreground_warns_only_where_it_silently_moves_macos_attribution() {
-        let warning = |line: &str, macos| mcp(line).foreground_direct_warning(macos);
-        assert!(warning("mcp --foreground", true)
-            .unwrap()
-            .contains("--allow-foreground"));
-        assert_eq!(warning("mcp --foreground", false), None);
-        assert_eq!(warning("mcp --foreground --direct", true), None);
-        assert_eq!(warning("mcp", true), None);
-    }
-
-    #[test]
     fn cursor_options_set_only_what_they_name() {
         let defaults = cursor_overlay::CursorConfig::default();
         assert_eq!(mcp("mcp").cursor.config(), defaults);
-        let config = mcp("mcp --no-overlay --cursor-reduced-motion on --idle-hide-ms 0")
-            .cursor
-            .config();
-        assert!(!config.enabled && config.reduced_motion);
+        let config = mcp("mcp --no-overlay --idle-hide-ms 0").cursor.config();
+        assert!(!config.enabled);
         assert_eq!(config.idle_hide_ms, 0.0);
         for ignored in ["-1", "NaN"] {
-            let line = format!("mcp --cursor-reduced-motion auto --idle-hide-ms {ignored}");
+            let line = format!("mcp --idle-hide-ms {ignored}");
             assert_eq!(mcp(&line).cursor.config(), defaults, "{ignored}");
         }
     }

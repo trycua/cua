@@ -65,11 +65,6 @@ pub(crate) fn register_all_with_overlay_reason(
         },
         Arc::new(MacosClipboard::new()),
     );
-    // Snapshot running PIDs directly from `proc_listallpids` so `launch_app`
-    // ownership tracking skips the full application inventory (and its
-    // `CGWindowListCopyWindowInfo` and installed-bundle scans). Fails closed
-    // (`None`) when empty. Set after `install_desktop`, which replaces the services.
-    registry.set_running_pids_resolver(Arc::new(crate::apps::running_pids_snapshot));
     registry.lock_probe = Some(Arc::new(|&scope| {
         admit_lock_state(scope, &crate::session::current_lock_state())
     }));
@@ -353,20 +348,5 @@ mod lock_probe_tests {
             assert_eq!(refused.code(), "foreground_unavailable", "{scope:?}");
             assert_ne!(refused.code(), "screen_locked", "{scope:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod running_pids_resolver_tests {
-    #[test]
-    fn macos_registry_resolves_running_pids_without_the_window_list() {
-        let registry = crate::register_tools();
-        let resolver = registry
-            .running_pids_resolver()
-            .expect("macOS installs a running-pids resolver");
-        crate::windows::reset_thread_ipc_counters_for_test();
-        let pids = resolver().expect("the kernel process table is non-empty");
-        assert!(pids.contains(&i64::from(std::process::id())));
-        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
     }
 }

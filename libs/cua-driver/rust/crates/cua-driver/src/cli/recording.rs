@@ -5,16 +5,16 @@
 //! which owns the recording; `render` works on files alone.
 
 use super::args::{RecordingCommand, RenderArgs};
-use super::{exit, tools};
+use super::{client, exit};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub(super) fn run(socket_path: &str, command: RecordingCommand) {
     if !matches!(command, RecordingCommand::Render(_)) {
-        tools::require_daemon(socket_path, || {
+        client::require_daemon(socket_path, || {
             format!(
                 "Cua Driver daemon is not running.\n{}",
-                tools::daemon_start_hint(socket_path)
+                client::daemon_start_hint(socket_path)
             )
         });
     }
@@ -49,7 +49,7 @@ pub(super) fn run(socket_path: &str, command: RecordingCommand) {
 
 /// Call one recording tool; a failure exits the process.
 fn call(socket_path: &str, verb: &str, tool: &str, args: Value) -> Option<Value> {
-    match crate::serve::send_request(socket_path, &tools::tool_request(tool, args)) {
+    match crate::serve::send_request(socket_path, &client::tool_request(tool, args)) {
         // A tool that failed or was refused still answers, with an error result.
         Ok(response) if response.ok => match response.result {
             Some(result) if result["isError"] == true => {
@@ -121,7 +121,7 @@ fn start(socket_path: &str, output_dir: &str, video: bool) {
     } else if let Some(warning) = result.as_ref().and_then(video_start_warning) {
         eprintln!("{warning}");
     }
-    let state = tools::tool_request("get_recording_state", json!({}));
+    let state = client::tool_request("get_recording_state", json!({}));
     let state = crate::serve::send_request(socket_path, &state).ok();
     let state = state.and_then(|response| response.result);
     if let Some(next_turn) = state

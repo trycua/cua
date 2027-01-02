@@ -11,7 +11,7 @@ use crate::{
     virtual_display,
 };
 use core_graphics::display::CGDisplay;
-use cua_driver_core::{desktop_state::Dispatch, image_utils::RgbaFrame, Restrictions};
+use cua_driver_core::{desktop_state::Dispatch, image_utils::RgbaFrame, HostPolicy};
 use serde_json::json;
 use std::{
     io::{BufRead, BufReader},
@@ -355,7 +355,7 @@ fn verify_context(id: u32, pid: u32, target: u64, pixels: bool) -> anyhow::Resul
         }
         let mut protected = crate::register_tools();
         protected.narrow(
-            &Restrictions::parse(&format!("excluded_apps: {{exclude_pids: [{pid}]}}")).unwrap(),
+            &HostPolicy::parse(&format!("excluded_apps: {{exclude_pids: [{pid}]}}")).unwrap(),
         );
         let context = protected.invoke("active_context", json!({})).await;
         let data = context.structured_content.unwrap();

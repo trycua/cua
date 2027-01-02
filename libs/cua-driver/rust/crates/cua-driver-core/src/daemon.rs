@@ -200,10 +200,9 @@ impl DaemonRequest {
         }
     }
 
-    /// Asks a daemon for its read-only, content-free authorization state
-    /// (including permission mode and active launch grants).
-    pub fn authorization_status() -> Self {
-        Self::direct("authorization_status", None)
+    /// Asks a daemon for its host policy and capture readiness.
+    pub fn policy_status() -> Self {
+        Self::direct("policy_status", None)
     }
 }
 
@@ -446,23 +445,23 @@ pub fn send_request_with_timeout(
     anyhow::bail!("daemon client not supported on this platform (socket path: {socket_path})");
 }
 
-/// Query a running daemon's read-only authorization status with a short
-/// deadline so startup and `doctor` probes never hang behind a wedged daemon.
-pub fn request_authorization_status(socket_path: &str) -> anyhow::Result<serde_json::Value> {
+/// Query a running daemon's policy status with a short deadline so `status`
+/// and `doctor` never hang behind a wedged daemon.
+pub fn request_policy_status(socket_path: &str) -> anyhow::Result<serde_json::Value> {
     let response = send_request_with_timeout(
         socket_path,
-        &DaemonRequest::authorization_status(),
+        &DaemonRequest::policy_status(),
         PRESENCE_REPLY_DEADLINE,
     )?;
     if !response.ok {
         anyhow::bail!(
-            "daemon authorization_status request failed: {}",
+            "daemon policy_status request failed: {}",
             response.error.unwrap_or_else(|| "unknown error".into())
         );
     }
     response
         .result
-        .ok_or_else(|| anyhow::anyhow!("daemon authorization_status response omitted result"))
+        .ok_or_else(|| anyhow::anyhow!("daemon policy_status response omitted result"))
 }
 
 #[cfg(test)]

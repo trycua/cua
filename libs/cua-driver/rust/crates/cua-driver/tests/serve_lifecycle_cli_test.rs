@@ -75,7 +75,6 @@ fn driver(home: &Path) -> Command {
         // Serve in this process instead of a disclaimed macOS child, so the
         // spawned child's PID is the daemon's PID.
         .env("CUA_DRIVER_RS_RESPONSIBILITY_DISCLAIMED", "1")
-        .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_FILE")
         .env("HOME", home)
         .env("XDG_STATE_HOME", home)
         .env("CUA_DRIVER_HOME", home)
@@ -97,7 +96,8 @@ fn serve(
         .arg(socket)
         .arg("--pid-file")
         .arg(pid_file)
-        .args(["--no-overlay", "--no-permissions-gate"])
+        .arg("--no-overlay")
+        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
         .stdout(Stdio::null())
         .stderr(if std::env::var_os("CUA_TEST_DRIVER_STDERR").is_some() {
             Stdio::inherit()

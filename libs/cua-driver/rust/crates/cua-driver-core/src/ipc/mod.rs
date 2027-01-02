@@ -10,6 +10,7 @@
 //! separately negotiated MCP envelope relay.
 
 pub mod lanes;
+pub mod policy_host;
 #[cfg(windows)]
 mod windows;
 

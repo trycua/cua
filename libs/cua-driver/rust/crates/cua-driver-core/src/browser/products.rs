@@ -6,8 +6,7 @@
 
 use super::platform::{BrowserEngineFamily, BrowserProduct};
 
-/// The open product vocabulary is separate from the existing, closed set of
-/// profile-grant keys. Identifying a new browser never authorizes its profile.
+/// Identifying a browser never authorizes its profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowserIdentity {
     pub product: &'static str,
@@ -399,13 +398,10 @@ mod tests {
     }
 
     #[test]
-    fn native_aliases_are_unique_and_do_not_expand_profile_grants() {
+    fn native_aliases_are_unique() {
         for product in PRODUCTS {
             for name in product.aliases.iter().copied().chain([product.product]) {
                 assert_eq!(BrowserProduct::identify(name), Some(*product), "{name}");
-            }
-            if product.kind == BrowserProduct::Other {
-                assert_eq!(product.kind.cli_name(), None);
             }
         }
         for (alias, product, family) in [

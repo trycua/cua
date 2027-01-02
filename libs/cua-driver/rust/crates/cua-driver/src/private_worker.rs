@@ -120,20 +120,24 @@ async fn run_async(
     }
     // A host app owns this runtime even without `--embedded`, so screencapture
     // takes the embedded default (off unless the host allows it; #5938).
-    #[cfg(target_os = "macos")]
     cua_driver_core::treat_as_host_owned();
-    let driver = match CuaDriver::try_create_configured_for_host(
-        initialization.configured_driver,
-        DriverHostOptions {
-            cursor: cursor_overlay::CursorConfig::default(),
-            host_owns_permission_ux: true,
-            host_bundle_id: Some(initialization.host_bundle_id.clone()),
-            prepare_desktop_environment: true,
-            register_host_tools: Some(crate::check_update_tool::register_into),
-            authorization_host: None,
-            activity_observer: None,
-        },
-    ) {
+    let created = initialization
+        .configured_driver
+        .host_policy()
+        .and_then(|policy| {
+            CuaDriver::try_create_for_host(DriverHostOptions {
+                cursor: cursor_overlay::CursorConfig::default(),
+                host_owns_permission_ux: true,
+                host_bundle_id: Some(initialization.host_bundle_id.clone()),
+                prepare_desktop_environment: true,
+                // The host app updates the driver it ships.
+                register_host_tools: None,
+                policy,
+                policy_hook: None,
+                activity_observer: None,
+            })
+        });
+    let driver = match created {
         Ok(driver) => driver,
         Err(error) => {
             write_response(

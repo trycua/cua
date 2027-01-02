@@ -29,6 +29,7 @@ CONC=${3:-8}
 SWITCHER=${4:-}
 LAYOUT=${5:-com.apple.keylayout.French}
 MODE=${DELIVERY_MODE:-background}
+PRIMITIVES=$(cd "$(dirname "$0")/../../../.." && pwd)/scripts/ci/lib/driver_primitives.py
 SOCK=$(mktemp -u /tmp/cua-tis-stress.XXXXXX).sock
 WORK=$(mktemp -d /tmp/cua-tis-stress.XXXXXX)
 touch "$WORK/start"
@@ -40,10 +41,10 @@ touch "$WORK/start"
 # LaunchServices instead, so the app's own Accessibility grant applies.
 if [ "${DAEMON_LAUNCH:-direct}" = open ]; then
   APP=${BIN%/Contents/MacOS/*}
-  open -n -g "$APP" --stdout "$WORK/daemon.log" --stderr "$WORK/daemon.log" \
-    --args serve --socket "$SOCK" --no-permissions-gate
+  open -n -g "$APP" --env CUA_DRIVER_RS_PERMISSIONS_GATE=0 --stdout "$WORK/daemon.log" --stderr "$WORK/daemon.log" \
+    --args serve --socket "$SOCK"
 else
-  "$BIN" serve --socket "$SOCK" --no-permissions-gate >"$WORK/daemon.log" 2>&1 &
+  CUA_DRIVER_RS_PERMISSIONS_GATE=0 "$BIN" serve --socket "$SOCK" >"$WORK/daemon.log" 2>&1 &
 fi
 for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.2; done
 DAEMON=$(pgrep -f "serve --socket $SOCK" | head -1)
@@ -55,7 +56,7 @@ if [ "$TARGET_APP" = TextEdit ]; then
   open -e "$WORK/target.txt" && sleep 3
 fi
 TARGET=$(ps -axo pid=,comm= | awk -v app="/$TARGET_APP.app/Contents/MacOS/$TARGET_APP" 'index($0, app) {print $1; exit}')
-WINDOW=$("$BIN" call --socket "$SOCK" list_windows "{\"pid\":$TARGET}" 2>/dev/null |
+WINDOW=$(python3 "$PRIMITIVES" "$SOCK" list_windows "{\"pid\":$TARGET}" 2>/dev/null |
   grep -o '"window_id": *[0-9]*' | head -1 | grep -o '[0-9]*$')
 echo "daemon=$DAEMON target=$TARGET window=$WINDOW calls=$CALLS concurrency=$CONC switcher=${SWITCHER:-none}"
 
@@ -69,13 +70,13 @@ fi
 call() {
   local i=$1
   if [ $((i % 2)) -eq 0 ]; then
-    "$BIN" call --socket "$SOCK" press_key "{\"pid\":$TARGET,\"window_id\":$WINDOW,\"key\":\"a\",\"modifiers\":[\"cmd\"],\"delivery_mode\":\"$MODE\"}"
+    python3 "$PRIMITIVES" "$SOCK" press_key "{\"pid\":$TARGET,\"window_id\":$WINDOW,\"key\":\"a\",\"modifiers\":[\"cmd\"],\"delivery_mode\":\"$MODE\"}"
   else
-    "$BIN" call --socket "$SOCK" press_key "{\"pid\":$TARGET,\"window_id\":$WINDOW,\"key\":\"e\",\"modifiers\":[\"ctrl\"],\"delivery_mode\":\"$MODE\"}"
+    python3 "$PRIMITIVES" "$SOCK" press_key "{\"pid\":$TARGET,\"window_id\":$WINDOW,\"key\":\"e\",\"modifiers\":[\"ctrl\"],\"delivery_mode\":\"$MODE\"}"
   fi >"$WORK/call-$i.log" 2>&1 && echo ok || echo err
 }
 export -f call
-export BIN SOCK TARGET WINDOW WORK MODE
+export PRIMITIVES SOCK TARGET WINDOW WORK MODE
 seq "$CALLS" | xargs -P "$CONC" -I{} bash -c 'call {}' >"$WORK/results.txt"
 touch "$WORK/calls-done"
 

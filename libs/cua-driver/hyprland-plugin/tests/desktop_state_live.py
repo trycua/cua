@@ -24,10 +24,9 @@ import re
 import select
 import subprocess
 import time
-from types import SimpleNamespace
 
 from desktop_state_evidence import agent_cleared, cancellation, compare_control, primary_effect, destroyed_resources_pruned, recovery_input, CASES
-from driver_input_live import MCP, journal, state, wait_for, wm
+from driver_input_live import DaemonClient, journal, state, wait_for, wm
 from input_lifecycle_live import validate_plan
 from input_transport_test import connect, exchange, refused
 from lifecycle_evidence import primary_wire_events
@@ -82,8 +81,7 @@ def run(args):
             directory = args.evidence / name
             directory.mkdir()
             endpoint = args.observer_driver_socket if name == "observer" and args.observer_driver_socket else args.driver_socket
-            return MCP(SimpleNamespace(evidence=directory, driver=args.driver,
-                                       driver_socket=endpoint))
+            return DaemonClient(directory, endpoint)
 
         def snapshot(mcp, selection):
             response = mcp.tool("get_window_state", {**selection, "max_elements": 80})

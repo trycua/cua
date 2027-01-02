@@ -2,14 +2,12 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Stdio clients of a daemon. Tool admission, the inventory and every session
-//! identity stay in the daemon. The only local decision is an independent,
-//! possibly stricter policy of the process that owns stdin. No path retries a
-//! tool call that may have run.
+//! identity stay in the daemon, and so does its host's policy. No path retries
+//! a tool call that may have run.
 
 use anyhow::{ensure, Context, Result};
-use cua_driver_core::daemon::{DaemonResponse, REPLY_DEADLINE};
+use cua_driver_core::daemon::REPLY_DEADLINE;
 use cua_driver_core::ipc::lanes::{self, Client, FrameReader, Message, Surface};
-use cua_driver_core::policy;
 use cua_driver_core::protocol::{Request, Response};
 use serde_json::{json, Value};
 use std::io::{self, Write};
@@ -17,7 +15,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::transport::to_stdio;
+use crate::{transport::to_stdio, Grant};
 
 type Output = (Message, Option<Arc<FrameReader>>);
 
@@ -64,44 +62,55 @@ async fn initialize(client: &mut Client) -> Result<()> {
     Ok(())
 }
 
-/// Run one tool call for `cua-driver call`, with the CLI's exit codes.
-pub fn cli_call(path: &str, name: &str, args: &Value) -> Result<DaemonResponse> {
+/// Run one of the three tools in the named session and return the same
+/// `CallTool.Result` an MCP client gets.
+pub fn call_tool(
+    path: &str,
+    session: &str,
+    grant: Grant,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    let surface = Surface::Session {
+        name: session.to_owned(),
+        grant,
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let mut client = Client::connect(path, Surface::Cli).await?;
+            let mut client = Client::connect(path, surface).await?;
             tokio::time::timeout(REPLY_DEADLINE, async {
                 initialize(&mut client).await?;
                 lanes::send(
                     &mut client.writer,
                     &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-                "params":{"name":name,"arguments":args}}),
+                        "params":{"name":name,"arguments":args}}),
                 )
                 .await?;
-                let record = client
-                    .reader
-                    .receive()
-                    .await?
-                    .context("daemon closed during call")?;
-                let mut reply = to_stdio(record.message, client.frames.as_ref(), &mut Vec::new())?
-                    .context("missing CLI receipt")?;
-                ensure!(reply["id"] == 1, "unexpected CLI receipt");
-                if let Some(error) = reply.get("error") {
-                    let code = error["code"]
-                        .as_i64()
-                        .filter(|c| (1..=255).contains(c))
-                        .unwrap_or(1) as i32;
-                    Ok(DaemonResponse::err(
-                        error["message"].as_str().unwrap_or("daemon rejected call"),
-                        code,
-                    ))
-                } else {
-                    Ok(DaemonResponse::ok(reply["result"].take()))
+                loop {
+                    let record = client
+                        .reader
+                        .receive()
+                        .await?
+                        .context("daemon closed during call")?;
+                    let reply = to_stdio(record.message, client.frames.as_ref(), &mut Vec::new())?;
+                    let Some(mut reply) = reply.filter(|reply| reply["id"] == 1) else {
+                        continue;
+                    };
+                    if let Some(error) = reply.get("error") {
+                        anyhow::bail!(
+                            "{}",
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("daemon rejected the call")
+                        );
+                    }
+                    return Ok(reply["result"].take());
                 }
             })
             .await
-            .context("timed out waiting for daemon response, the command may have run")?
+            .context("timed out waiting for the daemon, the action may have run")?
         })
 }
 
@@ -114,96 +123,50 @@ async fn connect(path: &str, surface: Surface) -> Result<Client> {
     Client::connect(path, surface).await
 }
 
-fn local_refusal(req: &Request) -> Option<Response> {
-    if req.method != "tools/call" {
-        return None;
-    }
-    let mut call = req.tool_call().ok()?;
-    cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
-    let error = policy::authorize_tool_call(&call.name, &call.args).err()?;
-    let result = cua_driver_core::mcp_result::tool_error_result(
-        error.to_string(),
-        json!({"code":"permission_denied"}),
-    );
-    let reply = Response::ok(
-        req.id.clone()?,
-        cua_driver_core::mcp_result::conforming_tool_result(&call.name, result),
-    );
-    Some(match cua_driver_core::mcp_wire::classify_request(req) {
-        Ok(era) => cua_driver_core::mcp_wire::finish_response(era, &req.method, reply),
-        Err(error) => error,
-    })
-}
-
-/// Serve MCP stdio through the daemon on `path` until either side closes. The
-/// registry surface comes back after a daemon restart: `ensure_daemon` blocks
-/// until one listens again. A live session ends with its daemon.
-pub async fn proxy(
-    path: &str,
-    surface: Surface,
-    ensure_daemon: impl Fn() -> Result<()> + Clone + Send + 'static,
-) -> Result<()> {
-    policy::validate_configured_policy()?;
-    let mut client = connect(path, surface).await?;
-    let tools = matches!(surface, Surface::Tools { .. });
-    let policy = tools
-        && (policy::configured_policy()
-            .map_err(anyhow::Error::msg)?
-            .is_some()
-            || policy::configured_managed_policy()
-                .map_err(anyhow::Error::msg)?
-                .is_some());
+/// Serve MCP stdio through the daemon on `path` until either side closes. A
+/// session ends with its daemon: nothing is replayed on another one.
+pub async fn proxy(path: &str, grant: Grant) -> Result<()> {
+    let client = connect(path, Surface::Live(grant)).await?;
     let (output, drained) = stdout()?;
-    // run_mcp_runtime shuts down in the background when a live session
-    // closes with stdin still open. Partial lines survive a push winning select.
+    // The runtime shuts down in the background when a session closes with
+    // stdin still open. Partial lines survive a push winning select.
     let mut input = lanes::Lines::new(
         tokio::io::BufReader::new(tokio::io::stdin()),
         lanes::MAX_COMMAND,
     );
-    let mut frames = client.frames.take().map(Arc::new);
-    let mut client = Some(client);
-    let mut pending = Vec::<(Value, bool)>::new();
-    let mut initialized = false;
-    let mut eof = false;
+    let Client {
+        frames,
+        mut reader,
+        mut writer,
+        ..
+    } = client;
+    let frames = frames.map(Arc::new);
+    let mut pending = Vec::<Value>::new();
     let error = |reply: Response| -> Result<()> {
         output
             .try_send((Message::Reply(serde_json::to_value(reply)?), None))
             .context("MCP output stalled")
     };
     loop {
-        if eof && (!tools || pending.is_empty()) {
-            break;
-        }
         let line = tokio::select! {
             biased;
             _ = output.closed() => break,
-            event = async { client.as_mut().unwrap().reader.receive().await }, if client.is_some() => {
-                match event {
-                    Ok(Some(record)) => {
-                        match &record.message {
-                            Message::Reply(value) => {
-                                if let Some(i) = pending.iter().position(|(id,_)| id == &value["id"]) {
-                                    let (_, init) = pending.remove(i);
-                                    initialized |= init && value.get("result").is_some();
-                                }
-                            }
-                            Message::Frame { .. } if output.capacity() < 4 => continue,
-                            _ => {}
-                        }
-                        output.try_send((record.message, frames.clone())).context("MCP output stalled")?;
+            event = reader.receive() => {
+                let Ok(Some(record)) = event else {
+                    for id in pending.drain(..) {
+                        error(Response::error(id, -32603, "Daemon disconnected. Earlier actions may have run. Do not replay."))?;
                     }
-                    Ok(None) | Err(_) => {
-                        client = None;
-                        frames = None;
-                        for (id, _) in pending.drain(..) {
-                            error(Response::error(id, -32603, "Daemon disconnected. Earlier actions may have run. Do not replay."))?;
-                        }
-                        if !tools { break; }
-                    }
+                    break;
+                };
+                match &record.message {
+                    Message::Reply(value) => pending.retain(|id| id != &value["id"]),
+                    Message::Frame { .. } if output.capacity() < 4 => continue,
+                    _ => {}
                 }
+                output.try_send((record.message, frames.clone())).context("MCP output stalled")?;
                 continue;
             }
-            line = input.next_input(), if !eof => line?,
+            line = input.next_input() => line?,
         };
         let line = match line {
             Some(lanes::Input::Line(line)) => line,
@@ -211,10 +174,7 @@ pub async fn proxy(
                 error(lanes::too_long())?;
                 continue;
             }
-            None => {
-                eof = true;
-                continue;
-            }
+            None => break,
         };
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -225,7 +185,7 @@ pub async fn proxy(
         };
         if let Some(id) = &req.id {
             // Invalid envelopes get an uncorrelated null-id error. Never
-            // put such an id in the table that drains on stdin EOF.
+            // put such an id in the table of calls in flight.
             if let Err(reply) = cua_driver_core::mcp_wire::validate_request_envelope(&req) {
                 error(reply)?;
                 continue;
@@ -236,7 +196,7 @@ pub async fn proxy(
                 error(Response::method_not_found(id.clone(), &req.method))?;
                 continue;
             }
-            if pending.iter().any(|(pending, _)| pending == id) {
+            if pending.contains(id) {
                 error(Response::error(
                     Value::Null,
                     -32600,
@@ -244,51 +204,17 @@ pub async fn proxy(
                 ))?;
                 continue;
             }
-            if policy {
-                if let Some(denial) = local_refusal(&req) {
-                    error(denial)?;
-                    continue;
-                }
-            }
-            if client.is_none() {
-                let reconnect = async {
-                    tokio::task::spawn_blocking(ensure_daemon.clone()).await??;
-                    let mut client = connect(path, surface).await?;
-                    if initialized {
-                        // Restore only a successful legacy negotiation. Never
-                        // resend an action or a modern client's capabilities.
-                        initialize(&mut client).await?;
-                    }
-                    anyhow::Ok(client)
-                };
-                match reconnect.await {
-                    Ok(mut fresh) => {
-                        frames = fresh.frames.take().map(Arc::new);
-                        client = Some(fresh);
-                    }
-                    Err(e) => {
-                        error(Response::error(
-                            id.clone(),
-                            -32603,
-                            format!("reconnecting to daemon: {e}"),
-                        ))?;
-                        continue;
-                    }
-                }
-            }
             ensure!(pending.len() < 32, "too many outstanding MCP requests");
-            pending.push((id.clone(), req.method == "initialize"));
+            pending.push(id.clone());
         } else if req.method == "notifications/cancelled" {
             if let Some(id) = req.params.as_ref().and_then(|p| p.get("requestId")) {
-                pending.retain(|(pending, _)| pending != id);
+                pending.retain(|pending| pending != id);
             }
         } else {
             continue;
         }
-        if let Some(c) = &mut client {
-            c.writer.write_all(&line).await?;
-        }
+        writer.write_all(&line).await?;
     }
-    drop((client, output));
+    drop((reader, writer, output));
     tokio::time::timeout(std::time::Duration::from_secs(2), drained).await??
 }

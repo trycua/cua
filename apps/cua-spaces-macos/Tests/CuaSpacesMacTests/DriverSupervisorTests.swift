@@ -242,9 +242,8 @@ struct DriverSupervisorTests {
         let d = EmbeddedDriver(binary: "/A/cua-driver", socket: "/h/.cua/run/cua-driver.sock",
                                hostBundleId: "com.trycua.spaces.macos", serverName: "cua-driver")
         #expect(DriverSupervisor.serveArguments(d) == [
-            "serve", "--embedded", "--parent-liveness-stdio", "--no-permissions-gate",
+            "serve", "--embedded", "--parent-liveness-stdio",
             "--socket", "/h/.cua/run/cua-driver.sock", "--host-bundle-id", "com.trycua.spaces.macos",
-            "--permission-mode", "standard",
         ])
         let env = DriverSupervisor.childEnvironment(["HOME": "/h", "PATH": "/bin", "LC_ALL": "C", "SECRET_TOKEN": "x",
                                                      "CUA_DRIVER_KEY_GAP_MS": "5", "DYLD_INSERT_LIBRARIES": "/x"], hostPid: 7)

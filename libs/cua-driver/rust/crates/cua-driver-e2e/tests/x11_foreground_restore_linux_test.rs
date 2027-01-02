@@ -31,7 +31,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Observation, OracleKind,
     Scope, Targeting,
 };
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Window,
@@ -462,7 +462,7 @@ fn foreground_case(
         } else {
             &[]
         };
-        let mut driver = McpDriver::spawn_named_with_env(&cell_id, env)
+        let mut driver = DaemonDriver::spawn_named_with_env(&cell_id, env)
             .expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let desktop = Desktop::connect();
@@ -540,7 +540,7 @@ fn modal_activation(already_modal: bool) {
     if !native_x11_session() {
         return;
     }
-    let mut driver = McpDriver::spawn_unrecorded().expect("start source-built Linux driver");
+    let mut driver = DaemonDriver::spawn_unrecorded().expect("start source-built Linux driver");
     let desktop = Desktop::connect();
     let conn = &desktop.conn;
     let map = |title, x| {

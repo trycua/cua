@@ -36,15 +36,25 @@ pub const VERSION: u32 = 1;
 pub const MAX_COMMAND: usize = 1024 * 1024;
 pub const MAX_REPLY: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Surface {
-    /// A direct CLI call. No proxy approval or caller-provided transport id.
-    Cli,
-    Tools {
-        text_only: bool,
-    },
+    /// A session that ends with its connection.
     Live(LiveGrant),
+    /// A named session that later connections can pick up again.
+    Session {
+        name: String,
+        #[serde(default)]
+        grant: LiveGrant,
+    },
+}
+
+impl Surface {
+    pub fn grant(&self) -> LiveGrant {
+        match self {
+            Self::Live(grant) | Self::Session { grant, .. } => *grant,
+        }
+    }
 }
 
 /// Host-selected live session options. An absent PID lets the packed tools
@@ -58,11 +68,17 @@ pub struct LiveGrant {
     /// Permit window activation independently of foreground input.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_foreground: bool,
+    /// Permit input addressed to a whole display, with the real pointer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub desktop: bool,
+    /// Replace every picture with a note, for a client that takes no images.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_only: bool,
     #[serde(skip_serializing_if = "ImageDefaults::is_empty")]
     pub image: ImageDefaults,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub version: u32,
@@ -303,7 +319,7 @@ pub async fn acknowledge(
     let mut fields = json!({
         "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
     });
-    let documents = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+    let documents = crate::policy::exclusion_documents().map_err(anyhow::Error::msg)?;
     if !documents.is_empty() {
         fields["exclusion_documents"] = json!(documents);
     }
@@ -404,7 +420,7 @@ impl Client {
             result["version"] == VERSION,
             "the running daemon speaks another protocol version. Stop it with `cua-driver stop` and retry"
         );
-        let required = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+        let required = crate::policy::exclusion_documents().map_err(anyhow::Error::msg)?;
         require_exclusions(&required, &result)?;
         let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
         ensure!(!session.0.is_empty(), "missing session id");

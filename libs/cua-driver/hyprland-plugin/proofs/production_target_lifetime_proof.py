@@ -1,4 +1,4 @@
-"""TEST ONLY: destroy one exact disposable Calc target during a normal MCP drag.
+"""TEST ONLY: destroy one exact disposable Calc target during a normal Driver drag.
 
 CLI flags match production_geometry_fault_proof. Plan uses the exact VM,
 compositor, processes, foreground, primary_point, package_versions and one
@@ -16,7 +16,7 @@ click_rectangle on an unselected replacement. Each spec includes document,
 app_id_tag and owned={document:{path,device,inode,uid,sha256}}. Distinct reviewed
 tags bind exact /usr/bin/inkscape --app-id-tag=<tag> <document> launch argv.
 
-Only normal Driver MCP sends application input. This runner sends one SIGKILL
+Only normal Driver calls send application input. This runner sends one SIGKILL
 through a revalidated pidfd, only after held-drag trace AND status gates. Saved
 bytes are archived before injection. A destroyed client cannot acknowledge a
 release: require cleared/pruned compositor state, never fabricate a wire release
@@ -52,11 +52,11 @@ from desktop_faults import _hypr, _identity, _same_compositor
 from driver_input_live import state, wait_for, wm
 from primary_trace import analyze
 from production_active_lock_proof import drag_once, held_status
-from production_cancel_proof import (PROFILE, MAX_GROUNDING_AGE_NS, active_drags,
+from production_cancel_proof import (MAX_GROUNDING_AGE_NS, active_drags,
     close_owned, grounded_snapshot, poll_active, prepare_drag, stopped_prefix, verify_fresh_observation)
 from production_desktop_fault_proof import guest_identity
 from production_geometry_fault_proof import window_bounds
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as pointer_grounding
 from production_primary_conflict_proof import ExactDesktop, validate_identity, validate_plan as primary_plan
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, app_process_identity,
@@ -487,7 +487,7 @@ def run(args):
         def launch(name):
             directory = args.evidence / name
             directory.mkdir()
-            return DirectMCP(args.driver, directory, PROFILE)
+            return DirectDriver(args.driver, directory)
         clients.append(launch('agent'))
         observer = launch('observer')
         report['driver_processes'] = assert_distinct_runtimes([clients[0], observer])

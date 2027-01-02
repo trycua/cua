@@ -22,10 +22,9 @@ usage() {
 Usage: run-rust-e2e.sh [--no-build]
 
 Run from a logged-in macOS desktop after install-local and TCC authorization.
-The testkit proxies MCP calls through the installed CuaDriver daemon.
+The testkit calls the installed CuaDriver daemon over its socket.
 The installed daemon must embed the same CUA_DRIVER_SOURCE_SHA as this source.
-Because this is a disposable behavior-test desktop, that daemon must have been
-started with --permission-mode unrestricted --dangerously-bypass-approvals.
+That daemon must run without a policy file, which would refuse some of the input.
 Maintainers should use libs/cua-driver/tests/runners/macos-lume/run-all.sh.
 The contributor-facing command always runs the complete matrix.
 EOF
@@ -342,11 +341,11 @@ if [[ ! -x "${CUA_TEST_DRIVER_BIN}" ]]; then
 fi
 MACOS_DAEMON_SOCKET="${CUA_E2E_MACOS_DAEMON_SOCKET:-${HOME}/Library/Caches/cua-driver/cua-driver.sock}"
 MACOS_DAEMON_BIN="${CUA_E2E_INSTALLED_DRIVER_BIN:-${CUA_TEST_DRIVER_BIN}}"
-if ! output_contains "permission mode: unrestricted" \
+if ! output_contains "policy: no limits" \
     "${MACOS_DAEMON_BIN}" status --socket "${MACOS_DAEMON_SOCKET}"; then
   printf '%s\n' "${CAPTURED_OUTPUT}" >&2
-  echo "macOS canonical E2E requires an explicitly unrestricted disposable worker daemon" >&2
-  echo "Use tests/runners/macos-lume/run-all.sh, which restores standard mode afterward" >&2
+  echo "macOS canonical E2E requires a running worker daemon without a host policy" >&2
+  echo "Use tests/runners/macos-lume/run-all.sh, which starts one" >&2
   exit 1
 fi
 
@@ -397,8 +396,8 @@ if [[ "${PREFLIGHT_EXIT}" != 0 ]]; then
 fi
 
 if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
-  run_test protected-permission-prompt-socket "${test_runner[@]}" test -p cua-driver \
-    --test permission_prompt_authorization_test -- --test-threads=1
+  run_test host-policy "${test_runner[@]}" test -p cua-driver \
+    --test host_policy_test -- --test-threads=1
   run_test protected-host-self-launch "${test_runner[@]}" test -p platform-macos \
     --lib os::launch::tests -- --test-threads=1
   run_test sdk-runtime-contract "${test_runner[@]}" test -p cua-driver-sdk --lib -- --test-threads=1
@@ -512,13 +511,6 @@ if [[ "${SUITE}" == capture || "${SUITE}" == all ]]; then
     --ignored --nocapture --test-threads=1
   run_test observer-native-snapshot "${test_runner[@]}" test -p cua-driver-testkit --lib \
     observer::macos::tests:: -- --ignored --nocapture --test-threads=1
-  # Runs a dedicated instance of the installed app with an isolated extension
-  # home, so the shared daemon never gains the developer-only E2E extension or
-  # the published cua-perception release. The published-catalog row downloads
-  # the pinned release assets and needs python3 with tkinter.
-  run_test perception-capture-loop "${test_runner[@]}" test -p cua-driver-e2e \
-    --test perception_capture_loop_test -- \
-    --ignored --nocapture --test-threads=1
 fi
 
 video_count=0

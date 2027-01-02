@@ -1,6 +1,6 @@
 ---
 title: How Cua Driver works
-description: Observation, targets, the background-first action ladder, verification, choosing an integration, who owns the runtime, and the optional perception extension.
+description: Three tools, how an agent sees and acts, the background-first ladder, verification, choosing an integration, and who owns the runtime.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
@@ -13,94 +13,72 @@ action on a real desktop, and reports what happened.
 model -> agent harness -> Cua Driver (MCP, CLI, or SDK) -> OS accessibility + input -> apps
 ```
 
-## Packed MCP and live sessions
+## Three tools
 
-`cua-driver mcp` serves the **packed surface** by
-default on all three platforms. In an interactive desktop session, Windows
-and Linux run it directly and macOS proxies it through `CuaDriver.app`.
-Use `apps` to discover and select a process, `browser` for web pages and
-`computer` for native windows. Access to `browser` depends on runtime permissions.
-Use `cua-driver recording` to capture a trajectory. See the
-[push-to-talk example](/cua-driver/guides/realtime-agent#build-a-push-to-talk-agent).
+Every agent gets the same three tools, over MCP and as commands:
 
-`cua-driver mcp --pid PID` serves only `computer`, locked to that process.
-Each batch takes a single-use `view` and up to 12 ordered actions. A live
-window watch checks identity, geometry and surface safety before each action.
+| Tool | What it does |
+| --- | --- |
+| [`apps`](/cua-driver/reference/mcp-tools/apps) | Lists apps, windows and displays, and selects one |
+| [`computer`](/cua-driver/reference/mcp-tools/computer) | Shows the selected app, or a whole display, and acts on it |
+| [`browser`](/cua-driver/reference/mcp-tools/browser) | Works in a web page through the browser itself |
 
-`cua-driver mcp --socket <path>` also serves the packed surface by default.
-`--legacy-mcp` (including with `--socket`), `--text-only` and embedded hosts
-advertise the full individual tool surface below.
+`cua-driver mcp` serves them over stdio. `cua-driver apps`, `computer` and `browser` call
+them from a shell. `cua-driver mcp --pid PID` serves only `computer`, locked to one
+process.
 
-## Observe: tree and pixels together
+Underneath are about 40 typed primitives, such as `click` and `get_window_state`. Your own
+program can call those through the [SDK](/cua-driver/guides/use-the-sdk). Agents don't see
+them: three tools cost far less context, and leave fewer ways to go wrong.
 
-`get_window_state(pid, window_id)` returns the window's accessibility tree and
-a screenshot in one call. The tree says what is actionable (roles, labels, an
-`element_token` per element); the screenshot says which
-one, and shows what the tree omits or gets wrong. Pass
-`include_screenshot: false` to skip the image when you only need to re-index.
+## Observe: controls and pixels together
 
-`get_desktop_state` captures the default desktop. On macOS and Windows this
-is the primary display. On Linux it can span multiple monitors. Omitting
-`display_id` and passing `"primary"` select the same frame.
+`computer` returns a screenshot and the window's controls in one call. The controls come
+from the system's accessibility service. They say what can be used: a button, a field, a
+menu, with its label and value. The screenshot shows which one is meant, and what the list
+leaves out. Each control has a number that is good for this picture.
 
-To work on one monitor, call `get_desktop_state(metadata_only="display")` and
-choose a powered entry from `monitors`. For example, if the driver reports
-`DP-1`, call `get_desktop_state(display_id="DP-1")` and use
-`target: {kind: "desktop", display_id: "DP-1"}` on the action. Measure from the
-top left of that screenshot. The driver applies the monitor's position and
-scale, including for displays above or to the left of the main display.
+A canvas or a game often publishes no controls. An agent then uses points in the
+screenshot.
 
-Each session remembers the latest actionable image for each display ID.
-If you supply a `capture_id`, use the same display ID as the capture.
+## Act on what you saw
 
-When neither the tree nor the browser view exposes the target, the optional
-[perception extension](#the-optional-perception-extension) can parse that same
-screenshot into labelled regions.
+Each observation has a `view` number, and an action names the view it is meant for. A view
+is good for one call. If a window opened, closed or moved in the meantime, the view has
+expired and nothing is sent. So a click never lands on something the agent hasn't seen.
 
-## Act: one exact target per call
+One call takes up to 12 actions. They stop at the first failure, or when a window opens or
+closes. The reply says what was done, and holds the next view.
 
-Every input tool (`click`, `hover`, `type_text`, `press_key`, `scroll`,
-`drag`) names its target:
+## A whole display
 
-| Target | Coordinates | Delivery |
-| --- | --- | --- |
-| `{kind: "window", pid, window_id}` | Elements from that window's snapshot, or pixels in its screenshot | `background` (default) or `foreground` |
-| `{kind: "desktop", display_id}` | Pixels from `get_desktop_state` for that display ID | Foreground only |
+Most work happens in one app. For what no single app shows, such as the Dock, the taskbar
+or a drag between two apps, an agent selects `desktop` and sees the whole display. There it
+acts by point, with your real pointer, so the [host has to allow it](/cua-driver/guides/permissions#start-options).
 
-The target is chosen per call; nothing is locked into a session. A malformed or
-ambiguous target fails before anything is sent.
+Before every click, Cua Driver checks which window lies under the point. A window of an
+[excluded app](/cua-driver/guides/permissions#keep-private-apps-out-of-reach) is blacked
+out in the picture, and refuses the click.
 
 ## The action ladder
 
 Background delivery means the driver does not raise the window, move the real
 pointer, or switch the frontmost app. The agent gets its own cursor overlay.
 
-1. **Element, background.** Act by `element_token`: UI
-   Automation Invoke on Windows, `AXPerformAction` on macOS, AT-SPI actions on
-   Linux. This is the only rung the driver can verify itself.
-2. **Pixel, background.** Act by `x, y` read from the same screenshot. For
-   keyboard tools, `x, y` first clicks to give the field renderer focus, which
-   is how to type into Chromium and Electron inputs.
-3. **Page.** For browser tabs, switch to the [browser tools](/cua-driver/guides/browsers),
-   which act on the DOM over CDP without focus.
-4. **Foreground.** Retry only that action with `delivery_mode: "foreground"`:
-   the window is raised, the input lands, and the previous app is restored.
-   Needed for games, canvas apps such as Blender, and focus-polling apps.
+1. **A control, in the background.** UI Automation on Windows, the Accessibility API on
+   macOS, and AT-SPI on Linux. This is the only rung the driver can verify itself.
+2. **A point, in the background.** A click at a place in the picture. This is also how to
+   type into Chromium and Electron fields: click the field first.
+3. **The page.** For web pages, the [browser](/cua-driver/guides/browsers) acts on the page
+   without focus.
+4. **The foreground.** The window comes forward, the input lands, and the previous app
+   returns. Games, canvas apps such as Blender, and apps that check focus need this. The
+   host has to allow it.
 
-Each response says whether to climb:
-
-| Field | Values |
-| --- | --- |
-| `effect` | `confirmed` (read back through accessibility), `unverifiable`, `suspected_noop`, `partial`, `refused` |
-| `escalation` | `{recommended: "px" \| "page" \| "foreground", reason}` when a next rung exists |
-| `verified` | `true` only for accessibility read-back |
-
-A delivered event is not an applied change: Electron, Catalyst, and web
-content can echo a write they did not apply, so the driver reports those as
-`unverifiable` and recommends the next rung. After anything short of
-`confirmed`, observe again and check. Refusals carry a `code` and a recovery
-hint; `stale_element_token` means snapshot again, not that the element route is
-broken.
+A delivered event is not an applied change: some apps show a written value that they
+did not accept. The driver says so when it can't confirm an effect, and the agent checks
+the next picture. When a route is closed, it refuses with the reason and the next step
+instead of reporting success.
 
 ## Unified pacing and observation
 
@@ -139,7 +117,7 @@ sessions and browser connections.
 | You are building                                    | Use                                                                          | Runtime owner                                        |
 | --------------------------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------------------------- |
 | An agent or harness (Claude Code, Codex, Cursor, …) | [MCP](/cua-driver/guides/connect-your-agent): `cua-driver mcp`               | The MCP process; on macOS, the `CuaDriver.app` daemon |
-| An agent that can only run shell commands           | [CLI](/cua-driver/reference/cli): `cua-driver call <tool>`                   | The `cua-driver serve` daemon                        |
+| An agent that can only run shell commands           | [CLI](/cua-driver/reference/cli/tools): `cua-driver computer` and the rest   | The `cua-driver serve` daemon                        |
 | An app with built-in computer use                   | [SDK](/cua-driver/guides/use-the-sdk): `CuaDriver.create()`                  | On macOS, the `CuaDriver.app` daemon; elsewhere your app process |
 | A signed desktop app that serves an external agent  | [App-hosted service](/cua-driver/guides/use-the-sdk#expose-mcp-from-a-desktop-app) | The permission-owning desktop app               |
 | Several clients sharing one desktop                 | `cua-driver serve --socket <path>` plus `cua-driver mcp --socket <path>`     | The daemon                                           |
@@ -158,7 +136,7 @@ connections. Where it lives depends on how you connect:
 | `create_private_worker()` | A supervised child over inherited pipes |
 | `cua-driver mcp` on Windows and Linux | The MCP process itself (exits on stdin EOF) |
 | `cua-driver mcp` on macOS | Proxies to the `CuaDriver.app` daemon (`--direct` to own it instead) |
-| `cua-driver serve` + `mcp --socket` / `call` / `connect()` | A long-lived daemon |
+| `cua-driver serve` + `mcp --socket`, the commands, or `connect()` | A long-lived daemon |
 
 The daemon exists for identity. On macOS, Accessibility and Screen Recording
 grants belong to `CuaDriver.app` (`com.trycua.driver`), not to whatever
@@ -168,104 +146,34 @@ autostart daemon also runs at `RunLevel: Highest` (High integrity on
 administrator accounts), whereas bare `cua-driver mcp` in an interactive session
 inherits the launching shell or client's token without dropping privileges. Pass
 `--socket \\.\pipe\cua-driver` when an MCP session should share the daemon's
-token (or launch the MCP host elevated), and inspect `check_permissions`'s
-`source` field to see which process answered.
+token, or launch the MCP host elevated.
 
-Each MCP connection or SDK runtime gets one implicit session, reused by
-unnamed calls and cleaned up when the connection closes, on `end_session`, or
-after five idle minutes. After idle expiry, the next unnamed call starts a new
-implicit session, and element tokens and snapshots from the ended one stay
-invalid, so observe again before acting. An ended named session refuses calls
-with `session_ended` until `start_session` restarts it. While another live
-connection holds a label, calls on it from this connection are refused with
-`session_owned_by_other_transport`, which names the holder's transport in
-`owner_transport`. Once the connection
-that held a label closes, another connection's next call starts a fresh session
-under that label, unless the label was ended with `end_session`; then any
-connection may restart it with `start_session`. Pass a `session` label on each call for a readable
-name and a cursor badge; the label is not a credential. Unnamed
-`cua-driver call` commands share their terminal's session on macOS and Linux;
-without a terminal, and on Windows, each gets a disposable one. All sessions still
-share one screen, keyboard, and focus, and native input is admitted one action
-at a time.
+A session remembers the selected app, the latest view and an isolated browser. It gives no
+permission.
+
+| Entry point | Session |
+| --- | --- |
+| An MCP connection | One of its own, until it disconnects |
+| Commands in one terminal | One for that terminal |
+| Commands with `--session <name>` | The one with that name, from any terminal |
+| The SDK | One per runtime, or one per name you pass |
+
+Windows can't always tell which terminal a command runs in. A command then asks for
+`--session`, or for `CUA_DRIVER_SESSION` in the environment.
+
+`cua-driver session` lists the sessions of the commands and stops them. They end by
+themselves after 30 idle minutes. All sessions still share one screen, keyboard and focus,
+and input is sent one action at a time.
 
 The daemon's socket or named pipe accepts only the daemon owner's user. Cua
 Driver opens no network port.
 
 ## Permissions sit below every transport
 
-CLI, MCP, SDK, and daemon calls all pass the same authorization check inside
-the runtime. The launcher fixes the mode and manifest at startup. Browser grants
-come from the launcher or from a local operator at a terminal; an agent cannot
-widen any of them. See [Set permissions](/cua-driver/guides/permissions).
-
-## The optional perception extension
-
-Canvas apps, custom-drawn views, games, remote desktops, and some web pages
-have no useful accessibility tree or page structure, so an agent has nothing to
-address by role or label. The optional `cua-perception` extension gives those
-screens a structure: it parses one screenshot into labelled regions (text,
-icons, controls) on your own machine, without sending the screenshot to a
-remote model. Cua Driver then acts on exactly the region the agent chose.
-
-It never replaces the tree and never captures on its own. Without it installed,
-`parse_visual_regions` returns `not_installed`, and agents continue with the
-accessibility tree or page structure. To run the loop step by step, see
-[Parse visual regions](/cua-driver/guides/visual-regions).
-
-### Every action is bound to one screenshot
-
-A region only means something on the screen it was found on, so Cua Driver ties
-each perception-based action to its capture:
-
-| Situation | Result |
-| --- | --- |
-| The click carries the `capture_id` of the screenshot the region came from | Delivered |
-| The same capture is reused for another action | Refused with `capture_not_found` |
-| The capture is older than 60 seconds | Refused with `capture_expired` |
-
-Agents receive region bounds and text, never screenshot bytes, and Cua Driver
-keeps the authority to capture and to act. A stale or reused screen is refused
-instead of guessed at.
-
-### What it contains
-
-Each release packs local models and a CPU runtime, so parsing needs no GPU and
-no network access.
-
-| Component | Role | License |
-| --- | --- | --- |
-| OmniParser icon detector | Finds icons and controls | AGPL-3.0-only |
-| PP-OCR detector and recognizer | Finds and reads on-screen text | Apache-2.0 |
-| ONNX Runtime (CPU) | Runs the models locally | Shipped with its own notices |
-
-Releases are published as `cua-perception-v<version>` GitHub releases for macOS
-arm64, Linux x64, and Windows x64. Each target has a signed catalog, the
-archive, an SBOM, provenance, a runtime contract, and an install check, plus
-one `SHA256SUMS`. Cua Driver verifies the signed catalog and the archive's
-SHA-256 before it unpacks a download.
-
-<Callout type="warning" title="License precautions">
-  The extension is not MIT licensed. Its OmniParser icon detector is AGPL-3.0-only, and Cua does
-  not relicense it. Installing the extension does not change Cua Driver's MIT license, but
-  redistributing the extension, or offering it to users over a network (for example, inside a
-  hosted product), can require you to provide the AGPL corresponding source. If your organization
-  does not accept AGPL components, skip the extension: Cua Driver keeps working, and
-  `parse_visual_regions` returns `not_installed`. This is not legal advice. See the [third-party
-  notices and
-  precautions](https://github.com/trycua/cua/blob/main/libs/cua-driver/docs/perception-third-party-notices.md#before-you-install-redistribute-or-host-the-extension).
-</Callout>
-
-### Install and speed
-
-Capture, parsing, Cua Driver startup, and update checks never install the
-extension. You install, check, or remove it with `cua-driver perception`
-commands. A running Driver picks up an install or removal without a restart.
-
-Parsing runs on the CPU. Measured per screenshot on the canonical harnesses:
-about 2 to 2.5 seconds on macOS, 3.5 to 4 seconds on Linux, and 8 to 9 seconds
-on Windows. Prefer accessibility or page targets when they exist, and keep
-perception for surfaces that expose nothing addressable.
+Commands, MCP, the SDK and the daemon all pass one check inside the runtime: the limits
+fixed at start, the policy file, and the policy hook of an embedding application. Each can
+only take away, and an agent can't change any of them. Cua Driver itself asks no questions.
+See [Set permissions](/cua-driver/guides/permissions).
 
 ## How it is validated
 

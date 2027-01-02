@@ -9,24 +9,18 @@ date-based protocol revisions: `2026-07-28` is the modern revision implemented
 here. The JSON-RPC `2.0` envelope and MCP SDK 2.x package versions are separate
 version numbers, so “MCP 2.0” is not a precise protocol revision name.
 
-## Default tools
+## Tools
 
-Use `apps` and `computer` for desktop apps. The policy-filtered inventory can
-also offer `browser`. A host that starts `mcp --pid PID`
-exposes only `computer` for that process.
+Every client gets `apps`, `computer` and `browser`. A host that starts
+`mcp --pid PID` exposes only `computer`, for that process. The
+[skill pack](../rust/Skills/cua-driver/SKILL.md) describes them.
 
-The default `browser` accepts `{}` to observe the selected or front browser.
-Each call returns tabs and a condensed view or changes. Use `query` to
-search the whole rendered page, `tab` to choose a tab, and `image` to add
-a screenshot. Batch up to 20 `steps` using `eval` in Chrome's V8 renderer,
-`cdp` with optional `params`, or `tab`. Each step uses the live
-actor's permissions and journal. A failure stops the remaining steps and
-reports earlier effects. See [Browser](../rust/Skills/cua-driver/BROWSER.md)
-for examples.
+The command line has the same three tools: `cua-driver apps`, `computer` and
+`browser`. Their `--json` output is the MCP result, and `--args` takes the MCP
+arguments. Both run in one implementation.
 
-For the individual `get_browser_state`, `browser_prepare` and `browser_*`
-schemas, start `cua-driver mcp --legacy-mcp`. This also lists the individual
-recording tools. The CLI exposes them under `cua-driver recording`.
+SDK clients call typed primitives such as `click` and `get_window_state` on the
+daemon socket. MCP and the command line don't serve those.
 
 ## Connect
 
@@ -66,9 +60,8 @@ Legacy clients negotiate `2025-06-18` through
 `initialize.params.protocolVersion`, then make metadata-free requests. The
 namespaced `io.modelcontextprotocol/protocolVersion` key is modern-only; using
 it with `2025-06-18` is rejected as an unsupported per-request version.
-Protocol metadata never grants desktop permissions, changes the runtime mode,
-or transfers another connection's session ownership. Repeat explicit Driver
-session names on calls as usual. When a response is lost, verify state before
+Protocol metadata never grants desktop permissions, changes a host policy, or
+transfers another connection's session ownership. When a response is lost, verify state before
 retrying an action.
 
 ## Read the bundled skill
@@ -98,10 +91,8 @@ Use `resources/read` to fetch a listed URI. For example, a modern request is:
 ```
 
 The bundled pack includes the main skill, platform guides, browser guide,
-recording guide and embedding guide. Packed MCP serves just the default MCP
-section of the browser guide and its introduction. The full registry also
-includes the CLI and legacy instructions. Each manifest describes the exact
-bytes served by its transport. Only those exact
+recording guide and embedding guide. The manifest describes the exact bytes
+served. Only those exact
 resource URIs are readable. Directory listing, archives, arbitrary local
 files, and script execution are not supported by this endpoint.
 

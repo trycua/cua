@@ -6,8 +6,8 @@ description: Register Cua Driver with Claude Code, Codex, Cursor, Hermes, OpenCl
 import { Callout } from 'fumadocs-ui/components/callout';
 
 An agent reaches Cua Driver in one of two ways: an MCP client launches
-`cua-driver mcp`, or a skill teaches a shell-capable agent to run
-`cua-driver call <tool>`. The harness owns the model and the loop; Cua Driver
+`cua-driver mcp`, or a skill teaches a shell-capable agent to run the same tools as
+commands, such as `cua-driver computer`. The harness owns the model and the loop; Cua Driver
 never calls a model API.
 
 The [Cua CLI](/cua-cli) connects your agents. (If you already use Cua Driver
@@ -57,7 +57,7 @@ that). Any other MCP client launches `cua-driver mcp`:
 | Hermes | Built in: `hermes tools enable computer_use --platform cli`, then `hermes -t computer_use chat` | Repair with `hermes computer-use install` and `doctor`. Do not add a second raw MCP server. |
 | Factory Droid | `droid mcp add cua-driver "<path> mcp"`, then `droid exec --auto high "…"` | Droid asks for `--auto high` before any MCP tool not marked read-only. Lower that for a tool under `mcpAutonomyOverrides` in `~/.factory/settings.json`. |
 | Qwen Code | `qwen mcp add cua-driver <path> mcp` | |
-| Pi, Prime Agent | [Install the skill](#install-the-agent-skill) | No MCP: they run `cua-driver call …` commands. |
+| Pi, Prime Agent | [Install the skill](#install-the-agent-skill) | No MCP: they run `cua-driver` commands. |
 | Kimi Code | `kimi mcp add cua-driver -- <path> mcp`, then `kimi mcp test cua-driver` | |
 | GitHub Copilot CLI | Add `{"mcpServers": {"cua-driver": {"type": "local", "command": "<path>", "args": ["mcp"], "tools": ["*"]}}}` to `~/.copilot/mcp-config.json` | |
 | Muse Code (macOS, Linux) | Merge `{"mcp_servers": {"cua-driver": {"enabled": true, "transport": "stdio", "command": "<path>", "args": ["mcp"]}}}` into `$XDG_CONFIG_HOME/muse/settings.json`, or `~/.config/muse/settings.json` | Start a new Muse session; MCP servers load at startup. |
@@ -85,17 +85,14 @@ loop instead, see [Gemini](/cua-driver/guides/gemini). MiniMax documents setups 
 [Claude Code](https://platform.minimax.io/docs/token-plan/claude-code).
 
 <Callout type="warn">
-  Registering a client does not choose a [permission mode](/cua-driver/guides/permissions). On
-  macOS, `cua-driver mcp` proxies to the `CuaDriver.app` daemon, whose launch flags decide. On
-  Windows and Linux it owns its runtime: set `CUA_DRIVER_PERMISSION_MODE` in the client's `env`
-  block, or use `cua-driver mcp --socket <endpoint>` to reach a configured daemon. The default,
-  `standard`, allows input to every app.
+  By default an agent can use every app in the background. To keep private apps out of reach or to
+  allow more, see [Set permissions](/cua-driver/guides/permissions).
 </Callout>
 
 ## Install the agent skill
 
-The skill teaches an agent to pick tools, address elements, keep focus, and
-verify each action. `cua connect setup --cua-driver` installs it with the MCP
+The skill teaches an agent the three tools, how to stay in the background, and how
+to check its work. `cua connect setup --cua-driver` installs it with the MCP
 server. To install only the skill:
 
 ```bash test="cli-shape" id="cua-connect-setup-driver-skill"

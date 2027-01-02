@@ -8,9 +8,8 @@
  *
  * - docs/content/docs/cua-driver/reference/index.mdx (the Reference index)
  * - docs/content/docs/cua-driver/reference/cli/ (one page per command group)
- * - docs/content/docs/cua-driver/reference/mcp-tools/ (an index and a few
- *   pages of tool categories, MCP_PAGES; every platform on one page: tabs
- *   where macOS, Linux and Windows differ)
+ * - docs/content/docs/cua-driver/reference/mcp-tools/ (an index and one page
+ *   per tool, with tabs where macOS, Linux and Windows differ)
  * - scripts/docs-generators/cli-specs/cua-driver.json (the CLI, host
  *   independent: the CLI-shape lane's oracle)
  * - scripts/docs-generators/cli-specs/cua-driver-mcp-<platform>.json (the
@@ -48,7 +47,6 @@ import { readHeader } from './lib/headers';
 import {
   type JsonSchema,
   type McpCategory,
-  type McpPage,
   type McpReference,
   type McpToolEntry,
   mcpIndexRows,
@@ -134,22 +132,27 @@ export function snapshotPath(platform: ReferencePlatform, dir = SPEC_DIR): strin
 
 export const CLI_GROUPS: CliGroup[] = [
   {
+    slug: 'tools',
+    title: 'Use apps and browsers',
+    summary: 'See and control apps, a whole display and web pages from the shell, and manage the sessions these commands share',
+    commands: ['apps', 'computer', 'browser', 'session'],
+  },
+  {
     slug: 'serve-and-configure',
     title: 'Serve and configure',
-    summary:
-      'Serve MCP and call tools from the shell; connect agents; run the daemon; grant permissions and diagnose; update and configure the driver',
+    summary: 'Serve MCP; connect agents; run the daemon; grant macOS permissions and diagnose; update and configure the driver',
     commands: [
-      'mcp', 'list-tools', 'describe', 'call', 'connect', 'mcp-config', 'skills', 'manifest', 'dump-docs',
-      'serve', 'stop', 'status', 'sessions', 'grant', 'revoke', 'autostart',
+      'mcp', 'connect', 'mcp-config', 'skills', 'manifest', 'dump-docs',
+      'serve', 'stop', 'status', 'autostart',
       'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test',
       'config', 'telemetry', 'update', 'check-update', 'channel', 'version',
     ],
   },
   {
-    slug: 'perception-and-recording',
-    title: 'Perception and recording',
-    summary: 'Perception and trajectory recording',
-    commands: ['perception', 'recording'],
+    slug: 'recording',
+    title: 'Recording',
+    summary: 'Record what agents do, as pictures and video',
+    commands: ['recording'],
   },
 ];
 
@@ -161,120 +164,22 @@ export function cliReference(cli: CLIDocumentation): CliReference {
 
 export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
-    slug: 'apps-and-windows',
-    title: 'App and window tools',
-    summary: 'List, launch, quit, front and arrange apps and windows',
-    tools: ['active_context', 'list_apps', 'list_windows', 'launch_app', 'kill_app', 'bring_to_front', 'set_window_frame', 'invoke_menu', 'debug_window_info'],
+    slug: 'apps',
+    title: 'Apps, windows and displays',
+    summary: 'List apps, windows and displays, and choose what `computer` works on',
+    tools: ['apps'],
   },
   {
-    slug: 'window-state',
-    title: 'Window state tools',
-    summary: 'Screenshots, accessibility trees and visual regions of a window',
-    tools: ['get_window_state', 'parse_visual_regions'],
-  },
-  {
-    slug: 'screen',
-    title: 'Screen tools',
-    summary: 'Desktop screenshots, display geometry, pointer position and agent displays',
-    tools: ['get_desktop_state', 'screen_lock', 'agent_display'],
-  },
-  {
-    slug: 'click',
-    title: 'Click tool',
-    summary: 'Click by element or pixel and choose a button and count',
-    tools: ['click'],
-  },
-  {
-    slug: 'pointer',
-    title: 'Pointer tools',
-    summary: 'Hover, drag and scroll',
-    tools: ['hover', 'drag', 'scroll', 'parallel_mouse_drag'],
-  },
-  {
-    slug: 'keyboard',
-    title: 'Typing tools',
-    summary: 'Type text into a field or window',
-    tools: ['type_text'],
-  },
-  {
-    slug: 'keys-and-shortcuts',
-    title: 'Key and shortcut tools',
-    summary: 'Press keys and keyboard shortcuts',
-    tools: ['press_key'],
-  },
-  {
-    slug: 'values-and-clipboard',
-    title: 'Value and clipboard tools',
-    summary: 'Set element values and read or write the clipboard',
-    tools: ['set_value', 'clipboard_read', 'clipboard_write'],
-  },
-  {
-    slug: 'batch',
-    title: 'Batch tools',
-    summary: 'Run several action tools in one call',
-    intro: [
-      'Use `run_steps` for a fixed list of actions you have already decided. Every step passes the same',
-      'session, permission and approval checks as a direct call.',
-    ].join('\n'),
-    tools: ['run_steps'],
+    slug: 'computer',
+    title: 'See and control',
+    summary: 'See the selected app or a whole display, and act on it',
+    tools: ['computer'],
   },
   {
     slug: 'browser',
-    title: 'Browser tools',
-    summary: 'Inspect and select native tabs, prepare a browser and send CDP commands',
-    tools: ['browser_window_tabs', 'select_browser_tab', 'get_browser_state', 'browser_prepare', 'browser_cdp'],
-  },
-  {
-    slug: 'sessions',
-    title: 'Session tools',
-    summary: 'Start, inspect and end lifecycle sessions',
-    tools: ['start_session', 'get_session', 'list_sessions', 'end_session'],
-  },
-  {
-    slug: 'agent-cursor',
-    title: 'Agent cursor tools',
-    summary: 'Show, animate and style the agent cursor',
-    tools: ['set_agent_cursor', 'get_agent_cursor_state'],
-  },
-  {
-    slug: 'recording',
-    title: 'Recording tools',
-    summary: 'Record trajectories',
-    tools: ['start_recording', 'stop_recording', 'get_recording_state'],
-  },
-  {
-    slug: 'maintenance',
-    title: 'Configuration and maintenance tools',
-    summary: 'Configuration, permissions, health and updates',
-    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update'],
-  },
-];
-
-/** The MCP tool pages: several categories each. */
-export const MCP_PAGES: McpPage[] = [
-  {
-    slug: 'apps-windows-and-screen',
-    title: 'Apps, windows and screen',
-    summary: 'Apps and windows, window state and screenshots, the screen, and lifecycle sessions',
-    categories: ['apps-and-windows', 'window-state', 'screen', 'sessions'],
-  },
-  {
-    slug: 'click-and-type',
-    title: 'Click and type',
-    summary: 'Clicks, typing, keys and shortcuts, element values and the clipboard',
-    categories: ['click', 'keyboard', 'keys-and-shortcuts', 'values-and-clipboard'],
-  },
-  {
-    slug: 'pointer-cursor-and-browser',
-    title: 'Pointer, cursor and browser',
-    summary: 'Pointer gestures, the agent cursor and browser commands',
-    categories: ['pointer', 'agent-cursor', 'browser'],
-  },
-  {
-    slug: 'batch-recording-and-settings',
-    title: 'Batch, recording and settings',
-    summary: 'Run several actions in one call, record trajectories and configure the driver',
-    categories: ['batch', 'recording', 'maintenance'],
+    title: 'Web pages',
+    summary: 'Work in a web page through the browser itself',
+    tools: ['browser'],
   },
 ];
 
@@ -333,12 +238,11 @@ export function mcpReference(snapshots: Map<ReferencePlatform, McpSnapshot>): Mc
     server: 'cua-driver mcp',
     generator: REGENERATE,
     source: 'cua-driver dump-docs --type mcp (macOS, Linux and Windows registries)',
-    description: 'Every tool cua-driver serves over MCP on macOS, Linux and Windows, with its parameters.',
+    description: 'The three tools cua-driver serves over MCP on macOS, Linux and Windows, with their parameters.',
     categories: MCP_CATEGORIES,
     tools: mergeTools(snapshots),
     header: readHeader('cua-driver', 'mcp-tools'),
     platforms: referencePlatforms.map((p) => p.name),
-    pages: MCP_PAGES,
   };
 }
 
@@ -353,7 +257,7 @@ export function renderReference(cli: CLIDocumentation, snapshots: Map<ReferenceP
     'index.mdx',
     renderReferenceIndex({
       productName: 'Cua Driver',
-      description: 'Every cua-driver command and every MCP tool on macOS, Linux and Windows, generated from the driver.',
+      description: 'Every cua-driver command and MCP tool on macOS, Linux and Windows, generated from the driver.',
       generator: REGENERATE,
       source: 'cua-driver dump-docs --type all',
       sections: [
@@ -410,7 +314,7 @@ export function extractDocumentation(
   run: DocumentationRunner = (command, args, options) =>
     execFileSync(command, args, { ...options, maxBuffer: 64 * 1024 * 1024 })
 ): DumpDocsOutput {
-  // The docs describe the complete registry: drop tool policies (either case).
+  // The docs describe every tool: drop host policies (either case).
   const policyVariables = new Set(['CUA_DRIVER_POLICY_FILE', 'CUA_DRIVER_MANAGED_POLICY_FILE']);
   const env = Object.fromEntries(
     Object.entries(environment).filter(([key]) => !policyVariables.has(key.toUpperCase()))

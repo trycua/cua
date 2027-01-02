@@ -3,8 +3,6 @@
 
 Tests the checked-out canonical installer and its published component release,
 not a source-built Driver. No LLM account or client registration is exercised.
-The tutorial's standard profile is overridden with the explicitly authorized
-test-only --dangerously-bypass-approvals on this disposable desktop.
 
 The source installer is unchanged. Audited Linux recursive deletion paths are:
 its mktemp staging directory, package lock/current links, old release directories,
@@ -34,14 +32,11 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
-REQUIRED_MCP_TOOLS = frozenset({"launch_app", "get_window_state", "click", "get_desktop_state"})
+REQUIRED_MCP_TOOLS = frozenset({"apps", "computer"})
 
 
 def mcp_command(binary, endpoint):
-    # Starting in 0.87.0 (#10593), `mcp --socket` serves the packed surface
-    # (`apps`, `computer`, `browser`) by default. Pass `--legacy-mcp` because
-    # this smoke test exercises the full individual tool registry.
-    return [str(binary), "mcp", "--legacy-mcp", "--socket", str(endpoint)]
+    return [str(binary), "mcp", "--socket", str(endpoint)]
 
 
 def require_mcp_tools(listing):
@@ -102,8 +97,8 @@ class MCP:
 
     def __init__(self, binary, endpoint, env, evidence):
         self.evidence = evidence
+        evidence.mkdir(exist_ok=True)
         self.sequence = 0
-        self.read_arguments = {}
         self.lines = queue.Queue()
         self.log = (evidence / "mcp-stderr.log").open("w")
         self.process = subprocess.Popen(
@@ -111,6 +106,11 @@ class MCP:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
             text=True, bufsize=1, start_new_session=True)
         threading.Thread(target=self.read_lines, daemon=True).start()
+        self.initialized = self.request("initialize", {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "docs-first-run-smoke", "version": "1"}})
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        self.process.stdin.flush()
 
     def read_lines(self):
         for line in self.process.stdout:
@@ -151,12 +151,8 @@ class MCP:
                 content["data"] = f"[saved to {image.name}]"
         save(self.evidence, f"{label}.json", result)
         require(not result.get("isError"), f"{name} reported an error; see {label}.json")
-        payload = result.get("structuredContent")
-        if payload is None:
-            texts = [c["text"] for c in result.get("content", []) if c.get("type") == "text"]
-            require(len(texts) == 1, f"{name} omitted structured content")
-            payload = json.loads(texts[0])
-        return payload, images
+        texts = [c["text"] for c in result.get("content", []) if c.get("type") == "text"]
+        return "\n".join(texts), images
 
     def close(self):
         stop(self.process)
@@ -197,35 +193,28 @@ def compare_observations(before, after):
     }
 
 
-def button(snapshot, labels):
-    matches = [e for e in snapshot.get("elements", [])
-               if "button" in e.get("role", "").lower()
-               and e.get("label", "").strip().lower() in labels
-               and e.get("enabled", True)]
+ROW = re.compile(r'^\s*- \[(\d+)\] ([^"=\n]*?) "([^"\n]*)"', re.M)
+
+
+def button(view, labels):
+    """The row number of one calculator button in a `computer` view."""
+    matches = [int(row) for row, role, label in ROW.findall(view)
+               if "button" in role.lower() and label.strip().lower() in labels]
     require(len(matches) == 1, f"Expected one calculator button in {sorted(labels)}, found {len(matches)}")
-    require(matches[0].get("element_token"), "Button lacks a fresh snapshot-bound token")
     return matches[0]
 
 
-def snapshot(mcp, target, label):
-    state, images = mcp.call("get_window_state", {**target, **mcp.read_arguments}, label)
-    require(images, f"{label} did not produce an actual snapshot image")
-    require(not state.get("degraded") and state.get("elements"),
-            f"{label} lacks usable AT-SPI controls")
-    return state, images[0]
+def view_number(view):
+    """Each view is good for one call, which returns the next one."""
+    found = re.findall(r"^Current view (\d+)", view, re.M)
+    require(len(found) == 1, "The result does not hold exactly one current view")
+    return int(found[0])
 
 
-def displays_42(state):
-    # GTK's read-only Calculator display exposes its AT-SPI text as the
-    # accessible label, not Value. Ignore buttons and snapshot indices so a
-    # matching control name or element number cannot masquerade as the result.
-    text_roles = {"text", "label", "entry", "statictext", "text field"}
-    return any(
-        str(element.get("role", "")).lower() in text_roles
-        and any(str(element.get(field, "")).strip() == "42"
-                for field in ("value", "label"))
-        for element in state.get("elements", [])
-    )
+def displays_42(view):
+    """Whether a text row, not a button or a row number, shows exactly 42."""
+    return any('"42"' in line and "button" not in line.split('"', 1)[0].lower()
+               for line in view.splitlines() if line.lstrip().startswith("- "))
 
 
 def doctor(binary, env, evidence, label, *, require_window):
@@ -264,8 +253,7 @@ def main():
                       "installer_baked_version": baked, "upstream_comparison": "not requested",
                       "installer_sha256": {name: hashlib.sha256((scripts / name).read_bytes()).hexdigest()
                                            for name in ("install.sh", "_install-rust.sh", "_install-common.sh")},
-                      "coverage": "source-tree release installer + published Linux component binary",
-                      "permission_override": "test-only unrestricted; tutorial recommends standard"}
+                      "coverage": "source-tree release installer + published Linux component binary"}
         save(evidence, "provenance.json", provenance)
         require(top == ROOT and sha == os.environ["CUA_DOCS_SOURCE_SHA"] and not dirty,
                 "Source preflight must match the exact clean checkout SHA")
@@ -288,7 +276,6 @@ def main():
         require(task.parent == temporary and ROOT not in task.parents, "Invalid isolated install directory")
         env = os.environ.copy()
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "CUA_DRIVER_RS_VERSION",
-                    "CUA_DRIVER_PERMISSION_MODE", "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS",
                     "WAYLAND_DISPLAY"):
             env.pop(key, None)
         for name, leaf in (("CUA_DRIVER_RS_HOME", "package"), ("CUA_DRIVER_RS_INSTALL_DIR", "bin"),
@@ -332,8 +319,7 @@ def main():
         require(all(p.poll() is None for p in processes), "Disposable window manager/compositor failed")
         run(["gsettings", "set", "org.gnome.desktop.interface", "toolkit-accessibility", "true"], env=env)
         with (evidence / "serve.log").open("w") as log:
-            daemon = subprocess.Popen([str(binary), "serve", "--socket", str(endpoint),
-                                       "--dangerously-bypass-approvals"], env=env,
+            daemon = subprocess.Popen([str(binary), "serve", "--socket", str(endpoint)], env=env,
                                       stdout=log, stderr=log, start_new_session=True)
             processes.append(daemon)
         # serve remains alive in its own process (the tutorial's first terminal).
@@ -347,60 +333,41 @@ def main():
         save(evidence, "running-status.log", status.stdout + status.stderr)
         require(status.returncode == 0 and "daemon is running" in status.stdout, "Daemon never became ready")
         doctor(binary, env, evidence, "doctor-before-launch", require_window=False)
-        apps = run([str(binary), "call", "list_apps", "--socket", str(endpoint)], env=env)
-        save(evidence, "list-apps-before-launch.json", apps.stdout)
-        # A new Openbox desktop may have no GUI apps yet. As the tutorial says,
-        # launch Calculator and repeat readiness; never accept an empty list.
         mcp = MCP(binary, endpoint, env, evidence)
-        save(evidence, "mcp-initialize.json", mcp.request("initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "docs-first-run-smoke", "version": "1"}}))
-        mcp.process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-        mcp.process.stdin.flush()
+        save(evidence, "mcp-initialize.json", mcp.initialized)
         listing = mcp.request("tools/list", {})
         save(evidence, "mcp-tools.json", listing)
         require_mcp_tools(listing)
-        # The buttons and the display come from structured `elements`. From
-        # 0.35 a read returns them only with tree_format "elements"; earlier
-        # releases always return them and refuse the unknown argument.
-        read_schema = next(tool for tool in listing["tools"] if tool["name"] == "get_window_state")
-        mcp.read_arguments = ({"tree_format": "elements"}
-                              if "tree_format" in read_schema.get("inputSchema", {}).get("properties", {})
-                              else {})
-        mcp.call("get_desktop_state", {}, "before-launch-desktop")
+        # A new Openbox desktop may have no GUI apps yet. As the tutorial says,
+        # launch Calculator and repeat readiness; never accept an empty list.
+        mcp.call("apps", {}, "apps-before-launch")
         before_launch = observe(evidence, "before-launch")
-        launch, _ = mcp.call("launch_app", {"name": "galculator"}, "launch-calculator")
-        pid = launch.get("pid")
-        require(isinstance(pid, int) and pid > 0, "Calculator launch lacks a PID")
-        windows = launch.get("windows", [])
-        if not windows:
-            for attempt in range(10):
-                listing, _ = mcp.call("list_windows", {"pid": pid}, f"launch-windows-{attempt}")
-                windows = listing.get("windows", []) if isinstance(listing, dict) else listing
-                if windows:
-                    break
-                time.sleep(0.5)
-        require(len(windows) == 1, "Expected one calculator window; refusing ambiguous targeting")
-        target = {"pid": pid, "window_id": windows[0]["window_id"]}
-        state, _ = snapshot(mcp, target, "calculator-initial")
+        launch, _ = mcp.call("apps", {"launch": "galculator"}, "launch-calculator")
+        require(re.search(r"Selected .*\(pid \d+\)", launch), "Calculator launch did not select it")
+        for attempt in range(10):
+            state, images = mcp.call("computer", {}, f"calculator-initial-{attempt}")
+            if images and ROW.search(state):
+                break
+            time.sleep(0.5)
+        require(images and ROW.search(state), "Calculator shows no picture or no controls")
         after_launch = observe(evidence, "after-launch")
-        require(hex(target["window_id"]) in after_launch["stacking_bottom_to_top"],
-                "External X11 observation did not find the calculator window")
         save(evidence, "launch-external-comparison.json", compare_observations(before_launch, after_launch))
         doctor(binary, env, evidence, "doctor-with-calculator", require_window=True)
-        apps = run([str(binary), "call", "list_apps", "--socket", str(endpoint)], env=env)
-        save(evidence, "list-apps-with-calculator.json", apps.stdout)
-        require("galculator" in apps.stdout.lower() and re.search(rf'"pid"\s*:\s*{pid}\b', apps.stdout),
-                "Second-terminal list_apps did not find the running calculator")
+        # A second client, as another terminal would start one.
+        second = MCP(binary, endpoint, env, evidence / "second")
+        try:
+            listed, _ = second.call("apps", {}, "apps-with-calculator")
+        finally:
+            second.close()
+        require("galculator" in listed.lower(), "A second client did not find the running calculator")
         observations = []
         for step, labels in enumerate(({"6"}, {"*", "×", "multiply", "multiplication"}, {"7"}, {"=", "equals", "equal"}), 1):
-            # The previous post-action observation is the next action's fresh
-            # snapshot. No tokens survive another snapshot of this target.
-            element = button(state, labels)
+            # Each action returns the next view. Row numbers never outlive a view.
+            row = button(state, labels)
             before = observe(evidence, f"step-{step}-before")
-            mcp.call("click", {**target, "element_token": element["element_token"],
-                               "delivery_mode": "background"}, f"step-{step}-click")
-            state, final_image = snapshot(mcp, target, f"step-{step}-after")
+            state, images = mcp.call("computer", {"view": view_number(state), "actions": [{"click": {"row": row}}]},
+                                     f"step-{step}")
+            require(images, f"Step {step} returned no picture")
             after = observe(evidence, f"step-{step}-after")
             observations.append(compare_observations(before, after))
         save(evidence, "action-external-comparisons.json", observations)
@@ -411,8 +378,9 @@ def main():
             if displays_42(state):
                 break
             time.sleep(0.5)
-            state, final_image = snapshot(mcp, target, f"result-settle-{attempt}")
-        ocr = run(["tesseract", str(final_image), "stdout", "--psm", "11"]).stdout
+            state, images = mcp.call("computer", {}, f"result-settle-{attempt}")
+            require(images, "The final view has no picture")
+        ocr = run(["tesseract", str(images[-1]), "stdout", "--psm", "11"]).stdout
         save(evidence, "final-image-ocr.txt", ocr)
         require(displays_42(state), "Fresh AT-SPI display value did not prove 42")
         require(re.search(r"(?<!\d)42(?!\d)", ocr), "Actual final PNG did not independently show 42 via OCR")
@@ -420,11 +388,10 @@ def main():
                 "A background action changed external focus, pointer or stacking; see comparisons")
         require(daemon.poll() is None, "The original foreground serve process exited")
         save(evidence, "result.json", {"status": "passed", "displayed_result": "42",
-             "target": target, "checkout_sha": sha, "installed_version": version,
+             "checkout_sha": sha, "installed_version": version,
              "limitations": ["Linux X11/AT-SPI only; not cross-platform certification",
                              "published component binary, not built from checkout SHA",
                              "MCP protocol client, not agent registration or LLM execution",
-                             "test-only unrestricted profile; standard profile not tested",
                              "focus/stack/pointer sampled before and after, not continuously",
                              "no occlusion or foreground escalation coverage",
                              "OCR evidence retained for human visual review"]})

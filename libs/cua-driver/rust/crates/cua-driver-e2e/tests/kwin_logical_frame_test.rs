@@ -14,7 +14,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use base64::Engine;
-use cua_driver_testkit::{spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{spawn_in_job, DaemonDriver, Driver};
 use serde_json::{json, Value};
 
 /// One fullscreen window per output, with a marker in its own color. It prints
@@ -60,7 +60,7 @@ fn next_line(lines: &Receiver<String>) -> Value {
     serde_json::from_str(&line).expect("fixture JSON")
 }
 
-fn screenshot(driver: &mut McpDriver) -> (Value, image::RgbaImage) {
+fn screenshot(driver: &mut DaemonDriver) -> (Value, image::RgbaImage) {
     let response = driver.call("get_desktop_state", json!({"max_image_dimension": 0}));
     assert!(!response.is_error(), "{}", response.text());
     let png = response.raw["result"]["content"]
@@ -92,7 +92,7 @@ fn marker_center(image: &image::RgbaImage, color: [u8; 3]) -> (u32, u32) {
     ((min.0 + max.0) / 2, (min.1 + max.1) / 2)
 }
 
-fn click(driver: &mut McpDriver, x: i64, y: i64) -> cua_driver_testkit::ToolResponse {
+fn click(driver: &mut DaemonDriver, x: i64, y: i64) -> cua_driver_testkit::ToolResponse {
     driver.call(
         "click",
         json!({"target": {"kind": "desktop", "display_id": "primary"}, "x": x, "y": y}),
@@ -103,7 +103,7 @@ fn click(driver: &mut McpDriver, x: i64, y: i64) -> cua_driver_testkit::ToolResp
 /// layout point left of or above the origin has no libei address, so there the
 /// exact refusal is the contract and `None` comes back.
 fn click_on_output(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     lines: &Receiver<String>,
     frame: (i64, i64),
     (x, y): (i64, i64),
@@ -125,7 +125,7 @@ fn click_on_output(
 #[ignore = "requires native KWin Wayland, portal consent and Python with GTK3; temporarily opens a fullscreen fixture on every output"]
 fn a_screenshot_pixel_lands_on_target_on_every_output() {
     assert_eq!(std::env::var("XDG_SESSION_TYPE").as_deref(), Ok("wayland"));
-    let mut driver = McpDriver::spawn_named_with_env(
+    let mut driver = DaemonDriver::spawn_named_with_env(
         "kwin-logical-frame",
         &[("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")],
     )

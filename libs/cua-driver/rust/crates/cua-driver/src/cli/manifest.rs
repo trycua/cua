@@ -38,9 +38,7 @@ pub(super) fn build() -> Value {
             cfg!(feature = "portal-input"),
             cfg!(feature = "portal-capture"),
         ),
-        // Wrappers call individual tools such as `click`, so they get the full
-        // registry. LLM clients launch plain `cua-driver mcp`.
-        "mcp_invocation": { "command": binary, "args": ["mcp", "--legacy-mcp"] },
+        "mcp_invocation": { "command": binary, "args": ["mcp"] },
         "subcommands": subcommands,
     })
 }
@@ -96,11 +94,7 @@ fn argument(arg: &Arg) -> Value {
         None => arg.get_id().as_str().replace('_', "-"),
     };
     let kind = if arg.is_positional() {
-        if name == "json-args" {
-            "positional-json"
-        } else {
-            "positional-string"
-        }
+        "positional-string"
     } else if !arg.get_action().takes_values() {
         "flag"
     } else if matches!(arg.get_action(), ArgAction::Append) {
@@ -135,10 +129,7 @@ mod tests {
             )
         );
         assert!(manifest["mcp_invocation"]["command"].is_string());
-        assert_eq!(
-            manifest["mcp_invocation"]["args"],
-            json!(["mcp", "--legacy-mcp"])
-        );
+        assert_eq!(manifest["mcp_invocation"]["args"], json!(["mcp"]));
         for command in manifest["subcommands"].as_array().unwrap() {
             assert!(command["name"].is_string(), "{command}");
             assert_ne!(command["description"], "", "{command}");
@@ -168,9 +159,9 @@ mod tests {
             let kinds: Vec<_> = found.map(|arg| arg["type"].as_str().unwrap()).collect();
             assert_eq!(kinds, [kind], "{command} {name}");
         };
-        has("call", "tool", "positional-string");
-        has("call", "json-args", "positional-json");
-        has("mcp", "--grant", "repeatable-string");
+        has("computer", "--query", "string");
+        has("computer", "--row", "number");
+        has("apps", "--url", "repeatable-string");
         has("mcp", "--image-quality", "number");
         has("mcp", "--direct", "flag");
         // Options of the subcommands count, once.

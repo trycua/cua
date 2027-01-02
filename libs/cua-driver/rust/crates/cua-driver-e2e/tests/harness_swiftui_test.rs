@@ -38,7 +38,7 @@ use cua_driver_testkit::sentinel::{
     last_hid_key_at, run_with_background_oracles, run_with_background_oracles_allowing_raise,
     run_with_user_activity,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver, ToolResponse};
 
 fn harness_exe() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_SWIFTUI_APP") {
@@ -81,7 +81,7 @@ impl Drop for Harness {
     }
 }
 
-fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
+fn snapshot_elements(driver: &mut DaemonDriver, pid: u32, window_id: u64) -> ToolResponse {
     driver.call(
         "get_window_state",
         serde_json::json!({
@@ -94,12 +94,12 @@ fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolRe
 
 fn run_case(
     case: cua_driver_testkit::e2e::CaseSpec,
-    test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation,
+    test: impl FnOnce(u32, u64, &mut DaemonDriver) -> Observation,
 ) {
     let cell_id = case.cell_id.clone();
     let delivery = case.delivery;
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let harness = Harness::launch();
@@ -113,7 +113,7 @@ fn run_case(
     });
 }
 
-fn run_foreground_case(action: &str, test: impl FnOnce(u32, u64, &mut McpDriver)) {
+fn run_foreground_case(action: &str, test: impl FnOnce(u32, u64, &mut DaemonDriver)) {
     run_case(
         native_foreground_case("swiftui", action, Targeting::Ax, DriverRoute::MacosAxAction),
         |pid, wid, driver| {
@@ -126,7 +126,7 @@ fn run_foreground_case(action: &str, test: impl FnOnce(u32, u64, &mut McpDriver)
 fn run_background_case(
     action: &str,
     route: DriverRoute,
-    test: impl FnOnce(u32, u64, &mut McpDriver),
+    test: impl FnOnce(u32, u64, &mut DaemonDriver),
 ) {
     run_case(
         native_background_case("swiftui", action, Targeting::Ax, route),
@@ -322,7 +322,7 @@ fn harness_swiftui_set_value_background() {
 const MENU_RAISE_ALLOWANCE: Duration = Duration::from_millis(100);
 
 fn press_menu_button(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     wid: u64,
     token: &str,
@@ -340,7 +340,7 @@ fn press_menu_button(
     driver.call("click", args)
 }
 
-fn menu_create_token(driver: &mut McpDriver, pid: u32, wid: u64) -> String {
+fn menu_create_token(driver: &mut DaemonDriver, pid: u32, wid: u64) -> String {
     let pre = snapshot_elements(driver, pid, wid);
     assert!(
         !pre.tree_text().contains("New Item"),
@@ -351,7 +351,7 @@ fn menu_create_token(driver: &mut McpDriver, pid: u32, wid: u64) -> String {
     pre.element_token(index).to_owned()
 }
 
-fn assert_menu_opened(driver: &mut McpDriver, pid: u32, wid: u64, response: &ToolResponse) {
+fn assert_menu_opened(driver: &mut DaemonDriver, pid: u32, wid: u64, response: &ToolResponse) {
     assert!(
         !response.is_error(),
         "SwiftUI menu button press failed: {}",
@@ -430,7 +430,7 @@ fn user_activity_case(action: &str) -> cua_driver_testkit::e2e::CaseSpec {
 /// its desktop-scope route, which posts at the HID tap. Returns the thread that
 /// sends it and, once the press is in the HID system state, when it happened
 /// (read back from that state, so no assertion depends on the call's latency).
-fn user_presses_a_key(driver: &McpDriver) -> (std::thread::JoinHandle<()>, std::time::Instant) {
+fn user_presses_a_key(driver: &DaemonDriver) -> (std::thread::JoinHandle<()>, std::time::Instant) {
     // Unrecorded: the user's keyboard is not a trajectory the report should expect.
     let mut keyboard = driver
         .spawn_peer_unrecorded()

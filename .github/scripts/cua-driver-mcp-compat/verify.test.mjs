@@ -62,8 +62,6 @@ describe("verify.mjs constants and PROBE_ENV", () => {
     assert.equal(PROBE_ENV.CUA_DRIVER_RS_TELEMETRY_ENABLED, "false");
     assert.equal(PROBE_ENV.CUA_TELEMETRY, "0");
     assert.equal(PROBE_ENV.DO_NOT_TRACK, "1");
-    assert.equal(PROBE_ENV.CUA_DRIVER_PERMISSION_MODE, "unrestricted");
-    assert.equal(PROBE_ENV.CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS, "1");
     assert.equal(PROBE_ENV.NO_COLOR, "1");
   });
 
@@ -73,8 +71,6 @@ describe("verify.mjs constants and PROBE_ENV", () => {
     assert.equal(CODEX_STDERR_MAX_CHARS, 64 * 1024);
     assert.equal(CODEX_RUST_LOG, "codex_mcp=info,codex_rmcp_client=info");
     assert.deepEqual(CODEX_FORWARDED_ENV_KEYS, [
-      "CUA_DRIVER_PERMISSION_MODE",
-      "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS",
       "CUA_DRIVER_RS_TELEMETRY_ENABLED",
       "CUA_DRIVER_RS_UPDATE_CHECK",
       "CUA_TELEMETRY",
@@ -102,10 +98,8 @@ describe("escapeTomlString and renderCodexConfigToml", () => {
   test("renders isolated config.toml forwarding only allowlisted defined env vars", () => {
     const toml = renderCodexConfigToml({
       command: "C:\\runner\\work\\cua\\cua-driver.exe",
-      args: ["mcp", "--direct", "--legacy-mcp"],
+      args: ["mcp", "--direct"],
       env: {
-        CUA_DRIVER_PERMISSION_MODE: "unrestricted",
-        CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS: "1",
         CUA_DRIVER_RS_TELEMETRY_ENABLED: "false",
         CUA_DRIVER_RS_UPDATE_CHECK: "false",
         CUA_TELEMETRY: "0",
@@ -121,12 +115,10 @@ describe("escapeTomlString and renderCodexConfigToml", () => {
       [
         "[mcp_servers.cua_driver]",
         'command = "C:\\\\runner\\\\work\\\\cua\\\\cua-driver.exe"',
-        'args = ["mcp", "--direct", "--legacy-mcp"]',
+        'args = ["mcp", "--direct"]',
         "startup_timeout_sec = 45",
         "",
         "[mcp_servers.cua_driver.env]",
-        'CUA_DRIVER_PERMISSION_MODE = "unrestricted"',
-        'CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS = "1"',
         'CUA_DRIVER_RS_TELEMETRY_ENABLED = "false"',
         'CUA_DRIVER_RS_UPDATE_CHECK = "false"',
         'CUA_TELEMETRY = "0"',

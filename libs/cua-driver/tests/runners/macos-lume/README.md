@@ -437,10 +437,7 @@ rows and writes their separate typed results and MP4 evidence under
 `artifacts/cua-driver/macos-standalone-browser/`. Missing external browsers are
 a hard failure; they never shrink the reported matrix. On a
 repeat run, the entrypoint preserves the previous standalone-browser evidence
-in a temporary archive before creating a fresh artifact directory. The
-entrypoint temporarily restarts the disposable worker daemon in unrestricted
-mode for the authorized existing-profile success rows, then restores its
-standard autostart daemon even when a browser row fails.
+in a temporary archive before creating a fresh artifact directory.
 
 On macOS Tahoe, first-use Chrome can present a native local-network discovery
 prompt over `chrome://inspect/#remote-debugging`. The standalone-browser lane

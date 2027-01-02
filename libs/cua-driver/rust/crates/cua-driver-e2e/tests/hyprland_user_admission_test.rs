@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::OracleKind;
 use cua_driver_testkit::observer::{DesktopObserver, NativeObserver, TargetWindow, TargetZ};
-use cua_driver_testkit::{spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{spawn_in_job, DaemonDriver, Driver};
 use serde_json::json;
 
 /// A Qt 6 window whose line edit holds in-app focus and mirrors its text to
@@ -46,7 +46,7 @@ const TARGET_TITLE: &str = "CuaHyprlandUserAdmission Target";
 const FOREGROUND_TITLE: &str = "CuaHyprlandUserAdmission Foreground";
 const TEXT: &str = "user admitted";
 
-fn launch(driver: &mut McpDriver, title: &str, out: &Path) -> TargetWindow {
+fn launch(driver: &mut DaemonDriver, title: &str, out: &Path) -> TargetWindow {
     let child = spawn_in_job(
         Command::new("python3")
             .args(["-c", QT6_FIELD, title])
@@ -92,7 +92,7 @@ fn field_text(out: &Path, want: &str, timeout: Duration) -> String {
     }
 }
 
-fn type_text(driver: &mut McpDriver, target: TargetWindow) -> cua_driver_testkit::ToolResponse {
+fn type_text(driver: &mut DaemonDriver, target: TargetWindow) -> cua_driver_testkit::ToolResponse {
     driver.call(
         "type_text",
         json!({"pid": target.pid, "window_id": target.native_id, "text": TEXT}),
@@ -112,7 +112,7 @@ fn a_user_listed_qt6_app_takes_background_text_without_moving_focus() {
         Ok("1"),
         "the user list applies to the production plugin protocol only"
     );
-    let mut driver = McpDriver::spawn_named("hyprland-user-admission")
+    let mut driver = DaemonDriver::spawn_named("hyprland-user-admission")
         .expect("exact-candidate Driver is required");
     let config: PathBuf = driver
         .state_root()

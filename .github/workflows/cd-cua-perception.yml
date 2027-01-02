@@ -55,6 +55,9 @@ env:
   # Reviewed OmniParser icon-detect ONNX conversion. The bytes are verified
   # against the icon-detect entry in artifacts.lock.json before use.
   REVIEWED_MODEL_ASSET_ID: "571471639"
+  # A published Cua Driver that can install this worker. 1.0 removed the
+  # integration, so the release gate can't check the package with the newest.
+  CONSUMER_DRIVER_VERSION: "0.91.1"
 
 jobs:
   resolve:
@@ -208,18 +211,15 @@ jobs:
             target: x86_64-unknown-linux-gnu
             input_artifact: cua-perception-input-linux-x86_64
             worker: cua-perception
-            driver: cua-driver
           # Match the production Driver build and hosted desktop E2E image.
           - runner: macos-26
             target: aarch64-apple-darwin
             input_artifact: cua-perception-input-macos-aarch64
             worker: cua-perception
-            driver: cua-driver
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             input_artifact: cua-perception-input-windows-x86_64
             worker: cua-perception.exe
-            driver: cua-driver.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -318,30 +318,51 @@ jobs:
             --expires-unix "$EXPIRES_UNIX"
           python .github/scripts/perception_release.py \
             verify-checksums perception-candidate/checksums.txt
-      - name: Install Cua Driver build dependencies
+      - name: Install Cua Driver runtime libraries
         if: needs.resolve.outputs.publish != 'true' && runner.os == 'Linux'
         uses: ./.github/actions/apt-install
         with:
-          packages: >-
-            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
-      - name: Build the Cua Driver under review
-        if: needs.resolve.outputs.publish != 'true'
+          packages: libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+      - name: Install the Cua Driver that uses the worker (macOS and Linux)
+        if: needs.resolve.outputs.publish != 'true' && runner.os != 'Windows'
         shell: bash
+        env:
+          CUA_DRIVER_RS_HOME: ${{ runner.temp }}/cua-driver-installer-home
+          CUA_DRIVER_RS_INSTALL_DIR: ${{ runner.temp }}/cua-driver-bin
+          CUA_DRIVER_RS_NO_MODIFY_PATH: "1"
+          CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"
+          CUA_TELEMETRY_ENABLED: "false"
+          CUA_DRIVER_RS_VERSION: ${{ env.CONSUMER_DRIVER_VERSION }}
         run: |
           set -euo pipefail
-          cargo build --manifest-path libs/cua-driver/rust/Cargo.toml -p cua-driver --locked
+          bash libs/cua-driver/scripts/install.sh --no-modify-path
+          echo "CUA_DRIVER_BINARY=$CUA_DRIVER_RS_INSTALL_DIR/cua-driver" >> "$GITHUB_ENV"
+      - name: Install the Cua Driver that uses the worker (Windows)
+        if: needs.resolve.outputs.publish != 'true' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CUA_DRIVER_RS_VERSION: ${{ env.CONSUMER_DRIVER_VERSION }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "cua-driver-installer"
+          $env:CUA_DRIVER_RS_HOME = Join-Path $root "home"
+          $env:CUA_DRIVER_RS_INSTALL_DIR = Join-Path $root "bin"
+          $env:CUA_DRIVER_RS_TELEMETRY_ENABLED = "false"
+          & ./libs/cua-driver/scripts/install.ps1 -NoAutoStart -NoPathUpdate
+          $binary = Join-Path $env:CUA_DRIVER_RS_INSTALL_DIR "cua-driver.exe"
+          if (-not (Test-Path -LiteralPath $binary)) { throw "installer did not create $binary" }
+          "CUA_DRIVER_BINARY=$binary" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          exit 0
       - name: Install, parse, and remove the unsigned package
         if: needs.resolve.outputs.publish != 'true'
         shell: bash
         env:
-          DRIVER: ${{ matrix.driver }}
           SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
           python .github/scripts/perception_release_install_check.py \
-            --driver "libs/cua-driver/rust/target/debug/$DRIVER" \
+            --driver "$CUA_DRIVER_BINARY" \
             --unsigned-archive "perception-candidate/cua-perception-$VERSION-$TARGET.tar.gz" \
             --version "$VERSION" \
             --target "$TARGET" \
@@ -479,6 +500,7 @@ jobs:
           CUA_DRIVER_RS_NO_MODIFY_PATH: "1"
           CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"
           CUA_TELEMETRY_ENABLED: "false"
+          CUA_DRIVER_RS_VERSION: ${{ env.CONSUMER_DRIVER_VERSION }}
         run: |
           set -euo pipefail
           bash libs/cua-driver/scripts/install.sh --no-modify-path
@@ -486,6 +508,8 @@ jobs:
       - name: Install the published Cua Driver (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          CUA_DRIVER_RS_VERSION: ${{ env.CONSUMER_DRIVER_VERSION }}
         run: |
           $root = Join-Path $env:RUNNER_TEMP "cua-driver-installer"
           $env:CUA_DRIVER_RS_HOME = Join-Path $root "home"
@@ -618,7 +642,7 @@ jobs:
 
           ## Install
 
-          Cua Perception is the optional, separately licensed visual parser for Cua Driver. Cua Driver downloads the archive for your platform (macOS arm64, Linux x64, or Windows x64), checks the \`cua\` publisher signature and the archive digest, and installs it:
+          Cua Perception is a separately licensed visual parser. Cua Driver $CONSUMER_DRIVER_VERSION and earlier can install it; Cua Driver 1.0 has no visual parser. Those versions download the archive for your platform (macOS arm64, Linux x64, or Windows x64), check the \`cua\` publisher signature and the archive digest, and install it:
 
           \`\`\`bash
           cua-driver perception install $VERSION

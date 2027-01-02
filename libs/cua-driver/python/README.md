@@ -103,22 +103,40 @@ See the [migration guide](../docs/native-window-sdk-migration.md) for input and
 return-type changes, and the [complete Python and TypeScript examples](https://cua.ai/docs/cua-driver/guides/use-the-sdk)
 for discovery, token selection, verification, and shutdown.
 
-## Authorization integrations
+## Policy hook
 
-`standard` is promptless for normal automation. An application that needs to
-authorize attachment to an existing logged-in Chromium profile can construct a
-configured runtime with
-`CuaDriver.create_configured_with_authorization_host(options, host)`.
-Implement `DriverAuthorizationHost.authorize()` in trusted application code
-and return the request's exact digest with `ALLOW`, `DENY`, or `CANCEL`.
+Your application decides what the driver may do. Pass fixed limits and a hook when
+you create the runtime. The hook sees every action, and every step of a batch,
+before the operating system does:
 
-`CuaDriver.create_configured_with_activity_observer(options, observer)` emits
-content-free action, refusal, grant, and session events. The observer cannot
-change authorization or tool results. Use
-`create_configured_with_host_integrations` when the application needs both.
+```python
+from cua_driver import (
+    ConfiguredDriverOptions, CuaDriver, DriverPolicy, DriverPolicyDecision, DriverPolicyHook,
+)
+
+class Rules(DriverPolicyHook):
+    async def decide(self, action):
+        if action.element_label and "Send" in action.element_label:
+            return DriverPolicyDecision.REQUIRE_CONFIRMATION("Send this message?")
+        return DriverPolicyDecision.ALLOW()
+
+    async def confirm(self, action, reason):
+        return await ask_the_user(reason)
+
+driver = CuaDriver.create_configured_with_policy_hook(
+    ConfiguredDriverOptions(policy=DriverPolicy(desktop=False)), Rules()
+)
+```
+
+An error in the hook, or no answer in time, refuses the action. Actions can hold typed
+text and control labels: don't log them, and don't hand them to a model.
+
+`CuaDriver.create_configured_with_activity_observer(options, observer)` reports actions,
+refusals and sessions without their content. An observer can't change a result. Use
+`create_configured_with_host_integrations` for a hook and an observer together.
 
 See the [SDK reference](https://cua.ai/docs/cua-driver/guides/use-the-sdk#constructors)
-for complete examples and the callback trust rules.
+for every limit and field.
 
 `CuaDriver.connect(socket_path)` remains available while existing applications
 migrate. It exposes the same methods over the installed daemon, but it does not

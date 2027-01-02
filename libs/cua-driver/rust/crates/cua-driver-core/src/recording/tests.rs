@@ -2223,7 +2223,7 @@ async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
     let captures = &session.snapshots.captures;
     let binding = captures.current_binding(session.id()).unwrap();
     assert!(matches!(
-        captures.read_for_perception(capture.parse().unwrap(), &binding),
+        captures.read(capture.parse().unwrap(), &binding),
         Err(crate::capture_registry::CaptureLookupError::Unknown)
     ));
     session

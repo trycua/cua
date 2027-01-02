@@ -1,6 +1,6 @@
 """Opt-in production idle-peer regression in a prepared disposable Hyprland desktop.
 
-Two new, grounded Calc clicks share one DirectMCP runtime and named session.
+Two new, grounded Calc clicks share one DirectDriver runtime and named session.
 The opt-in inkscape-only profile uses scroll_down then scroll_up on a selected
 synthetic rectangle; both require observed pixel and semantic effects.
 Between them only read-only compositor status is polled, for at most 85 seconds.
@@ -19,10 +19,10 @@ import time
 
 from driver_input_live import state, wait_for, wm
 from primary_trace import Trace
-from production_cancel_proof import (MAX_GROUNDING_AGE_NS, PROFILE, close_owned,
+from production_cancel_proof import (MAX_GROUNDING_AGE_NS, close_owned,
                                      grounded_snapshot, validate_app_profile, verify_recovery_cleanup,
                                      verify_recovery_trace)
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as grounding
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, app_process_identity,
                                      capacity_lane, check_response, primary_acknowledgement,
@@ -44,7 +44,8 @@ def validate_plan(plan):
     assert plan['purpose'] == 'idle_reconnect'
     assert len(plan['agents']) == 1, 'one persistent input runtime is required'
     spec = plan['agents'][0]
-    assert spec['app'] == ('inkscape' if profile == 'inkscape-only' else 'calc') and spec.get('profile', PROFILE) == PROFILE
+    assert 'profile' not in spec, 'the Driver has no permission profiles'
+    assert spec['app'] == ('inkscape' if profile == 'inkscape-only' else 'calc')
     assert isinstance(spec['name'], str) and spec['name']
     document_name = 'cua-smoke-inkscape.svg' if profile == 'inkscape-only' else 'cua-smoke-calc.ods'
     assert Path(spec['document']).name == document_name, 'only the synthetic document is allowed'
@@ -115,7 +116,7 @@ def wait_for_idle_expiry(client, runtime, occupied_status, lane, dispatch_ns, sa
     samples = []
     while now() + STATUS_READ_BUDGET_NS <= deadline:
         require_runtime(client, runtime)
-        assert client.counter == counter, 'idle runtime received another MCP request'
+        assert client.counter == counter, 'idle runtime received another request'
         status = read_status()
         observed_ns = now()
         assert observed_ns <= deadline, 'idle expiry observation exceeded 85 seconds'
@@ -125,7 +126,7 @@ def wait_for_idle_expiry(client, runtime, occupied_status, lane, dispatch_ns, sa
         samples.append({'observed_ns': observed_ns, 'status': status})
         save('idle-observations.json', samples)
         require_runtime(client, runtime)
-        assert client.counter == counter, 'idle runtime received another MCP request'
+        assert client.counter == counter, 'idle runtime received another request'
         if not current[lane]['reserved']:
             assert observed_ns - dispatch_ns >= IDLE_SECONDS * 1_000_000_000, 'lane disappeared before real idle timeout'
             assert current[lane]['pointer_focus'] is True, 'idle expiry unnecessarily cleared inert hover'
@@ -303,7 +304,7 @@ def run(args):
         for name in ('input-runtime', 'observer'):
             directory = args.evidence / name
             directory.mkdir()
-            clients.append(DirectMCP(args.driver, directory, PROFILE))
+            clients.append(DirectDriver(args.driver, directory))
         client, observer = clients
         report['driver_processes'] = assert_distinct_runtimes(clients)
         runtime = {'process': client.process, 'pid': client.process.pid}

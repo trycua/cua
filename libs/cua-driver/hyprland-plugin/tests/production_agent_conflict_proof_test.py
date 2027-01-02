@@ -396,12 +396,11 @@ class RunTests(unittest.TestCase):
                 stack.enter_context(patch.object(proof, 'ExactDesktop', return_value=desktop))
                 stack.enter_context(patch.object(proof, 'app_process_identity'))
                 stack.enter_context(patch.object(proof, 'provenance', return_value={'files': {}}))
-                def launch(_driver, evidence_directory, profile):
-                    self.assertEqual(profile, proof.PROFILE)
+                def launch(_driver, evidence_directory):
                     value = (observer, owner, refused, recovery)[len(launched)]
                     launched.append(evidence_directory.name)
                     return value
-                stack.enter_context(patch.object(proof, 'DirectMCP', side_effect=launch))
+                stack.enter_context(patch.object(proof, 'DirectDriver', side_effect=launch))
                 stack.enter_context(patch.object(proof, 'grounded_snapshot', return_value={'window_bounds': BOUNDS}))
                 grab = Mock(poll=Mock(return_value=None))
                 grabbed = [False]

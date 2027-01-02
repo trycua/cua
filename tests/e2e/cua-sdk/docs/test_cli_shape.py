@@ -105,7 +105,6 @@ class CliShapeTest(unittest.TestCase):
             "echo hi && cua sb create linux; cua sb --help",
             'TOKEN="$(cua --json sb create linux)"',
             "cua-driver serve",
-            "cua-driver list_apps '{}'",
             "cat <<'EOF' > x\ncua sb bogus\nEOF\ncua sb create linux",
             "# a comment\ncua --version",
         ]:
@@ -124,6 +123,7 @@ class CliShapeTest(unittest.TestCase):
             ("cua", "missing command"),
             ("cua sb create a b", "unexpected argument"),
             ("cua-driver sreve", "unknown command"),
+            ("cua-driver list_apps '{}'", "unknown command 'list_apps'"),
         ]:
             with self.subTest(code=code):
                 found = problems(code)

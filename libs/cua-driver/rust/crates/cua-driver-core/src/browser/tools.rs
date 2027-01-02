@@ -13,7 +13,6 @@ use crate::protocol::ToolResult;
 use crate::tool_args::ArgsExt;
 use crate::wire::ToolDef;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,9 +146,8 @@ const PREPARE_TEXT: &str = "Attach the browser tools to a browser. For a page in
     again and act with browser_cdp. It attaches, or refuses with nothing changed and \
     says why. The user must have turned remote debugging on in that browser \
     (chrome://inspect/#remote-debugging), and may have to allow the connection there; \
-    the driver never changes that setting or answers for them. Attaching to a \
-    user's profile also needs the runtime's authorization: --grant existing-profile \
-    or an embedding host in standard mode, a matching manifest in bounded mode. \
+    the driver never changes that setting or answers for them. The host's policy \
+    can refuse a user's profile. \
     To launch a separate browser instead, pass allow_launch:true and profile \
     {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the \
     user's, and ends with the session (see lifecycle in the result). With pid, the \
@@ -186,7 +184,13 @@ pub(crate) struct BrowserCommand(Caller, Action);
 enum Action {
     State(i64, u64, Observation),
     Prepare(Preparation, bool),
-    Cdp(TabTarget, String, Value, bool),
+    Cdp {
+        target: String,
+        tab: String,
+        method: String,
+        params: Value,
+        foreground: bool,
+    },
 }
 impl BrowserCommand {
     pub(crate) fn decode(
@@ -194,17 +198,12 @@ impl BrowserCommand {
         args: &Value,
         session: &str,
         owner: &str,
-        mode: crate::restrictions::PermissionMode,
-        restrictions: crate::restrictions::Restrictions,
-        host: bool,
+        existing_profiles: bool,
     ) -> Result<Self, ToolResult> {
         let caller = Caller {
             session: session.to_owned(),
             transport: Some(owner.to_owned()),
-            mode,
-            restrictions,
-            approved: false,
-            host,
+            existing_profiles,
         };
         let action = match name {
             "get_browser_state" => {
@@ -262,31 +261,25 @@ impl BrowserCommand {
                 Action::Prepare(ask, persists)
             }
             _ => {
-                let target = TabTarget::new(
-                    args.require_str("target_id")?,
-                    args.require_str("tab_id")?,
-                    args,
-                );
+                let target = args.require_str("target_id")?;
+                let tab = args.require_str("tab_id")?;
                 let method = args.require_str("method")?;
                 let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 validate_command(&method, &params).map_err(ToolResult::error)?;
                 let foreground = foreground(args)?;
-                Action::Cdp(target, method, params, foreground)
+                Action::Cdp {
+                    target,
+                    tab,
+                    method,
+                    params,
+                    foreground,
+                }
             }
         };
         Ok(Self(caller, action))
     }
     pub(crate) fn existing_profile(&self) -> bool {
         matches!(&self.1, Action::Prepare(p, _) if p.existing.is_some())
-    }
-    pub(crate) fn tab(&self) -> Option<&TabTarget> {
-        match &self.1 {
-            Action::Cdp(target, ..) => Some(target),
-            _ => None,
-        }
-    }
-    pub(crate) fn approved(&mut self) {
-        self.0.approved = true;
     }
 }
 impl BrowserEngine {
@@ -300,16 +293,15 @@ impl BrowserEngine {
                 self.state(caller, pid, window, observation, captures).await
             }
             Action::Prepare(ask, persists) => self.prepare_browser(caller, ask, persists).await,
-            Action::Cdp(target, method, params, foreground) => {
-                self.cdp(
-                    caller,
-                    target.target,
-                    target.tab,
-                    &method,
-                    params,
-                    foreground,
-                )
-                .await
+            Action::Cdp {
+                target,
+                tab,
+                method,
+                params,
+                foreground,
+            } => {
+                self.cdp(caller, target, tab, &method, params, foreground)
+                    .await
             }
         }
         .unwrap_or_else(|r| r)
@@ -475,8 +467,6 @@ impl BrowserEngine {
             refuse(Code::BrowserTabNotFound, message)
         })?;
         let _turn = page.turn.lock().await;
-        self.authorize_origin(&caller.restrictions, cdp, &tab)
-            .await?;
         let before = page.settled(None).await;
         let full_tree = method == "Accessibility.getFullAXTree" && params == json!({});
         let result = match (page.dialog(), method == "Page.handleJavaScriptDialog") {
@@ -690,84 +680,6 @@ async fn pdf_viewer_tree(conn: &CdpConnection, session: &str) -> Option<Value> {
     viewer
 }
 
-/// The identifiers needed to check an authenticated tab. Keep the page
-/// address out of the result, including for a navigation.
-pub(crate) struct TabTarget {
-    target: String,
-    tab: String,
-    destination: Result<Option<String>, &'static str>,
-}
-
-impl TabTarget {
-    fn new(target: String, tab: String, args: &Value) -> Self {
-        // Report navigation errors only after checking the live tab. The
-        // requested address itself never needs to enter the approval scope.
-        let destination = if args["method"] == "Page.navigate" {
-            match args["params"]["url"].as_str() {
-                Some(url) if url.to_ascii_lowercase().starts_with("about:") => {
-                    Ok(Some("about:".into()))
-                }
-                Some(url) => url::Url::parse(url)
-                    .map(|url| Some(url.origin().ascii_serialization()))
-                    .map_err(|_| "the destination URL is invalid"),
-                None => Err("browser navigation requires a destination URL"),
-            }
-        } else {
-            Ok(None)
-        };
-        Self {
-            target,
-            tab,
-            destination,
-        }
-    }
-
-    // Host overrides don't use the native CDP argument validator. Missing
-    // identities are refused by origins() after the resource checks.
-    pub(crate) fn for_host(args: &Value) -> Self {
-        Self::new(
-            args.opt_str("target_id").unwrap_or_default(),
-            args.opt_str("tab_id").unwrap_or_default(),
-            args,
-        )
-    }
-
-    pub(crate) async fn origins(
-        &self,
-        session: &str,
-        engine: &BrowserEngine,
-    ) -> Result<(String, Option<String>), String> {
-        for (name, id) in [("target_id", &self.target), ("tab_id", &self.tab)] {
-            if id.is_empty() {
-                return Err(format!("the browser operation requires {name}"));
-            }
-        }
-        let (window, tab) = engine
-            .tab(session, &self.target, &self.tab)
-            .map_err(|e| e.message)?;
-        let live = engine
-            .live_url(&window.cdp, &tab)
-            .await
-            .map_err(|e| e.message)?;
-        let requested = self.destination.clone()?;
-        Ok((origin_scope(&live)?, requested))
-    }
-}
-
-fn origin_scope(raw: &str) -> Result<String, String> {
-    if raw == "about:blank" {
-        return Ok(raw.to_owned());
-    }
-    let url = url::Url::parse(raw).map_err(|_| "the tab's current address is invalid")?;
-    let origin = url.origin().ascii_serialization();
-    if origin != "null" {
-        return Ok(origin);
-    }
-    // Documents without an origin, such as files, must not share an approval,
-    // and the approver should not see the whole address.
-    Ok(format!("{}:sha256:{:x}", url.scheme(), Sha256::digest(raw)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,19 +767,5 @@ mod tests {
         assert_eq!(parse_error("Runtime.callFunctionOn", &details), None);
         details["stackTrace"] = json!({"callFrames":[]});
         assert_eq!(parse_error("Runtime.evaluate", &details), None);
-    }
-
-    #[test]
-    fn an_origin_scope_never_shows_an_address() {
-        let scope = |url| origin_scope(url).unwrap();
-        assert_eq!(
-            scope("https://a.test:8443/x?token=1"),
-            "https://a.test:8443"
-        );
-        assert_eq!(scope("about:blank"), "about:blank");
-        let file = scope("file:///home/me/secret.html");
-        assert!(file.starts_with("file:sha256:") && !file.contains("secret"));
-        assert_ne!(file, scope("file:///home/me/other.html"));
-        assert!(origin_scope("not a url").is_err());
     }
 }

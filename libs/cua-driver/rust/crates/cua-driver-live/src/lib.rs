@@ -3,23 +3,25 @@
 
 //! The MCP surfaces of Cua Driver, over stdio and daemon connections.
 //!
-//! The live surface is the `computer` tool for one authorized process, either
-//! locked by the host with `cua-driver mcp --pid` or selected with `apps` or
-//! `browser` on the desktop surface. All desktop operations go through the
-//! native Rust SDK and its tool checks. `models/live_session.tla` checks the
-//! session states and the checks before each input, and
-//! `models/live_select.tla` the app switch, stop and cancellation.
+//! The surface is three tools. `apps` lists and selects, `computer` sees and
+//! acts on the selected app or display, and `browser` works in a page. A host
+//! can also lock `computer` to one process with `cua-driver mcp --pid`. All
+//! operations go through the native Rust SDK, its host policy and its checks.
+//! `models/live_session.tla` checks the session states and the checks before
+//! each input, and `models/live_select.tla` the app switch, stop and
+//! cancellation.
 //!
-//! The registry surface is the full tool list: `direct` serves it, `dispatch`
-//! runs a daemon's calls and `relay` is the stdio client of a daemon.
+//! `dispatch` answers the typed SDK calls of a daemon, `relay` is the stdio
+//! client of a daemon and `sessions` keeps named sessions between calls.
 
 mod apps;
 mod browser;
 mod camera;
 mod context;
-mod direct;
+mod desktop;
 mod dispatch;
 mod frame;
+mod identity;
 mod journal;
 mod lookup;
 mod os;
@@ -27,6 +29,7 @@ mod preview;
 mod program;
 mod relay;
 mod sdk_adapter;
+mod sessions;
 mod source;
 mod target;
 mod transport;
@@ -34,12 +37,13 @@ mod transport;
 pub use cua_driver_sdk::{
     ActiveContext, BrowserEngineFamily, BrowserPage, BrowserTab, BrowserTabSelection,
     BrowserTabsStatus, BrowserWindowTabs, CaptureFilter, DefaultApps, ExcludedAppsPolicy,
-    PreferredApp, PreferredAppSource, ScreenLockState, ScreenLockStatus,
+    HostAction, HostDecision, HostElement, HostPolicy, HostPolicyHook, PreferredApp,
+    PreferredAppSource, ScreenLockState, ScreenLockStatus,
 };
-pub use direct::serve_registry;
 pub use dispatch::invoke_daemon_tool;
-pub use relay::{cli_call, proxy};
+pub use relay::{call_tool, proxy};
 pub use sdk_adapter::SdkAdapter;
+pub use sessions::{valid_name, Sessions};
 
 use cua_driver_core::ipc::lanes::{self, Surface};
 
@@ -63,6 +67,9 @@ struct Driver {
     target: Arc<target::Target>,
     foreground: bool,
     allow_focus: bool,
+    /// The host allows input addressed to a whole display.
+    desktop: bool,
+    text_only: bool,
     image: cua_driver_core::image_defaults::ImageDefaults,
     /// The desktop connection's transport session. Its calls carry it, as
     /// legacy calls on the connection do, so a recording started there
@@ -88,15 +95,29 @@ impl Driver {
     }
 
     fn new(sdk: Arc<CuaDriver>, target: target::Target, grant: Grant) -> Self {
-        Self {
+        let mut driver = Self {
             sdk,
             target: Arc::new(target),
-            foreground: grant.foreground,
-            allow_focus: grant.foreground || grant.allow_foreground,
-            image: grant.image.with_saved(),
+            foreground: false,
+            allow_focus: false,
+            desktop: false,
+            text_only: false,
+            image: Default::default(),
             transport: None,
             scope: new_scope(),
-        }
+        };
+        driver.allow(grant);
+        driver
+    }
+
+    /// What this connection's host allows. Nothing carries over from an
+    /// earlier connection of the same session.
+    fn allow(&mut self, grant: Grant) {
+        self.foreground = grant.foreground;
+        self.allow_focus = grant.foreground || grant.allow_foreground;
+        self.desktop = (grant.foreground || grant.desktop) && self.sdk.host_policy().desktop;
+        self.text_only = grant.text_only;
+        self.image = grant.image.with_saved();
     }
 }
 
@@ -272,8 +293,12 @@ struct Live {
     views: u64,
     state: State,
     browser: browser::Session,
+    /// Desktop mode: the display `computer` works on instead of an app.
+    screen: Option<desktop::Screen>,
     // The host locked the target with --pid. Otherwise apps selects it.
     scoped: bool,
+    // Later connections continue this session, one call each.
+    named: bool,
     #[cfg(feature = "experimental-realtime")]
     push: bool,
 }
@@ -662,6 +687,7 @@ impl Live {
 
     async fn stop(&mut self) {
         self.browser = browser::Session::default();
+        self.screen = None;
         self.clear_native().await;
     }
 
@@ -681,24 +707,48 @@ impl Live {
         ensure!(!self.scoped, "this session is locked to its --pid process");
         let target = Arc::new(target::Target::select(pid)?);
         self.clear_native().await;
+        self.screen = None;
         self.driver.target = target;
         self.browser.app_selected(pid);
         self.state = State::Idle;
         Ok(())
     }
 
-    async fn turn(&mut self, turn: Turn, log: &mut Journal) {
+    async fn turn(&mut self, mut turn: Turn, log: &mut Journal) {
+        // A one-shot command cannot carry the view over from the last one. It
+        // still gets the single use of it that an MCP client gets.
+        if self.named && turn.view.is_none() && !turn.actions.is_empty() {
+            turn.view = self.latest_view();
+        }
         let stopped = matches!(self.state, State::Stopped);
         // Only the desktop surface outlives a Stop, so only it accepts another.
         if turn.stop && !(stopped && self.scoped) {
             self.stop().await;
             return log.push("Stopped. No actions sent. Previews discarded.");
         }
+        match turn.target {
+            Some(program::Mode::Desktop) if self.screen.is_none() || turn.display.is_some() => {
+                match self.select_desktop(turn.display.clone()).await {
+                    Ok(message) => log.push(message),
+                    Err(error) => return log.fail(error.to_string()),
+                }
+            }
+            Some(program::Mode::App) if self.screen.is_some() => {
+                return log.fail("The desktop is selected. Use apps to select an app.");
+            }
+            _ if turn.display.is_some() && self.screen.is_none() => {
+                return log.fail("display needs target desktop");
+            }
+            _ => {}
+        }
+        if self.screen.is_some() {
+            return self.desktop_turn(turn, log).await;
+        }
         if stopped {
             return log.fail(if self.scoped {
                 "session ended"
             } else {
-                "No app selected. Use apps to select an app."
+                "No app selected. Use apps to select an app, or target desktop."
             });
         }
         let (view, mut camera) = match std::mem::replace(&mut self.state, State::Executing) {
@@ -1319,6 +1369,16 @@ async fn close(camera: &mut Option<Camera>) {
     }
 }
 
+/// The three tools as a client of this platform's full surface sees them, for
+/// documentation and agent configuration. Independent of the running desktop.
+pub fn tool_list() -> Value {
+    let mut tools = program::inventory(true, true);
+    let list = tools["tools"].as_array_mut().expect("tool list");
+    list.insert(0, apps::tool(true, true));
+    list.push(browser::tool());
+    tools
+}
+
 /// Serve the live surface on stdio, over a runtime this process owns:
 /// `computer` for `cua-driver mcp --pid`, or the packed desktop surface. The
 /// target is bound before `open` compiles policy and starts the runtime.
@@ -1342,8 +1402,10 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
         windows: Windows::new(),
         views: 0,
         browser: browser::Session::default(),
+        screen: None,
         state: if scoped { State::Idle } else { State::Stopped },
         scoped,
+        named: false,
         #[cfg(feature = "experimental-realtime")]
         push: false,
     };
@@ -1366,10 +1428,12 @@ async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
     result
 }
 
-/// Serve one daemon connection. Both surfaces share the daemon's existing runtime and peer checks. Bind
-/// the grant before acknowledging or conveying a read-only frame handle.
+/// Serve one daemon connection over the daemon's existing runtime and peer
+/// checks. Bind the grant before acknowledging or conveying a read-only frame
+/// handle.
 pub async fn accept<R>(
     sdk: Arc<SdkAdapter>,
+    sessions: &Sessions,
     surface: Surface,
     reader: R,
     mut writer: lanes::ServerWriter,
@@ -1378,11 +1442,36 @@ where
     R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
 {
     use cua_driver_core::daemon::DaemonResponse;
-    use direct::Registry;
-    let grant = match surface {
-        Surface::Live(grant) => grant,
-        Surface::Tools { .. } | Surface::Cli => Grant::default(),
-    };
+    let grant = surface.grant();
+    if let Surface::Session { name, .. } = &surface {
+        let parked = match sessions.open(&sdk, name, grant) {
+            Ok(parked) => parked,
+            Err(error) => {
+                lanes::send(&mut writer, &DaemonResponse::err(error.clone(), 64)).await?;
+                anyhow::bail!(error);
+            }
+        };
+        let mut parked = parked.lock().await;
+        let sessions::Parked {
+            live,
+            viewer,
+            desktop,
+        } = &mut *parked;
+        live.driver.allow(grant);
+        let frames = acknowledge(&mut writer, desktop.transport()).await?;
+        let served = transport::serve_io(
+            live,
+            viewer,
+            Some(desktop),
+            reader,
+            writer,
+            Some(frames),
+            true,
+        );
+        let served = served.await;
+        sessions.touch(name);
+        return served;
+    }
     let target = match grant.pid {
         Some(pid) => match target::Target::bind(pid) {
             Ok(target) => target,
@@ -1394,36 +1483,35 @@ where
         None => target::Target::unbound(),
     };
     let scoped = grant.pid.is_some();
-    let driver = sdk.driver();
-    let desktop = match surface {
-        Surface::Tools { text_only } => Some(transport::Desktop::registry(
-            sdk,
-            Registry::Mcp { text_only },
-        )),
-        Surface::Cli => Some(transport::Desktop::registry(sdk, Registry::Cli)),
-        Surface::Live(_) if scoped => None,
-        Surface::Live(_) => Some(transport::Desktop::from_adapter(sdk)),
+    let mut driver = Driver::new(sdk.driver(), target, grant);
+    let desktop = (!scoped).then(|| transport::Desktop::from_adapter(sdk));
+    driver.transport = desktop.as_ref().map(|d| d.transport().into());
+    let label = match &driver.transport {
+        Some(transport) => transport.to_string(),
+        None => uuid::Uuid::new_v4().to_string(),
     };
-    let transport = desktop.as_ref().map(|d| d.transport().to_owned());
-    let session = lanes::WindowSessionId(
-        transport
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-    );
-    let frames = lanes::FrameWriter::new()?;
-    lanes::acknowledge(&mut writer, &session, &frames).await?;
-    let mut driver = Driver::new(driver, target, grant);
-    driver.transport = transport.map(Into::into);
-    let (mut live, viewer) = new_session(driver, scoped);
+    let frames = acknowledge(&mut writer, &label).await?;
+    let (mut live, mut viewer) = new_session(driver, scoped);
     transport::serve_io(
         &mut live,
-        viewer,
+        &mut viewer,
         desktop.as_ref(),
         reader,
         writer,
         Some(frames),
+        false,
     )
     .await
+}
+
+async fn acknowledge(
+    writer: &mut lanes::ServerWriter,
+    session: &str,
+) -> Result<lanes::FrameWriter> {
+    let session = lanes::WindowSessionId(session.to_owned());
+    let frames = lanes::FrameWriter::new()?;
+    lanes::acknowledge(writer, &session, &frames).await?;
+    Ok(frames)
 }
 
 #[cfg(test)]
@@ -1683,7 +1771,7 @@ mod tests {
         assert!(!can_recover(&anyhow::Error::msg(restore.to_string()), &log));
         log.fail(restore.to_string());
         assert!(!can_recover(&restore, &log));
-        let reply = log.finish(None);
+        let reply = log.finish(None, None);
         let meta = &reply["_meta"]["ai.cua/live"];
         assert_eq!(reply["isError"], true);
         assert_eq!(meta["completed"], 2);

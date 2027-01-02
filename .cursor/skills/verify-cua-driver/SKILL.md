@@ -60,7 +60,7 @@ Read-only diagnostics run inside the same session before driving:
 - `libs/cua-driver/rust/target/release/cua-driver --version` writes `version.txt`.
 - Preflight calls `get_config`, `health_report`, and `check_permissions` on its owned daemon. Its recording directory retains `health_report.json`, `check_permissions.json`, and `daemon.json` (PID, socket, owner UID, mode, version/build config). Preflight asserts source version and optional requested SHA, Unix socket type, same-user ownership and no other-user access. It also proves fixture AX, capture and video readiness.
 
-A permissions report is not authorization coverage: canonical testkit explicitly enables unrestricted GUI operations and bypasses interactive approvals. Health warnings must be interpreted alongside preflight, not silently called healthy.
+A permissions report is not policy coverage: the canonical testkit sets no host policy. Health warnings must be interpreted alongside preflight, not silently called healthy.
 
 ## Drive
 

@@ -48,8 +48,6 @@ pub mod focus;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
 #[cfg(target_os = "macos")]
-pub mod grant_prompt;
-#[cfg(target_os = "macos")]
 mod health_report;
 #[cfg(target_os = "macos")]
 pub mod hid_activity;
@@ -57,8 +55,6 @@ pub mod hid_activity;
 pub mod input;
 #[cfg(target_os = "macos")]
 pub mod key_focus_guard;
-#[cfg(target_os = "macos")]
-pub mod kinfo;
 #[cfg(target_os = "macos")]
 mod os;
 #[cfg(target_os = "macos")]
@@ -134,19 +130,6 @@ pub fn register_tools_with_cursor(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) -> Wire {
-    register_tools_with_cursor_and_provider(None, cfg, host_owns_permission_ux, host_bundle_id)
-}
-
-/// Register all macOS tools with a constructor-installed protected host.
-///
-/// This is used by the canonical SDK runtime. The original public constructor
-/// remains unchanged for callers that do not host protected consent.
-pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
-    cfg: cursor_overlay::CursorConfig,
-    host_owns_permission_ux: bool,
-    host_bundle_id: Option<String>,
-) -> Wire {
     #[cfg(target_os = "macos")]
     {
         let graphic_access = session::has_graphic_access();
@@ -172,7 +155,7 @@ pub fn register_tools_with_cursor_and_provider(
         // Keep the display awake while tools run, so the screen saver and
         // display sleep do not lock the session mid-task.
         display_awake::install();
-        let mut r = Wire::new_with_protected_consent_provider(provider);
+        let mut r = Wire::new();
         registry::register_all_with_overlay_reason(
             &mut r,
             cursor_overlay_available,
@@ -184,7 +167,7 @@ pub fn register_tools_with_cursor_and_provider(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (provider, cfg, host_owns_permission_ux, host_bundle_id);
+        let _ = (cfg, host_owns_permission_ux, host_bundle_id);
         register_tools()
     }
 }

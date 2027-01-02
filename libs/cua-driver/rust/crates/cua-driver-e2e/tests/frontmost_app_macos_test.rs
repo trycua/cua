@@ -15,7 +15,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 fn lsappinfo(args: &[&str]) -> String {
     let output = Command::new("lsappinfo")
@@ -75,7 +75,7 @@ fn bring_app_to_front(app: &str) -> i64 {
 
 /// The pid `list_apps` marks `active`, read while the oracle front pid holds
 /// still around the call. Returns `(reported, oracle)`.
-fn active_pid(driver: &mut McpDriver) -> (Option<i64>, i64) {
+fn active_pid(driver: &mut DaemonDriver) -> (Option<i64>, i64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let before = front_pid();
@@ -114,7 +114,7 @@ impl Drop for QuitCalculator {
 fn no_overlay_daemon_reports_the_current_frontmost_app() {
     let _quit = QuitCalculator;
     let calculator = bring_app_to_front("Calculator");
-    let mut driver = McpDriver::spawn().expect("start a no-overlay cua-driver daemon");
+    let mut driver = DaemonDriver::spawn().expect("start a no-overlay cua-driver daemon");
 
     let (reported, oracle) = active_pid(&mut driver);
     assert_eq!(oracle, calculator);
@@ -163,7 +163,7 @@ fn registered_asn(pid: u32) -> Option<String> {
 #[ignore = "needs a logged-in macOS desktop with an app in front"]
 fn overlay_daemon_start_leaves_the_front_app_in_front() {
     let front = front_pid().expect("an app in front");
-    let driver = McpDriver::spawn_named_with_overlay("overlay-front")
+    let driver = DaemonDriver::spawn_named_with_overlay("overlay-front")
         .expect("start a cua-driver daemon with the cursor overlay");
     let daemon = driver.daemon_pid().expect("daemon pid");
 

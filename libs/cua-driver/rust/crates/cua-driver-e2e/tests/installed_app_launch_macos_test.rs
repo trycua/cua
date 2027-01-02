@@ -20,7 +20,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Observation, OracleKind,
     Scope, Targeting,
 };
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 const FINDER_BUNDLE: &str = "com.apple.finder";
 const CALCULATOR_BUNDLE: &str = "com.apple.calculator";
@@ -144,7 +144,7 @@ fn kill_app_process(process_name: &str) {
 }
 
 fn launch_and_assert_frontmost_unchanged(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     bundle_id: &str,
     label: &str,
 ) -> u32 {
@@ -193,7 +193,7 @@ fn run_launch_case(cell_id: &str, bundle_id: &str, process_name: &str, label: &s
     execute_case(case, |evidence| {
         kill_app_process(process_name);
         ensure_finder_frontmost();
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         driver.start_behavior_recording();
@@ -245,7 +245,7 @@ fn appkit_launch_reopens_hidden_running_app_without_focus_steal() {
     execute_case(case, |evidence| {
         let app = TestOwnedApp::launch();
         ensure_finder_frontmost();
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named("macos-appkit-reopen-hidden")
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("macos-appkit-reopen-hidden")
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         driver.start_behavior_recording();

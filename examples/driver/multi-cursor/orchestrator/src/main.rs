@@ -14,7 +14,7 @@
 //! a11y corner is VERIFIED by reading the records grid back: if the typed
 //! record didn't land, it's logged as FAIL.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
@@ -247,15 +247,13 @@ fn main() {
     // Reads pass tree_format "both": rows are found in the markdown and their
     // element_token comes from `elements` (cua-driver 0.35 returns only the
     // markdown by default).
+    let mut drivers = Vec::new();
     for c in corners.iter_mut() {
-        let tree = run_call_out(
-            &cua,
-            "get_window_state",
-            &format!(
-                r#"{{"pid":{},"window_id":{},"tree_format":"both","session":"{}"}}"#,
-                c.pid, c.hwnd.0 as isize, c.session
-            ),
-        );
+        let mut driver = Daemon::open(&c.session).expect("connect to cua-driver serve");
+        let tree = driver.state(&format!(
+            r#"{{"pid":{},"window_id":{},"tree_format":"both","session":"{}"}}"#,
+            c.pid, c.hwnd.0 as isize, c.session
+        ));
         c.field_idx = find_idx(&tree, |line| line.contains("] Edit"));
         c.submit_idx = find_idx(&tree, |line| {
             line.contains("] Button") && line.to_uppercase().contains("ADD RECORD")
@@ -273,20 +271,19 @@ fn main() {
             }
         );
         // Pre-arm a coloured cursor for this session.
-        let _ = run_call(
-            &cua,
+        let _ = driver.call(
             "set_agent_cursor",
             &format!(r#"{{"enabled":true,"session":"{}"}}"#, c.session),
         );
+        drivers.push(driver);
     }
 
     // One driver thread per corner.
     let mut senders: Vec<Sender<Action>> = Vec::new();
     let mut handles = Vec::new();
-    for c in &corners {
+    for (c, mut driver) in corners.iter().zip(drivers) {
         let (tx, rx) = channel::<Action>();
         senders.push(tx);
-        let cua = cua.clone();
         let pid = c.pid;
         let hwnd_addr = c.hwnd.0 as isize;
         let session = c.session.to_string();
@@ -300,7 +297,7 @@ fn main() {
                 // bound to the snapshot that read minted, and a11y vs pixel is
                 // decided per action (Chromium's tree appears late and
                 // re-numbers as rows are added; GDI never has a tree).
-                let tree = run_call_out(&cua, "get_window_state", &ax);
+                let tree = driver.state(&ax);
                 let field = find_idx(&tree, |l| l.contains("] Edit"))
                     .and_then(|idx| element_token(&tree, idx));
                 let submit = find_idx(&tree, |l| l.contains("] Button") && l.to_uppercase().contains("ADD RECORD"))
@@ -310,15 +307,15 @@ fn main() {
                         let ok = match field {
                             // a11y: plain type_text with element_token — cua-driver
                             // auto-routes to UIA ValuePattern.SetValue on its own.
-                            Some(token) => run_call(&cua, "type_text", &format!(
+                            Some(token) => driver.call("type_text", &format!(
                                 r#"{{"pid":{pid},"window_id":{hwnd_addr},"element_token":"{}","text":"{}","session":"{session}"}}"#, json_escape(&token), json_escape(&text))),
                             // no a11y (GDI): focus the field by pixel, then WM_CHAR.
                             None => {
                                 if let Some((x, y)) = client_rel_to_local_px(hwnd, FIELD_FRAC.0, FIELD_FRAC.1) {
-                                    let _ = run_call(&cua, "click", &format!(
+                                    let _ = driver.call("click", &format!(
                                         r#"{{"pid":{pid},"window_id":{hwnd_addr},"x":{x},"y":{y},"session":"{session}"}}"#));
                                 }
-                                run_call(&cua, "type_text", &format!(
+                                driver.call("type_text", &format!(
                                     r#"{{"pid":{pid},"window_id":{hwnd_addr},"text":"{}","session":"{session}"}}"#, json_escape(&text)))
                             }
                         };
@@ -326,11 +323,11 @@ fn main() {
                     }
                     Action::Click { rx, ry } => {
                         let ok = match submit {
-                            Some(token) => run_call(&cua, "click", &format!(
+                            Some(token) => driver.call("click", &format!(
                                 r#"{{"pid":{pid},"window_id":{hwnd_addr},"element_token":"{}","session":"{session}"}}"#, json_escape(&token))),
                             None => {
                                 if let Some((x, y)) = client_rel_to_local_px(hwnd, rx, ry) {
-                                    run_call(&cua, "click", &format!(
+                                    driver.call("click", &format!(
                                         r#"{{"pid":{pid},"window_id":{hwnd_addr},"x":{x},"y":{y},"session":"{session}"}}"#))
                                 } else { false }
                             }
@@ -343,7 +340,7 @@ fn main() {
                         // a11y corners expose the counter; GDI's is drawn pixels,
                         // so it's verified visually (its grid grows on screen).
                         thread::sleep(Duration::from_millis(300));
-                        let t2 = run_call_out(&cua, "get_window_state", &ax);
+                        let t2 = driver.state(&ax);
                         if let Some(n) = records_count(&t2) {
                             let landed = n as i64 > seen_records;
                             seen_records = n as i64;
@@ -365,7 +362,7 @@ fn main() {
                         let mut drawn = 0;
                         for (x0, y0, x1, y1) in MAZE.iter() {
                             if let (Some((fx, fy)), Some((tx, ty))) = (map(*x0, *y0), map(*x1, *y1)) {
-                                if run_call(&cua, "drag", &format!(
+                                if driver.call("drag", &format!(
                                     r#"{{"pid":{pid},"window_id":{hwnd_addr},"from_x":{fx},"from_y":{fy},"to_x":{tx},"to_y":{ty},"delivery_mode":"background","session":"{session}"}}"#)) {
                                     drawn += 1;
                                 }
@@ -381,8 +378,10 @@ fn main() {
                         thread::sleep(Duration::from_millis(400));
                         let shot = std::env::temp_dir().join(format!("maze_{session}.png"));
                         let _ = std::fs::remove_file(&shot);
-                        run_call_shot(&cua, &format!(
-                            r#"{{"pid":{pid},"window_id":{hwnd_addr},"max_image_dimension":4096,"session":"{session}"}}"#), &shot);
+                        // Captures even a fully occluded window.
+                        driver.call("get_window_state", &format!(
+                            r#"{{"pid":{pid},"window_id":{hwnd_addr},"max_image_dimension":4096,"session":"{session}","screenshot_out_file":"{}"}}"#,
+                            json_escape(&shot.display().to_string())));
                         match score_maze(hwnd, &shot) {
                             Some(score) => eprintln!("[verify {session}] {title} maze score={score:.2} -> {}",
                                 if score >= MAZE_PASS { "DREW MAZE ✓" } else { "FAIL (lines don't match)" }),
@@ -488,43 +487,67 @@ fn json_escape(s: &str) -> String {
     o
 }
 
-/// `cua-driver call <tool> <json>` (proxies to the daemon). True on success.
-fn run_call(cua: &PathBuf, tool: &str, json: &str) -> bool {
-    Command::new(cua)
-        .arg("call")
-        .arg(tool)
-        .arg(json)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// One connection to the `cua-driver serve` daemon, over its line-delimited-JSON
+/// named pipe. Element tokens belong to the connection that read them.
+struct Daemon {
+    reader: BufReader<std::fs::File>,
+    id: String,
 }
-/// Same, capturing stdout (for get_window_state readback).
-fn run_call_out(cua: &PathBuf, tool: &str, json: &str) -> String {
-    Command::new(cua)
-        .arg("call")
-        .arg(tool)
-        .arg(json)
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
-}
-/// get_window_state writing the screenshot PNG to `out` (WGC; captures even a
-/// fully occluded window). Used to read back what cua-driver drew.
-fn run_call_shot(cua: &PathBuf, json: &str, out: &std::path::Path) -> bool {
-    Command::new(cua)
-        .arg("call")
-        .arg("get_window_state")
-        .arg(json)
-        .arg("--screenshot-out-file")
-        .arg(out)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+
+impl Daemon {
+    fn open(session: &str) -> Option<Self> {
+        let pipe =
+            std::env::var("CUA_DRIVER_PIPE").unwrap_or_else(|_| r"\\.\pipe\cua-driver".into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let file = loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+            {
+                Ok(file) => break file,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
+                Err(_) => return None,
+            }
+        };
+        let mut daemon = Self {
+            reader: BufReader::new(file),
+            id: format!("multi-cursor-{}-{session}", std::process::id()),
+        };
+        daemon.request(serde_json::json!({"method": "session_begin"}))?;
+        Some(daemon)
+    }
+
+    fn request(&mut self, mut request: serde_json::Value) -> Option<serde_json::Value> {
+        request["session_id"] = self.id.clone().into();
+        self.reader
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .ok()?;
+        let mut reply = String::new();
+        self.reader.read_line(&mut reply).ok()?;
+        let mut reply: serde_json::Value = serde_json::from_str(&reply).ok()?;
+        (reply["ok"] == true).then(|| reply["result"].take())
+    }
+
+    /// The structured result of one tool, or `None` when it failed.
+    fn read(&mut self, tool: &str, args: &str) -> Option<serde_json::Value> {
+        let args: serde_json::Value = serde_json::from_str(args).ok()?;
+        let mut result =
+            self.request(serde_json::json!({"method": "call", "name": tool, "args": args}))?;
+        (result["isError"] != true).then(|| result["structuredContent"].take())
+    }
+
+    fn call(&mut self, tool: &str, args: &str) -> bool {
+        self.read(tool, args).is_some()
+    }
+
+    /// `get_window_state` as the JSON text the row finders below search.
+    fn state(&mut self, args: &str) -> String {
+        self.read("get_window_state", args)
+            .map(|state| state.to_string())
+            .unwrap_or_default()
+    }
 }
 
 /// DWM extended-frame size of `hwnd` — the pixel size of the WGC bitmap before

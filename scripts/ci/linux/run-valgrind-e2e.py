@@ -207,7 +207,6 @@ def build_server_command(
         "--socket",
         str(socket_path),
         "--no-overlay",
-        "--dangerously-bypass-approvals",
     ]
     if memcheck_disabled:
         return driver_command
@@ -223,25 +222,20 @@ def build_server_command(
 
 
 def build_readiness_command(driver: Path, socket_path: Path) -> list[str]:
-    return [
-        str(driver),
-        "sessions",
-        "list",
-        "--json",
-        "--socket",
-        str(socket_path),
-    ]
+    return [str(driver), "session", "list", "--json", "--socket", str(socket_path)]
 
 
-def build_list_apps_command(driver: Path, socket_path: Path) -> list[str]:
-    return [
-        str(driver),
-        "call",
-        "list_apps",
-        "{}",
-        "--socket",
-        str(socket_path),
-    ]
+PRIMITIVES = Path(__file__).resolve().parents[1] / "lib/driver_primitives.py"
+
+
+def build_primitive_command(socket_path: Path, tool: str, arguments: str = "{}") -> list[str]:
+    """Call one of the typed primitives SDK clients use."""
+    return [sys.executable, str(PRIMITIVES), str(socket_path), tool, arguments]
+
+
+def build_sessions_command(socket_path: Path) -> list[str]:
+    """Every session the daemon holds, not only the named ones of the CLI."""
+    return [sys.executable, str(PRIMITIVES), str(socket_path), "--sessions"]
 
 
 def expect(condition: bool, message: str) -> None:
@@ -286,25 +280,11 @@ def validate_results(artifact_dir: Path) -> None:
         f"unexpected MCP serverInfo: {by_id[1].get('result')!r}",
     )
     tools = by_id[2]["result"]["tools"]
-    tool_names = {tool["name"] for tool in tools}
-    required = {
-        "get_config",
-        "set_config",
-        "list_apps",
-        "list_windows",
-        "get_window_state",
-        "click",
-        "type_text",
-        "press_key",
-    }
-    expect(required <= tool_names, f"missing tools: {sorted(required - tool_names)}")
+    tool_names = [tool["name"] for tool in tools]
+    expect(tool_names == ["apps", "computer", "browser"], f"unexpected tools: {tool_names}")
     expect(
-        by_id[3]["result"].get("isError", False) is not True,
-        f"tools/call get_config returned an error: {by_id[3].get('result')!r}",
-    )
-    expect(
-        by_id[3]["result"]["structuredContent"]["max_image_dimension"] == 640,
-        f"tools/call get_config did not observe set_config: {by_id[3].get('result')!r}",
+        "No app selected" in json.dumps(by_id[3]["result"]["content"]),
+        f"unexpected tools/call computer result: {by_id[3].get('result')!r}",
     )
     expect(
         by_id[4]["error"]
@@ -415,60 +395,46 @@ def run_e2e(driver: Path, artifact_dir: Path, smoke_dir: Path, env: dict[str, st
 
         readiness = load_json(artifact_dir / "readiness.json")
         expect(
-            readiness == {"count": 0, "sessions": []},
+            readiness == {"sessions": []},
             f"fresh daemon reported unexpected sessions: {readiness!r}",
         )
         recorded_commands = [
-            [str(driver), "sessions", "list", "--json", "--socket", str(socket_path)],
-            [str(driver), "call", "get_config", "{}", "--socket", str(socket_path)],
-            [
-                str(driver),
-                "call",
-                "set_config",
-                '{"key":"max_image_dimension","value":640}',
-                "--socket",
-                str(socket_path),
-            ],
-            build_list_apps_command(driver, socket_path),
-            [str(driver), "mcp", "--legacy-mcp", "--socket", str(socket_path)],
+            build_sessions_command(socket_path),
+            build_primitive_command(socket_path, "get_config"),
+            build_primitive_command(socket_path, "set_config", '{"key":"max_image_dimension","value":640}'),
+            build_primitive_command(socket_path, "list_apps"),
+            [str(driver), "mcp", "--socket", str(socket_path)],
             stop_command,
         ]
         for command in recorded_commands:
             write_command(commands_log, command)
 
         run_client(
-            [str(driver), "sessions", "list", "--json", "--socket", str(socket_path)],
+            build_sessions_command(socket_path),
             env=env,
             timeout=10,
             stdout=artifact_dir / "sessions-before.json",
         )
         run_client(
-            [str(driver), "call", "get_config", "{}", "--socket", str(socket_path)],
+            build_primitive_command(socket_path, "get_config"),
             env=env,
             timeout=10,
             stdout=artifact_dir / "config-before.json",
         )
         run_client(
-            [
-                str(driver),
-                "call",
-                "set_config",
-                '{"key":"max_image_dimension","value":640}',
-                "--socket",
-                str(socket_path),
-            ],
+            build_primitive_command(socket_path, "set_config", '{"key":"max_image_dimension","value":640}'),
             env=env,
             timeout=10,
             stdout=artifact_dir / "config-set.json",
         )
         run_client(
-            [str(driver), "call", "get_config", "{}", "--socket", str(socket_path)],
+            build_primitive_command(socket_path, "get_config"),
             env=env,
             timeout=10,
             stdout=artifact_dir / "config-after.json",
         )
         run_client(
-            build_list_apps_command(driver, socket_path),
+            build_primitive_command(socket_path, "list_apps"),
             env=env,
             timeout=10,
             stdout=artifact_dir / "apps.json",
@@ -481,7 +447,7 @@ def run_e2e(driver: Path, artifact_dir: Path, smoke_dir: Path, env: dict[str, st
                     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"valgrind-e2e","version":"1.0.0"}}}',
                     '{"jsonrpc":"2.0","method":"notifications/initialized"}',
                     '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
-                    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_config","arguments":{}}}',
+                    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"computer","arguments":{}}}',
                     '{"jsonrpc":"2.0","id":4,"method":"compatibility/unknown","params":{}}',
                 ]
             )
@@ -489,7 +455,7 @@ def run_e2e(driver: Path, artifact_dir: Path, smoke_dir: Path, env: dict[str, st
             encoding="utf-8",
         )
         run_client(
-            [str(driver), "mcp", "--legacy-mcp", "--socket", str(socket_path)],
+            [str(driver), "mcp", "--socket", str(socket_path)],
             env=env,
             timeout=30,
             stdin=requests,
@@ -499,7 +465,7 @@ def run_e2e(driver: Path, artifact_dir: Path, smoke_dir: Path, env: dict[str, st
 
         for _ in range(40):
             run_client(
-                [str(driver), "sessions", "list", "--json", "--socket", str(socket_path)],
+                build_sessions_command(socket_path),
                 env=env,
                 timeout=10,
                 stdout=artifact_dir / "sessions-after.json",

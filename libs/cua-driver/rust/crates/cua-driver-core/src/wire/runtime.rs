@@ -12,11 +12,9 @@ use crate::{
     driver::{Driver, Life},
     health_report::{HealthCheckProvider, HealthReportTool},
     os::Os,
-    perception_client::PerceptionClientHandle,
-    perception_tools::Perception,
+    policy::{self, HostPolicy, HostPolicyHook},
     protocol::ToolResult,
     recording::{DispatchClick, RecordingSession, StopBy},
-    restrictions::{self, PermissionMode, Restrictions},
     session,
 };
 use futures_util::future::BoxFuture;
@@ -53,11 +51,8 @@ pub struct Services {
     pub recording: Arc<RecordingSession>,
     pub(crate) settings: Option<Arc<Settings>>,
     pub(crate) clipboard: Option<Arc<dyn ClipboardBackend>>,
-    pub(crate) provider: Option<Arc<dyn ProtectedConsentProvider>>,
     pub(crate) browser: Option<Arc<BrowserEngine>>,
     pub(crate) health: Option<HealthReportTool>,
-    pub(crate) perception: Option<Perception>,
-    pub(crate) running_pids: Option<Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>>,
     pub(crate) owned_resources: Vec<Release>,
     runtime_cleanups: Vec<RuntimeCleanup>,
     hooks: Vec<session::HookRegistration>,
@@ -109,16 +104,6 @@ impl Services {
         for cleanup in &self.runtime_cleanups {
             (cleanup.0)();
         }
-    }
-    pub fn set_running_pids_resolver(
-        &mut self,
-        f: Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>,
-    ) {
-        self.running_pids = Some(f)
-    }
-    #[doc(hidden)]
-    pub fn running_pids_resolver(&self) -> Option<Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>> {
-        self.running_pids.clone()
     }
     pub fn register_handler<
         F: Fn(Value) -> R + Send + Sync + 'static,
@@ -195,12 +180,6 @@ impl Services {
         }
         self.describe(crate::batch_tools::def());
     }
-    pub fn register_perception_tool(&mut self, client: impl Into<PerceptionClientHandle>) {
-        self.contract("parse_visual_regions");
-        self.perception = Some(Perception {
-            client: client.into(),
-        });
-    }
     pub fn input_conformance_violations(&self, open: &[&str]) -> Vec<String> {
         let mut violations = Vec::new();
         for def in &self.defs {
@@ -229,14 +208,10 @@ impl Services {
 pub(super) trait Factory: Send + Sync {
     fn services(&self) -> &Services;
     fn services_mut(&mut self) -> &mut Services;
-    fn base(&self) -> &Restrictions;
-    fn narrow(&mut self, extra: &Restrictions);
-    fn session(
-        self: Arc<Self>,
-        life: Life,
-        r: Restrictions,
-        mode: PermissionMode,
-    ) -> Arc<dyn Bound>;
+    fn policy(&self) -> &HostPolicy;
+    fn narrow(&mut self, extra: &HostPolicy);
+    fn hook(&self) -> &policy::HookSlot;
+    fn session(self: Arc<Self>, life: Life, policy: HostPolicy) -> Arc<dyn Bound>;
 }
 impl<B: Os> Factory for Driver<B> {
     fn services(&self) -> &Services {
@@ -245,27 +220,23 @@ impl<B: Os> Factory for Driver<B> {
     fn services_mut(&mut self) -> &mut Services {
         &mut self.services
     }
-    fn narrow(&mut self, extra: &Restrictions) {
-        self.restrictions = self.restrictions.intersect(extra);
+    fn narrow(&mut self, extra: &HostPolicy) {
+        self.policy = self.policy.intersect(extra);
     }
-    fn base(&self) -> &Restrictions {
-        &self.restrictions
+    fn policy(&self) -> &HostPolicy {
+        &self.policy
     }
-    fn session(
-        self: Arc<Self>,
-        life: Life,
-        r: Restrictions,
-        mode: PermissionMode,
-    ) -> Arc<dyn Bound> {
-        self.open(life, r, mode)
+    fn hook(&self) -> &policy::HookSlot {
+        &self.hook
+    }
+    fn session(self: Arc<Self>, life: Life, policy: HostPolicy) -> Arc<dyn Bound> {
+        self.open(life, policy)
     }
 }
 pub struct Wire {
     pub(super) driver: Arc<dyn Factory>,
     pub(super) sessions: Mutex<BTreeMap<String, Arc<dyn Bound>>>,
     pub(super) prefix: String,
-    pub mode: PermissionMode,
-    pub ceiling: Option<SessionModeCeiling>,
     running: AtomicBool,
     sweeper: std::sync::OnceLock<tokio::task::AbortHandle>,
 }
@@ -296,12 +267,8 @@ impl Wire {
         })
     }
     #[cfg(test)]
-    pub(crate) fn for_browser(
-        engine: Arc<BrowserEngine>,
-        provider: Option<Arc<dyn ProtectedConsentProvider>>,
-        direct: bool,
-    ) -> Self {
-        let mut w = Self::new_with_protected_consent_provider(provider);
+    pub(crate) fn for_browser(engine: Arc<BrowserEngine>, direct: bool) -> Self {
+        let mut w = Self::new();
         if direct {
             w.prefix.clear()
         }
@@ -376,7 +343,7 @@ impl Wire {
         format!("{}{label}", self.prefix)
     }
     pub fn new() -> Self {
-        Self::new_with_protected_consent_provider(None)
+        Self::build(Headless::default())
     }
     /// Advertise the portable menu contract without installing a native input handler.
     pub fn menu_stub(platform: cua_driver_contract::Platform) -> Self {
@@ -384,19 +351,8 @@ impl Wire {
         wire.describe(Operation::Menu.definition(platform));
         wire
     }
-    pub fn new_with_protected_consent_provider(
-        provider: Option<Arc<dyn ProtectedConsentProvider>>,
-    ) -> Self {
-        let mut wire = Self::build(Headless::default());
-        wire.provider = provider;
-        wire
-    }
     pub(crate) fn build<B: Os>(os: B) -> Self {
-        let base = restrictions::configured_restrictions().unwrap_or_else(|_| Restrictions {
-            default_decision: restrictions::Decision::Deny,
-            ..Default::default()
-        });
-        let mut driver = Driver::new(os, base);
+        let mut driver = Driver::new(os, policy::startup());
         driver.services.instance = current_dispatch_runtime_scope()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let prefix = format!("__cua_runtime_{}:", driver.services.instance);
@@ -405,8 +361,6 @@ impl Wire {
             driver: Arc::new(driver),
             prefix,
             sessions: Default::default(),
-            mode: restrictions::configured_permission_mode().unwrap_or(PermissionMode::Standard),
-            ceiling: None,
             running: AtomicBool::new(true),
             sweeper: Default::default(),
         }
@@ -414,7 +368,6 @@ impl Wire {
     pub fn install_desktop<B: Os>(&mut self, os: B, clipboard: Arc<dyn ClipboardBackend>) {
         use Operation::*;
         let mut wire = Self::build(os.clone());
-        wire.provider = self.provider.take();
         wire.recording.observe_with(Arc::new(os.clone()));
         wire.clipboard = Some(clipboard);
         let (after, extension) = match B::PLATFORM {
@@ -506,10 +459,20 @@ impl Wire {
             });
         }
     }
-    pub fn narrow(&mut self, extra: &Restrictions) {
+    pub fn narrow(&mut self, extra: &HostPolicy) {
         Arc::get_mut(&mut self.driver)
             .expect("configuration is sealed")
             .narrow(extra)
+    }
+    pub fn policy(&self) -> &HostPolicy {
+        self.driver.policy()
+    }
+    /// Give the host a say in every action. Set once, before the first call;
+    /// nothing can replace it later.
+    pub fn set_policy_hook(&self, hook: Arc<dyn HostPolicyHook>) -> Result<(), String> {
+        let slot = self.driver.hook();
+        slot.set(hook)
+            .map_err(|_| "the host policy hook is already set".to_owned())
     }
     pub fn runtime_scope_key(&self) -> &str {
         &self.instance
@@ -518,29 +481,10 @@ impl Wire {
         let tools: Vec<_> = self
             .defs
             .iter()
-            .filter(|d| self.is_running() && self.driver.base().listable(&d.name))
+            .filter(|d| self.is_running() && self.driver.policy().allows_tool(&d.name))
             .map(ToolDef::to_list_entry)
             .collect();
-        json!({"tools":tools,"capability_version":CAPABILITY_VERSION,"schema_version":TOOLS_LIST_SCHEMA_VERSION,"enforcement_adapters":enforcement_adapter_inventory_json()})
-    }
-    pub async fn tools_list_live(&self) -> Value {
-        let mut list = self.tools_list();
-        if let Some(perception) = &self.perception {
-            if let Some(note) = perception.list_description_note().await {
-                if let Some(e) = list["tools"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|e| e["name"] == "parse_visual_regions")
-                {
-                    e["description"] = json!(format!(
-                        "{note} {}",
-                        e["description"].as_str().unwrap_or_default()
-                    ))
-                }
-            }
-        }
-        list
+        json!({"tools":tools,"capability_version":CAPABILITY_VERSION,"schema_version":TOOLS_LIST_SCHEMA_VERSION})
     }
 }
 impl Drop for Wire {

@@ -507,14 +507,10 @@ mod tests {
     #[test]
     fn disabled_child_tools_respect_the_driver_ceiling() {
         for tool in TOOLS {
-            let mut base = cua_driver_core::Restrictions::default();
+            let mut base = cua_driver_core::HostPolicy::default();
             base.disabled_tools.insert(tool.to_string());
             let session = base.intersect(&Default::default());
-            assert!(!session.listable(tool));
-            assert_eq!(
-                session.decision(tool, &json!({})),
-                cua_driver_core::Decision::Deny
-            );
+            assert!(!session.allows_tool(tool));
         }
     }
 }

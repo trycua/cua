@@ -49,7 +49,7 @@ layer-shell surface) draws where the driver clicks, so screenshots show it:
 `cua-driver.service`. Its MCP server is available to agents in the guest:
 
 ```bash skip="local-vm"
-cua sb exec omarchy 'cua-driver list-tools | head'
+cua sb exec omarchy 'cua-driver --version'
 cua sb mcp omarchy env tools             # the same driver tools over cua-spacesd's /mcp
 ```
 

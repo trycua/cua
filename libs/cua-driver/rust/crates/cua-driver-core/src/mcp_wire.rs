@@ -104,25 +104,19 @@ pub fn classify_request(req: &Request) -> Result<ProtocolEra, Response> {
     Ok(ProtocolEra::Modern)
 }
 
-pub fn server_capabilities() -> Value {
-    let mut capabilities = crate::mcp_skills::capabilities();
-    capabilities["tools"] = json!({});
-    capabilities
-}
-
-/// Methods that do not require platform tool execution, shared by both adapters.
+/// Methods of the typed tool endpoint that run no tool.
 pub fn handle_metadata_request(req: &Request, id: Value) -> Option<Response> {
     match req.method.as_str() {
         "server/discover" => Some(Response::ok(
             id,
             json!({
                 "supportedVersions": [MODERN_PROTOCOL_VERSION],
-                "capabilities": server_capabilities(),
+                "capabilities": initialize_result()["capabilities"],
                 "instructions": initialize_result()["instructions"],
             }),
         )),
         "ping" => Some(Response::ok(id, json!({}))),
-        _ => crate::mcp_skills::handle(req, id),
+        _ => None,
     }
 }
 
@@ -327,11 +321,8 @@ mod tests {
             )
             .unwrap();
             let finish = |era| {
-                let response = finish_response(
-                    era,
-                    method,
-                    handle_metadata_request(&req, json!(1)).unwrap(),
-                );
+                let response = crate::mcp_skills::handle(&req, json!(1)).unwrap();
+                let response = finish_response(era, method, response);
                 serde_json::to_value(response).unwrap()["result"].clone()
             };
             let modern = finish(ProtocolEra::Modern);

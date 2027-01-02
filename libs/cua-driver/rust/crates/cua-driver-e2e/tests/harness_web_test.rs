@@ -23,7 +23,7 @@ use cua_driver_testkit::e2e::{
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{
-    ax, harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver, ToolResponse,
+    ax, harness_app, spawn_in_job, DaemonDriver, Driver, FixtureJournal, ToolResponse,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -73,8 +73,8 @@ fn run_web_case_with_preparation<P, F, R, O>(
     f: F,
     observe: O,
 ) where
-    P: FnOnce(i64, u64, &mut McpDriver, &FixtureJournal),
-    F: FnOnce(i64, u64, &mut McpDriver, &FixtureJournal) -> R,
+    P: FnOnce(i64, u64, &mut DaemonDriver, &FixtureJournal),
+    F: FnOnce(i64, u64, &mut DaemonDriver, &FixtureJournal) -> R,
     O: FnOnce(R, Vec<OracleKind>) -> Observation,
 {
     let cell_id = case.cell_id.clone();
@@ -86,7 +86,7 @@ fn run_web_case_with_preparation<P, F, R, O>(
         let cdp_port = allocate_loopback_port();
         let cdp_port_string = cdp_port.to_string();
         let journal = FixtureJournal::start();
-        let mut driver = McpDriver::spawn_named_with_env(&cell_id, &[])
+        let mut driver = DaemonDriver::spawn_named_with_env(&cell_id, &[])
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
 
@@ -171,7 +171,7 @@ fn run_web_case_with_preparation<P, F, R, O>(
     });
 }
 
-fn snapshot(driver: &mut McpDriver, pid: i64, wid: u64) -> ToolResponse {
+fn snapshot(driver: &mut DaemonDriver, pid: i64, wid: u64) -> ToolResponse {
     driver.call(
         "get_window_state",
         serde_json::json!({
@@ -298,7 +298,7 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
 /// A snapshot that includes the page. Chromium builds its accessibility tree
 /// lazily after the first UIA client touches it, so early snapshots can come
 /// back without the page.
-fn page_snapshot(driver: &mut McpDriver, pid: i64, wid: u64) -> ToolResponse {
+fn page_snapshot(driver: &mut DaemonDriver, pid: i64, wid: u64) -> ToolResponse {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let state = snapshot(driver, pid, wid);
@@ -342,7 +342,7 @@ struct ButtonTarget {
     y: f64,
 }
 
-fn find_button(driver: &mut McpDriver, pid: i64, wid: u64, label: &str) -> ButtonTarget {
+fn find_button(driver: &mut DaemonDriver, pid: i64, wid: u64, label: &str) -> ButtonTarget {
     // Chromium builds its accessibility tree lazily after the first UIA
     // client touches it, so the first snapshots can come back without the page.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -381,7 +381,7 @@ fn find_button(driver: &mut McpDriver, pid: i64, wid: u64, label: &str) -> Butto
 }
 
 fn click_px(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: i64,
     wid: u64,
     t: &ButtonTarget,
@@ -401,7 +401,7 @@ fn click_px(
     click
 }
 
-fn assert_page_marker(driver: &mut McpDriver, pid: i64, wid: u64) {
+fn assert_page_marker(driver: &mut DaemonDriver, pid: i64, wid: u64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let page = driver.call(
@@ -602,7 +602,7 @@ fn harness_electron_click_follows_moved_button() {
     );
 }
 
-fn right_click_foreground(driver: &mut McpDriver, mut target: serde_json::Value) {
+fn right_click_foreground(driver: &mut DaemonDriver, mut target: serde_json::Value) {
     target["button"] = serde_json::json!("right");
     target["delivery_mode"] = serde_json::json!("foreground");
     let click = driver.call("click", target);

@@ -58,6 +58,11 @@ const STATE_LOCK: &str = ".telemetry_rollup.lock";
 
 /// Whether telemetry is on, and what decided it.
 fn setting() -> (bool, &'static str) {
+    // A host app answers for what its users send, so its driver sends nothing
+    // and no setting here turns that on.
+    if host_owned() {
+        return (false, "embedded");
+    }
     if env_vars::var("DO_NOT_TRACK").is_some_and(|value| {
         let value = value.trim();
         !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
@@ -88,6 +93,12 @@ fn setting() -> (bool, &'static str) {
         Some(saved) => saved,
         None => (true, "default"),
     }
+}
+
+fn host_owned() -> bool {
+    let embedded = env_vars::var_os(cua_driver_core::EMBEDDED_ENV);
+    cua_driver_core::is_embedded_sentinel(embedded.as_deref())
+        || (cfg!(not(test)) && cua_driver_core::host_owned_runtime())
 }
 
 fn home() -> Option<PathBuf> {
@@ -1214,11 +1225,11 @@ mod tests {
             &outcome("my secret", ToolErrorClass::UnknownTool),
             Transport::Cli,
         );
-        record_cli_completed("call", 1);
+        record_cli_completed("computer", 1);
         let reported = summary(&state(&home().unwrap()).counts, DAY);
         for (name, expected) in [
             ("window_duration_secs", json!(DAY)),
-            ("cli_commands", json!({"call": 1})),
+            ("cli_commands", json!({"computer": 1})),
             ("cli_commands_total", json!(1)),
             ("cli_errors_total", json!(1)),
             ("computer_actions_total", json!(2)),

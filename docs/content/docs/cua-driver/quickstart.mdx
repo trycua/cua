@@ -113,9 +113,9 @@ gnome-extensions info winrects@cua   # State: ACTIVE
   </Tab>
 </Tabs>
 
-The daemon starts in the default `standard` permission mode, which is right for
-this walkthrough. Before a real workload, read [Permissions](/cua-driver/guides/permissions)
-to decide whether it should be `bounded`. If macOS grants look stale, see
+An agent can now use every app in the background. Before a real workload, read
+[Set permissions](/cua-driver/guides/permissions) to keep private apps out of its
+reach. If macOS grants look stale, see
 [Troubleshoot](/cua-driver/guides/troubleshoot#reset-stale-macos-permissions).
 
 Already using Cua Spaces on macOS 26+? Cua Spaces bundles Cua Driver: see
@@ -140,8 +140,8 @@ cua-driver doctor
 
 Then list the GUI apps the driver can reach:
 
-```bash test="cli-shape" id="cua-driver-call"
-cua-driver call list_apps
+```bash test="cli-shape" id="cua-driver-apps"
+cua-driver apps
 ```
 
 The list should include an app you recognize. An empty list means the driver
@@ -233,7 +233,7 @@ answering the arithmetic from memory.
 
 ```text output
 Using the Cua Driver skill, open the installed calculator app,
-compute 6 × 7, and read the displayed result back from a fresh snapshot.
+compute 6 × 7, and read the displayed result back from the calculator.
 ```
 
 Name the setup you chose in place of "the Cua Driver skill":
@@ -245,8 +245,7 @@ Name the setup you chose in place of "the Cua Driver skill":
 | Hermes | the computer_use toolset |
 
 The app name, the controls, and the steps differ by platform and calculator.
-The agent finds them from fresh state, and element indices from another run
-do not carry over. If no calculator is installed, install one from your
+The agent finds them from what it sees. If no calculator is installed, install one from your
 platform's app store or package manager, then send the prompt again.
 
 ## 5. Check the result
@@ -284,14 +283,14 @@ Screen Recording. Use the first option that fits.
    the task that it may approve Cua Driver's prompts on this host, it runs
    `cua-driver permissions grant` and clicks **Allow** through the host's own
    VNC or Screen Sharing server. It clicks only prompts that name CuaDriver,
-   and it logs each approval.
+   and it reports each approval.
 3. **Everyone else:** run `cua-driver permissions grant` and click through the
    prompts yourself, as in step 1.
 
 Your agent never approves a prompt for another app, never does this without your
 explicit authorization in the task, and never does it on a machine you do not
 own or run. Approvals survive signed updates, so you approve once per Mac. The Cua
-Driver skill has the example profile, the VNC helper and the exact steps: see
+Driver skill has the example profile and the exact steps: see
 [Install and approve permissions](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/Skills/cua-driver/MACOS.md#install-and-approve-permissions).
 
 ## Next
@@ -302,5 +301,5 @@ Driver skill has the example profile, the VNC helper and the exact steps: see
   input, so run them on a spare desktop or in a [VM](/cua-driver/guides/vms-and-remote).
 - [Connect your agent](/cua-driver/guides/connect-your-agent): every supported harness, agent SDKs, and local models.
 - [Use the SDK](/cua-driver/guides/use-the-sdk): drive apps from Python or TypeScript inside your own program.
-- [Keep Cua Driver running](/cua-driver/guides/operate): autostart, permission modes, and updates.
+- [Keep Cua Driver running](/cua-driver/guides/operate): autostart, policy files, and updates.
 - [How Cua Driver works](/cua-driver/concepts/how-cua-driver-works): how it avoids stealing your focus and cursor.

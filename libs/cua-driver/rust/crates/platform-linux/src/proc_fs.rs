@@ -93,27 +93,6 @@ pub fn process_instance_id(pid: u32) -> Option<u64> {
     process_start_time_from_stat(&stat)
 }
 
-/// The device of a process's controlling terminal, and when the process
-/// started, in clock ticks since boot. `None` when it has no controlling
-/// terminal.
-pub fn terminal_and_start(pid: i32) -> Option<(u32, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    terminal_and_start_from_stat(&stat)
-}
-
-/// Parse tty_nr (field 7, 0 without a terminal) and the start time.
-fn terminal_and_start_from_stat(stat: &str) -> Option<(u32, u64)> {
-    let device: i32 = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(4)?
-        .parse()
-        .ok()?;
-    // The kernel prints the unsigned device number as a signed int.
-    (device != 0).then_some((device as u32, process_start_time_from_stat(stat)?))
-}
-
 /// One process instance as `/proc/<pid>/stat` describes it: its scheduler
 /// state and its kernel start time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,22 +1004,6 @@ pub(crate) mod tests {
             super::process_start_time_from_stat("42 (short) S 1 2"),
             None
         );
-    }
-
-    #[test]
-    fn a_controlling_terminal_is_read_with_the_start_time() {
-        let stat = |terminal: &str| {
-            format!(
-                "42 (a ) b) S 41 42 42 {terminal} 42 {}987654 1 2",
-                "0 ".repeat(13)
-            )
-        };
-        assert_eq!(
-            super::terminal_and_start_from_stat(&stat("34816")),
-            Some((34816, 987654))
-        );
-        assert_eq!(super::terminal_and_start_from_stat(&stat("0")), None);
-        assert_eq!(super::terminal_and_start_from_stat("bad"), None);
     }
 
     #[test]

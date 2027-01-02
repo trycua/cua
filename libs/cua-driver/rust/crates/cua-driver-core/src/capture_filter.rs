@@ -284,7 +284,7 @@ fn checked(frame: Frame) -> Result<[f64; 4], Refusal> {
 #[derive(Default, Clone)]
 pub(crate) struct CaptureAccess {
     request: Option<Box<CaptureFilter>>,
-    policy: Option<std::sync::Arc<crate::restrictions::Exclusions>>,
+    policy: Option<std::sync::Arc<crate::policy::Exclusions>>,
 }
 
 impl CaptureAccess {
@@ -307,7 +307,7 @@ impl CaptureAccess {
         })
     }
 
-    pub fn narrow(&mut self, policy: &std::sync::Arc<crate::restrictions::Exclusions>) {
+    pub fn narrow(&mut self, policy: &std::sync::Arc<crate::policy::Exclusions>) {
         if let Some(request) = &mut self.request {
             request.add_exclusions(&policy.filter);
         }
@@ -338,7 +338,7 @@ impl CaptureAccess {
         if self.filter().is_some_and(|filter| {
             filter.excludes_target(os, pid, Some(window)) || os.window_owner(window) != Some(pid)
         }) {
-            return Err(crate::restrictions::excluded_target());
+            return Err(crate::policy::excluded_target());
         }
         Ok(())
     }
@@ -581,7 +581,7 @@ mod tests {
             "nothing to filter without a policy"
         );
         let policy = |section: &str| {
-            crate::Restrictions::parse(section)
+            crate::HostPolicy::parse(section)
                 .unwrap()
                 .exclusions()
                 .unwrap()
@@ -599,10 +599,8 @@ mod tests {
             assert!(!access.filter().unwrap().include_menu_bar);
         }
         assert!(
-            crate::Restrictions::parse(
-                "excluded_apps: {exclude_pids: [7], include_menu_bar: true}"
-            )
-            .is_err(),
+            crate::HostPolicy::parse("excluded_apps: {exclude_pids: [7], include_menu_bar: true}")
+                .is_err(),
             "a policy can only exclude"
         );
     }

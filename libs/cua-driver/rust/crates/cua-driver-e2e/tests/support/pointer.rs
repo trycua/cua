@@ -11,14 +11,14 @@ use cua_driver_testkit::{
     e2e::{
         native_readonly_case, CaseSpec, DriverRoute, Evidence, Observation, OracleKind, Targeting,
     },
-    Driver, McpDriver, ToolResponse,
+    DaemonDriver, Driver, ToolResponse,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
 
 use super::pixels::Rect;
 
-pub fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
+pub fn snapshot(driver: &mut DaemonDriver, pid: u32, window_id: u64) -> ToolResponse {
     driver.call("get_window_state", json!({"pid":pid,"window_id":window_id}))
 }
 
@@ -32,7 +32,7 @@ pub fn tree_case(toolkit: &str, action: &str) -> CaseSpec {
     )
 }
 
-pub fn query_projection(pid: u32, window_id: u64, driver: &mut McpDriver) -> Observation {
+pub fn query_projection(pid: u32, window_id: u64, driver: &mut DaemonDriver) -> Observation {
     let mut read = |field: &str, value: serde_json::Value| {
         let mut args = json!({"pid":pid, "window_id":window_id, "include_screenshot":false});
         args[field] = value;
@@ -91,7 +91,7 @@ pub fn query_projection(pid: u32, window_id: u64, driver: &mut McpDriver) -> Obs
     Observation::delivered(vec![OracleKind::AxState], Evidence::default())
 }
 
-pub fn stale_element_token(pid: u32, window_id: u64, driver: &mut McpDriver) -> Observation {
+pub fn stale_element_token(pid: u32, window_id: u64, driver: &mut DaemonDriver) -> Observation {
     let first = snapshot(driver, pid, window_id);
     assert!(first.tree_text().contains("counter=0"));
     let stale = token(&first, "btn-increment");
@@ -141,13 +141,13 @@ pub fn stale_element_token(pid: u32, window_id: u64, driver: &mut McpDriver) -> 
 /// this session's id, and a third client cannot inherit either transform.
 /// Keep the peer alive while the original client acts.
 pub fn check_peers(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     window_id: u64,
     mode: &str,
-    locate: impl FnOnce(&mut McpDriver, &ToolResponse) -> Rect,
-) -> McpDriver {
-    let configure = |client: &mut McpDriver, cap: u32| {
+    locate: impl FnOnce(&mut DaemonDriver, &ToolResponse) -> Rect,
+) -> DaemonDriver {
+    let configure = |client: &mut DaemonDriver, cap: u32| {
         let reply = client.call("set_config", json!({"max_image_dimension":cap}));
         assert!(!reply.is_error(), "image cap {cap}: {}", reply.text());
     };
@@ -216,7 +216,7 @@ pub fn check_peers(
     peer
 }
 
-pub fn wait(driver: &mut McpDriver, pid: u32, window_id: u64, done: impl Fn(&str) -> bool) {
+pub fn wait(driver: &mut DaemonDriver, pid: u32, window_id: u64, done: impl Fn(&str) -> bool) {
     let end = Instant::now() + Duration::from_secs(4);
     loop {
         let state = driver.call(
@@ -243,10 +243,10 @@ pub fn slider_number(tree: &str, key: &str) -> Option<u32> {
 }
 
 pub fn stroke(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     window_id: u64,
-    locate: impl FnOnce(&mut McpDriver, &ToolResponse) -> Rect,
+    locate: impl FnOnce(&mut DaemonDriver, &ToolResponse) -> Rect,
 ) {
     let pre = snapshot(driver, pid, window_id);
     assert!(pre.tree_text().contains("slider_value=0"), "{}", pre.text());
@@ -269,10 +269,10 @@ pub fn stroke(
 }
 
 pub fn crop_click(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     window_id: u64,
-    locate: impl FnOnce(&mut McpDriver, &ToolResponse) -> Rect,
+    locate: impl FnOnce(&mut DaemonDriver, &ToolResponse) -> Rect,
     marker: &str,
 ) {
     let pre = driver.call(

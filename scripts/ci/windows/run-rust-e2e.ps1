@@ -362,8 +362,8 @@ function Test-E2eRecordings {
 $script:FailureCount = 0
 
 if ($runSharedChecks) {
-    Invoke-CargoTest "protected permission prompt socket" @(
-        "test", "-p", "cua-driver", "--test", "permission_prompt_authorization_test", "--",
+    Invoke-CargoTest "host policy" @(
+        "test", "-p", "cua-driver", "--test", "host_policy_test", "--",
         "--test-threads=1"
     )
     Invoke-CargoTest "SDK runtime contract" @(
@@ -440,12 +440,6 @@ if ($suite -in @("capture", "all")) {
     )
     Invoke-CargoTest "Windows desktop scope" @(
         "test", "-p", "cua-driver-e2e", "--test", "desktop_scope_windows_test", "--",
-        "--ignored", "--nocapture", "--test-threads=1"
-    )
-    # Includes the published-catalog row: it downloads the pinned
-    # cua-perception release and needs a Python with Tk (py -3 or python).
-    Invoke-CargoTest "perception capture loop" @(
-        "test", "-p", "cua-driver-e2e", "--test", "perception_capture_loop_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
 }

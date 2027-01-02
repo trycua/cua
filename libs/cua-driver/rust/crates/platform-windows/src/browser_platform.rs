@@ -155,7 +155,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             start_time: Some(
                 u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime),
             ),
-            // Capability manifests name executables by their canonical path.
+            // Products are recognized by their canonical path.
             executable: path.map(|path| match std::fs::canonicalize(&path) {
                 Ok(canonical) => canonical.to_string_lossy().into_owned(),
                 Err(_) => path,

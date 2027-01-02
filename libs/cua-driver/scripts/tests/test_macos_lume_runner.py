@@ -125,7 +125,7 @@ def _noisy_status_bin(tmp_path: Path) -> Path:
     fake = tmp_path / "fake-bin/cua-driver-local"
     _write_executable(
         fake,
-        """printf 'permission mode: unrestricted\n'
+        """printf 'policy: no limits\n'
 i=0
 while [ "$i" -lt 20000 ]; do
     printf 'status noise line %s\n' "$i" || exit 101
@@ -143,7 +143,7 @@ def test_short_circuiting_the_producer_would_fail_under_pipefail(tmp_path: Path)
         [
             "bash",
             "-c",
-            'set -o pipefail; "$1" status | grep -Fq "permission mode: unrestricted"',
+            'set -o pipefail; "$1" status | grep -Fq "policy: no limits"',
             "pipe-test",
             str(fake),
         ],
@@ -159,7 +159,7 @@ def test_status_match_captures_output_before_matching(tmp_path: Path) -> None:
     completed = _run(
         RUN_ALL,
         INSTALLED_BIN_PRELUDE
-        + 'if daemon_reports_permission_mode unrestricted; then echo "matched=yes"; '
+        + 'if daemon_reports_no_limits; then echo "matched=yes"; '
         'else echo "matched=no"; fi',
         env={
             "TEST_INSTALLED_BIN": str(fake),
@@ -172,15 +172,15 @@ def test_status_match_captures_output_before_matching(tmp_path: Path) -> None:
 
 def test_status_match_rejects_the_wrong_mode_and_a_failing_cli(tmp_path: Path) -> None:
     standard = tmp_path / "fake-bin/standard"
-    _write_executable(standard, "printf 'permission mode: standard\n'\n")
+    _write_executable(standard, "printf 'policy: no desktop input\n'\n")
     broken = tmp_path / "fake-bin/broken"
-    _write_executable(broken, "printf 'permission mode: unrestricted\n'\nexit 3\n")
+    _write_executable(broken, "printf 'policy: no limits\n'\nexit 3\n")
 
     for binary, expected in ((standard, "matched=no"), (broken, "matched=no")):
         completed = _run(
             RUN_ALL,
             INSTALLED_BIN_PRELUDE
-            + 'if daemon_reports_permission_mode unrestricted; then echo "matched=yes"; '
+            + 'if daemon_reports_no_limits; then echo "matched=yes"; '
             'else echo "matched=no"; fi',
             env={"TEST_INSTALLED_BIN": str(binary)},
         )
@@ -1092,13 +1092,13 @@ def test_full_matrix_clears_inherited_retry_filters(tmp_path: Path) -> None:
     assert output.read_text(encoding="utf-8") == "cell=\nharness=\nlane=\n"
 
 
-def test_unrestricted_daemon_uses_explicit_approval(tmp_path: Path) -> None:
+def test_the_worker_daemon_is_a_plain_serve(tmp_path: Path) -> None:
     fake_open = tmp_path / "bin/open"
     output = tmp_path / "open-args.txt"
     _write_executable(fake_open, 'printf "%s\\n" "$@" > "$CUA_TEST_OPEN_ARGS"\n')
     completed = _run(
         RUN_ALL,
-        'LOCAL_APP="/Applications/Test.app"\nstart_unrestricted_daemon\n',
+        'LOCAL_APP="/Applications/Test.app"\nstart_worker_daemon\n',
         env={
             "PATH": f"{fake_open.parent}:{os.environ['PATH']}",
             "CUA_TEST_OPEN_ARGS": str(output),
@@ -1111,9 +1111,6 @@ def test_unrestricted_daemon_uses_explicit_approval(tmp_path: Path) -> None:
         "/Applications/Test.app",
         "--args",
         "serve",
-        "--permission-mode",
-        "unrestricted",
-        "--dangerously-bypass-approvals",
     ]
 
 
@@ -1609,7 +1606,7 @@ def test_archiving_evidence_preserves_the_previous_attempt(tmp_path: Path) -> No
 # --------------------------------------------------------------------------
 
 
-def _daemon_fakes(tmp_path: Path, initial_mode: str = "standard") -> tuple[Path, dict[str, str]]:
+def _daemon_fakes(tmp_path: Path, initial_mode: str = "no desktop input") -> tuple[Path, dict[str, str]]:
     """Fake driver CLI, launchctl, and open that record what the runner did."""
     fake_bin = tmp_path / "fake-bin"
     mode_file = tmp_path / "mode"
@@ -1619,7 +1616,7 @@ def _daemon_fakes(tmp_path: Path, initial_mode: str = "standard") -> tuple[Path,
     _write_executable(
         fake_bin / "cua-driver-local",
         """case "${1:-}" in
-    status) printf 'permission mode: %s\n' "$(cat "$CUA_TEST_MODE_FILE")" ;;
+    status) printf 'policy: %s\n' "$(cat "$CUA_TEST_MODE_FILE")" ;;
     stop) printf 'stop\n' >> "$CUA_TEST_CALLS"; printf 'stopped\n' > "$CUA_TEST_MODE_FILE" ;;
     *) printf 'unsupported %s\n' "${1:-}" >&2; exit 2 ;;
 esac
@@ -1633,7 +1630,7 @@ if [ "${1:-}" = print ] && [ "${CUA_TEST_GUI_UNAVAILABLE:-0}" = 1 ]; then
     exit 125
 fi
 if [ "${1:-}" = load ]; then
-    printf '%s\n' "${CUA_TEST_LOAD_MODE:-standard}" > "$CUA_TEST_MODE_FILE"
+    printf '%s\n' "${CUA_TEST_LOAD_MODE:-no limits}" > "$CUA_TEST_MODE_FILE"
 fi
 exit 0
 """,
@@ -1641,7 +1638,7 @@ exit 0
     _write_executable(
         fake_bin / "open",
         """printf 'open %s\n' "$*" >> "$CUA_TEST_CALLS"
-printf '%s\n' "${CUA_TEST_START_MODE:-unrestricted}" > "$CUA_TEST_MODE_FILE"
+printf '%s\n' "${CUA_TEST_START_MODE:-no limits}" > "$CUA_TEST_MODE_FILE"
 exit 0
 """,
     )
@@ -1655,7 +1652,7 @@ exit 0
     return calls, env
 
 
-def test_ensure_unrestricted_daemon_starts_and_verifies_the_mode(tmp_path: Path) -> None:
+def test_ensure_worker_daemon_starts_and_verifies_it(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
     calls, env = _daemon_fakes(tmp_path)
@@ -1664,10 +1661,10 @@ def test_ensure_unrestricted_daemon_starts_and_verifies_the_mode(tmp_path: Path)
         RUN_ALL,
         INSTALLED_BIN_PRELUDE + 'ARTIFACT_DIR="$TEST_ARTIFACT_DIR"\n'
         "status=0\n"
-        "ensure_unrestricted_daemon || status=$?\n"
-        "stop_unrestricted_watchdog\n"
+        "ensure_worker_daemon || status=$?\n"
+        "stop_worker_watchdog\n"
         'printf "status=%s\\n" "$status"\n'
-        'printf "restore=%s\\n" "$RESTORE_STANDARD_DAEMON"\n',
+        'printf "restore=%s\\n" "$RESTORE_AUTOSTART_DAEMON"\n',
         env=env,
     )
     assert completed.returncode == 0, completed.stderr
@@ -1676,27 +1673,26 @@ def test_ensure_unrestricted_daemon_starts_and_verifies_the_mode(tmp_path: Path)
     assert fields["restore"] == "1"
     recorded = calls.read_text(encoding="utf-8")
     assert "launchctl unload" in recorded
-    assert "--permission-mode unrestricted" in recorded
-    assert "--dangerously-bypass-approvals" in recorded
+    assert "--args serve" in recorded
 
 
-def test_ensure_unrestricted_daemon_fails_when_the_mode_never_appears(tmp_path: Path) -> None:
+def test_ensure_worker_daemon_fails_when_a_policy_stays(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
     _calls, env = _daemon_fakes(tmp_path)
     env["TEST_ARTIFACT_DIR"] = str(artifact_dir)
-    env["CUA_TEST_START_MODE"] = "standard"
+    env["CUA_TEST_START_MODE"] = "no desktop input"
     completed = _run(
         RUN_ALL,
         INSTALLED_BIN_PRELUDE + 'ARTIFACT_DIR="$TEST_ARTIFACT_DIR"\n'
         "status=0\n"
-        "ensure_unrestricted_daemon || status=$?\n"
-        "stop_unrestricted_watchdog\n"
+        "ensure_worker_daemon || status=$?\n"
+        "stop_worker_watchdog\n"
         'printf "status=%s\\n" "$status"\n',
         env=env,
     )
     assert _fields(completed.stdout)["status"] == "1"
-    assert "could not start its unrestricted worker daemon" in completed.stderr
+    assert "could not start its worker daemon" in completed.stderr
 
 
 def test_a_targeted_retry_reclaims_the_daemon_before_running(tmp_path: Path) -> None:
@@ -1728,20 +1724,20 @@ exit 0
         "RETRY_ATTEMPTS=1\n"
         "status=0\n"
         "run_retry_sequence || status=$?\n"
-        "stop_unrestricted_watchdog\n"
+        "stop_worker_watchdog\n"
         'printf "status=%s\\n" "$status"\n',
         env=env,
     )
     assert completed.returncode == 0, completed.stderr
     assert _fields(completed.stdout)["status"] == "0"
     recorded = calls.read_text(encoding="utf-8")
-    assert "--permission-mode unrestricted" in recorded
+    assert "--args serve" in recorded
     assert (
         "matrix lane=shared cell=macos-electron-drag-px-foreground harness=electron args=[]"
         in recorded
     )
     # The daemon is claimed and verified before the retry runs.
-    assert recorded.index("--permission-mode unrestricted") < recorded.index("matrix lane=")
+    assert recorded.index("--args serve") < recorded.index("matrix lane=")
 
 
 def test_a_persistent_failure_exhausts_the_bounded_attempts(tmp_path: Path) -> None:
@@ -1757,7 +1753,7 @@ def test_a_persistent_failure_exhausts_the_bounded_attempts(tmp_path: Path) -> N
         'run_retry_matrix() { printf "attempt\\n" >> "$CUA_TEST_CALLS"; return 1; }\n'
         "status=0\n"
         "run_retry_sequence || status=$?\n"
-        "stop_unrestricted_watchdog\n"
+        "stop_worker_watchdog\n"
         'printf "status=%s\\n" "$status"\n'
         'printf "codes=%s\\n" "${RETRY_EXIT_CODES[*]}"\n',
         env=env,
@@ -1773,7 +1769,7 @@ def test_retry_records_a_daemon_start_failure_as_an_attempt() -> None:
         RUN_ALL,
         'RETRY_CELL="macos-electron-drag-px-foreground"\n'
         "RETRY_ATTEMPTS=2\n"
-        "ensure_unrestricted_daemon() { return 1; }\n"
+        "ensure_worker_daemon() { return 1; }\n"
         "status=0\n"
         "run_retry_sequence || status=$?\n"
         'printf "status=%s\\n" "$status"\n'
@@ -1787,7 +1783,7 @@ def test_retry_records_a_daemon_start_failure_as_an_attempt() -> None:
 def test_watchdog_does_not_restart_after_one_transient_probe_failure(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
-    calls, env = _daemon_fakes(tmp_path, initial_mode="unrestricted")
+    calls, env = _daemon_fakes(tmp_path, initial_mode="no limits")
     probe_count = tmp_path / "probe-count"
     probe_count.write_text("0\n", encoding="utf-8")
     env["CUA_TEST_PROBE_COUNT"] = str(probe_count)
@@ -1800,7 +1796,7 @@ def test_watchdog_does_not_restart_after_one_transient_probe_failure(tmp_path: P
         count=$((count + 1))
         printf '%s\n' "$count" > "$CUA_TEST_PROBE_COUNT"
         if [ "$count" -eq 1 ]; then exit 3; fi
-        printf 'permission mode: unrestricted\n'
+        printf 'policy: no limits\n'
         ;;
     stop) printf 'stop\n' >> "$CUA_TEST_CALLS" ;;
 esac
@@ -1821,10 +1817,10 @@ exit 0
 def test_the_trap_restores_the_standard_daemon_and_keeps_the_status(
     tmp_path: Path, body_status: int
 ) -> None:
-    calls, env = _daemon_fakes(tmp_path, initial_mode="unrestricted")
+    calls, env = _daemon_fakes(tmp_path, initial_mode="no limits")
     completed = _run(
         RUN_ALL,
-        INSTALLED_BIN_PRELUDE + "RESTORE_STANDARD_DAEMON=1\n"
+        INSTALLED_BIN_PRELUDE + "RESTORE_AUTOSTART_DAEMON=1\n"
         "install_daemon_restore_traps\n"
         'exit "$TEST_BODY_STATUS"\n',
         env={**env, "TEST_BODY_STATUS": str(body_status)},
@@ -1836,10 +1832,10 @@ def test_the_trap_restores_the_standard_daemon_and_keeps_the_status(
 
 
 def test_sigterm_restores_standard_daemon_and_preserves_signal_status(tmp_path: Path) -> None:
-    calls, env = _daemon_fakes(tmp_path, initial_mode="unrestricted")
+    calls, env = _daemon_fakes(tmp_path, initial_mode="no limits")
     completed = _run(
         RUN_ALL,
-        INSTALLED_BIN_PRELUDE + "RESTORE_STANDARD_DAEMON=1\n"
+        INSTALLED_BIN_PRELUDE + "RESTORE_AUTOSTART_DAEMON=1\n"
         "install_daemon_restore_traps\n"
         "kill -TERM $$\n",
         env=env,
@@ -1855,7 +1851,7 @@ def test_sighup_defers_standard_daemon_until_the_next_gui_login(tmp_path: Path) 
     artifact_dir.mkdir()
     plist = tmp_path / "com.trycua.cua-driver-local.plist"
     plist.write_text("launch agent", encoding="utf-8")
-    calls, env = _daemon_fakes(tmp_path, initial_mode="unrestricted")
+    calls, env = _daemon_fakes(tmp_path, initial_mode="no limits")
     env.update(
         {
             "CUA_TEST_GUI_UNAVAILABLE": "1",
@@ -1868,7 +1864,7 @@ def test_sighup_defers_standard_daemon_until_the_next_gui_login(tmp_path: Path) 
         INSTALLED_BIN_PRELUDE
         + 'ARTIFACT_DIR="$TEST_ARTIFACT_DIR"\n'
         + 'LOCAL_PLIST="$TEST_LOCAL_PLIST"\n'
-        + "RESTORE_STANDARD_DAEMON=1\n"
+        + "RESTORE_AUTOSTART_DAEMON=1\n"
         + "install_daemon_restore_traps\n"
         + "kill -HUP $$\n",
         env=env,
@@ -1877,29 +1873,29 @@ def test_sighup_defers_standard_daemon_until_the_next_gui_login(tmp_path: Path) 
     recorded = calls.read_text(encoding="utf-8")
     assert "launchctl print" in recorded
     assert "launchctl load" not in recorded
-    marker = artifact_dir / "standard-daemon-restore-deferred.txt"
+    marker = artifact_dir / "autostart-daemon-restore-deferred.txt"
     assert marker.read_text(encoding="utf-8") == (
         "status=deferred-until-next-gui-login\nexit_status=129\n"
     )
 
 
 def test_a_failed_restoration_fails_an_otherwise_green_run(tmp_path: Path) -> None:
-    _calls, env = _daemon_fakes(tmp_path, initial_mode="unrestricted")
-    env["CUA_TEST_LOAD_MODE"] = "unrestricted"
+    _calls, env = _daemon_fakes(tmp_path, initial_mode="no limits")
+    env["CUA_TEST_LOAD_MODE"] = "no desktop input"
     completed = _run(
         RUN_ALL,
-        INSTALLED_BIN_PRELUDE + "RESTORE_STANDARD_DAEMON=1\ninstall_daemon_restore_traps\nexit 0\n",
+        INSTALLED_BIN_PRELUDE + "RESTORE_AUTOSTART_DAEMON=1\ninstall_daemon_restore_traps\nexit 0\n",
         env=env,
     )
     assert completed.returncode == 1
-    assert "could not restore its standard autostart daemon" in completed.stderr
+    assert "could not restore its autostart daemon" in completed.stderr
 
 
 def test_the_trap_leaves_an_unclaimed_daemon_alone(tmp_path: Path) -> None:
     calls, env = _daemon_fakes(tmp_path)
     completed = _run(
         RUN_ALL,
-        INSTALLED_BIN_PRELUDE + "RESTORE_STANDARD_DAEMON=0\ninstall_daemon_restore_traps\nexit 4\n",
+        INSTALLED_BIN_PRELUDE + "RESTORE_AUTOSTART_DAEMON=0\ninstall_daemon_restore_traps\nexit 4\n",
         env=env,
     )
     assert completed.returncode == 4

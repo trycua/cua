@@ -4,7 +4,7 @@
 //! Starting a daemon for an MCP client and proxying to it.
 
 use crate::serve::{default_socket_path, is_daemon_listening};
-use cua_driver_core::ipc::lanes::Surface;
+use cua_driver_core::ipc::lanes::LiveGrant as Grant;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -38,15 +38,11 @@ fn wait_for_daemon(
 /// Start the installed app through LaunchServices, so the daemon has the
 /// app's own TCC identity, and wait for it to answer.
 #[cfg(target_os = "macos")]
-pub fn launch_daemon_and_wait(
-    socket_path: &str,
-    timeout_secs: u64,
-    grants: &[String],
-) -> anyhow::Result<()> {
+pub fn launch_daemon_and_wait(socket_path: &str, timeout_secs: u64) -> anyhow::Result<()> {
     let default_socket = socket_path == default_socket_path();
     // Starting the installed LaunchAgent keeps its `serve` flags; opening the
     // bundle would start a second daemon in the default mode.
-    if default_socket && restart_managed_daemon_if_present(grants)? {
+    if default_socket && restart_managed_daemon_if_present()? {
         return wait_for_daemon(socket_path, timeout_secs, || {
             format!(
                 "started the {} LaunchAgent, but the daemon did not appear on {socket_path} \
@@ -60,7 +56,7 @@ pub fn launch_daemon_and_wait(
     let cli_name = crate::bundle::cli_name();
     let app_path = crate::bundle::app_bundle_path();
     let status = Command::new("/usr/bin/open")
-        .args(daemon_launch_arguments(&app_path, socket_path, grants))
+        .args(daemon_launch_arguments(&app_path, socket_path))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -89,18 +85,14 @@ pub fn launch_daemon_and_wait(
 /// Start a daemon, through its installed autostart entry when it has one, and
 /// wait for it to answer.
 #[cfg(not(target_os = "macos"))]
-pub fn launch_daemon_and_wait(
-    socket_path: &str,
-    timeout_secs: u64,
-    grants: &[String],
-) -> anyhow::Result<()> {
+pub fn launch_daemon_and_wait(socket_path: &str, timeout_secs: u64) -> anyhow::Result<()> {
     let executable = std::env::current_exe().map_err(|error| {
         anyhow::anyhow!("current Cua Driver executable is unavailable: {error}")
     })?;
     if socket_path != default_socket_path() || !restart_managed_daemon_if_present(&executable) {
         cua_driver_core::process::ManagedChild::builder()
             .detached()
-            .spawn(&executable, daemon_process_arguments(socket_path, grants))
+            .spawn(&executable, daemon_process_arguments(socket_path))
             .map_err(|error| {
                 anyhow::anyhow!("failed to launch {} serve: {error}", executable.display())
             })?;
@@ -110,13 +102,10 @@ pub fn launch_daemon_and_wait(
     })
 }
 
-fn daemon_process_arguments(socket_path: &str, grants: &[String]) -> Vec<String> {
+fn daemon_process_arguments(socket_path: &str) -> Vec<String> {
     let mut args = vec!["serve".to_owned()];
     if socket_path != default_socket_path() {
         args.extend(["--socket".to_owned(), socket_path.to_owned()]);
-    }
-    for grant in grants {
-        args.extend(["--grant".to_owned(), grant.clone()]);
     }
     args
 }
@@ -183,7 +172,7 @@ impl LaunchAgent {
 /// not loaded is refused rather than loaded, so `launchctl unload` keeps the
 /// daemon off.
 #[cfg(target_os = "macos")]
-fn restart_managed_daemon_if_present(grants: &[String]) -> anyhow::Result<bool> {
+fn restart_managed_daemon_if_present() -> anyhow::Result<bool> {
     let agent = LaunchAgent::installed();
     let LaunchAgent { label, service } = &agent;
     if !agent.is_loaded() {
@@ -193,15 +182,6 @@ fn restart_managed_daemon_if_present(grants: &[String]) -> anyhow::Result<bool> 
         anyhow::bail!(
             "the {label} LaunchAgent is installed but not loaded; run \
                  `launchctl load \"$HOME/Library/LaunchAgents/{label}.plist\"` to start the daemon"
-        );
-    }
-    // The agent's daemon takes its own `serve` arguments, so a grant passed
-    // here would be silently dropped.
-    if !grants.is_empty() {
-        anyhow::bail!(
-            "the {label} LaunchAgent starts the daemon with its own `serve` arguments, \
-                 so `--grant {}` cannot apply; add it to the agent's ProgramArguments instead",
-            grants.join(" --grant ")
         );
     }
     // Without `-k`, a daemon that is still starting is left alone.
@@ -219,98 +199,32 @@ fn restart_managed_daemon_if_present(grants: &[String]) -> anyhow::Result<bool> 
 /// may resolve to another registered copy with other TCC grants; as a new
 /// instance, because a running one would drop the arguments; in the background.
 #[cfg(target_os = "macos")]
-fn daemon_launch_arguments(app: &str, socket_path: &str, grants: &[String]) -> Vec<String> {
+fn daemon_launch_arguments(app: &str, socket_path: &str) -> Vec<String> {
     let mut args = ["-n", "-g", app, "--args"].map(str::to_owned).to_vec();
-    args.extend(daemon_process_arguments(socket_path, grants));
+    args.extend(daemon_process_arguments(socket_path));
     args
 }
 
 /// Serve MCP stdio through a daemon, so on macOS TCC attribution and
 /// ScreenCaptureKit stay inside the signed app.
-pub fn run_mcp_proxy(
-    socket: Option<String>,
-    grants: Vec<String>,
-    surface: Surface,
-) -> anyhow::Result<()> {
+pub fn run_mcp_proxy(socket: Option<String>, grant: Grant) -> anyhow::Result<()> {
     let socket = socket.unwrap_or_else(default_socket_path);
-    let path = socket.clone();
-    let ensure = move || ensure_mcp_daemon(&path, &grants);
-    let ready = ensure();
+    let ready = ensure_mcp_daemon(&socket);
     crate::telemetry::capture_mcp_startup(ready.is_ok());
     ready?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(cua_driver_live::proxy(&socket, surface, ensure));
+    let result = runtime.block_on(cua_driver_live::proxy(&socket, grant));
     // Tokio stdin can leave an uncancellable blocking read on shutdown.
     runtime.shutdown_background();
     result
 }
 
-/// Check that every `--grant` requested by the caller is already active on a
-/// running daemon. Fails closed when the daemon is unreachable, omits
-/// `launch_grants` (older daemon), or lacks any requested grant.
-fn verify_running_daemon_grants(
-    socket_path: &str,
-    requested: &[String],
-    read_active: impl FnOnce() -> anyhow::Result<Option<std::collections::BTreeSet<String>>>,
-) -> anyhow::Result<()> {
-    use cua_driver_core::restrictions::{launch_grant_cli_name, normalize_launch_grant};
-
-    let mut needed = std::collections::BTreeSet::new();
-    for grant in requested {
-        let canonical = normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
-        needed.insert(canonical);
-    }
-    let active = match read_active() {
-        Ok(Some(active)) => active,
-        Ok(None) => anyhow::bail!(
-            "--grant configures a newly launched runtime and the daemon already listening on \
-             {socket_path} did not report active launch_grants; run `cua-driver stop` and restart \
-             it with the same --grant option"
-        ),
-        Err(error) => anyhow::bail!(
-            "--grant configures a newly launched runtime and could not verify active grants on \
-             the daemon already listening on {socket_path} ({error}); run `cua-driver stop` and \
-             restart it with the same --grant option"
-        ),
-    };
-    let missing: Vec<&str> = needed
-        .iter()
-        .copied()
-        .filter(|grant| !active.contains(*grant))
-        .map(launch_grant_cli_name)
-        .collect();
-    if !missing.is_empty() {
-        let flags = missing
-            .iter()
-            .map(|grant| format!("--grant {grant}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        anyhow::bail!(
-            "daemon already listening on {socket_path} is missing requested grant(s): {}; \
-             --grant configures a newly launched runtime and cannot modify it. Run \
-             `cua-driver stop` and restart it with `{flags}`",
-            missing.join(", ")
-        );
-    }
-    Ok(())
-}
-
-/// Make sure a daemon with `grants` serves `socket_path`, starting one on
-/// macOS. Start-up and recovery share these rules.
-fn ensure_mcp_daemon(socket_path: &str, grants: &[String]) -> anyhow::Result<()> {
-    for grant in grants {
-        cua_driver_core::restrictions::normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
-    }
+/// Make sure a daemon serves `socket_path`, starting one on macOS.
+fn ensure_mcp_daemon(socket_path: &str) -> anyhow::Result<()> {
     if is_daemon_listening(socket_path) {
-        if grants.is_empty() {
-            return Ok(());
-        }
-        return verify_running_daemon_grants(socket_path, grants, || {
-            cua_driver_core::daemon::request_authorization_status(socket_path)
-                .map(|status| cua_driver_core::restrictions::launch_grants_from_status(&status))
-        });
+        return Ok(());
     }
     // Never replace an embedded host's TCC identity by launching the
     // standalone app.
@@ -339,91 +253,20 @@ fn ensure_mcp_daemon(socket_path: &str, grants: &[String]) -> anyhow::Result<()>
          and proxying MCP requests through it.",
         crate::bundle::cli_name()
     );
-    launch_daemon_and_wait(socket_path, 10, grants)
+    launch_daemon_and_wait(socket_path, 10)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
-    }
-
     #[test]
-    fn verify_running_daemon_grants_is_idempotent_and_fails_closed() {
-        use std::collections::BTreeSet;
-        let with_grant = || Ok(Some(BTreeSet::from([String::from("existing_profile")])));
-        let empty = || Ok(Some(BTreeSet::new()));
-
-        assert!(
-            verify_running_daemon_grants("/s", &args(&["existing-profile"]), with_grant).is_ok()
+    fn a_launched_daemon_serves_the_socket_asked_for() {
+        assert_eq!(
+            daemon_process_arguments("/tmp/driver-test.sock"),
+            ["serve", "--socket", "/tmp/driver-test.sock"]
         );
-        assert!(verify_running_daemon_grants(
-            "/s",
-            &args(&["existing_profile", "existing-profile"]),
-            with_grant,
-        )
-        .is_ok());
-
-        let missing = verify_running_daemon_grants("/s", &args(&["existing-profile"]), empty)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            missing.contains("missing requested grant(s): existing-profile"),
-            "{missing}"
-        );
-        assert!(missing.contains("cua-driver stop"), "{missing}");
-        assert!(missing.contains("--grant existing-profile"), "{missing}");
-
-        let omitted = verify_running_daemon_grants("/s", &args(&["existing-profile"]), || Ok(None))
-            .unwrap_err()
-            .to_string();
-        assert!(omitted.contains("launch_grants"), "{omitted}");
-
-        let unreachable = verify_running_daemon_grants("/s", &args(&["existing-profile"]), || {
-            Err(anyhow::anyhow!("timeout"))
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(unreachable.contains("could not verify"), "{unreachable}");
-
-        let unknown = verify_running_daemon_grants("/s", &args(&["bogus"]), || {
-            panic!("unknown grant should fail before querying daemon")
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(unknown.contains("unknown launch grant"), "{unknown}");
-    }
-
-    #[test]
-    fn ensure_mcp_daemon_rejects_unknown_grant_when_daemon_not_running() {
-        let dir = tempfile::tempdir().unwrap();
-        let absent = dir.path().join("absent.sock");
-        let err = ensure_mcp_daemon(
-            absent.to_str().unwrap(),
-            &args(&["existing-profile", "bogus-grant"]),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown launch grant"), "{err}");
-        assert!(err.contains("bogus-grant"), "{err}");
-        assert!(!absent.exists());
-    }
-
-    #[test]
-    fn daemon_launch_preserves_every_grant_and_custom_socket() {
-        let grants = args(&["capability:a", "capability:b"]);
-        let launch = daemon_process_arguments("/tmp/driver-test.sock", &grants);
-        assert!(launch
-            .windows(2)
-            .any(|pair| pair == ["--grant", "capability:a"]));
-        assert!(launch
-            .windows(2)
-            .any(|pair| pair == ["--grant", "capability:b"]));
-        assert!(launch
-            .windows(2)
-            .any(|pair| pair == ["--socket", "/tmp/driver-test.sock"]));
+        assert_eq!(daemon_process_arguments(&default_socket_path()), ["serve"]);
     }
 
     /// The daemon must be launched from the exact installed bundle path. `open -a
@@ -436,7 +279,6 @@ mod tests {
         let launch = daemon_launch_arguments(
             "/Applications/CuaDriver.app",
             &crate::serve::default_socket_path(),
-            &[],
         );
         assert_eq!(
             launch,

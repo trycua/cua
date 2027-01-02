@@ -33,7 +33,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, spawn_in_job, DaemonDriver, Driver, ToolResponse};
 
 #[path = "support/pixels.rs"]
 mod pixels;
@@ -56,12 +56,12 @@ fn harness_winui3_exe() -> PathBuf {
 
 /// Launch the WinUI3 harness through the driver's reaper (kill-on-close Job
 /// Object) and return its pid. Returns `None` (skip) if the harness isn't built.
-fn launch_winui3(driver: &mut McpDriver) -> Option<u32> {
+fn launch_winui3(driver: &mut DaemonDriver) -> Option<u32> {
     launch_winui3_with_state_file(driver, None)
 }
 
 fn launch_winui3_with_state_file(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     state_path: Option<&std::path::Path>,
 ) -> Option<u32> {
     let exe = harness_winui3_exe();
@@ -80,7 +80,7 @@ fn launch_winui3_with_state_file(
     Some(pid)
 }
 
-fn wait_for_winui3_ready(driver: &mut McpDriver, pid: u32, window_id: u64) {
+fn wait_for_winui3_ready(driver: &mut DaemonDriver, pid: u32, window_id: u64) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let state = driver.call(
@@ -104,12 +104,12 @@ fn wait_for_winui3_ready(driver: &mut McpDriver, pid: u32, window_id: u64) {
 
 fn run_case(
     case: cua_driver_testkit::e2e::CaseSpec,
-    test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation,
+    test: impl FnOnce(u32, u64, &mut DaemonDriver) -> Observation,
 ) {
     let cell_id = case.cell_id.clone();
     let delivery = case.delivery;
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let pid = launch_winui3(&mut driver).expect("required WinUI3 harness did not launch");
@@ -127,7 +127,7 @@ fn run_case(
 fn run_background_case(
     action: &str,
     route: DriverRoute,
-    test: impl FnOnce(u32, u64, &mut McpDriver),
+    test: impl FnOnce(u32, u64, &mut DaemonDriver),
 ) {
     run_case(
         native_background_case("winui3", action, Targeting::Ax, route),
@@ -225,7 +225,7 @@ fn harness_winui3_type_text() {
     });
 }
 
-fn cursor_position(driver: &mut McpDriver) -> Option<(f64, f64)> {
+fn cursor_position(driver: &mut DaemonDriver) -> Option<(f64, f64)> {
     let state = driver.call("get_agent_cursor_state", serde_json::json!({}));
     assert!(
         !state.is_error(),
@@ -237,7 +237,7 @@ fn cursor_position(driver: &mut McpDriver) -> Option<(f64, f64)> {
 }
 
 fn wait_for_cursor_near(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     target: (f64, f64),
     timeout: Duration,
 ) -> (f64, f64) {
@@ -261,7 +261,7 @@ fn wait_for_cursor_near(
     }
 }
 
-fn wait_for_cursor_settled(driver: &mut McpDriver, timeout: Duration) -> (f64, f64) {
+fn wait_for_cursor_settled(driver: &mut DaemonDriver, timeout: Duration) -> (f64, f64) {
     let deadline = Instant::now() + timeout;
     let mut prev: Option<(f64, f64)> = None;
     let mut stable_count = 0u32;
@@ -300,7 +300,7 @@ fn harness_winui3_type_text_brings_the_cursor_to_its_text_box() {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named_with_overlay(&cell_id)
+        let mut driver = DaemonDriver::spawn_named_with_overlay(&cell_id)
             .expect("required source-built Windows driver with cursor overlay did not start");
         *evidence = recording_evidence(driver.recording_dir());
 
@@ -456,7 +456,7 @@ fn harness_winui3_type_text_foreground_single_line_application_state() {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
 
@@ -528,7 +528,7 @@ fn harness_winui3_type_text_multiline_application_state() {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
 
@@ -847,7 +847,7 @@ fn harness_winui3_text_drag_select() {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
 
@@ -945,7 +945,7 @@ fn run_reopened_menu_case(case: CaseSpec) {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let pid = launch_winui3_with_state_file(&mut driver, Some(&state_path))

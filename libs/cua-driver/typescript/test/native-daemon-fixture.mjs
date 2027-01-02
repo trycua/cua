@@ -18,7 +18,7 @@ const server = net.createServer((connection) => {
           ok: true,
           result: {
             driver_version: "0.12.6",
-            contract_version: "0.12.0",
+            contract_version: "1.0.0",
             tools_list_schema_version: "1",
             capability_version: "1",
             mcp_protocol_version: "2025-06-18",
@@ -48,18 +48,6 @@ const server = net.createServer((connection) => {
       page: { title: "Tab", host: "example.org", url: "https://example.org" },
     }
     if (request.name === "select_browser_tab") structuredContent = request.args
-    if (request.name === "parse_visual_regions") structuredContent = {
-      schema: "cua.visual_regions_v1",
-      capture: {
-        capture_id: "capture-123",
-        source: { kind: "primary_desktop", display_id: "primary" },
-        screenshot: { reference: "sha256:abc", width: 2, height: 2, mime_type: "image/png", sha256: "abc" },
-        action_coordinate_space: { kind: "identity" },
-      },
-      parser: { extension_id: "cua-perception", extension_version: "1.0.0", model_id: "fixture", model_version: "1", runtime: "fixture" },
-      regions: [],
-      timing: { duration_ms: 1 },
-    }
     if (request.name === "click" && (request.args.element_token === "stale-token" || request.args.target?.window_id === 124)) {
       isError = true
       structuredContent = { code: request.args.element_token === "stale-token" ? "stale_element_token" : "element_target_mismatch" }

@@ -116,10 +116,8 @@ upgrade proof, and the full native catalog on an integrated candidate.
 
 ## Browser routes
 
-The packed `browser` tool and the full registry use the same binding.
-The driver verifies the process and native window before sending CDP commands
-to a selected tab. In the full registry, bind with `get_browser_state` and
-pass its `target_id` and `tab_id` to `browser_cdp`.
+The driver verifies the process and native window before it sends a command to a
+tab.
 
 | Surface | Browser access | Limit |
 | --- | --- | --- |
@@ -130,7 +128,7 @@ pass its `target_id` and `tab_id` to `browser_cdp`.
 | Electron on Windows, macOS, X11 and Sway | Tab CDP when one native window maps to one page | The app must expose an owned DevTools endpoint. Ambiguous bindings refuse. |
 | Tauri, WKWebView, WebKitGTK, WebView2, Safari and Firefox | Native accessibility and pixel actions | The tab CDP route is unavailable. |
 
-See [Browsers](/cua-driver/guides/browsers) for isolated profiles, existing-profile approval and command examples.
+See [Browsers](/cua-driver/guides/browsers) for isolated browsers, your own browser and examples.
 
 ## Boundaries and remaining work
 
@@ -149,7 +147,7 @@ working around them:
 
 macOS omits windows on other Spaces from an app's `AXWindows` list. For AppKit
 windows, the driver recovers the requested window by its exact CGWindowID, so
-`get_window_state`, element actions, and background pixel actions keep working
+pictures, controls, and background input keep working
 while the window stays on its Space. The user's current Space, frontmost app,
 and keyboard focus do not change. Recovery probes the first 2,000 accessibility
 element ids of the app; a window beyond that limit reports
@@ -159,9 +157,9 @@ yet suppress the cursor for off-workspace targets.
 
 ### Desktop captures leave out the agent cursor
 
-`get_desktop_state` keeps the driver's own agent cursor and session pill out of
-the PNG it returns. Every response reports the outcome in
-`structuredContent.agent_overlay_capture`: `excluded` with the native `method`,
+A picture of the whole display leaves out the driver's own agent cursor and session
+pill. In the SDK, every `get_desktop_state` response reports the outcome in
+`agent_overlay_capture`: `excluded` with the native `method`,
 `not_present` when no overlay pixels were on screen, or `not_excluded` with a
 `reason`.
 

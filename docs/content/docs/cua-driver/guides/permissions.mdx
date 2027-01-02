@@ -1,438 +1,182 @@
 ---
 title: Set permissions
-description: Choose a permission mode, narrow it with a capability manifest, and restrict tools with YAML or Rego policies.
+description: Decide what an agent may do with Cua Driver. Start options, a policy file, private apps, and a policy hook for your own application.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-Every call, from the CLI, MCP, the SDK, or a daemon, passes the same
-authorization check inside the runtime before it touches the desktop. The
-trusted launcher configures it at startup, and changing the mode, policies or
-manifest means restarting the daemon. An agent cannot change any of it from a
-tool call. Only
-[browser grants](/cua-driver/guides/browsers#attach-to-a-logged-in-profile) can
-change while it runs: a local operator can confirm one on a standard-mode daemon
-or revoke it.
+Cua Driver has no permission modes and shows no approval prompts of its own. Whoever
+starts it decides what it may do, in up to three layers. Each layer can only take
+something away, and an agent can't change any of them from a tool call.
 
-Every call must pass all of these layers, and each can only narrow:
-
-1. Hard invariants, such as self-targeting and protected-host checks.
-2. The built-in tool and risk map.
-3. Administrator policy, `CUA_DRIVER_MANAGED_POLICY_FILE`.
-4. User policy, `CUA_DRIVER_POLICY_FILE`.
-5. The permission mode.
-6. The capability manifest, when configured.
-7. A launch grant, live grant or host decision for a residual boundary.
-
-## Choose a mode
-
-| Mode | Use it for | Behavior |
+| Layer | Who uses it | What it decides |
 | --- | --- | --- |
-| `standard` (default) | Local CLI and MCP use | Observation, input, isolated browsers, recording, and validated file transfer run without prompts. Attaching to a logged-in browser profile still needs a grant. |
-| `bounded` | Unattended agents, gateways, embedded apps | A capability manifest is required. In-scope work is silent; everything else is denied. |
-| `unrestricted` | Disposable or fully trusted machines | Cua approval checks are bypassed. No protection against prompt injection. |
+| [Start options](#start-options) | Anyone who registers the MCP server | Whether an agent may bring windows forward or use the whole desktop |
+| [Policy file](#write-a-policy-file) | The owner or administrator of the computer | Which apps are private, and which kinds of input are off |
+| [Policy hook](#decide-in-your-own-application) | An application that embeds Cua Driver | Every single action: allow, decline, or ask a person |
 
-```bash test="cli-shape" id="cua-driver-serve-bounded"
-cua-driver serve \
-  --permission-mode bounded \
-  --capability-manifest ~/cua-session.yaml \
-  --approve-capability-manifest
-```
+Your agent has its own approval settings as well, for example in Claude Code or Codex.
+Use them to choose which tools it may call without asking you.
 
-```bash test="cli-shape" id="cua-driver-serve-unrestricted"
-cua-driver serve --dangerously-bypass-approvals
-```
+## Start options
 
-`--permission-mode unrestricted` alone fails closed. Add the two manifest flags
-to `standard` or `unrestricted` to narrow them too. On macOS, pass the flags
-after `serve` when you start the installed app by its exact path
-(`open -n -g /Applications/CuaDriver.app --args serve …`), and use an absolute
-manifest path.
+By default an agent works in the background: it can use every app, but it can't bring
+a window forward, move your pointer, or send input to the whole desktop. Add a flag to
+the MCP command to allow more:
 
-What `standard` allows:
-
-| Operation | Standard |
+| Flag | Allows |
 | --- | --- |
-| Observe windows, apps, and the desktop; click, type, scroll, drag | Allow |
-| Driver-owned isolated browser; read page content | Allow |
-| Upload, download, screenshot, record to validated paths | Allow |
-| Terminate a process this runtime launched | Allow (fingerprint rechecked) |
-| Attach to a logged-in Chromium profile | Needs `--grant existing-profile` at startup, a live `cua-driver grant existing-profile`, or host approval |
-| Terminate a foreign process; raise an OS permission prompt from a tool; unknown risky operations | Deny |
+| `--allow-foreground` | Bringing a window forward with `apps` or `browser` |
+| `--allow-desktop` | Input to a whole display, with the real pointer |
+| `--foreground` | Both of these, and foreground input to an app |
+| `--pid <PID>` | Nothing more. It limits the agent to this one process |
 
-Input that would land on a macOS security or consent prompt (an administrator
-password sheet, a privacy "would like to access" alert, an Accessibility or
-Gatekeeper warning) or a Linux polkit authentication agent / desktop credential
-prompt (`polkit-gnome`, `polkit-kde`, `hyprpolkitagent`, `gcr-prompter`,
-`kwallet`, `pinentry`, `ssh-askpass`) is refused with
-`security_prompt_protected` in `standard` and `bounded` mode, unless it can only
-dismiss the prompt. Agreeing to one is the user's call. These two get through:
-
-- `press_key` with `escape` and no modifiers.
-- One plain left `click` on a button that says no (Cancel, Close, Dismiss, Deny,
-  Don't Allow, Not Now, Later, No, Done) or on the window's close button. The
-  driver reads the button again right before the press, and refuses one it can't
-  read or doesn't know. Address the button by `element_token`; on macOS its
-  pixel works as well.
-
-Every other button stays refused, OK and Ignore included. The button's label is
-matched in the system's language on macOS, and in English and a few other
-languages on Linux; Escape works in every language. While a Linux prompt is on
-screen, input to other windows is refused too. On Linux, GNOME Shell's in-process polkit modal dialog and
-Wayland layer-shell prompts are not yet enumerated as separate toplevel windows,
-so they are not detected by this guard. Reading the prompt stays allowed. Only
-`unrestricted` mode lets input agree to it, for disposable machines such as a VM
-being prepared unattended.
-
-### Without CLI flags
-
-`cua-driver mcp` on Windows and Linux, the Windows autostart task, and
-embedding hosts read the same settings from the environment:
-
-| Flag | Environment variable |
-| --- | --- |
-| `--permission-mode <mode>` | `CUA_DRIVER_PERMISSION_MODE=<mode>` |
-| `--capability-manifest <path>` | `CUA_DRIVER_CAPABILITY_MANIFEST_FILE=<path>` |
-| `--approve-capability-manifest` | `CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED=1` |
-| `--dangerously-bypass-approvals` | `CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1` |
-
-`unrestricted` needs both the mode and the bypass variable; `bounded` needs the
-manifest and its approval. A missing half fails startup instead of falling back
-to `standard`. Anyone who can set these variables sets the mode: protect them
-like the unit file or task that carries them. To keep a mode across reboots,
-see [Pin a permission mode](/cua-driver/guides/operate#pin-a-permission-mode).
-
-## Write a capability manifest
-
-A manifest is deny by default: a tool must be in `allow.tools` and every
-resource it touches must match. It narrows any mode and never widens one.
-
-```yaml test="config" id="yaml-config-manifest"
-version: 3
-expires_after: 8h
-idle_timeout: 30m
-
-allow:
-  tools:
-    - start_session
-    - end_session
-    - launch_app
-    - get_window_state
-    - click
-    - type_text
-    - press_key
-    - kill_app
-
-resources:
-  apps:
-    - executable: /usr/bin/example-editor   # macOS: bundle_id: com.example.Editor
-      launch: true
-      windows: all
-      terminate: driver_launched
-
-  files:
-    read:
-      - dir: /data/input
-        recursive: true
-    write:
-      - dir: /data/output
-        recursive: true
-    deny:
-      - /data/input/secrets
-
-  clipboard:
-    system_clipboard:
-      content_kind: [text]
-
-  desktop:
-    display: false
+```bash test="cli-shape" id="cua-driver-mcp-options"
+cua-driver mcp --allow-foreground
+cua-driver mcp --pid 844
 ```
 
-- Apps: `bundle_id` on macOS, an absolute `executable` on Windows and Linux.
-  `terminate: driver_launched` only kills a process this runtime started.
-  `launch_app` needs `launch: true` on a matching entry, and the call must name
-  the app by that exact `bundle_id` or absolute path, not by display name.
-- Files: roots are compared by canonical path component; `recursive: false`
-  allows direct children only. `deny` lists absolute path prefixes that win
-  over any `read` or `write` grant and cover their whole subtree. Every tool
-  that takes a local path is checked, after the path is canonicalized. A
-  recording output directory is refused when a denied
-  path lies within it, or when a link inside it leads into a denied path or is
-  broken. The driver checks `deny`, `read` and `write` against the canonical
-  path when it admits the call. A link or folder that another process creates inside an approved
-  directory later, for example during a long recording, is not caught.
-  `deny` never refuses `stop_recording`; its output directory still needs
-  the `write` grant.
-- Clipboard: without `clipboard`, a manifest refuses `clipboard_read` and
-  `clipboard_write`. `content_kind` takes `text`, `types`, `image`, and
-  `file_url`; `text` allows text reads and writes, and `types` allows reading
-  only the list of clipboard formats. Image and file writes also need the
-  source file in `files.read`.
-- `desktop.display: true` allows full-display capture and screen-coordinate
-  input. Keep it `false` unless needed.
-- `expires_after` and `idle_timeout` are optional, but required in `bounded`.
-- Version 1 and 2 manifests still load; their `ask.tools` entries are denied.
+On the command line, `--foreground` allows it for that one command.
 
-<Callout type="warn">
-  A manifest that lists `resources.browser.origins` limits browser work to the bound tab tools.
-  It checks `Page.navigate` destinations and refuses `Runtime.evaluate`,
-  `Runtime.callFunctionOn` and `Page.navigateToHistoryEntry`.
-  Desktop tools such as `click`, `type_text`, `get_window_state`, and `get_desktop_state` can
-  access whichever tab is open, so the runtime refuses to start with both. Run
-  browser work and desktop work in two runtimes, and scope the desktop one away from the browser
-  with `desktop.display: false`. A standard runtime without a manifest can type into any window,
-  which defeats another runtime's origin list.
-</Callout>
+## Write a policy file
 
-A browser-only manifest:
-
-```yaml test="config" id="yaml-config-browser"
-version: 3
-expires_after: 8h
-idle_timeout: 30m
-
-allow:
-  tools:
-    - start_session
-    - end_session
-    - launch_app
-    - list_windows
-    - browser_prepare
-    - get_browser_state
-    - browser_cdp
-
-resources:
-  browser:
-    profiles:
-      - kind: isolated        # or existing_profile for a logged-in profile
-    origins:
-      - https://app.example.com
-
-  desktop:
-    display: false
-```
-
-Test it before unattended use: an allowed call succeeds silently, the same tool
-against another app, origin, or path returns
-`bounded_resource_outside_manifest`, and an unlisted tool returns
-`permission_denied`. To point an MCP client at the bounded daemon:
-
-```json test="config" id="json-config" schema="mcp-client-config"
-{
-  "mcpServers": {
-    "cua": {
-      "command": "cua-driver",
-      "args": ["mcp", "--socket", "/path/to/cua-driver.sock"]
-    }
-  }
-}
-```
-
-## Revoke
-
-```bash test="cli-shape" id="cua-driver-revoke"
-cua-driver revoke --session research-1
-cua-driver revoke --all
-```
-
-Ending a session removes its grants, browser bindings, recordings, and cursor;
-its label stays retired until `start_session` declares it again. `revoke --all`
-suspends the whole runtime (calls return `authorization_suspended`) until you
-restart it.
-
-## Restrict tools with a policy
-
-A policy file limits which tools an agent may call and with which arguments.
-An allowlist denies unlisted tools. The daemon loads rules at startup and
-refuses to start if a configured file is missing or invalid.
+A policy file limits every call, from every agent and every connection. Put it where
+only you can change it, and name it when the driver starts:
 
 ```yaml test="config" id="yaml-config-policy"
-allow:
-  tools:                       # allowed with any arguments
-    - get_window_state
-    - list_apps
-    - list_windows
-    - press_key
-  rules:                       # allowed when every constraint passes
-    - tool: click
-      constraints:
-        delivery_mode:         # absent means the tool default
-          optional: true
-          allowed: [background]
-        scope:                 # desktop clicks always use foreground input
-          optional: true
-          allowed: [window]
-    - tool: type_text
-      constraints:
-        text:
-          max_length: 500
-          pattern: "^[\\x20-\\x7E\\n\\t]*$"
-    - tool: scroll
-      constraints:
-        amount:
-          min: -20
-          max: 20
-    - tool: launch_app
-      constraints:
-        bundle_id:
-          allowed: ["com.apple.Safari", "com.google.Chrome"]
-deny:
-  tools:                       # checked first
-    - clipboard_read
-```
-
-Evaluation: `deny.tools` → `allow.tools` → any matching `allow.rules` entry →
-deny. Constraint checks are `min`, `max`, `max_length`, `pattern` (RE2 syntax),
-`allowed`, and `items`, which applies its own checks to every element of an
-array argument. A constrained argument must be present unless the constraint
-sets `optional: true`; an absent optional argument passes and the tool uses
-its default. A call that omits `delivery_mode` therefore
-passes `delivery_mode: { optional: true, allowed: [background] }`. Check what
-the default does before relying on it: a `scope: desktop` click with no
-`delivery_mode` uses foreground input, which is why the example also limits
-`scope`. A rule passes whatever other arguments the call carries, so forbid
-any argument that overrides a constrained one with `optional: true` and
-`allowed: []`. `allow` and `deny` also accept a flat list of names.
-
-The `bundle_id` rule above is for macOS. On Windows, `launch_app` prefers
-`launch_path`, then `path`, over `bundle_id`, so a Windows policy pins `path`
-and forbids the arguments that would override it:
-
-```yaml test="config" id="yaml-config-policy-windows-launch"
-allow:
-  rules:
-    - tool: launch_app
-      constraints:
-        path: { pattern: '^C:\\Windows\\System32\\notepad\.exe$' }
-        launch_path: { optional: true, allowed: [] }   # must be absent
-        urls: { optional: true, allowed: [] }
-        additional_arguments:
-          optional: true
-          items: { pattern: '^[\w.-]+\.txt$' }
+desktop: false                    # no input to a whole display
+foreground: false                 # no raised windows, no real pointer
+existing_browser_profiles: false  # no attaching to your own browser
+disabled_tools: [kill_app]        # no quitting other processes
+excluded_apps:                    # private apps, see below
+  password_managers: true
+  exclude_bundle_ids: ["org.example.PrivateNotes"]
 ```
 
 ```bash test="cli-shape" id="cua-driver-serve"
 CUA_DRIVER_POLICY_FILE=~/.cua-driver/policy.yaml cua-driver serve
 ```
 
-```bash test="cli-shape" id="cua-driver-call"
-cua-driver call clipboard_read '{}'
-# Error: tool 'clipboard_read' is explicitly denied
+Every key is optional:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `desktop` | `true` | Input addressed to a whole display. Agents over MCP also need `--allow-desktop` |
+| `foreground` | `true` | Input that activates a window or moves the real pointer |
+| `existing_browser_profiles` | `true` | Attaching to a browser that runs your own profile |
+| `security_prompts` | `false` | Input that can agree to a system security prompt. Only for a disposable machine |
+| `disabled_tools` | none | Single [primitives](#names-for-disabled_tools) to turn off |
+| `excluded_apps` | none | Apps that agents can't see or control |
+| `require_hook` | `false` | Refuse every action until an embedding application answers for it |
+
+The file can be YAML or JSON. If it is missing, has an unknown key, or uses the older
+`allow` and `deny` format, the driver **doesn't start**: it never runs without a limit
+you asked for. To change a limit, edit the file and restart the driver.
+
+An administrator can add a second file with `CUA_DRIVER_MANAGED_POLICY_FILE`. Both
+apply. `cua-driver status` prints the limits in force:
+
+```bash test="cli-shape" id="cua-driver-status"
+cua-driver status
 ```
 
-For programmable rules, point the variable at a `.rego` file, or a directory
-of `.rego` files loaded in filename order. The rule `data.cua.policy.allow`
-must be a boolean; `undefined` denies. The input is
-`{"server": "cua-driver", "tool": "<name>", "arguments": {…}}`:
+To keep a policy across restarts, put the variable in the
+[autostart entry](/cua-driver/guides/operate#pin-a-policy-file).
 
-```rego skip="pseudo"
-package cua.policy
+<Callout type="warn">
+  Without `cua-driver serve`, set the variable where the driver runs: in the `env` block of the MCP
+  client on Windows and Linux. On macOS, `cua-driver mcp` connects to the CuaDriver.app daemon, so
+  set it in the daemon's LaunchAgent.
+</Callout>
 
-import rego.v1
+### Names for `disabled_tools`
 
-safe_tools := {"get_window_state", "list_apps", "list_windows", "click", "press_key"}
+`disabled_tools` takes the names of the primitives behind the three agent tools. These
+are the useful ones:
 
-allow if {
-    input.tool in safe_tools
-}
+| Name | Turns off |
+| --- | --- |
+| `launch_app` | Starting apps and opening URLs |
+| `kill_app` | Quitting another process |
+| `clipboard_read`, `clipboard_write` | The clipboard |
+| `browser_prepare`, `browser_cdp` | The `browser` tool |
+| `type_text`, `press_key`, `set_value` | Typing, keys, and writing a field's value |
+| `start_recording` | Recording |
 
-allow if {
-    input.tool == "type_text"
-    count(input.arguments.text) <= 500
-}
+## Keep private apps out of reach
+
+An excluded app is invisible to agents. Its windows are left out of every list, blacked
+out in every screenshot, and refuse every click and key, also when an agent uses the
+whole desktop. The refusal is `excluded_app_blocked`.
+
+- `password_managers: true` covers 1Password, Bitwarden, KeePassXC, Apple Passwords,
+  Keychain Access, LastPass, Dashlane, Proton Pass, Enpass and Secrets, and the
+  system's credential prompts.
+- `exclude_bundle_ids` matches bundle IDs, process names and X11 window classes, in any
+  letter case, including an app's helpers.
+- `exclude_pids` matches running processes. Process IDs are reused, so prefer a name.
+
+Protection follows the app, not its content. Text you copy from a private app into a
+browser tab is visible in the browser. While an app is excluded, recording is
+off, because a video can't be blacked out reliably.
+
+If the file changes or disappears while the driver runs, captures and input are refused
+until you restore it or restart the driver.
+
+## What is always protected
+
+**System security prompts.** Input that would agree to one is refused with
+`security_prompt_protected`: an administrator password sheet, a macOS privacy request,
+a Gatekeeper warning, or a Linux password prompt. An agent can only dismiss it, with
+Escape or with a button that says no. Agreeing is your decision. On GNOME, prompts that
+the desktop itself draws can't be recognized. Set `security_prompts: true` only on a
+machine you can throw away.
+
+**Your own browser.** An agent attaches to it only when it asks for it by name
+(`profile: "existing"`), after you switched on remote debugging, and after you accepted
+the browser's own prompt. On macOS, Google Chrome, Microsoft Edge and Brave must also
+carry their vendor's signature. See [Drive a browser](/cua-driver/guides/browsers#use-your-own-browser).
+
+**Other users.** The daemon accepts connections only from the user who runs it, and it
+opens no network port. Other programs of the same user are not kept out.
+
+## Decide in your own application
+
+If you build Cua Driver into an application, pass a policy hook when you create the
+runtime. It is asked about every action, and every step of a batch, after Cua Driver has
+found the target and before the operating system sees any input:
+
+```python skip="no-runner"
+from cua_driver import (
+    ConfiguredDriverOptions, CuaDriver, DriverPolicy, DriverPolicyDecision, DriverPolicyHook,
+)
+
+class Rules(DriverPolicyHook):
+    async def decide(self, action):
+        if action.element_label and "Send" in action.element_label:
+            return DriverPolicyDecision.REQUIRE_CONFIRMATION("Send this message?")
+        return DriverPolicyDecision.ALLOW()
+
+    async def confirm(self, action, reason):
+        return await ask_the_user(reason)
+
+driver = CuaDriver.create_configured_with_policy_hook(
+    ConfiguredDriverOptions(policy=DriverPolicy(desktop=False)), Rules()
+)
 ```
 
-Calls must pass both the managed policy (`CUA_DRIVER_MANAGED_POLICY_FILE`)
-and the user policy. Tool rules check arguments. They do not rate-limit or
-authenticate callers. Code running inside the runtime's process can bypass
-them. An allowlist for `Page.navigate` destinations cannot prevent a later redirect.
+| Answer | Effect |
+| --- | --- |
+| `ALLOW` | The action goes ahead |
+| `DENY(reason)` | The agent is told that the host declined it, and why |
+| `REQUIRE_CONFIRMATION(reason)` | Cua Driver calls `confirm`, where you ask the person |
 
-### Keep private apps out of observations and input
+An action tells you the verb, the process and window, the control's role and label, the
+points, the text and keys, and whether it moves the real pointer. If the hook fails, the
+action is refused. Actions can hold typed text: don't log them, and don't show them to a
+model.
 
-Add `excluded_apps` to a YAML or JSON policy on the process that owns the
-desktop. The following document enables the sensitive-app preset, adds an
-app identifier and allows only five read operations.
-
-```yaml test="config" id="yaml-config-excluded-apps"
-excluded_apps:
-  password_managers: true
-  exclude_bundle_ids: ["org.example.PrivateNotes"]
-allow:
-  tools: [active_context, screen_lock, list_windows, get_window_state, get_desktop_state]
-```
-
-The preset covers password managers such as 1Password, Bitwarden, KeePassXC,
-Apple Passwords, Keychain Access, LastPass, Dashlane, Proton Pass, Enpass and
-Secrets, along with system credential prompts. Identifiers match bundle IDs,
-process names and X11 window classes case-insensitively, including dotted
-helpers. You can also set `exclude_pids` to a list of positive process IDs.
-PIDs can be reused, so prefer a persistent app identifier for long sessions.
-
-With only `excluded_apps`, existing tool permissions remain in effect. The
-driver omits protected windows from inventories, refuses reads and input
-targeting them, and hides their pixels in desktop screenshots. Use an
-explicit window target for input. Unbound desktop input and recording cannot
-guarantee an allowed recipient or a filtered image, so the driver refuses them
-while exclusions are active. The protection follows application identity.
-Content copied into another app, such as a browser tab, can still be visible.
-
-If the exclusion file changes or disappears during a session, capture and
-input return `permission_denied` with reason `exclusion_policy_unavailable`.
-Restore the original document or restart the daemon with the updated policy.
-Use the same file on any local proxy. It checks that the daemon loaded the
-corresponding document before it sends a tool call.
-
-### Check the foreground and narrow a capture
-
-The full MCP registry and `cua-driver call` accept the same JSON arguments.
-
-```bash test="cli-shape" id="cua-driver-call-ambient-visibility"
-cua-driver call active_context '{}'
-cua-driver call screen_lock '{"after":"unlocked","timeout_ms":1000}'
-cua-driver call get_desktop_state '{"capture_filter":{"include_window_ids":[42],"exclude_pids":[1234]}}'
-```
-
-Replace the example IDs with values from the current session.
-`active_context` reports the foreground PID, window ID, app name, bundle ID,
-title, optional URL or document, display ID, `excluded` and `screen_locked`.
-Unavailable attributes are null. An excluded window has no title or document.
-A locked screen returns no private metadata and blocks capture and input.
-
-`screen_lock` with `{}` reads the state immediately. Pass `after` to wait for a
-different state. On timeout it returns the current state. The maximum wait is
-30 seconds. Check `state` for `locked`, `unlocked`, `unknown` (probe failure)
-or `unavailable` (no applicable source, common on headless X11).
-
-Both state capture tools accept `capture_filter`. Omit it for ordinary
-capture. Supply `exclude_bundle_ids` or `exclude_pids` to add exclusions, or
-a nonempty `include_window_ids` list to isolate specific windows. Exclusions
-always win. On macOS, ScreenCaptureKit can remove a surface before composition.
-When masking a composited frame, the driver keeps the visible parts of selected
-windows and blacks out areas covered by unselected windows in front. Background
-content can show through a translucent selection. The driver blacks out the
-entire rectangle of each excluded window, even behind a selection. A backend
-that cannot establish safe geometry or stacking order, including an unsupported
-Wayland desktop capture, refuses the filtered request.
-
-On macOS, a filtered display capture leaves out the menu bar. To keep it, add
-`"include_menu_bar": true` next to your exclusions:
-
-```bash test="cli-shape" id="cua-driver-call-filtered-menu-bar"
-cua-driver call get_desktop_state '{"capture_filter":{"exclude_pids":[1234],"include_menu_bar":true}}'
-```
-
-The driver still leaves the menu bar out when an excluded app owns it, when an
-excluded app has a status item, or when it can't verify either one. That
-includes a display without the active menu bar, an accessory app in front, and
-a missing Accessibility permission. If ScreenCaptureKit is unavailable, the
-request is refused. You can't combine `include_menu_bar` with
-`include_window_ids`.
-
-## Host authorization
-
-An embedding app can install a `DriverAuthorizationHost` callback to decide
-residual `standard` boundaries itself, and a `DriverActivityObserver` for
-content-free events (see [Use the SDK](/cua-driver/guides/use-the-sdk#constructors)).
-Without a grant or callback, a residual boundary returns
-`authorization_required`; Cua never shows its own modal. Same-user code and
-malware on the same desktop are outside this boundary.
+An application that runs Cua Driver as a [separate daemon](/cua-driver/guides/use-the-sdk#expose-mcp-from-a-desktop-app)
+can attach the same hook over the daemon's socket. From then on, actions are refused
+whenever the application is gone. The protocol is in
+[the embedding guide](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/Skills/cua-driver/EMBEDDING.md#deciding-what-the-agent-may-do).

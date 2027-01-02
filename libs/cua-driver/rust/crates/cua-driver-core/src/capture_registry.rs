@@ -553,13 +553,12 @@ impl CaptureLookupError {
 }
 
 /// Recovery hint for a capture the caller's session cannot see. Captures
-/// belong to the session that took them, an unnamed CLI call's session can
-/// end with that call, and an admitted action spends its capture.
+/// belong to the session that took them, and an admitted action spends its
+/// capture.
 pub const CAPTURE_SESSION_HINT: &str =
-    "Captures belong to the session that took them, and a CLI call without a session name may \
-     get one that ends with the call. On the CLI, pass the same --session <name> to the capture \
-     read and to this call, or set CUA_DRIVER_SESSION. Elsewhere, pass both the same \"session\" \
-     label. If both already share a label, take a fresh capture in that session.";
+    "Captures belong to the session that took them. Pass the same \"session\" label to the \
+     capture read and to this call. If both already share a label, take a fresh capture in that \
+     session.";
 
 impl CaptureLookupError {
     /// Session recovery hint for misses a missing or mismatched `session`
@@ -667,9 +666,9 @@ impl fmt::Debug for StoredCapture {
 }
 
 #[derive(Clone, Debug)]
-pub struct PerceptionCapture(StoredCapture);
+pub struct CaptureView(StoredCapture);
 
-impl PerceptionCapture {
+impl CaptureView {
     pub fn id(&self) -> CaptureId {
         self.0.id
     }
@@ -861,15 +860,15 @@ impl CaptureService {
     }
 
     /// Read immutable screenshot material without making it action-capable.
-    pub fn read_for_perception(
+    pub fn read(
         &self,
         id: CaptureId,
         binding: &CaptureBinding,
-    ) -> Result<PerceptionCapture, CaptureLookupError> {
+    ) -> Result<CaptureView, CaptureLookupError> {
         let now = self.clock.now();
         let mut inner = self.lock_inner();
         self.resolve_locked(&mut inner, id, binding, now)
-            .map(|capture| PerceptionCapture(capture.clone()))
+            .map(|capture| CaptureView(capture.clone()))
     }
 
     pub fn admit_action(
@@ -990,7 +989,7 @@ impl CaptureService {
     ///
     /// Work is bounded by `max_captures`. The returned byte count is the sum of
     /// encoded PNG lengths removed from the registry; independently cloned
-    /// perception results may keep their own immutable references alive.
+    /// readers may keep their own immutable references alive.
     pub fn prune_expired(&self) -> PruneOutcome {
         let now = self.clock.now();
         let mut inner = self.lock_inner();
@@ -1197,9 +1196,7 @@ impl CaptureService {
         let Ok(binding) = self.session_binding(session) else {
             return Some("capture_binding_failed");
         };
-        self.read_for_perception(id, &binding)
-            .err()
-            .map(|error| error.wire_code())
+        self.read(id, &binding).err().map(|error| error.wire_code())
     }
 
     pub fn retire_session(&self, binding: &CaptureBinding) -> usize {
@@ -1439,12 +1436,10 @@ mod tests {
             .collect();
         // The quiet session's only capture survives 20 captures from another
         // session; the noisy session lost its own oldest ones instead.
-        assert!(service.read_for_perception(kept, &quiet).is_ok());
-        assert!(service
-            .read_for_perception(*noisy_ids.last().unwrap(), &noisy)
-            .is_ok());
+        assert!(service.read(kept, &quiet).is_ok());
+        assert!(service.read(*noisy_ids.last().unwrap(), &noisy).is_ok());
         assert_eq!(
-            service.read_for_perception(noisy_ids[0], &noisy).err(),
+            service.read(noisy_ids[0], &noisy).err(),
             Some(Expired),
             "an evicted capture reports Expired (take a fresh capture), not Unknown"
         );
@@ -1456,12 +1451,9 @@ mod tests {
         let owner = service.binding("only", 1).unwrap();
         let [first, second, third] =
             [1, 2, 3].map(|value| publish_sample(&service, &owner, WINDOW, value));
-        assert_eq!(
-            service.read_for_perception(first, &owner).err(),
-            Some(Expired)
-        );
-        assert!(service.read_for_perception(second, &owner).is_ok());
-        assert!(service.read_for_perception(third, &owner).is_ok());
+        assert_eq!(service.read(first, &owner).err(), Some(Expired));
+        assert!(service.read(second, &owner).is_ok());
+        assert!(service.read(third, &owner).is_ok());
     }
 
     #[test]
@@ -1516,13 +1508,13 @@ mod tests {
                 .unwrap();
 
             assert_eq!(
-                service.read_for_perception(heavy_huge, &heavy).err(),
+                service.read(heavy_huge, &heavy).err(),
                 Some(Expired),
                 "max_captures={max_captures}: byte pressure must evict heavy session's huge capture"
             );
-            assert!(service.read_for_perception(quiet_1, &quiet).is_ok());
-            assert!(service.read_for_perception(quiet_2, &quiet).is_ok());
-            assert!(service.read_for_perception(heavy_new, &heavy).is_ok());
+            assert!(service.read(quiet_1, &quiet).is_ok());
+            assert!(service.read(quiet_2, &quiet).is_ok());
+            assert!(service.read(heavy_new, &heavy).is_ok());
         }
 
         // Without byte pressure, max_captures still targets the session with
@@ -1542,13 +1534,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            service.read_for_perception(quiet_1, &quiet).err(),
+            service.read(quiet_1, &quiet).err(),
             Some(Expired),
             "count pressure without byte pressure must still evict the highest-count session"
         );
-        assert!(service.read_for_perception(quiet_2, &quiet).is_ok());
-        assert!(service.read_for_perception(heavy_huge, &heavy).is_ok());
-        assert!(service.read_for_perception(heavy_new, &heavy).is_ok());
+        assert!(service.read(quiet_2, &quiet).is_ok());
+        assert!(service.read(heavy_huge, &heavy).is_ok());
+        assert!(service.read(heavy_new, &heavy).is_ok());
     }
 
     #[test]
@@ -1568,7 +1560,7 @@ mod tests {
         let sample_len = sample.len();
         let id = store_as(&registry, sample, desktop(), &owner)
             .expect("store must reset stale total_bytes instead of spinning forever");
-        assert!(registry.read_for_perception(id, &owner).is_ok());
+        assert!(registry.read(id, &owner).is_ok());
         assert_eq!(registry.lock_inner().total_bytes, sample_len);
     }
 
@@ -1582,7 +1574,7 @@ mod tests {
         let first = service
             .publish(publication(bytes.clone(), target.clone(), "session-a", 1))
             .unwrap();
-        let capture = service.read_for_perception(first, &owner).unwrap();
+        let capture = service.read(first, &owner).unwrap();
         assert_eq!(capture.png_bytes().as_ref(), bytes.as_slice());
         assert_eq!(capture.digest().as_bytes(), expected_digest.as_slice());
         assert_eq!(capture.target(), &target);
@@ -1699,10 +1691,10 @@ mod tests {
         let id = service
             .publish(publication(bytes, desktop(), "session-a", 1))
             .unwrap();
-        let first = service.read_for_perception(id, &owner).unwrap();
+        let first = service.read(id, &owner).unwrap();
         assert!(first.0.png.digest.get().is_none(), "publication hashed it");
         assert_eq!(first.digest().as_bytes(), expected.as_slice());
-        let second = service.read_for_perception(id, &owner).unwrap();
+        let second = service.read(id, &owner).unwrap();
         assert!(
             second.0.png.digest.get().is_some(),
             "readers share the hash"
@@ -1748,7 +1740,7 @@ mod tests {
         let id = service.register(Some("axes"), target, bytes.clone(), (3, 2), (5, 3));
         let id = service.parse_capture_id(&id.unwrap()).unwrap();
         let binding = service.session_binding(Some("axes")).unwrap();
-        let capture = service.read_for_perception(id, &binding).unwrap();
+        let capture = service.read(id, &binding).unwrap();
         assert_eq!(capture.png_bytes().as_ref(), bytes);
         let point = capture.screenshot_to_action().apply(1.0, 1.0);
         assert_eq!(point, (5.0 / 3.0, 1.5));
@@ -1788,10 +1780,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            service
-                .read_for_perception(id, &owner)
-                .unwrap()
-                .encoded_dimensions(),
+            service.read(id, &owner).unwrap().encoded_dimensions(),
             EncodedScreenshotDimensions::new(2, 2).unwrap()
         );
         let mut request = action_request(id, owner, target, (4, 6));
@@ -1850,23 +1839,18 @@ mod tests {
     }
 
     #[test]
-    fn perception_read_refusals_are_specific() {
+    fn read_refusals_are_specific() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
         let owner = service.binding("session-a", 1).unwrap();
         let id = publish_sample(&service, &owner, desktop(), 1);
+        assert_eq!(service.read(unknown_id(), &owner).unwrap_err(), Unknown);
         assert_eq!(
             service
-                .read_for_perception(unknown_id(), &owner)
-                .unwrap_err(),
-            Unknown
-        );
-        assert_eq!(
-            service
-                .read_for_perception(id, &service.binding("session-a", 2).unwrap())
+                .read(id, &service.binding("session-a", 2).unwrap())
                 .unwrap_err(),
             GenerationMismatch
         );
-        assert!(service.read_for_perception(id, &owner).is_ok());
+        assert!(service.read(id, &owner).is_ok());
     }
 
     #[test]
@@ -1911,10 +1895,7 @@ mod tests {
         let [read, retire, admit] = [publish(), publish(), publish()];
         clock.advance(Duration::from_secs(10));
         for _ in 0..2 {
-            assert_eq!(
-                service.read_for_perception(read, &stranger).unwrap_err(),
-                Expired
-            );
+            assert_eq!(service.read(read, &stranger).unwrap_err(), Expired);
             assert_eq!(service.retire_capture(retire, &stranger), Err(Expired));
             let request = action_request(admit, stranger.clone(), WINDOW, (2, 2));
             assert_eq!(service.admit_action(request).unwrap_err(), Lookup(Expired));
@@ -1931,13 +1912,13 @@ mod tests {
             let mut request = action_request(id, who.clone(), target, (3, 2));
             request.screenshot_x = 2.0;
             assert_eq!(service.admit_action(request).unwrap_err(), expected);
-            assert!(service.read_for_perception(id, &owner).is_ok());
+            assert!(service.read(id, &owner).is_ok());
         }
         assert_eq!(
             service.retire_capture(id, &stranger),
             Err(GenerationMismatch)
         );
-        assert!(service.read_for_perception(id, &owner).is_ok());
+        assert!(service.read(id, &owner).is_ok());
     }
 
     #[test]
@@ -1973,7 +1954,7 @@ mod tests {
         let refusal = at(1.5, 0.5).unwrap_err();
         assert_eq!(refusal, InvalidMappedPoint);
         assert_eq!(refusal.wire_code(), "capture_coordinate_invalid");
-        assert!(service.read_for_perception(id, &owner).is_ok());
+        assert!(service.read(id, &owner).is_ok());
         assert_eq!(
             service.predict_action_refusal(&serde_json::json!({
                 "capture_id": id.to_string(),
@@ -2006,7 +1987,7 @@ mod tests {
         };
         for (x, y) in [(2., 0.5), (0.5, 2.), (-0.1, 0.), (0., -0.1)] {
             assert_eq!(at(x, y).unwrap_err(), InvalidScreenshotPoint);
-            assert!(service.read_for_perception(id, &owner).is_ok());
+            assert!(service.read(id, &owner).is_ok());
         }
         let last = 2.0 - f64::EPSILON;
         assert!(at(last, last).is_ok());
@@ -2017,7 +1998,7 @@ mod tests {
         let (service, clock) = clocked(config(2, 10_000));
         let owner = service.binding("session-a", 1).unwrap();
         let id = publish_sample(&service, &owner, desktop(), 1);
-        let bytes = service.read_for_perception(id, &owner).unwrap().png_bytes();
+        let bytes = service.read(id, &owner).unwrap().png_bytes();
         let weak_bytes = Arc::downgrade(&bytes);
         let byte_len = bytes.len();
         drop(bytes);
@@ -2030,10 +2011,7 @@ mod tests {
             }
         );
         assert!(weak_bytes.upgrade().is_none());
-        assert_eq!(
-            service.read_for_perception(id, &owner).unwrap_err(),
-            Expired
-        );
+        assert_eq!(service.read(id, &owner).unwrap_err(), Expired);
         assert_eq!(service.retire_runtime(), 0, "pruning left nothing behind");
     }
 
@@ -2054,15 +2032,12 @@ mod tests {
             };
             let (first, second, third) = (store(), store(), store());
             assert_eq!(
-                service.read_for_perception(first, &owner).unwrap_err(),
+                service.read(first, &owner).unwrap_err(),
                 Expired,
                 "{name} limit evicts the oldest"
             );
-            assert!(
-                service.read_for_perception(second, &owner).is_ok(),
-                "{name}"
-            );
-            assert!(service.read_for_perception(third, &owner).is_ok(), "{name}");
+            assert!(service.read(second, &owner).is_ok(), "{name}");
+            assert!(service.read(third, &owner).is_ok(), "{name}");
             assert_eq!(service.retire_runtime(), 2, "{name}");
         }
     }
@@ -2084,7 +2059,7 @@ mod tests {
         let first_id = store(1, &first);
         let second_id = store(2, &second);
         let other_id = store(3, &other_runtime);
-        let reads = |id, owner: &CaptureBinding| registry.read_for_perception(id, owner).is_ok();
+        let reads = |id, owner: &CaptureBinding| registry.read(id, owner).is_ok();
 
         assert_eq!(registry.retire_session(&first), 1);
         assert!(!reads(first_id, &first));
@@ -2109,11 +2084,11 @@ mod tests {
         assert_eq!(service.retire_runtime(), 1);
         assert_eq!(
             service
-                .read_for_perception(own, &service.binding("same-label", 1).unwrap())
+                .read(own, &service.binding("same-label", 1).unwrap())
                 .unwrap_err(),
             Unknown
         );
-        assert!(service.read_for_perception(foreign_id, &foreign).is_ok());
+        assert!(service.read(foreign_id, &foreign).is_ok());
     }
 
     #[test]
@@ -2159,7 +2134,7 @@ mod tests {
                 service.admit_action(request).unwrap_err(),
                 InvalidScreenshotPoint
             );
-            assert!(service.read_for_perception(id, &owner).is_ok());
+            assert!(service.read(id, &owner).is_ok());
         }
     }
 

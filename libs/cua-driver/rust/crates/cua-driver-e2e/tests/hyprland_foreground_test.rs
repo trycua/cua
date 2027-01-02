@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{spawn_in_job, workspace_root, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{spawn_in_job, workspace_root, DaemonDriver, Driver, ToolResponse};
 use serde_json::{json, Value};
 
 struct Fixture {
@@ -61,7 +61,7 @@ fn events(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn launch(driver: &mut McpDriver, dir: &Path, actor: &str) -> Fixture {
+fn launch(driver: &mut DaemonDriver, dir: &Path, actor: &str) -> Fixture {
     let journal = dir.join(format!("{actor}.jsonl"));
     let fixture = workspace_root().join("../tests/fixtures/apps/linux/isolated-input/main.py");
     assert!(fixture.is_file(), "missing native fixture: {fixture:?}");
@@ -80,7 +80,7 @@ fn launch(driver: &mut McpDriver, dir: &Path, actor: &str) -> Fixture {
     wait_fixture(driver, pid, journal, &format!("Cua Isolated Input {actor}"))
 }
 
-fn wait_fixture(driver: &mut McpDriver, pid: u32, journal: PathBuf, title: &str) -> Fixture {
+fn wait_fixture(driver: &mut DaemonDriver, pid: u32, journal: PathBuf, title: &str) -> Fixture {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let windows = driver.call("list_windows", json!({"pid": pid}));
@@ -128,7 +128,7 @@ fn wait_fixture(driver: &mut McpDriver, pid: u32, journal: PathBuf, title: &str)
     }
 }
 
-fn launch_siblings(driver: &mut McpDriver, dir: &Path) -> (Fixture, Fixture) {
+fn launch_siblings(driver: &mut DaemonDriver, dir: &Path) -> (Fixture, Fixture) {
     let script = workspace_root().join("../hyprland-plugin/tests/foreground_siblings.py");
     assert!(script.is_file(), "missing sibling fixture: {script:?}");
     let child = spawn_in_job(
@@ -176,7 +176,7 @@ fn launch_siblings(driver: &mut McpDriver, dir: &Path) -> (Fixture, Fixture) {
     (target, sibling)
 }
 
-fn snapshot(driver: &mut McpDriver, fixture: &Fixture) -> ToolResponse {
+fn snapshot(driver: &mut DaemonDriver, fixture: &Fixture) -> ToolResponse {
     static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let screenshot = fixture
@@ -242,7 +242,7 @@ fn drag_focus_loss(same_client: bool) {
     } else {
         Some(journals)
     };
-    let mut driver = McpDriver::spawn_named("hyprland-foreground-focus-loss")
+    let mut driver = DaemonDriver::spawn_named("hyprland-foreground-focus-loss")
         .expect("candidate Driver must be available");
     let (target, successor) = if same_client {
         launch_siblings(&mut driver, &journals_path)
@@ -438,7 +438,7 @@ fn foreground_action_refused_while_independent_virtual_pointer_holds_primary_gra
         Some(dir)
     };
     let binary = build_primary_grab(&path);
-    let mut driver = McpDriver::spawn_named("hyprland-foreground-primary-grab")
+    let mut driver = DaemonDriver::spawn_named("hyprland-foreground-primary-grab")
         .expect("candidate Driver must be available");
     let (target, foreground) = launch_siblings(&mut driver, &path);
     snapshot(&mut driver, &target);

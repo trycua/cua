@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import base64
 from hashlib import sha256
 import importlib.util
 import io
 import json
 from pathlib import Path
-import re
 import subprocess
 import tarfile
 
@@ -933,13 +931,8 @@ def test_trust_root_and_rfc8032_vector_match_the_driver_installer() -> None:
         trust
     )
     assert trust["activeKeyId"] == "cua-extension-ed25519-2026-09"
+    # Cua Driver up to 0.92 has this key compiled in, so it can never change.
     assert trust["keys"][0]["publicKeyBase64"] == "6S31PpMbieaGirpl5r3sNRlsV1ufOPyw6It0oxmNkoo="
-    installer = (
-        ROOT / "libs/cua-driver/rust/crates/cua-driver/src/perception_install.rs"
-    ).read_text()
-    pinned = installer.split("const PUBLISHER_KEY: [u8; 32] = [", 1)[1].split("];", 1)[0]
-    pinned_key = bytes(int(byte, 16) for byte in re.findall(r"0x([0-9a-f]{2})", pinned))
-    assert base64.b64encode(pinned_key).decode() == trust["keys"][0]["publicKeyBase64"]
     assert trust["rotation"]["privateKeysStoredInRepository"] is False
     assert trust["keys"][0]["validFromUnix"] == 1790208000
     assert trust["keys"][0]["validUntilUnix"] == 2082758400

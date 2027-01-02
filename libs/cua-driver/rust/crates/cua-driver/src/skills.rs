@@ -108,14 +108,13 @@ const SKILL_FILES: &[&str] = &[
     "MACOS.md",
     "LINUX.md",
     "BROWSER.md",
-    "VISUAL.md",
     "RECORDING.md",
     "EMBEDDING.md",
 ];
 
 /// Files earlier releases shipped in the pack and later ones dropped. A copy
 /// may hold them; anything else in a copy belongs to the user.
-const RETIRED_SKILL_FILES: &[&str] = &["TESTS.md", "WEB_APPS.md", ".clawhubignore"];
+const RETIRED_SKILL_FILES: &[&str] = &["TESTS.md", "WEB_APPS.md", "VISUAL.md", ".clawhubignore"];
 
 /// Per-host filter: returns the platform-specific docs that should NOT
 /// land in the local stage. The skill pack ships docs for all three
@@ -2014,11 +2013,12 @@ mod tests {
             .expect("canonical Linux skill must be readable");
 
         for required in [
-            "`delivery_mode:\"foreground\"` is a user-visible takeover boundary",
-            "ordinary `hover({x,y})` moves only this synthetic cursor",
-            "must not be used unless the user asked for",
-            "do not retry automatically",
-            "stop with the driver's refusal instead of silently escalating",
+            "**Stay in the background.** Actions reach the app without raising its window or moving the user's pointer.",
+            "use them only when the user agreed to that",
+            "**Never repeat an action blindly.**",
+            "Never work around a host policy, an excluded app or a permission",
+            "System, security and consent prompts belong to the user.",
+            "Foreground can change focus and move the real pointer.",
         ] {
             assert!(
                 skill.contains(required),
@@ -2026,9 +2026,8 @@ mod tests {
             );
         }
         for required in [
-            "keyboard actions re-show it automatically",
-            "Never select it automatically",
-            "explicitly authorized `delivery_mode:\"foreground\"`",
+            "Never choose the foreground on your own: the user has to agree.",
+            "They belong to the user.",
         ] {
             assert!(
                 linux.contains(required),

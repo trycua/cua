@@ -23,7 +23,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{spawn_in_job, Driver, FixtureJournal, McpDriver};
+use cua_driver_testkit::{spawn_in_job, DaemonDriver, Driver, FixtureJournal};
 use serde_json::{json, Value};
 
 const TARGET_CANVAS_X: f64 = 210.0;
@@ -197,7 +197,7 @@ fn java_unavailable() -> Option<String> {
 }
 
 struct JavaFixture {
-    driver: McpDriver,
+    driver: DaemonDriver,
     journal: FixtureJournal,
     pid: i64,
     window_id: u64,
@@ -213,7 +213,7 @@ fn wait_for(mut predicate: impl FnMut() -> bool, message: &str) {
     }
 }
 
-fn frontmost_pid(driver: &mut McpDriver) -> Option<i64> {
+fn frontmost_pid(driver: &mut DaemonDriver) -> Option<i64> {
     let apps = driver.call("list_apps", json!({}));
     apps.structured()["apps"]
         .as_array()?
@@ -249,7 +249,7 @@ fn launch(label: &str) -> Option<JavaFixture> {
     let journal = FixtureJournal::start();
     let title = format!("Cua Java AWT Fixture [{label}]");
     let mut driver =
-        McpDriver::spawn_macos_daemon_proxy_named(label).expect("connect to macOS daemon");
+        DaemonDriver::spawn_macos_daemon_proxy_named(label).expect("connect to macOS daemon");
     let mut child = spawn_in_job(
         Command::new("java")
             .arg("-cp")

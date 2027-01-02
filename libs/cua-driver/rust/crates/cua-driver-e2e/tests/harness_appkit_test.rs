@@ -40,7 +40,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::{NativeObserver, ObserverBackend, TargetWindow};
 use cua_driver_testkit::sentinel::{run_with_background_oracles, ForegroundSentinel};
-use cua_driver_testkit::{Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{DaemonDriver, Driver, ToolResponse};
 
 #[path = "support/pixels.rs"]
 mod pixels;
@@ -248,7 +248,7 @@ impl std::fmt::Display for FrontWindow {
 /// The window WindowServer ranks first in the global layer-0 order, read from
 /// `list_windows` (`z_index`: higher values are closer to the front) so the
 /// observation does not depend on the tool under test.
-fn front_layer_zero_window(driver: &mut McpDriver) -> Option<FrontWindow> {
+fn front_layer_zero_window(driver: &mut DaemonDriver) -> Option<FrontWindow> {
     let response = driver.call("list_windows", serde_json::json!({"on_screen_only": true}));
     response.structured()["windows"]
         .as_array()?
@@ -267,7 +267,7 @@ fn front_layer_zero_window(driver: &mut McpDriver) -> Option<FrontWindow> {
 
 /// Poll the global layer-0 order until `window_id` leads it, up to 3s, and
 /// return the last observation so a caller can name whatever leads instead.
-fn await_front_layer_zero_window(driver: &mut McpDriver, window_id: u64) -> Option<FrontWindow> {
+fn await_front_layer_zero_window(driver: &mut DaemonDriver, window_id: u64) -> Option<FrontWindow> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let front = front_layer_zero_window(driver);
@@ -311,7 +311,7 @@ fn element_pixel_frame(snapshot: &ToolResponse, identifier: &str) -> pixels::Rec
 
 fn run_case(
     case: cua_driver_testkit::e2e::CaseSpec,
-    test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation,
+    test: impl FnOnce(u32, u64, &mut DaemonDriver) -> Observation,
 ) {
     run_case_with(case, Harness::launch, test);
 }
@@ -319,12 +319,12 @@ fn run_case(
 fn run_case_with(
     case: cua_driver_testkit::e2e::CaseSpec,
     launch: impl FnOnce() -> Harness,
-    test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation,
+    test: impl FnOnce(u32, u64, &mut DaemonDriver) -> Observation,
 ) {
     let cell_id = case.cell_id.clone();
     let delivery = case.delivery;
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let harness = launch();
@@ -341,7 +341,7 @@ fn run_case_with(
 fn run_background_case(
     action: &str,
     route: DriverRoute,
-    test: impl FnOnce(u32, u64, &mut McpDriver),
+    test: impl FnOnce(u32, u64, &mut DaemonDriver),
 ) {
     run_background_case_targeting(action, Targeting::Ax, route, test);
 }
@@ -350,7 +350,7 @@ fn run_background_case_targeting(
     action: &str,
     targeting: Targeting,
     route: DriverRoute,
-    test: impl FnOnce(u32, u64, &mut McpDriver),
+    test: impl FnOnce(u32, u64, &mut DaemonDriver),
 ) {
     run_case(
         native_background_case("appkit", action, targeting, route),
@@ -392,7 +392,7 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
         let before = observer.snapshot(target).expect("observe native desktop");
         let socket = std::env::var("CUA_E2E_MACOS_DAEMON_SOCKET")
             .expect("canonical installed daemon socket");
-        let mut peer = McpDriver::spawn_daemon_proxy_unrecorded(&socket)
+        let mut peer = DaemonDriver::spawn_daemon_proxy_unrecorded(&socket)
             .expect("start concurrent cursor session");
         let verifies_target = |response: &ToolResponse| {
             let state = response.structured();
@@ -535,7 +535,7 @@ fn harness_appkit_foreground_single_click_has_one_ordered_native_pair() {
     );
     execute_case(case, |evidence| {
         let mut driver =
-            McpDriver::spawn_macos_daemon_proxy_named("appkit-single-click-native-pair")
+            DaemonDriver::spawn_macos_daemon_proxy_named("appkit-single-click-native-pair")
                 .expect("start macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let directory = tempfile::tempdir().expect("create native pointer journal directory");
@@ -651,7 +651,7 @@ fn harness_appkit_middle_click_px_background_reaches_exact_window() {
         DriverRoute::MacosCgEventPid,
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named("appkit-middle-click")
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("appkit-middle-click")
             .expect("start macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let directory = tempfile::tempdir().expect("create middle-click journal directory");
@@ -760,7 +760,7 @@ fn harness_appkit_left_click_px_background_refuses_point_under_own_popup() {
         DriverRoute::MacosCgEventPid,
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named("appkit-click-under-popup")
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("appkit-click-under-popup")
             .expect("start macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let directory = tempfile::tempdir().expect("create popup journal directory");
@@ -957,11 +957,12 @@ fn harness_appkit_first_snapshot_waits_for_a_launching_app() {
         vec![OracleKind::AxState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named("appkit-launching-app-snapshot")
-            .expect("start installed macOS daemon proxy");
+        let mut driver =
+            DaemonDriver::spawn_macos_daemon_proxy_named("appkit-launching-app-snapshot")
+                .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         driver.start_behavior_recording();
-        let snapshot = |driver: &mut McpDriver, pid: u32, wid: u64, timeout_ms: u64| {
+        let snapshot = |driver: &mut DaemonDriver, pid: u32, wid: u64, timeout_ms: u64| {
             driver.call(
                 "get_window_state",
                 serde_json::json!({
@@ -972,7 +973,7 @@ fn harness_appkit_first_snapshot_waits_for_a_launching_app() {
                 }),
             )
         };
-        let launching_window = |driver: &mut McpDriver, harness: &Harness| {
+        let launching_window = |driver: &mut DaemonDriver, harness: &Harness| {
             let (wid, _) = driver
                 .find_window(harness.pid as i64, "CuaTestHarness AppKit")
                 .expect("a launching AppKit window is listed before it can answer AX");
@@ -1752,7 +1753,7 @@ fn harness_appkit_px_background_press_key_reports_honest_delivery_truth() {
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let oracle_dir = tempfile::tempdir().expect("create command oracle directory");
@@ -2023,43 +2024,44 @@ fn harness_appkit_click_on_a_text_role_focuses_it() {
                     native_id: wid,
                 },
                 |driver| {
-                    let click_and_type = |driver: &mut McpDriver, identifier: &str, text: &str| {
-                        let snapshot = snapshot_elements(driver, pid, wid);
-                        let clicked = driver.call(
-                            "click",
-                            serde_json::json!({
-                                "pid": pid as i64,
-                                "window_id": wid,
-                                "element_token": element_token_by_id(&snapshot, identifier)
-                            }),
-                        );
-                        assert!(
-                            !clicked.is_error(),
-                            "click {identifier} failed: {}",
-                            clicked.text()
-                        );
-                        assert!(
-                            !clicked.text().contains("does not advertise"),
-                            "a text role still had an AXPress dispatched at it: {}",
-                            clicked.text()
-                        );
-                        assert_eq!(
-                            clicked.action_effect(),
-                            Some("confirmed"),
-                            "focusing {identifier} is confirmed by read-back: {}",
-                            clicked.raw
-                        );
-                        let typed = driver.call(
-                            "type_text",
-                            serde_json::json!({
-                                "pid": pid as i64,
-                                "window_id": wid,
-                                "text": text
-                            }),
-                        );
-                        assert!(!typed.is_error(), "type_text failed: {}", typed.text());
-                        std::thread::sleep(Duration::from_millis(250));
-                    };
+                    let click_and_type =
+                        |driver: &mut DaemonDriver, identifier: &str, text: &str| {
+                            let snapshot = snapshot_elements(driver, pid, wid);
+                            let clicked = driver.call(
+                                "click",
+                                serde_json::json!({
+                                    "pid": pid as i64,
+                                    "window_id": wid,
+                                    "element_token": element_token_by_id(&snapshot, identifier)
+                                }),
+                            );
+                            assert!(
+                                !clicked.is_error(),
+                                "click {identifier} failed: {}",
+                                clicked.text()
+                            );
+                            assert!(
+                                !clicked.text().contains("does not advertise"),
+                                "a text role still had an AXPress dispatched at it: {}",
+                                clicked.text()
+                            );
+                            assert_eq!(
+                                clicked.action_effect(),
+                                Some("confirmed"),
+                                "focusing {identifier} is confirmed by read-back: {}",
+                                clicked.raw
+                            );
+                            let typed = driver.call(
+                                "type_text",
+                                serde_json::json!({
+                                    "pid": pid as i64,
+                                    "window_id": wid,
+                                    "text": text
+                                }),
+                            );
+                            assert!(!typed.is_error(), "type_text failed: {}", typed.text());
+                            std::thread::sleep(Duration::from_millis(250));
+                        };
                     click_and_type(driver, "txt-note", "note-cua");
                     click_and_type(driver, "txt-input", "focus-cua");
 
@@ -2098,7 +2100,7 @@ fn run_input_pair(
     action: &str,
     targeting: Targeting,
     delivery: Delivery,
-    test: impl FnOnce(u32, u64, &mut McpDriver, &str),
+    test: impl FnOnce(u32, u64, &mut DaemonDriver, &str),
 ) {
     let route = match (targeting, delivery) {
         (Targeting::Ax, _) => DriverRoute::MacosAxAction,
@@ -2256,7 +2258,7 @@ fn harness_appkit_erroring_toggle_press_counts_only_when_its_value_moved() {
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let harness = Harness::launch_with_erroring_toggles();
@@ -2272,7 +2274,7 @@ fn harness_appkit_erroring_toggle_press_counts_only_when_its_value_moved() {
                 native_id: wid,
             },
             |driver| {
-                let press = |driver: &mut McpDriver, identifier: &str| {
+                let press = |driver: &mut DaemonDriver, identifier: &str| {
                     let snapshot = snapshot_elements(driver, pid, wid);
                     driver.call(
                         "click",
@@ -2285,7 +2287,7 @@ fn harness_appkit_erroring_toggle_press_counts_only_when_its_value_moved() {
                         }),
                     )
                 };
-                let state = |driver: &mut McpDriver| {
+                let state = |driver: &mut DaemonDriver| {
                     snapshot_elements(driver, pid, wid).tree_text().to_owned()
                 };
                 assert!(
@@ -2347,7 +2349,7 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let harness = Harness::launch_with_disabled_control();
@@ -2470,7 +2472,7 @@ fn harness_appkit_foreground_from_the_background_rereads_enablement_after_activa
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let harness = Harness::launch_with_disabled_control();
@@ -2631,7 +2633,7 @@ fn element_token_by_role_text(snapshot: &ToolResponse, role: &str, text: &str) -
 /// holding `harness-untitled`, is in the window's tree. Returns that snapshot
 /// and the field's token.
 fn open_save_sheet(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     wid: u64,
     delivery: Delivery,
@@ -2677,7 +2679,7 @@ fn open_save_sheet(
 }
 
 /// The sheet's own CGWindowID: the pid's other on-screen window.
-fn save_sheet_window_id(driver: &mut McpDriver, pid: u32, wid: u64) -> u64 {
+fn save_sheet_window_id(driver: &mut DaemonDriver, pid: u32, wid: u64) -> u64 {
     let windows = driver.call("list_windows", serde_json::json!({"pid": pid as i64}));
     windows.structured()["windows"]
         .as_array()
@@ -2690,7 +2692,7 @@ fn save_sheet_window_id(driver: &mut McpDriver, pid: u32, wid: u64) -> u64 {
 }
 
 /// Wait until the fixture records `state` and the sheet is gone.
-fn await_save_sheet_closed(driver: &mut McpDriver, pid: u32, wid: u64, state: &str) {
+fn await_save_sheet_closed(driver: &mut DaemonDriver, pid: u32, wid: u64, state: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let after = snapshot_elements(driver, pid, wid);
@@ -2711,7 +2713,7 @@ fn await_save_sheet_closed(driver: &mut McpDriver, pid: u32, wid: u64, state: &s
 /// field's value changes and reports its Save button `AXEnabled=false` until
 /// that settles, so a token read right after typing the name can name a button
 /// that is still disabled; the driver refuses to press one (`element_disabled`).
-fn await_enabled_button(driver: &mut McpDriver, pid: u32, wid: u64, label: &str) -> String {
+fn await_enabled_button(driver: &mut DaemonDriver, pid: u32, wid: u64, label: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = snapshot_elements(driver, pid, wid);
@@ -2841,7 +2843,7 @@ fn harness_appkit_foreground_key_reaches_an_attached_sheet() {
         ),
         Harness::launch_with_save_sheet,
         |pid, wid, driver| {
-            let press = |driver: &mut McpDriver, window_id: u64, key: &str| {
+            let press = |driver: &mut DaemonDriver, window_id: u64, key: &str| {
                 let pressed = driver.call(
                     "press_key",
                     serde_json::json!({
@@ -3135,7 +3137,7 @@ fn run_background_menu_refusal(
     element_id: &str,
     unchanged: &str,
     reason: &str,
-    call: impl FnOnce(&mut McpDriver, u32, u64, String) -> ToolResponse,
+    call: impl FnOnce(&mut DaemonDriver, u32, u64, String) -> ToolResponse,
 ) {
     let case = native_background_case("appkit", action, Targeting::Ax, DriverRoute::MacosAxAction)
         .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
@@ -3330,7 +3332,7 @@ fn harness_appkit_popup_set_value_after_bring_to_front() {
                 "bring_to_front failed: {}",
                 fronted.text()
             );
-            let snapshot = |driver: &mut McpDriver| {
+            let snapshot = |driver: &mut DaemonDriver| {
                 driver.call(
                     "get_window_state",
                     json!({
@@ -3339,7 +3341,7 @@ fn harness_appkit_popup_set_value_after_bring_to_front() {
                 )
             };
             let popup = |state: &ToolResponse| json!({"pid": pid, "window_id": wid, "element_token": element_token_by_id(state, "pop-team")});
-            let open = |driver: &mut McpDriver, state: &ToolResponse| {
+            let open = |driver: &mut DaemonDriver, state: &ToolResponse| {
                 let click = driver.call("click", popup(state));
                 assert!(!click.is_error(), "open popup: {}", click.text());
                 snapshot(driver)
@@ -3575,7 +3577,7 @@ fn frontmost_pid() -> u32 {
 
 /// Whether a menu window (WindowServer layer 101) of `pid` is still on screen
 /// after up to 1 s, read from `list_windows`.
-fn own_menu_window_on_screen(driver: &mut McpDriver, pid: u32) -> bool {
+fn own_menu_window_on_screen(driver: &mut DaemonDriver, pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let response = driver.call(

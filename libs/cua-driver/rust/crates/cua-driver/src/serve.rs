@@ -7,10 +7,16 @@
 //! CLI and SDK clients may send the following JSON lines without negotiation.
 //!
 //! Request shapes:
-//!   {"method":"call","name":"<tool>","args":{...}}
-//!   {"method":"list"}
-//!   {"method":"describe","name":"<tool>"}
+//!   {"method":"session_begin","args":{"version":1,"surface":{...}}}
+//!   {"method":"session","args":{"action":"list|start|stop","name":"..."}}
+//!   {"method":"policy_host"}
+//!   {"method":"policy_status"}
+//!   {"method":"call","name":"<primitive>","args":{...}}
 //!   {"method":"shutdown"}
+//!
+//! `session_begin` turns the connection into an MCP session with the three
+//! agent tools. `policy_host` turns it into the embedding app's policy hook.
+//! `call` reaches the typed primitives of the SDK and is not an agent surface.
 //!
 //! Response shapes:
 //!   {"ok":true,"result":...}
@@ -25,13 +31,12 @@
 //! namespace on every platform.
 //!
 //! `claim` reserves the endpoint, `listener` binds it and authenticates
-//! clients, `connection` answers their requests, `grants` confirms live
-//! authorization grants, and `control` holds the client commands.
+//! clients, `connection` answers their requests, and `control` holds the
+//! client commands.
 
 mod claim;
 mod connection;
 mod control;
-mod grants;
 mod listener;
 
 use std::future::{pending, Future};
@@ -74,12 +79,13 @@ pub fn settle_permission_gate(
     Some(poll)
 }
 
-pub(crate) use control::{ask_or_exit, wait_for_release};
-pub use control::{run_revoke_cmd, run_sessions_list_cmd, run_status_cmd, run_stop_cmd};
+pub(crate) use control::wait_for_release;
+pub use control::{run_session_cmd, run_session_list_cmd, run_status_cmd, run_stop_cmd};
 pub use cua_driver_core::daemon::{
     is_daemon_listening, send_request, DaemonRequest, DaemonResponse,
 };
 
+use cua_driver_core::ipc::policy_host::Bridge;
 use cua_driver_live::SdkAdapter;
 
 /// Returns the platform default socket/pipe path.
@@ -91,6 +97,7 @@ pub fn default_socket_path() -> String {
 /// claimed.
 pub fn run_serve_cmd(
     driver: Arc<cua_driver_sdk::CuaDriver>,
+    policy_host: Option<Arc<Bridge>>,
     socket_path: &str,
     pid_file: PidFile,
     socket_lock: Option<std::fs::File>,
@@ -134,7 +141,15 @@ pub fn run_serve_cmd(
     let result = rt.block_on(async {
         let termination = termination_signal()
             .map_err(|error| anyhow::anyhow!("watch termination signals: {error}"))?;
-        serve_claimed_socket(sdk, &socket_path, Some(&pid_file), socket_lock, termination).await
+        let service = connection::Service::new(sdk, policy_host);
+        serve_claimed_socket(
+            service,
+            &socket_path,
+            Some(&pid_file),
+            socket_lock,
+            termination,
+        )
+        .await
     });
     rt.shutdown_timeout(Duration::from_secs(30));
     cua_driver_core::session::release_process_state_for_shutdown();
@@ -148,7 +163,7 @@ pub fn run_serve_cmd(
 /// `pid_file`, and answer clients until `{"method":"shutdown"}` or
 /// `termination` resolves.
 async fn serve_claimed_socket(
-    sdk: Arc<SdkAdapter>,
+    (service, shutdown_requested): (connection::Service, tokio::sync::oneshot::Receiver<()>),
     socket_path: &str,
     pid_file: Option<&PidFile>,
     // On Unix, held until return so a racing launch cannot unlink this
@@ -156,8 +171,6 @@ async fn serve_claimed_socket(
     socket_lock: Option<std::fs::File>,
     termination: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    cua_driver_core::restrictions::validate_startup_authorization()?;
-
     #[cfg(target_os = "linux")]
     platform_linux::recover_orphaned_mpx_devices();
 
@@ -188,7 +201,6 @@ async fn serve_claimed_socket(
         let _ = std::fs::write(pid_path, std::process::id().to_string());
     }
 
-    let (service, shutdown_requested) = connection::Service::new(sdk.clone());
     #[cfg(target_os = "macos")]
     let service = {
         let display_frame_root =
@@ -240,7 +252,8 @@ async fn serve_claimed_socket(
     // this process finishes tearing down.
     #[cfg(target_os = "windows")]
     drop(socket_lock);
-    sdk.shutdown()
+    service
+        .shutdown()
         .await
         .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
     result
@@ -375,12 +388,13 @@ pub(crate) async fn run_serve(
     pid_file: Option<&PidFile>,
 ) -> anyhow::Result<()> {
     let socket_lock = claim::claim_socket(socket_path)?;
-    serve_claimed_socket(sdk, socket_path, pid_file, socket_lock, pending()).await
+    let service = connection::Service::new(sdk, None);
+    serve_claimed_socket(service, socket_path, pid_file, socket_lock, pending()).await
 }
 
 #[cfg(all(test, target_os = "windows"))]
 mod pipe_shutdown_tests {
-    use super::{serve_claimed_socket, PidFile};
+    use super::{connection::Service, serve_claimed_socket, PidFile};
     use std::future::pending;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -421,7 +435,8 @@ mod pipe_shutdown_tests {
         // The Windows serve future is not `Send`, so drive it beside the
         // clients on this task instead of spawning it.
         let pid_file_arg = PidFile::At(pid_file.to_str().unwrap().to_owned());
-        let serve = serve_claimed_socket(sdk, &pipe, Some(&pid_file_arg), None, pending());
+        let service = Service::new(sdk, None);
+        let serve = serve_claimed_socket(service, &pipe, Some(&pid_file_arg), None, pending());
         let clients = async {
             let mut control = connect(&pipe).await;
             request(

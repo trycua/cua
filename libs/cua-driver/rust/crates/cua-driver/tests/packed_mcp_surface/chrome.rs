@@ -95,13 +95,7 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     let pid = child.id();
     reaper.push(child);
 
-    let mut client = Client::start(&[
-        "--direct",
-        "--allow-foreground",
-        "--grant",
-        "existing-profile",
-    ])
-    .unwrap();
+    let mut client = Client::start(&["--direct", "--allow-foreground"]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(35);
     loop {
         let list = client.call("apps", json!({}));
@@ -159,20 +153,21 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     assert_eq!(missing["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
     let mut other = Client::start(&["--direct", "--foreground"]).unwrap();
     let list = other.call("apps", json!({}));
-    assert!(text(&list).contains(r#""cdp":"grant_required""#), "{list}");
+    assert!(
+        text(&list).contains(r#""cdp":"endpoint_required""#),
+        "{list}"
+    );
+    // The user's own profile is never attached without being asked for.
     for args in [json!({}), json!({"pid":pid})] {
         let denied = other.call("browser", args);
         assert_eq!(denied["result"]["isError"], true, "{denied}");
-        assert!(
-            text(&denied).contains("--grant existing-profile"),
-            "{denied}"
-        );
+        assert!(text(&denied).contains(r#"profile:"existing""#), "{denied}");
         assert!(!denied.to_string().contains("ws://"));
         assert_eq!(platform_linux::x11::active_window(), Some(prior));
     }
     let selected = client.call(
         "browser",
-        json!({"pid":pid,"steps":[{"eval":"document.title"}]}),
+        json!({"pid":pid,"profile":"existing","steps":[{"eval":"document.title"}]}),
     );
     assert_eq!(selected["result"]["isError"], false, "{selected}");
     assert!(
@@ -194,7 +189,7 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         blocked["result"]["_meta"]["ai.cua/live"]["error"]["code"], "background_unavailable",
         "{blocked}"
     );
-    // The profile grant cannot enable remote debugging in Helium. Even
+    // Asking for the profile cannot enable remote debugging in Helium. Even
     // an explicit selector must leave Chrome in front in this case.
     let list = client.call("apps", json!({}));
     assert!(
@@ -203,7 +198,7 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     );
     let manual = client.call(
         "browser",
-        json!({"pid":helium_pid,"steps":[{"eval":"document.title"}]}),
+        json!({"pid":helium_pid,"profile":"existing","steps":[{"eval":"document.title"}]}),
     );
     assert_eq!(manual["result"]["isError"], true, "{manual}");
     assert_eq!(manual["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
@@ -217,15 +212,16 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     let mut client = Client::start(&[
         "--direct",
         "--foreground",
-        "--grant",
-        "existing-profile",
         "--image-format",
         "jpeg",
         "--image-quality",
         "75",
     ])
     .unwrap();
-    let first = client.call("browser", json!({"app":chrome.app_name}));
+    let first = client.call(
+        "browser",
+        json!({"app":chrome.app_name, "profile":"existing"}),
+    );
     assert_eq!(first["result"]["isError"], false, "{first}");
     for expected in [
         "Tabs: *t1",

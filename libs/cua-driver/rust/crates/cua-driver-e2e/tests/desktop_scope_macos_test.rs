@@ -32,7 +32,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Observation, OracleKind,
     Scope, Targeting,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver};
 
 fn harness_exe() -> std::path::PathBuf {
     std::env::var("HARNESS_APPKIT_APP")
@@ -62,7 +62,7 @@ fn visible_scroll_point(snap: &serde_json::Value, marker: &str) -> Option<(i64, 
 }
 
 fn capture_desktop_point(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     session: &str,
     x_pt: i64,
     y_pt: i64,
@@ -136,7 +136,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");
@@ -198,7 +198,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");
@@ -278,7 +278,7 @@ fn desktop_scope_hotkey_releases_modifiers() {
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");

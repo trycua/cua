@@ -4,7 +4,7 @@
 //! `cua-driver permissions status|grant`: the macOS grants Cua Driver runs
 //! with, and the guided flow that raises their prompts.
 
-use super::{exit, print_json, tools};
+use super::{client, exit, print_json};
 use serde_json::{json, Value};
 
 #[derive(Debug, PartialEq)]
@@ -32,7 +32,7 @@ fn query_status(
     let daemon_running = is_listening(&socket_path);
     let mut grants = None;
     if daemon_running {
-        let request = tools::tool_request("check_permissions", json!({ "prompt": false }));
+        let request = client::tool_request("check_permissions", json!({ "prompt": false }));
         let response = send(&socket_path, &request).ok();
         if let Some(result) = response.filter(|r| r.ok).and_then(|r| r.result) {
             if !json && result["structuredContent"].get("accessibility").is_none() {
@@ -172,13 +172,13 @@ fn permission_status_unavailable(
                 format!("Cua Driver on {socket} is running but didn't report its permissions."),
                 format!(
                     "run `{cli_name} status --socket {}` to check the connection.",
-                    tools::shell_argument(socket)
+                    client::shell_argument(socket)
                 ),
             );
         }
         return (
             format!("Couldn't read Cua Driver's permissions: nothing is listening on {socket}."),
-            tools::daemon_start_hint(socket),
+            client::daemon_start_hint(socket),
         );
     }
     #[cfg(target_os = "macos")]
@@ -261,7 +261,7 @@ fn permission_status_text(status: &Value, cli_name: &str, explicit_socket: Optio
                  Cua Driver uses them for as long as it runs this way.\n"
             );
             let socket = explicit_socket
-                .map(|socket| format!(" --socket {}", tools::shell_argument(socket)))
+                .map(|socket| format!(" --socket {}", client::shell_argument(socket)))
                 .unwrap_or_default();
             format!(
                 "turn them on for {starter}, or run `{cli_name} stop{socket}` and then \
@@ -325,7 +325,7 @@ fn permission_grant_needs_direct_capture(status: &Value) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 fn permission_status_request() -> crate::serve::DaemonRequest {
-    tools::tool_request(
+    client::tool_request(
         "check_permissions",
         json!({ "prompt": false, "probe_direct_capture": false }),
     )
@@ -539,7 +539,7 @@ pub(super) fn grant() {
             "A small window walks you through two switches in System Settings: \
                  Accessibility, then Screen Recording. This command continues by itself."
         );
-        if let Err(e) = super::daemon::launch_daemon_and_wait(&socket, 180, &[]) {
+        if let Err(e) = super::daemon::launch_daemon_and_wait(&socket, 180) {
             eprintln!("\nCua Driver didn't start: {e}");
             eprintln!(
                     "Turn on Cua Driver under Accessibility and Screen Recording in \
@@ -1131,7 +1131,7 @@ mod tests {
             reason,
             "Couldn't read Cua Driver's permissions: nothing is listening on /tmp/custom.sock."
         );
-        assert_eq!(next, tools::daemon_start_hint("/tmp/custom.sock"));
+        assert_eq!(next, client::daemon_start_hint("/tmp/custom.sock"));
 
         let (reply_reason, reply_next) =
             permission_status_unavailable("cua-driver", true, Some("/tmp/custom.sock"));

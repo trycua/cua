@@ -141,7 +141,7 @@ else
     )
   fi
   if [[ "${HOST_OS}" != Darwin ]]; then
-    tests+=(standalone_browser_existing_profile_standard_refusal)
+    tests+=(standalone_browser_existing_profile_policy_refusal)
   fi
   tests+=(
     standalone_browser_existing_profile

@@ -24,7 +24,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
-use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{ax, harness_app, spawn_in_job, DaemonDriver, Driver, ToolResponse};
 
 #[path = "support/pixels.rs"]
 mod pixels;
@@ -45,11 +45,11 @@ fn harness_exe() -> std::path::PathBuf {
     harness_app("harness-gtk3", "CuaTestHarness.Gtk3")
 }
 
-fn launch(driver: &mut McpDriver) -> (u32, u64) {
+fn launch(driver: &mut DaemonDriver) -> (u32, u64) {
     launch_with_env(driver, &[])
 }
 
-fn launch_with_env(driver: &mut McpDriver, env: &[(&str, &str)]) -> (u32, u64) {
+fn launch_with_env(driver: &mut DaemonDriver, env: &[(&str, &str)]) -> (u32, u64) {
     let exe = harness_exe();
     assert!(exe.exists(), "required GTK3 harness is missing: {exe:?}");
     let mut command = Command::new(&exe);
@@ -63,7 +63,7 @@ fn launch_with_env(driver: &mut McpDriver, env: &[(&str, &str)]) -> (u32, u64) {
     wait_for_harness(driver, None)
 }
 
-fn wait_for_harness(driver: &mut McpDriver, expected_pid: Option<u32>) -> (u32, u64) {
+fn wait_for_harness(driver: &mut DaemonDriver, expected_pid: Option<u32>) -> (u32, u64) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         let response = driver.call("list_windows", serde_json::json!({}));
@@ -105,7 +105,7 @@ fn element_token(state: &ToolResponse, name: &str) -> String {
 }
 
 fn element_rect(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     wid: u64,
     state: &ToolResponse,
@@ -118,7 +118,7 @@ fn element_rect(
     )
 }
 
-fn wait_for_state(driver: &mut McpDriver, pid: u32, window_id: u64, expected: &str) -> String {
+fn wait_for_state(driver: &mut DaemonDriver, pid: u32, window_id: u64, expected: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut last = String::new();
     while Instant::now() < deadline {
@@ -145,7 +145,12 @@ fn state_number(text: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn wait_for_positive_state(driver: &mut McpDriver, pid: u32, window_id: u64, key: &str) -> String {
+fn wait_for_positive_state(
+    driver: &mut DaemonDriver,
+    pid: u32,
+    window_id: u64,
+    key: &str,
+) -> String {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut last = String::new();
     while Instant::now() < deadline {
@@ -158,7 +163,7 @@ fn wait_for_positive_state(driver: &mut McpDriver, pid: u32, window_id: u64, key
     panic!("fixture state {key:?} never became positive; final tree:\n{last}");
 }
 
-fn assert_popover_marker(driver: &mut McpDriver, pid: u32, main_window_id: u64) {
+fn assert_popover_marker(driver: &mut DaemonDriver, pid: u32, main_window_id: u64) {
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         if snapshot(driver, pid, main_window_id)
@@ -187,11 +192,12 @@ fn assert_popover_marker(driver: &mut McpDriver, pid: u32, main_window_id: u64) 
     panic!("GTK3 popover opened but POPOVER_MARKER_v1 was not exposed");
 }
 
-fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation) {
+fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut DaemonDriver) -> Observation) {
     let cell_id = case.cell_id.clone();
     let delivery = case.delivery;
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let (pid, window_id) = launch(&mut driver);
         if delivery != Delivery::Background {
@@ -213,7 +219,8 @@ fn harness_gtk3_rejects_exited_target_and_recovers_with_fresh_app() {
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         // Standard mode only allows kill_app on a process this runtime
         // launched. A child of the test runner has no such provenance.
@@ -448,7 +455,8 @@ fn harness_gtk3_disabled_control_is_published_and_its_writers_refused() {
     );
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let (pid, window_id) = launch_with_env(&mut driver, &[("CUA_GTK3_DISABLED_CONTROL", "1")]);
         driver.start_behavior_recording();
@@ -667,7 +675,7 @@ fn harness_gtk3_invoke_menu_live_path() {
 fn assert_waits_for_desktop_lane(
     pid: u32,
     window_id: u64,
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     tool: &str,
     args: impl FnOnce(&ToolResponse) -> serde_json::Value,
     expected: &str,
@@ -861,7 +869,7 @@ fn assert_refusal_without_mutation(
     before: &str,
     pid: u32,
     window_id: u64,
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
 ) {
     assert!(response.is_error(), "expected {expected:?} refusal");
     assert_eq!(
@@ -884,7 +892,7 @@ fn invoke_operation(
     row: CatalogRow,
     pid: u32,
     window_id: u64,
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     refusal: Option<RefusalCode>,
 ) -> bool {
     let expect_refusal = refusal.is_some();
@@ -1694,7 +1702,7 @@ fn harness_gtk3_region_click_px_foreground() {
     });
 }
 
-fn run_pointer_case(action: &str, run: impl FnOnce(u32, u64, &mut McpDriver)) {
+fn run_pointer_case(action: &str, run: impl FnOnce(u32, u64, &mut DaemonDriver)) {
     let route = if DisplayServer::current() == DisplayServer::Wayland {
         wayland_input_route()
     } else {

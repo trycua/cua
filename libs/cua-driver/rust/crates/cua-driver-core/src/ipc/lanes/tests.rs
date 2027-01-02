@@ -301,7 +301,7 @@ async fn socket_transfers_only_a_private_read_only_handle_and_keeps_buffered_rec
         assert!(commands.next().await.unwrap().is_none());
     };
     let client = async {
-        let mut client = Client::open(LocalIpcStream(client), Surface::Tools { text_only: false })
+        let mut client = Client::open(LocalIpcStream(client), Surface::Live(LiveGrant::default()))
             .await
             .unwrap();
         let msg = client.reader.receive().await.unwrap().unwrap();
@@ -359,7 +359,7 @@ async fn a_client_refuses_any_other_acknowledgement() {
         let (mut server, client) = tokio::net::UnixStream::pair().unwrap();
         send(&mut server, &reply).await.unwrap();
         let result =
-            Client::open(LocalIpcStream(client), Surface::Tools { text_only: false }).await;
+            Client::open(LocalIpcStream(client), Surface::Live(LiveGrant::default())).await;
         assert!(result.is_err(), "{reply}");
     }
 }
@@ -372,7 +372,7 @@ async fn killed_consumer_releases_the_mapping() {
     use std::process::{Command, Stdio};
     const CHILD: &str = "CUA_TEST_LANES_READER";
     if let Ok(path) = std::env::var(CHILD) {
-        let mut client = Client::connect(&path, Surface::Tools { text_only: false })
+        let mut client = Client::connect(&path, Surface::Live(LiveGrant::default()))
             .await
             .unwrap();
         let event = client.reader.receive().await.unwrap().unwrap();
@@ -493,7 +493,7 @@ async fn windows_pipe_transfers_read_only_mapping_and_keeps_buffered_records() {
 
     let client = async move {
         let pipe = ClientOptions::new().open(&pipe_name).unwrap();
-        let mut client = Client::open(LocalIpcStream(pipe), Surface::Tools { text_only: false })
+        let mut client = Client::open(LocalIpcStream(pipe), Surface::Live(LiveGrant::default()))
             .await
             .unwrap();
         let msg = client.reader.receive().await.unwrap().unwrap();
@@ -545,7 +545,7 @@ async fn windows_a_client_refuses_any_other_acknowledgement() {
             send(&mut write, &server_reply).await.unwrap();
         });
         let pipe = ClientOptions::new().open(&pipe_name).unwrap();
-        let result = Client::open(LocalIpcStream(pipe), Surface::Tools { text_only: false }).await;
+        let result = Client::open(LocalIpcStream(pipe), Surface::Live(LiveGrant::default())).await;
         server.await.unwrap();
         let error = result
             .err()
@@ -600,4 +600,28 @@ fn an_exclusion_client_requires_every_document_from_the_serving_process() {
         &json!({"exclusion_documents":["extra","second","first"]})
     )
     .is_ok());
+}
+
+/// A client of the removed tool registry is refused, not served something
+/// else, and a session's name and options survive the wire.
+#[test]
+fn surfaces_are_a_connection_or_a_named_session() {
+    for retired in [
+        json!({"kind":"cli"}),
+        json!({"kind":"tools","text_only":false}),
+    ] {
+        let hello = json!({"version":VERSION, "surface":retired});
+        assert!(serde_json::from_value::<Hello>(hello).is_err(), "{retired}");
+    }
+    let surface = Surface::Session {
+        name: "tty:3".into(),
+        grant: LiveGrant {
+            desktop: true,
+            ..Default::default()
+        },
+    };
+    let wire = serde_json::to_value(&surface).unwrap();
+    assert_eq!(wire["name"], "tty:3");
+    let read: Surface = serde_json::from_value(wire).unwrap();
+    assert!(read.grant().desktop && !read.grant().foreground);
 }

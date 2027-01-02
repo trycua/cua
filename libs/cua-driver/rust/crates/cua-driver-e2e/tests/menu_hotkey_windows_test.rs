@@ -8,7 +8,7 @@ use cua_driver_testkit::e2e::{
     execute_case, native_background_case, recording_evidence, CaseSpec, DriverRoute, Evidence,
     Observation, OracleKind, RefusalCode, Targeting,
 };
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 use serde_json::json;
 use std::{cell::RefCell, sync::mpsc, thread};
 use windows::core::w;
@@ -124,12 +124,12 @@ fn menu_case(action: &str) -> CaseSpec {
 fn run_menu_case(
     case: CaseSpec,
     expected: &[(u32, usize, isize)],
-    check: impl FnOnce(&mut McpDriver, u64, Vec<OracleKind>) -> Observation,
+    check: impl FnOnce(&mut DaemonDriver, u64, Vec<OracleKind>) -> Observation,
 ) {
     let id = case.cell_id.clone();
     let oracles = case.oracles.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(&id).expect("start driver");
+        let mut driver = DaemonDriver::spawn_named(&id).expect("start driver");
         *evidence = recording_evidence(driver.recording_dir());
         let (tx, rx) = mpsc::channel();
         let fixture = thread::spawn(move || menu_window(tx));

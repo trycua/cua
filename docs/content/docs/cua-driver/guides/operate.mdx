@@ -12,7 +12,7 @@ telemetry it sends.
 
 ## Keep it running
 
-MCP clients on macOS and all one-shot `cua-driver call` commands need a
+MCP clients on macOS and the `apps`, `computer` and `browser` commands need a
 running daemon. Apps that use `CuaDriver.create()` do not.
 
 <Tabs items={['macOS', 'Windows', 'Linux']}>
@@ -20,8 +20,8 @@ running daemon. Apps that use `CuaDriver.create()` do not.
 
 For the release app, run this once in your macOS desktop session. It creates
 a per-user LaunchAgent and refuses to overwrite an existing file. Customize
-the `serve` arguments and environment before running it. The example disables
-Automation prompts and sets the keyboard gap.
+the `serve` arguments and environment before running it. The example sets the
+keyboard gap.
 
 ```bash skip="host-install"
 (
@@ -40,7 +40,6 @@ Automation prompts and sets the keyboard gap.
   <array>
     <string>/Applications/CuaDriver.app/Contents/MacOS/cua-driver</string>
     <string>serve</string>
-    <string>--no-automation-prompts</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -59,10 +58,8 @@ PLIST
 )
 ```
 
-To authorize attachment to an existing browser profile at **every** start,
-add `<string>--grant</string>` and `<string>existing-profile</string>` as two
-entries after `serve`. Only add grants you intend to keep. Put other launch
-settings such as `CUA_DRIVER_BATCH_PACING` in `EnvironmentVariables`.
+Put other launch settings, such as `CUA_DRIVER_BATCH_PACING`, in
+`EnvironmentVariables`.
 
 Stop any manually started daemon with `cua-driver stop`, then load the job:
 
@@ -138,35 +135,29 @@ cua-driver stop
 `stop` ends the daemon. With the macOS `KeepAlive` setting above, launchd
 starts it again immediately with the same arguments and environment.
 
-### Pin a permission mode
+### Pin a policy file
 
-Mode flags are read once at start, so put them in the autostart entry.
+A [policy file](/cua-driver/guides/permissions#write-a-policy-file) is read once at
+start, so name it in the autostart entry, with an absolute path.
 
 <Tabs items={['macOS', 'Windows', 'Linux']}>
   <Tab value="macOS">
 
-Add each flag as its own `<string>` after `serve`, with an absolute path
-(`launchd` does not expand `~`), then `launchctl unload` and `load` the plist:
+Add it to the plist's `EnvironmentVariables`, then `launchctl bootout` and `bootstrap`
+the job as above:
 
 ```xml skip="host-install"
-  <string>serve</string>
-  <string>--permission-mode</string>
-  <string>bounded</string>
-  <string>--capability-manifest</string>
-  <string>/Users/you/cua-session.yaml</string>
-  <string>--approve-capability-manifest</string>
+  <key>CUA_DRIVER_POLICY_FILE</key>
+  <string>/Users/you/.cua-driver/policy.yaml</string>
 ```
 
   </Tab>
   <Tab value="Windows">
 
-The task always runs a bare `serve`, so set User environment variables and
-restart:
+Set a User environment variable and restart the task:
 
 ```powershell test="cli-shape" id="cua-driver-stop"
-setx CUA_DRIVER_PERMISSION_MODE bounded
-setx CUA_DRIVER_CAPABILITY_MANIFEST_FILE "$env:USERPROFILE\cua-capabilities.yaml"
-setx CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED 1
+setx CUA_DRIVER_POLICY_FILE "$env:USERPROFILE\.cua-driver\policy.yaml"
 cua-driver stop
 cua-driver autostart kick
 ```
@@ -175,7 +166,7 @@ cua-driver autostart kick
   <Tab value="Linux">
 
 ```ini skip="host-install"
-ExecStart=%h/.local/bin/cua-driver serve --permission-mode bounded --capability-manifest %h/cua-session.yaml --approve-capability-manifest
+Environment=CUA_DRIVER_POLICY_FILE=%h/.cua-driver/policy.yaml
 ```
 
 Then `systemctl --user daemon-reload` and `systemctl --user restart cua-driver.service`.
@@ -183,9 +174,8 @@ Then `systemctl --user daemon-reload` and `systemctl --user restart cua-driver.s
   </Tab>
 </Tabs>
 
-A bad configuration fails startup instead of falling back to `standard`. A
-user policy file works the same way: set `CUA_DRIVER_POLICY_FILE` in the
-plist's `EnvironmentVariables`, the unit, or the User environment.
+A file that can't be read stops the daemon from starting. Check the limits in force with
+`cua-driver status`.
 
 ### Allow a brief foreground step (macOS)
 
@@ -236,7 +226,7 @@ irm https://cua.ai/driver/install.ps1 | iex
 
 On macOS the installer reloads the active LaunchAgent above with its saved
 arguments and environment. An unloaded job stays unloaded. For other setups,
-restart the daemon with your usual start command, keeping any mode flags and
+restart the daemon with your usual start command, keeping its options and
 environment settings.
 
 If pacman owns the executable, update with `sudo pacman -Syu`. The Cua Driver
@@ -245,6 +235,39 @@ Updates…**. The Cua Driver inside the `cua-driver` Python package updates with
 `python -m pip install --upgrade cua-driver`. In all three, Driver's own update
 and channel commands refuse and say this. If you also use the standalone
 installer, the copy that comes first on your `PATH` is the one that runs.
+
+### Before updating to 1.0
+
+1.0 is a breaking release. Agents get three tools, and the command line has the same
+three. Update the driver and the Python, TypeScript or Rust SDK together: a mismatched
+pair refuses to connect.
+
+1. **Agents use `apps`, `computer` and `browser` only.** `cua-driver mcp --legacy-mcp`,
+   `cua-driver call`, `list-tools`, `describe` and one command per tool are gone. Use
+   [the three commands](/cua-driver/reference/cli/tools): `--json` prints the MCP result,
+   and `--args` takes the MCP arguments. Programs keep every typed primitive through the
+   [SDK](/cua-driver/guides/use-the-sdk).
+2. **Commands in one terminal share a session.** What you select stays selected for the
+   next command. Keep two tasks apart with `--session <name>`.
+3. **Permission modes, grants and capability manifests are gone.** Remove
+   `--permission-mode`, `--dangerously-bypass-approvals`, `--capability-manifest`,
+   `--approve-capability-manifest`, `--grant` and `--no-permissions-gate` from scripts and
+   services, and the `grant` and `revoke` commands. The driver doesn't start with an
+   option it doesn't know. It also refuses to start while `CUA_DRIVER_PERMISSION_MODE` is
+   set to `bounded`, or a manifest variable or `CUA_DRIVER_DISABLE_UNRESTRICTED` is set,
+   so that no limit is lost without a word.
+4. **Policy files have a new format.** The `allow` and `deny` lists, argument rules and
+   `.rego` files are refused at start. `excluded_apps` works as before. See
+   [Write a policy file](/cua-driver/guides/permissions#write-a-policy-file).
+5. **An agent asks for your own browser by name.** It passes `profile: "existing"` once per
+   session, and you still accept the browser's prompt. To forbid it, set
+   `existing_browser_profiles: false`.
+6. **`--no-automation-prompts` and `--cursor-reduced-motion` are gone.** On a Mac that
+   nobody watches, allow or deny the Automation prompts once in System Settings.
+7. **Visual regions are gone**, with `cua-driver perception`. An agent that can see uses
+   points in the screenshot. 0.92 is the last version that runs the extension.
+8. **Applications that embed the driver** replace `DriverAuthorizationHost` with a
+   [policy hook](/cua-driver/guides/permissions#decide-in-your-own-application).
 
 ### Before updating to 0.88
 
@@ -399,36 +422,6 @@ wrappers that act on elements before you update:
    current snapshots. Earlier releases reported a token from another runtime
    as `generation_mismatch`.
 
-### Sessions for shell calls
-
-Snapshots, screenshots and launched apps belong to a session. Each
-`cua-driver call` is its own process, so the CLI picks the session by name, from
-the first of these that is set:
-
-1. `--session <name>`
-2. `session` in the JSON arguments
-3. `CUA_DRIVER_SESSION`
-4. On macOS and Linux, the terminal the call runs in
-
-Commands typed in one terminal window therefore share a session. Without any of
-these, the session ends with the call: a later click is refused with
-`screenshot_context_missing`, and in `standard` mode `kill_app` is refused for
-an app an earlier call launched. Agents should pass `--session` on every call,
-because most agent shells have no terminal or open a new one per command.
-Windows consoles can't be identified reliably, so on Windows always give a name.
-
-```bash test="cli-shape" id="cua-driver-session-calls"
-cua-driver call get_window_state '{"pid":844,"window_id":10725}' --session research
-cua-driver call click '{"pid":844,"window_id":10725,"x":100,"y":200}' --session research
-cua-driver sessions end --session research
-```
-
-Unnamed calls in a terminal no longer clean up after each response. What they
-started, such as an isolated browser, stays until `cua-driver sessions end` or
-five idle minutes. After you end the terminal's session, calls in it are refused
-until you run `cua-driver call start_session`. Set `CUA_DRIVER_SESSION=default`
-to keep unnamed calls separate, as before.
-
 ### Channels
 
 Stable is the default. Nightlies are immutable builds of `main`.
@@ -514,22 +507,9 @@ The `cursor.badges` setting changes this for every cursor at once: `minimal`
 cua-driver config set cursor.badges verbose
 ```
 
-`set_agent_cursor` changes one session's cursor. `enabled` controls visibility
-and `badge.show_session_label` controls the session name. Labels longer than 28
-characters are shortened.
-
-```bash test="cli-shape" id="cua-driver"
-cua-driver start_session '{"session":"research"}'
-cua-driver set_agent_cursor '{"session":"research","enabled":true}'
-cua-driver get_agent_cursor_state '{"session":"research"}'
-```
-
-Live cursor controls require a running overlay. If the renderer is unavailable
-or the session carries human input, the tools return `facility_unavailable`.
-Check `refusal.reason` for the cause.
-
-To move the cursor without gliding, start the daemon with
-`--cursor-reduced-motion on`. To run without a cursor, use `--no-overlay`.
+To run without a cursor, start the daemon or the MCP server with `--no-overlay`. In the
+[SDK](/cua-driver/guides/use-the-sdk), `set_agent_cursor` hides the cursor of one session,
+or changes its label. Labels longer than 28 characters are shortened.
 
 ## Record a trajectory
 
@@ -547,18 +527,15 @@ ScreenCaptureKit).
   The agent clicks cells in a numbered grid, then Cua Driver renders the recorded actions.
 </VideoDemo>
 
-In a full registry session (`--legacy-mcp`), call `start_recording` before the task.
+Start a recording before the task, and stop it after:
 
-```json test="config" id="json-config"
-{
-  "output_dir": "~/cua-trajectories/calendar-demo",
-  "record_video": true
-}
+```bash test="cli-shape" id="cua-driver-recording-start"
+cua-driver recording start ~/cua-trajectories/calendar-demo --video
+cua-driver recording stop
 ```
 
-Actions such as `click`, `type_text`, `press_key`, and `scroll` are added
-automatically, one `turn-NNNNN` folder each. Call `stop_recording` with `{}`
-and wait for it: it finalizes `recording.mp4`. Then render:
+The recording keeps the actions of every agent on that daemon, one `turn-NNNNN` folder
+each. `stop` finalizes `recording.mp4`. Then render:
 
 ```bash test="cli-shape" id="cua-driver-recording-render"
 cua-driver recording render \
@@ -572,8 +549,7 @@ and `--no-zoom` gives a plain render. `--fast-forward` keeps each action and
 the 1.5 s after it at real speed and squeezes each idle stretch between
 actions into 0.6 s, labelled with how long it really took (`+18 s`). The
 labels need an ffmpeg built with the `drawtext` filter. All options:
-[`cua-driver recording`](/cua-driver/reference/cli) and the
-[recording tools](/cua-driver/reference/mcp-tools).
+[`cua-driver recording`](/cua-driver/reference/cli/recording).
 
 ## Telemetry
 

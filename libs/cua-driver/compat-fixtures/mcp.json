@@ -9,25 +9,26 @@
     "server_version_format": "semver"
   },
   "tools_list": {
-    "schema_version": "1",
-    "capability_version": "1",
     "required_tools": [
-      "list_apps",
-      "list_windows",
-      "get_window_state",
-      "launch_app",
-      "click",
-      "type_text",
-      "press_key"
+      "apps",
+      "computer",
+      "browser"
     ],
     "selected_tool_fields": {
-      "click": [
+      "apps": [
         "name",
         "description",
-        "inputSchema",
-        "annotations",
-        "capabilities",
-        "risk"
+        "inputSchema"
+      ],
+      "computer": [
+        "name",
+        "description",
+        "inputSchema"
+      ],
+      "browser": [
+        "name",
+        "description",
+        "inputSchema"
       ]
     }
   },
@@ -38,8 +39,7 @@
   "tool_call": {
     "required_result_fields": [
       "content",
-      "isError",
-      "structuredContent"
+      "isError"
     ]
   }
 }

@@ -40,6 +40,10 @@ pub enum RefusalCode {
     BackgroundUipiBlocked,
     ForegroundUnavailable,
     PermissionDenied,
+    /// The host does not allow input addressed to a whole display.
+    DesktopModeNotAllowed,
+    /// Desktop input would reach an app the host excludes.
+    ExcludedAppBlocked,
     /// A system prompt that only the user may answer.
     SecurityPromptProtected,
     ScreenLocked,
@@ -74,6 +78,8 @@ impl RefusalCode {
             Self::BackgroundUipiBlocked => "background_uipi_blocked",
             Self::ForegroundUnavailable => "foreground_unavailable",
             Self::PermissionDenied => "permission_denied",
+            Self::DesktopModeNotAllowed => "desktop_mode_not_allowed",
+            Self::ExcludedAppBlocked => "excluded_app_blocked",
             Self::SecurityPromptProtected => security_prompt::SECURITY_PROMPT_PROTECTED,
             Self::ScreenLocked => "screen_locked",
             Self::DisplayAsleep => "display_asleep",

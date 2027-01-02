@@ -17,6 +17,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from driver_primitives import Primitives, text_of  # noqa: E402
+
 
 def fixture(oracle):
     import gi
@@ -73,14 +76,12 @@ def main():
         (root / name).write_text(json.dumps(value, indent=2) + "\n")
 
     def raw(endpoint, tool, params, image=None, text_result=False):
-        argv = [driver, "call", "--socket", endpoint, tool, json.dumps(params)]
         if image:
-            argv += ["--screenshot-out-file", str(image)]
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=25)
-        assert result.returncode == 0, (tool, result.stdout, result.stderr)
-        if text_result:
-            return result.stdout
-        return json.loads(result.stdout)
+            params = dict(params, screenshot_out_file=str(image))
+        with Primitives(endpoint, timeout=25) as connection:
+            result = connection.call(tool, params)
+        assert not result.get("isError"), (tool, result)
+        return text_of(result) if text_result else result["structuredContent"]
 
     def snapshot(endpoint, label):
         value = raw(endpoint, "get_window_state", target, root / (label + ".png"))
@@ -94,8 +95,7 @@ def main():
         endpoint = str(root / ("daemon-" + str(serial) + ".sock"))
         log = (root / ("daemon-" + str(serial) + ".log")).open("w")
         handles.append(log)
-        process = subprocess.Popen([driver, "serve", "--socket", endpoint,
-                                    "--dangerously-bypass-approvals"],
+        process = subprocess.Popen([driver, "serve", "--socket", endpoint],
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         daemons.append((process, endpoint))
         deadline = time.monotonic() + 15

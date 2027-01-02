@@ -59,9 +59,8 @@ try {
 }
 ```
 
-The direct runtime never presents macOS permission UI. Even
-`check_permissions({prompt: true})` is forced into a read-only check and
-reports the host as the responsible permission owner. After the host changes
+The direct runtime never presents macOS permission UI. Its permission check only
+reads, and reports the host as the responsible owner. After the host changes
 Accessibility or Screen Recording grants, fully relaunch the host before
 creating a replacement runtime.
 
@@ -93,8 +92,11 @@ Requirements on the host side:
   to LaunchServices and breaks inheritance.
 - Give the daemon a private socket and wait until it is accepting connections.
 - Spawn `cua-driver mcp --embedded --socket <path>` and speak MCP over that
-  proxy's stdin/stdout (line-delimited JSON-RPC). The proxy never executes
-  tools; the host-owned daemon does.
+  proxy's stdin/stdout (line-delimited JSON-RPC). It serves `apps`, `computer`
+  and `browser`. The proxy never executes tools; the host-owned daemon does.
+- Foreground and desktop input stay off for the agent unless you start the proxy
+  with `--allow-foreground`, `--foreground` or `--allow-desktop`. Only your
+  application can pass them: they are not tool arguments.
 - Request Accessibility and Screen Recording **from your app** before (or
   after: the driver just reports "not granted" until then) starting the
   driver, using `AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt: true])`
@@ -102,39 +104,71 @@ Requirements on the host side:
 
 Only the exact value `CUA_DRIVER_EMBEDDED=1` enables embedded mode; anything
 else is ignored (fail-safe). `--host-bundle-id` is an advisory label echoed
-in `check_permissions` output and logs: it is **not** a trust signal; trust
+in `cua-driver permissions status --json` and logs: it is **not** a trust signal; trust
 comes from the OS responsibility chain, so there is nothing to spoof by
 setting it.
 
-## Choosing the agent permission mode
+## Deciding what the agent may do
 
-Embedded hosts own their user-facing permission experience, but they must
-select Cua Driver's immutable runtime mode at trusted launch. The choices are:
+Cua Driver draws no approval prompts. Your application owns that experience, in
+three layers. Each one can only take away from the one above it.
 
-- `standard`: promptless routine automation, with explicit host authorization
-  only for residual boundaries such as an existing logged-in Chromium profile.
-- `bounded`: unattended work inside an approved tool and resource manifest.
-- `unrestricted`: no Cua runtime approvals; use only when the host accepts the
-  consequences of prompt injection and unintended actions.
+**1. Start options.** The `mcp` flags above, and `CUA_DRIVER_POLICY_FILE` for apps
+the agent must never see or touch. An embedded driver also sends no telemetry and
+never checks for updates.
 
-Direct SDK hosts may install `DriverAuthorizationHost` for residual
-standard-mode decisions and `DriverActivityObserver` for content-free action
-events. Cua Driver does not render its own authorization modal or banner.
+**2. Fixed limits.** An SDK host passes a `DriverPolicy`: no desktop input, no
+foreground input, no attaching to the user's own browser, or excluded apps.
 
-For unrestricted embedding, use the explicit two-part environment contract:
+**3. A policy hook.** It sees every action and every step of a batch before the
+operating system does, after Cua Driver has resolved the target. The hook
+receives the verb, process and window, the control's role and label, points,
+text, keys, and whether the action moves the real pointer. It answers:
 
-```sh
-CUA_DRIVER_EMBEDDED=1 \
-CUA_DRIVER_PERMISSION_MODE=unrestricted \
-CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1 \
-  cua-driver serve --embedded --socket /tmp/yourapp-cua.sock
+| Answer | Effect |
+| --- | --- |
+| `Allow` | The action goes ahead |
+| `Deny` | The agent is told that the host declined it, with your reason |
+| `RequireConfirmation` | Cua Driver calls the hook's `confirm`, where you ask the person |
+
+```python
+from cua_driver import (
+    ConfiguredDriverOptions, CuaDriver, DriverPolicy, DriverPolicyDecision, DriverPolicyHook,
+)
+
+class Rules(DriverPolicyHook):
+    async def decide(self, action):
+        if action.element_label and "Send" in action.element_label:
+            return DriverPolicyDecision.REQUIRE_CONFIRMATION("Send this message?")
+        return DriverPolicyDecision.ALLOW()
+
+    async def confirm(self, action, reason):
+        return await ask_the_user(reason)
+
+driver = CuaDriver.create_configured_with_policy_hook(
+    ConfiguredDriverOptions(policy=DriverPolicy(desktop=False)), Rules()
+)
 ```
 
-Both values are required and contradictory values fail before the daemon
-binds. They belong in trusted launcher configuration; never expose either as
-an agent-settable MCP or raw-socket argument. Interactive operators can use
-the equivalent single CLI shortcut, `--dangerously-bypass-approvals`, which
-selects unrestricted mode and records the acknowledgement.
+An error in the hook, or no answer in time, refuses the action. Actions can hold
+typed text: don't log them, and don't pass them to a model.
+
+**A daemon host** gets the same hook over its private socket. A Rust host
+implements `cua_driver_core::HostPolicyHook` and calls
+`cua_driver_core::ipc::policy_host::attach(path, hook)`. In another language,
+connect to the socket, send `{"method":"policy_host"}`, and answer one JSON line
+per question:
+
+```text
+driver → {"decide":{"id":1,"action":{"verb":"click","pid":42}}}
+host   → {"decide":{"id":1,"decision":{"decision":"require_confirmation","reason":"Send mail"}}}
+driver → {"confirm":{"id":2,"action":{"verb":"click","pid":42},"reason":"Send mail"}}
+host   → {"confirm":{"id":2,"confirmed":true}}
+```
+
+The daemon accepts this only from the process that started it. From then on,
+actions are refused whenever the host is gone. `decide` has 10 seconds and
+`confirm` has 120. `{"cancel":{"id":2}}` means the caller gave up: close the prompt.
 
 ### Node and Electron daemon hosts
 
@@ -220,7 +254,7 @@ CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=200 \
   cua-driver serve --embedded --socket /tmp/yourapp-cua.sock
 ```
 
-### Steps inside `run_steps` and live sessions
+### Waits inside a batch
 
 The table shows what the driver waits for with default pacing. The host
 timeout caps these waits. Native input, focus confirmation and menu
@@ -228,8 +262,8 @@ protection have separate deadlines.
 
 | Action | X11 foreground when the client does not acknowledge | macOS |
 | --- | --- | --- |
-| Direct call or final `run_steps` step | 100 ms | Compare once immediately |
-| Intermediate step | 65 ms | Compare once immediately |
+| Single action or last action of a batch | 100 ms | Compare once immediately |
+| Earlier action of a batch | 65 ms | Compare once immediately |
 | Active live observer | 65 ms | Skip the comparison |
 
 - On X11 the driver first allows up to 60 ms for a supporting client to
@@ -255,22 +289,10 @@ this wait, and a final comparison runs at the deadline. On X11 the same
 setting requests the host deadline even after acknowledgement. Borrowed
 focus still expires at its own deadline.
 
-### Skipping the report wait per call (macOS)
-
-`click`, `drag`, `scroll`, `type_text`,
-`press_key` and `set_value` accept `post_action_wait`.
-Omitting it or passing `"default"` keeps the behavior above. Passing
-`"none"` skips the comparison even with full pacing. The result identifies
-the skipped observation with `Window changes not observed: post_action_wait "none"
-returned without waiting.` The focus-steal lease can still protect the
-remaining interval without blocking admission of the next desktop action.
-Linux and Windows reject this argument with `invalid_arguments`.
-
 ## Pacing synthesized keystrokes (macOS)
 
 The macOS keyboard adapter waits a fixed gap between each key down and up and
-between consecutive keys. For `type_text` and `press_key`, that gap
-is most of the call's latency. A host whose targets accept faster input can
+between consecutive keys. When typing, that gap is most of the latency. A host whose targets accept faster input can
 shorten it at trusted launch with one variable, in the same environment as the
 window-observation variables above. `EmbeddedCuaDriverHost` admits it too:
 
@@ -279,7 +301,7 @@ window-observation variables above. `EmbeddedCuaDriverHost` admits it too:
 | `CUA_DRIVER_KEY_GAP_MS` | Gap between synthesized key events, per event.  | 8       | 2 to 100; smaller values are raised, larger clamped   |
 
 Unset, empty, or unparsable values keep the default. No tool argument can
-change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
+change the gap.
 
 - **macOS only.** Linux and Windows use their own input pacing and ignore
   this variable.
@@ -287,6 +309,10 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
   arrive back to back, most often remote-input forwarders and apps under heavy
   load. Read the field back after typing before relying on a low value for a
   new target. The 2 ms floor exists because `0` posts events with no gap at all.
+
+Measured on macOS 27 with TextEdit in the background, typing a 185-character
+ASCII sentence through the PID-routed key path took about 3650 ms at the default
+and about 980 ms at `2`. All ten read-backs (five per value) matched exactly.
 
 ## The `screencapture` fallback (macOS)
 
@@ -306,10 +332,6 @@ starts it. `EmbeddedCuaDriverHost` admits it:
 With the tool off, window captures use only ScreenCaptureKit and the SkyLight
 route, and display captures only ScreenCaptureKit.
 
-Measured on macOS 27 with TextEdit in the background, typing a 185-character
-ASCII sentence through the PID-routed key path took about 3650 ms at the default
-and about 980 ms at `2`. All ten read-backs (five per value) matched exactly.
-
 ## What embedded mode changes (and what it doesn't)
 
 |                                               | Standalone                    | Embedded (`CUA_DRIVER_EMBEDDED=1`)     |
@@ -320,7 +342,8 @@ and about 980 ms at `2`. All ten read-backs (five per value) matched exactly.
 | TCC identity                                  | `com.trycua.driver`           | the host app                           |
 | Permission prompts / startup gate             | May prompt once               | **Never prompts**                      |
 | Settings → Privacy & Security entries         | CuaDriver                     | your app only                          |
-| `check_permissions` `source.attribution`      | `driver-daemon` (or `caller`) | `host`                                 |
+| `source.attribution` in `permissions status`  | `driver-daemon` (or `caller`) | `host`                                 |
+| Telemetry and update checks                   | As configured                 | Off                                    |
 | Overlay, background input, capture, all tools | full                          | full, identical                       |
 
 Everything else is unchanged: the agent-cursor overlay, background (no-focus-steal)
@@ -360,17 +383,15 @@ gateway / node daemon                           YourApp.app
                                                      --socket <private-path>
 ```
 
-`health_report(include=["bundle_identity"])` detects this wiring error by
-resolving the daemon's direct parent through macOS. It fails when the parent
-is not an identifiable app or when its observed bundle identifier differs
-from `CUA_DRIVER_HOST_BUNDLE_ID`. `check_permissions.source.attribution`
-still describes the configured mode; use the two reports together when
-diagnosing embedding.
+`cua-driver permissions status --json --socket <private-path>` shows this wiring
+error: `source.responsible_bundle_id` names the app macOS actually charges, and it
+must be yours.
 
-## Reading `check_permissions` from the host
+## Reading permissions from the host
 
-Call the `check_permissions` tool over MCP. In embedded mode it never raises
-a dialog (the `prompt` argument is ignored) and returns:
+Run `cua-driver permissions status --json --socket <private-path>`, or call
+`checkPermissions()` in the SDK. In embedded mode neither raises a dialog. The
+result:
 
 ```json
 {
@@ -397,8 +418,8 @@ a dialog (the `prompt` argument is ignored) and returns:
 - `accessibility` / `screen_recording`: the live TCC state _of your app's
   grant_, answered from inside the driver process (which shares your
   identity). If both are true, it is safe to drive the desktop.
-- `screen_recording_capturable` / `direct_capture_status`: embedded
-  `check_permissions` is read-only and never runs Tahoe's prompt-capable
+- `screen_recording_capturable` / `direct_capture_status`: the embedded
+  check only reads and never runs Tahoe's prompt-capable
   ScreenCaptureKit probe, so these are `null` / `not_checked`. The host owns
   the permission UX and should verify pixels with an explicit screenshot or
   capture operation after explaining the prompt.
@@ -413,230 +434,24 @@ a dialog (the `prompt` argument is ignored) and returns:
     grants; `responsible_bundle_id` / `responsible_executable` name it.
 
 If a permission is missing, the correct reaction is: **the host requests
-it** (the two API calls above), then re-calls `check_permissions`. The
+it** (the two API calls above), then checks again. The
 driver never owns the host's OS permission experience.
 
 Heads-up on grant timing: macOS caches TCC answers per process. If your app
 requests/receives the grants _after_ the driver child is already running,
 restart the driver child so it re-queries with a fresh cache.
 
-## Minimal host example (copy-paste)
+## Minimal host example
 
-The file below is the complete reference host: mirrored verbatim from
-`libs/cua-driver/rust/examples/embedded-host-macos/ExampleAgentHarness.swift`
-in the cua repo (which also has a build-and-run `demo.sh` covering the
-TCC-reset flow).
-It requests the two grants as the host, spawns an embedded daemon plus an MCP
-proxy, and runs the whole demo sequence: attribution check, background screenshot,
-background AX read, agent-cursor glide.
+`libs/cua-driver/rust/examples/embedded-host-macos/` holds a complete host in one
+Swift file, `ExampleAgentHarness.swift`. It requests both grants as the host,
+spawns an embedded daemon and an MCP proxy, checks that macOS charges the host,
+and then shows Finder in the background. `demo.sh` builds it as a signed app
+bundle and runs it from a clean permission state.
 
-`ExampleAgentHarness.swift`:
-
-```swift
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Cua AI, Inc.
-
-// ExampleAgentHarness: minimal reference host for embedding cua-driver.
-// Mirrored verbatim in Skills/cua-driver/EMBEDDING.md ("Minimal host
-// example"): keep the two in sync.
-//
-// Runs the one-grant demo sequence from EMBEDDING.md end to end:
-//   1. Requests Accessibility + Screen Recording AS THE HOST (the only
-//      prompts the user ever sees), then
-//   2. spawns an embedded cua-driver daemon plus its stdio MCP proxy and
-//      verifies attribution, takes a background screenshot,
-//      reads a background app's window state, and glides the agent-cursor
-//      overlay, with zero driver-side prompts.
-//
-// Launched via `open` (see demo.sh) the app has no terminal, so all
-// output also goes to /tmp/cua-embedded-demo.log.
-
-import Foundation
-import ApplicationServices
-import CoreGraphics
-
-let logPath = "/tmp/cua-embedded-demo.log"
-FileManager.default.createFile(atPath: logPath, contents: nil)
-let logFile = FileHandle(forWritingAtPath: logPath)!
-func log(_ line: String) {
-    print(line)
-    logFile.write((line + "\n").data(using: .utf8)!)
-}
-
-// 1. Request both grants AS THE HOST: the only prompts in the whole flow.
-let axOpts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-let ax = AXIsProcessTrustedWithOptions(axOpts)
-let sr = CGRequestScreenCaptureAccess()
-log("host grants, accessibility: \(ax), screen recording: \(sr)")
-// Keep going even without grants: the run registers BOTH rows in one pass
-// (the AX request above, plus, on newer macOS, where the app only appears
-// in the Screen Recording pane after a real ScreenCaptureKit attempt, the
-// embedded driver's live probe below, registered as THE HOST, which is the
-// point of embedding). Grant both in one Settings visit, then re-run.
-if !ax || !sr {
-    log("after this run: grant the missing item(s) in System Settings, then re-run")
-}
-
-// 2. Spawn the daemon as a DIRECT child (never via `open`/NSWorkspace:
-//    that breaks responsibility inheritance), then attach an MCP proxy.
-let driverPath = ProcessInfo.processInfo.environment["CUA_DRIVER_PATH"]
-    ?? "/usr/local/bin/cua-driver"
-let socketPath = "/tmp/cua-embedded-\(ProcessInfo.processInfo.processIdentifier).sock"
-var env = ProcessInfo.processInfo.environment
-env["CUA_DRIVER_EMBEDDED"] = "1"
-env["CUA_DRIVER_HOST_BUNDLE_ID"] = Bundle.main.bundleIdentifier ?? ""
-
-let daemon = Process()
-daemon.executableURL = URL(fileURLWithPath: driverPath)
-daemon.arguments = ["serve", "--embedded", "--socket", socketPath]
-daemon.environment = env
-daemon.standardOutput = logFile
-daemon.standardError = logFile
-try daemon.run()
-
-let deadline = Date().addingTimeInterval(10)
-while !FileManager.default.fileExists(atPath: socketPath) && Date() < deadline {
-    Thread.sleep(forTimeInterval: 0.05)
-}
-guard FileManager.default.fileExists(atPath: socketPath) else {
-    log("embedded daemon did not create \(socketPath)")
-    daemon.terminate()
-    exit(1)
-}
-
-let driver = Process()
-driver.executableURL = URL(fileURLWithPath: driverPath)
-driver.arguments = ["mcp", "--embedded", "--socket", socketPath]
-driver.environment = env
-let toDriver = Pipe(), fromDriver = Pipe()
-driver.standardInput = toDriver
-driver.standardOutput = fromDriver
-try driver.run()
-
-// 3. Line-delimited JSON-RPC 2.0 over the child's stdio.
-var buffer = Data()
-func send(_ obj: [String: Any]) {
-    var data = try! JSONSerialization.data(withJSONObject: obj)
-    data.append(0x0A)
-    toDriver.fileHandleForWriting.write(data)
-}
-func readMessage() -> [String: Any] {
-    while true {
-        if let nl = buffer.firstIndex(of: 0x0A) {
-            let line = buffer.subdata(in: buffer.startIndex..<nl)
-            buffer.removeSubrange(buffer.startIndex...nl)
-            if line.isEmpty { continue }
-            return (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] ?? [:]
-        }
-        let chunk = fromDriver.fileHandleForReading.availableData
-        if chunk.isEmpty { log("driver exited unexpectedly"); exit(1) }
-        buffer.append(chunk)
-    }
-}
-var nextId = 0
-func call(_ tool: String, _ args: [String: Any] = [:]) -> [String: Any] {
-    nextId += 1
-    send(["jsonrpc": "2.0", "id": nextId, "method": "tools/call",
-          "params": ["name": tool, "arguments": args]])
-    while true {
-        let msg = readMessage()
-        if msg["id"] as? Int == nextId {
-            if let error = msg["error"] as? [String: Any] {
-                log("RPC error for \(tool): \(error)")
-            }
-            return msg["result"] as? [String: Any] ?? [:]
-        }
-    }
-}
-
-nextId += 1
-send(["jsonrpc": "2.0", "id": nextId, "method": "initialize", "params": [
-    "protocolVersion": "2024-11-05", "capabilities": [:],
-    "clientInfo": ["name": "ExampleAgentHarness", "version": "0.1"]]])
-_ = readMessage()
-send(["jsonrpc": "2.0", "method": "notifications/initialized"])
-log("embedded cua-driver daemon + proxy started (\(driverPath)): no driver prompt should have appeared")
-
-// 4. health_report must observe this actual parent app, and
-//    check_permissions must report host attribution and matching TCC results.
-let health = call("health_report", ["include": ["bundle_identity"]])
-let healthStructured = health["structuredContent"] as? [String: Any] ?? [:]
-let healthChecks = healthStructured["checks"] as? [[String: Any]] ?? []
-let identity = healthChecks.first { $0["name"] as? String == "bundle_identity" } ?? [:]
-let identityData = identity["data"] as? [String: Any] ?? [:]
-let hostBundleId = Bundle.main.bundleIdentifier ?? ""
-let identityOk = identity["status"] as? String == "pass" &&
-    identityData["bundle_identifier"] as? String == hostBundleId &&
-    identityData["identity_source"] as? String == "parent_application" &&
-    (identityData["parent_process_id"] as? Int) == Int(ProcessInfo.processInfo.processIdentifier)
-log("health_report: bundle_identity: \(identity["status"] ?? "?"), " +
-    "observed host: \(identityData["bundle_identifier"] ?? "?") (want: \(hostBundleId))")
-
-let perms = call("check_permissions")
-let structured = perms["structuredContent"] as? [String: Any] ?? [:]
-let source = structured["source"] as? [String: Any] ?? [:]
-let attribution = source["attribution"] as? String ?? "?"
-let permissionsMatchHost = structured["accessibility"] as? Bool == ax &&
-    structured["screen_recording"] as? Bool == sr
-log("check_permissions: attribution: \(attribution) (want: host), " +
-    "TCC matches host: \(permissionsMatchHost), " +
-    "capturable: \(structured["screen_recording_capturable"] ?? "?")")
-
-// 5. Background AX read + window screenshot: proves both grants
-//    inherited without focusing anything. launch_app resolves pid +
-//    windows without foregrounding; get_window_state returns the AX
-//    element tree AND a screenshot of the (background) window.
-let launch = call("launch_app", ["bundle_id": "com.apple.finder"])
-let launched = launch["structuredContent"] as? [String: Any] ?? [:]
-let pid = launched["pid"] as? Int ?? 0
-let windows = launched["windows"] as? [[String: Any]] ?? []
-let windowId = windows.first?["window_id"] as? Int ?? 0
-log("launch_app(Finder): pid: \(pid), windows: \(windows.count)")
-
-let state = call("get_window_state", ["pid": pid, "window_id": windowId])
-let images = (state["content"] as? [[String: Any]] ?? [])
-    .filter { $0["type"] as? String == "image" }
-let hasTree = (state["structuredContent"] as? [String: Any])?["elements"] != nil
-log("get_window_state(Finder): tree: \(hasTree ? "ok" : "EMPTY"), " +
-    "screenshot: \(images.count) image(s) (want: ≥1)")
-
-// 6. Agent-cursor glide: shows the overlay, no real-pointer move.
-log("watch the agent cursor glide now (no real-pointer move)…")
-let cursor1 = call("hover", ["x": 200, "y": 200])
-Thread.sleep(forTimeInterval: 2)
-let cursor2 = call("hover", ["x": 900, "y": 500])
-Thread.sleep(forTimeInterval: 2)
-let cursorOk = (cursor1["isError"] as? Bool) != true &&
-    (cursor2["isError"] as? Bool) != true
-log("hover: \(cursorOk ? "ok" : "FAILED")")
-
-let pass = identityOk && attribution == "host" && permissionsMatchHost &&
-    !images.isEmpty && hasTree && cursorOk
-log(pass ? "DEMO COMPLETE: PASS" : "DEMO COMPLETE: FAIL")
-driver.terminate()
-daemon.terminate()
-exit(pass ? 0 : 1)
-```
-
-Build it as a signed app bundle (a stable signing identity is what keys
-the TCC grant rows to your app):
-
-```sh
-mkdir -p ExampleAgentHarness.app/Contents/MacOS
-swiftc -O ExampleAgentHarness.swift \
-  -o ExampleAgentHarness.app/Contents/MacOS/ExampleAgentHarness \
-  -framework ApplicationServices
-printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
-  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-  '<plist version="1.0"><dict>' \
-  '<key>CFBundleExecutable</key><string>ExampleAgentHarness</string>' \
-  '<key>CFBundleIdentifier</key><string>com.trycua.example-agent-harness</string>' \
-  '<key>CFBundlePackageType</key><string>APPL</string>' \
-  '</dict></plist>' > ExampleAgentHarness.app/Contents/Info.plist
-codesign --force --sign - ExampleAgentHarness.app   # use your Developer ID in production
-open ExampleAgentHarness.app   # `open` is correct HERE: the HOST must be its own responsible process
-tail -f /tmp/cua-embedded-demo.log
-```
+Build your own host as a signed bundle too: a stable signing identity is what
+ties the grants to your app. Starting the *host* with `open` is right, because it
+must be its own responsible process.
 
 ## Troubleshooting
 
@@ -646,7 +461,7 @@ in order of likelihood: (a) `CUA_DRIVER_EMBEDDED` is not exactly `1`, or was
 set on your app but not passed into the daemon child's environment; (b) the daemon
 was launched via `open(1)` / `NSWorkspace` instead of spawned directly, so
 it is its own responsible process; (c) the MCP proxy connected to an old standalone `CuaDriver.app` daemon. Check
-`check_permissions` → `source.attribution` (must be `host`) and verify
+`cua-driver permissions status --json --socket <private-path>` → `source.attribution` (must be `host`) and verify
 that the proxy uses the host's private socket. To see exactly which identity macOS is charging,
 run: `log stream --debug --predicate 'subsystem == "com.apple.TCC" AND
 eventMessage BEGINSWITH "AttributionChain"'` and trigger the action again.

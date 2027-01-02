@@ -16,21 +16,14 @@
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
-use cua_driver_testkit::RawDriver;
-
-fn spawn_unrestricted() -> Option<RawDriver> {
-    RawDriver::spawn_with_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ])
-}
+use cua_driver_testkit::DaemonDriver;
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[ignore = "host desktop: captures the whole display with screencapture (Screen Recording); see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn recording_session() {
     //! Enable recording, invoke a non-read-only tool (recorded), disable, verify action.json written.
-    let Some(mut d) = spawn_unrestricted() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
@@ -38,15 +31,11 @@ fn recording_session() {
         std::env::temp_dir().join(format!("cua-driver-rs-rec-test-{}", std::process::id()));
     let tmp_str = tmp_dir.to_string_lossy().to_string();
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
     // Enable recording.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"start_recording","arguments":{"output_dir":tmp_str,"record_video":false}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw(
+        "start_recording",
+        serde_json::json!({"output_dir":tmp_str,"record_video":false}),
+    );
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
         "start_recording failed: {resp:?}"
@@ -57,35 +46,23 @@ fn recording_session() {
 
     // Invoke a non-read-only tool — should be recorded.
     if cfg!(target_os = "windows") {
-        d.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"hover","arguments":{"x":100.0,"y":200.0}}
-        }));
+        d.call_raw("hover", serde_json::json!({"x":100.0,"y":200.0}));
     } else {
-        d.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"set_agent_cursor","arguments":{"session":"default","enabled":false}}
-        }));
+        d.call_raw(
+            "set_agent_cursor",
+            serde_json::json!({"session":"default","enabled":false}),
+        );
     }
-    d.recv();
 
     // get_recording_state — next_turn should advance after one recorded action.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"get_recording_state","arguments":{}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("get_recording_state", serde_json::json!({}));
     let next_turn = resp["result"]["structuredContent"]["next_turn"]
         .as_u64()
         .unwrap_or(0);
     assert!(next_turn >= 2, "expected next_turn >= 2, got {next_turn}");
 
     // Disable recording.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"stop_recording","arguments":{}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("stop_recording", serde_json::json!({}));
     assert!(!resp["result"]["structuredContent"]["enabled"]
         .as_bool()
         .unwrap_or(true));
@@ -116,22 +93,15 @@ fn recording_session() {
 fn recording_screenshot_capture() {
     //! When recording is active and a tool call includes a window_id, a screenshot.png
     //! should appear alongside action.json in the turn folder.
-    let Some(mut d) = RawDriver::spawn() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
     let tmp_dir = std::env::temp_dir().join(format!("cua-driver-rs-rec-ss-{}", std::process::id()));
     let tmp_str = tmp_dir.to_string_lossy().to_string();
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
     // Find a capturable on-screen window.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{"on_screen_only":true}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("list_windows", serde_json::json!({"on_screen_only":true}));
     let wins = resp["result"]["structuredContent"]["windows"]
         .as_array()
         .cloned()
@@ -149,29 +119,23 @@ fn recording_screenshot_capture() {
     let pid = win["pid"].as_i64().unwrap();
 
     // Enable recording.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"start_recording","arguments":{"output_dir":tmp_str,"record_video":false}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw(
+        "start_recording",
+        serde_json::json!({"output_dir":tmp_str,"record_video":false}),
+    );
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
         "start_recording failed: {resp:?}"
     );
 
     // Invoke click (non-read-only) with window_id + pid — recording should capture screenshot.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"click","arguments":{"pid": pid, "window_id": window_id, "x":0.0,"y":0.0}}
-    }));
-    d.recv(); // result may be error if coords are off-window — that's ok
+    d.call_raw(
+        "click",
+        serde_json::json!({"pid": pid, "window_id": window_id, "x":0.0,"y":0.0}),
+    ); // result may be error if coords are off-window — that's ok
 
     // Disable recording.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"stop_recording","arguments":{}}
-    }));
-    d.recv();
+    d.call_raw("stop_recording", serde_json::json!({}));
     drop(d);
 
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -224,18 +188,11 @@ fn recording_screenshot_capture() {
 fn click_debug_image_out() {
     //! click with debug_image_out writes a PNG crosshair file and then proceeds.
     //! Verifies the debug capture path works end-to-end.
-    let Some(mut d) = RawDriver::spawn() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{"on_screen_only": true}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("list_windows", serde_json::json!({"on_screen_only": true}));
     let wins = resp["result"]["structuredContent"]["windows"].as_array();
     // Prefer a window with a non-empty title to avoid uncapturable overlay/system windows.
     let Some(win) = wins.and_then(|a| {
@@ -254,15 +211,14 @@ fn click_debug_image_out() {
     let dbg_path_str = dbg_path.to_string_lossy().to_string();
 
     // Click with debug_image_out — should write the PNG and then proceed.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"click","arguments":{
+    let resp = d.call_raw(
+        "click",
+        serde_json::json!({
             "pid": pid, "window_id": wid,
             "x": 10.0, "y": 10.0,
             "debug_image_out": dbg_path_str
-        }}
-    }));
-    let resp = d.recv();
+        }),
+    );
     assert!(
         resp["error"].is_null(),
         "Protocol error from click+debug_image_out: {resp:?}"
@@ -296,19 +252,12 @@ fn click_debug_image_out() {
 fn set_config_screenshot_resize() {
     //! set_config(max_image_dimension=200) then get_window_state — the returned
     //! window image must have both dimensions ≤ 200.
-    let Some(mut d) = spawn_unrestricted() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
     // Set a tiny max_image_dimension so the window screenshot will be resized.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"set_config","arguments":{"max_image_dimension":200}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("set_config", serde_json::json!({"max_image_dimension":200}));
     assert!(resp["error"].is_null(), "set_config failed: {resp:?}");
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
@@ -316,11 +265,7 @@ fn set_config_screenshot_resize() {
     );
 
     // Find a visible window to capture through the canonical state tool.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{}}
-    }));
-    let listed = d.recv();
+    let listed = d.call_raw("list_windows", serde_json::json!({}));
     let windows = listed["result"]["structuredContent"]["windows"]
         .as_array()
         .cloned()
@@ -338,13 +283,12 @@ fn set_config_screenshot_resize() {
             continue;
         };
         tried += 1;
-        d.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":3 + tried as u64,"method":"tools/call",
-            "params":{"name":"get_window_state","arguments":{
+        let state = d.call_raw(
+            "get_window_state",
+            serde_json::json!({
                 "pid":pid,"window_id":window_id,"max_elements":10,"max_depth":2
-            }}
-        }));
-        let state = d.recv();
+            }),
+        );
         let structured = &state["result"]["structuredContent"];
         match (
             structured["screenshot_width"].as_u64(),
@@ -411,11 +355,7 @@ fn set_config_screenshot_resize() {
     }
 
     // get_config should reflect the updated value even in a headless session.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":100,"method":"tools/call",
-        "params":{"name":"get_config","arguments":{}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("get_config", serde_json::json!({}));
     let dim = resp["result"]["structuredContent"]["max_image_dimension"].as_u64();
     assert_eq!(
         dim,

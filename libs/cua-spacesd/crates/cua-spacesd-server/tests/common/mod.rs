@@ -67,9 +67,8 @@ pub struct Local {
     _dirs: Vec<tempfile::TempDir>,
 }
 
-/// A tool provider with a fake `get_desktop_state` (a tool cua-driver's
-/// authorization has reviewed as read-only) and an unreviewed `echo` that
-/// cua-driver's authorization must refuse. No platform effects.
+/// A tool provider with a fake `get_desktop_state`, which the driver knows, and
+/// an `echo` of the host's own. No platform effects.
 pub struct FakeTools;
 
 #[async_trait]

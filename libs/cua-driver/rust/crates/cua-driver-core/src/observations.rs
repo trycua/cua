@@ -239,6 +239,7 @@ struct Read<S> {
     /// Present while the read is its session's current one of the window, so
     /// another session's read never retires its tokens.
     rows: Option<S>,
+    names: RowNames,
     text: Option<ReadText>,
 }
 
@@ -287,6 +288,9 @@ struct WindowTree {
     newest: Option<u32>,
     touched: u64,
 }
+
+/// Roles and labels by row number, as the caller saw them.
+pub(crate) type RowNames = HashMap<usize, crate::HostElement>;
 
 struct State<S> {
     reads: BTreeMap<u32, Read<S>>,
@@ -412,6 +416,7 @@ impl<S> State<S> {
                 window_id: *window_id,
                 session: session.clone(),
                 rows: Some(rows),
+                names: RowNames::new(),
                 text: None,
             },
         );
@@ -858,6 +863,20 @@ impl<S: SnapshotPayload> Observations<S> {
         )
     }
 
+    /// Keep the role and label of each row of a snapshot, for a host's policy.
+    pub(crate) fn name_rows(&self, id: u32, names: RowNames) {
+        if let Some(read) = self.state().reads.get_mut(&id) {
+            read.names = names;
+        }
+    }
+
+    /// The role and label of one row of a snapshot that is still held.
+    pub(crate) fn describe(&self, id: u32, row: usize) -> Option<crate::HostElement> {
+        let state = self.state();
+        state.live(id)?;
+        state.reads.get(&id)?.names.get(&row).cloned()
+    }
+
     pub(crate) fn locate_token(
         &self,
         address: ElementAddress<'_>,
@@ -1054,6 +1073,7 @@ impl<S: SnapshotPayload> ReadLog for Observations<S> {
                 window_id,
                 session: None,
                 rows: None,
+                names: RowNames::new(),
                 text,
             };
             state.reads.insert(snapshot, read);

@@ -1,218 +1,101 @@
-# Observe, act, verify
+# Look, act, check
 
-## Choose the route
+Commands and MCP fields are the same thing in two spellings. This guide shows the commands. Add `--json` for the exact MCP result, and use `--args '{...}'` to pass the MCP arguments as they are.
 
-Name the user's postcondition and any method constraint before acting.
+## Choose the app
 
-1. For a non-GUI outcome, use a caller-provided application API, filesystem operation, or CLI when permitted; independently read back its result. An MCP-only client must not assume it has a shell.
-2. For exact window geometry, prefer `set_window_frame` and verify with `list_windows`. For a known native menu path, use `invoke_menu` and verify the command's effect. It can temporarily activate the target, so apply the foreground authorization boundary.
-3. For supported browser page content, use [BROWSER.md](BROWSER.md) when page-aware automation is permitted. GUI-only or native-input proof stays on the native route.
-4. For native controls, prefer snapshot-bound accessibility actions. If semantics cannot reach the target, use a fresh, valid screenshot and the window pixel route.
-5. If the selected background route refuses or visibly fails, consider explicitly authorized foreground delivery for that action.
-6. If exact-window observation or delivery is unavailable, use the desktop route only when the task and authorization admit full-display capture and visible input.
+`cua-driver apps` lists apps with visible windows, frontmost first, with their PIDs and window IDs. It also lists displays, the user's default apps by category, and whether each browser can be used through `browser`.
 
-Skip a route whose prerequisite is demonstrably absent: no valid window image means no window-pixel attempt. Do not exhaust impossible actions just to reach a later rung. A refusal never grants broader authority.
+- `apps select 844` chooses an app. It ends the current view.
+- `apps launch "Calculator"` starts an app in the background and selects it. It also works for an app that is already running.
+- `apps select 844 --focus --foreground` brings the app to the front. Use it only when the user agreed.
 
-## Select the target
+`computer` shows the app's frontmost window and lists the others. Switch with `computer --window 10725`, without an action in the same call.
 
-Discover running applications and their windows before assuming a remembered PID still exists. Use `launch_app` when the user requests or implies launch. Select the intended window from its returned `windows` or `list_windows({pid})`; never blindly take the first item.
+## Look
 
-A cold launch may return a process before a window appears. Retry bounded window discovery, not repeated launches. Empty discovery does not prove the process exited. For closure, absence from `list_windows` proves no listed windows, not process termination.
+`cua-driver computer` returns:
 
-Choose the target on each action:
+- **A screenshot.** The command saves it to a private file and prints the path; choose the path with `--out`. Over MCP it is in the result.
+- **Numbered controls**, such as buttons, fields and links, with their current values.
+- **A view number.** It names this exact picture.
 
-```json
-{ "target": { "kind": "window", "pid": 844, "window_id": 10725 } }
-```
+Keep a view small:
 
-```json
-{ "target": { "kind": "desktop", "display_id": "primary" } }
-```
+| Option | Effect |
+| --- | --- |
+| `--query "Save\|Cancel"` | Lists only matching controls. Use it whenever you know what you want |
+| `--image-only` | Leaves out the controls |
+| `--max-width 800 --format jpeg --quality 75` | Makes the image smaller. Points are always pixels of the returned image |
 
-These objects are argument fragments for tools advertising `target`, not standalone commands. Replace example IDs and coordinates with observed values. Do not combine `target` with flat `scope`, `pid`, or `window_id` input fields. Observation tools and semantic-only tools such as `get_window_state` and `set_value` retain their own `pid`/`window_id` schema.
+Controls cover what the app publishes. A canvas, a game or a remote desktop often has none, so use points there. A long list shows only part of itself: use `--query`, or scroll.
 
-`list_windows.z_index` uses larger integers for windows nearer the front. A null value is unknown, not zero; array order is not stacking evidence. Titles, bounds, and application identity help select among returned candidates but never replace an exact identifier.
+## Act
 
-## Observe
+| Command | MCP action | Notes |
+| --- | --- | --- |
+| `click --row 4`, `--name Save` or `--point 148,218` | `{"click":{"row":4}}`, `{"name":"Save"}` or `[148,218]` | `double-click` and `right-click` take the same |
+| `type "Ada"` | `{"insert":"Ada"}` | At the caret |
+| `type "Ada" --name Name` | `{"type":{"name":"Name","value":"Ada"}}` | Into that control |
+| `type "Ada" --name Name --replace` | `{"set":{"name":"Name","value":"Ada"}}` | Replaces the text, or picks that option of a dropdown |
+| `key enter` | `{"key":"enter"}` | `enter`, `tab`, `escape`, arrows and similar |
+| `shortcut save` | `{"shortcut":"save"}` | By meaning, so it is right on every system |
+| `menu File Save` | `{"menu":["File","Save"]}` | The exact path in the app's menu bar |
+| `scroll down 5 --at 400,300` | `{"scroll":{"x":400,"y":300,"direction":"down","amount":5}}` | |
+| `drag 100,200 300,200` | `{"drag":[100,200,300,200]}` | |
+| `hover 80,40` | `{"hover":[80,40]}` | Reveals hover-only controls where the app allows it |
+| `expect "Saved"` | `{"expect":"Saved"}` | Waits for that text among the controls |
 
-`get_window_state({pid, window_id})` requests the accessibility tree and a grounding screenshot by default. Start with `query` (or `max_elements`) instead of a full read, and verify at checkpoints rather than after every action. Check what actually came back: permission, backing-store, or surface-identity failures can leave usable tree data without an image. `screenshot_error` and `screenshot_frame_valid:false` are not empty-tree signals.
+Prefer a row or a name to a point: it still works when the layout moves. Names match exactly, and must be unique in the window. A name is looked up when its step runs, so a batch can use a control that an earlier step reveals.
 
-For repeated visual previews of an authorized window, use `include_accessibility_tree:false, display_only:true`. This skips the tree walk and leaves the action frame alone. A preview cannot ground a click. Request a fresh action frame before pixel input. For a semantic check alone, use `include_screenshot:false`.
+**Text.** `--replace` writes the value and reads it back. If the app takes the text and doesn't show it, the batch stops and says so. Chromium and Electron editors often ignore a written value: click the field, then `type`. Paste only when typing can't work.
 
-By default the tree comes back **once**, as compact `tree_markdown` (`tree_format:"markdown"`). A row `[N]` is addressed with `element_token` `<snapshot_id>:N`; the `snapshot_id` is in the response header and in `structuredContent`. Use `tree_format:"elements"` for the structured `elements` array when you need explicit tokens, frames, parents, or values, or `"both"` for the old double payload (about twice the size). `full_output:true` restores the previous full response, including the platform's walk limits. In `elements`, rows may contain `element_token`, role, label, value, actions, parent, depth, enabled/selected state, `automation_id` (UIA `AutomationId` on Windows, `AXIdentifier` on macOS; it also marks the display-only `observations`), `frame` (screen coordinates, the space of `scope:"desktop"` actions), and `screenshot_frame` (pixels of the screenshot in the same response, the space of window-local pointer `x`/`y`). Missing fields are unknown.
+**Dropdowns.** Replace the value with the exact option text. That doesn't open the menu, which could raise the window.
 
-- Use `query` to project matching rows plus ancestors without renumbering their indices. It is a case-insensitive substring; `a|b` matches rows containing either. A query that matches nothing says `0 of N elements match query "…"`: change the words rather than repeating it.
-- A read walks at most 250 nodes by default, or the saved `get_window_state.max_elements` (`cua-driver config get get_window_state.max_elements`). When it stops there the response says `Tree truncated at max_elements=…` (`truncated:true`, `truncation_hint`). Pass a larger `max_elements`, or narrow with `query` / `max_depth`. Truncation does not prove absence.
-- If the tree stops with `truncation_reason:"timeout"`, pass `timeout_ms` or save a budget with `cua-driver config set get_window_state.timeout_ms 5000` (100 to 120000 ms). The saved budget applies even to the first read and `run_steps` observations. A per-call value wins. Set 0 to restore 1000 ms (2000 for the first Linux read, 4000 for Chromium/Electron).
-- After the first read, pass `since:"latest"` (or `since:<snapshot_id>`) to get only what changed. `latest` is this window's most recent read with the same `query`, `max_elements` and `max_depth`. You get: `+` added, `~` changed, `-` removed rows (removed ids are the old snapshot's), or `no change since …; focused element is …` (focus is reported on macOS only). The response carries a new `snapshot_id`: use it in tokens (`<new id>:N`). Rows not listed keep their `[N]` unless a `reindexed:` line says otherwise. An unknown, expired, other-window, or differently-scoped `since` returns a full read, and `since_status` says why. A diff reads the rendered tree rows only; it does not prove the screenshot is unchanged.
-- `_note`, `background_input`, and (Linux) `frame_note` are omitted unless `verbose:true`; a degraded snapshot keeps `background_input`.
-- `include_screenshot:false` returns the tree only. On macOS the window keeps the pixel frame of its last screenshot while its size is unchanged, so `x,y` read off that screenshot still work; elsewhere, and after a resize, take a new screenshot before a pixel action.
-- Where advertised, `include_accessibility_tree:false` requests capture without a tree walk. It keeps the current snapshot's rows and tokens valid. `display_only:true` with it is for live previews: it also leaves your pixel frame alone, and its image cannot ground actions. Use it when you only need to look; do not use `max_elements:1` or a `query` that matches nothing for that, because those replace the snapshot with an almost empty one.
-- Row numbers belong to one read. A narrower re-read (smaller `max_elements`, `max_depth`, another `query`) can stop before a row you saw earlier, and `<new snapshot_id>:N` for that row is then out of range. Use rows printed in the read whose `snapshot_id` you use.
-- Use `screenshot_out_file` to save a PNG instead of inlining it, then actually read the image. Use an absolute, run-scoped output path.
-
-The accessibility model may lag or disagree with rendered state: Electron text shims can echo writes, Catalyst may expose placeholders, and virtualized rows may have unusable frames. Cross-check the relevant visible outcome. An empty tree can also mean an unavailable accessibility bridge; inspect `degraded_reason` and the platform guide. Retry once for lazy initialization, not indefinitely.
-
-## Act once
-
-Use the `element_token` `<snapshot_id>:N` for row `[N]` of the latest snapshot of the intended window, for example `"s0000002a:11"`. A bare `"11"` is accepted only together with `window_id`, and only while the current snapshot is the one your read printed: as soon as that window is read again the number no longer says which read it came from, and the call is refused with `stale_bare_row` naming the current token for that row. It is never re-pointed at whatever element now sits at row 11. Do not mix a row number from one read with the `snapshot_id` of another. A later snapshot can invalidate a pending action, including when another agent observes the same window.
-
-Example CLI window action, with IDs and token replaced from the preceding response. Pass the same `--session` on the read and the action: tokens and captures resolve only in the session that read them, and an unnamed CLI call from an agent shell usually gets a session that ends with that call:
+**Several actions in one call:**
 
 ```bash
-cua-driver click '{"target":{"kind":"window","pid":844,"window_id":10725},"element_token":"s0000002a:14"}' --session run-1
+cua-driver computer --args '{"actions":[{"set":{"row":0,"value":"Ada"}},{"set":{"row":1,"value":"Blue"}},{"click":{"row":2}}]}'
 ```
 
-| Intent                          | Arguments in addition to exact target/session                                  |
-| ------------------------------- | ------------------------------------------------------------------------------ |
-| Activate a control              | `click` with `element_token`                                                   |
-| Double/right click              | `click` with `count:2` or `button:"right"`                                        |
-| Insert text                     | `type_text` with `element_token` and `text`                                    |
-| Focus a visible field and type  | `type_text` with `x,y,text`, when that form is advertised                      |
-| Replace an exposed native value | `set_value` with `pid,element_token,value` (its own schema, no `target`)       |
-| Send a key or combination       | `press_key` with `key` and optional `modifiers`, e.g. `["ctrl"]`                  |
-| Hover without clicking          | `hover` with `x,y` (points only, no `element_token`). Its result says whether the app saw it |
-| Scroll / drag                   | `scroll` takes `direction` and `amount` (wheel notches); signed `dx`/`dy` is converted (positive `dy` is down; up to 50 is notches, more is pixels at 100 px per notch). Inspect `describe drag` |
+Over MCP, `actions` needs the `view` number. A command uses the session's latest view once, and `--view 7` makes it fail unless 7 is still the latest.
 
-Text insertion and value replacement are different intents. Setting a field does not prove a form submission, navigation, or rename committed. Open a collapsed search/input control and reobserve before typing into it; one focus-click may not both open and focus it. Inspect the existing value/selection before replacing content.
+A batch stops when a step fails, when `expect` doesn't see its text, when a replaced value isn't confirmed, or when a window opens or closes. The reply says which step it stopped at. Look at the new view, then continue from there; don't send the whole batch again.
 
-If a text action returns `unverifiable`, take a fresh snapshot before retrying. A deferred provider can publish after the call unwinds, so retrying immediately may duplicate text. If renderer focus is missing, the advertised `type_text` pixel form focuses then types in one call. For minimized windows, prefer an exposed semantic commit control; do not assume Return or a value write commits, and do not silently restore the window.
+## Wait
 
-Keep `delivery_mode:"background"` as the default for window input. The route may use accessibility hit-testing even when addressed by pixels: pixel coordinates do not promise physical pointer delivery. Read the returned `route` instead of inferring it from the tool name.
+After an action, the reply waits for the window to change, up to 1.5 seconds. For a slow step, use `--wait-ms 3000`, or `--wait-for window` when a new window should open. To wait for a result, use `expect` with the text that proves it. Don't loop on a sleep.
 
-## Batch known actions
+## Desktop mode
 
-`run_steps` is the default way to act. When the next action or actions are decided, send them as one `run_steps` call with `observe:{}` instead of one call per action followed by a read. Even a single step pays off: the action and the look at its result become one call. The batch runs the same tools in order, stops at the first failure, and returns per-step status plus at most one bounded observation. Typical fit: fill several fields, then press a button, then read the result. Stop at a decision that needs judgement, and before a control that an earlier step reveals or re-renders: read the window, then act with the new token.
+Desktop mode shows a whole display and acts by point only. Use it for what no single app shows: the taskbar or Dock, a window of an unknown app, or a drag between two apps.
 
 ```bash
-cua-driver run_steps '{"session":"run-1","steps":[
-  {"tool":"set_value","args":{"pid":844,"element_token":"s0000002a:14","value":"Ada"}},
-  {"tool":"set_value","args":{"pid":844,"element_token":"s0000002a:15","value":"Lovelace"}},
-  {"tool":"click","args":{"target":{"kind":"window","pid":844,"window_id":10725},"element_token":"s0000002a:21"}},
-  {"tool":"press_key","args":{"pid":844,"key":"return"}}
- ],"observe":{}}'
+cua-driver computer desktop                 # the primary display; --display ID for another
+cua-driver computer click --point 700,12
+cua-driver apps select 844                  # back to one app
 ```
 
-- `tool` is one of `click`, `hover`, `set_value`, `type_text`, `press_key`, `scroll`, `drag`; `args` are exactly that tool's arguments. A step only acts: it finds no target, waits for nothing and checks nothing. Observation tools do not run inside a batch, except that a `get_window_state` as the last step is the observation (merged with `observe`). Run `describe run_steps` and `describe <tool>` for schemas. Up to 64 steps. `delivery_mode` on `run_steps` is the default for steps that set none.
-- Name the window once: `pid` and `window_id` on `run_steps` itself are the default for every step that names none. A step with `scope:"desktop"` and no window of its own acts on the desktop, like the same direct call. On Linux, use `coordinate_frame:"desktop"` without `scope` to send `get_desktop_state` pixels to the default window.
-- A step whose `element_token` went stale because an earlier step re-rendered the window fails and ends the batch. Read the window again and continue with fresh tokens.
-- Every step is validated before the first runs, so a malformed step changes nothing. Each step then passes the same session, permission, capability-manifest and approval checks as a direct call; a batch grants nothing a single call lacks, and a refused step ends the batch like any other failure.
-- A batch has one session. Set `session` on `run_steps`; a step may repeat it but not name another.
-- `observe` is optional and reads once, after the last executed step (also after a failure). Pass `true` or `get_window_state` arguments; `pid`/`window_id` come from the last step that names both. Defaults: `since:"latest"` (only what changed since your last read of that window with the same view; a full read if there is none), `include_screenshot:false`, `max_elements:250`. Pass `include_screenshot:true` to see the window, or `since:null` for a full read. Omit `observe` to read nothing.
-- Read `steps[].ok` and `failed_step`. Steps before a failure did run and are not rolled back; steps after it did not. Observe before repairing, as for a single `unverifiable` action. When a dialog opened mid-batch holds the focus, the failed step names it; read that window next. A step refused because its app ignores background input (Electron, LibreOffice) says how to re-send it; set `foreground_fallback:true` on `run_steps` to retry such steps once in the foreground (the window is activated and the pointer may move).
+Input moves the user's real pointer and goes to whatever is in front. Over MCP the host must allow it (`cua-driver mcp --allow-desktop`); without that, you can look at the display but not act on it. Windows of apps the host excludes are blacked out, and a point on one is refused. When a window opens, closes or moves above your target, the view expires: look again.
 
-## Pixel coordinates
+## Check the result
 
-Ground window actions on the PNG from that exact `get_window_state`; ground desktop actions on `get_desktop_state`. Origins are top-left, increasing downward. The driver handles its own window capture scaling; do not add window offsets to window-local input.
+The next view usually shows it. Otherwise look for what should be there: `computer --query Saved`.
 
-The harness may downsample the displayed preview independently of the returned PNG. Use the returned dimensions and the original file. If measuring on a resized preview, account for its exact scale in both axes; do not assume the preview is native resolution. Do not guess from accessibility frames or another app's geometry.
+- A control's new value, a closed dialog or a new row is proof. A sent click isn't.
+- A control missing from a filtered or partial list isn't proof that it's gone.
+- For media, selecting an item isn't playback: check that the time moves.
+- For a file, read the file system. For a page, read the page.
 
-After movement, resize, navigation, or a competing desktop interaction, reobserve. For small details, request a new screenshot with `max_image_dimension:0` and take coordinates from the returned image. If you crop it locally, add the crop offset back before acting.
+## After a failure
 
-For tiny targets, inspect at full resolution or annotate a copy without changing its dimensions. Keep the raw evidence unmodified. `debug_image_out`, where advertised, captures an action diagnostic; it is not a pre-action approval step.
+- **The view expired or windows changed.** Nothing was sent. Use the new view.
+- **The outcome is uncertain.** Something may have been sent. Look, then decide.
+- **The background route is closed.** Try the control's row instead of a point, a keyboard shortcut, or the menu. If the user agreed to a visible window, add `--foreground`.
+- **A call was interrupted.** It may have acted. Report it, and look before you go on.
 
-## Desktop loop
+## Files and the clipboard
 
-Use the full-display path when authorized and the narrower route cannot satisfy the task. It is global input to the visible desktop, not background targeting. Ensure the desired app/field is visible and focused before keyboard input; stop if the user or another controller changes it.
+When the outcome is a file moved, renamed or copied and you have a shell, do it there and read it back. Don't open a file manager to imitate it.
 
-```bash
-cua-driver get_desktop_state '{"session":"run-1","screenshot_out_file":"/absolute/run-dir/before.png"}'
-# Read before.png; replace x/y with the observed target.
-cua-driver click '{"target":{"kind":"desktop","display_id":"primary"},"x":600,"y":300,"session":"run-1"}'
-cua-driver get_desktop_state '{"session":"run-1","screenshot_out_file":"/absolute/run-dir/after.png"}'
-# Read after.png and verify the intended outcome.
-```
-
-Omit `display_id` or use `"primary"` for the default desktop. To select a single monitor, run `cua-driver get_desktop_state '{"metadata_only":"display"}'` and choose a powered entry in `monitors`. Pass its exact `display_id` at the top level of each screenshot request and inside the action's `target`. Use the image's own pixels, even when the display has a negative origin or a different scale.
-
-Each session keeps a separate current screenshot for each display ID. A `capture_id` must match the selected display. After a display moves or disconnects, refresh the monitor list and capture again. The next action can target a window as usual.
-
-## Verify and stop
-
-Verify with a read. The diff from `observe:{}` often shows the result already. Otherwise read the exact window with a `query` for what should be there:
-
-```bash
-cua-driver get_window_state '{"pid":844,"window_id":10725,"query":"Saved","include_screenshot":true,"session":"run-1"}'
-```
-
-The driver does not judge the result; you do. A missing row in a truncated or empty tree, a value read back from web content, or a screenshot of another window is not proof. Display-only text (static text, read-only values) is listed without a token. Compare values exactly as read, including invisible marks such as U+200E. If the application needs a moment, read again with `since:"latest"` rather than repeating the action. Use fresh `get_desktop_state` for desktop proof.
-
-Action facts are not task outcomes:
-
-| Field                | Meaning for the next decision                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------------------- |
-| `effect:"confirmed"` | The action has publishable readback; still check the task postcondition                               |
-| `partial`            | Only the reported delivered portion landed; inspect before repair                                     |
-| `unverifiable`       | Delivery cannot prove effect; observe before retrying                                                 |
-| `suspected_noop`     | Available evidence suggests no useful change                                                          |
-| `refused`            | The route deliberately did not deliver                                                                |
-| `route`              | Public actuator class: `accessibility`, `synthetic_events`, `global_input`, `system_api`, or `trusted_input` |
-| `escalation`         | Suggested next route/reason, never authorization or an automatic retry                                |
-| `hint`               | Optional: one sentence on what to do next; see [Refusals and hints](#refusals-and-hints)              |
-| `next_call`          | Optional: `{tool, arguments}` safe to run as is; see [Refusals and hints](#refusals-and-hints)        |
-
-Successful action escalation uses `target` (`pixel`, `foreground`, or `page`) and `reason` (`route_unavailable`, `delivery_failed`, `effect_unconfirmed`, `suspected_noop`, or `permission_required`). Error diagnostics may have a different shape; inspect their code and current schema. Missing action facts are not confirmation.
-
-### Refusals and hints
-
-A refusal says what was refused and what to do next in its own text. Read it before you give up or reach for pixels. Some results also carry:
-
-- `hint`: one short sentence on what to do next.
-- `next_call`: `{tool, arguments}`, a call that is safe to run as is. Make it, then decide.
-
-Both are optional: when they are absent, the text is the whole answer.
-
-When a refusal names `delivery_mode:"foreground"`, use it only if the user allows the window to come forward. Without that, the step is blocked: say so and why; do not force it. A refused permission or approval is the same: do not work around it.
-
-In `run_steps` a failed step's report carries its `hint` and `next_call`. `next_call` is advice, not an automatic retry: never replay a partial or unknown action without a fresh read.
-
-Every model turn costs seconds, so chain actions with `run_steps` whenever you already know the next few steps, with `observe:{}` instead of a separate read.
-
-When the postcondition is visibly satisfied, stop acting. For media, selection alone is not playback: check the title, playing/pause indicator, and elapsed progress after preroll/buffering. For closure, verify the requested window disappeared. State only what the evidence proves.
-
-Never replay canceled, partial, or unknown actions automatically. An interrupted transport may have delivered input before losing its response. Report the interruption accurately and obtain fresh state before any further action.
-
-## Filesystem outcomes and GUI fallbacks
-
-When the requested outcome is a filesystem change and the caller has a
-headless filesystem or command capability, use that semantic route. Enumerate the
-exact source set, decide the destination-conflict policy before changing
-anything, perform one batch-safe operation, then independently read back both
-source and destination manifests. Do not open a file manager merely to mimic a
-move, copy, or rename that the caller can execute and verify directly.
-
-If the caller has no such capability, use the file manager as a GUI fallback
-and keep each claim narrow:
-
-1. After entering an inline rename and setting its value, commit it with the
-   platform's confirmation key, then take a fresh snapshot. Value readback from
-   the inline editor proves only that the editor changed; it does not prove the
-   filesystem rename committed.
-2. For a multi-selection, use the platform modifier (`cmd` on macOS, `ctrl` on
-   Windows/Linux). With authorization for visible control on macOS and Windows, issue that modified click with
-   `delivery_mode:"foreground"` so the target observes physical modifier state;
-   a refused background attempt is an escalation signal, not a failed action to
-   trust or repeat. Re-snapshot before the next operation. Continue only when
-   every intended item is selected and the prior selection was preserved.
-3. After a cross-window drag or paste, verify the destination contains the
-   complete expected set and the source reflects copy-versus-move semantics.
-   A delivered drag, keypress, or menu action is not file-operation proof.
-4. If a destination conflict presents an unrecognized policy or ambiguous
-   partial result, stop that GUI path and surface the unresolved state instead
-   of retrying blindly.
-
-### Clipboard outcomes and GUI fallbacks
-
-When the requested postcondition is an exact value on the system clipboard,
-rather than the literal gesture of selecting and copying it, keep the operation
-semantic. Read the value from the narrowest typed source, call
-`clipboard_write`, then prove the real clipboard state with `clipboard_read`.
-For browser content, this means reading the [bound page](BROWSER.md) and
-writing the exact observed text.
-
-Use visual selection followed by the platform copy hotkey only when the user
-explicitly asks for that gesture, the source cannot expose the value
-semantically, or direct clipboard tools are unavailable. Treat that as a GUI
-fallback: re-snapshot before acting, verify the selected range when the
-application exposes it, and escalate only the delivery step that cannot land
-in the background.
+If you have only the GUI, keep each claim narrow. After a rename, press `enter`, then check the name in the list. After a drag or a paste, check that the destination holds every item. When a conflict dialog appears that the user didn't decide on, stop and ask.

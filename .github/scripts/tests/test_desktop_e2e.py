@@ -36,9 +36,8 @@ def test_batched_targets_match_the_runner(desktop, monkeypatch, host):
     if host == "linux":
         script = (ROOT / "scripts/ci/linux/run-rust-e2e.sh").read_text()
         required = {"cua-driver-sdk"}
-        # The X11 bundles exclude the Wayland-only and model-backed cases.
-        for target in ("wayland_overlay_idle_test", "wayland_presentation_latency_test",
-                       "perception_s1_decision_loop_test"):
+        # The X11 bundles exclude the Wayland-only cases.
+        for target in ("wayland_overlay_idle_test", "wayland_presentation_latency_test"):
             assert target in script
             script = script.replace("--test " + target, "")
     elif host == "win32":
@@ -479,7 +478,7 @@ def test_browser_shards_keep_each_product_and_case_once(tmp_path):
         "standalone_browser_capture_bound_pixel_click_background_refusal",
         "standalone_browser_capture_bound_pixel_click_background_control",
         "standalone_browser_generic_wayland_existing_profile_refusal",
-        "standalone_browser_existing_profile_standard_refusal",
+        "standalone_browser_existing_profile_policy_refusal",
     }
     assert "standalone_browser_cdp_modal" in expected
     rows = []

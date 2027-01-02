@@ -19,16 +19,16 @@ use std::sync::Arc;
 pub(crate) struct Platform;
 
 pub(crate) trait PlatformMainHooks {
-    /// Exit code for a `serve` authorization or configuration error at
-    /// startup. Each OS keeps the code it has always used.
-    const STARTUP_AUTHORIZATION_EXIT: i32;
+    /// Exit code for a `serve` policy error at startup. Each OS keeps the code
+    /// it has always used.
+    const STARTUP_POLICY_EXIT: i32;
 
     /// Run a helper launch of this executable that must do no other Driver
     /// work, and return its exit code.
     fn early_exit() -> Option<i32>;
 
     /// Serve-only platform setup that runs before the desktop runtime exists.
-    fn serve_preflight(no_permissions_gate: bool, no_automation_prompts: bool) -> ServeGate;
+    fn serve_preflight() -> ServeGate;
 
     /// Run `work` for the rest of the process and return the exit code.
     ///
@@ -95,7 +95,7 @@ impl Platform {
 
 #[cfg(target_os = "macos")]
 impl PlatformMainHooks for Platform {
-    const STARTUP_AUTHORIZATION_EXIT: i32 = 64;
+    const STARTUP_POLICY_EXIT: i32 = 64;
 
     fn early_exit() -> Option<i32> {
         if let Some(code) = platform_macos::permissions::gate::run_permission_probe_if_requested() {
@@ -114,9 +114,8 @@ impl PlatformMainHooks for Platform {
         crate::cli::permissions::run_permissions_host_request_if_requested()
     }
 
-    fn serve_preflight(no_permissions_gate: bool, no_automation_prompts: bool) -> ServeGate {
-        platform_macos::apple_events::refuse_ungranted_automation(no_automation_prompts);
-        let opts = platform_macos::permissions::GateOpts::from_env_and_flag(no_permissions_gate);
+    fn serve_preflight() -> ServeGate {
+        let opts = platform_macos::permissions::GateOpts::from_env();
         // Before other startup work, so a user who quits here still counts.
         if let Some((_started, context)) =
             platform_macos::permissions::gate::prepare_telemetry_context(opts.opt_out)
@@ -185,7 +184,7 @@ impl ServeGate {
 
     /// Run the first-launch permissions gate on the main thread while serve
     /// is already reachable (#1761). It is a no-op when both grants are
-    /// active, and honors `--no-permissions-gate` and
+    /// active or a host app owns the permission prompts, and honors
     /// `CUA_DRIVER_RS_PERMISSIONS_GATE=0`. The gate's NSPanel needs the main
     /// thread; short-lived helper processes own the prompt and status APIs.
     pub(crate) fn settle(self, driver: Arc<cua_driver_sdk::CuaDriver>) {
@@ -241,7 +240,7 @@ impl ServeGate {
 
 #[cfg(not(target_os = "macos"))]
 impl PlatformMainHooks for Platform {
-    const STARTUP_AUTHORIZATION_EXIT: i32 = 1;
+    const STARTUP_POLICY_EXIT: i32 = 1;
 
     fn early_exit() -> Option<i32> {
         // An elevated Driver runs shell launches through this executable with
@@ -255,10 +254,7 @@ impl PlatformMainHooks for Platform {
         None
     }
 
-    fn serve_preflight(no_permissions_gate: bool, no_automation_prompts: bool) -> ServeGate {
-        // The permissions gate and Apple Events refusal are macOS concepts.
-        // Windows and Linux accept the flags for CLI uniformity.
-        let _ = (no_permissions_gate, no_automation_prompts);
+    fn serve_preflight() -> ServeGate {
         ServeGate
     }
 

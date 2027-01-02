@@ -65,8 +65,8 @@ fi
 rm -f "$LOG"
 open "$APP"
 
-echo "4/4 following $LOG — expect attribution 'host', a screenshot,"
-echo "    Finder window state, a visible agent-cursor glide, and"
+echo "4/4 following $LOG — expect attribution 'host', a screenshot"
+echo "    of Finder with its numbered controls, and"
 echo "    'DEMO COMPLETE: PASS'. Then verify System Settings → Privacy &"
 echo "    Security lists ONLY ExampleAgentHarness (no CuaDriver)."
 # The permission message can appear before the host runs its probes.

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use cua_driver_testkit::{Driver, McpDriver, RawDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 const OVERLAY_THREAD: &str = "cua-overlay";
 // Hosted Sway can account one extra scheduler tick while the overlay is
@@ -19,27 +19,9 @@ const OVERLAY_THREAD: &str = "cua-overlay";
 // treating that normal accounting jitter as a regression.
 const IDLE_TICK_BOUND: u64 = 2;
 
-fn call(driver: &mut RawDriver, id: u64, name: &str, arguments: serde_json::Value) {
-    driver.send(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "tools/call",
-        "params": { "name": name, "arguments": arguments }
-    }));
-    let response = driver.recv();
-    assert_eq!(response["id"], id, "unexpected response: {response:?}");
-    assert!(
-        !response["result"]["isError"].as_bool().unwrap_or(false),
-        "{name} failed: {response:?}"
-    );
-}
-
-fn initialize(driver: &mut RawDriver) {
-    driver.send(&serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
-    }));
-    let response = driver.recv();
-    assert_eq!(response["id"], 1, "initialize failed: {response:?}");
+fn call(driver: &mut DaemonDriver, name: &str, arguments: serde_json::Value) {
+    let response = driver.call(name, arguments);
+    assert!(!response.is_error(), "{name} failed: {}", response.raw);
 }
 
 fn overlay_tid(pid: u32) -> Option<u32> {
@@ -102,7 +84,7 @@ fn assert_idle_tick_bound(pid: u32, tid: u32, window: Duration, bound: u64) {
 /// What the screen shows, read by another driver than the one under test: KWin
 /// leaves the windows of the process that asks out of its captures, and grants
 /// them to no other program.
-fn capture_display(screen: &mut McpDriver) -> image::RgbaImage {
+fn capture_display(screen: &mut DaemonDriver) -> image::RgbaImage {
     let response = screen.call("get_desktop_state", serde_json::json!({}));
     assert!(
         !response.is_error(),
@@ -146,17 +128,10 @@ fn no_overlay_flag_never_starts_wayland_overlay_thread() {
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
         "this negative control needs a native Wayland session"
     );
-    let Some(mut driver) = RawDriver::spawn_with_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ]) else {
-        panic!("source-built driver is required");
-    };
+    let mut driver = DaemonDriver::spawn_unrecorded().expect("source-built driver is required");
     let pid = driver.daemon_pid().expect("daemon-backed driver pid");
-    initialize(&mut driver);
     call(
         &mut driver,
-        2,
         "hover",
         serde_json::json!({"x": 300.0, "y": 240.0}),
     );
@@ -171,28 +146,22 @@ fn no_overlay_flag_never_starts_wayland_overlay_thread() {
 #[test]
 #[ignore]
 fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
-    let Some(mut driver) = RawDriver::spawn_with_overlay_and_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ]) else {
-        panic!("source-built driver is required");
-    };
+    let mut driver =
+        DaemonDriver::spawn_with_overlay_and_env(&[]).expect("source-built driver is required");
     let pid = driver.daemon_pid().expect("daemon-backed driver pid");
-    initialize(&mut driver);
-    let mut screen = McpDriver::spawn_unrecorded().expect("start the driver that reads the screen");
+    let mut screen =
+        DaemonDriver::spawn_unrecorded().expect("start the driver that reads the screen");
 
     // Exercise the reported trigger class: native compositor capture followed
     // by daemon-owned cursor motion.
     capture_display(&mut screen);
     call(
         &mut driver,
-        3,
         "set_agent_cursor",
         serde_json::json!({"enabled": true}),
     );
     call(
         &mut driver,
-        4,
         "hover",
         serde_json::json!({"x": 500.0, "y": 360.0}),
     );
@@ -203,7 +172,6 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
 
     call(
         &mut driver,
-        5,
         "set_agent_cursor",
         serde_json::json!({"enabled": false}),
     );
@@ -217,14 +185,12 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
 
     call(
         &mut driver,
-        6,
         "set_agent_cursor",
         serde_json::json!({"enabled": true}),
     );
     let before = (cpu_ticks(pid, tid), cpu_time(pid, tid));
     call(
         &mut driver,
-        7,
         "hover",
         serde_json::json!({"x": 900.0, "y": 600.0}),
     );

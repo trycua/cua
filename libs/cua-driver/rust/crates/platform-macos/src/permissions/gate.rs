@@ -17,7 +17,7 @@
 //!      for Screen Recording, open its pane.
 //!   4. Once both are on, say "All set" and let `serve` continue.
 //!
-//! Opt-out: `--no-permissions-gate` flag or
+//! Opt-out: embedded mode, or
 //! `CUA_DRIVER_RS_PERMISSIONS_GATE` set to `0` / `false` / `no` / `off`
 //! (case-insensitive) skips the entire flow.  Intended for CI / headless
 //! automation where blocking on user input would deadlock the runner.
@@ -173,9 +173,9 @@ pub fn open_system_settings_for(permission: MissingPermission) -> Result<()> {
 }
 
 /// Knobs for [`run_if_needed_with_observer`].  Defaults are tuned for an interactive
-/// `serve` startup; CI callers should set `opt_out = true` (either via
-/// the `--no-permissions-gate` flag or the env-var honored by
-/// [`GateOpts::from_env_and_flag`]).
+/// `serve` startup; CI callers should set `opt_out = true` (through
+/// the env-var honored by
+/// [`GateOpts::from_env`]).
 #[derive(Debug, Clone)]
 pub struct GateOpts {
     /// When `true` the gate is a no-op even if permissions are missing.
@@ -232,12 +232,11 @@ impl GateOpts {
 
     /// Construct from the standard env-var
     /// (`CUA_DRIVER_RS_PERMISSIONS_GATE` set to `0` / `false` / `no` /
-    /// `off`, case-insensitive, disables the gate), an explicit
-    /// `--no-permissions-gate` flag, and embedded mode
-    /// (`CUA_DRIVER_EMBEDDED=1`).  Any signal is sufficient to opt out.
+    /// `off`, case-insensitive, disables the gate) and embedded mode
+    /// (`CUA_DRIVER_EMBEDDED=1`).  Either signal is sufficient to opt out.
     /// Embedded mode opts out because the host app owns the grant flow;
     /// the driver must never raise its own prompts.
-    pub fn from_env_and_flag(no_gate_flag: bool) -> Self {
+    pub fn from_env() -> Self {
         // Match the standard list of "off" sentinels case-insensitively so
         // CI scripts can use any of `0`, `false`, `no`, `off`, `FALSE`,
         // `Off`, etc. without surprises.  Anything not in this set leaves
@@ -250,7 +249,7 @@ impl GateOpts {
             })
             .unwrap_or(false);
         Self {
-            opt_out: no_gate_flag || env_disabled || cua_driver_core::embedded_mode(),
+            opt_out: env_disabled || cua_driver_core::embedded_mode(),
             ..Self::default()
         }
     }
@@ -713,9 +712,8 @@ fn banner_text(missing: &[MissingPermission], open_settings: bool) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        " For automated setups, skip this check with `cua-driver serve --no-permissions-gate`"
+        " For automated setups, skip this check with CUA_DRIVER_RS_PERMISSIONS_GATE=0."
     );
-    let _ = writeln!(out, " or CUA_DRIVER_RS_PERMISSIONS_GATE=0.");
     let _ = writeln!(out);
     out
 }
@@ -732,7 +730,7 @@ fn fmt_missing(missing: &[MissingPermission]) -> String {
 mod tests {
     use super::*;
 
-    /// Crate-wide env-var test lock — `from_env_and_flag` reads
+    /// Crate-wide env-var test lock — `from_env` reads
     /// `CUA_DRIVER_EMBEDDED`, which the `check_permissions` tests mutate.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::permissions::test_env_lock()
@@ -898,19 +896,11 @@ mod tests {
     }
 
     #[test]
-    fn flag_disables_gate() {
-        let _guard = env_lock();
-        std::env::remove_var("CUA_DRIVER_RS_PERMISSIONS_GATE");
-        let opts = GateOpts::from_env_and_flag(true);
-        assert!(opts.opt_out, "--no-permissions-gate must opt out");
-    }
-
-    #[test]
-    fn neither_flag_nor_env_does_not_opt_out() {
+    fn the_gate_runs_by_default() {
         let _guard = env_lock();
         std::env::remove_var("CUA_DRIVER_RS_PERMISSIONS_GATE");
         std::env::remove_var(cua_driver_core::EMBEDDED_ENV);
-        let opts = GateOpts::from_env_and_flag(false);
+        let opts = GateOpts::from_env();
         assert!(!opts.opt_out);
     }
 
@@ -919,10 +909,10 @@ mod tests {
         let _guard = env_lock();
         std::env::remove_var("CUA_DRIVER_RS_PERMISSIONS_GATE");
         std::env::set_var(cua_driver_core::EMBEDDED_ENV, "1");
-        assert!(GateOpts::from_env_and_flag(false).opt_out);
+        assert!(GateOpts::from_env().opt_out);
         // Only the exact value "1" enables embedded mode.
         std::env::set_var(cua_driver_core::EMBEDDED_ENV, "true");
-        assert!(!GateOpts::from_env_and_flag(false).opt_out);
+        assert!(!GateOpts::from_env().opt_out);
         std::env::remove_var(cua_driver_core::EMBEDDED_ENV);
     }
 
@@ -935,7 +925,7 @@ mod tests {
             "0", "false", "FALSE", "False", "no", "NO", "No", "off", "OFF", "Off", "TrUe",
         ] {
             std::env::set_var("CUA_DRIVER_RS_PERMISSIONS_GATE", v);
-            let opts = GateOpts::from_env_and_flag(false);
+            let opts = GateOpts::from_env();
             // "TrUe" is in the list intentionally — it must NOT opt out
             // (it's not in the off-sentinel set), so split the assertion.
             let expected_opt_out = matches!(

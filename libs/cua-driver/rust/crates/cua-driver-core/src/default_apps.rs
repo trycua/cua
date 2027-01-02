@@ -6,7 +6,7 @@
 
 use crate::{
     os::{Launch, LaunchBy, Os, Refusal, RefusalCode},
-    restrictions::{excluded_target, Exclusions},
+    policy::{excluded_target, Exclusions},
     single_flight::SharedCall,
     CaptureFilter, DefaultApps, PreferredApp, PreferredAppSource,
 };

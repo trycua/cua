@@ -19,8 +19,7 @@ path = "src/bin/cua_launch_helper.rs"
 tempfile = "3"
 tokio = { workspace = true }
 serde = { workspace = true }
-# raw_value: a release catalog is signed over its payload text as sent.
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true }
 clap = { version = "4.6", features = ["derive"] }
 anyhow = { workspace = true }
 tracing = { workspace = true }
@@ -32,10 +31,8 @@ cua-driver-sdk = { path = "../cua-driver-sdk" }
 cursor-overlay = { path = "../cursor-overlay" }
 # Shared agent detection and MCP registration for `cua-driver connect`.
 cua-agent-setup = { path = "../../../../cua/crates/cua-agent-setup" }
-async-trait = "0.1"
 base64 = { workspace = true }
 uuid = { workspace = true }
-zeroize = { workspace = true }
 # Telemetry HTTP client. `ureq` over `reqwest` for the small dep footprint:
 # PostHog ingest is a single fire-and-forget POST with a 3s timeout. Uses
 # rustls (default) so Linux/Windows builds don't require system OpenSSL.
@@ -45,20 +42,12 @@ ureq = { version = "3", features = ["json"] }
 # is used; no sender.
 cua-telemetry = { path = "../../../../cua/crates/cua-telemetry", default-features = false }
 semver = "1"
-# `perception install` and `skills install` unpack .tar.gz archives.
+# `skills install` unpacks .tar.gz archives.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 sha2 = { workspace = true }
 # Edits Codex's config.toml in place for `connect --replace`.
 toml_edit = "0.25"
-ring = "0.17"
-image = { workspace = true }
-# RFB client for `permissions vnc`: VNC password (DES) and Apple Remote
-# Desktop (Diffie-Hellman, MD5, AES) authentication.
-des = "0.8"
-aes = "0.8"
-md-5 = "0.10"
-num-bigint = "0.4"
 rustix = { version = "1.1", features = ["process"] }
 
 # Used by crate::bundle::parent_is_not_launchd() for the TCC
@@ -78,6 +67,7 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Console",
     "Win32_System_Threading",
 ] }
 
@@ -107,6 +97,7 @@ embed-resource = "2"
 cua-driver-testkit = { path = "../cua-driver-testkit" }
 jsonschema = { version = "0.46", default-features = false }
 tokio = { workspace = true, features = ["full"] }
+async-trait = "0.1"
 base64 = { workspace = true }
 serde_yaml_ng = { workspace = true }
 
@@ -115,6 +106,8 @@ serde_yaml_ng = { workspace = true }
 # test owns `org.a11y.Bus` and `org.a11y.atspi.Registry` itself and reads
 # the bus daemon's per-connection statistics.
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+# The Chrome and Hyprland tests read the pixels of a screenshot.
+image = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 platform-windows = { path = "../platform-windows" }

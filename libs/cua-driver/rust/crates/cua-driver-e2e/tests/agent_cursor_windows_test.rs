@@ -17,7 +17,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::ForegroundSentinel;
-use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{ax, harness_app, spawn_in_job, DaemonDriver, Driver};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -45,7 +45,7 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         ],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named_with_overlay("windows-desktop-agent-cursor-px")
+        let mut driver = DaemonDriver::spawn_named_with_overlay("windows-desktop-agent-cursor-px")
             .expect("required source-built driver with cursor overlay did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let target = launch_wpf_window(&mut driver);
@@ -293,7 +293,7 @@ fn agent_cursor_move_does_not_leak_input() {
     );
     execute_case(case, |evidence| {
         let mut driver =
-            McpDriver::spawn_named_with_overlay("windows-desktop-agent-cursor-no-input-leak")
+            DaemonDriver::spawn_named_with_overlay("windows-desktop-agent-cursor-no-input-leak")
                 .expect("required source-built driver with cursor overlay did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let sentinel = ForegroundSentinel::launch(&mut driver);
@@ -332,7 +332,10 @@ fn agent_cursor_move_does_not_leak_input() {
     });
 }
 
-fn window_state(driver: &mut McpDriver, target: TargetWindow) -> cua_driver_testkit::ToolResponse {
+fn window_state(
+    driver: &mut DaemonDriver,
+    target: TargetWindow,
+) -> cua_driver_testkit::ToolResponse {
     let response = driver.call(
         "get_window_state",
         serde_json::json!({
@@ -350,7 +353,7 @@ fn window_state(driver: &mut McpDriver, target: TargetWindow) -> cua_driver_test
 }
 
 fn wait_for_window_text(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     target: TargetWindow,
     expected: &str,
 ) -> cua_driver_testkit::ToolResponse {
@@ -383,7 +386,10 @@ fn assert_required_background_oracles(passed: &[OracleKind]) {
     }
 }
 
-fn launch_normal_window(driver: &mut McpDriver, label: &str) -> (tempfile::TempDir, TargetWindow) {
+fn launch_normal_window(
+    driver: &mut DaemonDriver,
+    label: &str,
+) -> (tempfile::TempDir, TargetWindow) {
     let executable = harness_app("harness-electron", "CuaTestHarness.Electron.exe");
     assert!(
         executable.exists(),
@@ -413,7 +419,7 @@ fn launch_normal_window(driver: &mut McpDriver, label: &str) -> (tempfile::TempD
     (profile, TargetWindow { pid, native_id })
 }
 
-fn launch_wpf_window(driver: &mut McpDriver) -> TargetWindow {
+fn launch_wpf_window(driver: &mut DaemonDriver) -> TargetWindow {
     let executable = harness_app("harness-wpf", "CuaTestHarness.Wpf.exe");
     assert!(
         executable.exists(),
@@ -431,7 +437,7 @@ fn launch_wpf_window(driver: &mut McpDriver) -> TargetWindow {
     TargetWindow { pid, native_id }
 }
 
-fn bring_to_front(driver: &mut McpDriver, target: TargetWindow) {
+fn bring_to_front(driver: &mut DaemonDriver, target: TargetWindow) {
     let response = driver.call(
         "bring_to_front",
         serde_json::json!({"pid": target.pid, "window_id": target.native_id}),

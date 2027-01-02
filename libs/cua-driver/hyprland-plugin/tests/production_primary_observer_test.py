@@ -382,7 +382,7 @@ class ObserverGateTests(unittest.TestCase):
                 candidate = plan()
                 candidate['purpose'] = purpose
                 for i, spec in enumerate(candidate['agents']):
-                    spec.update(name=f'agent-{i}', profile={'mode': 'standard'},
+                    spec.update(name=f'agent-{i}',
                                 bounds={'x': 0, 'y': 0, 'width': 600, 'height': 600})
                 candidate['phases'] = ([{'negative_control': True}] if purpose == 'negative_control' else
                                        [{'agent': i, 'tool': 'press_key', 'arguments': {'key': 'a'}} for i in range(2)])
@@ -418,7 +418,7 @@ class ObserverGateTests(unittest.TestCase):
                 observer.finish.side_effect = finish
                 patch_module(stack, 'production_realapp_proof', run_replacements(self, held, **{
                     'PrimaryObserver': Mock(return_value=observer),
-                    'DirectMCP': Mock(side_effect=agents + [recorder]), 'subprocess.Popen': Mock(return_value=grab),
+                    'DirectDriver': Mock(side_effect=agents + [recorder]), 'subprocess.Popen': Mock(return_value=grab),
                     'subprocess.run': Mock(), 'verify_output': Mock(return_value={'verified': True})}))
                 should_pass = (purpose == 'apps') == (detection == 'passed')
                 self.assertEqual(run(args), 0 if should_pass else 1)

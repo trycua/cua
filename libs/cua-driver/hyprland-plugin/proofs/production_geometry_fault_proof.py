@@ -33,11 +33,11 @@ import time
 from driver_input_live import state, wait_for, wm
 from primary_trace import Trace, analyze
 from production_cancel_proof import (GROUNDING_DISPATCH_RESERVE_NS, MAX_GROUNDING_ATTEMPTS,
-    MAX_GROUNDING_AGE_NS, POINTER_STAGES, PROFILE,
+    MAX_GROUNDING_AGE_NS, POINTER_STAGES,
     RECOVERY_STAGES, active_drags, call_drag, close_owned, grounded_snapshot, validate_app_profile,
     poll_active, prepare_drag, require_recovery_runtimes, stopped_prefix, verify_recovery_cleanup,
     verify_recovery_trace)
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as pointer_grounding
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, app_process_identity,
     check_response, primary_acknowledgement, provenance, require_primary_active, trace_interval)
@@ -49,10 +49,10 @@ def validate_plan(plan):
     assert plan['purpose'] == 'geometry_fault' and plan['disposable'] is True
     assert len(plan['agents']) == 1, 'geometry episode owns one synthetic lane'
     spec = plan['agents'][0]
+    assert 'profile' not in spec, 'the Driver has no permission profiles'
     assert spec['app'] in POINTER_STAGES
     assert spec['pointer_stage'] == POINTER_STAGES[spec['app']] and spec['drag'] == {}
     assert isinstance(spec['name'], str) and spec['name']
-    assert spec.get('profile', PROFILE) == PROFILE
     for target in (spec['target'], plan['foreground']):
         assert set(target) == {'pid', 'window_id'}
         assert all(type(v) is int and v > 1 for v in target.values())
@@ -327,7 +327,7 @@ def run(args):
         def launch(name):
             directory = args.evidence / name
             directory.mkdir()
-            return DirectMCP(args.driver, directory, PROFILE)
+            return DirectDriver(args.driver, directory)
         spec = plan['agents'][0]
         clients.append(launch('agent'))
         assert not clients[0].tool('start_session', {'session': spec['name']}).get('isError')

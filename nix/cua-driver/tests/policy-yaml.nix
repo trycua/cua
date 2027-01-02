@@ -1,4 +1,4 @@
-# NixOS VM integration test for YAML permission-policy enforcement.
+# NixOS VM integration test for the host policy file.
 {
   pkgs,
   cuaDriver,
@@ -9,56 +9,48 @@ let
   testCommand = ''
     set -euo pipefail
     cat > /tmp/policy.yaml <<'POLICY'
+    desktop: false
+    disabled_tools:
+      - type_text
+    POLICY
+    cat > /tmp/retired.yaml <<'POLICY'
     allow:
       tools:
-        - get_config
-      rules:
-        - tool: click
-          constraints:
-            x: { min: 0, max: 1920 }
-            y: { min: 0, max: 1080 }
-    deny:
-      tools:
-        - type_text
+        - click
     POLICY
 
     socket=/tmp/cua-driver-policy-yaml.sock
-    env \
-      CUA_DRIVER_POLICY_FILE=/tmp/policy.yaml \
-      CUA_DRIVER_RS_TELEMETRY_ENABLED=false \
-      cua-driver serve --socket "$socket" --no-permissions-gate --no-overlay \
-      >/tmp/daemon.log 2>&1 &
+    export CUA_DRIVER_RS_TELEMETRY_ENABLED=false
+    # A limit this version does not have must stop it, not be ignored.
+    if CUA_DRIVER_POLICY_FILE=/tmp/retired.yaml \
+      timeout 20 cua-driver serve --socket "$socket" --no-overlay 2>/tmp/retired.log; then
+      echo "served with a retired policy" >&2
+      exit 1
+    fi
+    grep -F /tmp/retired.yaml /tmp/retired.log >/dev/null
+    test ! -e "$socket"
+
+    CUA_DRIVER_POLICY_FILE=/tmp/policy.yaml \
+      cua-driver serve --socket "$socket" --no-overlay >/tmp/daemon.log 2>&1 &
     daemon_pid=$!
-    trap 'kill "$daemon_pid" 2>/dev/null || true; if [[ -n "''${DRIVER_PID:-}" ]]; then kill "$DRIVER_PID" 2>/dev/null || true; fi' EXIT
+    trap 'kill "$daemon_pid" 2>/dev/null || true' EXIT
     for _ in $(seq 1 200); do
       cua-driver status --socket "$socket" >/dev/null 2>&1 && break
       sleep 0.05
     done
-    cua-driver status --socket "$socket" >/dev/null
+    cua-driver status --socket "$socket" | grep -F "type_text off" >/dev/null
 
-    coproc DRIVER {
-      env CUA_DRIVER_RS_TELEMETRY_ENABLED=false \
-        cua-driver mcp --socket "$socket" 2>/tmp/driver.log
+    primitive() {
+      python3 ''${../../../scripts/ci/lib/driver_primitives.py} "$socket" "$@"
     }
-    exec 3>&"''${DRIVER[1]}"
-    exec 4<&"''${DRIVER[0]}"
-
-    request() {
-      printf '%s\n' "$1" >&3
-      IFS= read -r response <&4
-    }
-
-    request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-    jq -e '.id == 1 and .result != null' <<<"$response" >/dev/null
-
-    request '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_config","arguments":{}}}'
-    jq -e '.id == 2 and .error == null and .result != null and .result.isError != true' <<<"$response" >/dev/null
-
-    request '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"type_text","arguments":{"text":"blocked"}}}'
-    jq -e '.id == 3 and .error == null and .result.isError == true and (.result.content[0].text | startswith("Permission denied:"))' <<<"$response" >/dev/null
-
-    request '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"click","arguments":{"x":1921,"y":100}}}'
-    jq -e '.id == 4 and .error == null and .result.isError == true and (.result.content[0].text | startswith("Permission denied:"))' <<<"$response" >/dev/null
+    primitive get_config >/dev/null
+    for call in 'type_text {"text":"blocked"}' 'click {"scope":"desktop","x":5,"y":5}'; do
+      if primitive "''${call%% *}" "''${call#* }" 2>/tmp/refusal; then
+        echo "the policy did not stop $call" >&2
+        exit 1
+      fi
+      grep -F "The host policy" /tmp/refusal >/dev/null
+    done
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -67,7 +59,7 @@ pkgs.testers.runNixOSTest {
   nodes.machine = {
     environment.systemPackages = [
       cuaDriver
-      pkgs.jq
+      pkgs.python3
     ];
   };
 

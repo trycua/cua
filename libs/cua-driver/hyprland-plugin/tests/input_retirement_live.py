@@ -26,9 +26,8 @@ import stat
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 
-from driver_input_live import MCP, journal, state, wait_for, wm
+from driver_input_live import DaemonClient, journal, state, wait_for, wm
 from input_lifecycle_live import validate_plan
 from input_transport_test import connect, exchange
 from lifecycle_evidence import held_release, primary_wire_events, unchanged_primary
@@ -188,7 +187,7 @@ def run(args):
         for name in ("agent", "observer"):
             directory = args.evidence / name
             directory.mkdir()
-            clients.append(MCP(SimpleNamespace(evidence=directory, driver=args.driver, driver_socket=args.driver_socket)))
+            clients.append(DaemonClient(directory, args.driver_socket))
         agent, observer = clients
         bg = snapshot(agent, "background")
         snapshot(observer, "foreground")

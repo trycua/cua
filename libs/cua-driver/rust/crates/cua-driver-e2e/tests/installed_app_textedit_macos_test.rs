@@ -20,7 +20,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Observation, OracleKind,
     Scope, Targeting,
 };
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 const FINDER_BUNDLE: &str = "com.apple.finder";
 const TEXTEDIT_BUNDLE: &str = "com.apple.TextEdit";
@@ -50,7 +50,7 @@ fn unique_marker(prefix: &str) -> String {
 /// WindowServer does not guarantee their order, so prefer visible windows and
 /// select the one that actually exposes the editor instead of assuming
 /// `windows[0]` is the document.
-fn launch_textedit_document(driver: &mut McpDriver) -> TextEditDocument {
+fn launch_textedit_document(driver: &mut DaemonDriver) -> TextEditDocument {
     let launch = driver.call(
         "launch_app",
         serde_json::json!({ "bundle_id": TEXTEDIT_BUNDLE }),
@@ -120,7 +120,7 @@ fn launch_textedit_document(driver: &mut McpDriver) -> TextEditDocument {
 /// editor holds the expected text, and return the editor's token from that
 /// snapshot since each snapshot retires the earlier tokens.
 fn wait_for_editor_text(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     document: &TextEditDocument,
     accept: impl Fn(&str) -> bool,
     expectation: &str,
@@ -158,7 +158,7 @@ fn wait_for_editor_text(
 
 /// The editor's current value in TextEdit window `window_id`, from a fresh
 /// snapshot.
-fn editor_text(driver: &mut McpDriver, pid: i64, window_id: u64) -> String {
+fn editor_text(driver: &mut DaemonDriver, pid: i64, window_id: u64) -> String {
     let state = driver.call(
         "get_window_state",
         serde_json::json!({ "pid": pid, "window_id": window_id }),
@@ -176,7 +176,7 @@ fn editor_text(driver: &mut McpDriver, pid: i64, window_id: u64) -> String {
 }
 
 /// The window id of TextEdit's window titled `title`.
-fn textedit_window_titled(driver: &mut McpDriver, pid: i64, title: &str) -> u64 {
+fn textedit_window_titled(driver: &mut DaemonDriver, pid: i64, title: &str) -> u64 {
     let listed = driver.call("list_windows", serde_json::json!({ "pid": pid }));
     listed.structured()["windows"]
         .as_array()
@@ -334,7 +334,7 @@ fn background_type_on_native_cocoa_is_ax_verified() {
         ],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let document = launch_textedit_document(&mut driver);
@@ -409,7 +409,7 @@ fn foreground_window_hotkey_selects_all_behind_another_app() {
         vec![OracleKind::AxState, OracleKind::Focus],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let document = launch_textedit_document(&mut driver);
@@ -494,7 +494,7 @@ fn foreground_window_hotkey_reaches_an_unfocused_sibling_of_the_frontmost_app() 
         vec![OracleKind::AxState, OracleKind::Focus],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let document = launch_textedit_document(&mut driver);
@@ -577,7 +577,7 @@ fn foreground_window_type_text_never_lands_in_the_focused_sibling() {
         vec![OracleKind::AxState, OracleKind::Focus],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let document = launch_textedit_document(&mut driver);

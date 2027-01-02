@@ -185,7 +185,7 @@ if (-not (Test-Path $env:CUA_TEST_DRIVER_BIN)) {
 $tests = @(
     "standalone_browser_owned_permission_prompt",
     "standalone_browser_cdp_modal",
-    "standalone_browser_existing_profile_standard_refusal",
+    "standalone_browser_existing_profile_policy_refusal",
     "standalone_browser_existing_profile",
     "standalone_browser_remote_debugging_off",
     "standalone_browser_multi_tab",

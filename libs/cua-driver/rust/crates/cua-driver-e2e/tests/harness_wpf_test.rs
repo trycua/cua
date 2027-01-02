@@ -50,7 +50,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::{run_with_background_oracles, ForegroundSentinel};
-use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{ax, harness_app, spawn_in_job, DaemonDriver, Driver, ToolResponse};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, SetCursorPos, SetWindowPos,
@@ -89,12 +89,12 @@ fn harness_exe() -> PathBuf {
 /// pid — defensive against the corner case where a previous test's harness
 /// hasn't been fully reaped and there are briefly two CuaTestHarness.Wpf
 /// windows on the desktop.
-fn launch_harness(driver: &mut McpDriver) -> Option<u32> {
+fn launch_harness(driver: &mut DaemonDriver) -> Option<u32> {
     launch_harness_with_state_file(driver, None)
 }
 
 fn launch_harness_with_state_file(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     state_path: Option<&std::path::Path>,
 ) -> Option<u32> {
     let exe = harness_exe();
@@ -249,9 +249,9 @@ fn harness_wpf_stale_element_token_fails_closed() {
 /// harness pid, a pre-resolved main window_id, and the driver.
 fn with_named_session<F, R>(label: &str, f: F) -> Option<R>
 where
-    F: FnOnce(u32, u64, &mut McpDriver) -> R,
+    F: FnOnce(u32, u64, &mut DaemonDriver) -> R,
 {
-    let mut driver = McpDriver::spawn_named(label)?;
+    let mut driver = DaemonDriver::spawn_named(label)?;
     let pid = launch_harness(&mut driver)?;
     let (wid, _) = driver
         .find_window(pid as i64, "CuaTestHarness WPF")
@@ -259,7 +259,7 @@ where
     Some(f(pid, wid, &mut driver))
 }
 
-fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut McpDriver) -> Observation) {
+fn run_case(case: CaseSpec, test: impl FnOnce(u32, u64, &mut DaemonDriver) -> Observation) {
     let cell_id = case.cell_id.clone();
     let delivery = case.delivery;
     execute_case(case, |evidence| {
@@ -279,7 +279,7 @@ fn run_foreground_case(
     targeting: Targeting,
     route: DriverRoute,
     extra_oracles: Vec<OracleKind>,
-    test: impl FnOnce(u32, u64, &mut McpDriver) -> Vec<OracleKind>,
+    test: impl FnOnce(u32, u64, &mut DaemonDriver) -> Vec<OracleKind>,
 ) {
     let mut case = native_foreground_case("wpf", action, targeting, route);
     case.oracles.extend(extra_oracles);
@@ -295,7 +295,7 @@ fn run_foreground_case(
 fn run_background_case(
     action: &str,
     route: DriverRoute,
-    test: impl FnOnce(u32, u64, &mut McpDriver),
+    test: impl FnOnce(u32, u64, &mut DaemonDriver),
 ) {
     run_case(
         native_background_case("wpf", action, Targeting::Ax, route),
@@ -315,10 +315,10 @@ fn run_background_case(
 }
 
 fn observe_background<R>(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     wid: u64,
-    action: impl FnOnce(&mut McpDriver) -> R,
+    action: impl FnOnce(&mut DaemonDriver) -> R,
 ) -> (R, Vec<OracleKind>) {
     let sentinel = ForegroundSentinel::launch(driver);
     sentinel
@@ -384,7 +384,7 @@ fn harness_wpf_counter_invoke() {
     execute_case(
         background_case("left_click", DriverRoute::UiaInvoke),
         |evidence| {
-            let mut driver = McpDriver::spawn_named("windows-wpf-left-click-ax-background")
+            let mut driver = DaemonDriver::spawn_named("windows-wpf-left-click-ax-background")
                 .expect("required source-built driver did not start");
             *evidence = recording_evidence(driver.recording_dir());
             let pid = launch_harness(&mut driver).expect("required WPF harness did not launch");
@@ -440,7 +440,7 @@ fn harness_wpf_minimized_element_click_refuses_without_side_effects() {
     .expecting_refusal(vec![RefusalCode::WindowMinimized]);
 
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named("windows-wpf-minimized-element-click-refusal")
+        let mut driver = DaemonDriver::spawn_named("windows-wpf-minimized-element-click-refusal")
             .expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let state_dir = tempfile::tempdir().expect("create WPF fixture state directory");
@@ -509,7 +509,7 @@ fn harness_wpf_minimized_element_click_refuses_without_side_effects() {
 fn harness_wpf_left_click_px_background() {
     let case = native_background_case("wpf", "left_click", Targeting::Px, DriverRoute::UiaInvoke);
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named("windows-wpf-left-click-px-background")
+        let mut driver = DaemonDriver::spawn_named("windows-wpf-left-click-px-background")
             .expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let state_dir = tempfile::tempdir().expect("create WPF fixture state directory");
@@ -652,7 +652,7 @@ fn harness_wpf_type_text_foreground_single_line_application_state() {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create isolated WPF state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
 
@@ -720,7 +720,7 @@ fn harness_wpf_type_text_multiline_application_state() {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create isolated WPF state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
 
@@ -882,7 +882,7 @@ fn harness_wpf_type_text_refuses_to_replace_an_unreadable_value() {
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("create WPF fixture state directory");
         let state_path = state_dir.path().join("state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let pid = launch_harness_with_state_file(&mut driver, Some(&state_path))
@@ -945,7 +945,7 @@ fn harness_wpf_type_text_refuses_to_replace_an_unreadable_value() {
 // exercises the click-event-handling path itself, not the
 // background-delivery path (which the counter_invoke test already
 // covers via UIA Invoke).
-fn focus_harness(driver: &mut McpDriver, pid: u32, wid: u64) {
+fn focus_harness(driver: &mut DaemonDriver, pid: u32, wid: u64) {
     let _ = driver.call(
         "bring_to_front",
         serde_json::json!({
@@ -1109,13 +1109,13 @@ fn keyboard_fixture_state(path: &std::path::Path) -> serde_json::Value {
 
 fn run_native_keyboard_case(
     case: CaseSpec,
-    test: impl FnOnce(u32, u64, &std::path::Path, &mut McpDriver) -> Observation,
+    test: impl FnOnce(u32, u64, &std::path::Path, &mut DaemonDriver) -> Observation,
 ) {
     let label = case.cell_id.clone();
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("keyboard fixture state directory");
         let state_path = state_dir.path().join("keyboard.json");
-        let mut driver = McpDriver::spawn_named(&label).expect("source-built driver");
+        let mut driver = DaemonDriver::spawn_named(&label).expect("source-built driver");
         let mut command = Command::new(harness_exe());
         command
             .arg("--winforms-keyboard")
@@ -1498,13 +1498,13 @@ fn harness_wpf_press_key_accelerator() {
 
 fn run_accelerator_case(
     case: CaseSpec,
-    test: impl FnOnce(u32, u64, &std::path::Path, &mut McpDriver) -> Observation,
+    test: impl FnOnce(u32, u64, &std::path::Path, &mut DaemonDriver) -> Observation,
 ) {
     let cell_id = case.cell_id.clone();
     execute_case(case, |evidence| {
         let state_dir = tempfile::tempdir().expect("accelerator fixture state directory");
         let state_path = state_dir.path().join("fixture-state.json");
-        let mut driver = McpDriver::spawn_named(&cell_id)
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
             .expect("required source-built Windows driver did not start");
         driver.set_behavior_recording_state_timeout_ms(5_000);
         *evidence = recording_evidence(driver.recording_dir());

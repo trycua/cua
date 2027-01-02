@@ -25,7 +25,7 @@ The checker reads the cells the run declared in `cases.jsonl`. Each declared cel
 - Xvfb instead of a physical desktop session.
 - The real Electron fixture instead of a user's application.
 - Electron sandbox/GPU disabled, forced accessibility and a fixture CDP port.
-- Disposable driver HOME/XDG state, disabled overlay/permissions gate and testkit unrestricted GUI authorization/approval bypass.
+- Disposable driver HOME/XDG state, and a disabled overlay and permissions gate. No host policy is set.
 - Fixture control only establishes sentinel posture; it does not set the target action result.
 
 These do not certify production admission, interactive consent, physical GPU capture or arbitrary app compatibility. Wayland and Windows remain unverified here; macOS runs in its own [Lume lane](macos-lume.md).

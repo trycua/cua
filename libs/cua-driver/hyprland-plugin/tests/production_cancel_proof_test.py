@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 import proofs_path  # noqa: F401  Puts ../proofs on sys.path.
 from production_cancel_proof import (
-    GROUNDING_DISPATCH_RESERVE_NS, MAX_GROUNDING_AGE_NS, POINTER_SNAPSHOT_LIMITS, PROFILE,
+    GROUNDING_DISPATCH_RESERVE_NS, MAX_GROUNDING_AGE_NS, POINTER_SNAPSHOT_LIMITS,
     active_drags, call_drag, close_owned, grounded_snapshot,
     pair_has_dispatch_budget, poll_active, prepare_drag, prepare_drags, recover_once, run, stopped_prefix,
     terminate_owned, validate_app_profile, validate_plan, verify_cancellation, verify_fresh_observation,
@@ -30,7 +30,7 @@ def plan():
     return {'purpose': 'cancellation', 'kill_agent': 0,
             'foreground': {'pid': 10, 'window_id': 100}, 'primary_point': [100, 100],
             'agents': [{'app': app, 'name': f'agent-{i}', 'target': {'pid': 20 + i, 'window_id': 200 + i},
-                        'bounds': BOUNDS.copy(), 'profile': PROFILE.copy(),
+                        'bounds': BOUNDS.copy(),
                         'drag': {'from_x': 100, 'from_y': 100, 'to_x': 200, 'to_y': 200, 'duration_ms': 2000}}
                        for i, app in enumerate(('calc', 'inkscape'))]}
 
@@ -307,7 +307,6 @@ class RecoveryTests(unittest.TestCase):
                     else:
                         self.assertEqual(attempt(), page)
                         self.assertEqual(result['result'], 'verified')
-                        self.assertEqual(result['policy']['startup_profile'], PROFILE)
                         self.assertNotEqual(result['runtime_pid'], result['victim_pid'])
                         self.assertFalse(result['replayed'])
                         self.assertEqual(result['action']['dispatch_ns'], dispatch_ns)
@@ -858,7 +857,7 @@ class RunnerTests(unittest.TestCase):
                 sibling_effect = {'verified': True, 'app': candidate['agents'][1 - victim]['app'],
                                   'observed_delta': [80, 80] if failure == 'pointer_anchor' else [90, 90]}
                 replacements = {
-                    'provenance': Mock(return_value={'files': {}}), 'DirectMCP': Mock(side_effect=[*agents, observer, fresh]),
+                    'provenance': Mock(return_value={'files': {}}), 'DirectDriver': Mock(side_effect=[*agents, observer, fresh]),
                     'app_process_identity': Mock(return_value={'pid': candidate['agents'][victim]['target']['pid']}),
                     'grounded_snapshot': snapshot, 'subprocess.Popen': Mock(return_value=grab),
                     'primary_acknowledgement': Mock(side_effect=AssertionError('missing HELD')) if failure == 'grab' else Mock(return_value='HELD\n'),
@@ -984,7 +983,7 @@ class RunnerTests(unittest.TestCase):
             root = Path(directory)
             source_plan = root / 'plan.json'
             source_plan.write_text(json.dumps(plan()))
-            with patch('production_cancel_proof.provenance') as origin, patch('production_cancel_proof.DirectMCP') as launch:
+            with patch('production_cancel_proof.provenance') as origin, patch('production_cancel_proof.DirectDriver') as launch:
                 self.assertEqual(run(SimpleNamespace(plan=source_plan, evidence=root / 'evidence', trace_socket=None)), 1)
                 origin.assert_not_called()
                 launch.assert_not_called()

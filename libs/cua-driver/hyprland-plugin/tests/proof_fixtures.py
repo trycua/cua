@@ -154,7 +154,7 @@ def capacity_plan():
     result = {**plan(), 'purpose': 'capacity', 'outputs': []}
     result['agents'].append({'app': 'inkscape', 'target': {'pid': 40, 'window_id': 400}})
     for spec in result['agents']:
-        spec.update(name='same-public-name', profile={'mode': 'standard'},
+        spec.update(name='same-public-name',
                     bounds={'x': 0, 'y': 0, 'width': 600, 'height': 600})
     result['phases'] = [{'agent': index, 'tool': 'click', 'arguments': {'x': 20, 'y': 30}}
                         for index in range(3)]
@@ -167,20 +167,6 @@ def capacity_events(lane):
             ('pointer_button', 100, 200, lane, 1),
             ('pointer_button', 100, 200, lane, 0),
             ('agent_action_end', 100, 200, lane, 0)]
-
-
-def policy_cache_plan():
-    result = capacity_plan()
-    result.update(purpose='policy_cache', agents=result['agents'][:1])
-    result['agents'][0]['profile'].update(manifest='reviewed.yaml', approve_manifest=True)
-    result['phases'] = [
-        {'agent': 0, 'tool': 'click', 'arguments': {'x': 20, 'y': 30}},
-        {'agent': 0, 'tool': 'press_key', 'arguments': {'key': 'ESC'},
-         'expect': {'kind': 'refused', 'reason': 'permission_denied',
-                    'message': "Permission denied: capability manifest denies tool 'press_key'"}},
-        {'agent': 0, 'tool': 'click', 'arguments': {'x': 30, 'y': 40}},
-    ]
-    return result
 
 
 def inkscape_plan(capacity=False):

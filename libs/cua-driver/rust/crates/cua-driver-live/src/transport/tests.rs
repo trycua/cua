@@ -10,6 +10,8 @@ use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+mod desktop;
+
 fn png() -> String {
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes)
@@ -149,7 +151,7 @@ async fn live_attachments_use_native_dimensions_and_inline_only_at_stdio() {
         log.image(encoded);
     }
     let attachments = media::Attachments::Images(std::mem::take(&mut log.images));
-    let result = log.finish(None);
+    let result = log.finish(None, None);
     assert!(result["content"][1].get("data").is_none());
     out.send_with(Response::ok(json!(9), result), attachments)
         .unwrap();
@@ -338,11 +340,13 @@ async fn a_blocked_writer_cannot_delay_actor_revocation() {
             target: Arc::new(super::super::target::Target::unbound()),
             foreground: false,
             allow_focus: false,
+            desktop: false,
+            text_only: false,
             image: Default::default(),
             transport: None,
             scope: super::super::new_scope(),
         };
-        let (mut live, viewer) = super::super::new_session(driver, true);
+        let (mut live, mut viewer) = super::super::new_session(driver, true);
         let (tx, rx) = mpsc::channel(8);
         let (read, writer) = tokio::io::duplex(1);
         let out = Output::open_async(writer, Some(FrameWriter::new().unwrap()));
@@ -366,7 +370,7 @@ async fn a_blocked_writer_cannot_delay_actor_revocation() {
         // No one drains even the initialize response until after Stop.
         tokio::time::timeout(
             Duration::from_secs(1),
-            requests(&mut live, viewer, &out, None, rx),
+            requests(&mut live, &mut viewer, &out, None, rx),
         )
         .await
         .expect("actor waited for output")
@@ -452,6 +456,8 @@ async fn connections_on_one_daemon_do_not_share_live_sessions() {
                 target: Arc::new(super::super::target::Target::unbound()),
                 foreground: false,
                 allow_focus: false,
+                desktop: false,
+                text_only: false,
                 image: Default::default(),
                 transport: Some(transport.into()),
                 scope: super::super::new_scope(),
@@ -488,6 +494,8 @@ fn unselected(sdk: &Arc<cua_driver_sdk::CuaDriver>) -> (Live, preview::Viewer) {
         target: Arc::new(super::super::target::Target::unbound()),
         foreground: false,
         allow_focus: false,
+        desktop: false,
+        text_only: false,
         image: Default::default(),
         transport: None,
         scope: super::super::new_scope(),
@@ -508,7 +516,7 @@ const PING: &str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n";
 /// when the session closed instead.
 async fn replies<const N: usize>(sent: [String; N]) -> [Option<Value>; N] {
     let sdk = crate::sdk_adapter::host_driver();
-    let (mut live, viewer) = unselected(&sdk);
+    let (mut live, mut viewer) = unselected(&sdk);
     let (input, mut requests) = tokio::io::duplex(4096);
     let (output, writer) = tokio::io::duplex(4096);
     let client = async move {
@@ -523,7 +531,7 @@ async fn replies<const N: usize>(sent: [String; N]) -> [Option<Value>; N] {
         replies
     };
     let input = BufReader::new(input);
-    let server = serve_io(&mut live, viewer, None, input, writer, None);
+    let server = serve_io(&mut live, &mut viewer, None, input, writer, None, false);
     let (served, replies) = tokio::join!(server, client);
     served.unwrap();
     sdk.shutdown().await.unwrap();

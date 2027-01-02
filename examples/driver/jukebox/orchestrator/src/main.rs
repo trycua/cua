@@ -419,13 +419,13 @@ fn main() {
     // closer together than that spawns enough cursors to keep up, instead of one
     // cursor falling progressively behind.
     let busy_sec = (GLIDE_MS as f64 + 130.0) / 1000.0;
+    let mut setup = DaemonConn::open(&driver_pipe()).expect("connect to cua-driver serve");
     let mut voices: Vec<Voice> = Vec::new();
     for t in &song.tracks {
         let (assign, pool) = assign_pool(&t.notes, busy_sec, MAX_POOL);
         for k in 0..pool {
             let session = format!("{}_{}", t.session, k);
-            let _ = run_call(
-                &cua,
+            let _ = setup.call(
                 "set_agent_cursor",
                 &format!(r#"{{"session":"{session}","enabled":true}}"#),
             );
@@ -493,7 +493,6 @@ fn main() {
             );
             for ti in 0..plans.len() {
                 let plans = plans.clone();
-                let cua = cua.clone();
                 let playing = playing.clone();
                 let generation = generation.clone();
                 let timing = timing.clone();
@@ -511,8 +510,7 @@ fn main() {
                     // a handler task per connection, so the 6 tracks actuate
                     // concurrently; within a track, clicks are lock-step (the
                     // response marks the actuation moment we measure against).
-                    let pipe = std::env::var("CUA_DRIVER_PIPE")
-                        .unwrap_or_else(|_| r"\\.\pipe\cua-driver".into());
+                    let pipe = driver_pipe();
                     let mut conn = DaemonConn::open(&pipe);
                     for (idx, note) in p.notes.iter().enumerate() {
                         if !playing.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != g
@@ -550,15 +548,10 @@ fn main() {
                                 None => false,
                             };
                             if !ok {
-                                // Reconnect once, else fall back to a one-shot call.
+                                // Reconnect once.
                                 conn = DaemonConn::open(&pipe);
-                                match conn.as_mut() {
-                                    Some(c) => {
-                                        let _ = c.call("click", &args);
-                                    }
-                                    None => {
-                                        let _ = run_call(&cua, "click", &args);
-                                    }
+                                if let Some(c) = conn.as_mut() {
+                                    let _ = c.call("click", &args);
                                 }
                             }
                             // Response received ⇒ the click landed (actuation moment).
@@ -941,12 +934,11 @@ fn load_midi(path: &str) -> Result<Song, String> {
     })
 }
 
-// ── cua-driver call + Win32 helpers ─────────────────────────────────────────────
+// ── daemon + Win32 helpers ──────────────────────────────────────────────────────
 
 /// Print the per-note timing diff: how far each actuation landed from its
 /// scheduled beat (actual − scheduled, ms). `mean`→0 means the adaptive lead
-/// has cancelled the systematic latency; `sd`/`p90` are the residual jitter
-/// (dominated by per-note `cua-driver call` subprocess spawn).
+/// has cancelled the systematic latency; `sd`/`p90` are the residual jitter.
 fn report_timing(errs: &[f64], base_lead_ms: f64) {
     if errs.is_empty() {
         eprintln!("[timing] no notes measured");
@@ -974,24 +966,16 @@ fn report_timing(errs: &[f64], base_lead_ms: f64) {
     );
 }
 
-fn run_call(cua: &PathBuf, tool: &str, json: &str) -> bool {
-    Command::new(cua)
-        .arg("call")
-        .arg(tool)
-        .arg(json)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// The daemon's default pipe, or `CUA_DRIVER_PIPE`.
+fn driver_pipe() -> String {
+    std::env::var("CUA_DRIVER_PIPE").unwrap_or_else(|_| r"\\.\pipe\cua-driver".into())
 }
 
 /// A persistent connection to the `cua-driver serve` daemon over its
 /// line-delimited-JSON named pipe (`\\.\pipe\cua-driver`). The daemon handles
 /// many requests per connection, so holding ONE open per track lets us pipeline
-/// every note's click without paying a `cua-driver call` process spawn per note
-/// — that spawn (tens of ms, high variance) was the entire timing-jitter
-/// source. One connection per track also means tracks dispatch concurrently
+/// every note's click without a process spawn per note. That spawn (tens of ms,
+/// high variance) was the entire timing-jitter source. One connection per track also means tracks dispatch concurrently
 /// server-side (a handler task per connection).
 struct DaemonConn {
     writer: std::fs::File,

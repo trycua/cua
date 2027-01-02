@@ -33,7 +33,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Evidence, Observation,
     OracleKind, Scope, Targeting,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver};
 
 /// WPF harness app (built by `tests/fixtures/build/windows.ps1`). Path mirrors
 /// `shared/scenarios.json`'s `wpf.exe_relative_path`.
@@ -56,7 +56,7 @@ fn element_center(state: &cua_driver_testkit::ToolResponse, id: &str) -> (i64, i
 fn run_desktop_fixture_case(
     action: &str,
     route: DriverRoute,
-    test: impl FnOnce(u32, u64, &str, &str, &mut McpDriver),
+    test: impl FnOnce(u32, u64, &str, &str, &mut DaemonDriver),
 ) {
     let cell_id = format!("windows-wpf-desktop-{action}-px-foreground").replace('_', "-");
     let case = CaseSpec::delivered(
@@ -71,8 +71,8 @@ fn run_desktop_fixture_case(
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {
-        let mut driver =
-            McpDriver::spawn_named(&cell_id).expect("required source-built driver did not start");
+        let mut driver = DaemonDriver::spawn_named(&cell_id)
+            .expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");
         let desktop_session = format!("{cell_id}-desktop");
@@ -115,7 +115,7 @@ fn desktop_scope_capture_returns_screen_dims() {
         vec![OracleKind::Pixels],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named("windows-desktop-state-px-not-applicable")
+        let mut driver = DaemonDriver::spawn_named("windows-desktop-state-px-not-applicable")
             .expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let session = "windows-desktop-state-px-not-applicable-desktop";

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use cua_driver_testkit::{spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{spawn_in_job, DaemonDriver, Driver};
 use serde_json::{json, Value};
 
 const FIXTURE: &str = r#"
@@ -54,7 +54,7 @@ GLib.io_add_watch(sys.stdin, GLib.IO_IN, command)
 Gtk.main()
 "#;
 
-fn capture(driver: &mut McpDriver, pid: u32, window: &Value) -> [u8; 4] {
+fn capture(driver: &mut DaemonDriver, pid: u32, window: &Value) -> [u8; 4] {
     let response = driver.call(
         "get_window_state",
         json!({
@@ -86,7 +86,7 @@ fn capture(driver: &mut McpDriver, pid: u32, window: &Value) -> [u8; 4] {
 
 /// Save the operator's KWin switch in the test driver's own home. The driver
 /// reads it on every call, as `cua-driver kwin-capture on|off` leaves it.
-fn set_kwin_capture(driver: &McpDriver, value: &str) {
+fn set_kwin_capture(driver: &DaemonDriver, value: &str) {
     let dir = driver
         .state_root()
         .expect("isolated driver home")
@@ -121,7 +121,7 @@ fn refused_with(response: &cua_driver_testkit::ToolResponse, code: &str) -> bool
 #[ignore = "requires native KWin Wayland and Python with GTK3; temporarily opens two fullscreen fixtures"]
 fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
     assert_eq!(std::env::var("XDG_SESSION_TYPE").as_deref(), Ok("wayland"));
-    let mut driver = McpDriver::spawn_named_with_env(
+    let mut driver = DaemonDriver::spawn_named_with_env(
         "kwin-native-capture",
         &[("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")],
     )
@@ -236,7 +236,7 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
         wrong_owner.text()
     );
     let covered = &windows[1 - first];
-    let z_index = |driver: &mut McpDriver| {
+    let z_index = |driver: &mut DaemonDriver| {
         let response = driver.call("list_windows", json!({"pid": pid}));
         response.structured()["windows"]
             .as_array()

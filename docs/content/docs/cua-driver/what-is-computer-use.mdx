@@ -20,7 +20,7 @@ An agent can read a computer in two ways, and the best results use both:
 - **The accessibility tree.** Operating systems describe every window to assistive software such as screen readers: each button, field and menu, with its role and label. This tells the agent what can be acted on, and it is compact text.
 - **Screenshots.** A picture shows what the tree leaves out or gets wrong: a canvas, a video, an app that labels nothing. It also lets a vision model check that the result looks right.
 
-In Cua Driver, one call (`get_window_state`) returns the tree and a screenshot of a window together. Each element in the tree gets a token the agent can act on, so it does not have to guess pixel coordinates.
+In Cua Driver, one call (`computer`) returns a screenshot of a window together with its controls, each with a number. The agent acts on a number or a name, so it does not have to guess pixel coordinates.
 
 ## How an agent acts
 

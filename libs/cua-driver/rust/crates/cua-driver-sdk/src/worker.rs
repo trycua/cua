@@ -904,10 +904,7 @@ mod tests {
         allowed_environment_name, inherited_managed_environment_name,
         prevent_console_window_for_host,
     };
-    use crate::{
-        ConfiguredDriverOptions, EmbeddedEnvironmentVariable, RuntimeAuthorizationOptions,
-        SessionPermissionMode,
-    };
+    use crate::{ConfiguredDriverOptions, EmbeddedEnvironmentVariable};
     use cua_driver_core::process::ManagedChild;
     use std::ffi::OsStr;
     #[cfg(target_os = "windows")]
@@ -915,12 +912,11 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn managed_authorization_is_inherited_but_cannot_be_overridden() {
+    fn a_managed_policy_is_inherited_but_cannot_be_overridden() {
         for name in [
-            "CUA_DRIVER_DISABLE_UNRESTRICTED",
+            "CUA_DRIVER_POLICY_FILE",
             "CUA_DRIVER_MANAGED_POLICY_FILE",
             "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
-            "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED",
         ] {
             assert!(inherited_managed_environment_name(name));
             assert!(
@@ -942,16 +938,7 @@ mod tests {
             host_bundle_id: "com.example.host".into(),
             startup_timeout: Duration::from_secs(10),
             shutdown_timeout: Duration::from_secs(2),
-            configured_driver: ConfiguredDriverOptions {
-                authorization: RuntimeAuthorizationOptions {
-                    allowed_modes: vec![SessionPermissionMode::Standard],
-                    compatibility_mode: SessionPermissionMode::Standard,
-                    compatibility_capability_manifest_path: None,
-                    unrestricted_acknowledged: false,
-                    max_session_ttl_seconds: 60,
-                    max_idle_ttl_seconds: 30,
-                },
-            },
+            configured_driver: ConfiguredDriverOptions::default(),
             environment: vec![
                 EmbeddedEnvironmentVariable {
                     name: "CUA_DRIVER_KEY_GAP_MS".into(),

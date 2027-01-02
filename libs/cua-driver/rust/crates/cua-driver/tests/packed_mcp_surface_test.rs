@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! `cua-driver mcp` packs the canonical registry into `apps`, `computer` and
-//! the capability-gated browser batch. `--legacy-mcp`
-//! lists the registry itself, and `--pid` serves `computer` alone. Only
-//! ignored desktop tests list windows or send input.
+//! `cua-driver mcp` serves `apps`, `computer` and `browser`, and `--pid` serves
+//! `computer` alone. Nothing else the driver can do is listed or reachable.
+//! Only ignored desktop tests list windows or send input.
 
-use cua_driver_testkit::{CliDriver, RawDriver};
+use cua_driver_testkit::{DaemonDriver, RawDriver};
 use serde_json::{json, Value};
 
 const MODERN: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
@@ -28,9 +27,7 @@ impl Client {
                 "clientInfo":{"name":"packed-surface-test","version":"0"}}),
         );
         assert_eq!(reply["result"]["serverInfo"]["name"], "cua-driver");
-        if !args.contains(&"--legacy-mcp") {
-            assert_clean_surface(&reply.to_string());
-        }
+        assert_clean_surface(&reply.to_string());
         Some(client)
     }
 
@@ -97,25 +94,16 @@ fn refusal(reply: &Value) -> (i64, &str) {
 }
 
 #[test]
-fn packed_mcp_routes_exactly_the_listed_registry() {
-    let Some(mut legacy) = Client::start(&["--direct", "--legacy-mcp"]) else {
-        return;
-    };
+fn mcp_lists_and_routes_exactly_three_tools() {
     let Some(mut packed) = Client::start(&["--direct"]) else {
         return;
     };
-    let registry = legacy.tools();
-    assert!(names(&registry).contains(&"list_windows"));
-    assert!(!names(&registry).contains(&"computer"));
 
     let tools = packed.tools();
     let listed = names(&tools);
     assert_eq!(listed, ["apps", "computer", "browser"]);
     assert_clean_surface(&json!(tools).to_string());
-    assert!(names(&registry).contains(&"browser_cdp"));
-    let mut expected = vec!["apps", "computer"];
-    if names(&registry).contains(&"browser_cdp") {
-        expected.push("browser");
+    {
         let browser = &tools[2];
         assert_eq!(browser["inputSchema"]["additionalProperties"], false);
         let props = &browser["inputSchema"]["properties"];
@@ -214,11 +202,9 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         }
     }
     let modern: Value = serde_json::from_str(MODERN).unwrap();
-    for name in names(&registry)
-        .into_iter()
-        .filter(|name| name.starts_with("browser_") || *name == "get_browser_state")
-        .chain(["page", "recording"])
-    {
+    let primitives = cua_driver_contract::manifest().tools;
+    let primitives = primitives.iter().map(|tool| tool.name.as_str());
+    for name in primitives.chain(["run_steps", "check_for_update", "page", "recording"]) {
         for meta in [None, Some(&modern)] {
             let mut params = json!({"name":name,"arguments":{}});
             if let Some(meta) = meta {
@@ -228,13 +214,8 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             assert_eq!(refusal(&reply), (-32602, "unknown tool"), "{name} {reply}");
         }
     }
-    assert_eq!(listed, expected);
     let apps = &tools[0]["inputSchema"]["properties"];
-    assert_eq!(
-        apps.get("launch").is_some(),
-        names(&registry).contains(&"launch_app")
-    );
-
+    assert!(apps["launch"].is_object());
     assert_eq!(apps["focus"]["type"], "boolean");
     let capture = &tools[1]["inputSchema"]["properties"];
     assert_eq!(capture["format"]["enum"], json!(["png", "jpeg"]));
@@ -247,9 +228,8 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
     let denied = packed.call("apps", json!({"launch":"Never launch this","focus":true}));
     assert_eq!(text(&denied), text(&reply));
 
-    // Every packed guide is readable, correctly hashed, and free of legacy
-    // browser instructions. Full registry callers retain the full guide.
-    let skills = legacy.request("resources/list", json!({}));
+    // Every guide is readable, correctly hashed, and free of instructions for
+    // tools an agent cannot call.
     let resources = packed.request("resources/list", json!({}));
     let resources = resources["result"]["resources"].as_array().unwrap();
     assert_eq!(resources[0]["uri"], "cua://live/preview");
@@ -274,22 +254,21 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         );
         if uri == "skill://cua-driver/BROWSER.md" {
             assert!(
-                content.contains("Page.navigate")
+                content.contains("\"navigate\"")
                     && !content.contains("sleep_ms")
                     && content.contains("V8")
             );
             assert!(!content.contains("QuickJS") && !content.contains("\"script\""));
-            let full = legacy.request("resources/read", json!({"uri":uri}));
-            assert!(full.to_string().contains("browser_cdp"));
-        } else {
-            assert_eq!(resource, &skills["result"]["resources"][idx]);
         }
     }
 
     // Nothing is selected yet, and a Stop leaves the session usable.
     let reply = packed.call("computer", json!({}));
     assert_eq!(reply["result"]["isError"], true);
-    assert_eq!(text(&reply), "No app selected. Use apps to select an app.");
+    assert_eq!(
+        text(&reply),
+        "No app selected. Use apps to select an app, or target desktop."
+    );
     let reply = packed.call("computer", json!({"stop":true}));
     assert_eq!(reply["result"]["isError"], false);
     assert_eq!(
@@ -300,7 +279,7 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
     assert_eq!(refusal(&reply).0, -32602);
     assert!(refusal(&reply)
         .1
-        .starts_with("Invalid apps request, nothing sent: invalid type"));
+        .contains("needs a PID from apps, or \"desktop\""));
     let reply = packed.call("apps", json!({"select":7,"launch":"Notes"}));
     assert_eq!(reply["result"]["isError"], true);
     assert_eq!(text(&reply), "use either select or launch");
@@ -308,36 +287,19 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         refusal(&packed.call("no_such_tool", json!({}))),
         (-32602, "unknown tool")
     );
-
-    // Unlisted registry calls keep their original protocol semantics.
-    for (name, arguments) in [
-        ("get_recording_state", json!({})),
-        ("get_config", json!({})),
-        ("get_config", json!([])),
-        ("run_steps", json!({})),
-    ] {
-        for meta in [None, Some(&modern)] {
-            let mut params = json!({"name":name,"arguments":arguments});
-            if let Some(meta) = meta {
-                params["_meta"] = meta.clone();
-            }
-            let expected = legacy.request("tools/call", params.clone());
-            let actual = packed.request("tools/call", params);
-            assert_eq!(actual.get("result"), expected.get("result"), "{name}");
-            assert_eq!(actual.get("error"), expected.get("error"), "{name}");
-        }
-    }
 }
 
 #[test]
-fn packed_inventory_is_identical_across_session_preferences() {
+fn the_inventory_is_identical_across_session_preferences() {
     let Some(mut client) = Client::start(&["--direct"]) else {
         return;
     };
     let expected = client.tools();
     for options in [
         &["--direct", "--allow-foreground"][..],
-        &["--foreground"],
+        &["--direct", "--foreground"],
+        &["--direct", "--allow-desktop"],
+        &["--direct", "--live"],
         &[
             "--direct",
             "--image-format",
@@ -353,7 +315,13 @@ fn packed_inventory_is_identical_across_session_preferences() {
             assert!(refusal(&bad).1.contains("image:true"), "{bad}");
         } else {
             let reply = client.call("apps", json!({"focus":true}));
-            assert_eq!(text(&reply), "focus requires select or launch");
+            let allowed = options.iter().any(|option| option.contains("foreground"));
+            let expected = if allowed {
+                "focus requires select or launch"
+            } else {
+                "Window focus is disabled."
+            };
+            assert!(text(&reply).starts_with(expected), "{options:?}: {reply}");
         }
     }
 }
@@ -391,8 +359,8 @@ fn pid_serves_only_the_live_computer_tool() {
 /// Neither may end the session, and with it every tool, over a long text.
 #[test]
 fn a_long_request_is_answered_and_keeps_the_session() {
-    let daemon = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
-    let socket = daemon.daemon_socket().expect("test daemon");
+    let daemon = DaemonDriver::spawn_with_binary(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    let socket = daemon.socket();
     for args in [&["--direct"][..], &["--socket", socket]] {
         let Some(mut packed) = Client::start(args) else {
             return;
@@ -413,253 +381,54 @@ fn a_long_request_is_answered_and_keeps_the_session() {
     }
 }
 
-#[cfg(unix)]
+/// What agent configurations written by host apps run, old and new.
 #[test]
-fn mcp_with_explicit_socket_serves_packed_surface_by_default_and_legacy_when_opted_out() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    let tmp = tempfile::Builder::new()
-        .prefix("cua-sock-packed-")
-        .tempdir_in("/tmp")
-        .expect("tempdir");
-    let socket = tmp.path().join("daemon.sock");
-    let home = tmp.path().join("home");
-    let driver_home = tmp.path().join("driver-home");
-    std::fs::create_dir_all(&home).unwrap();
-    let driver = env!("CARGO_BIN_EXE_cua-driver");
-
-    let mut daemon = Command::new(driver)
-        .args([
-            "serve",
-            "--socket",
-            socket.to_str().unwrap(),
-            "--no-permissions-gate",
-            "--no-overlay",
-        ])
-        .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", &driver_home)
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn serve");
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if UnixStream::connect(&socket).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "daemon socket never came up");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    let list_tools = |extra_args: &[&str]| -> Vec<String> {
-        let mut child = Command::new(driver)
-            .args(["mcp", "--socket", socket.to_str().unwrap()])
-            .args(extra_args)
-            .env("HOME", &home)
-            .env("CUA_DRIVER_RS_HOME", &driver_home)
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn mcp --socket");
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut send_recv = |req: Value| -> Value {
-            writeln!(stdin, "{req}").unwrap();
-            stdin.flush().unwrap();
-            let mut line = String::new();
-            let n = stdout.read_line(&mut line).unwrap();
-            assert!(n > 0, "EOF waiting for MCP reply");
-            serde_json::from_str(&line).expect("mcp json")
-        };
-        let init = send_recv(json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "socket-packed-test", "version": "0"}
-            }
-        }));
-        assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
-        if extra_args.is_empty() {
-            let instructions = init["result"]["instructions"].as_str().unwrap();
-            assert!(
-                instructions.contains("grant_required")
-                    && instructions.contains("--grant existing-profile"),
-                "{instructions}"
-            );
-        }
-        let listed = send_recv(json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        }));
-        drop(stdin);
-        let output = child.wait_with_output().expect("wait mcp");
-        assert!(
-            output.status.success(),
-            "mcp {extra_args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+fn every_way_to_reach_a_daemon_serves_the_same_three_tools() {
+    let daemon = DaemonDriver::spawn_with_binary(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    let socket = daemon.socket();
+    for args in [
+        &["--socket", socket][..],
+        &["--embedded", "--socket", socket],
+        &["--live", "--embedded", "--socket", socket],
+        &["--foreground", "--socket", socket],
+    ] {
+        let mut client = Client::start(args).unwrap();
+        assert_eq!(
+            names(&client.tools()),
+            ["apps", "computer", "browser"],
+            "{args:?}"
         );
-        listed["result"]["tools"]
-            .as_array()
-            .expect("tools array")
-            .iter()
-            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-            .collect()
-    };
-
-    assert_eq!(list_tools(&[]), ["apps", "computer", "browser"]);
-    let legacy = list_tools(&["--legacy-mcp"]);
-    assert!(
-        legacy.iter().any(|name| name == "list_windows"),
-        "{legacy:?}"
-    );
-    assert!(!legacy.iter().any(|name| name == "computer"), "{legacy:?}");
-
-    assert!(
-        daemon.try_wait().unwrap().is_none(),
-        "explicit --socket clients must not stop the daemon"
-    );
-
-    let stop = Command::new(driver)
-        .args(["stop", "--socket", socket.to_str().unwrap()])
-        .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", &driver_home)
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .output()
-        .expect("stop daemon");
-    assert!(stop.status.success(), "{stop:?}");
-    let _ = daemon.wait();
+    }
 }
 
+/// A proxy whose client sent a request it cannot answer by id still ends with
+/// that client.
 #[test]
-fn packed_browser_denies_isolated_profiles_outside_capability_manifest() {
-    use std::io::{BufRead, BufReader, Write};
+fn an_uncorrelatable_request_cannot_keep_the_proxy_alive() {
+    use std::io::{BufRead as _, BufReader, Write as _};
     use std::process::{Command, Stdio};
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let driver = env!("CARGO_BIN_EXE_cua-driver");
-    let home = tmp.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-
-    for (label, browser_yaml, denied_profiles) in [
-        (
-            "existing-only",
-            "    existing_profiles: [{pid: 42, window_id: 7}]",
-            vec!["isolated", "isolated:work"],
-        ),
-        (
-            "existing-kind-only",
-            "    profiles:\n      - kind: existing_profile",
-            vec!["isolated", "isolated:work"],
-        ),
-        (
-            "isolated-new-only",
-            "    profiles:\n      - kind: isolated_new",
-            vec!["isolated:work"],
-        ),
-        (
-            "isolated-named-only",
-            "    profiles:\n      - kind: isolated_named",
-            vec!["isolated"],
-        ),
-    ] {
-        let manifest_path = tmp.path().join(format!("{label}.yaml"));
-        std::fs::write(
-            &manifest_path,
-            format!(
-                r#"
-version: 3
-expires_after: 1h
-idle_timeout: 5m
-resources:
-  browser:
-{browser_yaml}
-allow:
-  tools: [browser_prepare, get_browser_state, browser_cdp]
-"#
-            ),
-        )
+    let daemon = DaemonDriver::spawn_with_binary(env!("CARGO_BIN_EXE_cua-driver")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .args(["mcp", "--socket", daemon.socket()])
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
-        let mut child = Command::new(driver)
-            .args(["mcp", "--direct"])
-            .env("HOME", &home)
-            .env(
-                "CUA_DRIVER_RS_HOME",
-                tmp.path().join(format!("home-{label}")),
-            )
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
-            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-            .env("CUA_DRIVER_PERMISSION_MODE", "bounded")
-            .env("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &manifest_path)
-            .env("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn direct packed mcp");
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut send_recv = |id: u64, method: &str, params: Value| -> Value {
-            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-            writeln!(stdin, "{req}").unwrap();
-            stdin.flush().unwrap();
-            let mut line = String::new();
-            let n = stdout.read_line(&mut line).unwrap();
-            assert!(n > 0, "{label}: EOF waiting for {method}");
-            serde_json::from_str(&line).expect("mcp json")
-        };
-        let init = send_recv(
-            1,
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "manifest-isolated-test", "version": "0"}
-            }),
-        );
-        assert_eq!(
-            init["result"]["serverInfo"]["name"], "cua-driver",
-            "{label}: {init}"
-        );
-        for (idx, profile) in denied_profiles.into_iter().enumerate() {
-            let reply = send_recv(
-                idx as u64 + 2,
-                "tools/call",
-                json!({"name": "browser", "arguments": {"profile": profile}}),
-            );
-            assert_eq!(
-                reply["result"]["isError"], true,
-                "{label} / {profile}: {reply}"
-            );
-            let body = text(&reply);
-            assert!(
-                body.contains("outside the capability manifest")
-                    || body.contains("permission_denied"),
-                "{label} / {profile}: {reply}"
-            );
-        }
-        drop(stdin);
-        let output = child.wait_with_output().expect("wait child");
-        assert!(
-            output.status.success(),
-            "{label}: stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":[],"method":"server/discover","params":{}})
+    )
+    .unwrap();
+    let reply: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(reply["error"]["code"], -32600);
+    assert_eq!(reply["id"], Value::Null);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(lines.next().is_none());
 }
 
 #[cfg(target_os = "linux")]

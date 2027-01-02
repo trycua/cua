@@ -13,7 +13,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Evidence, Observation,
     OracleKind, Scope, Targeting,
 };
-use cua_driver_testkit::{ax, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{ax, DaemonDriver, Driver, ToolResponse};
 use cursor_overlay::{BADGE_CENTER_X, BADGE_HEIGHT, BADGE_MAX_WIDTH, BADGE_TOP};
 use image::RgbaImage;
 
@@ -983,7 +983,7 @@ fn session_cursor_follows_a_desktop_scope_keyboard_first_action() {
     });
 }
 
-fn agent_cursor_state(driver: &mut McpDriver, session: &str) -> serde_json::Value {
+fn agent_cursor_state(driver: &mut DaemonDriver, session: &str) -> serde_json::Value {
     let response = driver.call(
         "get_agent_cursor_state",
         serde_json::json!({"session": session}),
@@ -997,7 +997,7 @@ fn agent_cursor_state(driver: &mut McpDriver, session: &str) -> serde_json::Valu
 }
 
 /// Centre of the target window's `list_windows` bounds.
-fn window_centre(driver: &mut McpDriver, pid: u32, window_id: u64) -> (f64, f64) {
+fn window_centre(driver: &mut DaemonDriver, pid: u32, window_id: u64) -> (f64, f64) {
     let windows = driver.call("list_windows", serde_json::json!({"pid": pid}));
     let window = windows.structured()["windows"]
         .as_array()
@@ -1078,14 +1078,14 @@ fn native_fixture() -> NativeFixture {
 }
 
 /// Launch the fixture and return the pid and id of its main window.
-fn launch_native_fixture(driver: &mut McpDriver, fixture: &NativeFixture) -> (u32, u64) {
+fn launch_native_fixture(driver: &mut DaemonDriver, fixture: &NativeFixture) -> (u32, u64) {
     assert!(
         fixture.executable.exists(),
         "required {} harness is missing at {:?}; run the fixture build",
         fixture.toolkit,
         fixture.executable
     );
-    let listed_window_ids = |driver: &mut McpDriver| -> std::collections::HashSet<u64> {
+    let listed_window_ids = |driver: &mut DaemonDriver| -> std::collections::HashSet<u64> {
         driver
             .call("list_windows", serde_json::json!({}))
             .structured()["windows"]
@@ -1321,7 +1321,7 @@ fn chroma([red, green, blue, _]: [u8; 4]) -> u8 {
 /// Native Wayland compositors draw the cursor into the captured output; there
 /// the Driver must say so instead of claiming a clean capture.
 fn assert_driver_capture_excludes_overlay(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     baseline: &RgbaImage,
     cursor_frame: &RgbaImage,
     logical_x: f64,
@@ -1424,13 +1424,13 @@ fn wayland_session() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-fn capture_desktop_png(driver: &mut McpDriver) -> (Vec<u8>, f64, f64) {
+fn capture_desktop_png(driver: &mut DaemonDriver) -> (Vec<u8>, f64, f64) {
     let (png, width, height, _) = capture_desktop_png_with_report(driver);
     (png, width, height)
 }
 
 fn capture_desktop_png_with_report(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
 ) -> (Vec<u8>, f64, f64, serde_json::Value) {
     let response = driver.call("get_desktop_state", serde_json::json!({}));
     assert!(
@@ -1464,7 +1464,7 @@ fn capture_desktop_png_with_report(
     (png, width, height, report)
 }
 
-fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) -> Vec<u8> {
+fn capture_cursor_oracle_png(driver: &mut DaemonDriver, width: f64, height: f64) -> Vec<u8> {
     #[cfg(target_os = "linux")]
     {
         // Native Wayland has no X11 DISPLAY to hand to x11grab. The display
@@ -1536,7 +1536,7 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) ->
 /// at least `min_matches` turns for `tool` have been recorded so a follow-up
 /// turn never reads an earlier turn's `after.png`.
 #[cfg(target_os = "macos")]
-fn recorded_turn_screenshot(driver: &McpDriver, tool: &str, min_matches: usize) -> Vec<u8> {
+fn recorded_turn_screenshot(driver: &DaemonDriver, tool: &str, min_matches: usize) -> Vec<u8> {
     let recording_dir = driver
         .recording_dir()
         .expect("showcase recording directory")
@@ -1605,7 +1605,7 @@ fn read_recorded_turn_screenshot(
     })
 }
 
-fn call_ok(driver: &mut McpDriver, tool: &str, arguments: serde_json::Value) {
+fn call_ok(driver: &mut DaemonDriver, tool: &str, arguments: serde_json::Value) {
     let response = driver.call(tool, arguments);
     assert!(!response.is_error(), "{tool} failed: {}", response.text());
 }
@@ -1628,22 +1628,23 @@ fn settle(milliseconds: u64) {
 /// A second driver, without an overlay of its own, to see what a user sees in a
 /// Wayland session: KWin leaves the windows of the process that asks out of its
 /// captures, and grants them to no other program.
-fn spawn_screen_reader() -> McpDriver {
-    McpDriver::spawn_unrecorded().expect("start the driver that reads the screen")
+fn spawn_screen_reader() -> DaemonDriver {
+    DaemonDriver::spawn_unrecorded().expect("start the driver that reads the screen")
 }
 
-fn spawn_driver() -> McpDriver {
+fn spawn_driver() -> DaemonDriver {
     spawn_driver_named(CELL_ID)
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_driver_named(cell_id: &str) -> McpDriver {
-    McpDriver::spawn_macos_daemon_proxy_named(cell_id).expect("start installed macOS daemon proxy")
+fn spawn_driver_named(cell_id: &str) -> DaemonDriver {
+    DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
+        .expect("start installed macOS daemon proxy")
 }
 
 #[cfg(not(target_os = "macos"))]
-fn spawn_driver_named(cell_id: &str) -> McpDriver {
-    McpDriver::spawn_named_with_overlay(cell_id)
+fn spawn_driver_named(cell_id: &str) -> DaemonDriver {
+    DaemonDriver::spawn_named_with_overlay(cell_id)
         .expect("start source-built driver with native cursor overlay")
 }
 

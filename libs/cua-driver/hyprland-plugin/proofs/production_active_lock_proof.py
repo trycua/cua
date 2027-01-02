@@ -29,12 +29,12 @@ import time
 from desktop_faults import _identity
 from driver_input_live import state, wait_for, wm
 from primary_trace import analyze
-from production_cancel_proof import (MAX_GROUNDING_AGE_NS, PROFILE, active_drags,
+from production_cancel_proof import (MAX_GROUNDING_AGE_NS, active_drags,
     close_owned, grounded_snapshot, poll_active, prepare_drag, stopped_prefix,
     verify_recovery_cleanup, verify_recovery_trace)
 from production_lock_refusal_proof import (LOCK_MS, LockFixture, click_once,
     settle_locked, stable_status, validate_plan as lock_plan, verify_runtimes)
-from production_mcp import DirectMCP, stop_process
+from direct_driver import DirectDriver, stop_process
 import production_pointer_grounding as pointer_grounding
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, capacity_lane,
     check_response, primary_acknowledgement, provenance, require_primary_active,
@@ -273,7 +273,7 @@ def run(args):
     def launch(name):
         directory = args.evidence / name
         directory.mkdir()
-        client = DirectMCP(args.driver, directory, PROFILE)
+        client = DirectDriver(args.driver, directory)
         clients.append(client)
         verify_runtimes(clients)
         report['runtime_pids'].append(client.process.pid)

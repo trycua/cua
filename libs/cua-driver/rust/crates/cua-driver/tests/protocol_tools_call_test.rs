@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Per-tool `tools/call` integration tests.
+//! Per-primitive integration tests.
 //!
-//! Drives the real tools end-to-end over JSON-RPC: list_apps, get_config /
+//! Drives the real primitives end-to-end over the daemon socket: list_apps, get_config /
 //! check_permissions, list_windows, screen size / cursor position, and
 //! window-state AX mode. Split out of the old monolithic `mcp_protocol_test.rs`; mac/windows
 //! pairs merge into one fn and branch only where the platforms differ
@@ -20,44 +20,27 @@
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::DaemonDriver;
 #[cfg(target_os = "windows")]
-use cua_driver_testkit::{Driver, McpDriver};
-
-fn spawn_unrestricted() -> Option<RawDriver> {
-    RawDriver::spawn_with_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ])
-}
+use cua_driver_testkit::Driver;
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[ignore = "host desktop: enumerates the real running and installed apps; the Windows canonical runner selects it"]
 fn tools_call_list_apps() {
-    let Some(mut d) = spawn_unrestricted() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
     // Initialize.
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
     // Call list_apps.
-    d.send(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": { "name": "list_apps", "arguments": {} }
-    }));
     let started = std::time::Instant::now();
-    let resp = d.recv();
+    let resp = d.call_raw("list_apps", serde_json::json!({}));
     assert!(
         started.elapsed() < std::time::Duration::from_secs(8),
         "list_apps exceeded its optional installed-app discovery budget: {:?}",
         started.elapsed()
     );
-    assert_eq!(resp["id"], 2);
     assert!(resp["result"]["content"].is_array());
     if cfg!(target_os = "windows") {
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
@@ -87,11 +70,8 @@ fn tools_call_list_apps() {
 
 #[test]
 #[cfg(target_os = "windows")]
-fn launch_unknown_app_is_bounded_and_keeps_mcp_session_responsive() {
-    let Some(mut driver) = McpDriver::spawn_with_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ]) else {
+fn launch_unknown_app_is_bounded_and_keeps_the_session_responsive() {
+    let Some(mut driver) = DaemonDriver::spawn() else {
         return;
     };
     let missing_name = format!("CuaMissingAppIssue2856_{}.exe", std::process::id());
@@ -146,10 +126,7 @@ fn launch_unknown_app_is_bounded_and_keeps_mcp_session_responsive() {
 #[cfg(target_os = "windows")]
 #[ignore = "requires an interactive Windows desktop with Microsoft Edge installed"]
 fn launch_edge_from_apps_folder_registration() {
-    let Some(mut driver) = McpDriver::spawn_with_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ]) else {
+    let Some(mut driver) = DaemonDriver::spawn() else {
         return;
     };
 
@@ -177,18 +154,11 @@ fn launch_edge_from_apps_folder_registration() {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn get_config_and_check_permissions() {
-    let Some(mut d) = spawn_unrestricted() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"get_config","arguments":{}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("get_config", serde_json::json!({}));
     assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
     if cfg!(target_os = "windows") {
         assert_eq!(resp["result"]["structuredContent"]["platform"], "windows");
@@ -196,11 +166,7 @@ fn get_config_and_check_permissions() {
         assert_eq!(resp["result"]["structuredContent"]["platform"], "macos");
     }
 
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"check_permissions","arguments":{"prompt":false}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("check_permissions", serde_json::json!({"prompt":false}));
     assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
     if cfg!(target_os = "windows") {
         let sc = &resp["result"]["structuredContent"];
@@ -249,11 +215,10 @@ fn get_config_and_check_permissions() {
     }
 
     // set_config — change max_image_dimension and verify get_config reflects it.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"set_config","arguments":{"max_image_dimension": 1920}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw(
+        "set_config",
+        serde_json::json!({"max_image_dimension": 1920}),
+    );
     assert!(
         resp["error"].is_null(),
         "Protocol error from set_config: {resp:?}"
@@ -264,11 +229,7 @@ fn get_config_and_check_permissions() {
     }
 
     // get_config should now reflect the updated value.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"get_config","arguments":{}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("get_config", serde_json::json!({}));
     assert_eq!(
         resp["result"]["structuredContent"]["max_image_dimension"], 1920,
         "get_config should reflect max_image_dimension change"
@@ -283,27 +244,14 @@ fn get_config_and_check_permissions() {
 fn get_window_state_walk_defaults_persist_across_daemons() {
     let home = tempfile::tempdir().expect("temp home");
     let home = home.path().to_str().expect("utf-8 temp home").to_owned();
-    let spawn = || {
-        RawDriver::spawn_with_env(&[
-            ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-            ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-            ("HOME", &home),
-        ])
-    };
-    let call = |d: &mut RawDriver, id: u64, name: &str, arguments: serde_json::Value| {
-        d.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":name,"arguments":arguments}
-        }));
-        d.recv()["result"].clone()
+    let spawn = || DaemonDriver::spawn_with_env(&[("HOME", &home)]);
+    let call = |d: &mut DaemonDriver, name: &str, arguments: serde_json::Value| {
+        d.call_raw(name, arguments)["result"].clone()
     };
     let Some(mut d) = spawn() else {
         return;
     };
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    let built_in = call(&mut d, 2, "get_config", serde_json::json!({}));
+    let built_in = call(&mut d, "get_config", serde_json::json!({}));
     assert_eq!(
         built_in["structuredContent"]["get_window_state"],
         serde_json::json!({
@@ -318,7 +266,6 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
     // is not saved either.
     let refused = call(
         &mut d,
-        3,
         "set_config",
         serde_json::json!({"get_window_state.max_depth": 26, "cursor.badges": "off"}),
     );
@@ -327,7 +274,7 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         refused["content"][0]["text"],
         "get_window_state.max_depth must be a whole number from 1 to 25, or 0 or default to clear it; got 26"
     );
-    let unchanged = call(&mut d, 5, "get_config", serde_json::json!({}));
+    let unchanged = call(&mut d, "get_config", serde_json::json!({}));
     assert_eq!(
         unchanged["structuredContent"]["cursor"]["badges"],
         built_in["structuredContent"]["cursor"]["badges"],
@@ -340,7 +287,6 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
 
     let set = call(
         &mut d,
-        4,
         "set_config",
         serde_json::json!({
             "get_window_state.max_elements": 1500,
@@ -349,16 +295,15 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         }),
     );
     assert_ne!(set["isError"], true, "{set}");
-    let listed_timeout = |d: &mut RawDriver| {
-        d.send(&serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}));
-        let list = d.recv();
+    let listed_timeout = |d: &mut DaemonDriver| {
+        let list = d.list_raw();
         let tool = list["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .find(|tool| tool["name"] == "get_window_state")
             .unwrap();
-        tool["inputSchema"]["properties"]["timeout_ms"].clone()
+        tool["input_schema"]["properties"]["timeout_ms"].clone()
     };
     let timeout = listed_timeout(&mut d);
     assert_eq!(timeout["default"], 8500);
@@ -368,9 +313,7 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
     let Some(mut d) = spawn() else {
         panic!("second daemon over the same home did not start");
     };
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-    let saved = call(&mut d, 2, "get_config", serde_json::json!({}));
+    let saved = call(&mut d, "get_config", serde_json::json!({}));
     assert_eq!(
         saved["structuredContent"]["get_window_state"],
         serde_json::json!({
@@ -383,7 +326,6 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
 
     call(
         &mut d,
-        3,
         "set_config",
         serde_json::json!({
             "get_window_state.max_elements": 0,
@@ -392,7 +334,7 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         }),
     );
     assert_eq!(listed_timeout(&mut d)["default"], 1000);
-    let cleared = call(&mut d, 4, "get_config", serde_json::json!({}));
+    let cleared = call(&mut d, "get_config", serde_json::json!({}));
     assert_eq!(
         cleared["structuredContent"]["get_window_state"],
         built_in["structuredContent"]["get_window_state"]
@@ -404,18 +346,11 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
 #[ignore = "host desktop: lists every real window; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn list_windows_structured_content() {
     //! Verify list_windows returns structuredContent.windows array with expected fields.
-    let Some(mut d) = spawn_unrestricted() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("list_windows", serde_json::json!({}));
     assert!(resp["error"].is_null(), "Protocol error: {resp:?}");
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
@@ -444,19 +379,15 @@ fn list_windows_structured_content() {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[ignore = "host desktop: reads the real display and cursor; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn desktop_display_and_pointer_metadata() {
-    let Some(mut d) = spawn_unrestricted() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
     // display metadata
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"get_desktop_state","arguments":{"metadata_only":"display"}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw(
+        "get_desktop_state",
+        serde_json::json!({"metadata_only":"display"}),
+    );
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
         "display metadata failed: {resp:?}"
@@ -472,11 +403,10 @@ fn desktop_display_and_pointer_metadata() {
     );
 
     // pointer metadata
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"get_desktop_state","arguments":{"metadata_only":"pointer"}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw(
+        "get_desktop_state",
+        serde_json::json!({"metadata_only":"pointer"}),
+    );
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
         "pointer metadata failed: {resp:?}"
@@ -499,18 +429,11 @@ fn get_window_state_returns_both_with_opt_out() {
     //! Perception is mode-agnostic: get_window_state returns BOTH the tree AND a
     //! screenshot by default, and
     //! `include_screenshot:false` is the opt-out that returns the tree only.
-    let Some(mut d) = spawn_unrestricted() else {
+    let Some(mut d) = DaemonDriver::spawn() else {
         return;
     };
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{}}
-    }));
-    let resp = d.recv();
+    let resp = d.call_raw("list_windows", serde_json::json!({}));
     let windows = resp["result"]["structuredContent"]["windows"].as_array();
     let first_win = windows.and_then(|a| {
         a.iter()
@@ -525,13 +448,12 @@ fn get_window_state_returns_both_with_opt_out() {
     let wid = win["window_id"].as_u64().unwrap();
 
     // The default response includes both the tree and a screenshot.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"get_window_state","arguments":{
+    let resp = d.call_raw(
+        "get_window_state",
+        serde_json::json!({
             "pid": pid, "window_id": wid
-        }}
-    }));
-    let resp = d.recv();
+        }),
+    );
     assert!(
         resp["error"].is_null(),
         "Protocol error from get_window_state: {resp:?}"
@@ -569,13 +491,12 @@ fn get_window_state_returns_both_with_opt_out() {
     }
 
     // OPT-OUT: include_screenshot:false → tree only, NO image / no screenshot_width.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"get_window_state","arguments":{
+    let tree_only = d.call_raw(
+        "get_window_state",
+        serde_json::json!({
             "pid": pid, "window_id": wid, "include_screenshot": false
-        }}
-    }));
-    let tree_only = d.recv();
+        }),
+    );
     assert!(
         tree_only["error"].is_null(),
         "Protocol error from tree-only get_window_state: {tree_only:?}"

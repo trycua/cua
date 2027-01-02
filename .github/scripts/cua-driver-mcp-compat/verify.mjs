@@ -15,31 +15,16 @@ const DRIVER = process.env.CUA_DRIVER_BINARY
   ? resolve(process.env.CUA_DRIVER_BINARY)
   : null;
 const EXPECTED_VERSION = process.env.CUA_DRIVER_EXPECTED_VERSION;
-const EXPECTED_TOOLS = sorted([
-  ...EXPECTED.baseTools,
-  ...(EXPECTED.platformTools[process.platform] ?? []),
-]);
-const EXPECTED_OUTPUT_SCHEMA_COUNT =
-  EXPECTED.outputSchemaCountByPlatform[process.platform];
-// The registry itself, and the default packed surface over the same registry.
 const SURFACES = [
   {
-    label: "legacy",
-    args: ["mcp", "--direct", "--legacy-mcp"],
-    tools: EXPECTED_TOOLS,
-    outputSchemas: EXPECTED_OUTPUT_SCHEMA_COUNT,
-  },
-  {
-    label: "packed",
+    label: "direct",
     args: ["mcp", "--direct"],
-    tools: sorted(EXPECTED.packedTools),
+    tools: sorted(EXPECTED.tools),
     outputSchemas: 0,
   },
 ];
 export const PROBE_ENV = {
   ...process.env,
-  CUA_DRIVER_PERMISSION_MODE: "unrestricted",
-  CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS: "1",
   CUA_DRIVER_RS_TELEMETRY_ENABLED: "false",
   CUA_DRIVER_RS_UPDATE_CHECK: "false",
   CUA_TELEMETRY: "0",
@@ -58,8 +43,6 @@ const RAW_STDERR_MAX_CHARS = 16 * 1024;
 const CODEX_MAX_NOTIFICATIONS = 200;
 export const CODEX_RUST_LOG = "codex_mcp=info,codex_rmcp_client=info";
 export const CODEX_FORWARDED_ENV_KEYS = [
-  "CUA_DRIVER_PERMISSION_MODE",
-  "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS",
   "CUA_DRIVER_RS_TELEMETRY_ENABLED",
   "CUA_DRIVER_RS_UPDATE_CHECK",
   "CUA_TELEMETRY",

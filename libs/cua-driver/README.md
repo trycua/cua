@@ -2,40 +2,20 @@
 
 Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
 
-See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
-stdio profile, legacy compatibility, and bundled skill resources.
-
-## Optional visual perception (frozen: no new work)
-
-The default MIT-licensed Driver works without model artifacts. An explicitly
-installed `cua-perception` extension can parse one retained native window or
-desktop screenshot into model-neutral text and icon regions. Capture and input
-authority remain in Driver, and a region-derived pixel click must carry the
-same one-use `capture_id` as the observation.
-
-See the [extension and runtime contract](docs/perception-extension.md) for
-installation, failure, capture, and action boundaries.
-
-> [!WARNING]
-> The extension is not MIT licensed. Its OmniParser icon detector is
-> AGPL-3.0-only. Installing the extension does not change the Driver's MIT
-> license. However, redistributing the extension, or offering it to users over a
-> network, can require you to provide the AGPL corresponding source. If your
-> organization does not accept AGPL components, do not install the extension.
-> Read the [third-party notices and precautions](docs/perception-third-party-notices.md)
-> before you install, redistribute, or host it.
-
-For offline inspection of an existing PNG, the CLI also provides a local-only
-mode:
+Three tools cover everything: `apps` chooses what to work on, `computer` sees and
+controls it, and `browser` works in web pages. They are the same over MCP and on
+the command line:
 
 ```bash
-cua-driver perception parse --image /tmp/window.png --capture /tmp/capture.json --json
+cua-driver apps                          # list apps, windows and displays
+cua-driver apps select 844               # work in one app
+cua-driver computer --query "Send"       # look, showing matching controls
+cua-driver computer click --name Send    # act, and see the result
+cua-driver browser navigate https://example.org --profile isolated
 ```
 
-This mode never registers the file as a Driver capture and its output cannot
-authorize a Driver action. Its required JSON mode returns failures as
-`{"ok":false,"error":{"code":"...","message":"...","retryable":false}}`;
-see the extension contract for the stable codes.
+See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the stdio
+protocol and the bundled skill resources.
 
 **[Documentation](https://cua.ai/docs/cua-driver)** - Installation, guides, and API reference.
 
@@ -55,8 +35,8 @@ Already using Cua Spaces on macOS 26+? Cua Spaces also bundles Cua Driver: see
 ## Integration surfaces
 
 - **Cua as an agent MCP or CLI:** MCP-capable agents connect directly to
-  `cua-driver mcp`; shell-oriented agents and automation can use
-  `cua-driver call`. No generated Cua language client is required.
+  `cua-driver mcp`; shell-oriented agents and automation use the same tools as
+  commands. No generated Cua language client is required.
 - **Cua as an application SDK:** Python applications import `cua_driver`;
   TypeScript applications import `@trycua/cua-driver`. Both package roots call
   the same in-process native runtime through generated UniFFI bindings. The
@@ -88,34 +68,32 @@ X11 (for example when `DISPLAY` is unset or unreachable). A successful response
 with `windows: []` means the backend succeeded and the desktop is empty or no
 windows matched the filters.
 
-## Permission modes
+## Who decides what it may do
 
-`standard` is the promptless default for normal automation. `bounded` admits
-only the tools and resources in a reviewed manifest. `unrestricted` requires
-`--dangerously-bypass-approvals`.
+Cua Driver has no permission modes, grants or approval prompts. The application
+or the person that starts it decides, and can only take away:
 
-The mode belongs to the process that owns the runtime and is fixed at launch:
-`cua-driver serve` takes the flags, while `cua-driver mcp` and embedding hosts
-use the matching `CUA_DRIVER_PERMISSION_MODE`,
-`CUA_DRIVER_CAPABILITY_MANIFEST_FILE`, and
-`CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED` variables. Choose it before starting
-the daemon; a running daemon must be restarted to change it.
+- **Start options.** Over MCP, bringing windows forward and desktop input are off
+  until the host passes `--allow-foreground`, `--foreground` or `--allow-desktop`.
+- **A policy file**, named by `CUA_DRIVER_POLICY_FILE`. It excludes apps, whose
+  windows are then blacked out and refuse input, and switches off desktop input,
+  foreground input, the user's own browser, or single tools. Unknown keys stop
+  the driver at start.
+- **A policy hook** in the embedding application. It sees every action, and every
+  step of a batch, before the operating system does. It can allow it, decline it,
+  or ask a person.
 
-Attaching to an existing logged-in Chromium profile remains explicit:
-
-```bash
-cua-driver mcp --grant existing-profile
+```yaml
+# policy.yaml
+foreground: false
+existing_browser_profiles: false
+excluded_apps:
+  exclude_bundle_ids: [com.example.vault]
+  password_managers: true
 ```
 
-To grant it on a running standard-mode daemon instead, run
-`cua-driver grant existing-profile` in an interactive terminal and confirm.
-
-An embedding application can instead provide `DriverAuthorizationHost`, and a
-bounded runtime can declare `kind: existing_profile` in its manifest. Cua
-Driver does not render its own authorization modal or banner.
-
-See the hosted [permission mode
-reference](https://cua.ai/docs/cua-driver/guides/permissions).
+`cua-driver status` prints the limits in force. See
+[Permissions](https://cua.ai/docs/cua-driver/guides/permissions).
 
 ## Repository Layout
 
@@ -225,12 +203,8 @@ Register the standard MCP server:
 claude mcp add --transport stdio cua-driver -- cua-driver mcp
 ```
 
-The default MCP tools are `apps`, `browser`, and `computer`. Use
-`cua-driver mcp --legacy-mcp` for the full registry or `cua-driver recording`
-for trajectory recording. In the full registry, `get_window_state` returns a
-window tree and screenshot. `get_desktop_state` captures the full display.
-Pass `metadata_only: "display"` or `"pointer"` to read geometry or pointer
-position without taking a screenshot.
+The MCP tools are `apps`, `computer` and `browser`. Use `cua-driver recording` to record
+what an agent does.
 
 ### Text-only models
 
@@ -242,18 +216,15 @@ screenshot in the history ends the session. Start the server with
 claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
 ```
 
-The MCP process then sends every tool that accepts `include_screenshot` a
-`false` value and replaces any image the driver still returns (for example
-from `get_desktop_state`) with a text note. Text, `snapshot_id`, and
-`element_token` values are unchanged, so the model works from the
-accessibility tree.
+Every screenshot is then replaced by a text note, and the model works with the numbered
+controls.
 
 If the daemon stops or restarts, the standard stdio proxy keeps the MCP
 connection open. The next tool list or tool call reconnects using the same
 startup rules, including automatic launch of the installed app on standalone
 macOS. If reconnection fails, the request returns an error and a later request
-can try again. The proxy never replays an interrupted call. Refresh window
-state before using snapshot IDs or element tokens after a restart.
+can try again. The proxy never replays an interrupted call. After a restart, select
+the app again and look before you act.
 
 ## macOS process identity and permissions
 

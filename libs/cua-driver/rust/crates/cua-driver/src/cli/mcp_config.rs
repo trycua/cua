@@ -247,9 +247,10 @@ pub(super) fn run(client: Option<&str>, no_skills: bool) {
                 "Pi (badlogic/pi-mono) does not support MCP natively — the author\n\
                  has stated MCP support will not be added for context-budget reasons.\n\n\
                  Use cua-driver as a plain CLI from inside Pi instead:\n\n\
-                     {command} list_apps\n\
-                     {command} click  '{{\"pid\": 1234, \"x\": 100, \"y\": 200}}'\n\
-                     {command} --help        # full tool catalog\n\n\
+                     {command} apps\n\
+                     {command} apps select 1234\n\
+                     {command} computer click --row 4\n\
+                     {command} --help        # every command\n\n\
                  Each call is one-shot and returns JSON / text on stdout, which is\n\
                  exactly the shape Pi is designed around."
             );

@@ -914,12 +914,6 @@ impl RecordingSession {
                 None,
                 true,
             ),
-            Err(Refusal::NeedsConsent(_)) => self.finish_turn_with_outcome(
-                turn,
-                "this operation requires host approval",
-                None,
-                true,
-            ),
             Ok(_) => self.finish_turn(turn, ""),
         }
     }
@@ -972,7 +966,7 @@ impl RecordingSession {
             return None;
         }
         let name = &cmd.name;
-        let args = crate::wire::recording_args_for(name, &cmd.arguments().json());
+        let args = crate::wire::recording_args_for(name, &cmd.arguments());
         let caller = RecordingCaller {
             session: Some(session.id()),
             transport: Some(&session.life.owner),

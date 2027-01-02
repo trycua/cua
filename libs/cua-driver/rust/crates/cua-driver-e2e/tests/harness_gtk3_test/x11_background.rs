@@ -176,7 +176,7 @@ fn exposed_case(
     action: &str,
     targeting: Targeting,
     route: DriverRoute,
-    run: impl FnOnce(&User, &mut McpDriver, u32, u64),
+    run: impl FnOnce(&User, &mut DaemonDriver, u32, u64),
 ) {
     if DisplayServer::current() != DisplayServer::X11
         || (targeting == Targeting::Px && !platform_linux::input::gtk3_drag_available())
@@ -214,7 +214,7 @@ fn exposed_case(
     let case = native_background_case("gtk3", action, targeting, route);
     let label = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(&label).expect("start Linux driver");
+        let mut driver = DaemonDriver::spawn_named(&label).expect("start Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let feature = match targeting {
             Targeting::Ax => "CUA_GTK3_DELAYED_PROMPT",

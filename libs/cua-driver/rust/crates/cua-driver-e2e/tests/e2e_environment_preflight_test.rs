@@ -16,7 +16,7 @@ use cua_driver_testkit::e2e::DisplayServer;
 use cua_driver_testkit::e2e::{write_environment_from_env, EnvironmentRecord};
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::ForegroundSentinel;
-use cua_driver_testkit::{driver_binary, harness_app, spawn_in_job, Driver, McpDriver};
+use cua_driver_testkit::{driver_binary, harness_app, spawn_in_job, DaemonDriver, Driver};
 
 struct PreflightFixture {
     path: std::path::PathBuf,
@@ -102,15 +102,15 @@ fn preflight_fixture() -> PreflightFixture {
     }
 }
 
-fn spawn_driver() -> McpDriver {
+fn spawn_driver() -> DaemonDriver {
     #[cfg(target_os = "macos")]
     {
-        McpDriver::spawn_macos_daemon_proxy_named("environment-preflight")
+        DaemonDriver::spawn_macos_daemon_proxy_named("environment-preflight")
             .expect("installed CuaDriver daemon is not available")
     }
     #[cfg(not(target_os = "macos"))]
     {
-        McpDriver::spawn_named("environment-preflight")
+        DaemonDriver::spawn_named("environment-preflight")
             .expect("source-built cua-driver could not be started")
     }
 }

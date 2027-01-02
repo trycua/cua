@@ -2,10 +2,4399 @@
  "abstract": "Cross-platform computer-use automation driver",
  "commands": [
   {
+   "abstract": "List apps, windows and displays, and choose what `computer` acts on",
+   "after_help": "Examples:\n  # List apps, windows and displays\n  cua-driver apps\n  # Work in one app\n  cua-driver apps select 844\n  # Work on the whole primary display\n  cua-driver apps select desktop\n  # Open a page in a browser and select it\n  cua-driver apps launch \"Google Chrome\" --url https://example.org",
+   "arguments": [],
+   "discussion": "The `apps` MCP tool. Without a subcommand it lists. Commands in one terminal share a session, so what you select stays selected for the `computer` commands after it.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Print the result exactly as the MCP tool returns it",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "apps",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+     "hidden": false,
+     "is_optional": true,
+     "name": "session",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "The MCP tool's arguments as one JSON object, or - to read it from stdin. Takes the place of every other tool option",
+     "hidden": false,
+     "is_optional": true,
+     "name": "args",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Select the app, or the whole display, that `computer` works on",
+     "after_help": "Examples:\n  # Select an app by the PID that apps lists\n  cua-driver apps select 844",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "PID from `cua-driver apps`, or desktop",
+       "hidden": false,
+       "is_optional": false,
+       "name": "target",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Bring the app to the front",
+       "hidden": false,
+       "name": "focus",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "select",
+     "options": [
+      {
+       "default_value": null,
+       "help": "With desktop, the display ID from `cua-driver apps`. Default: the primary one",
+       "hidden": false,
+       "is_optional": true,
+       "name": "display",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Start an app and select it",
+     "after_help": "Examples:\n  # Start an app by name\n  cua-driver apps launch TextEdit",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "App name",
+       "hidden": false,
+       "is_optional": false,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Bring the app to the front",
+       "hidden": false,
+       "name": "focus",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "launch",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Open this URL or file with it. Repeat for several",
+       "hidden": false,
+       "is_optional": true,
+       "name": "url",
+       "possible_values": [],
+       "repeatable": true,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Open URLs in the default browser",
+     "after_help": "Examples:\n  # Open a page\n  cua-driver apps open https://example.org",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "URLs to open",
+       "hidden": false,
+       "is_optional": false,
+       "name": "url",
+       "possible_values": [],
+       "repeatable": true,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Bring the browser to the front",
+       "hidden": false,
+       "name": "focus",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "open",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "See and control the selected app, or the whole display",
+   "after_help": "Examples:\n  # Look at the selected app, showing only matching controls\n  cua-driver computer --query \"Compose|Send\"\n  # Click a control by name, by row or by point\n  cua-driver computer click --name Compose\n  cua-driver computer click --row 4\n  cua-driver computer click --point 148,218\n  # Look at the whole primary display, then click on it\n  cua-driver computer desktop\n  cua-driver computer click --point 700,12\n  # Run several actions on one view, as the MCP tool takes them\n  cua-driver computer --args '{\"actions\":[{\"click\":{\"row\":0}},{\"insert\":\"Ada\"}]}'",
+   "arguments": [],
+   "discussion": "The `computer` MCP tool. Without a subcommand it takes a screenshot and lists numbered controls. Each screenshot is good for one action, which returns the next one. Points are pixels of that screenshot.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Print the result exactly as the MCP tool returns it",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+     "hidden": false,
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Leave out the numbered controls",
+     "hidden": false,
+     "name": "image-only",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "computer",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+     "hidden": false,
+     "is_optional": true,
+     "name": "session",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "The MCP tool's arguments as one JSON object, or - to read it from stdin. Takes the place of every other tool option",
+     "hidden": false,
+     "is_optional": true,
+     "name": "args",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+     "hidden": false,
+     "is_optional": true,
+     "name": "out",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Screenshot format",
+     "hidden": false,
+     "is_optional": true,
+     "name": "format",
+     "possible_values": [
+      "png",
+      "jpeg"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "JPEG quality (1 to 95)",
+     "hidden": false,
+     "is_optional": true,
+     "name": "quality",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Scale the screenshot down to at most this many pixels",
+     "hidden": false,
+     "is_optional": true,
+     "name": "max-width",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Show only matching controls, a|b for either",
+     "hidden": false,
+     "is_optional": true,
+     "name": "query",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Act only if this is still the latest view. Default: the session's latest view",
+     "hidden": false,
+     "is_optional": true,
+     "name": "view",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Switch to another window of the app by ID, without acting",
+     "hidden": false,
+     "is_optional": true,
+     "name": "window",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "How long to wait for a change after acting, at most 3000",
+     "hidden": false,
+     "is_optional": true,
+     "name": "wait-ms",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+     "hidden": false,
+     "is_optional": true,
+     "name": "wait-for",
+     "possible_values": [
+      "change",
+      "window"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Click a control",
+     "after_help": "Examples:\n  # Click a numbered control\n  cua-driver computer click --row 4",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "click",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Number of the control in the latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "row",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact name of the control",
+       "hidden": false,
+       "is_optional": true,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Pixel of the screenshot, as x,y",
+       "hidden": false,
+       "is_optional": true,
+       "name": "point",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Double-click a control",
+     "after_help": "Examples:\n  # Open a file\n  cua-driver computer double-click --name report.pdf",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "double-click",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Number of the control in the latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "row",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact name of the control",
+       "hidden": false,
+       "is_optional": true,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Pixel of the screenshot, as x,y",
+       "hidden": false,
+       "is_optional": true,
+       "name": "point",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Right-click a control",
+     "after_help": "Examples:\n  # Open a context menu\n  cua-driver computer right-click --row 7",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "right-click",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Number of the control in the latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "row",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact name of the control",
+       "hidden": false,
+       "is_optional": true,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Pixel of the screenshot, as x,y",
+       "hidden": false,
+       "is_optional": true,
+       "name": "point",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Move the pointer over a point",
+     "after_help": "Examples:\n  # Reveal a tooltip\n  cua-driver computer hover 80,40 --wait-ms 2000",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Pixel of the screenshot, as x,y",
+       "hidden": false,
+       "is_optional": false,
+       "name": "x,y",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "hover",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Drag from one point to another",
+     "after_help": "Examples:\n  # Drag a slider\n  cua-driver computer drag 40,300 180,300",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Where to press, as x,y",
+       "hidden": false,
+       "is_optional": false,
+       "name": "from",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Where to release, as x,y",
+       "hidden": false,
+       "is_optional": false,
+       "name": "to",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "drag",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Scroll at a point",
+     "after_help": "Examples:\n  # Scroll a list down\n  cua-driver computer scroll down 5 --at 300,400",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Direction",
+       "hidden": false,
+       "is_optional": false,
+       "name": "direction",
+       "possible_values": [
+        "up",
+        "down",
+        "left",
+        "right"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": "5",
+       "help": "Notches, 1 to 50",
+       "hidden": false,
+       "is_optional": true,
+       "name": "amount",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "scroll",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Pixel of the screenshot to scroll at, as x,y",
+       "hidden": false,
+       "is_optional": false,
+       "name": "at",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Type text, at the caret or into a control",
+     "after_help": "Examples:\n  # Type at the caret\n  cua-driver computer type \"Hello\"\n  # Replace what a field holds\n  cua-driver computer type \"Ada\" --row 2 --replace",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Text to type",
+       "hidden": false,
+       "is_optional": false,
+       "name": "text",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Replace the value of the field instead of adding to it",
+       "hidden": false,
+       "name": "replace",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "type",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Number of the field in the latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "row",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact name of the field",
+       "hidden": false,
+       "is_optional": true,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Pixel of the field in the screenshot, as x,y",
+       "hidden": false,
+       "is_optional": true,
+       "name": "point",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Press a navigation key, such as enter, tab or left",
+     "after_help": "Examples:\n  # Select to the end of the line\n  cua-driver computer key end --modifiers shift",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Key name",
+       "hidden": false,
+       "is_optional": false,
+       "name": "key",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "key",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Modifiers to hold: cmd, ctrl, alt, shift. Separate with commas",
+       "hidden": false,
+       "is_optional": true,
+       "name": "modifiers",
+       "possible_values": [],
+       "repeatable": true,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Press a standard shortcut, such as copy, paste, save or find",
+     "after_help": "Examples:\n  # Save\n  cua-driver computer shortcut save",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Shortcut name",
+       "hidden": false,
+       "is_optional": false,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "shortcut",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Choose a menu item by its exact path",
+     "after_help": "Examples:\n  # Choose File > Save\n  cua-driver computer menu File Save",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Menu titles, from the menu bar down",
+       "hidden": false,
+       "is_optional": false,
+       "name": "path",
+       "possible_values": [],
+       "repeatable": true,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "menu",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Wait for text to appear among the controls",
+     "after_help": "Examples:\n  # Wait for a message\n  cua-driver computer expect \"Message sent\"",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Text to wait for",
+       "hidden": false,
+       "is_optional": false,
+       "name": "text",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "expect",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Select the whole display and look at it",
+     "after_help": "Examples:\n  # See the whole primary display\n  cua-driver computer desktop",
+     "arguments": [],
+     "discussion": "The same as `apps select desktop` and `computer` after it. Later `computer` commands act on the display until an app is selected.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Leave out the numbered controls",
+       "hidden": false,
+       "name": "image-only",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "desktop",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Display ID from `cua-driver apps`. Default: the primary one",
+       "hidden": false,
+       "is_optional": true,
+       "name": "display",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Show only matching controls, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Act only if this is still the latest view. Default: the session's latest view",
+       "hidden": false,
+       "is_optional": true,
+       "name": "view",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "How long to wait for a change after acting, at most 3000",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-ms",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "What to wait for. Without --wait-ms, for up to 1500 ms",
+       "hidden": false,
+       "is_optional": true,
+       "name": "wait-for",
+       "possible_values": [
+        "change",
+        "window"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Work in a web page through the browser itself",
+   "after_help": "Examples:\n  # Start an isolated browser on a page\n  cua-driver browser navigate https://github.com --profile isolated\n  # Click and type by CSS selector\n  cua-driver browser click --selector \"button[type=submit]\"\n  cua-driver browser type \"Ada\" --selector \"#name\" --replace\n  # Show the tabs\n  cua-driver browser tabs",
+   "arguments": [],
+   "discussion": "The `browser` MCP tool. Without a subcommand it attaches and shows the tabs, controls and text of the page. --profile isolated starts a browser of its own. Attaching to your own browser takes --profile existing once.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Print the result exactly as the MCP tool returns it",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+     "hidden": false,
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Also take a screenshot of the page",
+     "hidden": false,
+     "name": "image",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "browser",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+     "hidden": false,
+     "is_optional": true,
+     "name": "session",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "The MCP tool's arguments as one JSON object, or - to read it from stdin. Takes the place of every other tool option",
+     "hidden": false,
+     "is_optional": true,
+     "name": "args",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+     "hidden": false,
+     "is_optional": true,
+     "name": "out",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    },
+    {
+     "default_value": null,
+     "help": "Screenshot format",
+     "hidden": false,
+     "is_optional": true,
+     "name": "format",
+     "possible_values": [
+      "png",
+      "jpeg"
+     ],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "JPEG quality (1 to 95)",
+     "hidden": false,
+     "is_optional": true,
+     "name": "quality",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Scale the screenshot down to at most this many pixels",
+     "hidden": false,
+     "is_optional": true,
+     "name": "max-width",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Browser process from `apps`",
+     "hidden": false,
+     "is_optional": true,
+     "name": "pid",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "Exact browser name from `apps`",
+     "hidden": false,
+     "is_optional": true,
+     "name": "app",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "One window of that browser",
+     "hidden": false,
+     "is_optional": true,
+     "name": "window-id",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "integer"
+    },
+    {
+     "default_value": null,
+     "help": "isolated, isolated:NAME, or existing for your own browser",
+     "hidden": false,
+     "is_optional": true,
+     "name": "profile",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Tab to work in, by ID",
+     "hidden": false,
+     "is_optional": true,
+     "name": "tab",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
+    {
+     "default_value": null,
+     "help": "Search the whole page, a|b for either",
+     "hidden": false,
+     "is_optional": true,
+     "name": "query",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Show the tabs and the current page",
+     "after_help": "Examples:\n  # Show the tabs\n  cua-driver browser tabs",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "tabs",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Go to a URL",
+     "after_help": "Examples:\n  # Open a page\n  cua-driver browser navigate https://github.com",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "An http or https URL, or about:blank",
+       "hidden": false,
+       "is_optional": false,
+       "name": "url",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "navigate",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Click an element",
+     "after_help": "Examples:\n  # Click by CSS selector\n  cua-driver browser click --selector \"button[aria-label='Compose']\"",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "click",
+     "options": [
+      {
+       "default_value": null,
+       "help": "CSS selector",
+       "hidden": false,
+       "is_optional": true,
+       "name": "selector",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Page point, as x,y in CSS pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "point",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Type text into the focused element or a selector",
+     "after_help": "Examples:\n  # Fill in a field\n  cua-driver browser type \"Ada\" --selector \"#name\" --replace",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Text to type",
+       "hidden": false,
+       "is_optional": false,
+       "name": "text",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Replace what the field holds",
+       "hidden": false,
+       "name": "replace",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "type",
+     "options": [
+      {
+       "default_value": null,
+       "help": "CSS selector of the field",
+       "hidden": false,
+       "is_optional": true,
+       "name": "selector",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Scroll the page, or what is at a point",
+     "after_help": "Examples:\n  # Scroll down\n  cua-driver browser scroll down",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Direction",
+       "hidden": false,
+       "is_optional": false,
+       "name": "direction",
+       "possible_values": [
+        "up",
+        "down",
+        "left",
+        "right"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "CSS pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pixels",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "number"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "scroll",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Page point to scroll at, as x,y",
+       "hidden": false,
+       "is_optional": true,
+       "name": "at",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Run JavaScript in the page and print its result",
+     "after_help": "Examples:\n  # Read the title\n  cua-driver browser eval document.title",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "JavaScript, awaited",
+       "hidden": false,
+       "is_optional": false,
+       "name": "code",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "eval",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Send one Chrome DevTools Protocol command",
+     "after_help": "Examples:\n  # Reload the page\n  cua-driver browser cdp Page.reload '{\"ignoreCache\":true}'",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Method, such as Page.reload",
+       "hidden": false,
+       "is_optional": false,
+       "name": "method",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Parameters as a JSON object",
+       "hidden": false,
+       "is_optional": true,
+       "name": "params",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "cdp",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Switch to a tab",
+     "after_help": "Examples:\n  # Switch by tab ID\n  cua-driver browser tab t2",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Tab ID from `cua-driver browser tabs`",
+       "hidden": false,
+       "is_optional": false,
+       "name": "id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Print the result exactly as the MCP tool returns it",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Allow this command to bring windows forward. With computer it also allows foreground input and the real pointer",
+       "hidden": false,
+       "name": "foreground",
+       "short_name": null
+      },
+      {
+       "default_value": false,
+       "help": "Also take a screenshot of the page",
+       "hidden": false,
+       "name": "image",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "tab",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session to use. Default: $CUA_DRIVER_SESSION, else one per terminal",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Save the screenshot here. Default: a private file per session, printed after each command",
+       "hidden": false,
+       "is_optional": true,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Screenshot format",
+       "hidden": false,
+       "is_optional": true,
+       "name": "format",
+       "possible_values": [
+        "png",
+        "jpeg"
+       ],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JPEG quality (1 to 95)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "quality",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Scale the screenshot down to at most this many pixels",
+       "hidden": false,
+       "is_optional": true,
+       "name": "max-width",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Browser process from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "pid",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "Exact browser name from `apps`",
+       "hidden": false,
+       "is_optional": true,
+       "name": "app",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "One window of that browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "window-id",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "integer"
+      },
+      {
+       "default_value": null,
+       "help": "isolated, isolated:NAME, or existing for your own browser",
+       "hidden": false,
+       "is_optional": true,
+       "name": "profile",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Tab to work in, by ID",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tab",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Search the whole page, a|b for either",
+       "hidden": false,
+       "is_optional": true,
+       "name": "query",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "List, start or stop the sessions that commands share",
+   "after_help": "Examples:\n  # Show open sessions\n  cua-driver session\n  # Keep two tasks apart in one terminal\n  cua-driver session start mail\n  cua-driver apps select 844 --session mail\n  # End this terminal's session\n  cua-driver session stop",
+   "arguments": [],
+   "discussion": "Commands without --session use one session per terminal. A session ends when stopped, after 30 idle minutes, or with the daemon.",
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output",
+     "hidden": false,
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "hidden": false,
+   "name": "session",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path",
+     "hidden": false,
+     "is_optional": true,
+     "name": "socket",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "path"
+    }
+   ],
+   "subcommand_optional": true,
+   "subcommands": [
+    {
+     "abstract": "Show open sessions. The default subcommand",
+     "after_help": "Examples:\n  # Show open sessions as JSON\n  cua-driver session list --json",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "list",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Open a session",
+     "after_help": "Examples:\n  # Open a named session\n  cua-driver session start mail",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Session name. Default: this terminal's session",
+       "hidden": false,
+       "is_optional": true,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "Opening one is optional: the first command that names a session opens it.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "start",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "End a session and forget its selection, views and isolated browser",
+     "after_help": "Examples:\n  # End a named session\n  cua-driver session stop mail",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Session name. Default: this terminal's session",
+       "hidden": false,
+       "is_optional": true,
+       "name": "name",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "stop",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
    "abstract": "Run the stdio MCP server",
    "after_help": "Examples:\n  # Run the stdio MCP server (what MCP clients launch)\n  cua-driver mcp\n  # Allow window activation and default to JPEG screenshots\n  cua-driver mcp --allow-foreground --image-format jpeg --image-quality 75\n  # Connect to a daemon on an explicit socket\n  cua-driver mcp --socket /tmp/cua-driver.sock",
    "arguments": [],
-   "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --text-only and embedded hosts serve the full registry.",
+   "discussion": "Serves three tools. apps selects a desktop app or a whole display, computer observes it and acts on it, and browser works in web pages. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution.",
    "flags": [
     {
      "default_value": false,
@@ -16,28 +4405,21 @@
     },
     {
      "default_value": false,
-     "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note",
+     "help": "Never send image content to this MCP client: replace each screenshot with a text note",
      "hidden": false,
      "name": "text-only",
      "short_name": null
     },
     {
      "default_value": false,
-     "help": "List the full registry, including the individual browser tools",
-     "hidden": false,
-     "name": "legacy-mcp",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Earlier spelling of the packed surface in a runtime this process owns",
+     "help": "The three-tool surface, which is the only one. Accepted for saved configurations",
      "hidden": true,
      "name": "live",
      "short_name": null
     },
     {
      "default_value": false,
-     "help": "Allow explicit app focus, foreground input and screen crops, in a runtime this process owns. Default delivery is background",
+     "help": "Allow explicit app focus, foreground input, screen crops and desktop input. Default delivery is background",
      "hidden": false,
      "name": "foreground",
      "short_name": null
@@ -47,6 +4429,13 @@
      "help": "Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background",
      "hidden": false,
      "name": "allow-foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow input to a whole display, with the real pointer. Without it, computer can show the desktop and not act on it",
+     "hidden": false,
+     "name": "allow-desktop",
      "short_name": null
     },
     {
@@ -80,18 +4469,7 @@
     },
     {
      "default_value": null,
-     "help": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile",
-     "hidden": false,
-     "is_optional": true,
-     "name": "grant",
-     "possible_values": [],
-     "repeatable": true,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform",
+     "help": "Serve only the computer tool, locked to this process. Owns its runtime on every platform",
      "hidden": false,
      "is_optional": true,
      "name": "pid",
@@ -146,186 +4524,6 @@
      "repeatable": false,
      "short_name": null,
      "type": "number"
-    },
-    {
-     "default_value": null,
-     "help": "on moves the agent cursor without gliding; auto and off glide",
-     "hidden": false,
-     "is_optional": true,
-     "name": "cursor-reduced-motion",
-     "possible_values": [
-      "auto",
-      "on",
-      "off"
-     ],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    }
-   ],
-   "subcommand_optional": false,
-   "subcommands": []
-  },
-  {
-   "abstract": "Earlier spelling of `mcp --pid`",
-   "after_help": "",
-   "arguments": [],
-   "discussion": "",
-   "flags": [
-    {
-     "default_value": false,
-     "help": "Own the runtime in this MCP process. On macOS, desktop permissions then attach to the process that launched it",
-     "hidden": false,
-     "name": "direct",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note",
-     "hidden": false,
-     "name": "text-only",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "List the full registry, including the individual browser tools",
-     "hidden": false,
-     "name": "legacy-mcp",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Earlier spelling of the packed surface in a runtime this process owns",
-     "hidden": true,
-     "name": "live",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Allow explicit app focus, foreground input and screen crops, in a runtime this process owns. Default delivery is background",
-     "hidden": false,
-     "name": "foreground",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background",
-     "hidden": false,
-     "name": "allow-foreground",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1",
-     "hidden": false,
-     "name": "embedded",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Disable the agent cursor overlay for this runtime",
-     "hidden": false,
-     "name": "no-overlay",
-     "short_name": null
-    }
-   ],
-   "hidden": true,
-   "name": "live",
-   "options": [
-    {
-     "default_value": null,
-     "help": "Connect to a daemon on this socket or named pipe",
-     "hidden": false,
-     "is_optional": true,
-     "name": "socket",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "path"
-    },
-    {
-     "default_value": null,
-     "help": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile",
-     "hidden": false,
-     "is_optional": true,
-     "name": "grant",
-     "possible_values": [],
-     "repeatable": true,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Default screenshot format for computer and browser. Overrides image.format for this connection",
-     "hidden": false,
-     "is_optional": true,
-     "name": "image-format",
-     "possible_values": [
-      "png",
-      "jpeg"
-     ],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Default JPEG quality (1 to 95). Overrides image.quality for this connection",
-     "hidden": false,
-     "is_optional": true,
-     "name": "image-quality",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "integer"
-    },
-    {
-     "default_value": null,
-     "help": "Host bundle id label echoed in check_permissions output (embedded mode)",
-     "hidden": false,
-     "is_optional": true,
-     "name": "host-bundle-id",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "How long an idle agent cursor stays visible, in milliseconds. 0 never hides it",
-     "hidden": false,
-     "is_optional": true,
-     "name": "idle-hide-ms",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "number"
-    },
-    {
-     "default_value": null,
-     "help": "on moves the agent cursor without gliding; auto and off glide",
-     "hidden": false,
-     "is_optional": true,
-     "name": "cursor-reduced-motion",
-     "possible_values": [
-      "auto",
-      "on",
-      "off"
-     ],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform",
-     "hidden": false,
-     "is_optional": false,
-     "name": "pid",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "integer"
     }
    ],
    "subcommand_optional": false,
@@ -333,38 +4531,10 @@
   },
   {
    "abstract": "Run Cua Driver as a long-running daemon",
-   "after_help": "Examples:\n  # Run the daemon in the foreground\n  cua-driver serve\n  # Start a bounded daemon with a reviewed capability manifest\n  cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest\n  # Run without the agent cursor overlay\n  cua-driver serve --no-overlay",
+   "after_help": "Examples:\n  # Run the daemon in the foreground\n  cua-driver serve\n  # Serve on a socket of your own\n  cua-driver serve --socket /tmp/cua-driver.sock\n  # Run without the agent cursor overlay\n  cua-driver serve --no-overlay",
    "arguments": [],
    "discussion": "The daemon owns per-process state such as accessibility snapshots, recording state, and cursor overlay state.",
    "flags": [
-    {
-     "default_value": false,
-     "help": "Select unrestricted mode and acknowledge its risk",
-     "hidden": false,
-     "name": "dangerously-bypass-approvals",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Trusted-launcher confirmation that the exact capability manifest was reviewed",
-     "hidden": false,
-     "name": "approve-capability-manifest",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Skip the macOS first-launch permissions gate",
-     "hidden": false,
-     "name": "no-permissions-gate",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Refuse scripting actions without granted macOS Automation consent",
-     "hidden": false,
-     "name": "no-automation-prompts",
-     "short_name": null
-    },
     {
      "default_value": false,
      "help": "Exit when stdin closes, so the daemon never outlives its embedding host",
@@ -414,39 +4584,6 @@
     },
     {
      "default_value": null,
-     "help": "Immutable agent authorization mode: standard (the default), bounded, or unrestricted",
-     "hidden": false,
-     "is_optional": true,
-     "name": "permission-mode",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Narrow-only tool and resource ceiling; required in bounded mode",
-     "hidden": false,
-     "is_optional": true,
-     "name": "capability-manifest",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "path"
-    },
-    {
-     "default_value": null,
-     "help": "Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile",
-     "hidden": false,
-     "is_optional": true,
-     "name": "grant",
-     "possible_values": [],
-     "repeatable": true,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
      "help": "Host bundle id label echoed in check_permissions output (embedded mode)",
      "hidden": false,
      "is_optional": true,
@@ -466,21 +4603,6 @@
      "repeatable": false,
      "short_name": null,
      "type": "number"
-    },
-    {
-     "default_value": null,
-     "help": "on moves the agent cursor without gliding; auto and off glide",
-     "hidden": false,
-     "is_optional": true,
-     "name": "cursor-reduced-motion",
-     "possible_values": [
-      "auto",
-      "on",
-      "off"
-     ],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
     }
    ],
    "subcommand_optional": false,
@@ -547,559 +4669,6 @@
      "hidden": false,
      "is_optional": true,
      "name": "pid-file",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "path"
-    }
-   ],
-   "subcommand_optional": false,
-   "subcommands": []
-  },
-  {
-   "abstract": "Start, inspect, list or end the named sessions `call` runs in",
-   "after_help": "Examples:\n  # List live sessions as JSON\n  cua-driver sessions --json",
-   "arguments": [],
-   "discussion": "Also spelled `cua-driver session`. Listings are content-free and cover every session the daemon owns.",
-   "flags": [
-    {
-     "default_value": false,
-     "help": "Emit machine-readable JSON output",
-     "hidden": false,
-     "name": "json",
-     "short_name": null
-    }
-   ],
-   "hidden": false,
-   "name": "sessions",
-   "options": [
-    {
-     "default_value": null,
-     "help": "Override the daemon socket or named-pipe path",
-     "hidden": false,
-     "is_optional": true,
-     "name": "socket",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "path"
-    }
-   ],
-   "subcommand_optional": true,
-   "subcommands": [
-    {
-     "abstract": "List live sessions. The default subcommand",
-     "after_help": "Examples:\n  # List live sessions\n  cua-driver sessions list",
-     "arguments": [],
-     "discussion": "",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable JSON output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "list",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Override the daemon socket or named-pipe path",
-       "hidden": false,
-       "is_optional": true,
-       "name": "socket",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "Start a session and print its name",
-     "after_help": "Examples:\n  # Give every later call in this shell one new session\n  export CUA_DRIVER_SESSION=\"$(cua-driver sessions start)\"\n  # Start a session by name\n  cua-driver sessions start --session run-1",
-     "arguments": [],
-     "discussion": "A session that has ended starts again. Any call with a new name also starts one, so this is only needed for a generated name or an ended one.",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable JSON output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "start",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Session name. Without one, a new name is generated",
-       "hidden": false,
-       "is_optional": true,
-       "name": "session",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "string"
-      },
-      {
-       "default_value": null,
-       "help": "Override the daemon socket or named-pipe path",
-       "hidden": false,
-       "is_optional": true,
-       "name": "socket",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "Show one session's state and when it expires",
-     "after_help": "Examples:\n  # Show the session calls from this terminal use\n  cua-driver sessions get",
-     "arguments": [],
-     "discussion": "",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable JSON output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "get",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
-       "hidden": false,
-       "is_optional": true,
-       "name": "session",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "string"
-      },
-      {
-       "default_value": null,
-       "help": "Override the daemon socket or named-pipe path",
-       "hidden": false,
-       "is_optional": true,
-       "name": "socket",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "End a session and release what it holds",
-     "after_help": "Examples:\n  # End a session by name\n  cua-driver sessions end --session run-1",
-     "arguments": [],
-     "discussion": "Calls on an ended name are refused until `sessions start` starts it again.",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable JSON output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "end",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
-       "hidden": false,
-       "is_optional": true,
-       "name": "session",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "string"
-      },
-      {
-       "default_value": null,
-       "help": "Override the daemon socket or named-pipe path",
-       "hidden": false,
-       "is_optional": true,
-       "name": "socket",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    }
-   ]
-  },
-  {
-   "abstract": "List every registered MCP tool with a one-line description",
-   "after_help": "Examples:\n  # List every tool\n  cua-driver list-tools",
-   "arguments": [],
-   "discussion": "",
-   "flags": [],
-   "hidden": false,
-   "name": "list-tools",
-   "options": [],
-   "subcommand_optional": false,
-   "subcommands": []
-  },
-  {
-   "abstract": "Print a tool's full description and JSON input schema",
-   "after_help": "Examples:\n  # Print a tool's description and input schema\n  cua-driver describe click",
-   "arguments": [
-    {
-     "default_value": null,
-     "help": "Name of the MCP tool to describe",
-     "hidden": false,
-     "is_optional": false,
-     "name": "tool-name",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    }
-   ],
-   "discussion": "",
-   "flags": [],
-   "hidden": false,
-   "name": "describe",
-   "options": [],
-   "subcommand_optional": false,
-   "subcommands": []
-  },
-  {
-   "abstract": "Invoke an MCP tool through the running daemon",
-   "after_help": "Examples:\n  # Call a tool with no arguments\n  cua-driver call list_apps\n  # Read preferred apps without the full inventory\n  cua-driver call list_apps '{\"defaults_only\":true}'\n  # Open a web URL with the OS default browser\n  cua-driver call launch_app '{\"urls\":[\"https://example.org/\"]}'\n  # Inspect browser chrome or select a tab by its returned reference\n  cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'\n  cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'\n  # Read a window, then click at its coordinates in the same session\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --session run-1\n  cua-driver call click '{\"pid\":844,\"window_id\":10725,\"x\":100,\"y\":200}' --session run-1\n  # Save the screenshot from a tool response\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png\n  # Print a tool's text output instead of its structured JSON\n  cua-driver call --text list_windows\n  # Read only what changed since an earlier snapshot_id\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'\n  # Return the structured elements instead of the markdown tree\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"tree_format\":\"elements\"}'",
-   "arguments": [
-    {
-     "default_value": null,
-     "help": "Name of the MCP tool to invoke",
-     "hidden": false,
-     "is_optional": false,
-     "name": "tool-name",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "JSON object for the tool input schema. If omitted, stdin is read when piped",
-     "hidden": false,
-     "is_optional": true,
-     "name": "json-args",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    }
-   ],
-   "discussion": "Requires a Cua Driver daemon. JSON arguments may be passed as a positional JSON object or through stdin.\n\nSnapshots, screenshots and launched processes belong to a session. Its name is --session, else \"session\" in the JSON, else CUA_DRIVER_SESSION, else on macOS and Linux one for the terminal the call runs in. Without any of them, as in most agent shells and always on Windows, the session ends with the call. Agents should pass --session on every call.",
-   "flags": [
-    {
-     "default_value": false,
-     "help": "Print the result's text content instead of its structured JSON",
-     "hidden": false,
-     "name": "text",
-     "short_name": null
-    }
-   ],
-   "hidden": false,
-   "name": "call",
-   "options": [
-    {
-     "default_value": null,
-     "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
-     "hidden": false,
-     "is_optional": true,
-     "name": "session",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Write the first image content block from the response to this path",
-     "hidden": false,
-     "is_optional": true,
-     "name": "screenshot-out-file",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "path"
-    },
-    {
-     "default_value": null,
-     "help": "Override the daemon socket or named-pipe path",
-     "hidden": false,
-     "is_optional": true,
-     "name": "socket",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "path"
-    }
-   ],
-   "subcommand_optional": false,
-   "subcommands": []
-  },
-  {
-   "abstract": "Manage live, in-memory runtime grants on a running daemon",
-   "after_help": "Examples:\n  # Show active startup and live grants\n  cua-driver grant",
-   "arguments": [],
-   "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.",
-   "flags": [
-    {
-     "default_value": false,
-     "help": "Emit machine-readable JSON output",
-     "hidden": false,
-     "name": "json",
-     "short_name": null
-    }
-   ],
-   "hidden": false,
-   "name": "grant",
-   "options": [
-    {
-     "default_value": null,
-     "help": "Override the daemon socket or named-pipe path",
-     "hidden": false,
-     "is_optional": true,
-     "name": "socket",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "path"
-    }
-   ],
-   "subcommand_optional": true,
-   "subcommands": [
-    {
-     "abstract": "Show active startup and live grants. The default subcommand",
-     "after_help": "Examples:\n  # Show the grants as JSON\n  cua-driver grant status --json",
-     "arguments": [],
-     "discussion": "",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable JSON output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "status",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Override the daemon socket or named-pipe path",
-       "hidden": false,
-       "is_optional": true,
-       "name": "socket",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "Grant attachment to existing logged-in Chromium browser profiles",
-     "after_help": "Examples:\n  # Grant Chrome for 30 minutes\n  cua-driver grant existing-profile --browser chrome --ttl 30m\n  # Grant every Chromium browser until exit or revoke\n  cua-driver grant existing-profile",
-     "arguments": [],
-     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable JSON output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "existing-profile",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several",
-       "hidden": false,
-       "is_optional": true,
-       "name": "browser",
-       "possible_values": [],
-       "repeatable": true,
-       "short_name": null,
-       "type": "string"
-      },
-      {
-       "default_value": null,
-       "help": "Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until daemon exit or revoke",
-       "hidden": false,
-       "is_optional": true,
-       "name": "ttl",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "string"
-      },
-      {
-       "default_value": null,
-       "help": "Override the daemon socket or named-pipe path",
-       "hidden": false,
-       "is_optional": true,
-       "name": "socket",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "Immediately revoke an active grant and close the connections it backs",
-     "after_help": "Examples:\n  # Revoke the active existing-profile grant\n  cua-driver grant revoke existing-profile\n  # Revoke Chrome from a scoped grant\n  cua-driver grant revoke existing-profile --browser chrome",
-     "arguments": [
-      {
-       "default_value": null,
-       "help": "Grant name to revoke (for example existing-profile)",
-       "hidden": false,
-       "is_optional": false,
-       "name": "grant",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "string"
-      }
-     ],
-     "discussion": "Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable JSON output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "revoke",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Revoke only this Chromium browser from a scoped grant. Repeat for several",
-       "hidden": false,
-       "is_optional": true,
-       "name": "browser",
-       "possible_values": [],
-       "repeatable": true,
-       "short_name": null,
-       "type": "string"
-      },
-      {
-       "default_value": null,
-       "help": "Override the daemon socket or named-pipe path",
-       "hidden": false,
-       "is_optional": true,
-       "name": "socket",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    }
-   ]
-  },
-  {
-   "abstract": "Revoke one session, one active grant, or every live authorization scope",
-   "after_help": "Examples:\n  # Stop and revoke one session\n  cua-driver revoke --session 3f9c2a\n  # Immediately revoke the active existing-profile grant\n  cua-driver revoke --grant existing-profile\n  # Stop and revoke every live session and active grant\n  cua-driver revoke --all",
-   "arguments": [],
-   "discussion": "Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.",
-   "flags": [
-    {
-     "default_value": false,
-     "help": "Stop and revoke every live session and active grant",
-     "hidden": false,
-     "name": "all",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Emit machine-readable JSON output",
-     "hidden": false,
-     "name": "json",
-     "short_name": null
-    }
-   ],
-   "hidden": false,
-   "name": "revoke",
-   "options": [
-    {
-     "default_value": null,
-     "help": "Exact session id to stop and revoke",
-     "hidden": false,
-     "is_optional": true,
-     "name": "session",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Active grant name to revoke (for example existing-profile)",
-     "hidden": false,
-     "is_optional": true,
-     "name": "grant",
-     "possible_values": [],
-     "repeatable": false,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several",
-     "hidden": false,
-     "is_optional": true,
-     "name": "browser",
-     "possible_values": [],
-     "repeatable": true,
-     "short_name": null,
-     "type": "string"
-    },
-    {
-     "default_value": null,
-     "help": "Override the daemon socket or named-pipe path",
-     "hidden": false,
-     "is_optional": true,
-     "name": "socket",
      "possible_values": [],
      "repeatable": false,
      "short_name": null,
@@ -1183,161 +4752,6 @@
      "options": [],
      "subcommand_optional": false,
      "subcommands": []
-    },
-    {
-     "abstract": "Approve the permission prompts through the Mac's Screen Sharing (VNC) server, for a Mac nobody is sitting at",
-     "after_help": "Examples:\n  # Save the screen of $CUA_VNC_SERVER\n  cua-driver permissions vnc shot screen.png",
-     "arguments": [],
-     "discussion": "Only with the owner's authorization; see the macOS permissions reference. Screen Sharing input does not depend on Cua Driver's own permissions, so this works before they are granted, from this Mac or another computer. Run `permissions grant` on the Mac to raise the prompts, approve each one from screenshots, then check with `permissions status`.\n\nCredentials come only from the environment: CUA_VNC_USER and CUA_VNC_PASSWORD for a macOS account, or CUA_VNC_PASSWORD alone for a VNC password. Each click and typed variable is logged to $CUA_VNC_LOG, default ~/.cache/cua-driver/vnc-approvals.log, before it is sent; an unwritable log stops it.\n\nVNC encrypts only the macOS account credentials, not the session: screenshots and typed text cross the network in the clear. Reach a remote Mac through an SSH tunnel or a network you trust.",
-     "flags": [],
-     "hidden": false,
-     "name": "vnc",
-     "options": [
-      {
-       "default_value": null,
-       "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
-       "hidden": false,
-       "is_optional": true,
-       "name": "server",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "string"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": [
-      {
-       "abstract": "Save a PNG of the whole screen, readable only by you",
-       "after_help": "Examples:\n  # Save the remote Mac's screen\n  cua-driver permissions vnc shot screen.png --server mac.local",
-       "arguments": [
-        {
-         "default_value": null,
-         "help": "PNG path to write",
-         "hidden": false,
-         "is_optional": false,
-         "name": "out",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "path"
-        }
-       ],
-       "discussion": "",
-       "flags": [],
-       "hidden": false,
-       "name": "shot",
-       "options": [
-        {
-         "default_value": null,
-         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
-         "hidden": false,
-         "is_optional": true,
-         "name": "server",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "string"
-        }
-       ],
-       "subcommand_optional": false,
-       "subcommands": []
-      },
-      {
-       "abstract": "Click at a pixel of the screenshot and log what the click approves",
-       "after_help": "Examples:\n  # Turn on a switch and log it\n  cua-driver permissions vnc click 640 412 --label \"CuaDriver: Accessibility\"",
-       "arguments": [
-        {
-         "default_value": null,
-         "help": "Pixel column in the screenshot",
-         "hidden": false,
-         "is_optional": false,
-         "name": "x",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "integer"
-        },
-        {
-         "default_value": null,
-         "help": "Pixel row in the screenshot",
-         "hidden": false,
-         "is_optional": false,
-         "name": "y",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "integer"
-        }
-       ],
-       "discussion": "",
-       "flags": [],
-       "hidden": false,
-       "name": "click",
-       "options": [
-        {
-         "default_value": null,
-         "help": "What the click approves, such as 'CuaDriver: Accessibility'",
-         "hidden": false,
-         "is_optional": false,
-         "name": "label",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "string"
-        },
-        {
-         "default_value": null,
-         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
-         "hidden": false,
-         "is_optional": true,
-         "name": "server",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "string"
-        }
-       ],
-       "subcommand_optional": false,
-       "subcommands": []
-      },
-      {
-       "abstract": "Type the value of an environment variable, then press Return",
-       "after_help": "Examples:\n  # Type a password the owner gave you\n  cua-driver permissions vnc type-env VM_PASSWORD",
-       "arguments": [
-        {
-         "default_value": null,
-         "help": "Environment variable that holds the text",
-         "hidden": false,
-         "is_optional": false,
-         "name": "name",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "string"
-        }
-       ],
-       "discussion": "The value is never printed or logged.",
-       "flags": [],
-       "hidden": false,
-       "name": "type-env",
-       "options": [
-        {
-         "default_value": null,
-         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
-         "hidden": false,
-         "is_optional": true,
-         "name": "server",
-         "possible_values": [],
-         "repeatable": false,
-         "short_name": null,
-         "type": "string"
-        }
-       ],
-       "subcommand_optional": false,
-       "subcommands": []
-      }
-     ]
     }
    ]
   },
@@ -1616,7 +5030,7 @@
     },
     {
      "abstract": "Set one config key",
-     "after_help": "Examples:\n  # Default to JPEG screenshots in new packed MCP sessions\n  cua-driver config set image.format jpeg\n  # Set the default JPEG quality\n  cua-driver config set image.quality 75\n  # Downscale screenshots to at most 1568 px\n  cua-driver config set max_image_dimension 1568\n  # Always show the session name under the agent cursor\n  cua-driver config set cursor.badges verbose\n  # Walk up to 2000 nodes when a read omits max_elements\n  cua-driver config set get_window_state.max_elements 2000",
+     "after_help": "Examples:\n  # Default to JPEG screenshots in new MCP sessions\n  cua-driver config set image.format jpeg\n  # Set the default JPEG quality\n  cua-driver config set image.quality 75\n  # Downscale screenshots to at most 1568 px\n  cua-driver config set max_image_dimension 1568\n  # Always show the session name under the agent cursor\n  cua-driver config set cursor.badges verbose\n  # Walk up to 2000 nodes when a read omits max_elements\n  cua-driver config set get_window_state.max_elements 2000",
      "arguments": [
       {
        "default_value": null,
@@ -1641,7 +5055,7 @@
        "type": "string"
       }
      ],
-     "discussion": "New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron).",
+     "discussion": "New MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron).",
      "flags": [],
      "hidden": false,
      "name": "set",
@@ -2403,130 +5817,6 @@
    ]
   },
   {
-   "abstract": "Manage the optional cua-perception worker and parse a local PNG with it",
-   "after_help": "Examples:\n  # Install the optional visual parser\n  cua-driver perception install",
-   "arguments": [],
-   "discussion": "parse_visual_regions and perception parse need the worker. The Driver never downloads it by itself.",
-   "flags": [],
-   "hidden": false,
-   "name": "perception",
-   "options": [],
-   "subcommand_optional": false,
-   "subcommands": [
-    {
-     "abstract": "Download, verify and install the worker bundle",
-     "after_help": "Examples:\n  # Install the release this Driver was built for\n  cua-driver perception install\n  # Install a bundle you built\n  cua-driver perception install --local cua-perception.tar.gz",
-     "arguments": [
-      {
-       "default_value": null,
-       "help": "cua-perception release to install. Default: the release this Driver was built for",
-       "hidden": false,
-       "is_optional": true,
-       "name": "version",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "string"
-      }
-     ],
-     "discussion": "Verifies the publisher signature over the release catalog and the archive's exact size and SHA-256 before unpacking, then swaps the bundle into place. A running Driver uses it from the next parse. The bundle includes AGPL-3.0-only model files; its licenses are in the notices directory.",
-     "flags": [],
-     "hidden": false,
-     "name": "install",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Bundle archive or directory you built, installed without a signature check",
-       "hidden": false,
-       "is_optional": true,
-       "name": "local",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "Show the installed version, source and path",
-     "after_help": "Examples:\n  # Report the installed bundle as JSON\n  cua-driver perception status --json",
-     "arguments": [],
-     "discussion": "",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "status",
-     "options": [],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "Delete the installed bundle",
-     "after_help": "Examples:\n  # Delete the installed bundle\n  cua-driver perception remove",
-     "arguments": [],
-     "discussion": "",
-     "flags": [],
-     "hidden": false,
-     "name": "remove",
-     "options": [],
-     "subcommand_optional": false,
-     "subcommands": []
-    },
-    {
-     "abstract": "Parse one local PNG into canonical visual regions",
-     "after_help": "Examples:\n  # Parse a PNG into visual regions\n  cua-driver perception parse --image screen.png --capture capture.json --json",
-     "arguments": [],
-     "discussion": "The capture file supplies source metadata only. The image does not become a Driver capture, and the result is marked ineligible for Driver action authority.",
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit canonical visual-regions JSON with local-input provenance, the only output format",
-       "hidden": false,
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "hidden": false,
-     "name": "parse",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Local PNG path",
-       "hidden": false,
-       "is_optional": false,
-       "name": "image",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      },
-      {
-       "default_value": null,
-       "help": "Local capture source metadata JSON path",
-       "hidden": false,
-       "is_optional": false,
-       "name": "capture",
-       "possible_values": [],
-       "repeatable": false,
-       "short_name": null,
-       "type": "path"
-      }
-     ],
-     "subcommand_optional": false,
-     "subcommands": []
-    }
-   ]
-  },
-  {
    "abstract": "Emit a stable JSON description of the CLI surface",
    "after_help": "Examples:\n  # Print the CLI surface as JSON\n  cua-driver manifest --pretty",
    "arguments": [],
@@ -2602,11 +5892,11 @@
   },
   {
    "code": 1,
-   "meaning": "Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error)."
+   "meaning": "Failure: the daemon is not running or is incompatible, a tool returned an error, or the operation failed."
   },
   {
    "code": 2,
-   "meaning": "Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`."
+   "meaning": "Invalid input: an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`."
   },
   {
    "code": 64,

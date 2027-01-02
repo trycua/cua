@@ -320,6 +320,10 @@ pub(crate) fn window_response<S: crate::observations::SnapshotPayload>(
         content: Vec::new(),
         structured: &mut structured,
     };
+    let mut walked = walked;
+    if let (Some(id), Some(walked)) = (update.id, &mut walked) {
+        rows.name_rows(id, std::mem::take(&mut walked.tree.nodes.names));
+    }
     let nodes = parts.tree(
         walked,
         update.id,

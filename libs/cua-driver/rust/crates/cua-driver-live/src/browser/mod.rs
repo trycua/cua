@@ -53,8 +53,7 @@ impl Host<'_> {
     fn fail(&mut self, phase: &str, index: Option<usize>, error: anyhow::Error) {
         let code = error_code(&error).unwrap_or(phase);
         let label = index.map_or_else(|| phase.to_owned(), |i| format!("Step {i} ({phase})"));
-        self.log
-            .browser_failure(code, index, format!("{label}: {error}"));
+        self.log.refuse(code, index, format!("{label}: {error}"));
     }
 
     async fn execute(&mut self, tab: Option<String>, steps: Vec<Step>) -> Result<()> {

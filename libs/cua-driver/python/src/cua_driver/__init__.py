@@ -17,16 +17,17 @@ from ._native import (
     DriverActivityKind,
     DriverActivityObserver,
     DriverActivityObserverImpl,
-    DriverAuthorizationAction,
-    DriverAuthorizationDecision,
-    DriverAuthorizationHost,
-    DriverAuthorizationHostError,
-    DriverAuthorizationHostImpl,
-    DriverAuthorizationRequest,
     DriverError,
     DriverExecutionMode,
     DriverMetadata,
     DriverOptions,
+    DriverPolicy,
+    DriverPolicyAction,
+    DriverPolicyDecision,
+    DriverPolicyHook,
+    DriverPolicyHookError,
+    DriverPolicyHookImpl,
+    DriverPolicyPoint,
     DriverServiceHeader,
     DriverServiceRequest,
     DriverServiceResponse,
@@ -50,13 +51,10 @@ from ._native import (
     EmbeddedDriverHostState,
     EmbeddedEnvironmentVariable,
     EmbeddedMcpConfiguration,
-    EmbeddedPermissionMode,
     ImageContent,
     MacOsPermissionStatus,
     PrivateWorkerOptions,
-    RuntimeAuthorizationOptions,
     SdkClientKind,
-    SessionPermissionMode,
     ToolResult,
     TrustedSessionOptions,
     create_trusted_session,
@@ -124,9 +122,6 @@ from ._native_contract import (
     GetDesktopStateInput,
     HoverInput,
     InvokeMenuInput,
-    ParseVisualRegionsInput,
-    ParseVisualRegionsOptions,
-    ParseVisualRegionsOutput,
     Platform,
     PressKeyInput,
     ScrollBy,
@@ -138,18 +133,6 @@ from ._native_contract import (
     StartSessionInput,
     StartSessionOutput,
     TypeTextInput,
-    VisualActionCoordinateSpace,
-    VisualCaptureProvenance,
-    VisualCaptureSource,
-    VisualParseError,
-    VisualParseErrorCode,
-    VisualParseTiming,
-    VisualParseWarning,
-    VisualParserMetadata,
-    VisualRegion,
-    VisualRegionBounds,
-    VisualRegionKind,
-    VisualScreenshotReference,
 )
 from . import _daemon
 from .wrapper import get_binary_path, run_cua_driver
@@ -186,11 +169,11 @@ def _create_configured_python_sdk(cls, options):
     return cls.create_configured_with_client_kind(options, SdkClientKind.PYTHON)
 
 
-def _create_configured_with_authorization_host_python_sdk(cls, options, host):
-    """Create a runtime with a trusted authorization callback."""
+def _create_configured_with_policy_hook_python_sdk(cls, options, hook):
+    """Create a runtime that asks ``hook`` about every action."""
 
-    return cls.create_configured_with_authorization_host_and_client_kind(
-        options, host, SdkClientKind.PYTHON
+    return cls.create_configured_with_policy_hook_and_client_kind(
+        options, hook, SdkClientKind.PYTHON
     )
 
 def _create_configured_with_activity_observer_python_sdk(cls, options, observer):
@@ -201,11 +184,11 @@ def _create_configured_with_activity_observer_python_sdk(cls, options, observer)
     )
 
 
-def _create_configured_with_host_integrations_python_sdk(cls, options, host, observer):
-    """Create a runtime with both trusted host integrations."""
+def _create_configured_with_host_integrations_python_sdk(cls, options, hook, observer):
+    """Create a runtime with a policy hook and an activity observer."""
 
     return cls.create_configured_with_host_integrations_and_client_kind(
-        options, host, observer, SdkClientKind.PYTHON
+        options, hook, observer, SdkClientKind.PYTHON
     )
 
 
@@ -218,8 +201,8 @@ def _create_private_worker_python_sdk(cls, options):
 _NativeCuaDriver.connect = classmethod(_connect_python_sdk)
 _NativeCuaDriver.create = classmethod(_create_python_sdk)
 _NativeCuaDriver.create_configured = classmethod(_create_configured_python_sdk)
-_NativeCuaDriver.create_configured_with_authorization_host = classmethod(
-    _create_configured_with_authorization_host_python_sdk
+_NativeCuaDriver.create_configured_with_policy_hook = classmethod(
+    _create_configured_with_policy_hook_python_sdk
 )
 _NativeCuaDriver.create_configured_with_activity_observer = classmethod(
     _create_configured_with_activity_observer_python_sdk
@@ -292,15 +275,16 @@ __all__ = [
     "DriverActivityKind",
     "DriverActivityObserver",
     "DriverActivityObserverImpl",
-    "DriverAuthorizationAction",
-    "DriverAuthorizationDecision",
-    "DriverAuthorizationHost",
-    "DriverAuthorizationHostError",
-    "DriverAuthorizationHostImpl",
-    "DriverAuthorizationRequest",
     "DriverExecutionMode",
     "DriverMetadata",
     "DriverOptions",
+    "DriverPolicy",
+    "DriverPolicyAction",
+    "DriverPolicyDecision",
+    "DriverPolicyHook",
+    "DriverPolicyHookError",
+    "DriverPolicyHookImpl",
+    "DriverPolicyPoint",
     "DriverServiceHeader",
     "DriverServiceRequest",
     "DriverServiceResponse",
@@ -325,7 +309,6 @@ __all__ = [
     "EmbeddedDriverHostState",
     "EmbeddedEnvironmentVariable",
     "EmbeddedMcpConfiguration",
-    "EmbeddedPermissionMode",
     "EndSessionInput",
     "EndSessionOutput",
     "GetAgentCursorStateInput",
@@ -334,37 +317,20 @@ __all__ = [
     "InvokeMenuInput",
     "ImageContent",
     "MacOsPermissionStatus",
-    "ParseVisualRegionsInput",
-    "ParseVisualRegionsOptions",
-    "ParseVisualRegionsOutput",
     "Platform",
     "PrivateWorkerOptions",
     "PressKeyInput",
-    "RuntimeAuthorizationOptions",
     "ScrollBy",
     "ScrollDirection",
     "ScrollInput",
     "SessionStateOutput",
     "SetAgentCursorInput",
-    "SessionPermissionMode",
     "SetWindowFrameInput",
     "StartSessionInput",
     "StartSessionOutput",
     "ToolResult",
     "TrustedSessionOptions",
     "TypeTextInput",
-    "VisualActionCoordinateSpace",
-    "VisualCaptureProvenance",
-    "VisualCaptureSource",
-    "VisualParseError",
-    "VisualParseErrorCode",
-    "VisualParseTiming",
-    "VisualParseWarning",
-    "VisualParserMetadata",
-    "VisualRegion",
-    "VisualRegionBounds",
-    "VisualRegionKind",
-    "VisualScreenshotReference",
     "__version__",
     "create_trusted_session",
     "connect_remote_channel",

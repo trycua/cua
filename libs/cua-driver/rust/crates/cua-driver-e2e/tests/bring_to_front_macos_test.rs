@@ -26,7 +26,7 @@ use core_foundation::{
     number::CFNumber,
     string::CFString,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver};
 
 const MAIN_TITLE: &str = "CuaTestHarness AppKit";
 const SECONDARY_TITLE: &str = "CuaTestHarness AppKit Secondary";
@@ -70,11 +70,11 @@ fn occluder_exe() -> std::path::PathBuf {
         .join("Contents/MacOS/CuaTestHarness.SwiftUI")
 }
 
-fn launch(driver: &mut McpDriver, mode: Option<&str>) -> Fixture {
+fn launch(driver: &mut DaemonDriver, mode: Option<&str>) -> Fixture {
     launch_with_env(driver, mode, &[])
 }
 
-fn launch_with_env(driver: &mut McpDriver, mode: Option<&str>, env: &[(&str, &str)]) -> Fixture {
+fn launch_with_env(driver: &mut DaemonDriver, mode: Option<&str>, env: &[(&str, &str)]) -> Fixture {
     let exe = harness_exe();
     assert!(exe.exists(), "required AppKit harness missing at {exe:?}");
     let report = tempfile::NamedTempFile::new().expect("create AppKit window report");
@@ -91,7 +91,7 @@ fn launch_with_env(driver: &mut McpDriver, mode: Option<&str>, env: &[(&str, &st
     Fixture { pid, report }
 }
 
-fn launch_occluder(driver: &mut McpDriver) -> Occluder {
+fn launch_occluder(driver: &mut DaemonDriver) -> Occluder {
     let exe = occluder_exe();
     assert!(
         exe.exists(),
@@ -258,7 +258,7 @@ fn layer_zero_front() -> OracleWindow {
 #[test]
 #[ignore]
 fn exact_secondary_window_is_verified_and_prior_app_can_recover_focus() {
-    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("macos-bring-to-front-exact")
+    let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("macos-bring-to-front-exact")
         .expect("start installed macOS daemon proxy");
     let target = launch(&mut driver, Some("two-windows"));
     let target_windows = wait_for_window_ids(&target, &["main", "secondary"]);
@@ -338,7 +338,7 @@ fn exact_secondary_window_is_verified_and_prior_app_can_recover_focus() {
 #[test]
 #[ignore]
 fn modal_sheet_never_yields_false_parent_success() {
-    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("macos-bring-to-front-sheet")
+    let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("macos-bring-to-front-sheet")
         .expect("start installed macOS daemon proxy");
     let target = launch(&mut driver, Some("sheet"));
     let windows = wait_for_window_ids(&target, &["main", "secondary", "sheet"]);
@@ -403,7 +403,7 @@ fn wait_for_sheet_field(pid: u32, expected: &str, context: &str) {
 #[test]
 #[ignore]
 fn sheet_and_parent_ids_both_reach_the_sheet_and_the_sheet_snapshot_is_isolated() {
-    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("macos-sheet-input")
+    let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("macos-sheet-input")
         .expect("start installed macOS daemon proxy");
     let target = launch(&mut driver, Some("sheet-input"));
     let windows = wait_for_window_ids(&target, &["main", "sheet"]);
@@ -445,7 +445,7 @@ fn sheet_and_parent_ids_both_reach_the_sheet_and_the_sheet_snapshot_is_isolated(
         );
     }
 
-    let state = |window_id: u32, driver: &mut McpDriver| {
+    let state = |window_id: u32, driver: &mut DaemonDriver| {
         let state = driver.call(
             "get_window_state",
             serde_json::json!({"pid": target.pid, "window_id": window_id, "tree_format": "both"}),
@@ -507,7 +507,7 @@ fn open_panel_buttons_are_read_and_pressed_at_either_window_id() {
             .expect("populate Open panel folder");
     }
     let folder_path = folder.path().to_str().expect("utf-8 temp path");
-    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("macos-open-panel")
+    let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("macos-open-panel")
         .expect("start installed macOS daemon proxy");
     let target = launch_with_env(
         &mut driver,
@@ -587,7 +587,7 @@ fn open_panel_buttons_are_read_and_pressed_at_either_window_id() {
 #[test]
 #[ignore]
 fn floating_panel_is_typed_nonordinary_without_focus_theft() {
-    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("macos-bring-to-front-floating")
+    let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("macos-bring-to-front-floating")
         .expect("start installed macOS daemon proxy");
     let target = launch(&mut driver, Some("floating"));
     let windows = wait_for_window_ids(&target, &["main", "secondary", "floating"]);

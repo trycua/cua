@@ -103,7 +103,7 @@ def socket_closed(client):
 
 
 def service_owns_socket(unix_table, fd_links, path):
-    """Bind the requested MCP socket to the selected live service, not a label."""
+    """Bind the requested Driver socket to the selected live service, not a label."""
     rows = [line.split(maxsplit=7) for line in unix_table.splitlines()]
     matches = [row for row in rows if len(row) == 8 and row[7] == str(path)]
     if len(matches) != 1 or "socket:[" + matches[0][6] + "]" not in fd_links:

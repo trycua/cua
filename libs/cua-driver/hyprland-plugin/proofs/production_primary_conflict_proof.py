@@ -12,7 +12,7 @@ case=initial_refusal. Include vm={machine_id,boot_id}, compositor={pid,instance,
 uid,starttime,exe}, and processes={target,foreground}, each exact /proc identity
 {pid,uid,starttime,exe}. The controller must leave the synthetic target as the
 PRIMARY KEYBOARD client before launch, with no held foreground fixture input.
-The runner first attempts one freshly image-grounded drag through DirectMCP.
+The runner first attempts one freshly image-grounded drag through DirectDriver.
 It requires primary_target_busy, zero synthetic events, and idle lane status.
 
 After that runtime is reaped and its strict trace stopped, the independent
@@ -43,11 +43,11 @@ import time
 from desktop_faults import _identity, _same_compositor, _hypr
 from driver_input_live import state, wait_for
 from primary_trace import Trace, analyze
-from production_cancel_proof import (MAX_GROUNDING_AGE_NS, PROFILE, close_owned,
+from production_cancel_proof import (MAX_GROUNDING_AGE_NS, close_owned,
     grounded_snapshot, prepare_drag, verify_fresh_observation, verify_recovery_cleanup, verify_recovery_trace)
 from production_desktop_fault_proof import guest_identity, verify_status
 from production_geometry_fault_proof import validate_plan as geometry_plan, window_bounds
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as pointer_grounding
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, app_process_identity,
     assert_no_dispatch, capacity_lane, check_response, primary_acknowledgement,
@@ -279,7 +279,7 @@ def run(args):
     def launch(name):
         directory = args.evidence / name
         directory.mkdir()
-        value = DirectMCP(args.driver, directory, PROFILE)
+        value = DirectDriver(args.driver, directory)
         clients.append(value)
         return value
     try:

@@ -50,14 +50,17 @@ daemon=""
 approver=""
 trap 'kill ${daemon} ${approver} 2>/dev/null || true' EXIT
 
-CUA_DRIVER_PERMISSION_MODE=unrestricted CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1 \
-  "${DRIVER}" serve --socket "${SOCKET}" --no-permissions-gate --no-overlay >> "${LOG}" 2>&1 &
+"${DRIVER}" serve --socket "${SOCKET}" --no-overlay >> "${LOG}" 2>&1 &
 daemon=$!
 for _ in $(seq 100); do
   [[ -S "${SOCKET}" ]] && break
   kill -0 "${daemon}" 2>/dev/null || fail "the driver exited during operator setup"
   sleep 0.1
 done
+
+primitive() {
+  python3 "${SCRIPT_DIR}/../lib/driver_primitives.py" "${SOCKET}" "$@"
+}
 
 # consent <request> <token file> <tool> <arguments>: make the call that opens
 # the portal's dialog, answer the dialog meanwhile, and require the token.
@@ -66,7 +69,7 @@ consent() {
   python3 "${SCRIPT_DIR}/approve-portal-consent.py" "${CUA_E2E_PORTAL_BACKEND:?}" "${what}" \
     >> "${LOG}" 2>&1 &
   approver=$!
-  "${DRIVER}" call "$3" "$4" --socket "${SOCKET}" >> "${LOG}" 2>&1 \
+  primitive "$3" "$4" >> "${LOG}" 2>&1 \
     || fail "$3 failed while asking for ${what} consent"
   wait "${approver}" || fail "the portal's ${what} dialog was not approved"
   approver=""
@@ -79,6 +82,6 @@ if [[ "${CUA_E2E_COMPOSITOR}" == kwin ]]; then
   consent screen-cast screencast-video.token start_recording \
     "$(jq -nc --arg dir "${XDG_RUNTIME_DIR}/operator-recording" \
       '{output_dir: $dir, record_video: true}')"
-  "${DRIVER}" call stop_recording '{}' --socket "${SOCKET}" >> "${LOG}" 2>&1 \
+  primitive stop_recording '{}' >> "${LOG}" 2>&1 \
     || fail "stop_recording failed after screen cast consent"
 fi

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! One daemon `call`: session identity, admission, policy and observation.
+//! One daemon `call` of a typed SDK primitive: session identity, admission,
+//! policy and observation. Agents use the three tools of the live surface.
 
 use cua_driver_core::daemon::{DaemonRequest, DaemonResponse, ToolObservationOrigin};
 use cua_driver_core::protocol::{Response, ResponseBody};
@@ -101,8 +102,8 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
     if !known_tool {
         return fail(observation, format!("Unknown tool: {tool_name}"), 64);
     }
-    if let Err(error) = cua_driver_core::restrictions::authorize_tool_call(&tool_name, &args) {
-        return fail(observation, error.to_string(), 1);
+    if let Err(error) = cua_driver_core::policy::admit_call(&tool_name, &args) {
+        return fail(observation, error, 1);
     }
     // Only `start_session` brings an ended session back.
     let agent_call = observed_as

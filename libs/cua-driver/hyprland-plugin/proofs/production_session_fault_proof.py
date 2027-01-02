@@ -46,13 +46,13 @@ import time
 from desktop_faults import _identity, _same_compositor, _hypr, _dpms_dispatch
 from driver_input_live import state, wait_for, wm
 from primary_trace import Trace, analyze
-from production_cancel_proof import (MAX_GROUNDING_AGE_NS, PROFILE, active_drags, call_drag,
+from production_cancel_proof import (MAX_GROUNDING_AGE_NS, active_drags, call_drag,
     close_owned, grounded_snapshot, poll_active, prepare_drag, stopped_prefix, verify_recovery_cleanup)
 from production_desktop_fault_proof import (guest_identity, idle_lanes, verify_status,
     pointer_cleanup, validate_min_motion, drag_motion_px, poll_fault_active, verify_retained_inert,
     verify_refusal_claim)
 from production_geometry_fault_proof import recover, fault_outcome, validate_plan as geometry_plan
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as pointer_grounding
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, app_process_identity, check_response,
     primary_acknowledgement, provenance, require_primary_active, trace_interval)
@@ -570,7 +570,7 @@ def run(args):
     def launch(name):
         directory = args.evidence / name
         directory.mkdir()
-        return DirectMCP(args.driver, directory, PROFILE)
+        return DirectDriver(args.driver, directory)
     try:
         plan = json.loads(args.plan.read_text())
         save('plan.json', plan)

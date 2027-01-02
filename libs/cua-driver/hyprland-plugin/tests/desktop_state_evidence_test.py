@@ -221,7 +221,7 @@ class CleanupTest(unittest.TestCase):
             initial["experiment"]["lease_active"] = False
             primary = {"held": True, "clicks": 0, "keys": "", "scroll": 0, "motion": 0}
             with patch("desktop_faults.FaultController", return_value=fault), \
-                 patch("desktop_state_live.MCP", side_effect=[observer, client]) as connections, \
+                 patch("desktop_state_live.DaemonClient", side_effect=[observer, client]) as connections, \
                  patch("desktop_state_live.Trace", return_value=tracer), \
                  patch("desktop_state_live.subprocess.check_output", return_value=json.dumps(initial)), \
                  patch("desktop_state_live.subprocess.Popen", return_value=grab), \
@@ -236,8 +236,8 @@ class CleanupTest(unittest.TestCase):
             grab.terminate.assert_called_once()
             client.close.assert_called_once()
             observer.close.assert_called_once()
-            self.assertEqual(connections.call_args_list[0].args[0].driver_socket, args.observer_driver_socket)
-            self.assertEqual(connections.call_args_list[1].args[0].driver_socket, args.driver_socket)
+            self.assertEqual(connections.call_args_list[0].args[1], args.observer_driver_socket)
+            self.assertEqual(connections.call_args_list[1].args[1], args.driver_socket)
             tracer.close.assert_called_once()
             result = json.loads((args.evidence / "result.json").read_text())
             self.assertEqual(result["result"], "failed")

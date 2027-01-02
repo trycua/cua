@@ -27,17 +27,8 @@ fn frame(xid: u64) -> Result<Frame> {
     if !wayland::is_wayland() {
         return x11_frame(xid);
     }
-    let (x, y, width, height) = wayland::window_geometry(xid).ok_or_else(|| {
-        Refusal::new(
-            RefusalCode::WindowNotFound,
-            format!("window_id {xid} no longer exists (no Wayland geometry)"),
-        )
-        .target(None, xid)
-    })?;
-    anyhow::ensure!(
-        width > 0 && height > 0,
-        "Wayland window {xid} has no usable geometry"
-    );
+    let (x, y, width, height) = wayland::window_geometry_checked(xid)?
+        .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
     Ok(((f64::from(x), f64::from(y)), (width, height)))
 }
 
@@ -46,9 +37,7 @@ pub(crate) fn element_local_center(pid: u32, token: &TokenElement, xid: u64) -> 
     local_center_and_size(pid, token, xid).map(|(center, _)| center)
 }
 
-type Center = ((f64, f64), (u32, u32));
-
-fn local_center_and_size(pid: u32, token: &TokenElement, xid: u64) -> Result<Center> {
+fn local_center_and_size(pid: u32, token: &TokenElement, xid: u64) -> Result<Frame> {
     let (x, y, width, height) = crate::atspi::token_bounds(pid, Some(xid), token)?;
     let ((left, top), size) = frame(xid)?;
     let x = f64::from(x) + f64::from(width) / 2.0 - left;
@@ -126,71 +115,41 @@ pub(crate) async fn local_point(xid: u64, (x, y): (f64, f64)) -> Result<(f64, f6
     worked(spawn_blocking(move || desktop_to_window_local(xid, x, y)).await)
 }
 
-/// Screen-absolute place of a window-local point, for the drawn cursor.
-pub(crate) async fn screen_point(xid: u64, (x, y): (f64, f64)) -> Option<(f64, f64)> {
-    let place = spawn_blocking(move || window_local_to_screen(xid, x, y)).await;
-    place.ok()?.ok()
-}
-
-fn checked_frame_screen_point(
-    xid: u64,
-    ((left, top), (width, height)): Frame,
-    (x, y): (f64, f64),
-) -> Result<(f64, f64)> {
-    let (ix, iy) = rounded((x, y));
-    let (bx, by) = (left.round() as i32, top.round() as i32);
-    if !x.is_finite()
-        || !y.is_finite()
-        || x < 0.0
-        || y < 0.0
-        || ix < 0
-        || iy < 0
-        || i64::from(ix) >= i64::from(width)
-        || i64::from(iy) >= i64::from(height)
-    {
-        return Err(crate::input::PointOutsideWindow {
-            target_window: xid,
-            screen_x: bx.saturating_add(ix),
-            screen_y: by.saturating_add(iy),
-            window_x: ix,
-            window_y: iy,
-            bounds: (bx, by, width, height),
-        }
-        .into());
-    }
-    Ok((left + x, top + y))
-}
-
-/// Screen-absolute place of an X11 window-local point, refusing missing
-/// windows with `WindowNotFound` and out-of-bounds coordinates with
-/// `PointOutsideWindow`.
-pub(crate) async fn checked_x11_screen_point(
-    xid: u64,
-    point: (f64, f64),
-) -> Result<(f64, f64), Refusal> {
-    let checked = spawn_blocking(move || -> Result<(f64, f64)> {
-        let frame = x11_frame(xid)?;
-        checked_frame_screen_point(xid, frame, point)
-    })
-    .await;
-    worked(checked)
-}
-
-/// Screen-absolute places of X11 window-local drag waypoints, validating every
-/// waypoint against one fresh `x11_frame` read.
+/// Only the press has to land inside the window. Translate the whole path
+/// against the same frame so a drag can continue beyond an edge.
 pub(crate) async fn checked_x11_screen_points(
     xid: u64,
-    points: Vec<(f64, f64)>,
-) -> Result<Vec<(f64, f64)>, Refusal> {
-    let checked = spawn_blocking(move || -> Result<Vec<(f64, f64)>> {
-        let frame = x11_frame(xid)?;
-        points
-            .into_iter()
-            .map(|point| checked_frame_screen_point(xid, frame, point))
-            .collect()
-    })
-    .await;
-    worked(checked)
+    points: &mut [(f64, f64)],
+) -> Result<(), Refusal> {
+    let ((left, top), (w, h)) = worked(spawn_blocking(move || x11_frame(xid)).await)?;
+    let (x, y) = points[0];
+    crate::input::check_window_local_bounds(xid, (left as i32, top as i32, w, h), x, y)
+        .map_err(input_refusal)?;
+    for (x, y) in points {
+        *x += left;
+        *y += top;
+    }
+    Ok(())
+}
+
+pub(crate) async fn checked_output_point(
+    xid: u64,
+    (x, y): (i32, i32),
+) -> Result<wayland::AimedPoint, Refusal> {
+    worked(spawn_blocking(move || wayland::window_local_to_output(xid, x, y)).await)
+}
+
+pub(crate) async fn checked_screen_point(
+    xid: u64,
+    point: (f64, f64),
+) -> Result<((f64, f64), Option<wayland::AimedPoint>), Refusal> {
+    if wayland::is_wayland() {
+        let output = checked_output_point(xid, rounded(point)).await?;
+        return Ok(((output.point.0.into(), output.point.1.into()), Some(output)));
+    }
+    let mut screen = [point];
+    checked_x11_screen_points(xid, &mut screen).await?;
+    Ok((screen[0], None))
 }
 
 pub(crate) fn screenshot_scale(
@@ -398,37 +357,5 @@ pub(crate) fn parse_mouse_button(name: &str) -> u8 {
         "right" => 3,
         "middle" => 2,
         _ => 1,
-    }
-}
-
-#[cfg(test)]
-mod x11_bounds_tests {
-    use super::*;
-
-    #[test]
-    fn checked_frame_screen_point_enforces_bounds_without_i32_narrowing() {
-        let frame = ((100.0, 200.0), (800, 600));
-        assert_eq!(
-            checked_frame_screen_point(7, frame, (0.0, 0.0)).unwrap(),
-            (100.0, 200.0)
-        );
-        assert_eq!(
-            checked_frame_screen_point(7, frame, (799.0, 599.0)).unwrap(),
-            (899.0, 799.0)
-        );
-        for bad in [(-1.0, 10.0), (10.0, -0.1), (800.0, 10.0), (10.0, 600.0)] {
-            let err = checked_frame_screen_point(7, frame, bad).unwrap_err();
-            assert!(
-                err.is::<crate::input::PointOutsideWindow>(),
-                "expected PointOutsideWindow for {bad:?}, got {err:?}"
-            );
-        }
-
-        // Width/height exceeding i32::MAX must not wrap negative via `as i32`.
-        let huge = ((0.0, 0.0), (i32::MAX as u32 + 10, i32::MAX as u32 + 10));
-        assert_eq!(
-            checked_frame_screen_point(7, huge, (50.0, 60.0)).unwrap(),
-            (50.0, 60.0)
-        );
     }
 }

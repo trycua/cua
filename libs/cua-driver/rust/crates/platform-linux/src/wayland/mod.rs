@@ -108,8 +108,8 @@ pub(crate) use windows::{
     focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
 };
 pub use windows::{
-    list_windows_checked, list_windows_dispatch, window_geometry, window_local_to_output,
-    wm_class_dispatch,
+    list_windows_checked, list_windows_dispatch, window_geometry, window_geometry_checked,
+    window_local_to_output, wm_class_dispatch,
 };
 
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.

@@ -1297,6 +1297,29 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_drag_must_start_inside_but_can_cross_the_window_edges() -> Result<()> {
+        use crate::os::element::checked_x11_screen_points;
+        let server = Server::start(&[]);
+        let _display = crate::test_env::x11_display(&server._xvfb.display);
+        let window = server.window(None, None);
+        server
+            .conn
+            .configure_window(window, &ConfigureWindowAux::new().x(20).y(40))?
+            .check()?;
+        let id = u64::from(window);
+        let mut path = [(3.5, 4.), (-10., 75.), (100., -5.)];
+        checked_x11_screen_points(id, &mut path).await.unwrap();
+        assert_eq!(path, [(23.5, 44.), (10., 115.), (120., 35.)]);
+        for start in [(-0.1, 3.), (10., 64.), (64., 0.)] {
+            let error = checked_x11_screen_points(id, &mut [start, (1., 1.)])
+                .await
+                .unwrap_err();
+            assert!(error.is(RefusalCode::InvalidArguments));
+        }
+        Ok(())
+    }
+
     #[test]
     fn the_probe_follows_display_changes() {
         use crate::test_env::{x11_display, Xvfb};

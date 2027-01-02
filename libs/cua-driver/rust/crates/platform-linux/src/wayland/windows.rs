@@ -26,82 +26,57 @@ use std::collections::HashSet;
 /// compositor that aims itself refuses a window without a place, and its point
 /// carries the rectangle used, so the pointer gate refuses if the window moved
 /// before the input is sent.
-fn checked_window_local_point(
-    window_id: u64,
-    bounds: (i32, i32, u32, u32),
-    x: i32,
-    y: i32,
-) -> anyhow::Result<AimedPoint> {
-    let (window_x, window_y, width, height) = bounds;
-    let screen_x = window_x.saturating_add(x);
-    let screen_y = window_y.saturating_add(y);
-    if x < 0 || y < 0 || i64::from(x) >= i64::from(width) || i64::from(y) >= i64::from(height) {
-        return Err(crate::input::PointOutsideWindow {
-            target_window: window_id,
-            screen_x,
-            screen_y,
-            window_x: x,
-            window_y: y,
-            bounds,
-        }
-        .into());
-    }
-    Ok((screen_x, screen_y).into())
-}
-
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
-    use cua_driver_core::os::{Refusal, RefusalCode};
     let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
         owner.aim(window_id, Some((x, y)))
     });
     match aimed {
         Outcome::Done(point) => Ok(point),
         Outcome::Refused(error) => Err(error),
-        Outcome::NotApplicable => {
-            let Some(bounds) = window_geometry(window_id) else {
-                return Err(Refusal::new(
-                    RefusalCode::WindowNotFound,
-                    format!("window_id {window_id} no longer exists"),
-                )
-                .target(None, window_id)
-                .into());
-            };
-            checked_window_local_point(window_id, bounds, x, y)
-        }
+        Outcome::NotApplicable => match window_geometry_checked(window_id)? {
+            Some(bounds) => {
+                crate::input::check_window_local_bounds(window_id, bounds, x, y).map(Into::into)
+            }
+            None => Ok((x, y).into()),
+        },
     }
+}
+
+pub fn window_geometry(window_id: u64) -> Option<Bounds> {
+    window_geometry_checked(window_id).ok().flatten()
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
 /// object ID came from an earlier Wayland connection. Protocol object IDs are
 /// connection-local, so direct equality is only a fast path.
-pub fn window_geometry(window_id: u64) -> Option<Bounds> {
-    if let Some(Outcome::Done(bounds)) = owner().map(|owner| owner.window_bounds(window_id)) {
-        return bounds;
+pub fn window_geometry_checked(window_id: u64) -> anyhow::Result<Option<Bounds>> {
+    let placed = |b: &Bounds| b.2 > 0 && b.3 > 0;
+    match owner().map(|owner| owner.window_bounds(window_id)) {
+        Some(Outcome::Done(bounds)) => return Ok(bounds.filter(placed)),
+        Some(Outcome::Refused(error)) => return Err(error),
+        _ => {}
     }
     if let Some(window) = window_tree::by_id(window_id) {
-        return Some(window.bounds());
+        return Ok(Some(window.bounds()).filter(placed));
     }
 
     let identity = identity_for(window_id);
     if let Some(identity) = identity.as_ref() {
         let windows = sway_ipc::list_windows().unwrap_or_default();
-        let window = identity.find(windows.iter(), |w| (&w.title, &w.app_id), true);
-        if let Some(window) = window {
-            return Some(window.bounds());
+        if let Some(window) = identity.find(windows.iter(), |w| (&w.title, &w.app_id), true) {
+            return Ok(Some(window.bounds()).filter(placed));
         }
     }
 
-    let mut windows = list_windows_dispatch(None);
-    windows.retain(|window| window.width > 0 && window.height > 0);
-    let listed = windows.iter().find(|window| window.xid == window_id);
-    let window = listed.or_else(|| {
+    let windows = list_windows_checked(None)?;
+    let window = windows.iter().find(|w| w.xid == window_id).or_else(|| {
         identity.as_ref()?.find(
             windows.iter(),
-            |window| (undecorated_native_title(window), &window.app_name),
+            |w| (undecorated_native_title(w), &w.app_name),
             true,
         )
-    })?;
-    Some((window.x, window.y, window.width, window.height))
+    });
+    Ok(window.map(|w| (w.x, w.y, w.width, w.height)).filter(placed))
 }
 
 /// The window of `pid` a recording hook means by `window_id`. Compositor ids
@@ -636,35 +611,6 @@ pub(super) mod tests {
         assert_eq!(
             identity_for(enriched[0].xid).unwrap().title,
             "CuaTestHarness"
-        );
-    }
-
-    #[test]
-    fn checked_window_local_point_enforces_bounds_without_i32_narrowing() {
-        let bounds = (100, 200, 800, 600);
-        assert_eq!(
-            checked_window_local_point(42, bounds, 0, 0).unwrap().point,
-            (100, 200)
-        );
-        assert_eq!(
-            checked_window_local_point(42, bounds, 799, 599)
-                .unwrap()
-                .point,
-            (899, 799)
-        );
-        for bad in [(-1, 10), (10, -1), (800, 10), (10, 600)] {
-            let err = checked_window_local_point(42, bounds, bad.0, bad.1).unwrap_err();
-            assert!(
-                err.is::<crate::input::PointOutsideWindow>(),
-                "expected PointOutsideWindow for {bad:?}, got {err:?}"
-            );
-        }
-
-        // Width/height exceeding i32::MAX must not wrap negative via `as i32`.
-        let huge = (0, 0, i32::MAX as u32 + 10, i32::MAX as u32 + 10);
-        assert_eq!(
-            checked_window_local_point(42, huge, 50, 60).unwrap().point,
-            (50, 60)
         );
     }
 }

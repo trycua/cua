@@ -8,8 +8,8 @@ use super::{
     budget::foreground_budget,
     cursor,
     element::{
-        checked_x11_screen_points, desktop_input_space, local_point, parse_mouse_button, rounded,
-        screen_point, screenshot_scale,
+        checked_output_point, checked_x11_screen_points, desktop_input_space, local_point,
+        parse_mouse_button, rounded, screenshot_scale,
     },
     reach,
     refuse::{input_refusal, invalid, unmodified_only, worked},
@@ -30,8 +30,7 @@ use crate::{
             self, Action,
             DeliveryRoute::{self, Background, Foreground},
         },
-        is_inject_mode, is_wayland, seat_input, window_geometry, window_local_to_output,
-        AimedPoint,
+        is_inject_mode, is_wayland, seat_input, AimedPoint,
     },
 };
 use cua_driver_core::os::Sent;
@@ -64,11 +63,21 @@ enum Route {
     Gtk3,
 }
 
-fn map_points<T>(
-    points: &[(f64, f64)],
-    mut map: impl FnMut((f64, f64)) -> anyhow::Result<T>,
-) -> anyhow::Result<Vec<T>> {
-    points.iter().copied().map(&mut map).collect()
+/// Keep the compositor's rectangle for the delivery gate, even when the
+/// pointer travels outside the window after the press.
+fn aimed_path(local: &[(f64, f64)], start: AimedPoint) -> Vec<AimedPoint> {
+    let (x, y) = rounded(local[0]);
+    let dx = start.point.0.saturating_sub(x);
+    let dy = start.point.1.saturating_sub(y);
+    local
+        .iter()
+        .copied()
+        .map(rounded)
+        .map(|(x, y)| AimedPoint {
+            point: (dx.saturating_add(x), dy.saturating_add(y)),
+            ..start
+        })
+        .collect()
 }
 
 /// How long the whole gesture may take.
@@ -152,12 +161,12 @@ impl Native {
             }
             reach::admit_wayland_focus(delivery, true)?;
         }
-        let local = if input.call.desktop_frame {
-            let mut mapped = Vec::with_capacity(drag.path.waypoints().len());
-            for point in input.waypoints(1.0) {
-                mapped.push(local_point(xid, point).await?);
-            }
-            mapped
+        let local: Vec<_> = if input.call.desktop_frame {
+            let (dx, dy) = local_point(xid, (0.0, 0.0)).await?;
+            input
+                .waypoints(1.0)
+                .map(|(x, y)| (x + dx, y + dy))
+                .collect()
         } else {
             input
                 .waypoints(screenshot_scale(&self.state, &input.call, pid, Some(xid))?)
@@ -177,50 +186,23 @@ impl Native {
                 seat_input::foreground_available()?;
             }
         }
-        if seat.is_none() && !is_wayland() {
-            let screen = checked_x11_screen_points(xid, local.clone()).await?;
-            return Ok(Aim {
-                xid,
-                local,
-                screen: DragPath::through(screen, drag.path.step_count()),
-                route: if gtk3 { Route::Gtk3 } else { Route::X11 },
-            });
-        }
-        if seat.is_none() && is_inject_mode() {
-            let geom = window_geometry(xid);
-            let screen = local
+        let (screen, route) = if seat.is_none() && !is_wayland() {
+            let mut screen = local.clone();
+            checked_x11_screen_points(xid, &mut screen).await?;
+            (screen, if gtk3 { Route::Gtk3 } else { Route::X11 })
+        } else {
+            let start = checked_output_point(xid, rounded(local[0])).await?;
+            let aimed = aimed_path(&local, start);
+            let screen = aimed
                 .iter()
-                .copied()
-                .map(|point| match geom {
-                    Some((wx, wy, _, _)) => {
-                        let (x, y) = rounded(point);
-                        (
-                            f64::from(wx.saturating_add(x)),
-                            f64::from(wy.saturating_add(y)),
-                        )
-                    }
-                    None => point,
-                })
+                .map(|end| (end.point.0.into(), end.point.1.into()))
                 .collect();
-            return Ok(Aim {
-                xid,
-                local,
-                screen: DragPath::through(screen, drag.path.step_count()),
-                route: Route::Inject,
-            });
-        }
-        let on_output = |point| {
-            let (x, y) = rounded(point);
-            window_local_to_output(xid, x, y)
-        };
-        let aimed = map_points(&local, on_output).map_err(input_refusal)?;
-        let screen = aimed
-            .iter()
-            .map(|end| (f64::from(end.point.0), f64::from(end.point.1)))
-            .collect();
-        let route = match seat {
-            Some(route) => Route::Seat(route),
-            None => Route::Wayland(aimed),
+            let route = match seat {
+                Some(route) => Route::Seat(route),
+                None if is_inject_mode() => Route::Inject,
+                None => Route::Wayland(aimed),
+            };
+            (screen, route)
         };
         Ok(Aim {
             xid,
@@ -417,7 +399,7 @@ impl Native {
         let mut result = worked(pressed.await);
         if result.is_ok() {
             let pause = path.pause(Duration::from_millis(input.action.duration_ms));
-            for point in path.points() {
+            for (point, (sx, sy)) in path.points().zip(aim.screen.points()) {
                 let (x, y) = rounded(point);
                 let moved = spawn_blocking_bounded("drag", step_budget, move |req| {
                     send_motion(req, xid, x, y, Some(button))
@@ -426,9 +408,7 @@ impl Native {
                 if result.is_err() {
                     break;
                 }
-                if let Some((x, y)) = screen_point(xid, point).await {
-                    self.state.cursor_registry.follow(&id, x, y);
-                }
+                self.state.cursor_registry.follow(&id, sx, sy);
                 if !pause.is_zero() {
                     tokio::time::sleep(pause).await;
                 }
@@ -527,4 +507,24 @@ async fn a_foreground_gesture_with_modifiers_is_refused_while_an_action_runs() {
         let said = refused["structuredContent"].to_string();
         assert!(said.contains("app_running_element_action"), "{said}");
     }
+}
+
+#[test]
+fn drag_waypoints_keep_the_start_frame_past_each_edge() {
+    use crate::wayland::gate::Rect;
+    let rect = Rect {
+        x: -120,
+        y: 90,
+        width: 40,
+        height: 30,
+    };
+    let start = AimedPoint {
+        point: (-110, 110),
+        rect: Some(rect),
+    };
+    let aimed = aimed_path(&[(10., 20.), (-3., 33.), (100., -7.)], start);
+    assert_eq!(aimed[0], start);
+    assert_eq!(aimed[1].point, (-123, 123));
+    assert_eq!(aimed[2].point, (-20, 83));
+    assert!(aimed.iter().all(|p| p.rect == Some(rect)));
 }

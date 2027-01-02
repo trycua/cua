@@ -11,7 +11,7 @@ use super::{
     budget::foreground_budget,
     cursor,
     element::{
-        checked_local_center, checked_x11_screen_point, desktop_input_space, element_local_center,
+        checked_local_center, checked_screen_point, desktop_input_space, element_local_center,
         local_point, parse_mouse_button, prove_token_element, refuse_if_disabled, rounded,
         screenshot_scale, window_local_to_screen,
     },
@@ -40,8 +40,7 @@ use crate::{
     toolkit::synthetic_pointer_is_dropped,
     wayland::{
         agent_seat::{Action, DeliveryRoute},
-        click_focused, inject_click, is_inject_mode, is_wayland, seat_input,
-        window_local_to_output, AimedPoint,
+        click_focused, inject_click, is_inject_mode, is_wayland, seat_input, AimedPoint,
     },
 };
 use anyhow::Result;
@@ -315,23 +314,12 @@ impl Native {
             let scale = screenshot_scale(&self.state, call, pid, Some(xid))?;
             (point.0 * scale, point.1 * scale)
         };
-        let (screen, output) = if is_wayland() {
-            let (x, y) = rounded(local);
-            if is_inject_mode() {
-                (None, None)
-            } else {
-                let output = window_local_to_output(xid, x, y).map_err(input_refusal)?;
-                let screen = (f64::from(output.point.0), f64::from(output.point.1));
-                (Some(screen), Some(output))
-            }
-        } else {
-            (Some(checked_x11_screen_point(xid, local).await?), None)
-        };
+        let (screen, output) = checked_screen_point(xid, local).await?;
         Ok(Aim {
             xid,
             press,
             seat,
-            screen,
+            screen: Some(screen),
             target: Target::Pixel {
                 local,
                 accessible_only,

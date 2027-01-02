@@ -26,6 +26,7 @@ const CASE: &str = "CUA_TEST_WAYLAND_ELEMENT_CLICK";
 const TARGET: u64 = 42;
 const TILED: u64 = 43;
 const PRIOR: u64 = 10;
+const UNPLACED: u64 = 44;
 /// The target's place, and an element centred at (350, 220) inside it.
 const WINDOW: (i32, i32, i32, i32) = (100, 50, 800, 600);
 const ELEMENT: (i32, i32, u32, u32) = (300, 200, 100, 40);
@@ -104,7 +105,9 @@ fn serve_sway() -> Arc<Mutex<Vec<u64>>> {
                         "pid": std::process::id(), "focused": id == focused,
                         "rect": {"x": x, "y": y, "width": width, "height": height}})
                 };
-                json!({"id": 1, "nodes": [window(PRIOR), window(TARGET)]})
+                let mut unplaced = window(UNPLACED);
+                unplaced["rect"]["width"] = 0.into();
+                json!({"id": 1, "nodes": [window(PRIOR), window(TARGET), unplaced]})
             } else {
                 let command = String::from_utf8(payload).unwrap();
                 let id = command
@@ -253,7 +256,11 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     if case == "niri" {
         assert_refused(click(TILED, ELEMENT, 1, 3), "tiled");
     } else {
-        assert_refused(click(999, ELEMENT, 1, 3), "geometry");
+        assert_refused(click(UNPLACED, ELEMENT, 1, 3), "No Wayland geometry");
+        // This fake has a tree but no wlroots toplevel protocol. A lookup
+        // outside the tree must report the failed listing.
+        let error = crate::wayland::list_windows_checked(None).unwrap_err();
+        assert_refused(click(999, ELEMENT, 1, 3), &error.to_string());
     }
     assert!(pointer_use(&display).is_none());
     if let Some(focused) = focused {
@@ -309,7 +316,54 @@ fn the_nested_compositor_clicks_elements_over_its_control_socket() {
     // No focus is needed, so background delivery is allowed; a window without
     // a place is not clicked.
     assert!(admit_wayland_focus(DeliveryMode::BackgroundStrict, true).is_ok());
-    assert_refused(self::click(TARGET, ELEMENT, 1, 3), "geometry");
+    let error = crate::wayland::list_windows_checked(None).unwrap_err();
+    assert_refused(self::click(TARGET, ELEMENT, 1, 3), &error.to_string());
+    assert_eq!(
+        window_local_to_output(TARGET, 10, 20)
+            .unwrap_err()
+            .to_string(),
+        error.to_string()
+    );
     assert!(sent.lock().unwrap().is_empty());
+    assert!(pointer_use(&display).is_none());
+}
+
+#[tokio::test]
+async fn known_geometry_places_the_cursor_and_checks_pixels_even_in_inject_mode() {
+    use crate::os::element::checked_screen_point;
+    use crate::wayland::{window_geometry, window_geometry_checked};
+
+    let Ok(case) = std::env::var(CASE) else {
+        let test = "known_geometry_places_the_cursor_and_checks_pixels_even_in_inject_mode";
+        let mut vars = vec![("SWAYSOCK", "{ipc}"), ("XDG_CURRENT_DESKTOP", "sway")];
+        run_case(test, "sway", &vars);
+        vars.push(("CUA_INJECT_SOCKET", "{ipc}.inject"));
+        run_case(test, "inject", &vars);
+        return;
+    };
+    let display = serve_display();
+    let focused = serve_sway();
+    assert_eq!(is_inject_mode(), case == "inject");
+    let (screen, aimed) = checked_screen_point(TARGET, (250.0, 170.0)).await.unwrap();
+    assert_eq!(screen, (350.0, 220.0));
+    assert_eq!(aimed.unwrap().point, (350, 220));
+    for (x, y) in [(-1, 0), (0, -1), (800, 0), (0, 600)] {
+        let error = window_local_to_output(TARGET, x, y).unwrap_err();
+        assert!(error.is::<crate::input::PointOutsideWindow>(), "{error:?}");
+    }
+    assert_eq!(window_geometry_checked(UNPLACED).unwrap(), None);
+    assert_eq!(window_geometry(UNPLACED), None);
+    assert_eq!(
+        window_local_to_output(UNPLACED, 12, 13).unwrap().point,
+        (12, 13)
+    );
+    if is_inject_mode() {
+        // Element injection still uses the surface's own local coordinates.
+        let (local, output) =
+            find(std::process::id(), TARGET, &element((910, 80, 10, 10))).unwrap();
+        assert_eq!(local, (815.0, 35.0));
+        assert_eq!(output, None);
+    }
+    assert_eq!(*focused.lock().unwrap(), [PRIOR]);
     assert!(pointer_use(&display).is_none());
 }

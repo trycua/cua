@@ -11,25 +11,16 @@ use cua_driver_core::os::Monitor;
 
 /// A desktop-frame coordinate fell outside every active output in the current
 /// desktop layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "desktop point ({x}, {y}) is outside the active desktop layout ({}, {}, {}x{}); call get_desktop_state again",
+    .bounds.0, .bounds.1, .bounds.2, .bounds.3
+)]
 pub struct PointOutsideDesktop {
     pub x: i32,
     pub y: i32,
     pub bounds: (i32, i32, u32, u32),
 }
-
-impl std::fmt::Display for PointOutsideDesktop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (bx, by, bw, bh) = self.bounds;
-        write!(
-            f,
-            "desktop point ({}, {}) is outside the active desktop layout ({}, {}, {}x{}); call get_desktop_state again",
-            self.x, self.y, bx, by, bw, bh
-        )
-    }
-}
-
-impl std::error::Error for PointOutsideDesktop {}
 
 /// Validate global input points and size the virtual pointer from one
 /// compositor snapshot. Core has already translated screenshot coordinates.
@@ -70,27 +61,19 @@ impl DesktopInputSpace {
     pub fn input_layout(&self, x: i32, y: i32) -> anyhow::Result<(i32, i32)> {
         if let Some(snapshot) = &self.snapshot {
             let frame = &snapshot.frame;
-            let inside = if !frame.outputs.is_empty() {
-                frame.output_contains_layout(x, y)
-            } else if frame.width > 0 && frame.height > 0 {
-                let x = i64::from(x);
-                let y = i64::from(y);
-                let fx = i64::from(frame.x);
-                let fy = i64::from(frame.y);
-                x >= fx
-                    && y >= fy
-                    && x < fx + i64::from(frame.width)
-                    && y < fy + i64::from(frame.height)
+            let inside = if frame.outputs.is_empty() {
+                frame.width == 0
+                    || frame.height == 0
+                    || crate::input::bounds_contain(frame.bounds(), x, y)
             } else {
-                true
+                frame.output_contains_layout(x, y)
             };
             if !inside {
-                return Err(PointOutsideDesktop {
+                anyhow::bail!(PointOutsideDesktop {
                     x,
                     y,
-                    bounds: (frame.x, frame.y, frame.width, frame.height),
-                }
-                .into());
+                    bounds: frame.bounds()
+                });
             }
             if let Some(distorted) = &self.distorted {
                 distorted.admit(frame, frame.from_layout(x, y), (x, y))?;

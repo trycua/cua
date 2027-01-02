@@ -68,7 +68,7 @@ const LOG_EVERY: Duration = Duration::from_secs(1);
 pub mod store {
     /// `devices.json`: enrolled devices.
     pub const DEVICES: &str = "devices";
-    /// `devices.json.audit.jsonl`: the audit log.
+    /// `devices.json.audit.jsonl` (and `.1`, rotated out): the audit log.
     pub const AUDIT: &str = "audit";
     /// `devices.json.sessions.jsonl`: live device sessions.
     pub const SESSIONS: &str = "sessions";
@@ -96,8 +96,11 @@ pub mod store {
     /// `<state>.pending-deletions.json`: removed computers' Spaces still to
     /// delete on them.
     pub const PENDING_DELETIONS: &str = "pending_deletions";
+    /// `devices.json.audit-erasures.json`: erased accounts still to take out
+    /// of old audit files.
+    pub const AUDIT_ERASURES: &str = "audit_erasures";
     /// Every store, in report order.
-    pub const ALL: [&str; 13] = [
+    pub const ALL: [&str; 14] = [
         DEVICES,
         AUDIT,
         SESSIONS,
@@ -111,6 +114,7 @@ pub mod store {
         GRANTS,
         SPACES,
         PENDING_DELETIONS,
+        AUDIT_ERASURES,
     ];
 }
 

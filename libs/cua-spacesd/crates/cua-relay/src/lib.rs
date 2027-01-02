@@ -33,6 +33,7 @@
 //! streams (one byte, echoed).
 
 pub mod api;
+mod archive_erasure;
 pub mod assertion;
 pub mod auth_log;
 pub mod client;
@@ -50,6 +51,7 @@ pub mod grants;
 pub mod handover;
 pub mod ident;
 pub mod join_limit;
+mod journal;
 pub mod mc_handshake;
 pub mod mesh;
 pub mod mux;

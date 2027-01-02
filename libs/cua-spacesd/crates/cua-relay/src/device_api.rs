@@ -353,6 +353,9 @@ fn device_error(e: DeviceError) -> Response {
         DeviceError::SelfApproval => (StatusCode::FORBIDDEN, "self_approval_forbidden"),
         DeviceError::Denied => (StatusCode::FORBIDDEN, DEVICE_DENIED),
         DeviceError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+        DeviceError::TooManyProofs => {
+            return rate_limited(std::time::Duration::from_secs(60), &e.to_string());
+        }
         DeviceError::Storage(_) => {
             tracing::error!(error = %e, "device storage error");
             return error(

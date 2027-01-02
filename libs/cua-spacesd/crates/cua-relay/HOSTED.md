@@ -135,7 +135,12 @@ delete that person in PostHog. The relay logs the account by a short hash only.
 Other accounts' audit logs that name the erased account (its id or any of its
 emails, for example an owner's "shared access" line) are rewritten to say
 "deleted account", and that account's chain is re-chained from the first changed
-entry under the relay's audit key, so it still verifies. Without `email`
+entry under the relay's audit key, so it still verifies. In an oversized audit
+file that was set aside (README, "An oversized audit log") the same names are
+replaced in place, without re-chaining. That reads the whole file in the
+background: everything else is erased at once, and the call answers `500` with
+`"complete": false` and `audit_archive` in `detail` until that is done too, so
+call again later. Without `email`
 parameters the relay finds the account's addresses in its own records (machine
 owners, usage, teams, mesh nodes, pairing codes, grants) before erasing, and uses
 them for share removal and this rewrite. On a retry after a partial failure those

@@ -28,7 +28,10 @@
 //! idempotent (a second call, or an unknown account, answers 200 with zero
 //! counts) and resumable (a failed write answers 500 with
 //! `"complete": false`, and the same call again finishes the job: every
-//! store is rewritten on each call). The answer holds counts only, plus
+//! store is rewritten on each call). That is also the answer while old audit
+//! files set aside for their size are read for the account
+//! (`audit_archive`, [`crate::archive_erasure`]): everything else is done by
+//! then, and that goes on without the caller. The answer holds counts only, plus
 //! the PostHog distinct id the relay used for the account, so the caller
 //! can delete that person in PostHog. Logs name the account by a short
 //! keyed tag only ([`crate::ident`]).
@@ -333,6 +336,20 @@ async fn run(
         .erase_account(sub)
         .await
         .map_err(|e| failed("pending_deletions", e))?;
+    // Last, and only asked: audit files set aside are read by a thread of
+    // their own, queued with the devices above. Everything that lets the
+    // account in or acts for it is gone by now. Until that is done too the
+    // erasure is not complete, and the same call again asks anew.
+    match relay.devices.archives_erased(sub, emails).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(failed(
+                "audit_archive",
+                "the audit files set aside are still being read",
+            ))
+        }
+        Err(e) => return Err(failed("audit_archive", e)),
+    }
     relay.erasures.forget_emails(sub);
 
     Ok(serde_json::json!({

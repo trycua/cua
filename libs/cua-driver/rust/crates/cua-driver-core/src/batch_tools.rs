@@ -693,7 +693,7 @@ fn bind_window(
     // Flat ids beside a typed target are refused, so it inherits none (#8090).
     if args["target"].is_object() {
         let own = Window::named_by(&args["target"]).filter(|_| args["target"]["kind"] == "window");
-        *inherited = inherited.or(own);
+        *inherited = own.or(*inherited);
         return own;
     }
     // With window ids, desktop coordinates target that window instead of the screen.
@@ -714,12 +714,18 @@ fn bind_window(
     };
     let exact = inherited.filter(|window| window.window_id.is_some());
     let window = exact.or_else(token).or(*inherited)?;
-    *inherited = Some(window);
     let fields = args.as_object_mut().expect("object");
     fields.insert("pid".into(), json!(window.pid));
-    if let Some(window_id) = window.window_id {
-        fields.entry("window_id").or_insert(json!(window_id));
+    // A step can inherit just the pid. Carry its own window into later
+    // steps and the final observation, just as for a fully named pair.
+    if fields.contains_key("window_id") {
+        *inherited = Window::named_by(args);
+        return *inherited;
     }
+    if let Some(window_id) = window.window_id {
+        fields.insert("window_id".into(), json!(window_id));
+    }
+    *inherited = Some(window);
     Some(window)
 }
 

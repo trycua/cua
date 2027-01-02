@@ -420,6 +420,36 @@ async fn rejects_bad_batch_shapes() {
 }
 
 #[tokio::test]
+async fn the_next_key_and_observation_follow_a_step_that_switches_windows() {
+    for (from, to, args) in [
+        (7, 9, json!({"window_id": 9, "x": 10, "y": 20})),
+        (
+            9,
+            7,
+            json!({"target": {"kind": "window", "pid": 42, "window_id": 7}, "x": 10, "y": 20}),
+        ),
+    ] {
+        let harness = Harness::new();
+        let result = harness
+            .run(json!({
+                "pid": 42, "window_id": from,
+                "steps": [
+                    {"tool": "click", "args": args},
+                    {"tool": "press_key", "args": {"key": "return"}},
+                ],
+                "observe": {}
+            }))
+            .await;
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        for tool in ["click", "press_key", "get_window_state"] {
+            let call = harness.last(tool);
+            assert_eq!(call["pid"], 42, "{tool}");
+            assert_eq!(call["window_id"], to, "{tool} after switching from {from}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn observation_inherits_the_window_and_stays_bounded() {
     let harness = Harness::new();
     let result = harness

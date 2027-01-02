@@ -67,7 +67,7 @@ fn desktop_frame_point(args: &Value) -> Option<(f64, f64)> {
 /// Result of probing the owning process of an explicit `window_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowOwnerLookup {
-    /// The window exists and belongs to this PID.
+    /// The PID may address this window, including a dialog of its application.
     Owned(u32),
     /// The window exists, but the compositor or window server did not report an
     /// owning PID for it.
@@ -83,29 +83,38 @@ impl WindowOwnerLookup {
     /// Adapt an `Option<u32>` lookup where `None` confirms the window does not
     /// exist.
     pub fn from_option(owner: Option<u32>) -> Self {
-        match owner {
-            Some(pid) => Self::Owned(pid),
-            None => Self::NotFound,
-        }
+        owner.map_or(Self::NotFound, Self::Owned)
     }
-}
 
-fn owned_window(pid: u64, window: u64, lookup: WindowOwnerLookup) -> Result<(), Refusal> {
-    match lookup {
-        WindowOwnerLookup::Owned(owner) if u64::from(owner) == pid => Ok(()),
-        WindowOwnerLookup::Owned(owner) => Err(Refusal::new(
-            RefusalCode::WindowPidMismatch,
-            format!("window_id {window} belongs to pid {owner}, not pid {pid}"),
-        )
-        .target(u32::try_from(pid).ok(), window)),
-        WindowOwnerLookup::NotFound => Err(Refusal::new(
-            RefusalCode::WindowNotFound,
-            format!("window_id {window} no longer exists"),
-        )
-        .target(u32::try_from(pid).ok(), window)),
-        // Live unattributed windows and transient listing errors must not be
-        // misreported as a missing window when the caller already supplied pid.
-        WindowOwnerLookup::Unattributed | WindowOwnerLookup::Unavailable(_) => Ok(()),
+    fn apply(self, args: &mut Value, window: u64) -> Result<(), Refusal> {
+        let pid = args["pid"].as_u64();
+        let refusal = match (self, pid) {
+            (Self::NotFound, _) => Refusal::new(
+                RefusalCode::WindowNotFound,
+                format!("window_id {window} no longer exists"),
+            ),
+            (Self::Owned(owner), Some(pid)) if pid != u64::from(owner) => Refusal::new(
+                RefusalCode::WindowPidMismatch,
+                format!("window_id {window} belongs to pid {owner}, not pid {pid}"),
+            ),
+            // Without a reliable owner, an explicit PID is still usable.
+            _ if !args["pid"].is_null() => return Ok(()),
+            (Self::Owned(owner), _) => {
+                args["pid"] = owner.into();
+                return Ok(());
+            }
+            (Self::Unattributed, _) => Refusal::new(
+                RefusalCode::InvalidArguments,
+                format!("window_id {window} has no known owner, pass pid explicitly"),
+            )
+            .reason("window_owner_unattributed"),
+            (Self::Unavailable(detail), _) => Refusal::new(
+                RefusalCode::FacilityUnavailable,
+                format!("could not verify owner of window_id {window}: {detail}"),
+            )
+            .reason("window_owner_lookup_failed"),
+        };
+        Err(refusal.target(pid.and_then(|p| p.try_into().ok()), window))
     }
 }
 
@@ -118,7 +127,7 @@ pub struct TargetResolver {
     pub candidates: fn(i64) -> Vec<WindowTargetCandidate>,
     pub point: Option<WindowAtPoint>,
     pub fallback: Option<fn(i64, bool) -> Option<u64>>,
-    pub window_owner: Option<fn(u64) -> WindowOwnerLookup>,
+    pub window_owner: Option<fn(u64, Option<u32>) -> WindowOwnerLookup>,
     pub not_found_note: Option<fn(i64) -> Option<String>>,
     pub token_owner: bool,
     pub snapshot_window: bool,
@@ -159,53 +168,11 @@ impl TargetResolver {
                 .into());
             };
             if let Some(owner) = self.window_owner.filter(|_| args["scope"] != "desktop") {
-                let found = match tokio::task::spawn_blocking(move || owner(window_id)).await {
-                    Ok(lookup) => lookup,
-                    Err(error) => WindowOwnerLookup::Unavailable(error.to_string()),
-                };
-                if let Some(pid) = args["pid"].as_u64() {
-                    if let Err(refusal) = owned_window(pid, window_id, found) {
-                        return Err(refusal.into());
-                    }
-                } else if args.get("pid").is_none_or(Value::is_null) {
-                    match found {
-                        WindowOwnerLookup::Owned(owner_pid) => {
-                            if let Some(object) = args.as_object_mut() {
-                                object.insert("pid".to_owned(), owner_pid.into());
-                            }
-                        }
-                        WindowOwnerLookup::NotFound => {
-                            return Err(Refusal::new(
-                                RefusalCode::WindowNotFound,
-                                format!("window_id {window_id} no longer exists"),
-                            )
-                            .target(None, window_id)
-                            .into());
-                        }
-                        WindowOwnerLookup::Unattributed => {
-                            return Err(Refusal::new(
-                                RefusalCode::InvalidArguments,
-                                format!(
-                                    "window_id {window_id} exists, but its owning pid could not be determined; pass pid explicitly"
-                                ),
-                            )
-                            .reason("window_owner_unattributed")
-                            .target(None, window_id)
-                            .into());
-                        }
-                        WindowOwnerLookup::Unavailable(detail) => {
-                            return Err(Refusal::new(
-                                RefusalCode::FacilityUnavailable,
-                                format!(
-                                    "could not verify owner of window_id {window_id}: {detail}"
-                                ),
-                            )
-                            .reason("window_owner_lookup_failed")
-                            .target(None, window_id)
-                            .into());
-                        }
-                    }
-                }
+                let pid = args["pid"].as_u64().and_then(|p| p.try_into().ok());
+                tokio::task::spawn_blocking(move || owner(window_id, pid))
+                    .await
+                    .unwrap_or_else(|error| WindowOwnerLookup::Unavailable(error.to_string()))
+                    .apply(args, window_id)?;
             }
         }
         if self.token_owner {
@@ -400,9 +367,10 @@ mod tests {
     use crate::observations::Observations;
     use serde_json::json;
 
-    fn fake_owner(wid: u64) -> WindowOwnerLookup {
+    fn fake_owner(wid: u64, expected: Option<u32>) -> WindowOwnerLookup {
         match wid {
             42 => WindowOwnerLookup::Owned(777),
+            43 if expected == Some(777) => WindowOwnerLookup::Owned(777),
             55 => WindowOwnerLookup::Unattributed,
             66 => WindowOwnerLookup::Unavailable("compositor busy".into()),
             _ => WindowOwnerLookup::NotFound,
@@ -442,6 +410,11 @@ mod tests {
         let mut args = json!({"window_id": 42});
         assert!(resolver.resolve(&mut args, &rows, false).await.is_ok());
         assert_eq!(args["pid"], 777);
+
+        // The platform can accept a helper dialog for its parent process.
+        let mut dialog = json!({"pid": 777, "window_id": 43});
+        resolver.resolve(&mut dialog, &rows, false).await.unwrap();
+        assert_eq!(dialog["pid"], 777);
 
         // Known window_id with mismatched pid -> window_pid_mismatch
         let err = resolver

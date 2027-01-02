@@ -46,7 +46,7 @@ use cua_driver_core::{
         ShotRequest, Terminated, Text, TreeWalk, WindowFacts, WindowInventory, WindowScope,
         WindowTarget,
     },
-    window_target::TargetResolver,
+    window_target::{TargetResolver, WindowOwnerLookup},
 };
 use cursor_overlay::CursorRegistry;
 use std::sync::{Arc, RwLock};
@@ -121,10 +121,8 @@ impl Os for Native {
         }
     }
     const TARGETS: Option<TargetResolver> = Some(TargetResolver {
-        window_owner: Some(|hwnd| {
-            cua_driver_core::window_target::WindowOwnerLookup::from_option(
-                crate::win32::window_owner_pid(hwnd),
-            )
+        window_owner: Some(|hwnd, _| {
+            WindowOwnerLookup::from_option(crate::win32::window_owner_pid(hwnd))
         }),
         token_owner: true,
         front_app: Some(windows::front_app),

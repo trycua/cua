@@ -12,6 +12,7 @@ use crate::{
     input::{action::spawn_blocking_bounded, Request},
     registry::State,
     wayland,
+    x11::{x11_frame, Frame},
 };
 use anyhow::Result;
 use cua_driver_core::{
@@ -21,59 +22,6 @@ use cua_driver_core::{
     os::{Refusal, RefusalCode},
     screen_lock::LockScope,
 };
-
-/// Top-left corner on the screen, and size.
-type Frame = ((f64, f64), (u32, u32));
-
-const X11_BAD_WINDOW: u8 = 3;
-const X11_BAD_DRAWABLE: u8 = 9;
-
-/// True only when an X11 reply error specifically reports that the target
-/// window or drawable does not exist (`BadWindow` = 3, `BadDrawable` = 9).
-/// Connection failures and other X11 errors stay distinct.
-pub(crate) fn is_x11_missing_window_error(error: &x11rb::errors::ReplyError) -> bool {
-    matches!(
-        error,
-        x11rb::errors::ReplyError::X11Error(err)
-            if matches!(err.error_code, X11_BAD_WINDOW | X11_BAD_DRAWABLE)
-    )
-}
-
-fn map_x11_reply_error(xid: u64, error: x11rb::errors::ReplyError) -> anyhow::Error {
-    if is_x11_missing_window_error(&error) {
-        return Refusal::new(
-            RefusalCode::WindowNotFound,
-            format!("window_id {xid} no longer exists"),
-        )
-        .target(None, xid)
-        .into();
-    }
-    error.into()
-}
-
-fn x11_frame(xid: u64) -> Result<Frame> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    let window = u32::try_from(xid).map_err(|_| {
-        Refusal::new(
-            RefusalCode::WindowNotFound,
-            format!("window_id {xid} no longer exists"),
-        )
-        .target(None, xid)
-    })?;
-    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    let size = conn.get_geometry(window)?;
-    let at = conn
-        .translate_coordinates(window, root, 0, 0)?
-        .reply()
-        .map_err(|err| map_x11_reply_error(xid, err))?;
-    let size = size.reply().map_err(|err| map_x11_reply_error(xid, err))?;
-    Ok((
-        (f64::from(at.dst_x), f64::from(at.dst_y)),
-        (u32::from(size.width), u32::from(size.height)),
-    ))
-}
 
 fn frame(xid: u64) -> Result<Frame> {
     if !wayland::is_wayland() {
@@ -454,54 +402,8 @@ pub(crate) fn parse_mouse_button(name: &str) -> u8 {
 }
 
 #[cfg(test)]
-mod x11_bounds_and_reply_tests {
+mod x11_bounds_tests {
     use super::*;
-
-    fn x11_reply_err(
-        error_kind: x11rb::protocol::ErrorKind,
-        error_code: u8,
-    ) -> x11rb::errors::ReplyError {
-        x11rb::errors::ReplyError::X11Error(x11rb::x11_utils::X11Error {
-            error_kind,
-            error_code,
-            sequence: 1,
-            bad_value: 42,
-            minor_opcode: 0,
-            major_opcode: 14,
-            extension_name: None,
-            request_name: Some("GetGeometry"),
-        })
-    }
-
-    #[test]
-    fn x11_reply_error_maps_only_bad_window_and_bad_drawable_to_window_not_found() {
-        use x11rb::errors::{ConnectionError, ReplyError};
-        use x11rb::protocol::ErrorKind;
-
-        for (kind, code) in [
-            (ErrorKind::Window, X11_BAD_WINDOW),
-            (ErrorKind::Drawable, X11_BAD_DRAWABLE),
-        ] {
-            let mapped = map_x11_reply_error(42, x11_reply_err(kind, code));
-            let refusal = mapped
-                .downcast_ref::<Refusal>()
-                .expect("BadWindow/BadDrawable must map to Refusal");
-            assert_eq!(refusal.code(), "window_not_found");
-        }
-
-        // Other X11 errors (e.g. BadMatch) must NOT become WindowNotFound.
-        let other = map_x11_reply_error(42, x11_reply_err(ErrorKind::Match, 8));
-        assert!(other.downcast_ref::<Refusal>().is_none());
-        assert!(other.downcast_ref::<ReplyError>().is_some());
-
-        // Connection errors must NOT collapse into WindowNotFound.
-        let conn_err = map_x11_reply_error(
-            42,
-            ReplyError::ConnectionError(ConnectionError::UnknownError),
-        );
-        assert!(conn_err.downcast_ref::<Refusal>().is_none());
-        assert!(conn_err.downcast_ref::<ReplyError>().is_some());
-    }
 
     #[test]
     fn checked_frame_screen_point_enforces_bounds_without_i32_narrowing() {

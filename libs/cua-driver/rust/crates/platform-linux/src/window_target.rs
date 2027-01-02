@@ -54,14 +54,14 @@ fn wayland_window_owner_from_listing(
 /// Resolve the owning PID of a live window ID across Wayland and X11 without
 /// conflating live unattributed windows or transient enumeration errors with
 /// confirmed missing windows.
-pub(crate) fn window_owner_lookup(window_id: u64) -> WindowOwnerLookup {
+pub(crate) fn window_owner_lookup(window_id: u64, expected_pid: Option<u32>) -> WindowOwnerLookup {
     if crate::wayland::is_wayland() {
         return wayland_window_owner_from_listing(
             crate::wayland::list_windows_checked(None),
             window_id,
         );
     }
-    crate::x11::window_owner_lookup(window_id)
+    crate::x11::window_owner_lookup(window_id, expected_pid)
 }
 
 /// Topmost on-screen window of `pid` covering a desktop-frame point.

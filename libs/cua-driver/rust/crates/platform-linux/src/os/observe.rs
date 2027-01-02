@@ -114,19 +114,13 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
             let why = format!("cannot observe the X11 window: {error}");
             refused(pid, id, RefusalCode::WindowPidMismatch, why)
         })?;
-        let popup = x.popup_info(id);
-        let owned = x11::window_belongs_to_pid_on(&x.conn, id, pid)
-            || popup.as_ref().is_some_and(|popup| popup.pid == Some(pid))
-            // An explicit transient (e.g. a GIMP export dialog) can run in
-            // another process.
-            || x11::list_cross_pid_transient_windows(pid)
-                .iter()
-                .any(|window| window.xid == id);
-        if !owned {
+        let xid = u32::try_from(id).map_err(|_| not_found(pid, id))?;
+        let owners = x11::OwnerResolver::new(&x.conn);
+        if owners.target_owner(x.root, xid, Some(pid)).ok().flatten() != Some(pid) {
             return Err(not_found(pid, id));
         }
         let (info, over, covered) = inventory(&x, pid, id);
-        let popup = popup.is_some();
+        let popup = x.popup_info(id).is_some();
         (
             info,
             Some(X11Window {
@@ -176,7 +170,7 @@ fn inventory(x: &X, pid: u32, id: u64) -> (Option<WindowInfo>, Vec<OpenWindow>, 
         if window.xid == id || !window.is_on_screen {
             continue;
         }
-        let Some(owner) = x11::transient_for(window.xid) else {
+        let Some(owner) = x11::transient_for_on(&x.conn, x.root, window.xid) else {
             continue;
         };
         over.push(OpenWindow {

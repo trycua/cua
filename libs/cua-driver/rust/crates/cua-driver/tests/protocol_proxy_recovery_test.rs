@@ -14,7 +14,7 @@ use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 const BOUND: Duration = Duration::from_secs(10);
@@ -50,12 +50,18 @@ async fn connect(endpoint: &str) -> std::io::Result<Connection> {
     }
 }
 
+#[derive(Debug)]
+enum Cut {
+    Now,
+    DuringWrite(oneshot::Sender<()>),
+}
+
 // A byte relay deliberately strips ancillary data. The control session
 // must still work without access to pixels. Only cut session_begin.
 async fn forward(
     incoming: Connection,
     daemon: String,
-    controls: async_mpsc::UnboundedSender<oneshot::Sender<()>>,
+    controls: async_mpsc::UnboundedSender<oneshot::Sender<Cut>>,
 ) {
     let mut incoming = BufReader::new(incoming);
     let mut first = String::new();
@@ -72,7 +78,15 @@ async fn forward(
         let (cut, cut_rx) = oneshot::channel();
         controls.send(cut).unwrap();
         tokio::select! {
-            _ = cut_rx => {},
+            cut = cut_rx => {
+                if let Ok(Cut::DuringWrite(ready)) = cut {
+                    // Stop forwarding before the next command. Close as soon
+                    // as its first byte lands, with the rest still in flight.
+                    ready.send(()).unwrap();
+                    let mut byte = [0];
+                    incoming.read_exact(&mut byte).await.unwrap();
+                }
+            },
             _ = copy_until_disconnect(&mut incoming, &mut upstream) => {},
         }
     } else {
@@ -83,7 +97,7 @@ async fn forward(
 async fn relay(
     endpoint: &str,
     daemon: String,
-    controls: async_mpsc::UnboundedSender<oneshot::Sender<()>>,
+    controls: async_mpsc::UnboundedSender<oneshot::Sender<Cut>>,
 ) -> tokio::task::JoinHandle<()> {
     #[cfg(unix)]
     {
@@ -255,7 +269,8 @@ impl Client {
                 .responses
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("bounded MCP response");
-            if response["id"] == self.id {
+            if !response["id"].is_null() {
+                assert_eq!(response["id"], self.id, "unexpected or duplicate reply");
                 assert!(response.get("error").is_none(), "{response}");
                 return response;
             }
@@ -433,7 +448,7 @@ async fn real_proxy_reconnects_after_control_loss_on_the_same_stdio_session() {
         .unwrap();
     survivor.call("start_session", json!({"session":"survivor"}));
     idle_control
-        .send(())
+        .send(Cut::Now)
         .expect("idle control must still be connected");
     assert!(idle.stdin.is_some(), "retain stdin during control loss");
     session_absent(&daemon_endpoint, "idle-client").await;
@@ -444,16 +459,56 @@ async fn real_proxy_reconnects_after_control_loss_on_the_same_stdio_session() {
         "daemon must survive selective loss"
     );
 
-    // Use the original stdin without a second initialize. Keep the new
-    // control open until client EOF so it owns the replacement session.
+    // Use the original stdin without a second initialize.
     idle.call("get_config", json!({}));
-    let _fresh_control = tokio::time::timeout(BOUND, controls.recv())
+    let fresh_control = tokio::time::timeout(BOUND, controls.recv())
         .await
         .expect("proxy must establish a new control connection")
         .unwrap();
     idle.call("start_session", json!({"session":"fresh-client"}));
     idle.call("get_session", json!({"session":"fresh-client"}));
     session_active(&daemon_endpoint, "fresh-client").await;
+
+    // A failed write has an unknown outcome. Return one correlated error
+    // and reconnect only for the next request on this same stdio stream.
+    let (ready, armed) = oneshot::channel();
+    fresh_control.send(Cut::DuringWrite(ready)).unwrap();
+    tokio::time::timeout(BOUND, armed).await.unwrap().unwrap();
+    idle.id += 1;
+    let command = json!({
+        "jsonrpc":"2.0", "id":idle.id, "method":"tools/call",
+        "params":{"name":"start_session","arguments":{"session":"never-replay"}}
+    });
+    // A Windows pipe may accept a whole write into its buffer. Queue a
+    // late cancellation for an already completed ID behind it so the
+    // next write can see the break. Neither path may replay the command.
+    let cancel = json!({
+        "jsonrpc":"2.0", "method":"notifications/cancelled",
+        "params":{"requestId":idle.id - 1}
+    });
+    // Pad with legal whitespace below MAX_COMMAND.
+    let batch = format!("{command}{}\n{cancel}\n", " ".repeat(900_000));
+    idle.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(batch.as_bytes())
+        .unwrap();
+    let failed = idle
+        .responses
+        .recv_timeout(BOUND)
+        .expect("disconnect receipt");
+    assert_eq!(failed["id"], idle.id);
+    assert_eq!(failed["error"]["code"], -32603);
+    assert!(failed["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Do not replay"));
+    idle.call("get_config", json!({}));
+    let _replacement = tokio::time::timeout(BOUND, controls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    session_absent(&daemon_endpoint, "never-replay").await;
     drop(idle.stdin.take());
     assert!(idle.process.exit().success());
     idle.eof();

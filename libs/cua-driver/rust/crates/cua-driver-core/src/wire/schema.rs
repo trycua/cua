@@ -146,10 +146,32 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
         }
     }
     normalize_key_args(tool_name, args);
+    normalize_click_args(tool_name, args)?;
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
     validate_window_state_args(tool_name, args)?;
     normalize_set_config_args(tool_name, args)
+}
+
+/// Check every click before dispatch, including platforms whose schema
+/// describes the count range without enforcing it.
+fn normalize_click_args(tool_name: &str, args: &mut Value) -> Result<(), String> {
+    if tool_name != "click" {
+        return Ok(());
+    }
+    let Some(object) = args.as_object_mut() else {
+        return Ok(());
+    };
+    let (count, _) = crate::tool_args::click_press(object).map_err(str::to_owned)?;
+    let had_alias = object.remove("click_count").is_some();
+    if let Some(n) = count {
+        if had_alias || matches!(object.get("count"), Some(Value::String(_))) {
+            object.insert("count".to_owned(), Value::from(n));
+        }
+    } else if matches!(object.get("count"), Some(Value::Null)) {
+        object.remove("count");
+    }
+    Ok(())
 }
 
 /// Validate the per-call override before dispatch so all backends accept the

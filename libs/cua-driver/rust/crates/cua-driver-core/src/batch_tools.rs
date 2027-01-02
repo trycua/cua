@@ -601,35 +601,46 @@ fn split_step(raw: &Value) -> Result<(&str, Value), String> {
              window with `observe` or get_window_state"
         ));
     }
-    // An extra field that is empty (`"args2": {}`, `null`) says nothing.
-    let mut fields = object.iter().filter(|(key, value)| {
-        !matches!(key.as_str(), "tool" | "args")
-            && !value.is_null()
-            && (object.get("tool").is_none() || value.as_object().is_none_or(|v| !v.is_empty()))
-    });
     let args = object.get("args").filter(|args| !args.is_null());
     let (name, args) = match (object.get("tool"), args) {
-        (Some(tool), args) => {
+        (Some(tool), Some(args)) => {
             let tool = tool.as_str().ok_or("`tool` must be a string")?;
-            match (args, fields.next()) {
-                (Some(args), None) => (tool, args.clone()),
-                (Some(_), Some((extra, _))) => {
-                    return Err(format!(
-                        "unknown field `{extra}` beside `args`; put every argument inside \
-                         `args`, or drop `args` and write them beside `tool`"
-                    ))
+            // An extra field beside `args` that is empty (`"args2": {}`, `null`) says nothing.
+            if let Some((extra, _)) = object.iter().find(|(key, value)| {
+                !matches!(key.as_str(), "tool" | "args")
+                    && !value.is_null()
+                    && value.as_object().is_none_or(|v| !v.is_empty())
+            }) {
+                return Err(format!(
+                    "unknown field `{extra}` beside `args`; put every argument inside \
+                     `args`, or drop `args` and write them beside `tool`"
+                ));
+            }
+            (tool, args.clone())
+        }
+        (Some(tool), None) => {
+            let tool = tool.as_str().ok_or("`tool` must be a string")?;
+            // Flat steps carry the tool's own arguments beside `tool`, so keep
+            // nulls and empty objects intact for validation.
+            let flat: serde_json::Map<String, Value> = object
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "tool" | "args"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (tool, Value::Object(flat))
+        }
+        (None, args) => {
+            let mut fields = object.iter().filter(|(key, value)| {
+                !matches!(key.as_str(), "tool" | "args") && !value.is_null()
+            });
+            match (fields.next(), fields.next()) {
+                (Some((tool, value)), None) if args.is_none() => (tool.as_str(), value.clone()),
+                (None, _) => {
+                    return Err("names no tool: give {tool, args} or {<tool>: args}".into())
                 }
-                (None, first) => {
-                    let flat = first.into_iter().chain(fields);
-                    (tool, flat.map(|(k, v)| (k.clone(), v.clone())).collect())
-                }
+                _ => return Err("one action per step: give {tool, args} or {<tool>: args}".into()),
             }
         }
-        (None, args) => match (fields.next(), fields.next()) {
-            (Some((tool, value)), None) if args.is_none() => (tool.as_str(), value.clone()),
-            (None, _) => return Err("names no tool: give {tool, args} or {<tool>: args}".into()),
-            _ => return Err("one action per step: give {tool, args} or {<tool>: args}".into()),
-        },
     };
     if !args.is_object() {
         return Err("`args` must be an object".into());

@@ -27,6 +27,7 @@ OPERATIONS = {
     "type": "Typing",
     "click": "Clicking",
     "double_click": "Double-clicking",
+    "triple_click": "Triple-clicking",
     "right_click": "Opening a menu",
     "key": "Pressing a key",
     "menu": "Choosing a menu item",

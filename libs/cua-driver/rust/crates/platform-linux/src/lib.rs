@@ -416,6 +416,12 @@ pub fn recover_orphaned_mpx_devices() {
     input::release_orphaned_master_pairs();
 }
 
+/// Release any MPX master pairs still held by this process during clean shutdown.
+#[cfg(target_os = "linux")]
+pub fn shutdown_mpx_devices() {
+    input::release_all_master_pairs();
+}
+
 #[cfg(test)]
 mod display_detection_tests {
     use super::detect_wsl;

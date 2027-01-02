@@ -69,7 +69,7 @@ fn shape(item: &Value) -> Result<DragShape, &'static str> {
         .ok_or("each drag item requires either `fn`+x_from+x_to, or from_x/from_y/to_x/to_y.")
 }
 
-fn pointer_drag(item: &Value) -> Result<PointerDrag, &'static str> {
+fn pointer_drag(item: &Value, prefix: &str) -> Result<PointerDrag, &'static str> {
     let path = shape(item)?;
     let default = match path {
         DragShape::Function { .. } => 1500,
@@ -77,7 +77,11 @@ fn pointer_drag(item: &Value) -> Result<PointerDrag, &'static str> {
     };
     let button = item.str_or("button", "left").to_lowercase();
     Ok(PointerDrag {
-        session: item["session"].as_str().map(str::to_owned),
+        // Item labels are always relative to the caller, even if they look like runtime ids.
+        session: item["session"]
+            .as_str()
+            .filter(|label| prefix.is_empty() || !label.is_empty())
+            .map(|label| format!("{prefix}{label}")),
         window: item["window_id"]
             .as_u64()
             .ok_or("each drag item requires window_id.")?,
@@ -93,7 +97,7 @@ fn pointer_drag(item: &Value) -> Result<PointerDrag, &'static str> {
 }
 
 /// The whole batch is read before any pointer presses.
-pub(super) fn parse(args: &Value) -> Result<ParallelDrag, ToolResult> {
+pub(super) fn parse(args: &Value, session: Option<&str>) -> Result<ParallelDrag, ToolResult> {
     let drags = args["drags"]
         .as_array()
         .ok_or_else(|| ToolResult::error("drags[] is required."))?;
@@ -102,10 +106,15 @@ pub(super) fn parse(args: &Value) -> Result<ParallelDrag, ToolResult> {
             "parallel_mouse_drag requires at least two drag items.",
         ));
     }
-    let drags = drags.iter().map(pointer_drag).collect::<Result<_, _>>();
-    drags
-        .map(|drags| ParallelDrag { drags })
-        .map_err(ToolResult::error)
+    let prefix = session
+        .filter(|id| id.starts_with("__cua_runtime_"))
+        .and_then(|id| id.find(':').map(|end| &id[..=end]))
+        .unwrap_or_default();
+    let drags = drags.iter().map(|item| pointer_drag(item, prefix));
+    Ok(ParallelDrag {
+        caller_session: session.map(str::to_owned),
+        drags: drags.collect::<Result<_, _>>().map_err(ToolResult::error)?,
+    })
 }
 
 pub(super) fn answered(count: usize, transport: ActionTransport) -> ToolResult {
@@ -137,8 +146,39 @@ mod tests {
         assert!(shape(&json!({"path":[[0,1],[2],[3,4]]})).is_err());
         assert!(shape(&json!({"fn":"x","x_from":0})).is_err());
         let good = json!({"window_id": 1, "path": [[0,1],[2,3]]});
-        assert!(parse(&json!({"drags": [good, good]})).is_ok());
-        assert!(parse(&json!({"drags": [good, {"window_id": 1}]})).is_err());
-        assert!(parse(&json!({"drags": [good]})).is_err());
+        assert!(parse(&json!({"drags": [good, good]}), None).is_ok());
+        assert!(parse(&json!({"drags": [good, {"window_id": 1}]}), None).is_err());
+        assert!(parse(&json!({"drags": [good]}), None).is_err());
+    }
+
+    #[test]
+    fn item_sessions_belong_to_the_calling_runtime() {
+        let drag = |label: &str| json!({"session": label, "window_id": 1, "path": [[0,1],[2,3]]});
+        let args = json!({"drags": [drag("left"), drag("__cua_runtime_b:right"), drag("")]});
+        let batch = parse(&args, Some("__cua_runtime_a:caller:tab")).unwrap();
+        assert_eq!(
+            batch.caller_session.as_deref(),
+            Some("__cua_runtime_a:caller:tab")
+        );
+        assert_eq!(
+            batch.drags[0].session.as_deref(),
+            Some("__cua_runtime_a:left")
+        );
+        assert_eq!(
+            batch.drags[1].session.as_deref(),
+            Some("__cua_runtime_a:__cua_runtime_b:right")
+        );
+        assert_eq!(batch.drags[2].session, None);
+
+        for session in [None, Some("caller:tab"), Some("__cua_runtime_a")] {
+            let batch = parse(&args, session).unwrap();
+            assert_eq!(batch.caller_session.as_deref(), session);
+            assert_eq!(batch.drags[0].session.as_deref(), Some("left"));
+            assert_eq!(
+                batch.drags[1].session.as_deref(),
+                Some("__cua_runtime_b:right")
+            );
+            assert_eq!(batch.drags[2].session.as_deref(), Some(""));
+        }
     }
 }

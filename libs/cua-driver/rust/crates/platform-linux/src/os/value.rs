@@ -193,7 +193,8 @@ impl Native {
         if !token.observed.role.eq_ignore_ascii_case("combo box") {
             return Ok(Written::NeedsTyping);
         }
-        let (cursor_id, budget) = (cursor::key(&act.input.call), foreground_budget(value.len()));
+        let cursor_id = cursor::mpx_key(&self.state, &act.input.call);
+        let budget = foreground_budget(value.len());
         let (target, option) = (token.clone(), value.clone());
         let entered = spawn_blocking_bounded("set_value popup", budget, move |req| {
             let hold = KeyHold {
@@ -216,7 +217,7 @@ impl Native {
     /// Whatever the keys open may take the focus: guard and restore.
     async fn type_behind(&self, act: Act) -> Sent {
         let os = self.clone();
-        let (pid, cursor_id) = (act.input.pid, cursor::key(&act.input.call));
+        let (pid, cursor_id) = (act.input.pid, cursor::mpx_key(&self.state, &act.input.call));
         let budget = foreground_budget(act.input.action.len());
         let typed = spawn_blocking_bounded("set_value keys", budget, move |req| {
             let hold = KeyHold {

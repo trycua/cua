@@ -317,7 +317,7 @@ impl Native {
         if is_wayland() {
             return Err(crate::input::delivery::BackgroundUnavailable::FocusedInputOnly.refusal());
         }
-        let cursor_id = cursor::key(&call);
+        let cursor_id = cursor::mpx_key(&self.state, &call);
         let sent = spawn_blocking_bounded("scroll", foreground_budget(amount), move |req| {
             let wheel = Wheel {
                 pid,

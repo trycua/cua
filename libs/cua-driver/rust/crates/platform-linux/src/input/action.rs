@@ -59,7 +59,7 @@ impl Phase {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -170,7 +170,7 @@ impl Action {
     }
 }
 
-fn out_of_time() -> anyhow::Error {
+pub(super) fn out_of_time() -> anyhow::Error {
     anyhow::anyhow!(
         "{}: the call ran out of time, so no further input was sent",
         super::foreground::CODE_TIMEOUT

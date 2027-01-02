@@ -45,6 +45,7 @@ pub struct State {
     pub config: Arc<RwLock<DriverConfig>>,
     /// Whether this runtime enabled the Linux cursor-overlay renderer.
     pub(crate) cursor_overlay_enabled: bool,
+    pub(crate) mpx_used: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -60,6 +61,7 @@ impl State {
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_service,
             cursor_overlay_enabled,
+            mpx_used: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             config: Arc::new(RwLock::new(DriverConfig::load(WALK_LIMITS, 1568))),
         })
     }
@@ -112,7 +114,13 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         crate::wayland::agent_seat::end_session(id);
     });
     let prefix = r.runtime_session_key("");
-    r.retain_runtime_cleanup(move || crate::wayland::agent_seat::end_runtime(&prefix));
+    let mpx_used = state.mpx_used.clone();
+    r.retain_runtime_cleanup(move || {
+        crate::wayland::agent_seat::end_runtime(&prefix);
+        if mpx_used.load(std::sync::atomic::Ordering::Acquire) {
+            crate::input::release_runtime_master_pairs(&prefix);
+        }
+    });
     r.register_health(Arc::new(crate::health_report::LinuxHealthProvider));
     cua_driver_core::config_tools::register(
         &mut r,

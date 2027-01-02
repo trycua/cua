@@ -260,7 +260,7 @@ impl Native {
             // Keys go to the focused surface: the protocol addresses no window.
             return Err(BackgroundUnavailable::FocusedInputOnly.refusal());
         }
-        let cursor_id = cursor::key(call);
+        let cursor_id = cursor::mpx_key(&self.state, call);
         // With a focus-free real keyboard available, type where the widget
         // focus is — exactly what a physical keyboard does after the click that
         // focused the field. The blind AT-SPI editable search below can pick a

@@ -340,7 +340,7 @@ impl Native {
             };
             return aim.keyboard.by_injection(call, send).await;
         }
-        let cursor_id = cursor::key(call);
+        let cursor_id = cursor::mpx_key(&self.state, call);
         let point = act.input.point;
         let point = point.map(|(x, y)| (x.round() as i32, y.round() as i32));
         let sent = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {

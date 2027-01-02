@@ -11,6 +11,7 @@ use cua_driver_core::{
     desktop_state::{spawn_blocking, Dispatch},
 };
 use cursor_overlay::{tools::SessionCursors, CursorRegistry, OverlayCommand, OVERLAY};
+use std::sync::atomic::Ordering;
 
 pub(crate) fn sessions(state: &State) -> SessionCursors {
     use cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost;
@@ -23,6 +24,16 @@ pub(crate) fn sessions(state: &State) -> SessionCursors {
 
 pub(crate) fn key(call: &Call) -> String {
     call.cursor_key(Platform::Linux)
+}
+
+/// A session owns its X11 devices even when the host suppresses its cursor.
+pub(crate) fn mpx_key(state: &State, call: &Call) -> String {
+    state.mpx_used.store(true, Ordering::Release);
+    match call.session() {
+        Some(id) if !id.is_empty() => id.to_owned(),
+        _ if Dispatch::draw_cursor() => key(call),
+        _ => "default".into(),
+    }
 }
 
 /// Show the session's cursor going to the point of a pointer action, and its
@@ -105,6 +116,35 @@ pub(crate) async fn reveal_keyboard(
         OVERLAY.send(&id, OverlayCommand::PinAbove(xid));
     }
     reveal(state, &id, x, y, false);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mpx_ownership_survives_cursor_suppression() {
+    use cua_driver_core::desktop_state::DesktopMode;
+    use serde_json::json;
+
+    let state = State::new();
+    assert!(!state.mpx_used.load(std::sync::atomic::Ordering::Acquire));
+    let session = "__cua_runtime_test:default";
+    let call = Call::parse(&json!({"session": session}));
+    let legacy = Call::parse(&json!({"cursor_id": "legacy"}));
+    let empty = Call::parse(&json!({"session": "", "cursor_id": "legacy"}));
+    assert_eq!(mpx_key(&state, &call), session);
+    assert!(state.mpx_used.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(mpx_key(&state, &legacy), "legacy");
+    assert_eq!(mpx_key(&state, &empty), "legacy");
+    assert_eq!(mpx_key(&state, &Call::default()), "default");
+    DesktopMode::Foreground
+        .scope(async {
+            assert!(!Dispatch::draw_cursor());
+            assert!(key(&call).is_empty());
+            assert_eq!(mpx_key(&state, &call), session);
+            assert_eq!(mpx_key(&state, &legacy), "default");
+            assert_eq!(mpx_key(&state, &empty), "default");
+            assert_eq!(mpx_key(&state, &Call::default()), "default");
+        })
+        .await;
 }
 
 #[cfg(test)]

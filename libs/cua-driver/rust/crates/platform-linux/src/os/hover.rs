@@ -120,7 +120,7 @@ impl Native {
             ));
         };
         if let Some(screen) = screen.filter(|_| !is_wayland()) {
-            let id = cursor::key(&input.call);
+            let id = cursor::mpx_key(&self.state, &input.call);
             return hover_x11(id, input.pid, xid, rounded(screen), input.action.dwell_ms).await;
         }
         if seat_input::route(input.call.delivery) != Some(Background) {

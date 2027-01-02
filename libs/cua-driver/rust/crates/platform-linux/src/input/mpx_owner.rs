@@ -14,7 +14,7 @@ use std::{fs, io};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Owner {
-    domain: [u8; 16],
+    pub(super) domain: [u8; 16],
     pid: u32,
     start_ticks: u64,
 }
@@ -122,6 +122,15 @@ impl Owner {
             pid,
             start_ticks: u64::from_be_bytes(process[4..].try_into().ok()?),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(domain: [u8; 16], pid: u32, start_ticks: u64) -> Self {
+        Self {
+            domain,
+            pid,
+            start_ticks,
+        }
     }
 
     pub(super) fn stale_in(&self, current: &Self) -> bool {

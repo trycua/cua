@@ -227,16 +227,16 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
 }
 
 struct Session {
-    pool: MpxGuard,
+    pool: MpxOpGuard,
     id: String,
 }
 
 impl Session {
     /// A popup must reuse its existing owner's pair without extending its life.
-    fn open(session: Option<&str>, target_window: u64) -> Result<Self> {
+    fn open(req: Request<'_>, session: Option<&str>, target_window: u64) -> Result<Self> {
         if let Some(id) = session {
             return Ok(Self {
-                pool: mpx_op_guard(id),
+                pool: mpx_op_guard(req, id)?,
                 id: id.to_owned(),
             });
         }
@@ -867,7 +867,7 @@ fn keyboard_text(
     text: &str,
     pacing: super::TypePacing,
 ) -> Result<KeyboardDeliveryReport> {
-    let session = Session::open(session, target_window)?;
+    let session = Session::open(req, session, target_window)?;
     let keymap = Keymap::load(req)?;
     // Characters absent from columns 0 and 1 (a sparse layout, an AltGr-only
     // glyph, or a non-Latin glyph) are hosted on spare keycodes, with a guard
@@ -924,7 +924,7 @@ fn keyboard_key(
     key: &str,
     modifiers: &[&str],
 ) -> Result<KeyboardDeliveryReport> {
-    let session = Session::open(session, target_window)?;
+    let session = Session::open(req, session, target_window)?;
     let mut keymap = Keymap::load(req)?;
     let mut guards = Vec::new();
     let mut modifier_keycodes = Vec::with_capacity(modifiers.len());

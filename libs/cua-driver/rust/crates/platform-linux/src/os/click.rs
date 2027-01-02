@@ -438,7 +438,7 @@ impl Native {
             return seat_input::send(&call, pid, xid, route, click).await;
         }
         // Whatever the click opens may take the focus: guard and restore.
-        let cursor_id = cursor::key(&call);
+        let cursor_id = cursor::mpx_key(&self.state, &call);
         let sent = spawn_blocking_bounded("click", foreground_budget(0), move |req| {
             let aim = &aim.aim;
             let (x, y) = aim.local(pid, true)?;

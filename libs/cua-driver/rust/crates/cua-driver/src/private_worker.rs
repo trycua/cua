@@ -7,6 +7,7 @@
 //! it directly and owns the inherited stdin/stdout channel for the lifetime of
 //! one runtime generation.
 
+use cua_driver_core::stdio_guard::protocol_stdout;
 use cua_driver_sdk::worker::{
     ActionCompletion, ChannelRequest, ChannelResponse, WorkerInitialization,
     PRIVATE_WORKER_PROTOCOL_VERSION,
@@ -75,8 +76,7 @@ async fn run_async(
     let mut initialized = InitializationSignal(initialized);
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
-    let stdout = std::io::stdout();
-    let mut writer = stdout.lock();
+    let mut writer = std::io::BufWriter::new(protocol_stdout()?);
 
     let Some(first_line) = lines.next() else {
         return Ok(());

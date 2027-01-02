@@ -42,6 +42,7 @@ mod version_check;
 mod vnc;
 
 use cua_driver_core::ipc::lanes::Surface;
+use cua_driver_core::stdio_guard::isolate_protocol_stdout;
 use platform_main::{Platform, PlatformMainHooks};
 use std::sync::Arc;
 #[cfg(test)]
@@ -383,6 +384,10 @@ fn run_serve(options: cli::ServeOptions) -> i32 {
 }
 
 fn run_private_worker(generation: String) -> i32 {
+    if let Err(error) = isolate_protocol_stdout() {
+        eprintln!("cua-driver private worker: failed to isolate protocol stdout: {error}");
+        return 1;
+    }
     let (initialized_tx, initialized_rx) = std::sync::mpsc::sync_channel(1);
     // This directly supervised child has no reusable endpoint, so protocol
     // completion owns the worker process lifetime. The macOS overlay starts
@@ -407,6 +412,7 @@ fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> b
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
+    isolate_protocol_stdout()?;
     let live = options.live();
     // A host-locked session always runs in this process.
     let direct = options.pid.is_some()

@@ -22,13 +22,13 @@ use cua_driver_core::{
     image_defaults::ImageDefaults,
     ipc::lanes::{
         too_long, Admitted, Commands, Dispatch, FrameWriter, Input, Lines, Message as Event,
-        TargetEpoch, MAX_COMMAND,
+        SyncLines, TargetEpoch, MAX_COMMAND,
     },
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
+    stdio_guard::protocol_stdout,
 };
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -43,8 +43,11 @@ use output::Output;
 /// A request, or the reply to a line that holds none.
 type Message = Result<Request, Response>;
 
-fn parse(line: &[u8]) -> Message {
-    serde_json::from_slice(line).map_err(|_| Response::parse_error())
+fn parse(input: Input) -> Message {
+    match input {
+        Input::Line(line) => serde_json::from_slice(&line).map_err(|_| Response::parse_error()),
+        Input::TooLong => Err(too_long()),
+    }
 }
 
 /// The registry side of the desktop surface.
@@ -350,26 +353,12 @@ async fn send_metadata(
     out.send(mcp_wire::finish_response(era, &req.method, reply))
 }
 
-/// The blocking form of [`Lines::next_input`]. A last line needs no newline.
-fn read_message(input: &mut impl BufRead) -> io::Result<Option<Message>> {
-    let mut line = Vec::new();
-    input
-        .by_ref()
-        .take(MAX_COMMAND as u64)
-        .read_until(b'\n', &mut line)?;
-    if line.len() == MAX_COMMAND && !line.ends_with(b"\n") {
-        input.skip_until(b'\n')?;
-        return Ok(Some(Err(too_long())));
-    }
-    Ok((!line.is_empty()).then(|| parse(&line)))
-}
-
 fn read_stdin() -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel(1);
     std::thread::spawn(move || {
-        let mut input = std::io::stdin().lock();
-        while let Ok(Some(message)) = read_message(&mut input) {
-            if tx.blocking_send(message).is_err() {
+        let mut input = SyncLines::new_stdio(std::io::stdin().lock(), MAX_COMMAND);
+        while let Ok(Some(frame)) = input.next_input() {
+            if tx.blocking_send(parse(frame)).is_err() {
                 break;
             }
         }
@@ -385,8 +374,7 @@ fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(input: R) -> mpsc::Recei
             let message = tokio::select! {
                 _ = tx.closed() => break,
                 read = input.next_input() => match read {
-                    Ok(Some(Input::Line(line))) => parse(&line),
-                    Ok(Some(Input::TooLong)) => Err(too_long()),
+                    Ok(Some(frame)) => parse(frame),
                     _ => break,
                 },
             };
@@ -403,7 +391,7 @@ pub async fn serve(
     viewer: preview::Viewer,
     desktop: Option<&Desktop>,
 ) -> Result<()> {
-    let out = Output::open(io::stdout())?;
+    let out = Output::open(protocol_stdout()?)?;
     serve_with(live, viewer, desktop, read_stdin(), out).await
 }
 

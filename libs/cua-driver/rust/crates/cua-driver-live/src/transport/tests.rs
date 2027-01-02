@@ -557,10 +557,20 @@ fn stdin_reads_on_after_a_line_it_cannot_use() {
     let mut input = insert(1, &"x".repeat(70_000)).into_bytes();
     input.extend_from_slice(b"\"\xff\"\n");
     input.extend_from_slice(long.as_bytes());
+    input.extend_from_slice(format!("Content-Length: {}\r\n\r\n{long}", long.len()).as_bytes());
+    input.extend_from_slice(b"foo: bar\n");
+    let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+    input.extend_from_slice(
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{ping}",
+            ping.len()
+        )
+        .as_bytes(),
+    );
     input.extend_from_slice(PING.trim_end().as_bytes());
-    let mut input = &input[..];
+    let mut input = SyncLines::new_stdio(input.as_slice(), MAX_COMMAND);
     let mut next = || {
-        let message = read_message(&mut input).unwrap()?;
+        let message = parse(input.next_input().unwrap()?);
         Some(message.map(|req| req.id.unwrap()).map_err(|reply| {
             let ResponseBody::Error { error } = reply.body else {
                 panic!("expected an error")
@@ -571,6 +581,9 @@ fn stdin_reads_on_after_a_line_it_cannot_use() {
     assert_eq!(next(), Some(Ok(json!(1))));
     assert_eq!(next(), Some(Err(-32700)));
     assert_eq!(next(), Some(Err(-32600)));
+    assert_eq!(next(), Some(Err(-32600)));
+    assert_eq!(next(), Some(Err(-32700)));
+    assert_eq!(next(), Some(Ok(json!(2))));
     assert_eq!(next(), Some(Ok(json!(9))));
     assert_eq!(next(), None);
 }

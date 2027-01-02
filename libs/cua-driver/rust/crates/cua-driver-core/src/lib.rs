@@ -149,6 +149,7 @@ pub mod session_resources;
 pub mod single_flight;
 #[cfg(test)]
 pub(crate) mod snapshot_test_support;
+pub mod stdio_guard;
 pub mod text_only;
 pub mod text_sanitize;
 pub mod timestamp;

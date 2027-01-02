@@ -601,3 +601,251 @@ fn an_exclusion_client_requires_every_document_from_the_serving_process() {
     )
     .is_ok());
 }
+
+#[tokio::test]
+async fn rapid_burst_blank_lines_and_content_length_frames_decode_cleanly() {
+    let (mut tx, rx) = tokio::io::duplex(32 * 1024);
+    let mut input = Lines::new_stdio(BufReader::new(rx), MAX_COMMAND);
+
+    let writer = tokio::spawn(async move {
+        tx.write_all(b"\n\r\n   \t\r\n").await.unwrap();
+        for idx in 1..=64u32 {
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": "press_key", "arguments": {"key": "a"}}
+            }))
+            .unwrap();
+            if idx % 2 == 0 {
+                let header = format!(
+                    "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n",
+                    body.len()
+                );
+                // Stream header and payload in small slices to exercise partial-read state.
+                for chunk in header.as_bytes().chunks(7) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+                for chunk in body.chunks(11) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+                tx.write_all(b"\r\n\n").await.unwrap();
+            } else {
+                tx.write_all(&body).await.unwrap();
+                tx.write_all(b"\n\n").await.unwrap();
+            }
+        }
+    });
+
+    for expected_id in 1..=64u32 {
+        let raw = input
+            .next()
+            .await
+            .unwrap()
+            .expect("expected framed message");
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["id"], json!(expected_id));
+        assert_eq!(parsed["params"]["name"], "press_key");
+    }
+    writer.await.unwrap();
+    assert!(input.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn daemon_lines_stay_strict_jsonl() {
+    let mut input = Lines::new(&b"Content-Length: 2\r\n\r\n{}\n \t\nlast"[..], MAX_COMMAND);
+    for line in [
+        b"Content-Length: 2\r\n".as_slice(),
+        b"\r\n",
+        b"{}\n",
+        b" \t\n",
+    ] {
+        assert_eq!(input.next().await.unwrap().unwrap(), line);
+    }
+    assert_eq!(
+        input.next().await.unwrap_err().to_string(),
+        "truncated control line"
+    );
+}
+
+// Split the same bytes at different boundaries in each reader.
+async fn assert_stdio(stream: &[u8], limit: usize, expected: &[Input]) {
+    let mut sync = SyncLines::new_stdio(std::io::BufReader::with_capacity(3, stream), limit);
+    let mut input = Lines::new_stdio(BufReader::with_capacity(5, stream), limit);
+    for frame in expected {
+        assert_eq!(sync.next_input().unwrap().as_ref(), Some(frame));
+        assert_eq!(input.next_input().await.unwrap().as_ref(), Some(frame));
+    }
+    assert_eq!(sync.next_input().unwrap(), None);
+    assert_eq!(input.next_input().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn content_type_before_content_length_decodes_in_sync_and_async() {
+    let body = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 22,\n  \"method\": \"ping\"\n}";
+    let stream = format!(
+        "\n \t\r\nCONtent-TYpe: application/vscode-jsonrpc; charset=utf-8\r\nX-Custom-Header: ok\r\ncontent-length: {}\r\n\r\n{body}\r\nContent-Length: 0\n\nContent-Length: 2\n\n \t{{}}\n",
+        body.len()
+    );
+    assert_stdio(
+        stream.as_bytes(),
+        MAX_COMMAND,
+        &[Input::Line(body.into()), Input::Line(b"{}\n".into())],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn non_headers_and_a_final_line_at_eof_reach_the_stdio_parser() {
+    assert_stdio(
+        b"foo: bar\nhttp://example.com\nContent-Lengthy: 3\n\"\xff\"\n{}",
+        MAX_COMMAND,
+        &[
+            Input::Line(b"foo: bar\n".into()),
+            Input::Line(b"http://example.com\n".into()),
+            Input::Line(b"Content-Lengthy: 3\n".into()),
+            Input::Line(b"\"\xff\"\n".into()),
+            Input::Line(b"{}".into()),
+        ],
+    )
+    .await;
+    assert_stdio(b" \t\r\n \t", MAX_COMMAND, &[]).await;
+}
+
+#[tokio::test]
+async fn content_length_reserves_room_for_a_daemon_newline_and_recovers() {
+    const LIMIT: usize = 64;
+    for len in [LIMIT - 1, LIMIT, LIMIT + 1] {
+        // Include embedded newlines and no delimiter before the next header.
+        let body = format!("{}\n{{}}\n", "x".repeat(len - 4));
+        let stream = format!("Content-Length: {len}\r\n\r\n{body}Content-Length: 2\n\n{{}}ok\n");
+        let first = if len < LIMIT {
+            Input::Line(body.into())
+        } else {
+            Input::TooLong
+        };
+        assert_stdio(
+            stream.as_bytes(),
+            LIMIT,
+            &[
+                first,
+                Input::Line(b"{}".into()),
+                Input::Line(b"ok\n".into()),
+            ],
+        )
+        .await;
+    }
+    let truncated = b"Content-Length: 1000000000\n\n{}";
+    assert_stdio(truncated, LIMIT, &[Input::TooLong]).await;
+    let mut input = Lines::new_stdio(&truncated[..], LIMIT);
+    assert_eq!(
+        input.next().await.unwrap_err().to_string(),
+        "oversized control line"
+    );
+    assert!(input.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cancelled_reads_resume_in_headers_payload_and_oversized_payload() {
+    async fn cancel_read(input: &mut Lines<impl AsyncBufRead + Unpin>) {
+        // Poll through the available bytes, then cancel as soon as the pipe blocks.
+        tokio::select! {
+            biased;
+            result = input.next_input() => panic!("unexpected input: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    let (mut tx, rx) = tokio::io::duplex(256);
+    let mut input = Lines::new_stdio(BufReader::new(rx), 64);
+    tx.write_all(b"Content-Type: application/json\r\nContent-Le")
+        .await
+        .unwrap();
+    cancel_read(&mut input).await;
+    tx.write_all(b"ngth: 6\r\n\r\nab\n").await.unwrap();
+    cancel_read(&mut input).await;
+    tx.write_all(b"cdeContent-Length: 67\r\nX-Pad: ok\r\n")
+        .await
+        .unwrap();
+    assert_eq!(input.next().await.unwrap().unwrap(), b"ab\ncde");
+    cancel_read(&mut input).await;
+    tx.write_all(b"\r\n").await.unwrap();
+    // Report the error before the client sends a single payload byte.
+    assert_eq!(
+        input.next_input().now_or_never().unwrap().unwrap(),
+        Some(Input::TooLong)
+    );
+    tx.write_all(b"ab\n").await.unwrap();
+    cancel_read(&mut input).await;
+    tx.write_all(&[b'x'; 64]).await.unwrap();
+    tx.write_all(b"ok\n").await.unwrap();
+    drop(tx);
+    assert_eq!(input.next().await.unwrap().unwrap(), b"ok\n");
+    assert!(input.next().await.unwrap().is_none());
+}
+
+async fn assert_framing_error(stream: &[u8]) {
+    let mut sync = SyncLines::new_stdio(stream, MAX_COMMAND);
+    let mut input = Lines::new_stdio(stream, MAX_COMMAND);
+    assert!(sync.next_input().is_err(), "sync accepted {stream:?}");
+    assert!(
+        input.next_input().await.is_err(),
+        "async accepted {stream:?}"
+    );
+}
+
+#[tokio::test]
+async fn too_many_headers_is_rejected_in_sync_and_async() {
+    let mut stream = String::from("Content-Type: application/json\r\n");
+    for i in 0..MAX_HEADERS {
+        stream.push_str(&format!("X-Pad-{i}: value\r\n"));
+    }
+    stream.push_str("Content-Length: 2\r\n\r\n{}");
+    assert_framing_error(stream.as_bytes()).await;
+
+    let padding = "X-Pad: ok\n".repeat(MAX_HEADERS - 1);
+    let exact = format!("Content-Length: 2\n{padding}\n{{}}");
+    assert_stdio(exact.as_bytes(), MAX_COMMAND, &[Input::Line(b"{}".into())]).await;
+}
+
+#[tokio::test]
+async fn invalid_or_truncated_headers_and_body_fail_in_sync_and_async() {
+    for case in [
+        "Content-Type: application/json\r\n\r\n{}",
+        "Content-Length: 2\r\nCONTENT-LENGTH: 2\r\n\r\n{}",
+        "Content-Length: 2\r\nBad Header: value\r\n\r\n{}",
+        "Content-Length: 2\r\nnot-a-header\r\n\r\n{}",
+        "Content-Length: 2\r\n",
+        "Content-Type: application/json",
+        "Content-Length: 2\r\nX: truncated",
+        "Content-Length: 10\r\n\r\n{\"id\":1}",
+        "Content-Length: \r\n\r\n",
+        "Content-Length: -1\r\n\r\n",
+        "Content-Length: +2\r\n\r\n{}",
+        "Content-Length: 2.0\r\n\r\n{}",
+        "Content-Length: 18446744073709551616\r\n\r\n",
+    ] {
+        assert_framing_error(case.as_bytes()).await;
+    }
+}
+
+#[tokio::test]
+async fn oversized_jsonl_line_recovers_before_subsequent_content_length_frame_in_sync_and_async() {
+    let stream = format!(
+        "Content-Length: 2\n\n{{}}{}\nContent-Length: 2\n\n[]{}",
+        "x".repeat(128),
+        "y".repeat(74)
+    );
+    assert_stdio(
+        stream.as_bytes(),
+        64,
+        &[
+            Input::Line(b"{}".into()),
+            Input::TooLong,
+            Input::Line(b"[]".into()),
+            Input::TooLong,
+        ],
+    )
+    .await;
+    assert_stdio(b"12345678", 8, &[Input::TooLong]).await;
+}

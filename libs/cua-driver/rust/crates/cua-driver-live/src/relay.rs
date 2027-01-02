@@ -11,6 +11,7 @@ use cua_driver_core::daemon::{DaemonResponse, REPLY_DEADLINE};
 use cua_driver_core::ipc::lanes::{self, Client, FrameReader, Message, Surface};
 use cua_driver_core::policy;
 use cua_driver_core::protocol::{Request, Response};
+use cua_driver_core::stdio_guard::protocol_stdout;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -24,13 +25,14 @@ type Output = (Message, Option<Arc<FrameReader>>);
 /// Keep encoding and a stalled stdout off the command path. A reader
 /// reference stays with each queued descriptor across a reconnect.
 fn stdout() -> Result<(mpsc::Sender<Output>, oneshot::Receiver<Result<()>>)> {
+    let protocol_out = protocol_stdout()?;
     let (tx, mut rx) = mpsc::channel::<Output>(16);
     let (done, drained) = oneshot::channel();
     std::thread::Builder::new()
         .name("cua-mcp-output".into())
         .spawn(move || {
-            let mut drain = || -> Result<()> {
-                let mut out = io::BufWriter::new(io::stdout().lock());
+            let drain = || -> Result<()> {
+                let mut out = io::BufWriter::new(protocol_out);
                 let mut bytes = Vec::new();
                 while let Some((message, frames)) = rx.blocking_recv() {
                     if let Some(value) = to_stdio(message, frames.as_deref(), &mut bytes)? {
@@ -156,7 +158,7 @@ pub async fn proxy(
     let (output, drained) = stdout()?;
     // run_mcp_runtime shuts down in the background when a live session
     // closes with stdin still open. Partial lines survive a push winning select.
-    let mut input = lanes::Lines::new(
+    let mut input = lanes::Lines::new_stdio(
         tokio::io::BufReader::new(tokio::io::stdin()),
         lanes::MAX_COMMAND,
     );
@@ -216,9 +218,6 @@ pub async fn proxy(
                 continue;
             }
         };
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
         let Ok(req) = serde_json::from_slice::<Request>(&line) else {
             error(Response::parse_error())?;
             continue;
@@ -286,9 +285,55 @@ pub async fn proxy(
             continue;
         }
         if let Some(c) = &mut client {
-            c.writer.write_all(&line).await?;
+            c.writer.write_all(&daemon_line(line)).await?;
         }
     }
     drop((client, output));
     tokio::time::timeout(std::time::Duration::from_secs(2), drained).await??
+}
+
+// In a validated request, raw CR and LF can only be JSON whitespace.
+// Preserve every other byte, including escaped newlines inside strings.
+fn daemon_line(mut line: Vec<u8>) -> Vec<u8> {
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
+    for byte in &mut line {
+        if matches!(*byte, b'\r' | b'\n') {
+            *byte = b' ';
+        }
+    }
+    line.push(b'\n');
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multiline_requests_reach_the_daemon_as_one_jsonl_line() {
+        let pretty = "{\r\n  \"jsonrpc\": \"2.0\",\n  \"id\": 42,\r  \"method\": \"tools/call\",\n  \"params\": {\"text\": \"line1\\r\\nline2\"}\n}\r\n";
+        let encoded = daemon_line(pretty.into());
+        assert_eq!(encoded.len(), pretty.len() - 1);
+        assert!(!encoded.contains(&b'\r'));
+        let mut daemon = lanes::Lines::new(encoded.as_slice(), lanes::MAX_COMMAND);
+        let received = daemon.next().await.unwrap().unwrap();
+        assert!(daemon.next().await.unwrap().is_none());
+        let parsed: Value = serde_json::from_slice(&received).unwrap();
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["params"]["text"], "line1\r\nline2");
+    }
+
+    #[test]
+    fn daemon_line_keeps_exactly_one_trailing_newline() {
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        for suffix in ["", "\n", "\r\n", "\r\n\r\n"] {
+            let encoded = daemon_line(format!("{ping}{suffix}").into_bytes());
+            assert_eq!(encoded, format!("{ping}\n").as_bytes());
+        }
+        let mut max = ping.as_bytes().to_vec();
+        max.resize(lanes::MAX_COMMAND - 1, b' ');
+        assert_eq!(daemon_line(max).len(), lanes::MAX_COMMAND);
+    }
 }

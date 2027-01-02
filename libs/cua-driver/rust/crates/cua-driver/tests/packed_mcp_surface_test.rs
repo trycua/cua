@@ -6,7 +6,7 @@
 //! lists the registry itself, and `--pid` serves `computer` alone. Only
 //! ignored desktop tests list windows or send input.
 
-use cua_driver_testkit::{CliDriver, RawDriver};
+use cua_driver_testkit::{CliDriver, IsolatedStateRoot, RawDriver};
 use serde_json::{json, Value};
 
 const MODERN: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
@@ -385,6 +385,107 @@ fn pid_serves_only_the_live_computer_tool() {
         refusal(&live.call("get_config", json!({}))),
         (-32602, "unknown tool")
     );
+}
+
+#[tokio::test]
+async fn mcp_stdio_mixes_content_length_and_jsonl_and_recovers_after_errors() {
+    let daemon = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
+    let socket = daemon.daemon_socket().expect("test daemon");
+    for args in [
+        &["--direct"][..],
+        &["--direct", "--legacy-mcp"],
+        &["--socket", socket],
+    ] {
+        tokio::time::timeout(std::time::Duration::from_secs(30), check_stdio(args))
+            .await
+            .unwrap_or_else(|_| panic!("MCP stdio stalled with {args:?}"));
+    }
+}
+
+async fn check_stdio(args: &[&str]) {
+    use cua_driver_core::ipc::lanes::MAX_COMMAND;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = IsolatedStateRoot::new().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .arg("mcp")
+        .args(args)
+        .envs(home.env())
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut exchange = async |bytes: &str| -> Value {
+        stdin.write_all(bytes.as_bytes()).await.unwrap();
+        let line = stdout
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("MCP EOF with {args:?}"));
+        let reply: Value =
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("{args:?}: {e}: {line}"));
+        assert_eq!(reply["jsonrpc"], "2.0", "{args:?}: {reply}");
+        reply
+    };
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},
+        "clientInfo":{"name":"framing-test","version":"0"}
+    }})
+    .to_string();
+    let reply = exchange(&format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{init}",
+        init.len()
+    ))
+    .await;
+    assert_eq!(reply["id"], 1, "{args:?}: {reply}");
+    assert_eq!(
+        reply["result"]["serverInfo"]["name"], "cua-driver",
+        "{args:?}: {reply}"
+    );
+
+    #[cfg(target_os = "linux")]
+    if args == ["--direct"] {
+        // The protocol reply arrived on the original pipe, while ordinary
+        // stdout now points at the child's separate stderr pipe.
+        let fd = |n| std::fs::read_link(format!("/proc/{}/fd/{n}", child.id().unwrap())).unwrap();
+        assert_eq!(fd(1), fd(2));
+    }
+
+    let pretty =
+        serde_json::to_string_pretty(&json!({"jsonrpc":"2.0","id":"α\nβ","method":"ping"}))
+            .unwrap();
+    let reply = exchange(&format!("Content-Length: {}\r\n\r\n{pretty}", pretty.len())).await;
+    assert_eq!(reply["id"], "α\nβ", "{args:?}: {reply}");
+    assert_eq!(reply["result"], json!({}), "{args:?}: {reply}");
+
+    // The host need not finish a rejected upload before getting the error.
+    let reply = exchange(&format!("Content-Length: {MAX_COMMAND}\r\n\r\n")).await;
+    assert_eq!(reply.get("id"), Some(&Value::Null), "{args:?}: {reply}");
+    assert_eq!(refusal(&reply).0, -32600, "{args:?}: {reply}");
+    let payload = "x\n".repeat(MAX_COMMAND / 2);
+    let reply = exchange(&format!("{payload}foo: bar\n")).await;
+    assert_eq!(reply.get("id"), Some(&Value::Null), "{args:?}: {reply}");
+    assert_eq!(refusal(&reply).0, -32700, "{args:?}: {reply}");
+
+    let reply = exchange("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n").await;
+    assert_eq!(reply["id"], 3, "{args:?}: {reply}");
+    assert_eq!(reply["result"], json!({}), "{args:?}: {reply}");
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.next_line().await.unwrap().is_none(), "{args:?}");
 }
 
 /// A host talks to a daemon through the relay, or to the runtime directly.

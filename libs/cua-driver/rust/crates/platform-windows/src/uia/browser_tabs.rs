@@ -61,6 +61,7 @@ unsafe fn read(
 ) -> Option<TabStrip<IUIAutomationElement>> {
     let cache = client.automation.CreateCacheRequest().ok()?;
     cache.SetTreeScope(TreeScope_Element).ok()?;
+    cache.SetTreeFilter(&client.view).ok()?;
     for property in [
         UIA_ControlTypePropertyId,
         UIA_NamePropertyId,

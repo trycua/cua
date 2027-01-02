@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use cua_driver_core::walk_budget::WalkBudget;
-use windows::core::{implement, w, Error, IUnknown, BSTR, PCWSTR};
+use windows::core::{implement, w, Error, IUnknown, BOOL, BSTR, PCWSTR};
 use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
@@ -37,9 +37,93 @@ const TREE: &[(u32, UIA_CONTROLTYPE_ID, &str)] = &[
     (9, UIA_HyperlinkControlTypeId, "manual"),
     (0, UIA_StatusBarControlTypeId, "status"),
     (11, UIA_TextControlTypeId, "Ready"),
+    (0, UIA_PaneControlTypeId, "scrolls down"),
+    (13, UIA_ButtonControlTypeId, "in scrolls down"),
+    (0, UIA_PaneControlTypeId, "scrolls sideways"),
+    (15, UIA_ButtonControlTypeId, "in scrolls sideways"),
+    (0, UIA_PaneControlTypeId, "cannot move"),
+    (17, UIA_ButtonControlTypeId, "in cannot move"),
+    (0, UIA_PaneControlTypeId, "no pattern"),
+    (19, UIA_ButtonControlTypeId, "in no pattern"),
     (0, UIA_ListControlTypeId, "endless"),
 ];
 const CONTAINER: u32 = TREE.len() as u32 - 1;
+
+/// The panes that say they are no control, as Chromium does for a plain
+/// scrolling `<div>`, each with its scroll pattern.
+const OUTSIDE_CONTROL_VIEW: &[(&str, Option<ScrollBox>)] = &[
+    (
+        "scrolls down",
+        Some(ScrollBox {
+            sideways: false,
+            down: true,
+        }),
+    ),
+    (
+        "scrolls sideways",
+        Some(ScrollBox {
+            sideways: true,
+            down: false,
+        }),
+    ),
+    (
+        "cannot move",
+        Some(ScrollBox {
+            sideways: false,
+            down: false,
+        }),
+    ),
+    ("no pattern", None),
+];
+
+#[implement(IScrollProvider)]
+#[derive(Clone, Copy)]
+struct ScrollBox {
+    sideways: bool,
+    down: bool,
+}
+
+impl IScrollProvider_Impl for ScrollBox_Impl {
+    fn Scroll(&self, _: ScrollAmount, _: ScrollAmount) -> Result<()> {
+        Ok(())
+    }
+
+    fn SetScrollPercent(&self, _: f64, _: f64) -> Result<()> {
+        Ok(())
+    }
+
+    fn HorizontalScrollPercent(&self) -> Result<f64> {
+        Ok(if self.sideways {
+            0.0
+        } else {
+            UIA_ScrollPatternNoScroll
+        })
+    }
+
+    fn VerticalScrollPercent(&self) -> Result<f64> {
+        Ok(if self.down {
+            0.0
+        } else {
+            UIA_ScrollPatternNoScroll
+        })
+    }
+
+    fn HorizontalViewSize(&self) -> Result<f64> {
+        Ok(if self.sideways { 50.0 } else { 100.0 })
+    }
+
+    fn VerticalViewSize(&self) -> Result<f64> {
+        Ok(if self.down { 50.0 } else { 100.0 })
+    }
+
+    fn HorizontallyScrollable(&self) -> Result<BOOL> {
+        Ok(self.sideways.into())
+    }
+
+    fn VerticallyScrollable(&self) -> Result<BOOL> {
+        Ok(self.down.into())
+    }
+}
 
 struct Shared {
     hwnd: isize,
@@ -74,6 +158,12 @@ impl Provider {
     fn parent(&self) -> u32 {
         TREE.get(self.id as usize).map_or(CONTAINER, |row| row.0)
     }
+
+    /// This element's row of [`OUTSIDE_CONTROL_VIEW`].
+    fn outside(&self) -> Option<&'static (&'static str, Option<ScrollBox>)> {
+        let name = TREE.get(self.id as usize)?.2;
+        OUTSIDE_CONTROL_VIEW.iter().find(|row| row.0 == name)
+    }
 }
 
 impl IRawElementProviderSimple_Impl for Provider_Impl {
@@ -81,8 +171,11 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
         Ok(ProviderOptions_ServerSideProvider)
     }
 
-    fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
-        Err(Error::empty())
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+        match self.outside() {
+            Some((_, Some(scroll))) if pattern == UIA_ScrollPatternId => Ok((*scroll).into()),
+            _ => Err(Error::empty()),
+        }
     }
 
     fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
@@ -97,6 +190,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 None => BSTR::from(format!("item {}", self.id)).into(),
             },
             UIA_FrameworkIdPropertyId => BSTR::from(self.shared.framework).into(),
+            UIA_IsControlElementPropertyId if self.outside().is_some() => false.into(),
             _ => VARIANT::default(),
         })
     }
@@ -261,12 +355,14 @@ fn with_window(
 
 const PLAIN: PCWSTR = w!("CuaSyntheticUiaProvider");
 
+fn nodes(shared: &Shared, budget: &mut WalkBudget) -> super::super::WalkNodes {
+    let hwnd = shared.hwnd as u64;
+    super::super::WalkNodes(super::super::walk_tree_budgeted(hwnd, None, 25, budget).nodes)
+}
+
 /// `(depth, control type, name)` of each row.
 fn rows(shared: &Shared, budget: &mut WalkBudget) -> Vec<(usize, String, String)> {
-    let hwnd = shared.hwnd as u64;
-    let mut tree = super::super::walk_tree_budgeted(hwnd, None, 25, budget);
-    let rows = std::mem::take(&mut tree.nodes);
-    let described = rows
+    nodes(shared, budget)
         .iter()
         .map(|n| {
             (
@@ -275,16 +371,14 @@ fn rows(shared: &Shared, budget: &mut WalkBudget) -> Vec<(usize, String, String)
                 n.name.clone().unwrap_or_default(),
             )
         })
-        .collect();
-    drop(super::super::WalkNodes(rows));
-    described
+        .collect()
 }
 
 /// A ribbon arrives in one call and has to read the same as other chrome.
 #[test]
 fn chrome_reads_whole_and_in_order_with_links_under_captions() {
     for (class, children) in [(PLAIN, ENDLESS), (w!("UIRibbonCommandBarDock"), 0)] {
-        with_window(class, "", UIA_ListControlTypeId, children, |shared| {
+        with_window(class, "Chrome", UIA_ListControlTypeId, children, |shared| {
             // Room for the host window's own title bar, which comes first.
             let mut budget = WalkBudget::nodes_only(TREE.len() + 20);
             let names: Vec<_> = rows(shared, &mut budget)
@@ -312,11 +406,50 @@ fn chrome_reads_whole_and_in_order_with_links_under_captions() {
                     (2, "manual"),
                     (1, "status"),
                     (2, "Ready"),
+                    (1, "scrolls down"),
+                    (2, "in scrolls down"),
+                    (1, "scrolls sideways"),
+                    (2, "in scrolls sideways"),
+                    (1, "in cannot move"),
+                    (1, "in no pattern"),
                     (1, "endless"),
                 ]
             );
         });
     }
+}
+
+/// A scroll by element needs the box's own row, also for a box that Chromium
+/// keeps out of the control view.
+#[test]
+fn a_chromium_box_that_can_scroll_has_a_row_outside_the_control_view() {
+    for (class, children) in [(PLAIN, ENDLESS), (w!("UIRibbonCommandBarDock"), 0)] {
+        with_window(class, "Chrome", UIA_ListControlTypeId, children, |shared| {
+            let nodes = nodes(shared, &mut WalkBudget::nodes_only(TREE.len() + 20));
+            let named = |name: &str| nodes.iter().find(|n| n.name.as_deref() == Some(name));
+            for name in ["scrolls down", "scrolls sideways"] {
+                let pane = named(name).unwrap_or_else(|| panic!("{name} has no row"));
+                assert_eq!(pane.actions, ["scroll"], "{name}");
+                assert!(pane.element_index.is_some(), "{name}");
+                let inner = named(&format!("in {name}")).expect("its button has a row");
+                assert_eq!(inner.parent_element_index, pane.element_index, "{name}");
+            }
+        });
+    }
+}
+
+/// A WPF text box scrolls by its own row. The viewer inside it is outside the
+/// control view, and a row for it would offer the same scroll twice.
+#[test]
+fn another_toolkit_gets_no_row_outside_the_control_view() {
+    with_window(PLAIN, "WPF", UIA_ListControlTypeId, 0, |shared| {
+        let nodes = nodes(shared, &mut WalkBudget::nodes_only(TREE.len() + 20));
+        let has = |name: &str| nodes.iter().any(|n| n.name.as_deref() == Some(name));
+        for (name, _) in OUTSIDE_CONTROL_VIEW {
+            assert!(has(&format!("in {name}")), "the button in {name} is lost");
+            assert!(!has(name), "{name} has a row");
+        }
+    });
 }
 
 /// A DirectUI row reads the same as any other toolkit's, but arrives whole: a

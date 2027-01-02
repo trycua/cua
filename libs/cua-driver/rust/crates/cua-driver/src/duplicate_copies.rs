@@ -34,6 +34,8 @@ const PLUTIL: &str = "/usr/bin/plutil";
 /// How long the (slow) LaunchServices dump may take before we give up on it.
 const DUMP_TIMEOUT: Duration = Duration::from_secs(180);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Opening a privacy database can wait on macOS forever.
+const TCC_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// macOS system TCC database, where Accessibility (`kTCCServiceAccessibility`)
 /// and Screen Recording (`kTCCServiceScreenCapture`) entries live.
@@ -580,12 +582,16 @@ fn is_permission_denied_message(message: &str) -> bool {
     lower.contains("authorization denied")
         || lower.contains("operation not permitted")
         || lower.contains("permission denied")
+        // The file is there, so this is SQLite's text for `EACCES`.
+        || lower.contains("unable to open database")
 }
 
 /// Read Cua Driver rows from a single TCC database at `db` without creating or
 /// modifying the file.
 pub fn read_tcc_db(scope: TccScope, db: &Path, run: RunResult) -> TccDbCheck {
-    let outcome = match std::fs::File::open(db) {
+    // Only look the file up here. Opening it can block for as long as macOS
+    // holds the access, so that is left to a child process with a deadline.
+    let outcome = match std::fs::metadata(db) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => TccDbOutcome::Missing,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             TccDbOutcome::PermissionDenied
@@ -604,7 +610,7 @@ pub fn read_tcc_db(scope: TccScope, db: &Path, run: RunResult) -> TccDbCheck {
                     &db_text,
                     TCC_QUERY,
                 ],
-                QUICK_TIMEOUT,
+                TCC_TIMEOUT,
             ) {
                 Ok(out) => TccDbOutcome::Rows(parse_tcc_rows(&out)),
                 Err(err) if is_permission_denied_message(&err) => TccDbOutcome::PermissionDenied,
@@ -622,29 +628,25 @@ pub fn read_tcc_db(scope: TccScope, db: &Path, run: RunResult) -> TccDbCheck {
 /// Read the system TCC database (where Accessibility and Screen Recording live)
 /// alongside the per-user TCC database.
 pub fn read_tcc_databases(home: Option<&Path>, run: RunResult) -> Vec<TccDbCheck> {
-    let user_db = home.map(|home| home.join(USER_TCC_DB_REL));
-    let mut checks = read_tcc_databases_at(Path::new(SYSTEM_TCC_DB), user_db.as_deref(), run);
-    if home.is_none() {
-        checks.push(TccDbCheck {
+    read_tcc_databases_at(Path::new(SYSTEM_TCC_DB), home, run)
+}
+
+/// [`read_tcc_databases`] with the system database at `system_db`.
+pub fn read_tcc_databases_at(
+    system_db: &Path,
+    home: Option<&Path>,
+    run: RunResult,
+) -> Vec<TccDbCheck> {
+    let system = read_tcc_db(TccScope::System, system_db, run);
+    let user = match home {
+        Some(home) => read_tcc_db(TccScope::User, &home.join(USER_TCC_DB_REL), run),
+        None => TccDbCheck {
             scope: TccScope::User,
             path: PathBuf::from(format!("~/{USER_TCC_DB_REL}")),
             outcome: TccDbOutcome::Error("HOME is not set".to_owned()),
-        });
-    }
-    checks
-}
-
-/// Read explicit system and optional user TCC database paths.
-pub fn read_tcc_databases_at(
-    system_db: &Path,
-    user_db: Option<&Path>,
-    run: RunResult,
-) -> Vec<TccDbCheck> {
-    let mut checks = vec![read_tcc_db(TccScope::System, system_db, run)];
-    if let Some(user_db) = user_db {
-        checks.push(read_tcc_db(TccScope::User, user_db, run));
-    }
-    checks
+        },
+    };
+    vec![system, user]
 }
 
 pub fn parse_tcc_rows(output: &str) -> Vec<TccRow> {
@@ -1553,6 +1555,14 @@ identifier:                 com.trycua.driver
         assert!(empty.message.contains("not checked:"));
     }
 
+    /// Where the user database lives in the home directory `home`, never the
+    /// real one: macOS can hold up whoever opens that.
+    fn user_db(home: &Path) -> PathBuf {
+        let path = home.join(USER_TCC_DB_REL);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        path
+    }
+
     #[test]
     fn read_tcc_db_checks_system_path_first_uses_readonly_and_classifies_errors() {
         assert_eq!(
@@ -1561,7 +1571,7 @@ identifier:                 com.trycua.driver
         );
         let root = tempfile::tempdir().unwrap();
         let sys_db = root.path().join("system-tcc.db");
-        let usr_db = root.path().join("user-tcc.db");
+        let usr_db = user_db(root.path());
         let missing_db = root.path().join("missing-tcc.db");
         std::fs::write(&sys_db, b"").unwrap();
         std::fs::write(&usr_db, b"").unwrap();
@@ -1579,7 +1589,7 @@ identifier:                 com.trycua.driver
             }
         };
 
-        let checks = read_tcc_databases_at(&sys_db, Some(&usr_db), &run);
+        let checks = read_tcc_databases_at(&sys_db, Some(root.path()), &run);
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].scope, TccScope::System);
         assert_eq!(
@@ -1593,8 +1603,7 @@ identifier:                 com.trycua.driver
         assert_eq!(checks[1].scope, TccScope::User);
         assert_eq!(checks[1].outcome, TccDbOutcome::PermissionDenied);
 
-        // Drop the immutable borrow before calling `run` again (for example,
-        // `read_tcc_databases(None, &run)` on hosts where `SYSTEM_TCC_DB` is readable).
+        // Drop the immutable borrow before calling `run` again.
         {
             let recorded = calls.borrow();
             assert_eq!(recorded.len(), 2);
@@ -1626,29 +1635,18 @@ identifier:                 com.trycua.driver
             TccDbOutcome::Error("Error: database is locked".to_owned())
         );
 
-        // Re-invoking `run` after checking `recorded` exercises `calls.borrow_mut()`
-        // unconditionally, even on hosts where `SYSTEM_TCC_DB` cannot be opened.
-        let system_only = read_tcc_databases_at(&sys_db, None, &run);
-        assert_eq!(system_only.len(), 1);
-        assert_eq!(system_only[0].scope, TccScope::System);
-        assert_eq!(calls.borrow().len(), 3);
-
-        // Unset HOME still records the system DB check and an explicit HOME-unset user check.
-        let no_home = read_tcc_databases(None, &run);
+        // Without HOME the system database is still read, and the user check
+        // says why it was not.
+        let no_home = read_tcc_databases_at(&sys_db, None, &run);
         assert_eq!(no_home.len(), 2);
         assert_eq!(no_home[0].scope, TccScope::System);
-        assert_eq!(no_home[0].path, Path::new(SYSTEM_TCC_DB));
+        assert!(matches!(no_home[0].outcome, TccDbOutcome::Rows(_)));
         assert_eq!(no_home[1].scope, TccScope::User);
         assert_eq!(
             no_home[1].outcome,
             TccDbOutcome::Error("HOME is not set".to_owned())
         );
-        let recorded = calls.borrow();
-        if let Some(call) = recorded.get(3) {
-            assert_eq!(call[0], SQLITE3);
-            assert!(call.contains(&"-readonly".to_owned()));
-            assert_eq!(call[call.len() - 2], SYSTEM_TCC_DB);
-        }
+        assert_eq!(calls.borrow().len(), 3);
     }
 
     #[test]
@@ -1664,21 +1662,11 @@ identifier:                 com.trycua.driver
         std::fs::write(&locked_db, b"").unwrap();
         std::fs::set_permissions(&locked_db, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-        let called = std::cell::Cell::new(false);
-        let run = |_: &str, _: &[&str], _: Duration| -> Result<String, String> {
-            called.set(true);
-            Ok(String::new())
-        };
-
-        let check = read_tcc_db(TccScope::System, &locked_db, &run);
+        let check = read_tcc_db(TccScope::System, &locked_db, &run_program_result);
         // Restore mode before assertions so tempdir cleanup always succeeds.
         std::fs::set_permissions(&locked_db, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         assert_eq!(check.outcome, TccDbOutcome::PermissionDenied);
-        assert!(
-            !called.get(),
-            "EACCES should be caught before spawning sqlite3"
-        );
     }
 
     #[test]
@@ -1688,7 +1676,7 @@ identifier:                 com.trycua.driver
         }
         let root = tempfile::tempdir().unwrap();
         let sys_db = root.path().join("system.db");
-        let usr_db = root.path().join("user.db");
+        let usr_db = user_db(root.path());
 
         let init_sys = "CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER); \
             INSERT INTO access VALUES ('kTCCServiceAccessibility', 'com.trycua.driver', 0); \
@@ -1708,7 +1696,7 @@ identifier:                 com.trycua.driver
             .unwrap()
             .success());
 
-        let checks = read_tcc_databases_at(&sys_db, Some(&usr_db), &run_program_result);
+        let checks = read_tcc_databases_at(&sys_db, Some(root.path()), &run_program_result);
         assert_eq!(
             checks[0].outcome,
             TccDbOutcome::Rows(vec![

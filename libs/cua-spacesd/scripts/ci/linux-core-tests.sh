@@ -5,8 +5,9 @@
 # Linux lane for the spacesd server core: unit tests plus the full
 # conformance and in-process relay suites (1 GiB transfers, 60 s stream),
 # the teleport receiver (cua-spacesd-teleport) and the SDK-sender -> driver
-# teleport end-to-end test (tests/teleport-e2e), inside a memory-capped
-# container. Teleport tests only ever act on fake hosts and temp homes.
+# teleport end-to-end test (tests/teleport-e2e). One container compiles the
+# tests, then a second one capped at 4 GiB runs them. Teleport tests only ever
+# act on fake hosts and temp homes.
 #
 # Tests run under cargo-nextest with the CI profile (.github/flaky/nextest.toml: one
 # retry, JUnit output). The lane used to run plain `cargo test`, the only Linux lane
@@ -41,10 +42,14 @@ fi
 docker_sccache_args
 trap docker_sccache_restore_owner EXIT
 
-# Big debug test binaries OOM GNU ld at 4 GiB: line-tables-only debug info,
-# and rust-lld on aarch64 (scripts/ci/linux/cc-rust-lld.sh; x86_64 already
-# links with rust-lld).
-docker run --rm --memory=4g --memory-swap=4g --tmpfs /tiny:size=1m \
+# in_container PHASE DOCKER_MEMORY_ARG...
+# The phases differ only in PHASE and the memory limit, so the test phase finds
+# every unit fresh in /target and compiles nothing under the smaller cap.
+# To keep linking small: line-tables-only debug info, and rust-lld on aarch64
+# (scripts/ci/linux/cc-rust-lld.sh; x86_64 already links with rust-lld).
+in_container() {
+  local phase=$1; shift
+  docker run --rm "$@" --tmpfs /tiny:size=1m \
   ${DOCKER_SCCACHE[@]+"${DOCKER_SCCACHE[@]}"} \
   -v "$repo:/repo" \
   -v "$junit_dir:/junit" \
@@ -54,13 +59,17 @@ docker run --rm --memory=4g --memory-swap=4g --tmpfs /tiny:size=1m \
   -e CUA_ENV_TEST_SANDBOX=1 -e CUA_ENV_TEST_TINY_FS=/tiny \
   -e CUA_ENV_TEST_BIG_BYTES="${CUA_ENV_TEST_BIG_BYTES:-1073741824}" \
   -e CUA_ENV_TEST_LONG_SECS="${CUA_ENV_TEST_LONG_SECS:-60}" \
-  -e SHARD="$shard" \
-  -w /repo/libs/cua-spacesd "$image" bash -c "$(declare -f docker_sccache_stop)"'
+  -e SHARD="$shard" -e PHASE="$phase" \
+  -w /repo/libs/cua-spacesd "$image" bash -c "$(declare -f docker_memory_report docker_sccache_stop)"'
     set -euo pipefail
-    trap docker_sccache_stop EXIT
+    trap "docker_memory_report; docker_sccache_stop" EXIT
     # nextest: one retry, JUnit copied out after every run (also when it fails).
     nx() {
       local name=$1 rc=0; shift
+      if [ "$PHASE" = build ]; then
+        timeout 1800 cargo nextest run --locked --config-file /repo/.github/flaky/nextest.toml --profile ci --no-run "$@"
+        return
+      fi
       timeout 1800 cargo nextest run --locked --config-file /repo/.github/flaky/nextest.toml --profile ci -j 4 "$@" || rc=$?
       cp /target/nextest/ci/junit.xml "/junit/$name.xml" 2>/dev/null || true
       return $rc
@@ -79,3 +88,6 @@ docker run --rm --memory=4g --memory-swap=4g --tmpfs /tiny:size=1m \
       (cd tests/teleport-e2e && nx teleport-e2e)
     fi
   '
+}
+in_container build "${DOCKER_BUILD_MEMORY[@]}"
+in_container test --memory=4g --memory-swap=4g

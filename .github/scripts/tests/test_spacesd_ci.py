@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -138,7 +139,9 @@ def test_docker_cache_mount_flush_and_host_cleanup(tmp_path, script, mode, statu
 if [[ "$1" == run && " $* " == *" CARGO_TARGET_DIR=/target "* ]]; then
     bash -n -c "${!#}" || exit 99
     printf '%s\0' "$@" > "$RUNNER_TEMP/build"
-    printf 'build\0' >> "$RUNNER_TEMP/calls"
+    for arg in "$@"; do
+        case "$arg" in --memory=*|PHASE=*) printf '%s\0' "$arg" >> "$RUNNER_TEMP/calls" ;; esac
+    done
     exit "$BUILD_STATUS"
 fi
 [[ "$*" != *"/sccache"* ]] || exit 98
@@ -153,10 +156,15 @@ fi
     assert run.returncode == status, run.stderr
     args = (tmp_path / "build").read_text().split("\0")[:-1]
     assert "docker_sccache_stop ()" in args[-1]
-    assert args[-1].index("trap docker_sccache_stop EXIT") < args[-1].index("cargo ")
+    assert re.search(r'trap .*docker_sccache_stop"? EXIT', args[-1]).start() < args[-1].index("cargo ")
     for arg in (f"{stubs}/sccache:/usr/local/bin/sccache:ro", f"{cache}:/sccache",
                 "SCCACHE_DIR=/sccache", "RUSTC_WRAPPER=/usr/local/bin/sccache", "CARGO_INCREMENTAL=0"):
         assert (arg in args) == (mode != "off")
     calls = (tmp_path / "calls").read_text().split("\0")[:-1]
     expected = ["chown", "-R", f"{os.getuid()}:{os.getgid()}", "--", str(cache)] if mode == "cached" else []
-    assert calls == ["build", *expected]
+    # Compiling gets more memory than the 4 GiB the tests run in, and a failed
+    # build never reaches them.
+    runs = {CORE: ["--memory=12g", "PHASE=build"], RELAY: ["--memory=12g"], IMAGE: ["--memory=6g"]}[script]
+    if script == CORE and status == 0:
+        runs += ["--memory=4g", "PHASE=test"]
+    assert calls == [*runs, *expected]

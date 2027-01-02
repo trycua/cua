@@ -57,6 +57,29 @@ docker_sccache_restore_owner() {
     echo "::warning::could not restore sccache ownership for $SCCACHE_DIR" >&2
 }
 
+# Memory for a container that compiles the debug test binaries. Cargo runs four
+# rustc and linker processes at once, which together outgrow 4 GiB: the kernel
+# then kills one of them, and sccache turns a rustc killed by a signal into a
+# bare "exit status: 2". 12 GiB of RAM plus 4 GiB of swap leaves the 16 GiB
+# hosted runner room for its own processes. Containers that only run tests
+# keep their smaller cap.
+# shellcheck disable=SC2034 # read by the scripts that source this file
+DOCKER_BUILD_MEMORY=(--memory=12g --memory-swap=16g)
+
+# Inside the container, on exit: the memory limit, the peak (file cache
+# included) and how many processes the kernel killed for memory. The counters
+# disappear with the container. Pass it into `bash -c` like docker_sccache_stop.
+docker_memory_report() {
+  local dir=/sys/fs/cgroup kills
+  [ -r "$dir/memory.events" ] || return 0
+  echo "container memory: limit $(cat "$dir/memory.max" 2>/dev/null || echo unknown), peak $(cat "$dir/memory.peak" 2>/dev/null || echo unknown) bytes"
+  # This runs in an EXIT trap under set -e: it must never fail.
+  kills="$(sed -n 's/^oom_kill //p' "$dir/memory.events" 2>/dev/null || true)"
+  if [ "${kills:-0}" != 0 ]; then
+    echo "::error::the kernel killed $kills process(es) in this container for running out of memory"
+  fi
+}
+
 # Inside the container, at the end of the build: flush the server's pending
 # writes before the container exits, and print its hit rate. A no-op without
 # sccache. Pass the body of this function into `bash -c` via

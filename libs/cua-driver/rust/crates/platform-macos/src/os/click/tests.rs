@@ -214,6 +214,21 @@ fn an_erroring_toggle_press_counts_only_when_its_value_settles() {
     }
 }
 
+#[test]
+fn a_refusal_after_a_failed_press_says_that_it_may_have_acted() {
+    let refused = || Refusal::background("drawn by a helper");
+    let untouched = after_press(refused(), None);
+    assert_eq!(untouched.fault().unwrap().effect, Effect::Refused);
+    let failed = FailedPress {
+        prior_front: None,
+        error: "no answer".into(),
+    };
+    let tried = after_press(refused(), Some(&failed));
+    let fault = tried.fault().unwrap();
+    assert_eq!(fault.effect, Effect::Uncertain);
+    assert!(fault.caution.as_deref().unwrap().contains("no answer"));
+}
+
 /// #7086: only an advertised press or a focus is taken. #5484: an AXPress drops a page's
 /// coordinates.
 #[test]

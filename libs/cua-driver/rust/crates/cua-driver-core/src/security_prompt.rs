@@ -195,6 +195,11 @@ pub const MACOS_PROMPT_OWNERS: &[(&str, &str)] = &[
     ),
     // Touch ID and password prompts of LocalAuthentication.
     ("com.apple.LocalAuthentication.UIAgent", "coreautha"),
+    // The same prompts drawn inside another app's window, such as a System Settings pane.
+    (
+        "com.apple.LocalAuthenticationRemoteService",
+        "LocalAuthenticationRemoteService",
+    ),
     // Gatekeeper and quarantine warnings ("… downloaded from the Internet").
     ("com.apple.coreservices.uiagent", "CoreServicesUIAgent"),
     // Location access requests.
@@ -595,6 +600,10 @@ mod tests {
         );
         assert_eq!(
             macos_prompt_owner(Some(""), Some("coreautha")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            macos_prompt_owner(None, Some("LocalAuthenticationRemoteService")),
             PromptOwner::Always
         );
         assert_eq!(

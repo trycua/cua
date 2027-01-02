@@ -314,12 +314,25 @@ impl Owner {
     }
 }
 
-/// The executable name of `pid`, as `proc_name` reports it.
+/// The executable name of `pid`.
 fn process_name(pid: i32) -> Option<String> {
     let mut buffer = [0u8; 256];
     let length = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
     let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
-    Some(String::from_utf8_lossy(&buffer[..length]).into_owned())
+    let name = String::from_utf8_lossy(&buffer[..length]).into_owned();
+    Some(whole_name(name, || crate::windows::executable_for_pid(pid)))
+}
+
+/// `proc_name` cuts a name off after 31 bytes. The executable's path has the rest.
+fn whole_name(name: String, executable: impl FnOnce() -> Option<String>) -> String {
+    const CUT: usize = 31;
+    if name.len() < CUT {
+        return name;
+    }
+    executable()
+        .and_then(|path| Some(path.rsplit('/').next()?.to_owned()))
+        .filter(|whole| whole.starts_with(&name))
+        .unwrap_or(name)
 }
 
 /// Whether UserNotificationCenter's `window` asks for consent.
@@ -739,6 +752,23 @@ mod tests {
     fn this_process_is_not_a_prompt() {
         let pid = std::process::id() as i32;
         assert!(refuse_pid(PromptInput::Refuse, pid).is_ok());
+    }
+
+    #[test]
+    fn a_prompt_owner_with_a_long_name_is_recognized() {
+        let whole = whole_name("LocalAuthenticationRemoteServic".into(), || {
+            Some(
+                "/S/LocalAuthenticationRemoteService.xpc/Contents/MacOS/\
+                 LocalAuthenticationRemoteService"
+                    .into(),
+            )
+        });
+        let kind = security_prompt::macos_prompt_owner(None, Some(&whole));
+        assert_eq!(kind, PromptOwner::Always);
+        // A short name is whole, so its path is not read.
+        assert_eq!(whole_name("coreautha".into(), || panic!()), "coreautha");
+        let gone = "a".repeat(31);
+        assert_eq!(whole_name(gone.clone(), || None), gone);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::element::{in_web_area, watches_page_after_press, Clicked};
 use super::press::PressProbe;
 use crate::{
     ax::{
-        bindings::{copy_string_attr, element_at_screen_position, Ax},
+        bindings::{copy_string_attr, Ax},
         exact_target::{sheet_target, SheetTarget},
         web_effect::PageProbe,
     },
@@ -17,6 +17,7 @@ use crate::{
     input::ax_actions::{watch_window, AfterPress},
     os::{
         guarded::{act_guarded, changes_since},
+        helper_surface::Hit,
         menu,
     },
     windows::ActionWindowSnapshot,
@@ -25,35 +26,30 @@ use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     desktop_state::{spawn_blocking, Dispatch},
     os::{DeliveryOutcome, Refusal},
+    security_prompt::PromptInput,
 };
 use std::time::Instant;
 
-/// The element of `window_id` at a screen point. The hit-test can return a same-process sibling's.
-pub(super) fn element_at(pid: i32, window_id: u32, (x, y): (f64, f64)) -> Option<Ax> {
-    unsafe {
-        element_at_screen_position(pid, x, y).filter(|element| {
-            crate::ax::exact_target::element_window_id(**element)
-                .is_some_and(|window| window.is(window_id))
-        })
-    }
-}
-
-/// Refuse a background pixel click that would open a menu and so raise its window. Returns the
-/// element read at the point, or `None` when it must be read again.
+/// Refuse a background pixel click that would open a menu and so raise its window. Returns what was
+/// read at the point, or `None` when it must be read again.
 pub(super) async fn refuse_menu_at(
+    prompt: PromptInput,
     snapshot: &mut ActionWindowSnapshot,
     pid: i32,
     wid: u32,
     point: (f64, f64),
     context: bool,
-) -> Result<Option<Option<Ax>>, Refusal> {
+) -> Result<Option<Hit>, Refusal> {
     snapshot.invalidate_on_screen_if_epoch_changed();
     let mut windows = std::mem::take(snapshot.on_screen_mut());
     let read = spawn_blocking(move || {
         let mut waited = false;
-        let hit = element_at(pid, wid, point);
+        let hit = match Hit::read(prompt, (pid, wid), point, &mut windows) {
+            Ok(hit) => hit,
+            Err(refusal) => return (Some(refusal), Hit::default(), windows, waited),
+        };
         windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
-        let refusal = hit.as_ref().and_then(|element| {
+        let refusal = hit.element.as_ref().and_then(|element| {
             let role = unsafe { copy_string_attr(**element, "AXRole") }.unwrap_or_default();
             menu::raise::background_menu_refusal(
                 (pid, wid),
@@ -94,14 +90,12 @@ pub(super) async fn press_under_point(
     snapshot: &mut ActionWindowSnapshot,
     pid: i32,
     wid: u32,
-    point: (f64, f64),
     focus_only: bool,
-    under_point: Option<Option<Ax>>,
+    element: Option<Ax>,
 ) -> Result<DeliveryOutcome, Option<FailedPress>> {
     let watch_page = watches_page_after_press();
     let mut read = std::mem::take(snapshot);
     let turn = spawn_blocking(move || {
-        let element = under_point.unwrap_or_else(|| element_at(pid, wid, point));
         let target = element.and_then(|element| resolve_hit_test_target(element, focus_only));
         // An AXPress or AXFocused write can make a background app self-activate or
         // open a window, so it is guarded and watched like a token press.

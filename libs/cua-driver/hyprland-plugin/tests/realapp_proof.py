@@ -1,4 +1,4 @@
-"""Run reviewed, snapshot-grounded app tasks through independent Driver MCPs.
+"""Run reviewed, snapshot-grounded app tasks through independent Driver connections.
 
 The plan records exact observed window identities/bounds and actions. It is a
 deterministic regression runner, not an autonomous model benchmark. No signing
@@ -17,10 +17,9 @@ import select
 import subprocess
 import threading
 import time
-from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
-from driver_input_live import MCP, wait_for, state, wm
+from driver_input_live import DaemonClient, wait_for, state, wm
 from primary_trace import Trace, analyze
 
 
@@ -64,7 +63,7 @@ def validate_plan(plan):
     for phase in plan['phases']:
         steps = phase.get('parallel', [] if phase.get('negative_control') else [phase])
         agents = [step['agent'] for step in steps]
-        assert len(agents) == len(set(agents)), 'one MCP connection cannot serve concurrent steps'
+        assert len(agents) == len(set(agents)), 'one Driver connection cannot serve concurrent steps'
         assert all(type(index) is int and 0 <= index < len(plan['agents']) for index in agents)
         if 'control' in phase:
             assert 'parallel' in phase and len(agents) == 2
@@ -108,7 +107,7 @@ def run(args):
 
     def client(directory):
         directory.mkdir()
-        return MCP(SimpleNamespace(evidence=directory, driver=args.driver, driver_socket=args.driver_socket))
+        return DaemonClient(directory, args.driver_socket)
 
     def snapshot(mcp, target, label=None):
         result = mcp.tool('get_window_state', {**target, 'max_elements': 100, 'max_depth': 6,

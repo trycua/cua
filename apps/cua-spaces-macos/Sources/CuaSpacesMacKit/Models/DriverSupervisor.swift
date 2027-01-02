@@ -76,8 +76,8 @@ public final class DriverSupervisor: @unchecked Sendable {
     /// `cua-driver serve --embedded ...`: what the driver SDK's embedded
     /// host passes (`EmbeddedCuaDriverHost::serve_args`).
     public static func serveArguments(_ d: EmbeddedDriver) -> [String] {
-        ["serve", "--embedded", "--parent-liveness-stdio", "--no-permissions-gate",
-         "--socket", d.socket, "--host-bundle-id", d.hostBundleId, "--permission-mode", "standard"]
+        ["serve", "--embedded", "--parent-liveness-stdio",
+         "--socket", d.socket, "--host-bundle-id", d.hostBundleId]
     }
 
     /// The driver's environment: only what the SDK's embedded host passes

@@ -13,7 +13,8 @@ implementations, testkit, and helper crates.
 | `platform-macos` | macOS AX, capture, input, browser, and daemon support |
 | `platform-windows` | Windows UIA, capture, input, overlay, and diagnostics |
 | `platform-linux` | Linux AT-SPI, X11/Wayland, capture, and input support |
-| `cua-driver-testkit` | Test-only helpers for spawning the daemon and parsing responses |
+| `cua-driver-live` | The three agent tools, `apps`, `computer` and `browser`, behind MCP and the CLI |
+| `cua-driver-testkit` | Test-only helpers for spawning the daemon and parsing responses, and the `cua-vnc` client for disposable test Macs |
 | `cua-driver-uia` | Windows UIAccess worker |
 | `cursor-overlay` | Agent cursor state, tile rasterizer, and the one overlay host behind each platform's window |
 
@@ -96,8 +97,7 @@ files, not the operating system's credential store.
 enables the password-manager preset in an embedded runtime. Add app identifiers
 to `exclude_bundle_ids` or OS process IDs to `exclude_pids`. A host can instead
 use `create_with_policy_file` to load the same YAML or JSON document as the
-daemon. An `excluded_apps` section augments the host's tool restrictions.
-Invalid configuration fails at creation. Changing a loaded exclusion file
+daemon. Invalid configuration fails at creation. Changing a loaded exclusion file
 blocks image and input operations until the original file is restored or
 the runtime is restarted.
 
@@ -160,10 +160,9 @@ Windows shell associations on Windows. It caches native candidates for two
 seconds and applies the current host and session exclusions on each read.
 A missing category means there is no verified, permitted choice.
 
-`cua-driver list_apps` and the MCP `list_apps` tool include `default_apps`
-alongside the inventory. Pass `{"defaults_only":true}` to skip that inventory.
-The compact `apps` tool includes just the preferred names when the session has
-`list_apps` access. Reading `active_context` does no app discovery.
+The typed `list_apps` primitive includes `default_apps` alongside the inventory.
+Pass `{"defaults_only":true}` to skip that inventory. The `apps` tool includes
+just the preferred names. Reading `active_context` does no app discovery.
 
 For web navigation with no app specified, send
 `launch_app({"urls":["https://example.org/"]})`. The driver checks the
@@ -194,7 +193,7 @@ Both methods are also available on a driver session. Python exposes
 `await driver.select_browser_tab(pid, window_id, tab_ref)`. TypeScript
 uses `await driver.browserWindowTabs(pid, windowId)` and
 `await driver.selectBrowserTab(pid, windowId, tabRef)`, with a `bigint`
-window ID. The full MCP registry and CLI accept the same snake_case names.
+window ID. The typed primitives have the same snake_case names.
 
 The report identifies the product and engine family. Only `available`
 reports can include tabs or an active page. Private, incognito and guest
@@ -212,44 +211,28 @@ activate that window. It succeeds only after the native provider confirms
 selection. For a stale reference or unconfirmed selection, read the strip
 again before retrying. A native reference cannot be used as a CDP target.
 
-## Permission Policies
+## Host Policy
 
-Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce restrictions on all
-tool calls from MCP and CLI clients. An allowlist denies unlisted tools.
-Supported paths include the following.
-
-- `.yaml` / `.yml` / `.json` for a single policy document.
-- `.rego`: a single Rego policy file.
-- A directory: all top-level `.rego` files are loaded in sorted order.
-
-If `CUA_DRIVER_POLICY_FILE` is **unset**, the driver keeps its
-backward-compatible behavior with no policy enforcement. If it is **set to a
-path that does not exist, or that fails to load**, startup is a hard error: the
-daemon refuses to expose an action endpoint rather than silently running
-unconstrained.
-
-YAML policies allow unconstrained tools through `allow.tools`, constrained
-calls through `allow.rules`, and explicit overrides through `deny.tools`:
+Set `CUA_DRIVER_POLICY_FILE` on the process that owns the runtime (`serve`, or
+`mcp --direct`) to limit every MCP, CLI and SDK call. The file is YAML or JSON:
 
 ```yaml
-allow:
-  tools: [get_window_state, get_desktop_state, scroll, wait]
-  rules:
-    - tool: click
-      constraints:
-        x: { min: 0, max: 1920 }
-        y: { min: 0, max: 1080 }
-    - tool: type_text
-      constraints:
-        text: { max_length: 1000, pattern: "^[a-zA-Z0-9\\s]+$" }
-    - tool: launch_app
-      constraints:
-        app:
-          allowed: [Calculator, TextEdit, Safari]
-deny:
-  tools: [kill_app, browser_cdp]
+desktop: false                    # input addressed to a whole display
+foreground: false                 # raising windows, and the real pointer
+existing_browser_profiles: false  # attaching to the user's own browser
+disabled_tools: [kill_app]        # single primitives
+require_hook: false               # refuse actions until an embedding host answers
+excluded_apps:                    # blacked out in captures, and no input
+  exclude_bundle_ids: [com.example.vault]
+  password_managers: true
 ```
 
-Rego policies must expose a boolean rule at `data.cua.policy.allow`. The input
-shape is `{ "server": "cua-driver", "tool": <name>, "arguments": <object> }`.
-Regorus evaluates policies inside the daemon; no OPA service is required.
+Every key is optional, and the values above only take away. An unknown key, a
+missing file, or a file in the older `allow`/`deny` format is a startup error: the
+daemon never runs without a limit somebody relies on. An administrator's file in
+`CUA_DRIVER_MANAGED_POLICY_FILE` applies as well, and `cua-driver status` prints
+what is in force.
+
+An embedding application decides about single actions with a policy hook:
+`HostPolicyHook` in process, or `ipc::policy_host::attach` over the daemon socket.
+See [EMBEDDING.md](Skills/cua-driver/EMBEDDING.md#deciding-what-the-agent-may-do).

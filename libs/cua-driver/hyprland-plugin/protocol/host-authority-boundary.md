@@ -7,11 +7,10 @@ not a release announcement. The default plugin build remains discovery-only.
 
 ## One permission system
 
-Driver's common tool registry admits every action before invoking the Linux
-adapter. Standard and explicitly acknowledged unrestricted mode without a
-manifest do not require per-window protected grants. Bounded mode requires an
-approved capability manifest. Manifests, managed policy, user policy, and
-shared hard invariants remain binding in every applicable mode.
+Driver's common tool registry checks every action before invoking the Linux
+adapter: the limits the process started with, the policy file, excluded apps,
+and the policy hook of the application that embeds Driver. Driver itself has no
+permission modes, grants or approval prompts.
 
 The plugin does not add an Omarchy-specific permission mode, approval panel,
 per-window prompt, indicator-owned authorization, or signing service. Existing
@@ -60,7 +59,7 @@ affected work. Cleanup releases synthetic state only; it does not undo app
 effects. A stalled compositor cannot promise bounded cleanup latency.
 
 These are adapter lifecycle semantics, not an additional MCP cancellation
-feature. Direct stdio MCP processes one request at a time and ignores
+feature. Stdio MCP processes one request at a time and ignores
 notifications, including `notifications/cancelled`. An `end_session` request or
 stdin EOF is handled after the current request returns; neither interrupts that
 request immediately. SDK invocation cancellation, runtime process termination,
@@ -80,14 +79,14 @@ Focused common registry coverage is available from `libs/cua-driver/rust`:
 cargo test -p cua-driver-core background_input_ --lib --locked
 ```
 
-These tests exercise normal promptless modes and manifest allow/deny decisions
-on repeated calls before adapter invocation. They are not native delivery or
+These tests exercise policy decisions on repeated calls before adapter
+invocation. They are not native delivery or
 continuous foreground-isolation evidence. The adapter tests additionally
 cover distinct protocol negotiation, exact operation binding, compositor lane
 allocation, and owned-session cleanup.
 
-The [production proof harness](../docs/production-proof.md) uses two direct
-Driver MCP processes with no signer. Native acceptance still requires saved
+The [production proof harness](../docs/production-proof.md) uses two private
+Driver daemons with no signer. Native acceptance still requires saved
 application outputs, continuous primary-input and held-state oracles, a
 warp-and-return negative control, cancellation/fault coverage, and exact-source
 provenance. Test both an instrumented candidate and an uninstrumented package.

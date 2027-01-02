@@ -288,11 +288,10 @@ application-state evidence. The host Hyprland/plugin ABI pair, plugin transport,
 opaque target binding, and isolated raw background input each require their
 own acceptance evidence on the exact host and candidate module.
 
-The input candidate resolves display-scoped manifest resources through a
-content-free Hyprland IPC geometry query, with the existing same-compositor
+Driver resolves the display of a desktop action through a content-free Hyprland IPC geometry query, with the existing same-compositor
 peer check. This path requires one unscaled, unrotated output at the origin.
 It does not use a screenshot or an XWayland root as display identity, and it
-does not relax the manifest. Other layouts refuse this metadata query; native
+does not relax a host policy. Other layouts refuse this metadata query; native
 display metadata on other Wayland compositors remains a separate limitation.
 This source change is not evidence that the capability has been released.
 
@@ -310,9 +309,8 @@ and must keep that behavior separate from the opt-in plugin routes. Mutation
 remains disabled in the default discovery-only build.
 
 Application enumeration and call authorization also stay in Cua Driver.
-Filtering `list_apps`, choosing a one-shot `cua-driver call` versus a long-lived
-`cua-driver serve` process, and enforcing per-call capability or policy rules
-are not plugin capabilities. The plugin authenticates and negotiates its local
+Excluding apps, running `cua-driver serve`, and enforcing a host policy on each
+action are not plugin capabilities. The plugin authenticates and negotiates its local
 protocol; it does not replace the driver's tool policy or process lifecycle.
 
 ## Acceptance path

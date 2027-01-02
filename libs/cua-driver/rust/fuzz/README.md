@@ -30,8 +30,8 @@ run by the smoke test. Omitting the directories makes `cargo fuzz` write into
 `fuzz/corpus/<target>` directly; delete the generated entries before
 committing if you do that.
 
-Keep the `CUA_DRIVER_*` policy and permission-mode environment variables unset
-while fuzzing so the process-default authorization path stays reproducible.
+Keep the `CUA_DRIVER_*` policy environment variables unset while fuzzing, so the
+default policy path stays reproducible.
 
 The `Fuzz: Cua Driver tool-call boundary` GitHub Actions workflow
 (`.github/workflows/fuzz-cua-driver.yml`) runs every target for two minutes on

@@ -1,15 +1,13 @@
 # Optional perception extension
 
-`parse_visual_regions` is a model-neutral Cua Driver tool backed by the
-separately installed `cua-perception` extension. It parses one screenshot into
-text and icon regions. It does not capture the screen, choose an action, or
+`cua-perception` is a separately installed extension. It parses one screenshot
+into text and icon regions. It does not capture the screen, choose an action, or
 send input.
 
-The extension is absent from the default MIT-licensed Driver installation.
-Driver startup, capture, parsing, and update checks never install it or
-download model weights. A missing extension returns `not_installed`, allowing
-the caller to continue with accessibility, the browser view, or its own
-visual reasoning.
+**Cua Driver 0.91 is the last version that runs it.** Later versions have no
+`perception` commands and no `parse_visual_regions` tool. The extension keeps its
+own crate, releases and tests, which run against Driver 0.91.1. The commands below
+are for that version.
 
 ## Local image CLI
 

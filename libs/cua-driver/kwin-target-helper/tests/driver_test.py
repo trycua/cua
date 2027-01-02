@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# The real cua-driver (MCP over stdio) against headless KWin with the helper loaded.
+# The real cua-driver daemon against headless KWin with the helper loaded.
 # Windows A and B (Wayland) and X (Xwayland) log every key and click they
 # receive to argv[2].
 import dbus
@@ -9,6 +9,10 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts/ci/lib"))
+from driver_primitives import Primitives, text_of  # noqa: E402
 
 BIN, LOG = sys.argv[1], sys.argv[2]
 bus = dbus.SessionBus()
@@ -42,40 +46,32 @@ def active_title():
     return next((w["title"] for w in json.loads(str(helper().GetWindows())) if w["active"]), None)
 
 
-class Mcp:
+class Driver:
     def __init__(self):
-        self.p = subprocess.Popen(
-            [BIN, "mcp", "--legacy-mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
-        )
-        self.n = 0
-        self.rpc(
-            "initialize",
-            {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "kwin-gate-test", "version": "1"},
-            },
-        )
-        self.p.stdin.write(
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
-        )
-        self.p.stdin.flush()
-
-    def rpc(self, method, params):
-        self.n += 1
-        self.p.stdin.write(
-            json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n"
-        )
-        self.p.stdin.flush()
-        while True:
-            msg = json.loads(self.p.stdout.readline())
-            if msg.get("id") == self.n:
-                return msg
+        self.runtime = tempfile.TemporaryDirectory(prefix="cua-kwin-")
+        path = self.runtime.name + "/driver.sock"
+        self.process = subprocess.Popen([BIN, "serve", "--socket", path])
+        for _ in range(200):
+            try:
+                self.connection = Primitives(path)
+                return
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(0.1)
+        raise TimeoutError("the driver did not open its socket")
 
     def call(self, tool, args):
-        r = self.rpc("tools/call", {"name": tool, "arguments": args})["result"]
-        text = " ".join(c.get("text", "") for c in r.get("content", []) if c.get("type") == "text")
-        return bool(r.get("isError")), text
+        r = self.connection.call(tool, args)
+        return bool(r.get("isError")), text_of(r)
+
+    def windows(self):
+        r = self.connection.call("list_windows")
+        return r.get("structuredContent", {}).get("windows", [])
+
+    def close(self):
+        self.connection.close()
+        self.process.terminate()
+        self.process.wait(timeout=10)
+        self.runtime.cleanup()
 
 
 def log():
@@ -95,10 +91,9 @@ def check(name, ok, detail):
     print(("PASS" if ok else "FAIL"), name, "|", detail, flush=True)
 
 
-d = Mcp()
+d = Driver()
 for _ in range(30):
-    r = d.rpc("tools/call", {"name": "list_windows", "arguments": {}})["result"]
-    by = {w.get("title"): w for w in r.get("structuredContent", {}).get("windows", [])}
+    by = {w.get("title"): w for w in d.windows()}
     if "A" in by and "B" in by and "X" in by:
         break
     time.sleep(0.5)
@@ -264,6 +259,6 @@ check(
 )
 
 print("driver suite", sum(results), "/", len(results), flush=True)
-d.p.terminate()
+d.close()
 if not all(results):
     sys.exit(1)

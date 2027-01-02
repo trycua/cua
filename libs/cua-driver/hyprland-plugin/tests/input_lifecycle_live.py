@@ -1,4 +1,4 @@
-"""Held-input failure proof through Driver MCP in a disposable Hyprland VM.
+"""Held-input failure proof through Driver in a disposable Hyprland VM.
 
 The reviewed plan binds two already-observed native fixtures and canvas points.
 Only the host operator signs grants. Raw wire logs stay local; public results
@@ -11,9 +11,8 @@ from pathlib import Path
 import select
 import subprocess
 import time
-from types import SimpleNamespace
 
-from driver_input_live import MCP, journal, state, wait_for, wm
+from driver_input_live import DaemonClient, journal, state, wait_for, wm
 from input_transport_test import connect, exchange, refused
 from lifecycle_evidence import held_release, primary_wire_events, unchanged_primary
 from realapp_proof import cleanup_all
@@ -62,7 +61,7 @@ def run(args):
     def new_client(name):
         directory = args.evidence / name
         directory.mkdir()
-        return MCP(SimpleNamespace(evidence=directory, driver=args.driver, driver_socket=args.driver_socket))
+        return DaemonClient(directory, args.driver_socket)
 
     def snapshot(mcp, selection):
         value = mcp.tool('get_window_state', {**selection, 'max_elements': 80})
@@ -154,8 +153,7 @@ def run(args):
         assert fault_ns - press['time'] < limit_ns, 'too late to distinguish cancellation from completion'
         result['dispatch_to_press_ms'] = (press['time'] - started_ns) / 1_000_000
         if args.case == 'disconnect':
-            client.process.terminate()
-            client.process.wait(timeout=3)
+            client.disconnect()
         elif args.case == 'stop':
             assert exchange(operator, 'STOP')['ok']
         elif args.case == 'expiry':

@@ -37,9 +37,9 @@ import time
 
 from driver_input_live import state, wait_for
 from primary_trace import analyze
-from production_cancel_proof import (MAX_GROUNDING_AGE_NS, PROFILE, close_owned, grounded_snapshot,
+from production_cancel_proof import (MAX_GROUNDING_AGE_NS, close_owned, grounded_snapshot,
     observation_started_ns, validate_app_profile, verify_fresh_observation, verify_recovery_cleanup, verify_recovery_trace)
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as pointer_grounding
 from production_primary_conflict_proof import ExactDesktop, clear_status, validate_plan as primary_plan
 from production_realapp_proof import (PRIMARY_LIFETIME_MS, app_process_identity, assert_no_dispatch,
@@ -245,7 +245,7 @@ def run(args):
     def launch(name):
         directory = args.evidence / name
         directory.mkdir()
-        value = DirectMCP(args.driver, directory, PROFILE)
+        value = DirectDriver(args.driver, directory)
         clients.append(value)
         return value
     def start(actor, spec):

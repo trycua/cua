@@ -17,7 +17,7 @@ import time
 
 from driver_input_live import state, wait_for, wm
 from primary_trace import Trace, analyze
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as pointer_grounding
 from production_realapp_proof import (app_process_identity, inkscape_client_identity, capacity_lane, check_response,
                                      primary_acknowledgement, provenance, trace_interval,
@@ -25,7 +25,6 @@ from production_realapp_proof import (app_process_identity, inkscape_client_iden
 from realapp_proof import cleanup_all, released_synthetic_input
 
 
-PROFILE = {'mode': 'unrestricted', 'acknowledge_unrestricted': True}
 DRAG_KEYS = {'from_x', 'from_y', 'to_x', 'to_y', 'duration_ms'}
 POINTER_STAGES = {'calc': 'select_range', 'inkscape': 'move_rectangle'}
 RECOVERY_STAGES = {'calc': {'click_a1', 'click_b2'}, 'inkscape': {'scroll_down', 'scroll_up', 'scroll_visible'}}
@@ -84,8 +83,8 @@ def validate_plan(plan):
         assert set(target) == {'pid', 'window_id'}
         assert all(type(value) is int and value > 0 for value in target.values())
     for spec in plan['agents']:
+        assert 'profile' not in spec, 'the Driver has no permission profiles'
         assert isinstance(spec['name'], str) and spec['name']
-        assert spec.get('profile', PROFILE) == PROFILE, 'this run requires unrestricted plus explicit bypass'
         assert set(spec['bounds']) == {'x', 'y', 'width', 'height'}
         assert all(type(v) in (int, float) and math.isfinite(v) for v in spec['bounds'].values())
         assert spec['bounds']['width'] > 0 and spec['bounds']['height'] > 0
@@ -154,7 +153,7 @@ def recover_once(client, observer, victim, sibling, spec, stage, trace, boundary
     assert stage in RECOVERY_STAGES[spec['app']]
     fresh = {**spec, 'name': spec['name'] + '-recovery', 'pointer_stage': stage}
     result.update(runtime_pid=client.process.pid, victim_pid=victim.process.pid,
-                  policy={'startup_profile': dict(PROFILE), 'managed_user_policy': 'inherited by new runtime'},
+                  policy={'managed_user_policy': 'inherited by new runtime'},
                   session=fresh['name'], replayed=False)
     response = client.tool('start_session', {'session': fresh['name']})
     assert not response.get('isError'), response
@@ -500,7 +499,7 @@ def run(args):
         def launch(name):
             directory = args.evidence / name
             directory.mkdir()
-            return DirectMCP(args.driver, directory, PROFILE)
+            return DirectDriver(args.driver, directory)
         for index, spec in enumerate(plan['agents']):
             clients.append(launch(f'agent-{index}'))
             result = clients[-1].tool('start_session', {'session': spec['name']})
@@ -620,7 +619,7 @@ def run(args):
             operations.append(('join_actions', join_actions))
             operations.append(('shutdown_pool', lambda: pool.shutdown(wait=False, cancel_futures=True)))
         # Keep dispatch-attempt timing even when the freshness gate raises before
-        # MCP input. Initial grounding was already saved before either action.
+        # Driver input. Initial grounding was already saved before either action.
         for index, item in enumerate(prepared):
             operations.append((f'preserve_grounding_{index}',
                                lambda i=index, value=item: save(f'agent-{i}-drag-grounding.json', value)))

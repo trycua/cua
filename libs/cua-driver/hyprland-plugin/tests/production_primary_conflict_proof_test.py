@@ -281,7 +281,7 @@ class RunTests(unittest.TestCase):
                     value = (observer, refused, fresh)[len(launched)]
                     launched.append(value)
                     return value
-                stack.enter_context(patch.object(proof, 'DirectMCP', side_effect=launch))
+                stack.enter_context(patch.object(proof, 'DirectDriver', side_effect=launch))
                 stack.enter_context(patch.object(proof, 'grounded_snapshot', return_value={'window_bounds': BOUNDS}))
                 grab = Mock(poll=Mock(return_value=None))
                 grabbed = [False]

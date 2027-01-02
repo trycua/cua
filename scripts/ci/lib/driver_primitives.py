@@ -46,6 +46,12 @@ class Primitives:
         if self._socket is not None:
             self._socket.close()
 
+    def disconnect(self):
+        """Hang up at once, even while another thread waits for an answer."""
+        if self._socket is None:
+            raise NotImplementedError("a named pipe cannot be cut off mid-call")
+        self._socket.shutdown(socket.SHUT_RDWR)
+
     def __enter__(self):
         return self
 

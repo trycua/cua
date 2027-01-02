@@ -394,7 +394,7 @@ class FixtureTests(unittest.TestCase):
                 return {'proof_image': f'fresh-{len(order)}.png', 'proof_observation_started_ns': 1}
             with patch.object(proof, 'LockFixture', return_value=fixture), \
                  patch.object(proof, 'provenance', return_value={'files': {}}), \
-                 patch.object(proof, 'DirectMCP', return_value=client), \
+                 patch.object(proof, 'DirectDriver', return_value=client), \
                  patch.object(proof, 'connect_trace', return_value=trace_client), \
                  patch.object(proof, 'state', return_value={'held': False}), \
                  patch.object(proof, 'wm', return_value={}), \

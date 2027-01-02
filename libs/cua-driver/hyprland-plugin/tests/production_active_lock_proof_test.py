@@ -465,7 +465,7 @@ class RunTests(unittest.TestCase):
                         'proof_image': 'fresh.png', 'proof_observation_started_ns': 10}
             mocks = {
                 'ActiveLockFixture': Mock(return_value=fixture), 'provenance': Mock(return_value={'files': {}}),
-                'DirectMCP': launch, 'connect_trace': Mock(return_value=trace_client),
+                'DirectDriver': launch, 'connect_trace': Mock(return_value=trace_client),
                 'close_owned': close, 'ThreadPoolExecutor': Mock(return_value=pool), 'drag_once': drag,
                 'prepare_drag': Mock(return_value={'prepared_ns': 0}), 'settle_locked': Mock(),
                 'grounded_snapshot': Mock(return_value=snapshot), 'wm': Mock(return_value=primary),

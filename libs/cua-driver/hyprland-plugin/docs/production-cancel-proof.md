@@ -1,7 +1,7 @@
 # Native runtime cancellation proof preparation
 
 `production_cancel_proof.py` prepares a bounded cancellation test through two
-independent `cua-driver mcp --direct` processes. Its local tests use synthetic
+independent `cua-driver serve` daemons. Its local tests use synthetic
 telemetry and mocked processes. An optional recovery phase starts a new direct
 runtime after cancellation. **Native cancellation and recovery remain unproven.**
 
@@ -20,16 +20,15 @@ Set `termination_signal` to `SIGKILL` (the default) or `SIGTERM` in the
 reviewed plan. The SIGTERM case fails if the process does not exit within three
 seconds; it does not substitute SIGKILL to pass. Unconditional cleanup can
 still terminate a surviving owned child after that failure. These are process
-termination tests, not evidence for MCP request cancellation or `end_session`.
+termination tests, not evidence for request cancellation or `end_session`.
 
 Only ordinary Driver calls target the apps. The trace connection uses `HELLO`,
 `TRACE_START`, `TRACE_READ`, and `TRACE_STOP`; it never sends target, input,
 grant, or cancellation protocol commands. An independent `primary-grab`
 fixture holds the foreground button at a parked position. This fixture is the
 primary-seat oracle, not an actuator for either app. Every Driver runtime,
-including the observer, uses the existing unrestricted permission mode with
-explicit approval bypass through `production_mcp.py`. This harness creates no
-signer, grant, approval panel, or permission profile.
+including the observer, is its own daemon, started by `direct_driver.py`. This
+harness creates no signer, grant, approval panel, or permission profile.
 
 ## Prepare the native gate
 
@@ -54,8 +53,7 @@ The plan fields are:
 - `package_versions`: `{"libreoffice-fresh":"26.2.5-3","inkscape":"1.4.4-6"}`.
 - `agents`: exactly two objects with distinct `app` values `calc` and
   `inkscape`, a `name`, exact `target` (`pid`, `window_id`), and reviewed
-  `bounds` (`x`, `y`, `width`, `height`). An optional `profile` must equal
-  `{"mode":"unrestricted","acknowledge_unrestricted":true}`.
+  `bounds` (`x`, `y`, `width`, `height`).
 - Prefer `pointer_stage:"select_range"` for Calc and
   `pointer_stage:"move_rectangle"` for Inkscape, each with `drag:{}`. The
   runner derives a 1500 ms, 30-step gesture from the exact fresh full snapshot's
@@ -127,12 +125,11 @@ evidence of observed interrupted state, not saved-document or rollback proof.
 The runner does not issue a document save or infer which on-disk file holds
 unsaved changes.
 
-Recovery creates a third action runtime through `mcp --direct`, records its
+Recovery creates a third action runtime in a new daemon, records its
 distinct process ID, and uses a new session name. The killed runtime remains
-poisoned and reaped. The new process loads the unrestricted startup profile
-and inherited managed/user policy through the existing normal runtime path;
-the evidence records that startup configuration, not an independent inspection
-of every effective policy rule. The new call still requires common dispatch
+poisoned and reaped. The new process loads the inherited managed/user policy through the existing
+normal runtime path; the evidence does not include an independent inspection of
+every effective policy rule. The new call still requires common dispatch
 admission and fresh compositor admission.
 
 The new runtime checks the app's canonical executable/GTK identity, exact

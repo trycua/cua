@@ -925,7 +925,7 @@ class RunnerTests(unittest.TestCase):
             path = directory / 'plan.json'
             path.write_text(json.dumps({**plan(), 'disposable': False}))
             args = SimpleNamespace(plan=path, evidence=directory / 'evidence')
-            with patch.object(proof, 'ConfigFault') as controller, patch.object(proof, 'DirectMCP') as launch, patch('builtins.print'):
+            with patch.object(proof, 'ConfigFault') as controller, patch.object(proof, 'DirectDriver') as launch, patch('builtins.print'):
                 self.assertEqual(proof.run(args), 1)
             controller.assert_not_called()
             launch.assert_not_called()
@@ -969,7 +969,7 @@ class RunnerTests(unittest.TestCase):
                 agent, observer, fresh = client(100), client(101), client(102)
                 agent.tool.return_value = {}
                 observer.tool.return_value = {'structuredContent': {'screen_width': 1920, 'screen_height': 1080}}
-                stack.enter_context(patch.object(proof, 'DirectMCP', side_effect=[agent, observer, fresh]))
+                stack.enter_context(patch.object(proof, 'DirectDriver', side_effect=[agent, observer, fresh]))
                 def snapshot(*_args, **_kwargs):
                     order.append('snapshot')
                     return target_snapshot('snapshot-' + str(len(order)), runtime=101, observed_ns=14_000_000)

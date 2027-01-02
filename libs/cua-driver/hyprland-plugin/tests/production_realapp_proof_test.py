@@ -15,8 +15,7 @@ import proofs_path  # noqa: F401  Puts ../proofs on sys.path.
 import production_pointer_grounding as pointer
 from production_realapp_proof import (SMOKE_STEPS, app_process_identity, provenance,
                                     assert_no_dispatch, assert_primary_state, check_response,
-                                    bound_drag_lanes, capacity_lane, verify_capacity, check_manifest_refusal,
-                                    manifest_tool_messages, verify_policy_cache,
+                                    bound_drag_lanes, capacity_lane, verify_capacity,
                                     passive_focus_evidence,
                                     expected_primary_motion, move_primary, primary_acknowledgement,
                                     parallel_actions, primary_trajectory, require_primary_active,
@@ -24,7 +23,7 @@ from production_realapp_proof import (SMOKE_STEPS, app_process_identity, provena
                                     verify_output)
 from proof_fixtures import (INKSCAPE, INKSCAPE_SELECTED, START, STOP, assert_rejects, capacity_events, capacity_plan,
                             harness_args, ink, inkscape_plan, lane, lane_status, patch_module, plan,
-                            policy_cache_plan, primary_trace as trace, run_replacements)
+                            primary_trace as trace, run_replacements)
 from production_app_smoke import OBSERVATION_TIMEOUT_MS
 
 
@@ -158,235 +157,6 @@ class ProvenanceTests(unittest.TestCase):
                         app_process_identity('calc', 20, root)
 
 
-class PolicyCacheTests(unittest.TestCase):
-    def test_plan_requires_one_fixed_target_session_and_exact_allow_deny_allow(self):
-        validate_plan(policy_cache_plan())
-        for mode in ('standard', 'bounded', 'unrestricted'):
-            for message in manifest_tool_messages('press_key'):
-                candidate = policy_cache_plan()
-                candidate['agents'][0]['profile'].update(mode=mode, acknowledge_unrestricted=True)
-                candidate['phases'][1]['expect']['message'] = message
-                validate_plan(candidate)
-        click_denial = "Permission denied: capability manifest denies tool 'click'"
-        assert_rejects(self, validate_plan, policy_cache_plan(), [
-            ('one persistent runtime', lambda p: p['agents'].append(copy.deepcopy(p['agents'][0]))),
-            ('reviewed Calc or Inkscape target', lambda p: p['agents'][0].update(app='fixture')),
-            ('fixed session', lambda p: p['agents'][0].update(name='')),
-            ('exact window id', lambda p: p['agents'][0]['target'].update(window_id=None)),
-            ('approved reviewed manifest', lambda p: p['agents'][0]['profile'].pop('manifest')),
-            ('approved reviewed manifest', lambda p: p['agents'][0]['profile'].update(approve_manifest=False)),
-            ('explicit acknowledgement', lambda p: p['agents'][0]['profile'].update(mode='unrestricted')),
-            ('allow, deny, fresh allow', lambda p: p['phases'].pop()),
-            ('reuse agent 0 serially', lambda p: p['phases'][1].update(agent=1)),
-            ('reuse agent 0 serially', lambda p: p['phases'][1].update(parallel=[])),
-            # Denying the allowed tool must reach the distinct-tool guard, not the message guard.
-            ('distinct denied tool', lambda p: p['phases'][1].update(
-                tool='click', expect={**p['phases'][1]['expect'], 'message': click_denial})),
-            ('distinct denied tool', lambda p: p['phases'][2].update(tool='scroll')),
-            ('permitted calls must dispatch', lambda p: p['phases'][2].update(expect={'kind': 'unknown'})),
-            ('must be permission_denied', lambda p: p['phases'][1]['expect'].update(reason='lane_busy')),
-            ('must be permission_denied', lambda p: p['phases'][1]['expect'].update(
-                reason='bounded_resource_outside_manifest')),
-            ('exact manifest tool-ceiling refusal', lambda p: p['phases'][1]['expect'].pop('message')),
-            ('exact manifest tool-ceiling refusal', lambda p: p['phases'][1]['expect'].update(message='Permission denied')),
-            ('overrides reviewed ownership', lambda p: p['phases'][1]['arguments'].update(pid=99)),
-            ('overrides reviewed ownership', lambda p: p['phases'][1]['arguments'].update(session='new')),
-            ('parked primary', lambda p: p.update(moving_primary=True)),
-            ('parked primary', lambda p: p.update(require_overlap=True)),
-        ])
-
-    def test_exact_common_envelope_excludes_plugin_and_other_policy_refusals(self):
-        expected = policy_cache_plan()['phases'][1]['expect']
-        content = {'status': 'refused', 'refusal': {'code': expected['reason'], 'message': expected['message']}}
-        check_manifest_refusal({'isError': True, 'structuredContent': content}, expected, 'press_key')
-        for change in ({'effect': 'refused', 'reason': 'permission_denied'},
-                       {**content, 'delivery': {'mode': 'background'}},
-                       {**content, 'refusal': {**content['refusal'], 'message': "Permission denied: user policy: tool 'press_key' is explicitly denied"}},
-                       {**content, 'refusal': {**content['refusal'], 'code': 'bounded_resource_outside_manifest'}},
-                       {**content, 'refusal': {**content['refusal'], 'message': "Permission denied: capability manifest denies tool 'click'"}}):
-            with self.subTest(content=change), self.assertRaises(AssertionError):
-                check_manifest_refusal({'isError': True, 'structuredContent': change}, expected, 'press_key')
-
-    def test_summary_requires_same_runtime_session_lane_and_fresh_success(self):
-        expected = policy_cache_plan()['phases'][1]['expect']
-        success = {'route': 'synthetic_events', 'effect': 'unverifiable', 'delivery': {'mode': 'background'}}
-        actions = [dict(agent=0, tool=step['tool'], expected='dispatched', observed=success,
-                        runtime_pid=101, session='fixed', compositor_lane=1)
-                   for step in policy_cache_plan()['phases']]
-        actions[1].update(expected='refused', expect=expected, no_dispatch='verified',
-                          observed={'status': 'refused', 'refusal': {'code': expected['reason'], 'message': expected['message']}})
-        self.assertEqual(verify_policy_cache(actions)['result'], 'verified')
-        for mutate in (lambda a: a.pop(), lambda a: a[2].update(agent=1),
-                       lambda a: a[2].update(compositor_lane=2),
-                       lambda a: a[2].update(runtime_pid=102),
-                       lambda a: a[2].update(session='replacement'),
-                       lambda a: a[2].update(expected='unknown'),
-                       lambda a: a[1].update(no_dispatch='unproven')):
-            bad = copy.deepcopy(actions)
-            mutate(bad)
-            with self.subTest(actions=bad), self.assertRaises(AssertionError):
-                verify_policy_cache(bad)
-
-    def test_mcp_tool_admission_requires_exact_code_and_retained_text(self):
-        expected = policy_cache_plan()['phases'][1]['expect']
-        response = {'isError': True, 'structuredContent': {'code': 'permission_denied'},
-                    'content': [{'type': 'text', 'text': expected['message']}]}
-        result = check_manifest_refusal(response, expected, 'press_key')
-        self.assertEqual(result['refusal_boundary'], 'mcp-tool-admission')
-        self.assertEqual(result['mcp_content'], response['content'])
-        for mutate in (lambda r: r.update(isError=False), lambda r: r.pop('content'),
-                       lambda r: r['content'].append({'type': 'text', 'text': 'extra'}),
-                       lambda r: r['content'][0].update(text='Permission denied'),
-                       lambda r: r['content'][0].update(text=expected['message'].replace('press_key', 'click')),
-                       lambda r: r['structuredContent'].update(code='lane_busy'),
-                       lambda r: r['structuredContent'].update(delivery={'mode': 'background'}),
-                       lambda r: r['structuredContent'].update(effect='unverifiable')):
-            bad = copy.deepcopy(response)
-            mutate(bad)
-            with self.subTest(response=bad), self.assertRaises(AssertionError):
-                check_manifest_refusal(bad, expected, 'press_key')
-
-    def test_runner_persistent_runtime_quiet_denial_and_failures_without_replay(self):
-        # Each failure must fail for its own reason: in the result, or in cleanup.
-        failures = {
-            None: None,
-            'changed_lane': ('error', 'compositor lane changed'),
-            'missing_input': ('error', 'admission, input, and completion evidence'),
-            'wrong_refusal': ('error', 'wrong MCP manifest tool-ceiling refusal'),
-            'plugin_refusal': ('error', 'common authorization refusal, not a plugin error'),
-            'admitted_on_denial': ('error', 'denied call reached a synthetic lane'),
-            'input_on_denial': ('error', 'denied call reached a synthetic lane'),
-            'denial_before_snapshot': ('error', 'denied call reached a synthetic lane'),
-            'denial_after_snapshot': ('error', 'denied call reached a synthetic lane'),
-            'next_snapshot_input': ('error', 'denied call reached a synthetic lane'),
-            'gap_input': ('error', 'denied call reached a synthetic lane'),
-            'dead_runtime': ('error', 'Driver process exited'),
-            'changed_runtime': ('error', 'policy_cache runtime changed'),
-            'transport': ('error', 'unknown effect'),
-            'partial': ('error', "'effect': 'partial'"),
-            'unknown': ('error', "'mode': 'unknown'"),
-            'missing_hook': ('error', 'dispatch telemetry is not live'),
-            'reset_trace': ('error', 'trace history changed'),
-            'cleanup_reset': ('finish_trace', 'policy_cache trace history changed at cleanup'),
-            'foreground_input': ('finish_trace', "'result': 'failed'"),
-            'cleanup_failure': ('close_agent_0', 'cleanup failed'),
-            'stale_window': ('error', 'reviewed PID/window identity is stale or ambiguous'),
-        }
-        for failure, expected_error in failures.items():
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-                root = Path(directory)
-                candidate = policy_cache_plan()
-                args = harness_args(root, candidate, trace_socket=root / 'cua-input-v3.sock')
-                calls, events, held = [], [START], [True]
-                agent = Mock(process=Mock(pid=101, poll=Mock(return_value=None)))
-                observer = Mock()
-                targets = [candidate['foreground'], candidate['agents'][0]['target']]
-                action_count = 0
-                snapshot_count = 0
-
-                def tool(name, arguments):
-                    nonlocal action_count, snapshot_count
-                    if name == 'list_windows':
-                        windows = copy.deepcopy(targets)
-                        if failure == 'stale_window' and action_count == 1:
-                            windows[1]['window_id'] += 1
-                        return {'structuredContent': {'windows': windows}}
-                    if name == 'get_window_state':
-                        calls.append(('snapshot', arguments))
-                        snapshot_count += 1
-                        if ((failure == 'denial_before_snapshot' and snapshot_count == 7)
-                                or (failure == 'next_snapshot_input' and snapshot_count == 9)
-                                or (failure == 'denial_after_snapshot' and action_count == 2)):
-                            events.append(('agent_admitted', 100, 200, 1, 0))
-                        return {'structuredContent': {'screenshot_width': 600,
-                                'window_bounds': candidate['agents'][0]['bounds']}}
-                    if name == 'get_desktop_state':
-                        return {'structuredContent': {'screen_width': 800, 'screen_height': 800}}
-                    if name not in ('click', 'press_key'):
-                        return {'structuredContent': {}}
-                    action_count += 1
-                    calls.append((name, arguments))
-                    self.assertEqual(arguments, {**candidate['phases'][action_count - 1]['arguments'],
-                        **candidate['agents'][0]['target'], 'session': candidate['agents'][0]['name'],
-                        'delivery_mode': 'background'})
-                    if failure == 'transport' and action_count == 2:
-                        raise TimeoutError('unknown effect')
-                    if name == 'press_key':
-                        if failure == 'dead_runtime':
-                            agent.process.poll.return_value = 1
-                        if failure == 'changed_runtime':
-                            agent.process.pid = 102
-                        if failure in ('admitted_on_denial', 'input_on_denial'):
-                            kind = 'agent_admitted' if failure == 'admitted_on_denial' else 'keyboard_key'
-                            events.append((kind, 100, 200, 1, 0))
-                        if failure == 'plugin_refusal':
-                            return {'isError': True, 'structuredContent': {'effect': 'refused', 'reason': 'permission_denied'}}
-                        expected = candidate['phases'][1]['expect']
-                        return {'isError': True, 'structuredContent': {'code': expected['reason']},
-                            'content': [{'type': 'text',
-                                         'text': 'wrong reason' if failure == 'wrong_refusal' else expected['message']}]}
-                    lane = 2 if failure == 'changed_lane' and action_count == 3 else 1
-                    rows = capacity_events(lane)
-                    events.extend([rows[0], rows[-1]] if failure == 'missing_input' else rows)
-                    if failure == 'foreground_input':
-                        events.append(('keyboard_key', 100, 200, 0, 0))
-                    return {'structuredContent': {'route': 'synthetic_events',
-                        'effect': 'partial' if failure == 'partial' else 'unverifiable',
-                        'delivery': {'mode': 'unknown' if failure == 'unknown' else 'background'}}}
-
-                agent.tool.side_effect = observer.tool.side_effect = tool
-                trace_client = Mock(hello={'protocol': 3})
-                def exchange(command):
-                    if command == 'TRACE_STOP':
-                        if failure == 'cleanup_reset':
-                            events[:] = [START]
-                        events.append(STOP)
-                trace_client.exchange.side_effect = exchange
-                def collect():
-                    if failure == 'reset_trace' and trace_client.collect.call_count == 4:
-                        events[:] = [START]
-                    if failure == 'gap_input' and trace_client.collect.call_count == 7:
-                        events.append(('agent_admitted', 100, 200, 1, 0))
-                    return {**trace(*events), 'active': events[-1] != STOP, 'hook': failure != 'missing_hook'}
-                trace_client.collect.side_effect = collect
-                if failure == 'cleanup_failure':
-                    agent.close.side_effect = RuntimeError('cleanup failed')
-                replacements = run_replacements(self, held, DirectMCP=Mock(side_effect=[agent, observer]),
-                                                Trace=Mock(return_value=trace_client))
-                patch_module(stack, 'production_realapp_proof', replacements)
-                self.assertEqual(run(args), 0 if failure is None else 1)
-                mutations = [name for name, _ in calls if name in ('click', 'press_key')]
-                self.assertEqual(mutations, ['click', 'press_key', 'click'][:len(mutations)])
-                for index, (name, arguments) in enumerate(calls):
-                    if name in ('click', 'press_key'):
-                        self.assertEqual(calls[index - 1][0], 'snapshot')
-                        if failure != 'stale_window':
-                            self.assertEqual(calls[index + 1][0], 'snapshot')
-                agent.close.assert_called_once()
-                observer.close.assert_called_once()
-                trace_client.close.assert_called_once()
-                self.assertFalse(held[0])
-                self.assertEqual(replacements['DirectMCP'].call_count, 2)
-                self.assertEqual(replacements['DirectMCP'].call_args.args[2],
-                                 {'mode': 'unrestricted', 'acknowledge_unrestricted': True})
-                result = json.loads((args.evidence / 'result.json').read_text())
-                cleanup = {row['operation']: row['error']
-                           for row in json.loads((args.evidence / 'cleanup.json').read_text())['errors']}
-                if failure is None:
-                    self.assertEqual(mutations, ['click', 'press_key', 'click'])
-                    self.assertEqual(result['policy_cache']['compositor_lane'], 1)
-                    self.assertEqual(result['continuous_isolation'], 'passed')
-                    self.assertEqual(result['synthetic_cleanup'], 'verified')
-                    self.assertEqual(cleanup, {})
-                    for index in range(3):
-                        self.assertTrue((args.evidence / f'policy-cache-phase-{index}-trace.json').is_file())
-                else:
-                    where, pattern = expected_error
-                    self.assertRegex(result['error'] if where == 'error' else cleanup[where], pattern)
-                if failure in ('transport', 'dead_runtime', 'changed_runtime', 'gap_input', 'next_snapshot_input'):
-                    self.assertEqual(mutations, ['click', 'press_key'])
-
-
 class DragLaneBindingTests(unittest.TestCase):
     def test_overlap_requires_serial_unique_selections_before_drags(self):
         candidate = inkscape_plan()
@@ -474,11 +244,6 @@ class CapacityTests(unittest.TestCase):
                 mutate(bad)
                 with self.subTest(app_profile=app_profile, plan=bad), self.assertRaises(AssertionError):
                     validate_plan(bad)
-            # Capacity does not redefine the normal reviewed permission contract.
-            for mode in ('standard', 'bounded', 'unrestricted'):
-                candidate = factory()
-                candidate['agents'][0]['profile']['mode'] = mode
-                validate_plan(candidate)
             for purpose in ('apps', 'policy', 'negative_control'):
                 with self.assertRaises(AssertionError):
                     validate_plan({**factory(), 'purpose': purpose})
@@ -597,7 +362,7 @@ class CapacityTests(unittest.TestCase):
                                               epoch=100 if third_called and failure == 'owner_changed' else 51 + index)
                                          for index in (0, 1)))
                 replacements = run_replacements(self, held, read_input_status=input_status,
-                                                DirectMCP=Mock(side_effect=agents + [observer]),
+                                                DirectDriver=Mock(side_effect=agents + [observer]),
                                                 Trace=Mock(return_value=trace_client))
                 patch_module(stack, 'production_realapp_proof', replacements)
                 self.assertEqual(run(args), 0 if failure is None else 1)
@@ -772,7 +537,7 @@ class SmokeStageTests(unittest.TestCase):
                         del candidate['phases'][0]['smoke_stage']
                     bounds = {'x': 0, 'y': 0, 'width': 600, 'height': 600}
                     for i, spec in enumerate(candidate['agents']):
-                        spec.update(bounds=bounds, name=f'agent-{i}', profile={'mode': 'standard'})
+                        spec.update(bounds=bounds, name=f'agent-{i}')
                         path = root / f'{i}.xml'
                         path.write_text('<synthetic/>')
                         candidate['outputs'][i]['path'] = str(path)
@@ -832,7 +597,7 @@ class SmokeStageTests(unittest.TestCase):
                     for mcp in agents + [observer]:
                         mcp.tool.side_effect = tool
                     patch_module(stack, 'production_realapp_proof', run_replacements(
-                        self, held, DirectMCP=Mock(side_effect=agents + [observer]),
+                        self, held, DirectDriver=Mock(side_effect=agents + [observer]),
                         verify_output=Mock(return_value={'verified': True})))
                     self.assertEqual(run(args), 0 if expected_error is None else 1)
                     inputs = [i for i, row in enumerate(calls) if row[0] == 'input']
@@ -933,7 +698,7 @@ class PointerStageTests(unittest.TestCase):
                 candidate['phases'] = [{'agent': 0, 'pointer_stage': 'click_b2', 'tool': 'click', 'arguments': {}}]
                 bounds = {'x': 0, 'y': 0, 'width': 600, 'height': 600}
                 for index, spec in enumerate(candidate['agents']):
-                    spec.update(bounds=bounds, name=f'agent-{index}', profile={'mode': 'standard'})
+                    spec.update(bounds=bounds, name=f'agent-{index}')
                     output = root / f'{index}.xml'
                     output.write_text('<synthetic/>')
                     candidate['outputs'][index]['path'] = str(output)
@@ -947,7 +712,7 @@ class PointerStageTests(unittest.TestCase):
                         grab.poll.return_value = 0
                     if failure == 'deadline_' + phase:
                         clock_now[0] = 1 + PRIMARY_LIFETIME_MS * 1_000_000
-                def client(driver, folder, profile):
+                def client(driver, folder):
                     mcp = Mock(directory=folder, counter=0,
                                process=Mock(pid=100 + len(clients), poll=Mock(return_value=None)))
                     clients.append(mcp)
@@ -987,7 +752,7 @@ class PointerStageTests(unittest.TestCase):
                 if failure == 'after_recovers':
                     verification.side_effect = [AssertionError('not settled'), {'verified': True}, {'verified': True}]
                 patch_module(stack, 'production_realapp_proof', run_replacements(
-                    self, held, DirectMCP=client, **{'subprocess.Popen': Mock(return_value=grab),
+                    self, held, DirectDriver=client, **{'subprocess.Popen': Mock(return_value=grab),
                     'time.monotonic_ns': lambda: clock_now[0],
                     'verify_output': Mock(return_value={'verified': True}),
                     'pointer_grounding.read_pixels': lambda path: path,
@@ -1236,7 +1001,7 @@ class MovingPrimaryTests(unittest.TestCase):
                 root = Path(directory)
                 bounds = {'x': 0, 'y': 0, 'width': 600, 'height': 600}
                 spec = {'target': {'pid': 20, 'window_id': 200}, 'bounds': bounds,
-                        'name': 'agent', 'profile': {'mode': 'standard'}}
+                        'name': 'agent'}
                 args = harness_args(root, {
                     'purpose': 'policy', 'moving_primary': True, 'primary_point': [100, 200],
                     'foreground': {'pid': 10, 'window_id': 100}, 'agents': [spec],
@@ -1300,7 +1065,7 @@ class MovingPrimaryTests(unittest.TestCase):
                     return worker
 
                 replacements = run_replacements(self, held, **{
-                    'DirectMCP': Mock(side_effect=[agent, observer]),
+                    'DirectDriver': Mock(side_effect=[agent, observer]),
                     'subprocess.Popen': Mock(return_value=grab),
                     'primary_acknowledgement': Mock(side_effect=AssertionError('incomplete HELD'))
                         if failure == 'startup' else Mock(return_value='HELD\n'),
@@ -1341,7 +1106,6 @@ class MovingPrimaryTests(unittest.TestCase):
 class RunnerGateTests(unittest.TestCase):
     def test_unprovable_plans_fail_before_provenance_or_any_process(self):
         cases = (
-            ('policy_cache requires continuous trace', policy_cache_plan(), {}, {'policy_cache': {'result': 'unproven'}}),
             ('capacity requires continuous trace', capacity_plan(), {}, {'capacity': {'result': 'unproven'}}),
             ('moving primary requires continuous trace', {**plan(), 'moving_primary': True}, {}, {}),
             ('requires the independent primary observer', plan(), {'artifact_role': 'production'}, {}),
@@ -1350,7 +1114,7 @@ class RunnerGateTests(unittest.TestCase):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 args = harness_args(directory, candidate, **overrides)
                 launches = [stack.enter_context(patch('production_realapp_proof.' + name))
-                            for name in ('provenance', 'DirectMCP', 'subprocess.Popen')]
+                            for name in ('provenance', 'DirectDriver', 'subprocess.Popen')]
                 self.assertEqual(run(args), 1)
                 for launch in launches:
                     launch.assert_not_called()

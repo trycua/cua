@@ -1,4 +1,4 @@
-"""Reviewed native Calc/Inkscape plans through normal direct Driver MCP.
+"""Reviewed native Calc/Inkscape plans through a private Driver daemon.
 
 Run only in a prepared disposable Hyprland desktop. This runner never signs a
 grant, sends TARGET/input packets, or installs policy. A trace socket is optional
@@ -26,7 +26,7 @@ from primary_observer import PrimaryObserver, verify_negative_control as verify_
 from production_app_smoke import (EXECUTABLES, NS, add_provenance_arguments, digest, ground, package_owner, profile_packages,
                                   provenance as runtime_provenance, OBSERVATION_ATTEMPTS, OBSERVATION_TIMEOUT_MS, identity_unproven_only,
                                   require_complete)
-from production_mcp import DirectMCP, assert_distinct_runtimes, stop_process
+from direct_driver import DirectDriver, assert_distinct_runtimes, stop_process
 import production_pointer_grounding as pointer_grounding
 from realapp_proof import cleanup_all, rect_position, released_synthetic_input
 
@@ -45,12 +45,6 @@ SMOKE_STEPS = {
 }
 
 
-def manifest_tool_messages(tool):
-    # authorization.rs -> AuthorizationError::Denied -> permission_denied_result.
-    return {f"Permission denied: capability manifest denies tool '{tool}'",
-            f"Permission denied: tool '{tool}' is outside the capability manifest"}
-
-
 def validate_plan(plan):
     app_profile = plan.get('app_profile', 'calc-inkscape')
     profile_packages(app_profile)
@@ -58,12 +52,11 @@ def validate_plan(plan):
     if inkscape_only:
         assert all(spec['app'] == 'inkscape' for spec in plan['agents']), \
             'inkscape-only profile requires canonical Inkscape targets'
-    assert plan['purpose'] in ('apps', 'policy', 'policy_cache', 'negative_control', 'capacity')
+    assert plan['purpose'] in ('apps', 'policy', 'negative_control', 'capacity')
     assert type(plan.get('moving_primary', False)) is bool
     assert not (plan.get('moving_primary') and plan['purpose'] == 'negative_control'), \
         'negative control requires a parked primary'
     capacity = plan['purpose'] == 'capacity'
-    policy_cache = plan['purpose'] == 'policy_cache'
     episode = plan.get('pointer_episode')
     if 'pointer_episode' in plan:
         assert plan['purpose'] == 'apps' and isinstance(episode, dict), 'invalid pointer episode'
@@ -77,32 +70,6 @@ def validate_plan(plan):
         assert not plan.get('moving_primary') or episode['name'] == 'drags', \
             'only the drag episode may move the primary'
     assert (len(plan['agents']) == 3 if capacity else 1 <= len(plan['agents']) <= 2)
-    if policy_cache:
-        assert len(plan['agents']) == 1, 'policy_cache needs one persistent runtime'
-        assert not plan.get('moving_primary') and not plan.get('require_overlap'), \
-            'policy_cache requires serial actions and a parked primary'
-        spec = plan['agents'][0]
-        assert spec['app'] in ('calc', 'inkscape'), 'policy_cache needs a reviewed Calc or Inkscape target'
-        assert isinstance(spec['name'], str) and spec['name'], 'policy_cache needs a fixed session'
-        profile = spec['profile']
-        assert profile['mode'] in ('standard', 'bounded', 'unrestricted')
-        assert profile.get('manifest') and profile.get('approve_manifest') is True, \
-            'policy_cache needs an approved reviewed manifest'
-        assert profile['mode'] != 'unrestricted' or profile.get('acknowledge_unrestricted') is True, \
-            'unrestricted policy_cache needs explicit acknowledgement'
-        assert len(plan['phases']) == 3, 'policy_cache needs allow, deny, fresh allow'
-        for index, step in enumerate(plan['phases']):
-            assert 'parallel' not in step and step.get('agent') == 0, 'policy_cache must reuse agent 0 serially'
-            expected = step.get('expect', {'kind': 'dispatched'})
-            if index == 1:
-                assert expected.get('kind') == 'refused' and expected.get('reason') == 'permission_denied', \
-                    'policy_cache denial must be permission_denied'
-                assert expected.get('message') in manifest_tool_messages(step['tool']), \
-                    'policy_cache needs an exact manifest tool-ceiling refusal'
-            else:
-                assert expected == {'kind': 'dispatched'}, 'policy_cache permitted calls must dispatch'
-        tools = [step['tool'] for step in plan['phases']]
-        assert tools[0] == tools[2] and tools[0] != tools[1], 'policy_cache needs a distinct denied tool'
     if capacity:
         assert not plan.get('moving_primary'), 'capacity requires a parked primary'
         assert not plan.get('require_overlap'), 'capacity establishes persistent lanes serially'
@@ -120,13 +87,14 @@ def validate_plan(plan):
             assert plan.get('outputs', []) == [], 'intermediate pointer episodes do not save outputs'
         else:
             assert len(plan['outputs']) == 2 and {oracle['agent'] for oracle in plan['outputs']} == {0, 1}
+    assert not any('profile' in spec for spec in plan['agents']), 'the Driver has no permission profiles'
     targets = [spec['target'] for spec in plan['agents']]
     assert len({target['pid'] for target in targets}) == len(targets), 'apps must be distinct processes'
     assert plan['foreground']['pid'] not in {target['pid'] for target in targets}
     for target in targets:
         assert set(target) == {'pid', 'window_id'}
         assert type(target['pid']) is int and target['pid'] > 0
-        if capacity or policy_cache or inkscape_only:
+        if capacity or inkscape_only:
             assert type(target['window_id']) is int and target['window_id'] > 0, 'reviewed target needs an exact window id'
     if inkscape_only:
         assert len({target['window_id'] for target in targets}) == len(targets), 'apps must be distinct native clients'
@@ -369,50 +337,6 @@ def capacity_reservations(status, lanes, previous):
     return retained
 
 
-def check_manifest_refusal(response, expected, tool):
-    content = response.get('structuredContent', {})
-    assert expected['kind'] == 'refused' and response.get('isError') is True
-    assert expected['reason'] == 'permission_denied'
-    assert expected['message'] in manifest_tool_messages(tool)
-    assert 'delivery' not in content, 'refusal must not imply acknowledged delivery'
-    if content == {'code': 'permission_denied'}:
-        # server.rs checks tool admission before provider dispatch. Its error
-        # uses a flat code and the exact message in MCP text content, unlike
-        # tool.rs's later common admission refusal envelope. Preserve both.
-        assert response.get('content') == [{'type': 'text', 'text': expected['message']}], \
-            'wrong MCP manifest tool-ceiling refusal'
-        boundary = 'mcp-tool-admission'
-    else:
-        check_response(response, expected)
-        assert content.get('status') == 'refused' and isinstance(content.get('refusal'), dict), \
-            'policy_cache needs a common authorization refusal, not a plugin error'
-        assert content['refusal'].get('message') == expected['message'], 'wrong manifest tool-ceiling refusal'
-        boundary = 'core-admission'
-    return {'expected': 'refused', 'observed': content, 'mcp_content': response.get('content', []),
-            'refusal_boundary': boundary, 'app_effect_verified': False}
-
-
-def verify_policy_cache(actions):
-    assert len(actions) == 3 and [row['agent'] for row in actions] == [0, 0, 0]
-    assert [row['expected'] for row in actions] == ['dispatched', 'refused', 'dispatched']
-    assert actions[0]['tool'] == actions[2]['tool'] != actions[1]['tool']
-    assert len({row['runtime_pid'] for row in actions}) == 1, 'policy_cache runtime changed'
-    assert len({row['session'] for row in actions}) == 1, 'policy_cache session changed'
-    lanes = [actions[index].get('compositor_lane') for index in (0, 2)]
-    assert lanes[0] in (1, 2) and lanes[0] == lanes[1], 'policy_cache compositor lane changed'
-    for index in (0, 2):
-        check_response({'structuredContent': actions[index]['observed']}, {'kind': 'dispatched'})
-    denied = actions[1]
-    assert denied.get('no_dispatch') == 'verified'
-    check_manifest_refusal({'isError': True, 'structuredContent': denied['observed'],
-                            'content': denied.get('mcp_content', [])},
-                           denied['expect'], denied['tool'])
-    return {'result': 'verified', 'runtime_pid': actions[0]['runtime_pid'],
-            'session': actions[0]['session'], 'compositor_lane': lanes[0],
-            'reason': denied['expect']['reason'], 'message': denied['expect']['message'],
-            'scope': 'cached-connection-manifest-tool-ceiling'}
-
-
 def primary_trajectory(bounds, point, desktop):
     """The independent primary-grab helper follows the historical 160px square."""
     offsets = ([(x, 0) for x in range(20, 161, 20)] + [(160, y) for y in range(20, 161, 20)]
@@ -579,7 +503,7 @@ def provenance(args, plan):
               if 'app_profile' in plan else runtime_provenance(args))
     assert plan['package_versions'] == origin['packages'], 'package qualification mismatch'
     files = {'primary-grab': args.primary_grab}
-    for name in ('production_realapp_proof.py', 'production_mcp.py', 'driver_input_live.py',
+    for name in ('production_realapp_proof.py', 'direct_driver.py', 'driver_input_live.py',
                  'realapp_proof.py', 'primary_trace.py', 'production_pointer_grounding.py'):
         files[name] = harness_file(name)
     windows = json.loads(subprocess.check_output(
@@ -615,7 +539,6 @@ def run(args):
     plan = json.loads(args.plan.read_text())
     validate_plan(plan)
     capacity = plan['purpose'] == 'capacity'
-    policy_cache = plan['purpose'] == 'policy_cache'
     args.evidence.mkdir(parents=True, exist_ok=False)
     def save(name, value):
         (args.evidence / name).write_text(json.dumps(value, indent=2))
@@ -632,7 +555,6 @@ def run(args):
     capacity_traces = []
     capacity_owners = {}
     bound_owners = {}
-    policy_cache_traces = []
     trajectory = None
     recording = False
     focus_before = None
@@ -645,23 +567,21 @@ def run(args):
               'primary_mode': 'moving' if moving else 'parked'}
     if capacity:
         report['capacity'] = {'result': 'unproven'}
-    if policy_cache:
-        report['policy_cache'] = {'result': 'unproven'}
     timeline_lock = threading.Lock()
     observer_lock = threading.Lock()
     def mark(event, **fields):
         with timeline_lock, (args.evidence / 'timeline.jsonl').open('a') as stream:
             stream.write(json.dumps({'monotonic_ns': time.monotonic_ns(), 'event': event, **fields}) + '\n')
-    def client(name, profile):
+    def client(name):
         directory = args.evidence / name
         directory.mkdir()
-        return DirectMCP(args.driver, directory, profile)
+        return DirectDriver(args.driver, directory)
     def snapshot(mcp, target, session=None, full=False, pixels=False):
         # Only a complete walk whose sole defect is a not-yet-reconciled window
         # identity is re-observed (read-only, fixed bound, exact PID/window on
         # every attempt). Input is never replayed; every strict gate still applies.
         for attempt in range(1, (OBSERVATION_ATTEMPTS if full else 1) + 1):
-            if capacity or policy_cache or full:
+            if capacity or full:
                 windows = mcp.tool('list_windows', {})
                 assert not windows.get('isError'), windows
                 matches = [window for window in windows['structuredContent']['windows']
@@ -687,17 +607,12 @@ def run(args):
             path = mcp.directory / images[0]['image_file']
             assert path.resolve(strict=True).parent == mcp.directory.resolve(strict=True)
             # Evidence-only path; never sent back to Driver or inserted into its
-            # persisted snapshot. Pixels come from this exact MCP response.
+            # persisted snapshot. Pixels come from this exact response.
             content = {**content, 'proof_image': str(path)}
         return content
     def action(step, barrier=None):
         index = step['agent']
         spec, mcp = plan['agents'][index], clients[index]
-        if policy_cache:
-            assert assert_distinct_runtimes(clients) == report['driver_processes'], 'policy_cache runtime changed'
-            current_trace = trace.collect()
-            trace_before = policy_cache_traces[-1] if policy_cache_traces else current_trace
-            assert_no_dispatch(trace_before, current_trace)
         smoke_stage = step.get('smoke_stage')
         pointer_stage = step.get('pointer_stage')
         full = smoke_stage is not None or pointer_stage is not None
@@ -715,10 +630,6 @@ def run(args):
             save(f'pointer-agent-{index}-{mcp.counter}.json',
                  {'snapshot_image': before['proof_image'], 'tool': step['tool'],
                   'arguments': arguments, 'oracle': pointer_oracle})
-        if policy_cache:
-            # Keep the full interval quiet through fresh grounding, including
-            # delayed events after the preceding denied response.
-            assert_no_dispatch(trace_before, trace.collect())
         expected = step.get('expect', {'kind': 'dispatched'})
         if capacity:
             assert_distinct_runtimes(clients)
@@ -735,8 +646,7 @@ def run(args):
             status = read_input_status()
             save(f'bound-agent-{index}-{mcp.counter}-owners-before.json', status)
             capacity_reservations(status, bound_owners, bound_owners)
-        if not policy_cache:
-            trace_before = trace.collect() if trace and (capacity or bind_select or expected['kind'] == 'refused') else None
+        trace_before = trace.collect() if trace and (capacity or bind_select or expected['kind'] == 'refused') else None
         if capacity:
             assert_no_dispatch(capacity_traces[-1] if capacity_traces else trace_before, trace_before)
         if barrier:
@@ -759,8 +669,7 @@ def run(args):
         if plan.get('app_profile') == 'inkscape-only':
             assert Path(spec['document']).name in after.get('window_title', ''), 'snapshot document mismatch'
         require_primary_active(grab, primary_deadline_ns)
-        result = (check_manifest_refusal(response, expected, step['tool'])
-                  if policy_cache and expected['kind'] == 'refused' else check_response(response, expected))
+        result = check_response(response, expected)
         if smoke_stage is not None:
             ground(after, spec['app'], 'after')
             result['smoke_stage'] = smoke_stage
@@ -794,19 +703,6 @@ def run(args):
                 raise
             result.update(app_effect_verified=True, pointer_stage=pointer_stage, arguments=arguments,
                           pointer_evidence={'before_request': before_request, 'after_request': mcp.counter})
-        if policy_cache:
-            trace_after = trace.collect()
-            save(f'policy-cache-phase-{len(policy_cache_traces)}-trace.json',
-                 {'before': trace_before, 'after': trace_after})
-            policy_cache_traces.append(trace_after)
-            if expected['kind'] == 'dispatched':
-                result['compositor_lane'] = capacity_lane(trace_before, trace_after, step['tool'])
-            else:
-                result = check_manifest_refusal(response, expected, step['tool'])
-                assert_no_dispatch(trace_before, trace_after)
-                result.update(no_dispatch='verified', expect=expected)
-            result.update(runtime_pid=mcp.process.pid, session=spec['name'])
-            assert assert_distinct_runtimes(clients) == report['driver_processes'], 'policy_cache runtime changed'
         if capacity and expected['kind'] == 'dispatched':
             trace_after = trace.collect()
             save(f'capacity-agent-{index}-trace.json', {'before': trace_before, 'after': trace_after})
@@ -825,7 +721,7 @@ def run(args):
             save(f'bound-agent-{index}-owners-after.json', status)
             bound_owners.update(capacity_reservations(status, {*bound_owners, lane}, bound_owners))
             result['persistent_owners'] = dict(bound_owners)
-        if expected['kind'] == 'refused' and not policy_cache:
+        if expected['kind'] == 'refused':
             result['no_dispatch'] = 'unproven'
             if trace:
                 trace_after = trace.collect()
@@ -860,18 +756,17 @@ def run(args):
                 'independent observer currently qualifies parked app/control intervals only'
         assert not moving or args.trace_socket, 'moving primary requires continuous trace'
         assert not capacity or args.trace_socket, 'capacity requires continuous trace'
-        assert not policy_cache or args.trace_socket, 'policy_cache requires continuous trace'
         save('provenance.json', provenance(args, plan))
         for index, oracle in enumerate(plan.get('outputs', [])):
             baseline_outputs[index] = Path(oracle['path']).read_bytes()
         for index, spec in enumerate(plan['agents']):
-            mcp = client(f'agent-{index}', spec['profile'])
+            mcp = client(f'agent-{index}')
             clients.append(mcp)
             started = mcp.tool('start_session', {'session': spec['name']})
             assert not started.get('isError'), started
             assert snapshot(mcp, spec['target'], spec['name'])['window_bounds'] == spec['bounds']
         report['driver_processes'] = assert_distinct_runtimes(clients)
-        recorder = client('observer', {'mode': 'unrestricted', 'acknowledge_unrestricted': True})
+        recorder = client('observer')
         fg = snapshot(recorder, plan['foreground'])['window_bounds']
         desktop = recorder.tool('get_desktop_state', {})['structuredContent']
         point = plan.get('primary_point', [300, 300])
@@ -939,8 +834,6 @@ def run(args):
                 report['actions'].append(action(phase))
         if capacity:
             report['capacity'] = verify_capacity(report['actions'])
-        if policy_cache:
-            report['policy_cache'] = verify_policy_cache(report['actions'])
         for index, oracle in enumerate(plan.get('outputs', [])):
             report['outputs'].append(verify_output(baseline_outputs[index], Path(oracle['path']).read_bytes(), oracle))
         if trace and any(row.get('pointer_stage') for row in report['actions']):
@@ -1022,9 +915,6 @@ def run(args):
                 if capacity_traces:
                     last = capacity_traces[-1]
                     assert data['events'][:last['count']] == last['events'], 'capacity trace history changed at cleanup'
-                if policy_cache_traces:
-                    last = policy_cache_traces[-1]
-                    assert data['events'][:last['count']] == last['events'], 'policy_cache trace history changed at cleanup'
                 expected_motion = None
                 if moving:
                     assert not mover or not mover.is_alive(), 'primary motion worker did not stop'

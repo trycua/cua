@@ -1,4 +1,4 @@
-"""Opt-in native GTK fixture proof through the real Driver MCP transport.
+"""Opt-in native GTK fixture proof through a real Driver daemon.
 
 Run only in a disposable Hyprland session with the two isolated-input GTK
 fixtures already mapped. An external operator must sign grant-request.json
@@ -13,7 +13,11 @@ from pathlib import Path
 import select
 import socket
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts/ci/lib"))
+from driver_primitives import Primitives  # noqa: E402
 
 
 def wait_for(check, timeout=10):
@@ -44,65 +48,37 @@ def wm():
             "cursor": query("cursorpos"), "workspace": query("activeworkspace")["id"]}
 
 
-class MCP:
-    def __init__(self, args):
-        self.directory = args.evidence
-        self.log = (self.directory / "mcp.stderr").open("w")
-        self.process = subprocess.Popen(
-            # The service must already be started with unrestricted permission
-            # mode and --dangerously-bypass-approvals; the MCP proxy cannot set it.
-            [str(args.driver), "mcp", "--legacy-mcp", "--socket", str(args.driver_socket)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
-            text=True, bufsize=1)
-        self.counter = 0
-        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                               "clientInfo": {"name": "isolated-input-fixture", "version": "1"}})
-        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-        self.process.stdin.flush()
+class DaemonClient:
+    """Typed Driver calls over a daemon socket. Every result becomes evidence."""
 
-    def rpc(self, method, params):
-        self.counter += 1
-        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.counter,
-                                            "method": method, "params": params}) + "\n")
-        self.process.stdin.flush()
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            if not select.select([self.process.stdout], [], [], 1)[0]:
-                continue
-            line = self.process.stdout.readline()
-            if not line:
-                raise RuntimeError("MCP closed before response")
-            response = json.loads(line)
-            if response.get("id") != self.counter:
-                continue
-            if "error" in response:
-                raise RuntimeError(response["error"])
-            result = response["result"]
-            for index, content in enumerate(result.get("content", [])):
-                if content.get("type") == "image":
-                    image = self.directory / f"{self.counter:03d}-{index}.png"
-                    image.write_bytes(base64.b64decode(content.pop("data")))
-                    content["image_file"] = image.name
-            (self.directory / f"{self.counter:03d}.json").write_text(json.dumps(result, indent=2))
-            return result
-        raise TimeoutError("MCP response timeout; never replay the action")
+    def __init__(self, directory, socket_path):
+        self.directory = directory
+        self.counter = 0
+        self.driver = Primitives(str(socket_path), timeout=20)
 
     def tool(self, name, arguments):
-        return self.rpc("tools/call", {"name": name, "arguments": arguments})
+        """One call. A timeout leaves the outcome unknown: never replay it."""
+        self.counter += 1
+        result = self.driver.call(name, arguments)
+        for index, content in enumerate(result.get("content", [])):
+            if content.get("type") == "image":
+                image = self.directory / f"{self.counter:03d}-{index}.png"
+                image.write_bytes(base64.b64decode(content.pop("data")))
+                content["image_file"] = image.name
+        (self.directory / f"{self.counter:03d}.json").write_text(json.dumps(result, indent=2))
+        return result
+
+    def disconnect(self):
+        """Drop the connection under a running call, as a dying client does."""
+        self.driver.disconnect()
 
     def close(self):
-        self.process.stdin.close()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
-            self.process.wait(timeout=5)
-        self.log.close()
+        self.driver.close()
 
 
 def run(args):
     args.evidence.mkdir(parents=True, exist_ok=False)
-    mcp, grab, operator = MCP(args), None, None
+    mcp, grab, operator = DaemonClient(args.evidence, args.driver_socket), None, None
     try:
         windows = mcp.tool("list_windows", {})["structuredContent"]["windows"]
         def fixture(name):

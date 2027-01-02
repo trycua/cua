@@ -743,16 +743,13 @@ Scripts and their tests live next to their owner:
   harness apps, not a test directory. The fixture build scripts `cd` into it,
   so its tracked README and `.gitignore` must stay.
 
-Perception tests have four owners, and each tests different code:
+Perception tests have three owners, and each tests different code:
 
 | Directory | Owns | Run by |
 | --- | --- | --- |
 | `libs/cua-driver/rust/crates/cua-perception/{src,tests}` | Rust perception engine and extension protocol | `ci-cua-perception-release.yml`, `ci-cua-driver-quick.yml` |
 | `libs/cua-driver/rust/crates/cua-perception/scripts/tests/` | Model artifact tooling and quality measurement scripts | `ci-cua-perception-release.yml` |
-| `libs/cua-driver/tests/perception-demo/` | Visual demo evidence sanitizing, caching, and envelopes | `ci-test-scripts.yml` |
 | `.github/scripts/tests/test_cua_perception_*.py`, `test_perception_release.py` | Perception release, review-trigger, and review-pipeline workflows and `.github/scripts` helpers | `ci-test-scripts.yml`, `ci-cua-perception-release.yml` |
-| `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_capture_loop_test.rs` | Driver's desktop capture, parse, capture-bound click, and reobserve loop, with a deterministic local worker and with the published release that `cua-driver perception install` downloads | Capture lane of the canonical macOS, Windows, and Linux X11 desktop E2E |
-| `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_s1_decision_loop_test.rs` | The same loop with the published extension (OmniParser) and a resident Cua-S1-4B choosing the region, plus consumed and expired capture refusals | `s1-perception` lane of the Linux X11 runner, selected only by `ci-cua-s1-weights.yml` |
 
 Add a perception test to the directory that owns the code it exercises.
 
@@ -777,14 +774,12 @@ niri msg action move-window-to-workspace multi
 niri msg action focus-workspace multi
 ```
 
-Then `cua-driver call get_desktop_state` should report a frame spanning both
-outputs (for 1920x1080 + 1024x768 at x=1920: 2944x1080), list the window at its
-global frame coordinates, and accept a desktop-scope click there. Use a
-session label on the capture and click to exercise `capture_id` admission:
+Then desktop mode should show one picture spanning both outputs (for 1920x1080 +
+1024x768 at x=1920: 2944x1080), and a click there should reach the window:
 
 ```sh
-cid=$(cua-driver call get_desktop_state '{"session":"multi"}' | jq -r .capture_id)
-cua-driver call click "{\"scope\":\"desktop\",\"x\":2505,\"y\":494,\"capture_id\":\"$cid\",\"session\":\"multi\"}"
+cua-driver computer desktop --out /tmp/both.png
+cua-driver computer click --point 2505,494
 ```
 
 Turn the output off when done (`niri msg output Virtual-1 off`). The module can

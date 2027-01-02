@@ -44,11 +44,11 @@ from primary_trace import analyze
 from production_active_lock_proof import (drag_once, held_status, recovery_stage,
     transition_evidence as _transition_evidence,
     verify_transition_end as _verify_transition_end)
-from production_cancel_proof import (MAX_GROUNDING_AGE_NS, PROFILE, active_drags,
+from production_cancel_proof import (MAX_GROUNDING_AGE_NS, active_drags,
     close_owned, grounded_snapshot, poll_active, prepare_drag, stopped_prefix,
     verify_fresh_observation, verify_recovery_cleanup, verify_recovery_trace)
 from production_lock_refusal_proof import click_once, verify_runtimes
-from production_mcp import DirectMCP, stop_process
+from direct_driver import DirectDriver, stop_process
 from production_desktop_fault_proof import poll_fault_active, validate_min_motion
 import production_pointer_grounding as pointer_grounding
 from production_primary_conflict_proof import (ExactDesktop, clear_status,
@@ -395,7 +395,7 @@ def run(args):
     def launch(name):
         directory = args.evidence / name
         directory.mkdir()
-        client = DirectMCP(args.driver, directory, PROFILE)
+        client = DirectDriver(args.driver, directory)
         clients.append(client)
         verify_runtimes(clients)
         report['runtime_pids'].append(client.process.pid)

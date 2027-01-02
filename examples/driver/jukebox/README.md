@@ -70,7 +70,7 @@ land on the beat anyway:
 
 2. **Persistent daemon connection.** The orchestrator holds **one named-pipe
    connection per voice** to `cua-driver serve` and pipelines every click over
-   it, with no `cua-driver call` *process spawn per note*. That spawn (tens of ms,
+   it, with no *process spawn per note*. That spawn (tens of ms,
    wildly variable) was the original timing-jitter source; removing it dropped
    the per-note jitter from **sd ≈ 490 ms → ≈ 35 ms**.
 

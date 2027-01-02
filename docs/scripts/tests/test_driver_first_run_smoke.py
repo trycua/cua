@@ -12,27 +12,31 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
-class DisplayResultTests(unittest.TestCase):
-    def test_gtk_text_label(self):
-        self.assertTrue(runner.displays_42({
-            "elements": [{"role": "text", "label": "42", "value": None}]
-        }))
+VIEW = """Current view 4 · window 77
+- window "galculator"
+  - [3] text "42" @(90,20) 180x30
+  - [4] push button "4" @(30,90) 40x30
+  - [5] push button "×" @(80,90) 40x30
+"""
 
-    def test_accessible_text_value(self):
-        self.assertTrue(runner.displays_42({
-            "elements": [{"role": "entry", "label": "Result", "value": "42"}]
-        }))
 
-    def test_other_controls_numbers_and_snapshot_indices_do_not_pass(self):
-        for element in (
-            {"role": "toggle button", "label": "42"},
-            {"role": "text", "label": "642"},
-            {"role": "text", "label": "7", "element_index": 42},
-        ):
-            with self.subTest(element=element):
-                self.assertFalse(runner.displays_42({
-                    "elements": [element], "tree_markdown": '[42] text "7"'
-                }))
+class ViewTests(unittest.TestCase):
+    def test_text_rows_show_the_result(self):
+        for row in ('- [3] text "42" @(90,20) 180x30', '- static = "42"', '  - [3] entry "Result" = "42"'):
+            with self.subTest(row=row):
+                self.assertTrue(runner.displays_42(row))
+
+    def test_buttons_other_numbers_and_row_numbers_do_not_pass(self):
+        for row in ('- [3] toggle button "42"', '- [3] text "642"', '- [42] text "7"', 'Notice: "42"'):
+            with self.subTest(row=row):
+                self.assertFalse(runner.displays_42(row))
+
+    def test_a_button_is_found_by_its_label_only(self):
+        self.assertEqual(runner.button(VIEW, {"*", "×"}), 5)
+        self.assertEqual(runner.view_number(VIEW), 4)
+        for labels in ({"42"}, {"9"}):
+            with self.subTest(labels=labels), self.assertRaises(RuntimeError):
+                runner.button(VIEW, labels)
 
 
 class AssetUrlTests(unittest.TestCase):
@@ -51,30 +55,15 @@ class AssetUrlTests(unittest.TestCase):
 
 
 class McpDiscoveryTests(unittest.TestCase):
-    def test_mcp_command_requests_legacy_registry_over_socket(self):
-        self.assertEqual(
-            runner.mcp_command(Path("bin/cua-driver"), Path("driver.sock")),
-            ["bin/cua-driver", "mcp", "--legacy-mcp", "--socket", "driver.sock"],
-        )
+    def test_require_mcp_tools_accepts_the_agent_tools(self):
+        runner.require_mcp_tools({"tools": [{"name": "apps"}, {"name": "computer"}, {"name": "browser"}]})
 
-    def test_require_mcp_tools_accepts_full_registry(self):
-        listing = {
-            "tools": [
-                {"name": name}
-                for name in ("launch_app", "get_window_state", "click", "get_desktop_state", "list_windows")
-            ]
-        }
-        runner.require_mcp_tools(listing)
-
-    def test_require_mcp_tools_rejects_packed_surface_with_details(self):
-        listing = {"tools": [{"name": "apps"}, {"name": "computer"}, {"name": "browser"}]}
+    def test_require_mcp_tools_names_what_is_missing(self):
         with self.assertRaisesRegex(
             RuntimeError,
-            r"^MCP discovery lacks required tools: "
-            r"missing=click, get_desktop_state, get_window_state, launch_app; "
-            r"discovered=apps, browser, computer$",
+            r"^MCP discovery lacks required tools: missing=apps, computer; discovered=click$",
         ):
-            runner.require_mcp_tools(listing)
+            runner.require_mcp_tools({"tools": [{"name": "click"}]})
 
     def test_require_mcp_tools_handles_empty_listing(self):
         with self.assertRaisesRegex(RuntimeError, r"discovered=\(none\)$"):

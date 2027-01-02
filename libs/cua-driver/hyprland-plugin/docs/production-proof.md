@@ -1,7 +1,7 @@
 # Production input proof preparation
 
 `production_realapp_proof.py` prepares a repeatable v3 native proof through
-`cua-driver mcp --direct`. Each agent owns a separate Driver process. No test
+private `cua-driver serve` daemons. Each agent owns one. No test
 signer, operator grant, input socket mutation command, or extra approval UI is
 used. Existing signed runners and their historical results remain unchanged.
 
@@ -50,10 +50,9 @@ enabled. Pass `--source`, `--source-sha`, `--driver`, `--plugin`, and a new
 ALPM-owned app executables, and the plugin's current mapped path, device, and
 inode in the active compositor.
 
-It opens two new synthetic documents through direct Driver MCP, grounds each
+It opens two new synthetic documents through a private Driver daemon, grounds each
 keyboard action in fresh snapshots, and independently checks the saved files:
 Calc A1 contains `a`; Inkscape's single rectangle moves two SVG pixels right.
-The runtime uses unrestricted mode with explicit bypass acknowledgement.
 Missing semantic grounding returns `inspection_only` and a nonzero exit code;
 partial or unknown delivery fails without replay. App windows and evidence are
 retained for inspection until the disposable environment is deleted.
@@ -127,19 +126,14 @@ an executable basename or recorded hash alone is insufficient. The cancellation
 runner shares these checks. Store evidence outside the source checkout.
 Review a JSON plan before execution. The plan has:
 
-- `purpose`: `apps`, `policy`, `policy_cache`, `negative_control`, or `capacity`.
+- `purpose`: `apps`, `policy`, `negative_control`, or `capacity`.
 - `foreground`: its exact `pid` and `window_id`.
 - `package_versions`: `{"libreoffice-fresh":"26.2.5-3","inkscape":"1.4.4-6"}`.
-- `agents`: one or two objects (exactly three for capacity, one for policy_cache) with `app`, `target`, `bounds`, `name`, and
-  `profile`. App proof requires distinct Calc and Inkscape processes. Public
+- `agents`: one or two objects (exactly three for capacity) with `app`, `target`, `bounds`, and
+  `name`. App proof requires distinct Calc and Inkscape processes. Public
   names may be identical; they are not runtime ownership credentials.
-- `profile`: `mode` is `standard`, `bounded`, or `unrestricted`. Unrestricted
-  requires `acknowledge_unrestricted:true`. A reviewed `manifest` path requires
-  `approve_manifest:true` in every mode; bounded requires a manifest. These map
-  to the normal direct-runtime environment contract. Managed/user policy remains
-  inherited. Do not put secrets in the plan or evidence.
-  The independent observer uses `unrestricted` with explicit bypass acknowledgement;
-  the agent under test retains its reviewed profile and manifest ceiling.
+  Each agent and the independent observer run in their own daemon, under the
+  inherited managed/user policy. Do not put secrets in the plan or evidence.
 - `phases`: sequential `{agent,tool,arguments}` objects, or `parallel` arrays
   with at most one call per runtime. Tools are click, press_key, scroll,
   and drag. Reserved ownership/delivery arguments cannot override the plan.
@@ -182,7 +176,7 @@ Review a JSON plan before execution. The plan has:
   must agree, and the translation must match endpoint minus an actually
   delivered motion position. A missing endpoint, unmatched translation, or
   historical trace without synthetic coordinates fails this gate.
-  Each pointer action records the exact before/after MCP response numbers so
+  Each pointer action records the exact before/after response numbers so
   an artifact verifier can reconstruct its grounding and app effect from the
   archived PNGs. Traced pointer episodes also save compositor status before
   runtime close and after bounded cleanup: passive pointer focus must retain
@@ -240,9 +234,7 @@ agent 2 can be another instance of either qualified app. Each process must own
 exactly one mapped native window. A second window in the same app process does
 not qualify. Ground each exact positive integer `pid` and `window_id`, bounds,
 and safe action coordinates from fresh snapshots. The runner cross-checks the
-PID/window pair against Driver's window listing before every snapshot. Use the
-normal reviewed permission profiles described above; capacity adds no grant or
-permission bypass.
+PID/window pair against Driver's window listing before every snapshot.
 
 Use exactly three serial phases: one successful action by agent 0, one by agent
 1, then one action by agent 2 with
@@ -256,7 +248,7 @@ separate app plan to prove overlap and saved document changes.
 
 Run the capacity plan with the command above and `--trace-socket`. A missing
 trace option fails before any Driver process starts. The runner keeps all three
-independent direct MCP processes alive through the third response. Each of the
+independent daemons alive through the third response. Each of the
 first two intervals must contain v3 admission, actual input for the requested
 tool, and completion in order on one compositor lane; together they must
 exercise lanes 1 and 2. Runtime PIDs and session names alone cannot satisfy this
@@ -274,75 +266,6 @@ isolation and cleanup checks. This proves bounded lane capacity and refusal,
 not saved app effects, overlapping gestures, or the desktop matrix. Run the
 capacity plan separately from the package smoke: it cannot pass without
 instrumentation.
-
-For a cached-connection tool-ceiling run, prepare a separate
-`purpose:"policy_cache"` plan. Use exactly one qualified Calc or Inkscape process,
-one fixed positive integer PID/window pair, and one nonempty session name.
-The runner checks that pair against `list_windows` before each fresh snapshot.
-Use an approved capability manifest with any of the three shared profiles;
-`unrestricted` also needs `acknowledge_unrestricted:true`. The manifest must
-allow session startup, window listing, window snapshots, and the permitted
-input tool. Include the grounded resource scope required by those tools.
-For `bounded`, include the required `expires_after` and `idle_timeout` fields.
-Keep the profile, manifest, process, target, and session fixed for the entire
-run; no policy reload, target override, extra signer, or per-window consent
-mechanism is part of this proof.
-
-Use exactly three serial phases, all with `agent:0`: a permitted input action,
-an action using a different denied tool, then a fresh permitted action using
-the first tool. For example, allow `click` and deny `press_key`, then review two
-safe clicks and an Escape key call against fresh native state. The third call
-is a new reviewed action, not a retry of either preceding call. Its arguments
-can differ from the first call. Both permitted phases must omit `expect` or
-use `{"kind":"dispatched"}`. Set the middle expectation to:
-
-```json
-{
-  "kind": "refused",
-  "reason": "permission_denied",
-  "message": "Permission denied: capability manifest denies tool 'press_key'"
-}
-```
-
-If the denied tool is omitted from the manifest instead of explicitly denied,
-the only alternate message is
-`Permission denied: tool 'press_key' is outside the capability manifest`.
-Replace `press_key` with the actual middle-phase tool in either message. These
-strings come from `authorize_tool_call_with_context` in
-`rust/crates/cua-driver-core/src/authorization.rs`, the `AuthorizationError`
-display in `policy.rs`. Direct MCP's early tool-admission check in `server.rs`
-returns `isError:true`, `structuredContent:{"code":"permission_denied"}`, and
-one MCP text content block with the exact reviewed message. Later common
-admission in `tool.rs` uses `status:"refused"`,
-`refusal.code:"permission_denied"`, and the exact reviewed `refusal.message`.
-The verifier recognizes these two source-defined shapes, retains the raw
-structured and text content, and requires no delivery in either case.
-A generic plugin `permission_denied`, resource-scope denial,
-managed/user-policy denial, partial result, or unknown delivery fails this
-narrow manifest tool-ceiling case.
-
-Run with `--trace-socket`; its absence fails before process launch.
-`policy_cache` rejects parallel phases, moving-primary mode, and overlap claims.
-The same direct MCP runtime must remain alive through all three responses.
-Both permitted intervals must show ordered admission, tool input, and completion
-on the same compositor lane. Runtime PID or session equality alone is
-insufficient. The middle interval must contain zero synthetic-lane events,
-including `agent_admitted`, the successful v3 `TARGET` admission marker emitted
-by `input_experiment.cpp`. This trace measures that marker and input; it is not
-a raw socket packet capture. The quiet interval includes the denied call's
-before/after snapshots, and the runner also checks every gap between phases.
-No action is replayed after a refusal, partial result, unknown delivery, or
-transport failure.
-
-Evidence includes `policy-cache-phase-0-trace.json` through
-`policy-cache-phase-2-trace.json`, with continuous active prefixes, the stopped
-trace, action runtime/session identities, exact refusal, foreground journal
-checks, and cleanup results. `result.json.policy_cache` records the shared lane
-and tool-ceiling verdict. Accept only an overall `result:"passed"`, which also
-requires continuous foreground isolation and synthetic cleanup. This is
-preparation for one cached-connection manifest tool-ceiling proof, not native
-certification, the complete resource/managed-policy matrix, saved app effects,
-or the desktop matrix. The focused tests use mocked runtimes and telemetry.
 
 Moving-primary proof uses `primary-grab` in its independent `controlled` mode,
 with `MOVE` commands and exact `MOVED` acknowledgements. Driver actions remain
@@ -371,7 +294,7 @@ detected despite identical cursor endpoints. It is not an isolation pass.
 
 Evidence retains the reviewed plan, source SHA/branch/dirty status, source and
 Driver versions, helper/binary hashes, package and native process identities,
-loaded-plugin listing, MCP images/results, timeline, saved files before/after,
+loaded-plugin listing, images and results, timeline, saved files before/after,
 cleanup failures, and available trace/video. The loaded-plugin listing and
 file digest must still be reconciled with installation/build provenance by the
 native operator; this helper cannot independently establish a loaded module's
@@ -387,11 +310,7 @@ only for those children, releases the foreground hold, and retains app files
 after failures or partial/unknown delivery. Transport failures poison the
 connection and are never replayed. Any cleanup failure fails the run.
 
-Available focused native work includes executing the cached-connection plan at
-the exact candidate SHA with verified loaded artifacts, successful plugin input on both
-sides of the exact manifest denial, the quiet trace interval, continuous
-foreground isolation, and cleanup. The complete mode/manifest/resource and
-managed-policy allow/deny matrix remains separate. Other focused plans cover
+Available focused native work covers
 moving-primary and capacity checks, runtime cancellation during overlapping
 gestures, target/keymap/display/session faults, exact loaded-artifact
 provenance, and repeat controls. Select these diagnostics for unresolved claims

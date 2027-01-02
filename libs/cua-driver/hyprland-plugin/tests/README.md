@@ -133,8 +133,7 @@ source, measured results, recordings, setup failures, and remaining limits.
 
 Run `input_lifecycle_live.py` only in a disposable VM guest with the
 experimental build explicitly loaded, a source-built Driver service started
-with `--permission-mode unrestricted --dangerously-bypass-approvals`, and two
-native GTK fixtures. The normal build does not support this test.
+with `cua-driver serve --socket PATH`, and two native GTK fixtures. The normal build does not support this test.
 
 First observe both fixture windows through Driver. Supply a reviewed JSON plan
 containing `background` and `foreground` PID/window pairs, their matching
@@ -159,7 +158,7 @@ no signing or implicit approval path.
 Choose one fault per run:
 
 - `--case stop` revokes input through the separate operator connection.
-- `--case disconnect` terminates the exact agent MCP proxy while its drag is
+- `--case disconnect` drops the exact agent connection while its drag is
   held. The observer remains connected independently.
 - `--case expiry --compositor-pid PID` deliberately stalls the explicitly
   selected Hyprland process past lease expiry. Use a short grant, such as
@@ -228,7 +227,7 @@ scripted peers; those tests do not execute compositor code.
 
 ### One-way seat retirement
 
-`input_retirement_live.py` unloads the plugin while a real Driver MCP drag is
+`input_retirement_live.py` unloads the plugin while a real Driver drag is
 held, then checks that same-path and different-path replacement modules refuse
 until desktop restart. Use a fresh disposable session and a clean, committed
 candidate. Both native GTK fixtures must have Wayland wire logs from startup
@@ -268,8 +267,7 @@ cancellation and cleanup times, retained failures, and limits.
 
 `desktop_state_live.py` is a focused experimental safety test, not the canonical
 desktop matrix. It requires a disposable VM guest, the explicitly loaded
-input experiment, and a source-built Driver service with unrestricted
-permissions. Use native GTK raw-event fixtures and keep their journals and
+input experiment, and a source-built Driver service. Use native GTK raw-event fixtures and keep their journals and
 Wayland wire logs. The helper refuses an arbitrary process as its target.
 
 For each `--case destroy|move|resize|lock|dpms`, run `--mode control` before
@@ -284,7 +282,7 @@ foreground state, ordered cursor movement, input events, and focus transitions.
 Use `--observer-driver-socket` to select a second Driver service built from the
 same source for observations and video. The action service must have no active
 recording. This separates input-response latency from synchronous post-action
-trajectory capture; both services still use real Driver MCP. A second MCP
+trajectory capture; both are real Driver services. A second
 connection to the same service does not isolate that recording overhead.
 
 Pass the lifecycle runner's fixture paths, plus `--source-sha`, `--module`,
@@ -404,9 +402,8 @@ movement, input leakage, or a client that cannot reconnect fails certification.
 `hyprctl` evidence is limited to compositor administration and the plugin's
 `cua:status` surface. Record every focus, workspace, DPMS, load, status, and
 unload command separately; none is application mutation proof. Likewise,
-`list_apps` filtering and the choice and authorization of `cua-driver serve` or
-individual `cua-driver call` requests are driver-side tests, not plugin
-capabilities. They may be exercised to diagnose an agent integration, but
+app exclusion, `cua-driver serve` and its host policy are driver-side tests, not
+plugin capabilities. They may be exercised to diagnose an agent integration, but
 must not appear in the plugin capability result.
 
 ## Portable harness test ownership

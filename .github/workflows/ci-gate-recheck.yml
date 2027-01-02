@@ -67,7 +67,6 @@ on:
       - "CI: Images on the current cua-spacesd"
       - "CI: infinite-canvas (Swift)"
       - "CI: Installers"
-      - "CI: jev-use"
       - "CI: Lint TypeScript"
       - "CI: Nix Linux Rust source"
       - "CI: openkoalabot-example (TypeScript and Swift)"

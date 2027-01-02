@@ -26,9 +26,15 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import socket
 import subprocess
+import sys
+import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts/ci/lib"))
+from driver_primitives import Primitives, text_of  # noqa: E402
 
 TARGET_CLASS = "cua-requalify-target"
 HOLDER_CLASS = "cua-requalify-holder"
@@ -250,26 +256,38 @@ class Driver:
                         CUA_DRIVER_RS_ENABLE_WAYLAND="1", CUA_TELEMETRY="0", DO_NOT_TRACK="1")
         self.env.pop("DISPLAY", None)
         self.log = (session.out / "driver.log").open("a")
+        # A Unix socket path is short, and an evidence path may not be.
+        self.runtime = tempfile.mkdtemp(prefix="cua-requalify-")
         self.process = None
+        self.connection = None
         self.calls = []
 
     def start(self):
-        self.process = subprocess.Popen([self.binary, "serve"], env=self.env, stdout=self.log,
-                                        stderr=subprocess.STDOUT)
+        socket_path = f"{self.runtime}/driver.sock"
+        self.process = subprocess.Popen([self.binary, "serve", "--socket", socket_path], env=self.env,
+                                        stdout=self.log, stderr=subprocess.STDOUT)
 
-    def call(self, tool, args=None, *extra, timeout=60):
-        command = [self.binary, "call", tool, json.dumps({"session": "cua-requalify", **(args or {})}), *extra]
-        done = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=timeout)
-        try:
-            payload = json.loads(done.stdout)
-        except json.JSONDecodeError:
-            payload = {"raw": done.stdout[-2000:]}
-        entry = {"tool": tool, "exit": done.returncode, "stderr": done.stderr[-500:], "reply": json.dumps(payload)[:1500]}
+        def connect():
+            try:
+                return Primitives(socket_path)
+            except (FileNotFoundError, ConnectionRefusedError):
+                return None
+
+        self.connection = wait_for(connect, 30, "the driver did not open its socket")
+
+    def call(self, tool, args=None, timeout=60):
+        """Whether the tool worked, and its structured result."""
+        result = self.connection.call(tool, args, timeout=timeout)
+        ok = not result.get("isError")
+        payload = result.get("structuredContent") or {"raw": text_of(result)[-2000:]}
+        entry = {"tool": tool, "ok": ok, "reply": json.dumps(payload)[:1500]}
         if not self.calls or {k: self.calls[-1][k] for k in entry} != entry:  # A polling loop logs one answer.
             self.calls.append(entry)
-        return done.returncode, payload
+        return ok, payload
 
     def stop(self):
+        if self.connection:
+            self.connection.close()
         if self.process and self.process.poll() is None:
             self.process.terminate()
             try:
@@ -277,6 +295,7 @@ class Driver:
             except subprocess.TimeoutExpired:
                 self.process.kill()
         self.log.close()
+        shutil.rmtree(self.runtime, ignore_errors=True)
 
 
 def find_window(node, pid):
@@ -314,8 +333,8 @@ def driver_smoke(session, binary):
         driver.start()
 
         def listed():
-            code, reply = driver.call("list_windows", {})
-            return find_window(reply, window["pid"]) if code == 0 else None
+            ok, reply = driver.call("list_windows")
+            return find_window(reply, window["pid"]) if ok else None
 
         entry = wait_for(listed, 60, "list_windows never showed the new window")
         checks["driver_list_windows"] = True
@@ -323,26 +342,26 @@ def driver_smoke(session, binary):
         args = {key: entry[key] for key in ("pid", "window_id") if entry.get(key) is not None}
 
         shot = session.out / "driver-window.png"
-        code, state = driver.call("get_window_state", args, "--screenshot-out-file", str(shot), timeout=120)
+        ok, _ = driver.call("get_window_state", {**args, "screenshot_out_file": str(shot)}, timeout=120)
         size = png_size(shot) if shot.is_file() else None
-        evidence["screenshot"] = {"exit": code, "png": size}
-        checks["driver_screenshot"] = code == 0 and size is not None and size[0] > 0 and size[1] > 0 and size[2] > 1000
+        evidence["screenshot"] = {"ok": ok, "png": size}
+        checks["driver_screenshot"] = ok and size is not None and size[0] > 0 and size[1] > 0 and size[2] > 1000
 
-        code, _ = driver.call("type_text", {**args, "text": DRIVER_TEXT + "\n"})
+        ok, _ = driver.call("type_text", {**args, "text": DRIVER_TEXT + "\n"})
         try:
             text = wait_for(lambda: typed.read_text() if typed.exists() else None, 10, "target wrote nothing")
         except TimeoutError:
             text = None
         evidence["typed"] = text
-        checks["driver_type_text"] = code == 0 and text == DRIVER_TEXT
+        checks["driver_type_text"] = ok and text == DRIVER_TEXT
 
         x = round(window["at"][0] + window["size"][0] / 2)
         y = round(window["at"][1] + window["size"][1] / 2)
-        code, clicked = driver.call("click", {"x": x, "y": y, "scope": "desktop"})
+        ok, clicked = driver.call("click", {"x": x, "y": y, "scope": "desktop"})
         try:
             evidence["cursor"] = wait_for(lambda: (lambda c: c if abs(c["x"] - x) <= 2 and abs(c["y"] - y) <= 2 else None)(
                 session.json("cursorpos")), 10, "pointer did not reach the click point")
-            checks["driver_click"] = code == 0 and "code" not in clicked
+            checks["driver_click"] = ok and "code" not in clicked
         except TimeoutError:
             evidence["cursor"] = {"wanted": [x, y], "actual": session.json("cursorpos")}
             checks["driver_click"] = False

@@ -22,8 +22,7 @@ def plan():
     return {'purpose': 'idle_reconnect', 'package_versions': {},
             'foreground': {'pid': 10, 'window_id': 100}, 'primary_point': [100, 100],
             'agents': [{'app': 'calc', 'name': 'idle-proof', 'target': {'pid': 20, 'window_id': 200},
-                        'bounds': dict(BOUNDS), 'document': '/synthetic/cua-smoke-calc.ods',
-                        'profile': dict(proof.PROFILE)}]}
+                        'bounds': dict(BOUNDS), 'document': '/synthetic/cua-smoke-calc.ods'}]}
 
 
 def status(reserved=True, dispatches=1):
@@ -113,7 +112,7 @@ class ExpiryTests(unittest.TestCase):
                 value.counter += 1
                 return status()
             return read
-        with self.assertRaisesRegex(AssertionError, 'another MCP'):
+        with self.assertRaisesRegex(AssertionError, 'another request'):
             self.poll(activity)
 
 
@@ -265,7 +264,7 @@ class RunnerTests(unittest.TestCase):
                 import json
                 args.plan.read_text.return_value = json.dumps(plan())
                 first_client, observer = client(), client(100)
-                stack.enter_context(patch.object(proof, 'DirectMCP', side_effect=[first_client, observer]))
+                stack.enter_context(patch.object(proof, 'DirectDriver', side_effect=[first_client, observer]))
                 stack.enter_context(patch.object(proof, 'provenance', return_value={'files': {}}))
                 stack.enter_context(patch.object(proof, 'calc_identity', return_value={'start_ticks': 300}))
                 stack.enter_context(patch.object(proof, 'read_input_status', return_value=status(False, 0)))
@@ -298,7 +297,7 @@ class RunnerTests(unittest.TestCase):
                 path.write_text(text)
                 args = SimpleNamespace(plan=path, evidence=Path(directory) / 'proof',
                                        trace_socket=Path('/synthetic/cua-input-v3.sock'))
-                spawn = stack.enter_context(patch.object(proof, 'DirectMCP'))
+                spawn = stack.enter_context(patch.object(proof, 'DirectDriver'))
                 status_read = stack.enter_context(patch.object(proof, 'read_input_status'))
                 stack.enter_context(patch('sys.stdout', new_callable=io.StringIO))
                 self.assertEqual(proof.run(args), 1)

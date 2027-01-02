@@ -5,7 +5,6 @@
 //! isolated one, bind a native window to its tabs, and send tab commands.
 
 pub mod cdp;
-pub mod grants;
 mod observe;
 pub mod platform;
 mod products;
@@ -22,7 +21,7 @@ pub use session::{
     BrowserEngine, BrowserRefusal, BrowserRefusalCode, ACTIVE_PORT,
 };
 pub use tools::is_valid_navigation_url;
-pub(crate) use tools::{definitions, BrowserCommand, TabTarget};
+pub(crate) use tools::{definitions, BrowserCommand};
 pub use view::{is_internal_view_params, view_params, MAX_VIEW_QUERY_CHARS};
 
 #[cfg(test)]

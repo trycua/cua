@@ -9,19 +9,15 @@
 //! mac/windows pairs merge and branch only where assertions differ.
 //!
 //! Note: the originals asserted process liveness with `child.try_wait()`.
-//! `RawDriver` kills its child on drop and does not expose the handle, so the
-//! liveness check is replaced with an equivalent post-sleep request probe — a
-//! crashed process would EOF and panic inside `recv()`.
+//! `DaemonDriver` kills its daemon on drop and does not expose the handle, so
+//! the liveness check is an equivalent request probe after a sleep.
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::DaemonDriver;
 
-fn spawn_unrestricted_with_overlay() -> Option<RawDriver> {
-    RawDriver::spawn_with_overlay_and_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ])
+fn spawn_with_overlay() -> Option<DaemonDriver> {
+    DaemonDriver::spawn_with_overlay_and_env(&[])
 }
 
 #[test]
@@ -30,44 +26,35 @@ fn spawn_unrestricted_with_overlay() -> Option<RawDriver> {
 fn concurrent_multi_driver_isolation() {
     //! Two cua-driver processes running simultaneously with different declared
     //! sessions. Each process must retain its own session-owned cursor state.
-    let Some(mut child_a) = spawn_unrestricted_with_overlay() else {
+    let Some(mut child_a) = spawn_with_overlay() else {
         return;
     };
-    let Some(mut child_b) = spawn_unrestricted_with_overlay() else {
+    let Some(mut child_b) = spawn_with_overlay() else {
         return;
     };
 
     // Initialize both.
-    child_a.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    child_b.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    child_a.recv();
-    child_b.recv();
+    assert!(
+        !child_a.call_raw("start_session", serde_json::json!({"session":"alpha"}))["result"]
+            ["isError"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+    assert!(
+        !child_b.call_raw("start_session", serde_json::json!({"session":"beta"}))["result"]
+            ["isError"]
+            .as_bool()
+            .unwrap_or(false)
+    );
 
-    child_a.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"start_session","arguments":{"session":"alpha"}}
-    }));
-    child_b.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"start_session","arguments":{"session":"beta"}}
-    }));
-    assert!(!child_a.recv()["result"]["isError"]
-        .as_bool()
-        .unwrap_or(false));
-    assert!(!child_b.recv()["result"]["isError"]
-        .as_bool()
-        .unwrap_or(false));
-
-    child_a.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"set_agent_cursor","arguments":{"session":"alpha","enabled":true}}
-    }));
-    child_b.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"set_agent_cursor","arguments":{"session":"beta","enabled":false}}
-    }));
-    let resp_a = child_a.recv();
-    let resp_b = child_b.recv();
+    let resp_a = child_a.call_raw(
+        "set_agent_cursor",
+        serde_json::json!({"session":"alpha","enabled":true}),
+    );
+    let resp_b = child_b.call_raw(
+        "set_agent_cursor",
+        serde_json::json!({"session":"beta","enabled":false}),
+    );
     assert!(
         resp_a["error"].is_null(),
         "Driver A set_agent_cursor failed: {resp_a:?}"
@@ -78,16 +65,14 @@ fn concurrent_multi_driver_isolation() {
     );
 
     // Each driver queries its own session-owned cursor state.
-    child_a.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"get_agent_cursor_state","arguments":{"session":"alpha"}}
-    }));
-    child_b.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"get_agent_cursor_state","arguments":{"session":"beta"}}
-    }));
-    let state_a = child_a.recv();
-    let state_b = child_b.recv();
+    let state_a = child_a.call_raw(
+        "get_agent_cursor_state",
+        serde_json::json!({"session":"alpha"}),
+    );
+    let state_b = child_b.call_raw(
+        "get_agent_cursor_state",
+        serde_json::json!({"session":"beta"}),
+    );
     assert!(
         state_a["error"].is_null(),
         "Driver A get_agent_cursor_state failed: {state_a:?}"
@@ -111,16 +96,14 @@ fn concurrent_multi_driver_isolation() {
     // macOS additionally exercises hover on both drivers to confirm
     // neither crashes the other (the Windows variant stops after the state check).
     if !cfg!(target_os = "windows") {
-        child_a.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"hover","arguments":{"session":"alpha","x":100,"y":100}}
-        }));
-        child_b.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"hover","arguments":{"session":"beta","x":200,"y":200}}
-        }));
-        let mv_a = child_a.recv();
-        let mv_b = child_b.recv();
+        let mv_a = child_a.call_raw(
+            "hover",
+            serde_json::json!({"session":"alpha","x":100,"y":100}),
+        );
+        let mv_b = child_b.call_raw(
+            "hover",
+            serde_json::json!({"session":"beta","x":200,"y":200}),
+        );
         assert!(
             !mv_a["result"]["isError"].as_bool().unwrap_or(false),
             "Driver A hover failed: {mv_a:?}"
@@ -131,17 +114,12 @@ fn concurrent_multi_driver_isolation() {
         );
 
         // Both processes must survive the concurrent overlay moves: probe each
-        // once more after the render loop ticks (a crashed process would EOF
-        // and panic in recv()).
+        // once more after the render loop ticks.
         std::thread::sleep(std::time::Duration::from_millis(100));
         for (label, driver) in [("A", &mut child_a), ("B", &mut child_b)] {
-            driver.send(&serde_json::json!({
-                "jsonrpc":"2.0","id":6,"method":"tools/call",
-                "params":{"name":"get_config","arguments":{}}
-            }));
-            let alive = driver.recv();
-            assert_eq!(
-                alive["id"], 6,
+            let alive = driver.call_raw("get_config", serde_json::json!({}));
+            assert!(
+                alive["error"].is_null(),
                 "Driver {label} crashed during concurrent cursor moves: {alive:?}"
             );
         }
@@ -152,53 +130,41 @@ fn concurrent_multi_driver_isolation() {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[ignore = "host desktop: draws the agent-cursor overlay window on the real display; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn session_owned_cursor_state_is_independent() {
-    let Some(mut driver) = spawn_unrestricted_with_overlay() else {
+    let Some(mut driver) = spawn_with_overlay() else {
         return;
     };
 
-    driver.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":1,"method":"initialize","params":{}
-    }));
-    driver.recv();
-
-    for (id, session) in [(2, "agent1"), (3, "agent2")] {
-        driver.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":"start_session","arguments":{"session":session}}
-        }));
-        let response = driver.recv();
+    for session in ["agent1", "agent2"] {
+        let response = driver.call_raw("start_session", serde_json::json!({"session":session}));
         assert!(
             !response["result"]["isError"].as_bool().unwrap_or(false),
             "start_session failed: {response:?}"
         );
     }
 
-    driver.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"set_agent_cursor","arguments":{
+    let labelled = driver.call_raw(
+        "set_agent_cursor",
+        serde_json::json!({
             "session":"agent1","badge":{"show_session_label":false}
-        }}
-    }));
-    let labelled = driver.recv();
+        }),
+    );
     assert!(!labelled["result"]["isError"].as_bool().unwrap_or(false));
 
-    driver.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"set_agent_cursor","arguments":{
+    let hidden = driver.call_raw(
+        "set_agent_cursor",
+        serde_json::json!({
             "session":"agent2","enabled":false
-        }}
-    }));
-    let hidden = driver.recv();
+        }),
+    );
     assert!(!hidden["result"]["isError"].as_bool().unwrap_or(false));
 
-    for (id, session, expected_enabled, expected_label) in
-        [(6, "agent1", true, false), (7, "agent2", false, true)]
+    for (session, expected_enabled, expected_label) in
+        [("agent1", true, false), ("agent2", false, true)]
     {
-        driver.send(&serde_json::json!({
-            "jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"name":"get_agent_cursor_state","arguments":{"session":session}}
-        }));
-        let response = driver.recv();
+        let response = driver.call_raw(
+            "get_agent_cursor_state",
+            serde_json::json!({"session":session}),
+        );
         assert!(
             !response["result"]["isError"].as_bool().unwrap_or(false),
             "get_agent_cursor_state failed: {response:?}"
@@ -222,57 +188,29 @@ fn overlay_hover_stays_alive() {
     //! sends commands via the global channel.  Any crash in the render thread (e.g. wrong
     //! GCD queue pointer, bad CGImage argument types) would cause this test to fail with
     //! an early EOF or a non-zero exit code.
-    let Some(mut d) = spawn_unrestricted_with_overlay() else {
+    let Some(mut d) = spawn_with_overlay() else {
         return;
     };
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
     // Call hover several times to drive the overlay render loop.
-    for (id, (x, y)) in [
-        (2u64, (100.0_f64, 200.0_f64)),
-        (3, (400.0, 300.0)),
-        (4, (800.0, 600.0)),
-    ] {
-        d.send(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name":"hover","arguments":{"x": x, "y": y } }
-        }));
-        let resp = d.recv();
-        assert_eq!(resp["id"], id);
+    for (x, y) in [(100.0_f64, 200.0_f64), (400.0, 300.0), (800.0, 600.0)] {
+        let resp = d.call_raw("hover", serde_json::json!({"x": x, "y": y }));
         // Should succeed (isError absent or false).
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
         assert!(!is_error, "hover failed: {:?}", resp);
     }
 
     // Also call get_agent_cursor_state — should report the last position.
-    d.send(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 5,
-        "method": "tools/call",
-        "params": { "name": "get_agent_cursor_state", "arguments": {} }
-    }));
-    let resp = d.recv();
-    assert_eq!(resp["id"], 5);
+    let resp = d.call_raw("get_agent_cursor_state", serde_json::json!({}));
     assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
 
     // Give the render loop a chance to tick (two frames ≈ 33 ms).
     std::thread::sleep(std::time::Duration::from_millis(100));
 
-    // Process must still be alive: probe with one more request (a crashed
-    // process would EOF and panic in recv()).
-    d.send(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 99,
-        "method": "tools/call",
-        "params": { "name": "get_agent_cursor_state", "arguments": {} }
-    }));
-    let resp = d.recv();
-    assert_eq!(
-        resp["id"], 99,
+    // Process must still be alive: probe with one more request.
+    let resp = d.call_raw("get_agent_cursor_state", serde_json::json!({}));
+    assert!(
+        resp["error"].is_null(),
         "cua-driver crashed during overlay hover test"
     );
 }

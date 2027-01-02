@@ -26,7 +26,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Observation, OracleKind,
     Scope, Targeting,
 };
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass,
@@ -130,7 +130,7 @@ impl BareClient {
 }
 
 fn listed_record(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     args: serde_json::Value,
     window: u64,
 ) -> Option<serde_json::Value> {
@@ -173,7 +173,8 @@ fn attributed_and_addressable(cell_id: &str, published: Option<u32>) {
         vec![OracleKind::FixtureState, OracleKind::Protocol],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let client = BareClient::map(published);
         let own_pid = std::process::id();

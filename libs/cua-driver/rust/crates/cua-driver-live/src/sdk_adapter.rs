@@ -185,6 +185,10 @@ impl SdkAdapter {
         Ok(status)
     }
 
+    pub fn policy(&self) -> cua_driver_sdk::HostPolicy {
+        self.driver.host_policy()
+    }
+
     pub fn driver(&self) -> Arc<CuaDriver> {
         self.driver.clone()
     }
@@ -244,7 +248,8 @@ impl SdkAdapter {
             })
     }
 
-    /// Legacy daemon inventory shape consumed by released socket clients.
+    /// The inventory of primitives in the shape the daemon socket has always
+    /// used.
     pub async fn daemon_tools_list(&self) -> Value {
         daemon_tools_list_from(&self.tools_list().await)
     }
@@ -340,18 +345,9 @@ impl SdkAdapter {
         }
     }
 
-    pub async fn revoke_session(&self, label: &str) -> Result<usize, String> {
+    pub async fn stop_session(&self, label: &str) -> Result<usize, String> {
         let _lifecycle = self.session_lifecycle.lock().await;
-        self.driver.local_revoke_session(label)
-    }
-
-    pub async fn revoke_all_sessions(&self) -> usize {
-        let _lifecycle = self.session_lifecycle.lock().await;
-        self.suspended
-            .store(true, std::sync::atomic::Ordering::Release);
-        let count = cua_driver_core::session::revoke_sessions_with_prefix(&self.runtime_prefix);
-        self.mark_all_sessions_ended();
-        count
+        self.driver.local_stop_session(label)
     }
 
     pub async fn end_session(&self, session: &str) -> Result<(), String> {
@@ -360,8 +356,8 @@ impl SdkAdapter {
             .await?;
         // `invoke_raw` returns `Ok` even when the tool result carries
         // `isError: true`, because a tool-level failure is not a transport
-        // failure. `revoke_authorization` must not report a successful revoke
-        // for a session the tool refused to end, so surface the error here.
+        // failure. A session the tool refused to end must not be reported as
+        // ended, so surface the error here.
         if value["isError"] == true {
             let detail = value["content"]
                 .as_array()
@@ -478,7 +474,6 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
             "idempotent": hint("idempotentHint"),
             "open_world": hint("openWorldHint"),
             "capabilities": field(tool, "capabilities", json!([])),
-            "risk": tool["risk"],
         });
         if let Some(output_schema) = tool.get("outputSchema") {
             daemon_tool["output_schema"] = output_schema.clone();
@@ -489,7 +484,6 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
         "tools": tools.collect::<Vec<_>>(),
         "capability_version": tools_list["capability_version"],
         "schema_version": tools_list["schema_version"],
-        "enforcement_adapters": field(tools_list, "enforcement_adapters", json!([])),
         "tool_observation_owner": "daemon",
     })
 }
@@ -523,6 +517,14 @@ impl ToolProvider for SdkAdapter {
 
 #[cfg(test)]
 pub(crate) fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
+    host_driver_with(Default::default(), None)
+}
+
+#[cfg(test)]
+pub(crate) fn host_driver_with(
+    policy: cua_driver_sdk::HostPolicy,
+    register_host_tools: Option<fn(&mut cua_driver_core::wire::Wire)>,
+) -> Arc<cua_driver_sdk::CuaDriver> {
     cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
         cursor: cursor_overlay::CursorConfig {
             enabled: false,
@@ -531,8 +533,9 @@ pub(crate) fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
         host_owns_permission_ux: false,
         host_bundle_id: None,
         prepare_desktop_environment: false,
-        register_host_tools: None,
-        authorization_host: None,
+        register_host_tools,
+        policy,
+        policy_hook: None,
         activity_observer: None,
     })
 }
@@ -555,7 +558,6 @@ mod tests {
                     "openWorldHint": false
                 },
                 "capabilities": ["probe.read"],
-                "risk": {"level": "low"},
                 "outputSchema": {
                     "type": "object",
                     "required": ["value"],
@@ -563,11 +565,7 @@ mod tests {
                 }
             }],
             "capability_version": "1",
-            "schema_version": "1",
-            "enforcement_adapters": [{
-                "id": "browser_prepare.existing_profile",
-                "state": "active"
-            }]
+            "schema_version": "1"
         });
         let daemon = daemon_tools_list_from(&tools_list);
         assert_eq!(daemon["tools"][0]["input_schema"]["type"], "object");
@@ -576,10 +574,6 @@ mod tests {
             json!(["value"])
         );
         assert_eq!(daemon["tools"][0]["read_only"], true);
-        assert_eq!(
-            daemon["enforcement_adapters"][0]["id"],
-            "browser_prepare.existing_profile"
-        );
         assert_eq!(daemon["tool_observation_owner"], "daemon");
     }
 
@@ -681,11 +675,11 @@ mod tests {
             .invoke_raw("start_session", json!({"session": session}))
             .await
             .expect("revive first session");
-        assert_eq!(first.revoke_all_sessions().await, 1);
+        assert_eq!(first.stop_session(session).await.unwrap(), 1);
         assert!(tombstoned(&first, session));
         assert!(
             !tombstoned(&second, session),
-            "bulk revoke must remain scoped to the owning runtime"
+            "stopping a session must remain scoped to the owning runtime"
         );
 
         first.shutdown().await.expect("shutdown first");
@@ -780,109 +774,5 @@ mod tests {
 
         sdk.end_session(session).await.expect("end session");
         sdk.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn tools_list_reflects_live_perception_availability_without_recreating_adapter() {
-        use cua_driver_core::perception_client::{
-            PerceptionClient, PerceptionClientHandle, PerceptionClientResolver,
-            PerceptionWorkerConfig,
-        };
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        static INSTALLED: AtomicBool = AtomicBool::new(false);
-        static RESOLUTIONS: AtomicUsize = AtomicUsize::new(0);
-
-        struct ToggleResolver;
-
-        impl PerceptionClientResolver for ToggleResolver {
-            fn fingerprint(&self) -> String {
-                INSTALLED.load(Ordering::SeqCst).to_string()
-            }
-
-            fn resolve(&self) -> PerceptionClient {
-                RESOLUTIONS.fetch_add(1, Ordering::SeqCst);
-                if INSTALLED.load(Ordering::SeqCst) {
-                    PerceptionClient::new(PerceptionWorkerConfig::new(
-                        "/definitely/not/a/perception-worker",
-                    ))
-                    .unwrap()
-                } else {
-                    PerceptionClient::unavailable()
-                }
-            }
-        }
-
-        fn register_toggle_perception(registry: &mut cua_driver_core::wire::Wire) {
-            registry
-                .register_perception_tool(PerceptionClientHandle::live(Arc::new(ToggleResolver)));
-        }
-
-        let _runtime_guard = crate::test_runtime_lock().lock().await;
-        INSTALLED.store(false, Ordering::SeqCst);
-        RESOLUTIONS.store(0, Ordering::SeqCst);
-
-        let driver =
-            cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_toggle_perception),
-                authorization_host: None,
-                activity_observer: None,
-            });
-        let sdk = SdkAdapter::load(driver).await.expect("SDK adapter");
-        let perception_description = |listed: &Value| {
-            listed["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|tool| tool["name"] == "parse_visual_regions")
-                .expect("parse_visual_regions is listed")["description"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        };
-
-        let missing = perception_description(&sdk.tools_list().await);
-        assert!(missing.starts_with("Not available now:"), "{missing}");
-        let missing_daemon = perception_description(&sdk.daemon_tools_list().await);
-        assert_eq!(missing_daemon, missing);
-        let resolutions_before_admission = RESOLUTIONS.load(Ordering::SeqCst);
-        let admission = ToolProvider::admission_inventory(sdk.as_ref());
-        assert!(matches!(admission, std::borrow::Cow::Borrowed(_)));
-        assert_eq!(
-            RESOLUTIONS.load(Ordering::SeqCst),
-            resolutions_before_admission,
-            "admission_inventory must remain synchronous and zero-I/O"
-        );
-
-        INSTALLED.store(true, Ordering::SeqCst);
-        let installed = perception_description(&sdk.tools_list().await);
-        assert!(
-            !installed.contains("Not available now"),
-            "SdkAdapter::tools_list must reflect newly installed perception: {installed}"
-        );
-        assert_eq!(
-            perception_description(&sdk.daemon_tools_list().await),
-            installed
-        );
-
-        INSTALLED.store(false, Ordering::SeqCst);
-        let removed = perception_description(&sdk.tools_list().await);
-        assert!(
-            removed.starts_with("Not available now:"),
-            "SdkAdapter::tools_list must reflect removed perception: {removed}"
-        );
-
-        // Once the driver shuts down, live fetch fails and falls back to the
-        // cached startup snapshot cleanly.
-        sdk.shutdown().await.expect("shutdown");
-        let fallback = perception_description(&sdk.tools_list().await);
-        assert_eq!(fallback, missing);
     }
 }

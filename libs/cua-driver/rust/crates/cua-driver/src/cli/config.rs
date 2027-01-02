@@ -5,16 +5,16 @@
 //! running daemon.
 
 use super::args::ConfigCommand;
-use super::{exit, print_json, tools, usage};
+use super::{client, exit, print_json, usage};
 use serde_json::{json, Value};
 
 const KEYS: &str = "max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms";
 
 pub(super) fn run(socket_path: &str, command: ConfigCommand) {
-    tools::require_daemon(socket_path, || {
+    client::require_daemon(socket_path, || {
         format!(
             "Cua Driver daemon is not running on {socket_path}.\n{}",
-            tools::daemon_start_hint(socket_path)
+            client::daemon_start_hint(socket_path)
         )
     });
 
@@ -77,7 +77,7 @@ pub(super) fn run(socket_path: &str, command: ConfigCommand) {
 }
 
 fn call(socket_path: &str, tool: &str, args: Value) -> Value {
-    let request = tools::tool_request(tool, args);
+    let request = client::tool_request(tool, args);
     let response = crate::serve::send_request(socket_path, &request).unwrap_or_else(|error| {
         eprintln!("Cua Driver daemon request on {socket_path} failed: {error}");
         exit(1);

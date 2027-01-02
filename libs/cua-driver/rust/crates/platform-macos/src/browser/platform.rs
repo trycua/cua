@@ -49,6 +49,34 @@ fn arguments(pid: i32) -> Option<Vec<String>> {
     )
 }
 
+/// The Apple team that signs a product's releases. `None` for a product
+/// without one this driver can vouch for: Chromium and Helium come from many
+/// builders, and the other vendors' teams are not recorded here.
+fn vendor_team(product: BrowserProduct) -> Option<&'static str> {
+    match product {
+        BrowserProduct::GoogleChrome => Some("EQHXZ8M8AV"),
+        BrowserProduct::MicrosoftEdge => Some("UBF8T346G9"),
+        BrowserProduct::Brave => Some("KL8N8XSYF4"),
+        _ => None,
+    }
+}
+
+/// Whether macOS vouches that the running process, not just a file at its
+/// path, carries a Developer ID signature of `team`.
+fn signed_by(pid: i32, team: &str) -> bool {
+    use security_framework::os::macos::code_signing::{
+        Flags, GuestAttributes, SecCode, SecRequirement,
+    };
+    let requirement = format!("anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
+    let Ok(requirement) = requirement.parse::<SecRequirement>() else {
+        return false;
+    };
+    let mut process = GuestAttributes::new();
+    process.set_pid(pid);
+    SecCode::copy_guest_with_attribues(None, &process, Flags::NONE)
+        .is_ok_and(|code| code.check_validity(Flags::NONE, &requirement).is_ok())
+}
+
 #[async_trait]
 impl BrowserPlatform for MacOsBrowserPlatform {
     fn executables(&self) -> Vec<PathBuf> {
@@ -173,6 +201,18 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         Ok(Box::new(child))
     }
 
+    async fn vendor_signed(&self, pid: i64, product: BrowserProduct) -> bool {
+        let Some(team) = vendor_team(product) else {
+            return true;
+        };
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || signed_by(pid, team))
+            .await
+            .unwrap_or(false)
+    }
+
     /// Chrome activates itself to show its prompt when a connection opens.
     fn prompt_activates(&self, pid: i64) -> bool {
         crate::apps::frontmost_pid().map(i64::from) != Some(pid)
@@ -191,6 +231,22 @@ mod tests {
         let _ = child.wait();
         assert_eq!(args.unwrap(), ["/bin/sleep", "30"]);
         assert_eq!(arguments(-1), None);
+    }
+
+    /// This test binary is not Chrome, whatever it is called.
+    #[tokio::test]
+    async fn a_process_without_the_vendor_signature_is_refused() {
+        let own = i64::from(std::process::id());
+        let platform = MacOsBrowserPlatform;
+        for product in [
+            BrowserProduct::GoogleChrome,
+            BrowserProduct::MicrosoftEdge,
+            BrowserProduct::Brave,
+        ] {
+            assert!(!platform.vendor_signed(own, product).await, "{product:?}");
+            assert!(!platform.vendor_signed(i64::MAX, product).await);
+        }
+        assert!(platform.vendor_signed(own, BrowserProduct::Chromium).await);
     }
 
     #[test]

@@ -238,15 +238,14 @@ pub(crate) fn pin_mta_or_warn() {
 }
 
 pub fn register_tools() -> Wire {
-    registry::build_registry(None, false, None, false)
+    registry::build_registry(false, None, false)
 }
 
 pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
-    register_tools_with_cursor_and_provider(None, cfg, false, None)
+    register_tools_for_host(cfg, false, None)
 }
 
-pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
+pub fn register_tools_for_host(
     cfg: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
@@ -256,7 +255,6 @@ pub fn register_tools_with_cursor_and_provider(
         overlay::init(cfg);
     }
     registry::build_registry(
-        provider,
         host_owns_permission_ux,
         host_bundle_id,
         cursor_overlay_enabled,

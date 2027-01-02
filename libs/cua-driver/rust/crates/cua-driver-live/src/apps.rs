@@ -6,7 +6,7 @@
 //! session's own delivery and policy, and discards the old app's view,
 //! watch and preview (`models/live_select.tla`, `Select`).
 
-use super::{call, invoke, os, structured, transport::Desktop, Driver, Live};
+use super::{call, desktop, invoke, os, structured, transport::Desktop, Driver, Live};
 use anyhow::{ensure, Context, Result};
 use cua_driver_core::os::launched_process_running;
 use serde::Deserialize;
@@ -17,24 +17,45 @@ use std::time::Duration;
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Request {
-    select: Option<u32>,
+    select: Option<Select>,
+    display: Option<String>,
     launch: Option<String>,
+    urls: Vec<String>,
     focus: bool,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(
+    untagged,
+    expecting = r#"select needs a PID from apps, or "desktop" for the whole display"#
+)]
+enum Select {
+    App(u32),
+    Desktop(Whole),
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Whole {
+    Desktop,
 }
 
 pub fn tool(launch: bool, browser: bool) -> Value {
     let mut properties = json!({
-        "select":{"type":"integer","minimum":1,"description":"Select PID for computer."},
+        "select":{"type":["integer","string"],"description":"PID to select for computer, or \"desktop\" for a whole display."},
+        "display":{"type":"string","minLength":1,"description":"Display ID from the list, with select desktop. Default: the primary one."},
         "focus":{"type":"boolean","description":"Bring selection to front with host permission."}
     });
     if launch {
         properties["launch"] = json!({"type":"string","minLength":1,
             "description":"Launch and select by name."});
+        properties["urls"] = json!({"type":"array","maxItems":20,"items":{"type":"string","minLength":1},
+            "description":"Open these with launch, or alone in the default browser."});
     }
     let description = if browser {
-        "{} lists apps, windows, available defaults and browser.cdp status. Select a PID for computer. Selection resets the view."
+        "{} lists apps, windows, displays, available defaults and browser.cdp status. Select a PID for computer, or \"desktop\" to see and point at a whole display. Selection resets the view."
     } else {
-        "{} lists apps, windows and available defaults. Selection resets the view."
+        "{} lists apps, windows, displays and available defaults. Select a PID for computer, or \"desktop\" for a whole display. Selection resets the view."
     };
     json!({
         "name":"apps",
@@ -202,7 +223,7 @@ impl Live {
         Ok(apps)
     }
 
-    async fn list(&self, desktop: &Desktop) -> Result<String> {
+    async fn list(&self, desktop: &Desktop) -> Result<(String, Value)> {
         let apps = self.listed().await?;
         let mut rows: Vec<_> = apps.iter().collect();
         rows.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
@@ -233,9 +254,9 @@ impl Live {
                         .browser_hint(access, &class, profile.as_deref(), pid, front, &app.front.1)
                         .await;
                     hint = if access.can_launch_isolated() {
-                        " Use browser for cdp=attached or endpoint=open. For endpoint_required the app must already expose CDP. Use browser({\"profile\":\"isolated\"}) for a fresh browser, or otherwise use computer."
+                        " Use browser for cdp=attached. For endpoint_required the app must already expose CDP, and the user's own profile needs profile:\"existing\". Use browser({\"profile\":\"isolated\"}) for a fresh browser, or otherwise use computer."
                     } else {
-                        " Use browser for cdp=attached. For endpoint_required the app must already expose CDP. Otherwise use computer."
+                        " Use browser for cdp=attached. For endpoint_required the app must already expose CDP, and the user's own profile needs profile:\"existing\". Otherwise use computer."
                     };
                 }
             }
@@ -244,14 +265,23 @@ impl Live {
         let mut message = format!(
             "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.{hint}{spaces}",
             json!(visible),
-            self.selected().map_or("none".to_owned(), |pid| pid.to_string())
+            desktop::selection(self)
         );
+        // A headless session has no display, and its apps are still listed.
+        let displays = self.displays().await.unwrap_or_default();
+        if !displays.is_empty() {
+            message.push_str(&format!(
+                "\ndisplays: {}. Select a whole display with {{\"select\":\"desktop\"}}.",
+                json!(displays)
+            ));
+        }
         // Window access does not grant inventory access. Use this transport's
         // own session, and leave the window list usable if discovery is denied.
-        if let Some(defaults) = self.defaults(desktop).await {
-            append_defaults(&mut message, &defaults);
-        }
-        Ok(message)
+        let defaults = self.defaults(desktop).await.unwrap_or_default();
+        append_defaults(&mut message, &defaults);
+        let data = json!({"apps":visible, "displays":displays,
+            "selected":desktop::selection(self), "default_apps":defaults});
+        Ok((message, data))
     }
 
     async fn defaults(&self, desktop: &Desktop) -> Option<Value> {
@@ -295,9 +325,16 @@ impl Live {
         ))
     }
 
-    async fn launch(&mut self, name: &str, focus: bool) -> Result<String> {
-        ensure!(!name.trim().is_empty(), "empty app name");
-        let reply = invoke(&self.driver, "launch_app", json!({"name":name})).await?;
+    async fn launch(&mut self, name: Option<&str>, urls: &[String], focus: bool) -> Result<String> {
+        let mut args = json!({});
+        if let Some(name) = name {
+            ensure!(!name.trim().is_empty(), "empty app name");
+            args["name"] = json!(name);
+        }
+        if !urls.is_empty() {
+            args["urls"] = json!(urls);
+        }
+        let reply = invoke(&self.driver, "launch_app", args).await?;
         let receipt: String = reply.text.chars().take(300).collect();
         ensure!(!reply.is_error, "launch failed: {receipt}");
         let data = structured(&reply).unwrap_or_default();
@@ -323,21 +360,51 @@ impl Live {
         self.select(pid, focus).await
     }
 
-    pub async fn apps(&mut self, request: Request, desktop: &Desktop) -> Result<String> {
-        let focus = request.focus;
+    /// The reply's text and, for a listing, the same facts as data.
+    pub async fn apps(
+        &mut self,
+        request: Request,
+        desktop: &Desktop,
+    ) -> Result<(String, Option<Value>)> {
+        let Request {
+            select,
+            display,
+            launch,
+            urls,
+            focus,
+        } = request;
+        ensure!(
+            display.is_none() || select == Some(Select::Desktop(Whole::Desktop)),
+            "display requires select:\"desktop\""
+        );
         // Refuse before launching an app or changing the selection.
         if focus {
             self.driver
                 .check_focus(desktop)
                 .map_err(anyhow::Error::msg)?;
         }
-        match (request.select, request.launch) {
-            (None, None) if focus => anyhow::bail!("focus requires select or launch"),
-            (None, None) => self.list(desktop).await,
-            (Some(pid), None) => self.select(pid, focus).await,
-            (None, Some(name)) => self.launch(&name, focus).await,
-            (Some(_), Some(_)) => anyhow::bail!("use either select or launch"),
-        }
+        let launches = launch.is_some() || !urls.is_empty();
+        let message = match select {
+            Some(_) if launches => anyhow::bail!("use either select or launch"),
+            Some(Select::App(pid)) => self.select(pid, focus).await?,
+            Some(Select::Desktop(_)) => {
+                ensure!(!focus, "focus requires an app");
+                self.select_desktop(display).await?
+            }
+            None if launches => {
+                ensure!(
+                    desktop.lists("launch_app"),
+                    "Launching is disabled by the host"
+                );
+                self.launch(launch.as_deref(), &urls, focus).await?
+            }
+            None if focus => anyhow::bail!("focus requires select or launch"),
+            None => {
+                let (message, data) = self.list(desktop).await?;
+                return Ok((message, Some(data)));
+            }
+        };
+        Ok((message, None))
     }
 }
 
@@ -448,11 +515,18 @@ mod tests {
         assert!(parse(json!({"select":7, "focus":true})).unwrap().focus);
         assert!(tool(false, true)["inputSchema"]["properties"]["focus"].is_object());
         assert!(parse(json!({"launch":"Notes"})).is_ok());
+        let opened = parse(json!({"launch":"Notes","urls":["https://a.test/"]})).unwrap();
+        assert_eq!(opened.urls, ["https://a.test/"]);
+        let whole = parse(json!({"select":"desktop","display":"left"})).unwrap();
+        assert_eq!(whole.select, Some(Select::Desktop(Whole::Desktop)));
+        assert_eq!(whole.display.as_deref(), Some("left"));
         for bad in [
             json!({"pid":7}),
             json!({"select":"7"}),
             json!({"select":-1}),
             json!({"select":7,"foreground":true}),
+            json!({"select":"Notes"}),
+            json!({"select":{"pid":7}}),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
@@ -462,7 +536,7 @@ mod tests {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            ["focus", "select"]
+            ["display", "focus", "select"]
         );
         assert!(tool(true, false)["inputSchema"]["properties"]["launch"].is_object());
     }

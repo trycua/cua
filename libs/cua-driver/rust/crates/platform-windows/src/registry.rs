@@ -3,11 +3,9 @@
 
 //! The Windows runtime registry. Other hosts expose the portable menu contract.
 
-use cua_driver_core::{wire::ProtectedConsentProvider, wire::Wire};
-use std::sync::Arc;
+use cua_driver_core::wire::Wire;
 
 pub(crate) fn build_registry(
-    provider: Option<Arc<dyn ProtectedConsentProvider>>,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
     cursor_overlay_enabled: bool,
@@ -18,7 +16,7 @@ pub(crate) fn build_registry(
             owns_permission_ux: host_owns_permission_ux,
             bundle_id: host_bundle_id,
         };
-        native::build(provider, host, cursor_overlay_enabled)
+        native::build(host, cursor_overlay_enabled)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -32,6 +30,7 @@ pub(crate) mod native {
     use super::*;
     use crate::os::{permissions::Host, target::cursor_key, Native, State};
     use cua_driver_core::window_target::WindowTargetCandidate;
+    use std::sync::Arc;
 
     fn window_target_candidates_for_pid(
         windows: impl IntoIterator<Item = crate::win32::WindowInfo>,
@@ -57,14 +56,10 @@ pub(crate) mod native {
         window_target_candidates_for_pid(crate::win32::list_windows_via_win32(Some(pid)), pid)
     }
 
-    pub(super) fn build(
-        provider: Option<Arc<dyn ProtectedConsentProvider>>,
-        host: Host,
-        cursor_overlay_enabled: bool,
-    ) -> Wire {
+    pub(super) fn build(host: Host, cursor_overlay_enabled: bool) -> Wire {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
         crate::pin_mta_or_warn();
-        let mut r = Wire::new_with_protected_consent_provider(provider);
+        let mut r = Wire::new();
         let state = State::new(None, cursor_overlay_enabled);
         r.install_desktop(
             Native {
@@ -73,17 +68,6 @@ pub(crate) mod native {
             },
             Arc::new(crate::clipboard::WindowsClipboard::new()),
         );
-        // Snapshot running PIDs directly from ToolHelp so `launch_app` ownership
-        // tracking does not trigger `list_apps`'s uncached Start Menu and WinRT
-        // package catalog scan on every launch (#9740). Fail closed (`None`) if
-        // the snapshot returns no processes.
-        r.set_running_pids_resolver(Arc::new(|| {
-            let pids: std::collections::BTreeSet<i64> = crate::win32::list_processes()
-                .into_iter()
-                .filter_map(|p| (p.pid != 0).then_some(i64::from(p.pid)))
-                .collect();
-            (!pids.is_empty()).then(|| pids.into_iter().collect())
-        }));
         cursor_overlay::tools::bind_sessions(&mut r, state.cursor_registry.clone());
         cua_driver_core::observations::register_runtime_store(&state.snapshots);
         cua_driver_core::video::set_video_backend(|output_path| {

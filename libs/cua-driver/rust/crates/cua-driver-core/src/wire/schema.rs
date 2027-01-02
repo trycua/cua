@@ -46,7 +46,6 @@ impl ToolDef {
         // contract. The legacy map remains only for runtime-only tools.
         let input_schema = advertised_runtime_input_schema(&self.name, &self.input_schema);
         let caps = advertised_capabilities_for(&self.name, &input_schema);
-        let risk = super::risk_metadata_json(&self.name);
         let mut entry = serde_json::json!({
             "name": self.name,
             "description": self.description,
@@ -58,7 +57,6 @@ impl ToolDef {
                 "openWorldHint": self.open_world,
             },
             "capabilities": caps,
-            "risk": risk,
         });
         // Advertise the refusal envelope alongside the success shape. MCP
         // holds every `structuredContent` we emit — refusals included — to
@@ -578,7 +576,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
             "screen.capture",
             "screen.capture.window",
         ],
-        "parse_visual_regions" => &["screen.perception.visual_regions"],
 
         // ── apps / windows ───────────────────────────────────────────
         "launch_app" => &["app.launch"],

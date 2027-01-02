@@ -116,9 +116,6 @@ impl Observation {
             )
         };
         let epoch = page.settled(None).await.ok_or_else(stale)?;
-        engine
-            .authorize_origin(&caller.restrictions, cdp, tab)
-            .await?;
         let read = async |method: &str, params: Value| {
             if let Some(dialog) = page.dialog() {
                 return Err(blocked(&dialog));
@@ -157,11 +154,8 @@ impl Observation {
         } else {
             None
         };
-        // A navigation or a revoked binding must not publish any of these
+        // A navigation or an ended binding must not publish any of these
         // pixels to the session, even if every CDP command succeeded.
-        engine
-            .authorize_origin(&caller.restrictions, cdp, tab)
-            .await?;
         engine.tab(&caller.session, &window.id, &tab.tab_id)?;
         if page.epoch() != Some(epoch) {
             return Err(stale().into());

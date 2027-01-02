@@ -29,7 +29,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, wayland_input_route, CaseSpec, Delivery, DriverRoute,
     Evidence, Observation, OracleKind, RefusalCode, Scope, Targeting,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver};
 
 fn harness_exe() -> std::path::PathBuf {
     std::env::var("HARNESS_GTK3_EXE")
@@ -56,7 +56,7 @@ fn desktop_input_route() -> DriverRoute {
 
 /// niri does not report where tiled windows are, so it takes desktop-scope
 /// points only as pixels of the latest `get_desktop_state` screenshot.
-fn desktop_screenshot_on_niri(driver: &mut McpDriver, session: &str) {
+fn desktop_screenshot_on_niri(driver: &mut DaemonDriver, session: &str) {
     if !(platform_linux::wayland::is_wayland() && platform_linux::wayland::niri::is_session()) {
         return;
     }
@@ -87,7 +87,8 @@ fn desktop_scope_windowless_click_lands_on_control() {
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");
         let desktop_session = format!("{cell_id}-desktop");
@@ -175,7 +176,8 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");
         let desktop_session = format!("{cell_id}-desktop");
@@ -300,7 +302,8 @@ fn desktop_scope_hotkey_releases_modifiers() {
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");
         let desktop_session = format!("{cell_id}-desktop");
@@ -415,7 +418,8 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
         case
     };
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named(cell_id).expect("start source-built Linux driver");
+        let mut driver =
+            DaemonDriver::spawn_named(cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let window_session = format!("{cell_id}-window");
         let desktop_session = format!("{cell_id}-desktop");

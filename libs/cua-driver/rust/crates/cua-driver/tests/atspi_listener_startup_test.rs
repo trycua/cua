@@ -39,7 +39,6 @@ fn serve_command(
             "--socket",
             daemon_socket.to_str().expect("UTF-8 daemon socket"),
             "--no-overlay",
-            "--no-permissions-gate",
         ])
         .envs(state.env())
         .env("DBUS_SESSION_BUS_ADDRESS", session_bus_address)

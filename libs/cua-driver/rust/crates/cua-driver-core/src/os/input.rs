@@ -250,17 +250,55 @@ impl<B: Os> Input<B, Click> {
         })
     }
 
-    /// Recording precedes admission. Use the named image's own transform even
-    /// if a newer screenshot has since replaced the window's default scale.
+    /// Recording precedes admission, so it maps the point on its own.
     pub(crate) fn recording_point(&self, os: &B) -> Option<(f64, f64)> {
+        self.native_points(os, &[]).ok()?.pop()
+    }
+}
+
+impl<B: Os, T> Input<B, T> {
+    /// The snapshot and row of the control a token named.
+    pub(crate) fn row(&self) -> Option<(u32, usize)> {
+        match &self.element {
+            ResolvedElement::None => None,
+            ResolvedElement::Element {
+                snapshot_id,
+                element_index,
+                ..
+            } => Some((*snapshot_id, *element_index)),
+        }
+    }
+
+    /// This input's own point, or the whole `path`, in native units, without
+    /// spending the screenshot it names. Uses the named image's own transform
+    /// even if a newer screenshot has replaced the window's default scale.
+    pub(crate) fn native_points(
+        &self,
+        os: &B,
+        path: &[(f64, f64)],
+    ) -> Result<Vec<(f64, f64)>, Refusal> {
         use crate::capture_runtime::CaptureTarget;
-        let (x, y) = self.point?;
+        let points = match (path, &self.point) {
+            ([], None) => return Ok(Vec::new()),
+            ([], Some(point)) => vec![*point],
+            (path, _) => path.to_vec(),
+        };
+        let unknown = || {
+            Refusal::new(
+                super::RefusalCode::InvalidArguments,
+                "The screenshot behind this point is not this session's, or is of another target.",
+            )
+        };
         if let Some(id) = &self.call.capture_id {
-            let captures = os.captures()?;
-            let binding = captures.session_binding(self.call.session()).ok()?;
-            let capture = captures
-                .read_for_perception(id.parse().ok()?, &binding)
-                .ok()?;
+            let captures = os.captures().ok_or_else(unknown)?;
+            let binding = captures
+                .session_binding(self.call.session())
+                .map_err(|_| unknown())?;
+            let capture = id
+                .parse()
+                .ok()
+                .and_then(|id| captures.read(id, &binding).ok())
+                .ok_or_else(unknown)?;
             let matches = match capture.target() {
                 CaptureTarget::Desktop { display_id, .. } => {
                     self.desktop && display_id == self.call.display_id()
@@ -270,20 +308,27 @@ impl<B: Os> Input<B, Click> {
                 }
                 CaptureTarget::BrowserTab { .. } => false,
             };
-            return matches.then(|| capture.screenshot_to_action().apply(x, y));
+            if !matches {
+                return Err(unknown());
+            }
+            let transform = capture.screenshot_to_action();
+            return Ok(points
+                .into_iter()
+                .map(|(x, y)| transform.apply(x, y))
+                .collect());
         }
         if self.desktop || self.call.desktop_frame {
-            return Some((x, y));
+            return Ok(points);
         }
         let scale = os
             .snapshots()
-            .screenshot_scale(self.pid as i32, self.window_id, &self.call)
-            .ok()?;
-        Some((x * scale, y * scale))
+            .screenshot_scale(self.pid as i32, self.window_id, &self.call)?;
+        Ok(points
+            .into_iter()
+            .map(|(x, y)| (x * scale, y * scale))
+            .collect())
     }
-}
 
-impl<B: Os, T> Input<B, T> {
     /// A named capture is independent of the latest frame in this session.
     /// A click can instead supply its already-verified size at its native
     /// hit-test and defer spending the id for an accessibility-only attempt.

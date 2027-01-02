@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{spawn_in_job, ChildReaper, Driver, McpDriver};
+use cua_driver_testkit::{spawn_in_job, ChildReaper, DaemonDriver, Driver};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
@@ -52,7 +52,7 @@ fn foreground_type_text_round_trips_through_notepad_save() {
     assert!(t2.contains("\r\n") && t2.contains('\n') && t2.contains("ASCII-CR-A-13\r"));
     assert!(t2.contains("二等座") && t2.contains('🙂') && t2.contains('🚀'));
 
-    let mut driver = McpDriver::spawn_named("notepad-foreground-type-text")
+    let mut driver = DaemonDriver::spawn_named("notepad-foreground-type-text")
         .expect("build cua-driver or set CUA_TEST_DRIVER_BIN");
     for trial in 0..TRIALS {
         round_trip(&mut driver, trial, "t1", T1);
@@ -66,7 +66,7 @@ fn foreground_type_text_round_trips_through_notepad_save() {
 #[test]
 #[ignore]
 fn background_key_chord_is_refused_without_typing_the_bare_key() {
-    let mut driver = McpDriver::spawn_named("notepad-background-key-chord")
+    let mut driver = DaemonDriver::spawn_named("notepad-background-key-chord")
         .expect("build cua-driver or set CUA_TEST_DRIVER_BIN");
     let (_dir, path, pid, hwnd, _kill) = open_notepad(&mut driver, "cua7711");
     let typed = driver.call(
@@ -106,7 +106,7 @@ fn background_key_chord_is_refused_without_typing_the_bare_key() {
 }
 
 fn open_notepad(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     stem: &str,
 ) -> (tempfile::TempDir, std::path::PathBuf, u32, u64, ChildReaper) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -127,7 +127,7 @@ fn open_notepad(
     (dir, path, pid, hwnd, kill)
 }
 
-fn save(driver: &mut McpDriver, pid: u32, hwnd: u64, label: &str) {
+fn save(driver: &mut DaemonDriver, pid: u32, hwnd: u64, label: &str) {
     // Notepad's Save accelerator is under a closed File menu, so hotkey's UIA walk misses it.
     let saved = driver.call(
         "press_key",
@@ -144,7 +144,7 @@ fn save(driver: &mut McpDriver, pid: u32, hwnd: u64, label: &str) {
     );
 }
 
-fn round_trip(driver: &mut McpDriver, trial: usize, label: &str, text: &str) {
+fn round_trip(driver: &mut DaemonDriver, trial: usize, label: &str, text: &str) {
     let (_dir, path, pid, hwnd, _kill) = open_notepad(driver, &format!("cua4830-{label}-{trial}"));
     let typed = driver.call(
         "type_text",

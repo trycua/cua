@@ -5,8 +5,8 @@ use super::*;
 use crate::{
     command::Pixels,
     driver::Life,
+    policy::HostPolicy,
     protocol::ToolResult,
-    restrictions::{Decision, PermissionMode, Restrictions},
     session::{self, SessionEndReason, DEFAULT_SESSION_IDLE_TTL},
     tool_args::parse_typed_input,
 };
@@ -57,7 +57,7 @@ pub(crate) trait Bound: Send + Sync {
     fn end(&self, reason: SessionEndReason);
     fn end_idle(&self, ttl: Duration);
     fn recording_active(&self) -> bool;
-    fn permits_lifecycle(&self, name: &str, args: &Value) -> bool;
+    fn permits(&self, name: &str) -> bool;
     async fn invoke(&self, name: &str, args: Value, pixels: Pixels, view: bool) -> ToolResult;
 }
 fn failure(code: &str, reason: &str) -> ToolResult {
@@ -82,9 +82,9 @@ impl Wire {
             })
     }
 
-    /// Deny-only daemon control. Pin the exact session before releasing the
-    /// map lock so a concurrent restart cannot redirect this revocation.
-    pub fn revoke_session(&self, label: &str) -> Result<usize, String> {
+    /// End one session from the daemon's own controls. Pin it before releasing
+    /// the map lock so a concurrent restart cannot redirect this.
+    pub fn stop_session(&self, label: &str) -> Result<usize, String> {
         let target = self
             .sessions
             .lock()
@@ -130,6 +130,8 @@ impl Wire {
         self.route(name, args, None, Pixels::Native, false, None)
             .await
     }
+    /// The driver's own page snapshot for `browser`, which a host sees as the
+    /// read-only verb `browser_view` instead of a script the caller wrote.
     pub async fn invoke_browser_view(&self, args: Value, owner: Option<&str>) -> ToolResult {
         self.route("browser_cdp", args, owner, Pixels::Screenshot, true, None)
             .await
@@ -171,8 +173,8 @@ impl Wire {
             "start_session" | "get_session" | "list_sessions" | "end_session"
         );
         if lifecycle
-            && (self.driver.base().decision(name, &args) != Decision::Allow
-                || delegated.is_some_and(|s| !s.permits_lifecycle(name, &args)))
+            && (!self.driver.policy().allows_tool(name)
+                || delegated.is_some_and(|s| !s.permits(name)))
         {
             return protected_refusal("permission_denied", "session operation denied");
         }
@@ -217,10 +219,7 @@ impl Wire {
                     || binding.life().expired()
                     || !existing.is_some_and(|s| Arc::ptr_eq(s, binding))
                 {
-                    return protected_refusal(
-                        "permission_denied",
-                        "session authorization expired or revoked",
-                    );
+                    return protected_refusal("permission_denied", "session expired or ended");
                 }
             } else if existing.is_some_and(|s| s.life().delegated() && !s.life().finished()) {
                 return protected_refusal(
@@ -276,15 +275,8 @@ impl Wire {
             } else {
                 let revived = existing.is_some();
                 let s = self.driver.clone().session(
-                    Life::new(
-                        id.clone(),
-                        owner,
-                        label.clone(),
-                        None,
-                        self.driver.base().idle_timeout(),
-                    ),
-                    Restrictions::default(),
-                    self.mode,
+                    Life::new(id.clone(), owner, label.clone(), None, None),
+                    HostPolicy::default(),
                 );
                 session::track(&s);
                 map.insert(id.clone(), s.clone());
@@ -373,34 +365,15 @@ impl Wire {
         }
         ended
     }
+    /// A session only its handle can use, for one host connection.
     pub fn create_trusted_session(
         self: &Arc<Self>,
-        r: DelegatedSessionRequest,
-    ) -> Result<BoundSession, SessionAuthorizationError> {
-        use SessionAuthorizationError::*;
-        let ceiling = self.ceiling.as_ref().ok_or(DelegationDisabled)?;
-        if !ceiling.modes.contains(&r.mode) {
-            return Err(ModeOutsideCeiling);
-        }
-        if r.ttl.is_zero()
-            || r.idle_ttl.is_zero()
-            || r.ttl > ceiling.ttl
-            || r.idle_ttl > ceiling.idle
-            || r.idle_ttl > r.ttl
-        {
+        r: TrustedSessionRequest,
+    ) -> Result<BoundSession, TrustedSessionError> {
+        use TrustedSessionError::*;
+        if r.ttl.is_zero() || r.idle_ttl.is_zero() || r.idle_ttl > r.ttl {
             return Err(InvalidTtl);
         }
-        let restrictions = r
-            .capability_manifest
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
-        if r.mode == PermissionMode::Bounded && !restrictions.bounded() {
-            return Err(MissingBoundedManifest);
-        }
-        restrictions
-            .validate_for_mode(r.mode)
-            .map_err(|_| InvalidManifest)?;
         let mut sessions = self.sessions.lock().unwrap();
         if !self.is_running() {
             return Err(RuntimeUnavailable);
@@ -423,8 +396,7 @@ impl Wire {
                 Some(r.ttl),
                 Some(r.idle_ttl),
             ),
-            restrictions,
-            r.mode,
+            r.policy,
         );
         session::track(&session);
         sessions.insert(id, session.clone());
@@ -434,6 +406,26 @@ impl Wire {
         })
     }
 }
+/// What a trusted host asks for when it opens a session of its own.
+pub struct TrustedSessionRequest {
+    pub public_session: String,
+    pub transport_session: String,
+    pub ttl: Duration,
+    pub idle_ttl: Duration,
+    /// Limits of this session, on top of the runtime's.
+    pub policy: HostPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TrustedSessionError {
+    #[error("the owning runtime is not accepting new sessions")]
+    RuntimeUnavailable,
+    #[error("the public or transport session is already bound to a live session")]
+    SessionAlreadyBound,
+    #[error("session and idle TTLs must be non-zero, and idle no longer than the session")]
+    InvalidTtl,
+}
+
 pub struct BoundSession {
     session: Arc<dyn Bound>,
     wire: Arc<Wire>,

@@ -16,7 +16,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 type Handle = *mut c_void;
 
@@ -97,11 +97,7 @@ fn ping() -> PathBuf {
 #[ignore = "launches a console process on the interactive desktop"]
 fn elevated_driver_launches_apps_with_a_standard_user_token() {
     let driver_rid = integrity_rid(unsafe { GetCurrentProcess() });
-    let mut driver = McpDriver::spawn_with_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-    ])
-    .expect("test Driver failed to start");
+    let mut driver = DaemonDriver::spawn().expect("test Driver failed to start");
     let ping = ping();
 
     for (route, start_minimized) in [("shell", false), ("direct", true)] {

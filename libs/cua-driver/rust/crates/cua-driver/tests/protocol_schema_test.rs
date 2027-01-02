@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure `tools/list` schema-shape assertions.
+//! Schema-shape assertions on the typed primitives SDK hosts call.
 //!
 //! These never invoke a tool — they only inspect the advertised schemas: that
 //! every tool keeps its top-level schema provider-compatible, that every
@@ -12,7 +12,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::DaemonDriver;
 use std::collections::BTreeSet;
 
 /// Gemini function calling accepts `enum` only on string schemas and rejects
@@ -45,22 +45,27 @@ fn assert_string_enums(value: &serde_json::Value, path: &str) {
     }
 }
 
-#[test]
-fn tools_list_schema_shape() {
-    let mut d = RawDriver::spawn().expect("spawn source-built driver for schema test");
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
+/// The typed primitives of this platform, as the SDK lists them. No daemon and
+/// no runtime: nothing here can act.
+fn inventory() -> serde_json::Value {
+    let options = cua_driver_sdk::DriverHostOptions {
+        cursor: cursor_overlay::CursorConfig::default(),
+        host_owns_permission_ux: false,
+        host_bundle_id: None,
+        prepare_desktop_environment: false,
+        register_host_tools: None,
+        policy: Default::default(),
+        policy_hook: None,
+        activity_observer: None,
+    };
+    cua_driver_sdk::CuaDriver::inspect_host_tools(options)
+}
 
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-    let list_resp = d.recv();
-    let tools = list_resp["result"]["tools"]
-        .as_array()
-        .expect("tools array");
-    assert!(!tools.is_empty(), "tools/list must not be empty");
-    assert!(
-        list_resp["result"]["nextCursor"].is_null(),
-        "unread tool page"
-    );
+#[test]
+fn primitive_schemas_keep_their_shape() {
+    let list = inventory();
+    let tools = list["tools"].as_array().expect("tools array");
+    assert!(!tools.is_empty(), "the inventory must not be empty");
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -69,10 +74,6 @@ fn tools_list_schema_shape() {
     assert!(
         names.contains("run_steps"),
         "runtime-only batch tool missing"
-    );
-    assert!(
-        names.contains("check_for_update"),
-        "host update tool missing"
     );
     let platform = if cfg!(target_os = "macos") {
         cua_driver_contract::Platform::Macos
@@ -96,7 +97,7 @@ fn tools_list_schema_shape() {
         &tools
             .iter()
             .find(|tool| tool["name"] == name)
-            .unwrap_or_else(|| panic!("{name} not found in tools/list"))["inputSchema"]
+            .unwrap_or_else(|| panic!("{name} not found in the inventory"))["inputSchema"]
             ["properties"]
     };
     let mut undocumented = Vec::new();
@@ -174,7 +175,7 @@ fn tools_list_schema_shape() {
     let browser_state = tools
         .iter()
         .find(|tool| tool["name"] == "get_browser_state")
-        .expect("get_browser_state not found in tools/list");
+        .expect("get_browser_state not found in the inventory");
     assert_eq!(
         browser_state["annotations"]["readOnlyHint"], true,
         "get_browser_state must remain side-effect free"
@@ -230,7 +231,7 @@ fn tools_list_schema_shape() {
         let tool = tools
             .iter()
             .find(|tool| tool["name"] == name)
-            .unwrap_or_else(|| panic!("{name} not found in tools/list"));
+            .unwrap_or_else(|| panic!("{name} not found in the inventory"));
         assert_eq!(
             tool["annotations"]["readOnlyHint"], false,
             "{name} must remain a mutation"
@@ -306,7 +307,7 @@ fn tools_list_schema_shape() {
     let lw = tools
         .iter()
         .find(|t| t["name"] == "list_windows")
-        .expect("list_windows not found in tools/list");
+        .expect("list_windows not found in the inventory");
     assert!(
         lw["inputSchema"]["properties"]["on_screen_only"].is_object(),
         "list_windows schema missing on_screen_only: {:?}",
@@ -334,34 +335,20 @@ fn tools_list_schema_shape() {
     assert!(properties("invoke_menu")["element_token"].is_null());
 }
 
-fn update_cursor(mut driver: RawDriver) -> serde_json::Value {
-    driver.send(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {}
-    }));
-    driver.recv();
-
-    driver.send(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "set_agent_cursor",
-            "arguments": {
-                "session": "schema-cursor",
-                "enabled": false,
-                "badge": {"show_session_label": false}
-            }
-        }
-    }));
-    driver.recv()
+fn update_cursor(mut driver: DaemonDriver) -> serde_json::Value {
+    driver.call_raw(
+        "set_agent_cursor",
+        serde_json::json!({
+            "session": "schema-cursor",
+            "enabled": false,
+            "badge": {"show_session_label": false}
+        }),
+    )
 }
 
 #[test]
 fn live_cursor_settings_require_a_renderer() {
-    let response = update_cursor(RawDriver::spawn().expect("spawn source-built driver"));
+    let response = update_cursor(DaemonDriver::spawn().expect("spawn source-built driver"));
     assert_eq!(response["result"]["isError"], true);
     let refusal = &response["result"]["structuredContent"];
     assert_eq!(refusal["code"], "facility_unavailable");
@@ -372,7 +359,7 @@ fn live_cursor_settings_require_a_renderer() {
 #[ignore = "host desktop: requires a running overlay on an isolated display"]
 fn cursor_settings_are_applied() {
     let response = update_cursor(
-        RawDriver::spawn_with_overlay_and_env(&[]).expect("spawn driver with overlay"),
+        DaemonDriver::spawn_with_overlay_and_env(&[]).expect("spawn driver with overlay"),
     );
     assert!(
         !response["result"]["isError"].as_bool().unwrap_or(false),

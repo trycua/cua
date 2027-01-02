@@ -13,9 +13,9 @@ use cua_driver_contract::{
     DragInput, EndSessionInput, EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput,
     GetSessionInput, GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput,
     ListAppsOutput, ListSessionsInput, ListSessionsOutput, ListWindowsInput, ListWindowsOutput,
-    ParseVisualRegionsInput, PressKeyInput, ScreenLockInput, ScrollInput, SessionOutput,
-    SetAgentCursorInput, SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput,
-    ToolInput, ToolOutput, TypeTextInput, WindowStateOutput,
+    PressKeyInput, ScreenLockInput, ScrollInput, SessionOutput, SetAgentCursorInput,
+    SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput,
+    ToolOutput, TypeTextInput, WindowStateOutput,
 };
 pub use cua_driver_contract::{
     ActiveContext, BrowserEngineFamily, BrowserPage, BrowserTab, BrowserTabSelection,
@@ -29,17 +29,18 @@ use cua_driver_core::daemon::{
 use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
 pub use cua_driver_core::{
-    CaptureFilter, DefaultApps, ExcludedAppsPolicy, PreferredApp, PreferredAppSource,
+    CaptureFilter, DefaultApps, ExcludedAppsPolicy, HostAction, HostDecision, HostElement,
+    HostPolicy, HostPolicyHook, PreferredApp, PreferredAppSource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use thiserror::Error;
 
 mod abi;
 mod activity_observer;
-mod authorization_host;
 mod embedded;
+mod policy_hook;
 pub mod remote;
 pub mod remote_foreign;
 pub mod remote_mcp;
@@ -50,11 +51,11 @@ mod service_session;
 pub mod worker;
 use abi::{NativeAbiDriver, NativeAbiSession};
 pub use activity_observer::{DriverActivityEvent, DriverActivityKind, DriverActivityObserver};
-pub use authorization_host::{
-    DriverAuthorizationAction, DriverAuthorizationDecision, DriverAuthorizationHost,
-    DriverAuthorizationHostError, DriverAuthorizationRequest,
-};
 pub use embedded::*;
+pub use policy_hook::{
+    DriverPolicyAction, DriverPolicyDecision, DriverPolicyHook, DriverPolicyHookError,
+    DriverPolicyPoint,
+};
 use remote::{DriverEnvelopeChannel, RemoteBoundSession, RemoteDriverClient};
 pub use remote_mcp::{
     open_mcp_driver_channel, DriverServiceHeader, DriverServiceRequest, DriverServiceResponse,
@@ -63,30 +64,6 @@ pub use remote_mcp::{
 use runtime::RuntimeOptions;
 use service_session::ServiceSessionClient;
 use worker::{ActionCompletion, PrivateWorkerClient};
-
-static PERCEPTION_CLIENT_RESOLVER: OnceLock<
-    Arc<dyn cua_driver_core::perception_client::PerceptionClientResolver>,
-> = OnceLock::new();
-
-/// Configure the binary-owned resolver for optional installed perception.
-/// Every runtime consults it per `parse_visual_regions` request, so installing
-/// or removing the worker takes effect on a running Driver. Language SDKs
-/// without a binary host retain the typed unavailable tool.
-#[doc(hidden)]
-pub fn configure_perception_client_resolver(
-    resolver: Arc<dyn cua_driver_core::perception_client::PerceptionClientResolver>,
-) {
-    let _ = PERCEPTION_CLIENT_RESOLVER.set(resolver);
-}
-
-pub(crate) fn configured_perception_client(
-) -> cua_driver_core::perception_client::PerceptionClientHandle {
-    use cua_driver_core::perception_client::{PerceptionClient, PerceptionClientHandle};
-    PERCEPTION_CLIENT_RESOLVER.get().map_or_else(
-        || PerceptionClientHandle::fixed(PerceptionClient::unavailable()),
-        |resolver| PerceptionClientHandle::live(resolver.clone()),
-    )
-}
 
 fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     let sessions = cua_driver_core::session::list_session_snapshots_with_prefix(
@@ -323,10 +300,18 @@ impl CuaDriver {
 
     /// Local operator control only. Never dispatched as a tool or forwarded to another host.
     #[doc(hidden)]
-    pub fn local_revoke_session(&self, label: &str) -> Result<usize, String> {
+    pub fn local_stop_session(&self, label: &str) -> Result<usize, String> {
         self.local_runtime()
             .ok_or("local driver unavailable")?
-            .revoke_session(label)
+            .stop_session(label)
+    }
+
+    /// What the host allows this runtime, for an adapter that decides what to
+    /// offer. Every call is checked again.
+    pub fn host_policy(&self) -> HostPolicy {
+        self.local_runtime()
+            .map(|runtime| runtime.policy().clone())
+            .unwrap_or_default()
     }
 
     /// Trusted Rust-host lookup against the embedded registry. Unlike
@@ -468,75 +453,83 @@ pub struct DriverOptions {
     pub claude_code_compatibility: bool,
 }
 
-/// Permission mode chosen by trusted host code for a runtime or session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionPermissionMode {
-    Standard,
-    Bounded,
-    Unrestricted,
+/// Limits a host fixes on its runtime. They can only take away from what the
+/// process's own policy files allow. For a say in single actions, pass a
+/// [`DriverPolicyHook`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct DriverPolicy {
+    /// Input addressed to a display instead of a window.
+    #[uniffi(default = true)]
+    pub desktop: bool,
+    /// Input that activates a window or moves the real pointer.
+    #[uniffi(default = true)]
+    pub foreground: bool,
+    /// Attaching to a browser that runs the user's own profile.
+    #[uniffi(default = true)]
+    pub existing_browser_profiles: bool,
+    /// Input that can answer an operating-system security prompt. Only for a
+    /// disposable machine.
+    #[uniffi(default = false)]
+    pub security_prompts: bool,
+    #[uniffi(default = [])]
+    pub disabled_tools: Vec<String>,
+    #[uniffi(default = None)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_apps: Option<ExcludedAppsPolicy>,
 }
 
-impl SessionPermissionMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Bounded => "bounded",
-            Self::Unrestricted => "unrestricted",
+impl Default for DriverPolicy {
+    fn default() -> Self {
+        Self {
+            desktop: true,
+            foreground: true,
+            existing_browser_profiles: true,
+            security_prompts: false,
+            disabled_tools: Vec::new(),
+            excluded_apps: None,
         }
     }
 }
 
-/// Immutable authorization ceiling supplied before a runtime accepts actions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
-pub struct RuntimeAuthorizationOptions {
-    pub allowed_modes: Vec<SessionPermissionMode>,
-    /// Mode inherited by calls made through the released `CuaDriver` object
-    /// rather than a trusted session-bound action surface.
-    pub compatibility_mode: SessionPermissionMode,
-    /// Optional in standard and unrestricted; required when compatibility mode is bounded.
-    #[uniffi(default = None)]
-    pub compatibility_capability_manifest_path: Option<String>,
-    pub unrestricted_acknowledged: bool,
-    pub max_session_ttl_seconds: u64,
-    pub max_idle_ttl_seconds: u64,
-}
-
-/// Additive configured-runtime constructor options. Existing callers continue
-/// to use [`DriverOptions`] and inherit the compatibility session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+/// Options for [`CuaDriver::create_configured`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ConfiguredDriverOptions {
-    pub authorization: RuntimeAuthorizationOptions,
+    pub policy: DriverPolicy,
 }
 
-fn configured_driver_options_json(options: &ConfiguredDriverOptions) -> Value {
-    let allowed_modes = options
-        .authorization
-        .allowed_modes
-        .iter()
-        .map(|mode| mode.as_str())
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "authorization": {
-            "allowed_modes": allowed_modes,
-            "compatibility_mode": options.authorization.compatibility_mode.as_str(),
-            "compatibility_capability_manifest_path": options.authorization.compatibility_capability_manifest_path.clone(),
-            "unrestricted_acknowledged": options.authorization.unrestricted_acknowledged,
-            "max_session_ttl_seconds": options.authorization.max_session_ttl_seconds,
-            "max_idle_ttl_seconds": options.authorization.max_idle_ttl_seconds,
-        }
-    })
+impl ConfiguredDriverOptions {
+    /// The limits as the runtime applies them, for a Rust host that builds
+    /// [`DriverHostOptions`] itself.
+    pub fn host_policy(&self) -> Result<HostPolicy, DriverError> {
+        serde_json::to_value(&self.policy)
+            .map_err(|error| error.to_string())
+            .and_then(HostPolicy::from_value)
+            .map_err(|reason| DriverError::Configuration { reason })
+    }
+
+    fn to_native(&self) -> Value {
+        serde_json::json!({"policy": self.policy})
+    }
 }
 
-/// Trusted host request for one immutable, connection-bound action surface.
+/// Trusted host request for one connection-bound action surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct TrustedSessionOptions {
     pub public_session: String,
-    pub mode: SessionPermissionMode,
     pub ttl_seconds: u64,
     pub idle_ttl_seconds: u64,
-    #[uniffi(default = None)]
-    pub capability_manifest_path: Option<String>,
+}
+
+impl TrustedSessionOptions {
+    fn to_native(&self, transport: Option<&str>) -> Value {
+        serde_json::json!({
+            "public_session": self.public_session,
+            "ttl_seconds": self.ttl_seconds,
+            "idle_ttl_seconds": self.idle_ttl_seconds,
+            "transport_session": transport,
+        })
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -672,10 +665,11 @@ pub struct DriverHostOptions {
     /// Temporary compatibility hook for daemon-only administrative tools.
     /// Desktop operations must live behind the typed SDK contract instead.
     pub register_host_tools: Option<fn(&mut cua_driver_core::wire::Wire)>,
-    /// Constructor-only authorization surface supplied by a trusted Rust
-    /// host. It is never exposed through UniFFI, MCP, CLI arguments, or
-    /// transport metadata.
-    pub authorization_host: Option<Arc<dyn DriverAuthorizationHost>>,
+    /// Limits on top of the policy files the process started with.
+    pub policy: HostPolicy,
+    /// Asked about every action before it is delivered. Constructor-only:
+    /// never exposed through MCP, CLI arguments, or transport metadata.
+    pub policy_hook: Option<Arc<dyn HostPolicyHook>>,
     /// Optional content-free activity callback supplied by a trusted host.
     pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
@@ -741,7 +735,6 @@ macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
             get_desktop_state: GetDesktopStateInput,
-            parse_visual_regions: ParseVisualRegionsInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
             hover: HoverInput,
@@ -1004,36 +997,29 @@ impl CuaDriver {
         create_with_policy(serde_json::json!({"excluded_apps": policy}))
     }
 
-    /// Load the same restrictions document accepted by CUA_DRIVER_POLICY_FILE.
+    /// Load the same policy document as `CUA_DRIVER_POLICY_FILE`.
     #[uniffi::constructor]
     pub fn create_with_policy_file(path: String) -> Result<Arc<Self>, DriverError> {
         create_with_policy(serde_json::json!({"policy_file": path}))
     }
 
-    /// Create a same-process runtime with an explicit immutable authorization
-    /// ceiling. This is a trusted host constructor and is not exposed as an
-    /// agent tool. Existing `create()` callers remain unchanged.
+    /// Create a same-process runtime under a fixed host policy. This is a
+    /// trusted host constructor and is not exposed as an agent tool.
     #[uniffi::constructor]
     pub fn create_configured(options: ConfiguredDriverOptions) -> Result<Arc<Self>, DriverError> {
-        create_configured_for_client(options, DaemonClientKind::Unknown)
+        create_configured_for_client(options, None, None, DaemonClientKind::Unknown)
     }
 
-    /// Create a configured same-process runtime with an optional residual
-    /// authorization callback supplied by trusted embedding-host code.
+    /// Create a configured runtime that asks `hook` about every action.
     ///
-    /// The callback object is immutable runtime configuration. Applications
-    /// must not expose it to an agent or implement it using ordinary MCP
-    /// elicitation, model-visible stdio, or an auto-accepting callback.
+    /// The hook is trusted host code. Do not expose it to an agent, and do not
+    /// answer `confirm` from model-visible channels.
     #[uniffi::constructor]
-    pub fn create_configured_with_authorization_host(
+    pub fn create_configured_with_policy_hook(
         options: ConfiguredDriverOptions,
-        host: Arc<dyn DriverAuthorizationHost>,
+        hook: Arc<dyn DriverPolicyHook>,
     ) -> Result<Arc<Self>, DriverError> {
-        create_configured_with_authorization_host_for_client(
-            options,
-            host,
-            DaemonClientKind::Unknown,
-        )
+        create_configured_for_client(options, Some(hook), None, DaemonClientKind::Unknown)
     }
 
     /// Create a configured same-process runtime with a content-free activity
@@ -1043,37 +1029,32 @@ impl CuaDriver {
         options: ConfiguredDriverOptions,
         observer: Arc<dyn DriverActivityObserver>,
     ) -> Result<Arc<Self>, DriverError> {
-        create_configured_with_activity_observer_for_client(
-            options,
-            observer,
-            DaemonClientKind::Unknown,
-        )
+        create_configured_for_client(options, None, Some(observer), DaemonClientKind::Unknown)
     }
 
-    /// Create a configured same-process runtime with both residual
-    /// authorization and content-free activity callbacks.
+    /// Create a configured same-process runtime with both host callbacks.
     #[uniffi::constructor]
     pub fn create_configured_with_host_integrations(
         options: ConfiguredDriverOptions,
-        host: Arc<dyn DriverAuthorizationHost>,
+        hook: Arc<dyn DriverPolicyHook>,
         observer: Arc<dyn DriverActivityObserver>,
     ) -> Result<Arc<Self>, DriverError> {
-        create_configured_with_host_integrations_for_client(
+        create_configured_for_client(
             options,
-            host,
-            observer,
+            Some(hook),
+            Some(observer),
             DaemonClientKind::Unknown,
         )
     }
 
-    /// Language-package entry point for a configured protected-host runtime.
+    /// Language-package entry point for a runtime with a policy hook.
     #[uniffi::constructor]
-    pub fn create_configured_with_authorization_host_and_client_kind(
+    pub fn create_configured_with_policy_hook_and_client_kind(
         options: ConfiguredDriverOptions,
-        host: Arc<dyn DriverAuthorizationHost>,
+        hook: Arc<dyn DriverPolicyHook>,
         client_kind: SdkClientKind,
     ) -> Result<Arc<Self>, DriverError> {
-        create_configured_with_authorization_host_for_client(options, host, client_kind.into())
+        create_configured_for_client(options, Some(hook), None, client_kind.into())
     }
 
     /// Language-package entry point for a configured activity-observer runtime.
@@ -1083,23 +1064,18 @@ impl CuaDriver {
         observer: Arc<dyn DriverActivityObserver>,
         client_kind: SdkClientKind,
     ) -> Result<Arc<Self>, DriverError> {
-        create_configured_with_activity_observer_for_client(options, observer, client_kind.into())
+        create_configured_for_client(options, None, Some(observer), client_kind.into())
     }
 
     /// Language-package entry point for both trusted host callbacks.
     #[uniffi::constructor]
     pub fn create_configured_with_host_integrations_and_client_kind(
         options: ConfiguredDriverOptions,
-        host: Arc<dyn DriverAuthorizationHost>,
+        hook: Arc<dyn DriverPolicyHook>,
         observer: Arc<dyn DriverActivityObserver>,
         client_kind: SdkClientKind,
     ) -> Result<Arc<Self>, DriverError> {
-        create_configured_with_host_integrations_for_client(
-            options,
-            host,
-            observer,
-            client_kind.into(),
-        )
+        create_configured_for_client(options, Some(hook), Some(observer), client_kind.into())
     }
 
     /// Language-package entry point for an explicitly configured runtime.
@@ -1108,7 +1084,7 @@ impl CuaDriver {
         options: ConfiguredDriverOptions,
         client_kind: SdkClientKind,
     ) -> Result<Arc<Self>, DriverError> {
-        create_configured_for_client(options, client_kind.into())
+        create_configured_for_client(options, None, None, client_kind.into())
     }
 
     /// Language-package entry point for the same-process runtime. The wrapper
@@ -1189,11 +1165,6 @@ impl CuaDriver {
 }
 
 fn create_with_policy(options: Value) -> Result<Arc<CuaDriver>, DriverError> {
-    cua_driver_core::restrictions::validate_startup_authorization().map_err(|e| {
-        DriverError::Configuration {
-            reason: e.to_string(),
-        }
-    })?;
     Ok(Arc::new(CuaDriver {
         backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(options)?)),
         client_kind: DaemonClientKind::Unknown,
@@ -1204,11 +1175,6 @@ fn create_for_client(
     _options: Option<DriverOptions>,
     client_kind: DaemonClientKind,
 ) -> Result<Arc<CuaDriver>, DriverError> {
-    cua_driver_core::restrictions::validate_startup_authorization().map_err(|error| {
-        DriverError::Configuration {
-            reason: format!("authorization configuration is invalid: {error}"),
-        }
-    })?;
     Ok(Arc::new(CuaDriver {
         backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(
             serde_json::json!({}),
@@ -1219,66 +1185,16 @@ fn create_for_client(
 
 fn create_configured_for_client(
     options: ConfiguredDriverOptions,
+    hook: Option<Arc<dyn DriverPolicyHook>>,
+    observer: Option<Arc<dyn DriverActivityObserver>>,
     client_kind: DaemonClientKind,
 ) -> Result<Arc<CuaDriver>, DriverError> {
-    let native_options = configured_driver_options_json(&options);
     Ok(Arc::new(CuaDriver {
-        backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_configured(
-            native_options,
+        backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_with_host(
+            options.to_native(),
+            hook.map(policy_hook::adapt),
+            observer,
         )?)),
-        client_kind,
-    }))
-}
-
-fn create_configured_with_authorization_host_for_client(
-    options: ConfiguredDriverOptions,
-    host: Arc<dyn DriverAuthorizationHost>,
-    client_kind: DaemonClientKind,
-) -> Result<Arc<CuaDriver>, DriverError> {
-    let provider = authorization_host::SdkDriverAuthorizationHost::new(host);
-    Ok(Arc::new(CuaDriver {
-        backend: DriverBackend::Embedded(Arc::new(
-            NativeAbiDriver::create_configured_with_authorization_provider(
-                configured_driver_options_json(&options),
-                provider,
-                None,
-            )?,
-        )),
-        client_kind,
-    }))
-}
-
-fn create_configured_with_activity_observer_for_client(
-    options: ConfiguredDriverOptions,
-    observer: Arc<dyn DriverActivityObserver>,
-    client_kind: DaemonClientKind,
-) -> Result<Arc<CuaDriver>, DriverError> {
-    Ok(Arc::new(CuaDriver {
-        backend: DriverBackend::Embedded(Arc::new(
-            NativeAbiDriver::create_configured_with_activity_observer(
-                configured_driver_options_json(&options),
-                observer,
-            )?,
-        )),
-        client_kind,
-    }))
-}
-
-fn create_configured_with_host_integrations_for_client(
-    options: ConfiguredDriverOptions,
-    host: Arc<dyn DriverAuthorizationHost>,
-    observer: Arc<dyn DriverActivityObserver>,
-    client_kind: DaemonClientKind,
-) -> Result<Arc<CuaDriver>, DriverError> {
-    let provider = authorization_host::SdkDriverAuthorizationHost::new(host);
-    Ok(Arc::new(CuaDriver {
-        backend: DriverBackend::Embedded(Arc::new(
-            NativeAbiDriver::create_configured_with_authorization_provider(
-                configured_driver_options_json(&options),
-                provider,
-                Some(observer),
-            )?,
-        )),
         client_kind,
     }))
 }
@@ -1323,25 +1239,10 @@ impl CuaDriver {
     /// Return the canonical platform tool inventory without creating an
     /// action-capable runtime.
     ///
-    /// Rust transport adapters use this only for finite metadata commands such
-    /// as `list-tools`, `describe`, and `dump-docs`. The returned definitions
-    /// cannot dispatch actions, own sessions, or bypass interactive-desktop
-    /// admission.
+    /// For documentation and contract checks. The returned definitions cannot
+    /// dispatch actions, own sessions, or bypass interactive-desktop admission.
     pub fn inspect_host_tools(options: DriverHostOptions) -> Value {
-        runtime::tool_inventory(RuntimeOptions {
-            restrictions: None,
-            cursor: options.cursor,
-            host_owns_permission_ux: options.host_owns_permission_ux,
-            host_bundle_id: options.host_bundle_id,
-            prepare_desktop_environment: options.prepare_desktop_environment,
-            register_host_tools: options.register_host_tools,
-            authorization_ceiling: None,
-            compatibility_authorization: None,
-            authorization_host: authorization_host::SdkDriverAuthorizationHost::adapt(
-                options.authorization_host,
-            ),
-            activity_observer: options.activity_observer,
-        })
+        runtime::tool_inventory(options.into())
     }
 
     /// Rust-only constructor for a transport adapter that exchanges generated
@@ -1355,24 +1256,16 @@ impl CuaDriver {
         }))
     }
 
-    /// Rust host API for an action surface already bound to one trusted
-    /// immutable authorization context.
+    /// Rust host API for a session only its handle can use.
     pub fn create_trusted_session(
         &self,
         options: TrustedSessionOptions,
     ) -> Result<Arc<CuaDriverSession>, DriverError> {
         match &self.backend {
             DriverBackend::Embedded(runtime) => {
-                let native_options = serde_json::json!({
-                    "public_session": options.public_session,
-                    "mode": options.mode.as_str(),
-                    "ttl_seconds": options.ttl_seconds,
-                    "idle_ttl_seconds": options.idle_ttl_seconds,
-                    "capability_manifest_path": options.capability_manifest_path,
-                });
                 Ok(Arc::new(CuaDriverSession {
                     backend: SessionBackend::Embedded(Arc::new(
-                        runtime.create_session(native_options)?,
+                        runtime.create_session(options.to_native(None))?,
                     )),
                 }))
             }
@@ -1427,14 +1320,7 @@ impl CuaDriver {
                 reason: "trusted-session transport identity must not be empty".into(),
             });
         }
-        let native_options = serde_json::json!({
-            "public_session": options.public_session,
-            "mode": options.mode.as_str(),
-            "ttl_seconds": options.ttl_seconds,
-            "idle_ttl_seconds": options.idle_ttl_seconds,
-            "capability_manifest_path": options.capability_manifest_path,
-            "transport_session": transport_session,
-        });
+        let native_options = options.to_native(Some(transport_session));
         Ok(Arc::new(CuaDriverSession {
             backend: SessionBackend::Embedded(Arc::new(runtime.create_session(native_options)?)),
         }))
@@ -1471,94 +1357,25 @@ impl CuaDriver {
     pub fn try_create_for_host(options: DriverHostOptions) -> Result<Arc<Self>, DriverError> {
         Ok(Arc::new(Self {
             backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
-                RuntimeOptions {
-                    restrictions: None,
-                    cursor: options.cursor,
-                    host_owns_permission_ux: options.host_owns_permission_ux,
-                    host_bundle_id: options.host_bundle_id,
-                    prepare_desktop_environment: options.prepare_desktop_environment,
-                    register_host_tools: options.register_host_tools,
-                    authorization_ceiling: None,
-                    compatibility_authorization: None,
-                    authorization_host: authorization_host::SdkDriverAuthorizationHost::adapt(
-                        options.authorization_host,
-                    ),
-                    activity_observer: options.activity_observer,
-                },
+                options.into(),
             )?)),
             client_kind: DaemonClientKind::Unknown,
         }))
     }
+}
 
-    /// Construct a runtime for a service adapter that can bind trusted
-    /// sessions after authenticating an accepted connection.
-    ///
-    /// The service's existing process mode remains the compatibility mode and
-    /// the only delegated mode. Mixed ceilings require the explicit configured
-    /// constructor and are never inferred from a caller request.
-    pub fn try_create_service_for_host(
-        options: DriverHostOptions,
-    ) -> Result<Arc<Self>, DriverError> {
-        let mode =
-            cua_driver_core::restrictions::configured_permission_mode().map_err(|error| {
-                DriverError::Configuration {
-                    reason: format!("authorization configuration is invalid: {error}"),
-                }
-            })?;
-        let manifest = cua_driver_core::restrictions::configured_capability_manifest()
-            .map_err(|error| DriverError::Configuration { reason: error })?;
-        let ceiling = cua_driver_core::wire::SessionModeCeiling::for_trusted_sessions(
-            [mode],
-            mode == cua_driver_core::restrictions::PermissionMode::Unrestricted,
-            std::time::Duration::from_secs(24 * 60 * 60),
-            std::time::Duration::from_secs(60 * 60),
-        )
-        .map_err(|reason| DriverError::Configuration { reason })?;
-        Ok(Arc::new(Self {
-            backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
-                RuntimeOptions {
-                    restrictions: None,
-                    cursor: options.cursor,
-                    host_owns_permission_ux: options.host_owns_permission_ux,
-                    host_bundle_id: options.host_bundle_id,
-                    prepare_desktop_environment: options.prepare_desktop_environment,
-                    register_host_tools: options.register_host_tools,
-                    authorization_ceiling: Some(ceiling),
-                    compatibility_authorization: Some((mode, manifest)),
-                    authorization_host: authorization_host::SdkDriverAuthorizationHost::adapt(
-                        options.authorization_host,
-                    ),
-                    activity_observer: options.activity_observer,
-                },
-            )?)),
-            client_kind: DaemonClientKind::Unknown,
-        }))
-    }
-
-    /// Construct an explicitly authorized runtime with native host facilities
-    /// such as the cursor overlay. Directly supervised private workers use
-    /// this Rust-only entry point; generated-language callers cannot inject
-    /// host callbacks.
-    pub fn try_create_configured_for_host(
-        options: ConfiguredDriverOptions,
-        host: DriverHostOptions,
-    ) -> Result<Arc<Self>, DriverError> {
-        let native_options = configured_driver_options_json(&options);
-        Ok(Arc::new(Self {
-            backend: DriverBackend::Embedded(Arc::new(
-                NativeAbiDriver::create_configured_for_host(
-                    native_options,
-                    host.cursor,
-                    host.host_owns_permission_ux,
-                    host.host_bundle_id,
-                    host.prepare_desktop_environment,
-                    host.register_host_tools,
-                    authorization_host::SdkDriverAuthorizationHost::adapt(host.authorization_host),
-                    host.activity_observer,
-                )?,
-            )),
-            client_kind: DaemonClientKind::Unknown,
-        }))
+impl From<DriverHostOptions> for RuntimeOptions {
+    fn from(options: DriverHostOptions) -> Self {
+        Self {
+            policy: options.policy,
+            cursor: options.cursor,
+            host_owns_permission_ux: options.host_owns_permission_ux,
+            host_bundle_id: options.host_bundle_id,
+            prepare_desktop_environment: options.prepare_desktop_environment,
+            register_host_tools: options.register_host_tools,
+            policy_hook: options.policy_hook,
+            activity_observer: options.activity_observer,
+        }
     }
 }
 
@@ -2353,7 +2170,6 @@ mod tests {
     mod native_windows;
     use super::*;
     #[cfg(unix)]
-    use cua_driver_contract::{ParseVisualRegionsOutput, VisualParseError};
     #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
     #[cfg(unix)]
@@ -2408,17 +2224,7 @@ mod tests {
     }
 
     fn configured_standard_driver() -> Arc<CuaDriver> {
-        CuaDriver::create_configured(ConfiguredDriverOptions {
-            authorization: RuntimeAuthorizationOptions {
-                allowed_modes: vec![SessionPermissionMode::Standard],
-                compatibility_mode: SessionPermissionMode::Standard,
-                compatibility_capability_manifest_path: None,
-                unrestricted_acknowledged: false,
-                max_session_ttl_seconds: 60,
-                max_idle_ttl_seconds: 30,
-            },
-        })
-        .unwrap()
+        CuaDriver::create_configured(ConfiguredDriverOptions::default()).unwrap()
     }
 
     #[cfg(target_os = "windows")]
@@ -2656,20 +2462,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activity_observer_receives_only_content_free_authorization_metadata() {
+    async fn activity_observer_receives_only_content_free_metadata() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         let observer = Arc::new(RecordingActivityObserver::default());
         let driver = CuaDriver::create_configured_with_activity_observer(
-            ConfiguredDriverOptions {
-                authorization: RuntimeAuthorizationOptions {
-                    allowed_modes: vec![SessionPermissionMode::Standard],
-                    compatibility_mode: SessionPermissionMode::Standard,
-                    compatibility_capability_manifest_path: None,
-                    unrestricted_acknowledged: false,
-                    max_session_ttl_seconds: 60,
-                    max_idle_ttl_seconds: 30,
-                },
-            },
+            ConfiguredDriverOptions::default(),
             observer.clone(),
         )
         .unwrap();
@@ -2681,25 +2478,14 @@ mod tests {
 
         let events = observer.events.lock().unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, DriverActivityKind::AuthorizedAction);
+        assert_eq!(events[0].kind, DriverActivityKind::ActionSucceeded);
         assert_eq!(events[0].tool_name, "health_report");
-        assert_eq!(events[0].risk_class, "r0");
         assert!(events[0].public_session.is_none());
         assert!(events[0].refusal_code.is_none());
     }
 
     fn configured_unrestricted_driver() -> Arc<CuaDriver> {
-        CuaDriver::create_configured(ConfiguredDriverOptions {
-            authorization: RuntimeAuthorizationOptions {
-                allowed_modes: vec![SessionPermissionMode::Unrestricted],
-                compatibility_mode: SessionPermissionMode::Unrestricted,
-                compatibility_capability_manifest_path: None,
-                unrestricted_acknowledged: true,
-                max_session_ttl_seconds: 60,
-                max_idle_ttl_seconds: 30,
-            },
-        })
-        .unwrap()
+        CuaDriver::create_configured(ConfiguredDriverOptions::default()).unwrap()
     }
 
     struct SlowHostTool;
@@ -2805,7 +2591,8 @@ mod tests {
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: Some(register_trusted_cancellation_tool),
-            authorization_host: None,
+            policy: HostPolicy::default(),
+            policy_hook: None,
             activity_observer: None,
         })
         .unwrap();
@@ -2852,7 +2639,8 @@ mod tests {
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: None,
-            authorization_host: None,
+            policy: HostPolicy::default(),
+            policy_hook: None,
             activity_observer: None,
         });
         assert!(inventory["tools"]
@@ -2946,7 +2734,8 @@ mod tests {
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: Some(register_slow_host_tool),
-            authorization_host: None,
+            policy: HostPolicy::default(),
+            policy_hook: None,
             activity_observer: None,
         })
         .unwrap();
@@ -3006,7 +2795,7 @@ mod tests {
 
         assert!(result.is_error);
         assert_eq!(result.error_code.as_deref(), Some("permission_denied"));
-        assert!(result.text.contains("authorization process"));
+        assert!(result.text.contains("Cua Driver itself"));
         let structured: Value =
             serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -3020,36 +2809,19 @@ mod tests {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         let hook_baseline = cua_driver_core::session::session_end_hook_count();
         let first = configured_standard_driver();
-        let second = CuaDriver::create_configured(ConfiguredDriverOptions {
-            authorization: RuntimeAuthorizationOptions {
-                allowed_modes: vec![
-                    SessionPermissionMode::Standard,
-                    SessionPermissionMode::Unrestricted,
-                ],
-                compatibility_mode: SessionPermissionMode::Standard,
-                compatibility_capability_manifest_path: None,
-                unrestricted_acknowledged: true,
-                max_session_ttl_seconds: 60,
-                max_idle_ttl_seconds: 30,
-            },
-        })
-        .unwrap();
+        let second = CuaDriver::create_configured(ConfiguredDriverOptions::default()).unwrap();
         let first_session = first
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "same-public-label".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             })
             .unwrap();
         let second_session = second
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "same-public-label".into(),
-                mode: SessionPermissionMode::Unrestricted,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -3189,10 +2961,8 @@ mod tests {
         let session = driver
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-lifecycle-ttl".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 2,
-                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -3223,34 +2993,20 @@ mod tests {
     #[tokio::test]
     async fn authorization_expiry_in_one_runtime_does_not_affect_another() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let expiring = CuaDriver::create_configured(ConfiguredDriverOptions {
-            authorization: RuntimeAuthorizationOptions {
-                allowed_modes: vec![SessionPermissionMode::Standard],
-                compatibility_mode: SessionPermissionMode::Standard,
-                compatibility_capability_manifest_path: None,
-                unrestricted_acknowledged: false,
-                max_session_ttl_seconds: 2,
-                max_idle_ttl_seconds: 2,
-            },
-        })
-        .unwrap();
+        let expiring = CuaDriver::create_configured(ConfiguredDriverOptions::default()).unwrap();
         let stable = configured_standard_driver();
         let expiring_session = expiring
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "expiry-isolation".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 1,
                 idle_ttl_seconds: 1,
-                capability_manifest_path: None,
             })
             .unwrap();
         let stable_session = stable
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "expiry-isolation".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -3281,10 +3037,8 @@ mod tests {
             let session = driver
                 .create_trusted_session(TrustedSessionOptions {
                     public_session: format!("close-race-{iteration}"),
-                    mode: SessionPermissionMode::Standard,
                     ttl_seconds: 60,
                     idle_ttl_seconds: 30,
-                    capability_manifest_path: None,
                 })
                 .unwrap();
             let barrier = Arc::new(tokio::sync::Barrier::new(3));
@@ -3320,27 +3074,12 @@ mod tests {
     #[tokio::test]
     async fn trusted_session_is_bound_in_memory_and_rejects_public_id_substitution() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = CuaDriver::create_configured(ConfiguredDriverOptions {
-            authorization: RuntimeAuthorizationOptions {
-                allowed_modes: vec![
-                    SessionPermissionMode::Standard,
-                    SessionPermissionMode::Unrestricted,
-                ],
-                compatibility_mode: SessionPermissionMode::Standard,
-                compatibility_capability_manifest_path: None,
-                unrestricted_acknowledged: true,
-                max_session_ttl_seconds: 60,
-                max_idle_ttl_seconds: 30,
-            },
-        })
-        .unwrap();
+        let driver = CuaDriver::create_configured(ConfiguredDriverOptions::default()).unwrap();
         let session = driver
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-a".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             })
             .unwrap();
 
@@ -3379,20 +3118,16 @@ mod tests {
         assert!(matches!(
             driver.create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-a".into(),
-                mode: SessionPermissionMode::Unrestricted,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             }),
             Err(DriverError::Configuration { .. })
         ));
         let unrestricted = driver
             .create_trusted_session(TrustedSessionOptions {
                 public_session: "trusted-b".into(),
-                mode: SessionPermissionMode::Unrestricted,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             })
             .unwrap();
         let unrestricted_result = unrestricted
@@ -3454,75 +3189,6 @@ mod tests {
         );
         assert_eq!(request["observation_origin"], "direct");
         assert_eq!(request["client_kind"], "python_sdk");
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn visual_parse_call_preserves_success_and_error_dtos() {
-        let mut output: Value = serde_json::from_str(include_str!(
-            "../../cua-driver-contract/tests/fixtures/parse-visual-regions-output-full-v1.json"
-        ))
-        .unwrap();
-        output["capture"]["capture_id"] = "capture-123".into();
-        let response = serde_json::json!({
-            "ok": true,
-            "result": {
-                "content": [{"type": "text", "text": "parsed"}],
-                "structuredContent": output,
-                "isError": false
-            }
-        });
-        let (_directory, socket, server) = serve_once(response);
-        let driver =
-            CuaDriver::connect_with_client_kind(Some(socket), SdkClientKind::Typescript).unwrap();
-        let result = driver
-            .parse_visual_regions(ParseVisualRegionsInput {
-                capture_id: "capture-123".into(),
-                options: cua_driver_contract::ParseVisualRegionsOptions::default(),
-            })
-            .await
-            .unwrap();
-        let structured = result.structured_json.as_deref().unwrap();
-        let decoded: ParseVisualRegionsOutput = serde_json::from_str(structured).unwrap();
-        decoded.validate().unwrap();
-        assert_eq!(decoded.schema, "cua.visual_regions_v1");
-        assert_eq!(decoded.capture.capture_id, "capture-123");
-        let request = server.join().unwrap();
-        assert_eq!(request["name"], "parse_visual_regions");
-        assert_eq!(
-            request["args"],
-            serde_json::json!({"capture_id": "capture-123", "options": {}})
-        );
-        assert_eq!(request["client_kind"], "typescript_sdk");
-
-        let response = serde_json::json!({
-            "ok": true,
-            "result": {
-                "content": [{"type": "text", "text": "not installed"}],
-                "structuredContent": {
-                    "code": "not_installed",
-                    "message": "the optional cua-perception extension is not installed",
-                    "retryable": false
-                },
-                "isError": true
-            }
-        });
-        let (_directory, socket, server) = serve_once(response);
-        let driver = CuaDriver::connect(Some(socket)).unwrap();
-        let result = driver
-            .parse_visual_regions(ParseVisualRegionsInput {
-                capture_id: "capture-123".into(),
-                options: cua_driver_contract::ParseVisualRegionsOptions::default(),
-            })
-            .await
-            .unwrap();
-        assert!(result.is_error);
-        assert_eq!(result.error_code.as_deref(), Some("not_installed"));
-        let error: VisualParseError =
-            serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
-        error.validate().unwrap();
-        assert!(!error.retryable);
-        assert_eq!(server.join().unwrap()["name"], "parse_visual_regions");
     }
 
     #[test]
@@ -3825,10 +3491,8 @@ mod tests {
         let session = driver
             .create_remote_trusted_session(TrustedSessionOptions {
                 public_session: "remote-bound".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             })
             .await
             .unwrap();
@@ -4041,10 +3705,8 @@ mod tests {
         let error = match driver
             .create_remote_trusted_session(TrustedSessionOptions {
                 public_session: "must-not-bind".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             })
             .await
         {

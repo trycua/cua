@@ -312,7 +312,7 @@ impl Command {
         let os = session.os.clone();
         let policy = session.exclusions.clone();
         let generation = session.life.generation.clone();
-        let prompt = PromptInput::for_mode(session.mode);
+        let prompt = PromptInput::allowed(session.policy.security_prompts);
         let process = os.processes(pid.into()).await;
         let stamp = process.as_ref().and_then(|p| p.start_time);
         let executable = process.as_ref().and_then(|p| p.executable.clone());

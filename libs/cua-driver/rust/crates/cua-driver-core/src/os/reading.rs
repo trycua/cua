@@ -94,6 +94,7 @@ type Project = dyn for<'q> FnOnce(
 pub struct TreeRows {
     pub(crate) empty: bool,
     pub(crate) actionable: bool,
+    pub(crate) names: crate::observations::RowNames,
     pub(crate) project: Box<Project>,
 }
 
@@ -106,6 +107,17 @@ impl TreeRows {
         Self {
             empty: nodes.is_empty(),
             actionable: nodes.iter().any(|n| row(n).index.is_some()),
+            names: nodes
+                .iter()
+                .map(&row)
+                .filter_map(|node| {
+                    let element = crate::HostElement {
+                        role: Some(node.role.to_owned()),
+                        label: node.label.or(node.name).map(str::to_owned),
+                    };
+                    Some((node.index?, element))
+                })
+                .collect(),
             project: Box::new(move |snapshot, query, visible, text_only| {
                 let rows = nodes.iter().map(&row);
                 let projection = Projection::new(rows, snapshot, query, visible, text_only);

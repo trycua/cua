@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::OracleKind;
 use cua_driver_testkit::observer::{DesktopObserver, NativeObserver, TargetWindow, TargetZ};
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, spawn_in_job, DaemonDriver, Driver, ToolResponse};
 use serde_json::json;
 
-fn launch(driver: &mut McpDriver) -> TargetWindow {
+fn launch(driver: &mut DaemonDriver) -> TargetWindow {
     let child = spawn_in_job(
         Command::new(harness_app("harness-gtk3", "CuaTestHarness.Gtk3"))
             .stdout(Stdio::null())
@@ -46,7 +46,7 @@ fn launch(driver: &mut McpDriver) -> TargetWindow {
     }
 }
 
-fn snapshot(driver: &mut McpDriver, target: TargetWindow) -> ToolResponse {
+fn snapshot(driver: &mut DaemonDriver, target: TargetWindow) -> ToolResponse {
     let state = driver.call(
         "get_window_state",
         json!({"pid": target.pid, "window_id": target.native_id}),
@@ -74,7 +74,7 @@ fn native_window_capture_and_background_ax_keep_exact_identity() {
         std::env::var("CUA_DRIVER_RS_ENABLE_WAYLAND").as_deref(),
         Ok("1")
     );
-    let mut driver = McpDriver::spawn_named_with_overlay("hyprland-native-observation")
+    let mut driver = DaemonDriver::spawn_named_with_overlay("hyprland-native-observation")
         .expect("exact-candidate Driver is required");
     let target = launch(&mut driver);
     snapshot(&mut driver, target);

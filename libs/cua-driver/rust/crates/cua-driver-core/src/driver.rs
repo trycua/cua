@@ -8,21 +8,20 @@ use crate::{
     capture_runtime::CaptureService,
     command::{Call, Target},
     observations::{Observations, SnapshotPayload},
-    os::{CursorAnswer, DeliveryOutcome, Did, Launched, PermissionReport, Pid, Place, Terminated},
+    os::{CursorAnswer, DeliveryOutcome, Did, Launched, PermissionReport, Place, Terminated},
+    policy::{self, HostAction, HostDecision, HostPolicy, HostPolicyHook},
     protocol::ToolResult,
     recording::{DispatchClick, StopBy},
-    restrictions::{Arguments, Decision, Evidence, PermissionMode, Restrictions},
     security_prompt::PromptInput,
     session::{self, SessionEndReason},
-    wire::{self, protected_refusal, ConsentRequest, Operation, Services},
+    wire::{self, protected_refusal, Operation, Services},
 };
 use crate::{
     engine::NativeCommand,
     os::{Button, Click, Hold, Input, Os, Sent},
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     sync::{atomic::AtomicU64, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -30,7 +29,8 @@ use std::{
 pub struct Driver<O: Os> {
     pub(crate) os: O,
     pub(crate) services: Services,
-    pub(crate) restrictions: Restrictions,
+    pub(crate) policy: HostPolicy,
+    pub(crate) hook: policy::HookSlot,
     ui_tree_revision: Arc<AtomicU64>,
     buttons: [Arc<tokio::sync::Mutex<()>>; 3],
 }
@@ -40,46 +40,37 @@ pub struct SnapshotRing<S: SnapshotPayload> {
     pub(crate) frames: crate::coordinate_space::Frames,
 }
 impl<O: Os> Driver<O> {
-    pub fn new(os: O, restrictions: Restrictions) -> Self {
+    pub fn new(os: O, policy: HostPolicy) -> Self {
         Self {
             os,
-            restrictions,
+            policy,
+            hook: Default::default(),
             services: Services::new(),
             ui_tree_revision: Arc::default(),
             buttons: Default::default(),
         }
     }
-    pub fn session(self: &Arc<Self>, restrictions: Restrictions) -> Arc<Session<O>> {
+    pub fn session(self: &Arc<Self>, policy: HostPolicy) -> Arc<Session<O>> {
         let id = format!(
             "__cua_runtime_{}:{}",
             self.services.instance,
             uuid::Uuid::new_v4()
         );
-        let session = self.open(
-            Life::new(id.clone(), id, None, None, None),
-            restrictions,
-            PermissionMode::Standard,
-        );
+        let session = self.open(Life::new(id.clone(), id, None, None, None), policy);
         session::track(&(session.clone() as Arc<dyn crate::wire::Bound>));
         session
     }
-    pub(crate) fn open(
-        self: &Arc<Self>,
-        life: Life,
-        restrictions: Restrictions,
-        mode: PermissionMode,
-    ) -> Arc<Session<O>> {
+    pub(crate) fn open(self: &Arc<Self>, life: Life, policy: HostPolicy) -> Arc<Session<O>> {
         let rows = Observations::scoped(&life.id, self.ui_tree_revision.clone());
         let captures = Arc::new(CaptureService::default());
         let os = self.os.bind(rows.clone(), captures.clone());
-        let restrictions = self.restrictions.intersect(&restrictions);
+        let policy = self.policy.intersect(&policy);
         Arc::new(Session {
             driver: self.clone(),
             os,
             life,
-            mode,
-            exclusions: restrictions.exclusions(),
-            restrictions,
+            exclusions: policy.exclusions(),
+            policy,
             snapshots: SnapshotRing {
                 rows,
                 captures,
@@ -89,16 +80,6 @@ impl<O: Os> Driver<O> {
     }
 }
 
-#[derive(Default)]
-struct GrantSet {
-    approvals: HashMap<String, Instant>,
-    launched_apps: HashMap<Pid, ProcessFingerprint>,
-}
-pub struct Grant {
-    pub(crate) session: String,
-    pub(crate) key: String,
-    pub(crate) expires: Instant,
-}
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Phase {
     Open,
@@ -110,7 +91,6 @@ struct SessionState {
     phase: Phase,
     in_flight: usize,
     last: Instant,
-    grants: GrantSet,
     held: Vec<(Button, tokio::sync::OwnedMutexGuard<()>)>,
     reason: SessionEndReason,
     failures: Vec<session::SessionCleanupFailure>,
@@ -148,7 +128,6 @@ impl Life {
                 phase: Phase::Open,
                 in_flight: 0,
                 last: now,
-                grants: Default::default(),
                 held: Vec::new(),
                 reason: SessionEndReason::Unknown,
                 failures: vec![],
@@ -211,9 +190,8 @@ pub struct Session<O: Os> {
     pub(crate) driver: Arc<Driver<O>>,
     pub(crate) os: O,
     pub(crate) life: Life,
-    pub(crate) mode: PermissionMode,
-    pub(crate) restrictions: Restrictions,
-    pub(crate) exclusions: Option<Arc<crate::restrictions::Exclusions>>,
+    pub(crate) policy: HostPolicy,
+    pub(crate) exclusions: Option<Arc<policy::Exclusions>>,
     pub(crate) snapshots: SnapshotRing<O::Snapshot>,
 }
 struct CallGuard<'a, O: Os>(&'a Session<O>);
@@ -230,7 +208,6 @@ impl<O: Os> Drop for Session<O> {
 #[derive(Debug)]
 pub enum Refusal {
     SessionEnded,
-    NeedsConsent(Box<ConsentRequest>),
     Denied(String),
     Failed(Box<ToolResult>),
 }
@@ -278,13 +255,14 @@ pub struct Command<O: Os> {
     pub(crate) source: Source<NativeCommand<O>>,
     pub(crate) cursor: crate::cursor_events::Activity,
     pub(crate) read_only: bool,
+    /// The driver's own page snapshot, not a command the caller wrote.
     pub(crate) internal_view: bool,
 }
-/// The wire keeps its normalized arguments for arbitrary policy keys and
-/// host callbacks. For a direct request, borrow fields from the owned action.
+/// The normalized arguments of a wire call, or how to write them for a direct
+/// request, which only a host's hook or an armed recorder needs.
 pub(crate) enum Source<A> {
     Wire(Value),
-    Native(fn(&A) -> Arguments<'_>),
+    Native(fn(&A) -> Value),
 }
 pub(crate) enum Body<O: Os> {
     Native(NativeCommand<O>),
@@ -293,10 +271,6 @@ pub(crate) enum Body<O: Os> {
     ScreenLock(cua_driver_contract::ScreenLockInput),
     Read(cua_driver_contract::ClipboardReadInput),
     Write(cua_driver_contract::ClipboardWriteInput),
-    Perceive(
-        cua_driver_contract::ParseVisualRegionsInput,
-        crate::capture_runtime::CaptureBinding,
-    ),
     Browser(crate::browser::BrowserCommand),
     Config(bool),
     Health(crate::health_report::HealthQuery),
@@ -304,7 +278,7 @@ pub(crate) enum Body<O: Os> {
     Stop,
     Recording,
     Steps(crate::batch_tools::Plan),
-    Host(Call, wire::HostBrowser),
+    Host(Call),
 }
 impl<O: Os> Body<O> {
     /// Whether its input may reach a security prompt.
@@ -350,7 +324,6 @@ impl<O: Os> Session<O> {
             return;
         }
         state.phase = Phase::Cleaning;
-        state.grants = GrantSet::default();
         let held = std::mem::take(&mut state.held);
         drop(state);
         let mut failures = Vec::new();
@@ -475,21 +448,6 @@ impl<O: Os> Session<O> {
             }
         })
     }
-    pub fn grant(&self, g: Grant) -> Result<(), Refusal> {
-        let mut state = self.life.state.lock().unwrap();
-        if state.phase != Phase::Open {
-            return Err(Refusal::SessionEnded);
-        }
-        if g.session != self.life.generation || g.expires <= Instant::now() {
-            return Err(Refusal::Denied("invalid or expired approval".into()));
-        }
-        state
-            .grants
-            .approvals
-            .retain(|_, expiration| *expiration > Instant::now());
-        state.grants.approvals.insert(g.key, g.expires);
-        Ok(())
-    }
     pub(crate) fn retain_call(&self) -> bool {
         let mut state = self.life.state.lock().unwrap();
         if state.phase != Phase::Open || state.in_flight == 0 {
@@ -508,24 +466,19 @@ impl<O: Os> Session<O> {
                 .life
                 .idle
                 .is_some_and(|ttl| state.last.elapsed() >= ttl)
-            || self.restrictions.is_expired()
         {
-            return Err(
-                protected_refusal("permission_denied", "session authorization expired").into(),
-            );
+            return Err(protected_refusal("permission_denied", "session expired").into());
         }
         state.in_flight += 1;
         Ok(CallGuard(self))
     }
+    /// The host's limits on one action: what the driver never does, the fixed
+    /// policy, then the host's hook.
     async fn authorize(&self, cmd: &mut Command<O>) -> Result<Option<ProcessFingerprint>, Refusal> {
         let name = cmd.name.as_str();
         let pid = cmd.target.pid;
-        let attach = cmd.existing_profile();
-        let services = &self.driver.services;
         if pid == Some(i64::from(std::process::id())) {
-            return Err(Refusal::Denied(
-                "cannot target the authorization process".into(),
-            ));
+            return Err(Refusal::Denied("cannot target Cua Driver itself".into()));
         }
         if cmd.prompts_os_permission && self.os.capabilities().prompts_for_permissions {
             return Err(protected_refusal(
@@ -534,138 +487,106 @@ impl<O: Os> Session<O> {
             )
             .into());
         }
-        let kill = name == "kill_app";
-        let process = match pid {
-            Some(pid) if kill || self.restrictions.bounded() || attach => {
-                self.os.processes(pid).await
-            }
-            _ => None,
-        };
-        let launched = process.as_ref().is_some_and(|p| {
-            p.start_time.is_some()
-                && self
-                    .life
-                    .state
-                    .lock()
-                    .unwrap()
-                    .grants
-                    .launched_apps
-                    .get(&Pid(p.pid as u32))
-                    .is_some_and(|old| old.matches(p))
-        });
-        if kill && self.mode == PermissionMode::Standard && !launched {
-            return Err(protected_refusal(
-                "foreign_process_termination_denied",
-                "only a process launched by this session can be terminated in standard mode",
-            )
-            .into());
+        self.policy
+            .admit(name, cmd.desktop_input(), cmd.foreground())
+            .map_err(ToolResult::from)?;
+        if cmd.existing_profile() && !self.policy.existing_browser_profiles {
+            let message =
+                "The host policy does not allow attaching to an existing browser profile.";
+            return Err(ToolResult::from(policy::denied(message.to_owned())).into());
         }
-        if kill
-            && self.mode != PermissionMode::Unrestricted
-            && process.as_ref().is_none_or(|p| p.start_time.is_none())
-        {
-            return Err(Refusal::Denied("cannot identify process instance".into()));
-        }
-        let bundle = if self.restrictions.bounded() {
-            pid.and_then(|p| self.os.app_bundle(p as u32).bundle_id)
-        } else {
-            None
-        };
-        let facts = Evidence {
-            launched,
-            process: process.as_ref(),
-            internal_view: cmd.internal_view,
-            bundle: bundle.as_deref(),
-        };
-        let decision = self
-            .restrictions
-            .check_under(&self.driver.restrictions, name, cmd.arguments(), &facts)
-            .map_err(Refusal::Denied)?;
-        if self.restrictions.bounded() {
-            if let Some(tab) = cmd.browser_tab() {
-                let engine = services
-                    .browser
-                    .as_ref()
-                    .ok_or_else(|| ToolResult::error("browser unavailable"))?;
-                let (live, _) = tab
-                    .origins(self.id(), engine)
-                    .await
-                    .map_err(ToolResult::error)?;
-                if self.restrictions.authorize_browser_url(&live).is_err() {
-                    return Err(protected_refusal(
-                        "bounded_resource_outside_manifest",
-                        "browser origin outside the capability manifest",
-                    )
-                    .into());
-                }
-            }
-        }
-        let mut ask = decision == Decision::Ask;
-        // The original request must pass all rules (including the manifest's
-        // URL restriction). The resolved app can add a denial or a prompt,
-        // never replace a denial or a prompt on the original URLs.
         if let Body::Native(NativeCommand::Launch(launch, browser)) = &mut cmd.body {
             *browser =
                 crate::default_apps::browser_for_launch(&self.os, launch, self.exclusions.as_ref())
                     .await
                     .map_err(ToolResult::from)?;
-            if let Some(app) = browser.clone() {
-                let mut resolved = cmd.arguments().json().into_owned();
-                resolved["bundle_id"] = Value::String(app.identifier);
-                resolved["name"] = Value::String(app.name);
-                ask |= self
-                    .restrictions
-                    .check_under(
-                        &self.driver.restrictions,
-                        name,
-                        Arguments::Wire(&resolved, cmd.target.delivery),
-                        &facts,
-                    )
-                    .map_err(Refusal::Denied)?
-                    == Decision::Ask;
-            }
         }
-        if attach && self.mode == PermissionMode::Standard && services.provider.is_some() {
-            if let (Some(engine), Some(pid), Some(window)) =
-                (&services.browser, pid, cmd.target.window_id)
-            {
-                ask |= engine
-                    .needs_approval(
-                        pid,
-                        window,
-                        cmd.target.delivery == Some(RequestedDelivery::Foreground),
-                    )
-                    .await
-                    .map_err(|e| {
-                        if e.code.as_str() == "background_unavailable" {
-                            wire::browser_not_prepared(&e)
-                        } else {
-                            ToolResult::from(e)
-                        }
-                    })?;
+        match self.driver.hook.get() {
+            Some(hook) => self.ask_host(hook.as_ref(), cmd).await?,
+            None if self.policy.require_hook => {
+                return Err(Refusal::Denied(
+                    "the host policy requires a hook and none is attached".into(),
+                ))
             }
+            None => {}
         }
-        if ask || attach && services.provider.is_some() {
-            let prompt = ConsentRequest::new(self, cmd, process.as_ref());
-            let approved = self
-                .life
-                .state
-                .lock()
-                .unwrap()
-                .grants
-                .approvals
-                .get(&prompt.key)
-                .is_some_and(|until| *until > Instant::now());
-            if ask && !approved {
-                return Err(Refusal::NeedsConsent(Box::new(prompt)));
-            }
-            if attach && approved {
-                if let Body::Browser(browser) = &mut cmd.body {
-                    browser.approved()
+        Ok(match pid {
+            Some(pid) if cmd.name == "kill_app" => self.os.processes(pid).await,
+            _ => None,
+        })
+    }
+
+    async fn ask_host(&self, hook: &dyn HostPolicyHook, cmd: &Command<O>) -> Result<(), Refusal> {
+        let action = self.describe(cmd);
+        let held = |code, reason: String| Refusal::from(protected_refusal(code, &reason));
+        match hook.decide(&action).await {
+            HostDecision::Allow => {}
+            HostDecision::Deny { reason } => return Err(held("denied_by_host", reason)),
+            HostDecision::RequireConfirmation { reason } => {
+                if !hook.confirm(&action, &reason).await {
+                    return Err(held("confirmation_required", reason));
                 }
             }
         }
-        Ok(process)
+        // A person can take a while, and the session may be gone by now.
+        if self.life.closed() {
+            return Err(Refusal::SessionEnded);
+        }
+        Ok(())
+    }
+
+    fn describe(&self, cmd: &Command<O>) -> HostAction {
+        use NativeCommand as N;
+        let mut action = HostAction {
+            verb: if cmd.page_view() {
+                "browser_view".into()
+            } else {
+                cmd.name.clone()
+            },
+            session: self.life.label.clone(),
+            pid: cmd.resolved_pid(),
+            window_id: cmd.window(),
+            // A point that cannot be mapped is refused before delivery.
+            points: cmd.points(&self.os).unwrap_or_default(),
+            desktop: cmd.desktop_input(),
+            foreground: cmd.foreground(),
+            read_only: cmd.read_only || cmd.page_view(),
+            arguments: cmd.arguments().into_owned(),
+            ..Default::default()
+        };
+        if let Body::Native(N::Launch(_, Some(app))) = &cmd.body {
+            // The URLs name no app. Say which one the system picked.
+            action.arguments["resolved_browser"] = json!(app);
+        }
+        let element = match &cmd.body {
+            Body::Native(N::Click(i)) => {
+                action.modifiers.clone_from(&i.action.modifiers);
+                i.row()
+            }
+            Body::Native(N::Hover(i)) => i.row(),
+            Body::Native(N::Drag(i)) => {
+                action.modifiers.clone_from(&i.action.modifiers);
+                i.row()
+            }
+            Body::Native(N::Scroll(i)) => i.row(),
+            Body::Native(N::Key(i)) => {
+                action.key = Some(i.action.key.clone());
+                action.modifiers.clone_from(&i.action.modifiers);
+                i.row()
+            }
+            Body::Native(N::Text(i)) => {
+                action.text = Some(i.action.text.clone());
+                i.row()
+            }
+            Body::Native(N::Value(i)) => {
+                action.text = Some(i.action.clone());
+                i.row()
+            }
+            _ => None,
+        };
+        action.element =
+            element.and_then(|(snapshot, index)| self.snapshots.rows.describe(snapshot, index));
+        action
     }
 
     /// Admission and end linearize on the same lock. No lock is held while
@@ -678,7 +599,10 @@ impl<O: Os> Session<O> {
             .as_ref()
             .filter(|_| !matches!(command.name.as_str(), "stop_recording" | "screen_lock"));
         if let Some(policy) = policy {
-            policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+            policy
+                .admit(&self.os, &command)
+                .await
+                .map_err(ToolResult::from)?;
             policy.bind(&mut command);
         }
         let process = self.authorize(&mut command).await?;
@@ -686,7 +610,10 @@ impl<O: Os> Session<O> {
         let lanes = self.lanes(&command).await?;
         // A queued action can outlive the policy file or a native window.
         if let Some(policy) = policy.filter(|_| physical) {
-            policy.admit(&self.os, &command).map_err(ToolResult::from)?;
+            policy
+                .admit(&self.os, &command)
+                .await
+                .map_err(ToolResult::from)?;
         }
         if physical
             || matches!(
@@ -698,7 +625,6 @@ impl<O: Os> Session<O> {
                     | "browser_cdp"
                     | "get_browser_state"
                     | "browser_window_tabs"
-                    | "parse_visual_regions"
             )
         {
             let scope = if physical {
@@ -721,7 +647,7 @@ impl<O: Os> Session<O> {
                 }
             }
         }
-        if physical && self.mode != PermissionMode::Unrestricted {
+        if physical && !self.policy.security_prompts {
             if let Some(check) = &self.driver.services.prompt_probe {
                 check(&command.target).map_err(ToolResult::from)?
             }
@@ -840,54 +766,14 @@ impl<O: Os> Session<O> {
         let work = async {
             let result = match cmd.body {
                 Body::Native(action) => {
-                    let before = if name == "launch_app" {
-                        let os = self.os.clone();
-                        let resolver = d.running_pids.clone();
-                        tokio::task::spawn_blocking(move || match resolver {
-                            Some(f) => f(),
-                            None => {
-                                let pids: Vec<_> = os
-                                    .applications()
-                                    .into_iter()
-                                    .map(|(a, _)| a)
-                                    .filter(|a| a.running && a.pid > 0)
-                                    .map(|a| i64::from(a.pid))
-                                    .collect();
-                                (!pids.is_empty()).then_some(pids)
-                            }
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    } else {
-                        None
-                    };
-                    let result =
-                        crate::engine::execute(&self.os, Some(self), action, click, process)
-                            .await?;
-                    let launched = match &result {
-                        Outcome::Launched(app) => app.pid,
-                        _ => None,
-                    };
-                    if let (Some(before), Some(pid)) = (before, launched) {
-                        if !before.contains(&i64::from(pid)) {
-                            if let Some(p) = self
-                                .os
-                                .processes(pid.into())
-                                .await
-                                .filter(|p| p.start_time.is_some())
-                            {
-                                self.life
-                                    .state
-                                    .lock()
-                                    .unwrap()
-                                    .grants
-                                    .launched_apps
-                                    .insert(Pid(pid), p);
-                            }
-                        }
-                    }
-                    return Ok(result);
+                    return Ok(crate::engine::execute(
+                        &self.os,
+                        Some(self),
+                        action,
+                        click,
+                        process,
+                    )
+                    .await?);
                 }
                 Body::BrowserTabs(input) => input.run(self).await.map_err(ToolResult::from)?,
                 Body::ActiveContext => {
@@ -908,13 +794,6 @@ impl<O: Os> Session<O> {
                 }
                 Body::Write(input) => {
                     crate::clipboard::write(d.clipboard.clone().unwrap(), input).await
-                }
-                Body::Perceive(input, binding) => {
-                    d.perception
-                        .as_ref()
-                        .unwrap()
-                        .invoke(&self.snapshots.captures, binding, input)
-                        .await
                 }
                 Body::Health(query) => {
                     let health = d
@@ -937,7 +816,7 @@ impl<O: Os> Session<O> {
                     Box::pin(d.browser.as_ref().unwrap().run(c, &self.snapshots.captures)).await
                 }
                 Body::Steps(plan) => return Ok(Outcome::Batch(Box::pin(plan.run(self)).await)),
-                Body::Host(call, _) => {
+                Body::Host(call) => {
                     let result = d.host_call(name, call, cmd.source.wire(), click).await;
                     if matches!(name, "get_window_state" | "get_desktop_state")
                         && result.is_error != Some(true)
@@ -1045,25 +924,58 @@ impl<O: Os> Command<O> {
         }
     }
 
-    pub(crate) fn arguments(&self) -> Arguments<'_> {
+    /// Written out only for a host's hook or an armed recorder.
+    pub(crate) fn arguments(&self) -> std::borrow::Cow<'_, Value> {
+        use std::borrow::Cow::{Borrowed, Owned};
         match (&self.source, &self.body) {
-            (Source::Wire(args), _) => Arguments::Wire(args, self.target.delivery),
-            (Source::Native(borrow), Body::Native(action)) => borrow(action),
+            (Source::Wire(args), _) => Borrowed(args),
+            (Source::Native(write), Body::Native(action)) => Owned(write(action)),
             _ => unreachable!("direct requests always carry a native action"),
         }
     }
+
+    /// The pinned read-only page script, run by the driver's own `browser`
+    /// tool. Any other script stays the caller's.
+    fn page_view(&self) -> bool {
+        self.internal_view
+            && self.arguments()["method"] == "Runtime.evaluate"
+            && crate::browser::is_internal_view_params(&self.arguments()["params"])
+    }
+
+    /// Input addressed to a display or to whatever has focus there.
+    pub(crate) fn desktop_input(&self) -> bool {
+        crate::lanes::is_physical_desktop_action(&self.name)
+            && self.target.scope == crate::screen_lock::LockScope::DesktopInput
+    }
+
+    pub(crate) fn foreground(&self) -> bool {
+        matches!(self.name.as_str(), "bring_to_front" | "select_browser_tab")
+            || self.target.delivery == Some(RequestedDelivery::Foreground)
+    }
+
+    /// Every native point this input lands on. Fails for a point whose
+    /// screenshot is no longer known.
+    pub(crate) fn points(&self, os: &O) -> Result<Vec<(f64, f64)>, crate::os::Refusal> {
+        use NativeCommand as N;
+        match &self.body {
+            Body::Native(N::Click(i)) => i.native_points(os, &[]),
+            Body::Native(N::Hover(i)) => i.native_points(os, &[]),
+            Body::Native(N::Drag(i)) => i.native_points(os, i.action.path.waypoints()),
+            Body::Native(N::Scroll(i)) => i.native_points(os, &[]),
+            Body::Native(N::Key(i)) => i.native_points(os, &[]),
+            Body::Native(N::Text(i)) => i.native_points(os, &[]),
+            Body::Native(N::Value(i)) => i.native_points(os, &[]),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     pub(crate) fn existing_profile(&self) -> bool {
         match &self.body {
             Body::Browser(c) => c.existing_profile(),
-            Body::Host(_, wire::HostBrowser::ExistingProfile) => true,
+            Body::Host(_) if self.name == "browser_prepare" => {
+                self.arguments().pointer("/strategy/kind") == Some(&"existing_profile".into())
+            }
             _ => false,
-        }
-    }
-    fn browser_tab(&self) -> Option<&crate::browser::TabTarget> {
-        match &self.body {
-            Body::Browser(c) => c.tab(),
-            Body::Host(_, wire::HostBrowser::Tab(tab)) => Some(tab),
-            _ => None,
         }
     }
 }
@@ -1085,10 +997,19 @@ fn native<B: crate::os::Os>(action: crate::engine::NativeCommand<B>) -> Command<
         body: Body::Native(action),
         cursor: crate::cursor_events::Activity::ACTION,
         source: Source::Native(|action| match action {
-            N::Apps => Arguments::Apps,
-            N::Permissions(p) => Arguments::Permissions(*p),
-            N::Launch(l, _) => Arguments::Launch(l),
-            N::Kill(pid) => Arguments::Kill(*pid),
+            N::Apps => Value::Null,
+            N::Permissions(p) => {
+                json!({"prompt":p.prompt, "probe_direct_capture":p.probe_capture})
+            }
+            N::Launch(l, _) => json!({
+                "launch_path":l.launch_path, "path":l.path, "bundle_id":l.bundle_id,
+                "name":l.name, "aumid":l.aumid, "urls":l.urls,
+                "additional_arguments":l.additional_arguments,
+                "start_minimized":l.start_minimized,
+                "creates_new_application_instance":l.creates_new_instance,
+                "webkit_inspector_port":l.webkit_inspector_port,
+            }),
+            N::Kill(pid) => json!({"pid":pid}),
             _ => unreachable!("unsupported direct request"),
         }),
         target: Target {
@@ -1154,7 +1075,6 @@ impl<B: crate::os::Os> Request<B> for KillApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::sync::atomic::Ordering;
     type Fake = crate::engine::observe::window::tests::Fake<'l'>;
     #[tokio::test]
@@ -1274,163 +1194,95 @@ mod tests {
         }
     }
 
+    /// A host that records what it was asked and answers from a script.
+    #[derive(Default)]
+    struct Host {
+        answers: std::collections::HashMap<&'static str, HostDecision>,
+        agrees: bool,
+        seen: Mutex<Vec<HostAction>>,
+    }
+    #[async_trait::async_trait]
+    impl HostPolicyHook for Host {
+        async fn decide(&self, action: &HostAction) -> HostDecision {
+            self.seen.lock().unwrap().push(action.clone());
+            let answer = self.answers.get(action.verb.as_str());
+            answer.cloned().unwrap_or(HostDecision::Allow)
+        }
+        async fn confirm(&self, _: &HostAction, _: &str) -> bool {
+            self.agrees
+        }
+    }
+    fn code(refusal: Refusal) -> Value {
+        let Refusal::Failed(reply) = refusal else {
+            panic!("{refusal:?}")
+        };
+        reply.structured_content.unwrap()["refusal"]["code"].take()
+    }
+
     #[tokio::test]
-    async fn direct_requests_use_their_typed_target_and_permission_fields() {
-        let session = Arc::new(Driver::new(Native::default(), Restrictions::parse(
-            "ask: [{tool: check_permissions, constraints: {probe_direct_capture: {allowed: [false]}}}]",
-        ).unwrap())).session(Default::default());
+    async fn direct_requests_reach_the_host_with_their_typed_fields() {
+        let driver = Arc::new(Driver::new(Native::default(), HostPolicy::default()));
+        let host = Arc::new(Host::default());
+        driver.hook.set(host.clone()).ok().unwrap();
+        let session = driver.session(Default::default());
         let kill = KillApp(std::num::NonZeroU32::new(std::process::id()).unwrap());
         assert!(
             matches!(session.run(kill).await, Err(Refusal::Denied(reason))
-            if reason.contains("authorization process"))
+            if reason.contains("itself"))
         );
-        let permissions = crate::os::PermissionRequest {
-            prompt: true,
-            probe_capture: false,
-        };
-        let cmd = Request::<Native>::command(permissions);
-        assert!(cmd.prompts_os_permission);
-        assert!(matches!(cmd.arguments(), Arguments::Permissions(p) if p == permissions));
-        let Err(Refusal::NeedsConsent(prompt)) = session.run(permissions).await else {
-            panic!("expected matching probe constraint");
-        };
-        assert_eq!(
-            prompt.resource,
-            json!({"prompt":true,"probe_direct_capture":false})
+        assert!(
+            host.seen.lock().unwrap().is_empty(),
+            "never the host's call"
         );
-        assert!(matches!(
-            session
-                .run(crate::os::PermissionRequest {
-                    probe_capture: true,
-                    ..permissions
-                })
-                .await,
-            Err(Refusal::Denied(_))
-        ));
+        session.run(crate::ListApps).await.ok();
+        let seen = host.seen.lock().unwrap();
+        assert_eq!(seen[0].verb, "list_apps");
+        assert!(seen[0].read_only && !seen[0].desktop && !seen[0].foreground);
     }
 
     #[tokio::test]
-    async fn direct_launch_matches_manifest_and_grant_without_a_wire_payload() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            file.path(),
-            r#"
-version: 3
-ask: [launch_app]
-resources:
-  apps: [{bundle_id: example.editor, launch: true}]
-"#,
-        )
-        .unwrap();
-        let policy = Restrictions::from_manifest_file(file.path()).unwrap();
-        let session = Arc::new(Driver::new(Native::default(), policy)).session(Default::default());
-        let launch = |minimized| crate::os::Launch {
-            bundle_id: Some("example.editor".into()),
-            launch_path: None,
-            path: None,
-            name: None,
-            aumid: None,
-            urls: vec![],
-            additional_arguments: vec![],
-            start_minimized: minimized,
-            creates_new_instance: false,
-            webkit_inspector_port: None,
+    async fn a_host_can_deny_or_hold_an_action_and_only_a_yes_lets_it_run() {
+        let held = || HostDecision::RequireConfirmation {
+            reason: "ask".into(),
         };
-        let Err(Refusal::NeedsConsent(prompt)) = session.run(launch(false)).await else {
-            panic!("expected an editor approval");
+        let deny = HostDecision::Deny {
+            reason: "no".into(),
         };
-        session.grant(prompt.approve()).unwrap();
-        let mut identical = Request::<Native>::command(launch(false));
-        assert!(matches!(identical.arguments(), Arguments::Launch(_)));
-        session.authorize(&mut identical).await.unwrap();
-        assert!(matches!(
-            session.run(launch(true)).await,
-            Err(Refusal::NeedsConsent(_))
-        ));
-        let mut different = launch(false);
-        different.additional_arguments.push("--example".into());
-        assert!(matches!(
-            session.run(different).await,
-            Err(Refusal::Denied(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn approval_matches_only_the_request_and_generation() {
-        let driver = Arc::new(Driver::new(
-            Fake::default(),
-            Restrictions {
-                default_decision: Decision::Ask,
+        for (answer, agrees, expected) in [
+            (HostDecision::Allow, false, None),
+            (deny, true, Some("denied_by_host")),
+            (held(), false, Some("confirmation_required")),
+            (held(), true, None),
+        ] {
+            let driver = Arc::new(Driver::new(Fake::default(), HostPolicy::default()));
+            let host = Host {
+                answers: [("launch_app", answer.clone())].into(),
+                agrees,
                 ..Default::default()
-            },
-        ));
-        let a = driver.session(Default::default());
-        let b = driver.session(Default::default());
-        let request = || command("launch_app", json!({"name":"editor"}));
-        let Err(Refusal::NeedsConsent(prompt)) = a.run(request()).await else {
-            panic!("expected a consent request")
-        };
-        assert!(b.grant(prompt.approve()).is_err());
-        a.grant(prompt.approve()).unwrap();
-        assert!(a.run(request()).await.is_ok());
-        assert!(matches!(
-            a.run(command("launch_app", json!({"name":"other"}))).await,
-            Err(Refusal::NeedsConsent(_))
-        ));
-        a.end();
-        assert!(matches!(a.run(request()).await, Err(Refusal::SessionEnded)));
-        assert!(matches!(
-            a.grant(prompt.approve()),
-            Err(Refusal::SessionEnded)
-        ));
+            };
+            driver.hook.set(Arc::new(host)).ok().unwrap();
+            let session = driver.session(Default::default());
+            let launch = command("launch_app", json!({"name":"editor"}));
+            let refused = session.run(launch).await.err().map(code);
+            assert_eq!(refused, expected.map(Value::from), "{answer:?}");
+        }
     }
-    #[tokio::test]
-    async fn process_reuse_revokes_launch_authority() {
-        let mut driver = Driver::new(Fake::default(), Default::default());
-        driver.services.running_pids = Some(Arc::new(|| Some(vec![])));
-        let driver = Arc::new(driver);
-        let session = driver.session(Default::default());
-        session
-            .run(command("launch_app", json!({"name":"editor"})))
-            .await
-            .unwrap();
-        let kill = || command("kill_app", json!({"pid":42}));
-        assert!(session.authorize(&mut kill()).await.is_ok());
-        assert!(driver
-            .session(Default::default())
-            .authorize(&mut kill())
-            .await
-            .is_err());
-        driver.os.0.generation.fetch_add(1, Ordering::Release);
-        assert!(session.authorize(&mut kill()).await.is_err());
-    }
-    /// The fake desktop panics on an inventory read, so this also covers that
-    /// an installed resolver replaces it.
-    #[tokio::test]
-    async fn launch_ownership_follows_the_running_pids_resolver() {
-        let running = Arc::new(Mutex::new(Some(vec![42])));
-        let mut driver = Driver::new(Fake::default(), Default::default());
-        let resolved = running.clone();
-        driver.services.running_pids = Some(Arc::new(move || resolved.lock().unwrap().clone()));
-        let session = Arc::new(driver).session(Default::default());
-        let launch = || command("launch_app", json!({"name":"editor"}));
-        let kill = || command("kill_app", json!({"pid":42}));
 
-        // An app that already ran, as when it is reused, is not the driver's.
+    /// A host that must attach its rules first is never skipped.
+    #[tokio::test]
+    async fn a_required_hook_that_is_missing_refuses_every_action() {
+        let policy = HostPolicy::parse("require_hook: true").unwrap();
+        let driver = Arc::new(Driver::new(Fake::default(), policy));
+        let session = driver.session(Default::default());
+        let launch = || command("launch_app", json!({"name":"editor"}));
+        assert!(matches!(
+            session.run(launch()).await,
+            Err(Refusal::Denied(_))
+        ));
+        driver.hook.set(Arc::new(Host::default())).ok().unwrap();
         session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_err());
-        // Nor is one when the resolver has no answer.
-        *running.lock().unwrap() = None;
-        session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_err());
-        // A new process is, and stays so when it is launched again.
-        *running.lock().unwrap() = Some(vec![7]);
-        session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_ok());
-        *running.lock().unwrap() = Some(vec![7, 42]);
-        session.run(launch()).await.unwrap();
-        assert!(session.authorize(&mut kill()).await.is_ok());
     }
+
     #[test]
     fn input_stays_cancelled_after_the_last_worker_drains() {
         let driver = Arc::new(Driver::new(Fake::default(), Default::default()));

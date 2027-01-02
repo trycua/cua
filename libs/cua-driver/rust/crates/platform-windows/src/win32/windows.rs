@@ -980,7 +980,7 @@ pub fn resolve_uwp_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
     scan.app_pid
 }
 
-/// The packaged app a frame hosts, for capability-manifest identity.
+/// The packaged app a frame hosts, for its package identity.
 ///
 /// Only the system's own `ApplicationFrameHost.exe` is trusted to host apps,
 /// so another process cannot borrow an app's identity by giving its own

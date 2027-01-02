@@ -252,7 +252,6 @@ async fn admitted_worker() -> (
         wire::{ToolDef, Wire},
     };
     let mut wire = Wire::new();
-    wire.narrow(&cua_driver_core::Restrictions::parse("allow: [worker]").unwrap());
     let (send, recv) = tokio::sync::oneshot::channel();
     let send = std::sync::Mutex::new(Some(send));
     wire.register_call_handler(

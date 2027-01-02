@@ -17,7 +17,6 @@
     "EmbeddedDriverHostState",
     "EmbeddedEnvironmentVariable",
     "EmbeddedMcpConfiguration",
-    "EmbeddedPermissionMode",
     "EndSessionInput",
     "EndSessionOutput",
     "GetAgentCursorStateInput",

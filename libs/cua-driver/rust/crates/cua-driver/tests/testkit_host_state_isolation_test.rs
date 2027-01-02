@@ -9,7 +9,7 @@
 //! any daemon starts. The real user's files are never touched.
 
 use cua_driver_testkit::{
-    driver_binary, ensure_driver_binary, CliDriver, Driver, McpDriver, RawDriver, SHARE_HOST_STATE,
+    driver_binary, ensure_driver_binary, DaemonDriver, Driver, RawDriver, SHARE_HOST_STATE,
 };
 
 fn temporary_host_home() -> tempfile::TempDir {
@@ -54,23 +54,16 @@ fn testkit_daemons_have_independent_state_roots() {
     )
     .unwrap();
 
-    let mut shared = McpDriver::spawn_with_env(&[SHARE_HOST_STATE]).expect("shared test daemon");
+    let mut shared = DaemonDriver::spawn_with_env(&[SHARE_HOST_STATE]).expect("shared test daemon");
     assert!(shared.state_root().is_none());
     assert_eq!(configured_dimension(&mut shared), host_dimension);
 
-    let mut mcp = McpDriver::spawn().expect("isolated MCP daemon");
-    assert_ne!(configured_dimension(&mut mcp), host_dimension);
-    let mcp_root = mcp.state_root().expect("MCP daemon uses an isolated root");
-    assert!(!mcp_root.starts_with(host_home.path()));
+    let mut own = DaemonDriver::spawn().expect("isolated daemon");
+    assert_ne!(configured_dimension(&mut own), host_dimension);
+    let own_root = own.state_root().expect("the daemon uses an isolated root");
+    assert!(!own_root.starts_with(host_home.path()));
 
     let raw = RawDriver::spawn().expect("isolated raw daemon");
     let raw_root = raw.state_root().expect("raw daemon uses an isolated root");
-    assert_ne!(raw_root, mcp_root, "each daemon owns its own state root");
-
-    let mut cli = CliDriver::new();
-    assert!(cli.available());
-    assert_ne!(configured_dimension(&mut cli), host_dimension);
-    let cli_root = cli.state_root().expect("isolated CLI daemon");
-    assert_ne!(cli_root, mcp_root);
-    assert_ne!(cli_root, raw_root);
+    assert_ne!(raw_root, own_root, "each daemon owns its own state root");
 }

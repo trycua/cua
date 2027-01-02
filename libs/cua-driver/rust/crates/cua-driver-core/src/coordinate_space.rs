@@ -314,9 +314,7 @@ pub(crate) fn named_frame(
     matches: impl FnOnce(&CaptureTarget) -> bool,
 ) -> Option<Frame> {
     let binding = service.session_binding(session).ok()?;
-    let image = service
-        .read_for_perception(id.parse().ok()?, &binding)
-        .ok()?;
+    let image = service.read(id.parse().ok()?, &binding).ok()?;
     if !matches(image.target()) {
         return None;
     }

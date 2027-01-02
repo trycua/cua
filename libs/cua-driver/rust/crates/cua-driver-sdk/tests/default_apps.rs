@@ -2,29 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_sdk::{
-    ConfiguredDriverOptions, CuaDriver, DefaultApps, ExcludedAppsPolicy,
-    RuntimeAuthorizationOptions, SessionPermissionMode, TrustedSessionOptions,
+    ConfiguredDriverOptions, CuaDriver, DefaultApps, ExcludedAppsPolicy, TrustedSessionOptions,
 };
 
 async fn trusted_defaults() -> DefaultApps {
-    let driver = CuaDriver::create_configured(ConfiguredDriverOptions {
-        authorization: RuntimeAuthorizationOptions {
-            allowed_modes: vec![SessionPermissionMode::Standard],
-            compatibility_mode: SessionPermissionMode::Standard,
-            compatibility_capability_manifest_path: None,
-            unrestricted_acknowledged: false,
-            max_session_ttl_seconds: 60,
-            max_idle_ttl_seconds: 30,
-        },
-    })
-    .unwrap();
+    let driver = CuaDriver::create_configured(ConfiguredDriverOptions::default()).unwrap();
     let session = driver
         .create_trusted_session(TrustedSessionOptions {
             public_session: "preferred-apps".into(),
-            mode: SessionPermissionMode::Standard,
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
-            capability_manifest_path: None,
         })
         .unwrap();
     let apps = session.default_apps().await.unwrap();

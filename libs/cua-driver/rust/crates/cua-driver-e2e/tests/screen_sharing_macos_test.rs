@@ -25,7 +25,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Observation, OracleKind,
     Scope, Targeting,
 };
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 const SCREEN_SHARING: &str = "Screen Sharing";
 const FRAME_WIDTH: u16 = 800;
@@ -227,7 +227,7 @@ impl Drop for QuitScreenSharing {
 
 /// Open a Screen Sharing connection to `desktop` and return the pid and the
 /// id of the window that shows it, found by the desktop name in its title.
-fn connect(driver: &mut McpDriver, desktop: &VncDesktop) -> (i64, u64) {
+fn connect(driver: &mut DaemonDriver, desktop: &VncDesktop) -> (i64, u64) {
     let opened = Command::new("open")
         .arg(format!("vnc://:cua@127.0.0.1:{}", desktop.port))
         .status()
@@ -258,7 +258,7 @@ fn connect(driver: &mut McpDriver, desktop: &VncDesktop) -> (i64, u64) {
     }
 }
 
-fn window_state(driver: &mut McpDriver, pid: i64, window_id: u64) -> serde_json::Value {
+fn window_state(driver: &mut DaemonDriver, pid: i64, window_id: u64) -> serde_json::Value {
     let state = driver.call(
         "get_window_state",
         serde_json::json!({ "pid": pid, "window_id": window_id, "tree_format": "elements" }),
@@ -271,7 +271,7 @@ fn window_state(driver: &mut McpDriver, pid: i64, window_id: u64) -> serde_json:
     state.structured().clone()
 }
 
-fn minimize(driver: &mut McpDriver, pid: i64, window_id: u64) {
+fn minimize(driver: &mut DaemonDriver, pid: i64, window_id: u64) {
     let state = window_state(driver, pid, window_id);
     let token = state["elements"]
         .as_array()
@@ -338,7 +338,7 @@ fn foreground_type_text_reaches_a_minimized_screen_sharing_window() {
         ],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(cell_id)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(cell_id)
             .expect("start installed macOS daemon proxy");
         *evidence = recording_evidence(driver.recording_dir());
         let suffix = unique_suffix();

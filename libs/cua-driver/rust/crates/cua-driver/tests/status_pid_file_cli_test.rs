@@ -116,7 +116,6 @@ fn status_reports_the_pid_stored_in_the_file_named_by_pid_file() {
             "--pid-file",
             &daemon_pid_file,
             "--no-overlay",
-            "--no-permissions-gate",
         ],
     );
     serve
@@ -190,7 +189,6 @@ fn windows_filesystem_socket_values_start_a_named_pipe_daemon() {
             "--pid-file",
             &pid_file,
             "--no-overlay",
-            "--no-permissions-gate",
         ],
     );
     serve
@@ -272,13 +270,7 @@ fn status_reports_the_daemon_serving_each_socket() {
 
     let mut default_daemon = spawn_daemon(
         home.path(),
-        &[
-            "serve",
-            "--socket",
-            &default_socket,
-            "--no-overlay",
-            "--no-permissions-gate",
-        ],
+        &["serve", "--socket", &default_socket, "--no-overlay"],
     );
     let ready = wait_until_serving(&mut default_daemon, home.path(), &["status"]);
     let default_pid = default_daemon.id().to_string();
@@ -287,13 +279,7 @@ fn status_reports_the_daemon_serving_each_socket() {
 
     let mut custom_daemon = spawn_daemon(
         home.path(),
-        &[
-            "serve",
-            "--socket",
-            &custom_socket,
-            "--no-overlay",
-            "--no-permissions-gate",
-        ],
+        &["serve", "--socket", &custom_socket, "--no-overlay"],
     );
     let ready = wait_until_serving(
         &mut custom_daemon,

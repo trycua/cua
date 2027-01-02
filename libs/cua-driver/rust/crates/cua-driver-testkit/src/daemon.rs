@@ -91,11 +91,12 @@ impl TestDaemon {
         };
         let mut command = Command::new(binary);
         command
-            .args(["serve", "--socket", &socket, "--no-permissions-gate"])
+            .args(["serve", "--socket", &socket])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr)
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false");
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0");
         if overlay_enabled {
             // A cursor at rest must not fade while a test looks for it.
             command.args(["--idle-hide-ms", "0"]);

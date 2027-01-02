@@ -142,7 +142,8 @@ fn driver_with_tools(register: fn(&mut Wire)) -> Arc<CuaDriver> {
         host_bundle_id: None,
         prepare_desktop_environment: false,
         register_host_tools: Some(register),
-        authorization_host: None,
+        policy: crate::HostPolicy::default(),
+        policy_hook: None,
         activity_observer: None,
     })
     .unwrap()

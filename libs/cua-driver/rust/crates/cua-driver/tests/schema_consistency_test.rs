@@ -3,17 +3,16 @@
 
 //! Cross-platform tool-contract consistency gate.
 //!
-//! Spawns the active backend, asks it for `tools/list`, and runs every tool's
+//! Takes the active backend's primitives and runs every one's
 //! `inputSchema` through [`cua_driver_core::tool_schema::shared_schema_violations`].
-//! It also verifies that every registered tool has a reviewed risk class.
 //! Because this test compiles+runs against whichever platform crate is active,
 //! the SAME file guards macOS, Linux, and Windows in their respective CI lanes:
 //! the moment one platform's hand-written schema drifts from the shared canon
 //! (a stale `button` enum, a `session` param with the wrong shape, a
-//! `required` set that diverges), or registers an unclassified tool, this fails.
+//! `required` set that diverges), this fails.
 //!
 //! This is the codified form of the manual macOS↔Windows diff that surfaced the
-//! drift in the first place. It is NOT `#[ignore]`d — `tools/list` needs no GUI,
+//! drift in the first place. It is NOT `#[ignore]`d — the inventory needs no GUI,
 //! permissions, or display, so it runs in normal CI.
 
 use cua_driver_contract::{
@@ -22,34 +21,32 @@ use cua_driver_contract::{
 };
 use cua_driver_core::tool_schema::shared_schema_violations;
 use cua_driver_core::wire::advertised_capabilities_for;
-use cua_driver_testkit::RawDriver;
+use cua_driver_testkit::DaemonDriver;
 use serde_json::{json, Value};
+
+/// The typed primitives of this platform, as the SDK lists them. No daemon and
+/// no runtime: nothing here can act.
+fn inventory() -> Value {
+    let options = cua_driver_sdk::DriverHostOptions {
+        cursor: cursor_overlay::CursorConfig::default(),
+        host_owns_permission_ux: false,
+        host_bundle_id: None,
+        prepare_desktop_environment: false,
+        register_host_tools: None,
+        policy: Default::default(),
+        policy_hook: None,
+        activity_observer: None,
+    };
+    cua_driver_sdk::CuaDriver::inspect_host_tools(options)
+}
 
 #[test]
 fn registered_tool_contracts_match_on_active_backend() {
-    let Some(mut driver) = RawDriver::spawn() else {
-        // Binary not built — testkit already printed a skip note.
-        return;
-    };
-
-    // Drive the handshake ourselves (RawDriver does not auto-initialize).
-    driver.send(&json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "schema-gate", "version": "1" }
-        }
-    }));
-    let _ = driver.recv();
-
-    driver.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
-    let resp = driver.recv();
-
-    let tools = resp["result"]["tools"]
+    let list = inventory();
+    let tools = list["tools"]
         .as_array()
-        .expect("tools/list must return result.tools");
-    assert!(!tools.is_empty(), "tools/list returned no tools");
+        .expect("the daemon must return the primitives");
+    assert!(!tools.is_empty(), "the daemon returned no primitives");
 
     let mut violations: Vec<String> = Vec::new();
     for tool in tools {
@@ -65,14 +62,6 @@ fn registered_tool_contracts_match_on_active_backend() {
         if !tool["description"].is_string() {
             violations.push(format!("{name}: description is missing"));
         }
-        match tool.pointer("/risk/class").and_then(|value| value.as_str()) {
-            Some("unclassified") => {
-                violations.push(format!("{name}: risk class is unclassified"));
-            }
-            Some(_) => {}
-            None => violations.push(format!("{name}: risk class is missing")),
-        }
-
         // MCP standard key is `inputSchema`; accept the snake_case fallback too.
         let schema = tool
             .get("inputSchema")
@@ -145,26 +134,10 @@ fn registered_tool_contracts_match_on_active_backend() {
 
 #[test]
 fn portable_desktop_contracts_are_accepted_by_active_backend() {
-    let Some(mut driver) = RawDriver::spawn() else {
-        // Binary not built — testkit already printed a skip note.
-        return;
-    };
-
-    driver.send(&json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "portable-contract-gate", "version": "1" }
-        }
-    }));
-    let _ = driver.recv();
-
-    driver.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
-    let response = driver.recv();
-    let live_tools = response["result"]["tools"]
+    let list = inventory();
+    let live_tools = list["tools"]
         .as_array()
-        .expect("tools/list must return result.tools");
+        .expect("the daemon must return the primitives");
 
     let active_platform = if cfg!(target_os = "macos") {
         Platform::Macos
@@ -253,24 +226,10 @@ fn portable_desktop_contracts_are_accepted_by_active_backend() {
 
 #[test]
 fn canonical_cursor_contracts_match_active_backend() {
-    let Some(mut driver) = RawDriver::spawn() else {
-        return;
-    };
-
-    driver.send(&json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "cursor-contract-gate", "version": "1" }
-        }
-    }));
-    let _ = driver.recv();
-    driver.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
-    let response = driver.recv();
-    let live_tools = response["result"]["tools"]
+    let list = inventory();
+    let live_tools = list["tools"]
         .as_array()
-        .expect("tools/list must return result.tools");
+        .expect("the daemon must return the primitives");
 
     for contract in manifest().tools.into_iter().filter(|contract| {
         contract.schema_mode == SchemaMode::CanonicalRuntime
@@ -313,33 +272,19 @@ fn canonical_cursor_contracts_match_active_backend() {
 }
 
 #[test]
-fn health_report_is_callable_through_authorized_mcp_surface() {
-    let Some(mut driver) = RawDriver::spawn() else {
+fn health_report_is_callable_through_the_daemon() {
+    let Some(mut driver) = DaemonDriver::spawn() else {
         // Binary not built — testkit already printed a skip note.
         return;
     };
 
-    driver.send(&json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "health-report-risk-gate", "version": "1" }
-        }
-    }));
-    let _ = driver.recv();
-
-    driver.send(&json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": { "name": "health_report", "arguments": {} }
-    }));
-    let resp = driver.recv();
+    let resp = driver.call_raw("health_report", json!({}));
     let result = &resp["result"];
 
     assert_ne!(
         result["isError"].as_bool(),
         Some(true),
-        "health_report must remain callable under the standard risk gate: {resp:?}"
+        "health_report must remain callable: {resp:?}"
     );
     assert_eq!(
         result["structuredContent"]["schema_version"], "1",

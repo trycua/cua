@@ -16,7 +16,7 @@ use cua_driver_testkit::e2e::{
     OracleKind, RefusalCode, Scope, Targeting,
 };
 use cua_driver_testkit::sentinel::ForegroundSentinel;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver};
+use cua_driver_testkit::{harness_app, spawn_in_job, DaemonDriver, Driver, FixtureJournal};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, PostMessageW, ShowWindow, SW_MINIMIZE, WM_CLOSE,
@@ -49,7 +49,7 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
             executable.display()
         );
         let mut driver =
-            McpDriver::spawn_named(cell_id).expect("required source-built driver did not start");
+            DaemonDriver::spawn_named(cell_id).expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let journal = FixtureJournal::start();
         let mut command = Command::new(&executable);
@@ -157,7 +157,7 @@ fn launch_app_minimized_preserves_foreground() {
             "required Electron launch harness is missing: {}",
             executable.display()
         );
-        let mut driver = McpDriver::spawn_named("windows-electron-launch-app-background")
+        let mut driver = DaemonDriver::spawn_named("windows-electron-launch-app-background")
             .expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let sentinel = ForegroundSentinel::launch(&mut driver);
@@ -226,7 +226,7 @@ fn a_folder_set_in_the_explorer_address_bar_opens_on_enter() {
             (name, path)
         });
         let mut driver =
-            McpDriver::spawn_named(cell_id).expect("required source-built driver did not start");
+            DaemonDriver::spawn_named(cell_id).expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         // The shell opens the window in a process of its own, so it is closed
         // by handle: killing its owner could take the desktop down.

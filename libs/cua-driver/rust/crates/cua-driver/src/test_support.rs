@@ -12,27 +12,42 @@ pub async fn probe_sdk() -> (
     Arc<cua_driver_live::SdkAdapter>,
     &'static std::sync::atomic::AtomicUsize,
 ) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn register(registry: &mut cua_driver_core::wire::Wire) {
-        registry.register_handler(
-            cua_driver_core::wire::ToolDef {
-                name: "list_windows".into(),
-                description: "test probe".into(),
-                input_schema: serde_json::json!({"type": "object"}),
-                read_only: true,
-                destructive: false,
-                idempotent: true,
-                open_world: false,
-            },
-            |args| async move {
-                CALLS.fetch_add(1, Ordering::SeqCst);
-                probe_reply(&args)
-            },
-        );
-    }
-    CALLS.store(0, Ordering::SeqCst);
-    let (driver, sdk) = host_sdk(register).await;
+    CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (driver, sdk) = host_sdk(probe).await;
+    (driver, sdk, &CALLS)
+}
+
+static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn probe(registry: &mut cua_driver_core::wire::Wire) {
+    registry.register_handler(
+        cua_driver_core::wire::ToolDef {
+            name: "list_windows".into(),
+            description: "test probe".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+        |args| async move {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            probe_reply(&args)
+        },
+    );
+}
+
+/// [`probe_sdk`] with a policy hook.
+#[cfg(unix)]
+pub async fn hooked_sdk(
+    hook: Arc<dyn cua_driver_core::HostPolicyHook>,
+) -> (
+    Arc<cua_driver_sdk::CuaDriver>,
+    Arc<cua_driver_live::SdkAdapter>,
+    &'static std::sync::atomic::AtomicUsize,
+) {
+    CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (driver, sdk) = create(probe, Some(hook)).await;
     (driver, sdk, &CALLS)
 }
 
@@ -42,8 +57,18 @@ pub async fn host_sdk(
     Arc<cua_driver_sdk::CuaDriver>,
     Arc<cua_driver_live::SdkAdapter>,
 ) {
+    create(register, None).await
+}
+
+async fn create(
+    register: fn(&mut cua_driver_core::wire::Wire),
+    policy_hook: Option<Arc<dyn cua_driver_core::HostPolicyHook>>,
+) -> (
+    Arc<cua_driver_sdk::CuaDriver>,
+    Arc<cua_driver_live::SdkAdapter>,
+) {
     let driver =
-        cua_driver_sdk::CuaDriver::try_create_service_for_host(cua_driver_sdk::DriverHostOptions {
+        cua_driver_sdk::CuaDriver::try_create_for_host(cua_driver_sdk::DriverHostOptions {
             cursor: cursor_overlay::CursorConfig {
                 enabled: false,
                 ..cursor_overlay::CursorConfig::default()
@@ -52,7 +77,8 @@ pub async fn host_sdk(
             host_bundle_id: None,
             prepare_desktop_environment: false,
             register_host_tools: Some(register),
-            authorization_host: None,
+            policy: cua_driver_core::HostPolicy::default(),
+            policy_hook,
             activity_observer: None,
         })
         .expect("probe host runtime");

@@ -98,9 +98,11 @@ pub mod clipboard;
 pub mod command;
 pub mod driver;
 pub use driver::{
-    Command, Driver, Grant, KillApp, ListApps, Outcome, Refusal, Request, Session, SnapshotRing,
+    Command, Driver, KillApp, ListApps, Outcome, Refusal, Request, Session, SnapshotRing,
 };
-pub use restrictions::{Decision, DeliveryPolicy, ExcludedAppsPolicy, Restrictions, Rule};
+pub use policy::{
+    ExcludedAppsPolicy, HostAction, HostDecision, HostElement, HostPolicy, HostPolicyHook,
+};
 pub mod config_file;
 pub mod config_tools;
 pub mod coordinate_space;
@@ -130,8 +132,6 @@ pub mod observations;
 pub mod os;
 pub mod pacing;
 pub mod paths;
-pub mod perception_client;
-pub mod perception_tools;
 pub mod pointer_shape;
 pub mod pointer_shape_map;
 pub mod policy;
@@ -140,7 +140,6 @@ pub mod process;
 pub mod protocol;
 pub mod recording;
 mod region;
-pub mod restrictions;
 pub mod screen_lock;
 pub mod security_prompt;
 pub mod server;

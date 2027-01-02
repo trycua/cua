@@ -11,11 +11,8 @@
 use crate::runtime::{DriverRuntime, RuntimeCreateError, RuntimeOptions, RuntimeSession};
 use crate::{DriverError, DriverMetadata};
 use cua_driver_core::{
-    restrictions::{load_manifest, CAPABILITY_MANIFEST_APPROVED_ENV, CAPABILITY_MANIFEST_FILE_ENV},
-    restrictions::{
-        PermissionMode, DANGEROUS_BYPASS_ENV, DISABLE_UNRESTRICTED_ENV, PERMISSION_MODE_ENV,
-    },
-    wire::{DelegatedSessionRequest, SessionModeCeiling},
+    wire::{TrustedSessionError, TrustedSessionRequest},
+    HostPolicy, HostPolicyHook,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,7 +28,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
 
 pub const CUA_DRIVER_ABI_MAJOR: u16 = 1;
-pub const CUA_DRIVER_ABI_MINOR: u16 = 3;
+pub const CUA_DRIVER_ABI_MINOR: u16 = 4;
 pub const CUA_DRIVER_ABI_PATCH: u16 = 0;
 
 #[repr(C)]
@@ -100,7 +97,7 @@ pub struct CuaDriverHandle {
 }
 
 /// Opaque session handle whose actions are already bound to one immutable
-/// authorization context.
+/// session and its host policy.
 pub struct CuaDriverSessionHandle {
     session: Arc<RuntimeSession>,
 }
@@ -169,7 +166,8 @@ impl AbiFailure {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AbiDriverOptions {
-    authorization: Option<AbiRuntimeAuthorizationOptions>,
+    #[serde(deserialize_with = "configured_value")]
+    policy: Option<Value>,
     #[serde(deserialize_with = "configured_value")]
     excluded_apps: Option<cua_driver_core::ExcludedAppsPolicy>,
     #[serde(deserialize_with = "configured_value")]
@@ -186,180 +184,28 @@ where
     T::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AbiRuntimeAuthorizationOptions {
-    allowed_modes: Vec<PermissionMode>,
-    compatibility_mode: PermissionMode,
-    #[serde(default)]
-    compatibility_capability_manifest_path: Option<String>,
-    unrestricted_acknowledged: bool,
-    max_session_ttl_seconds: u64,
-    max_idle_ttl_seconds: u64,
-}
-
-fn validate_explicit_authorization_sources(
-    authorization: &AbiRuntimeAuthorizationOptions,
-) -> Result<(), AbiFailure> {
-    cua_driver_core::policy::validate_configured_policy().map_err(|error| {
-        AbiFailure::new(
-            CuaDriverStatus::InvalidArgument,
-            format!("configured policy is invalid: {error}"),
-        )
-    })?;
-    if std::env::var_os(PERMISSION_MODE_ENV).is_some()
-        || std::env::var_os(DANGEROUS_BYPASS_ENV).is_some()
-    {
-        let compatibility_mode =
-            cua_driver_core::restrictions::configured_permission_mode().map_err(|error| {
-                AbiFailure::new(
-                    CuaDriverStatus::InvalidArgument,
-                    format!(
-                        "explicit runtime authorization conflicts with invalid compatibility environment: {error}"
-                    ),
-                )
-            })?;
-        if compatibility_mode != authorization.compatibility_mode {
-            return Err(AbiFailure::new(
-                CuaDriverStatus::InvalidArgument,
-                format!(
-                    "explicit compatibility mode '{}' conflicts with trusted environment mode '{}'",
-                    authorization.compatibility_mode.as_str(),
-                    compatibility_mode.as_str(),
-                ),
-            ));
-        }
-    }
-
-    if authorization
-        .allowed_modes
-        .contains(&PermissionMode::Unrestricted)
-        && environment_flag(DISABLE_UNRESTRICTED_ENV)
-    {
-        return Err(AbiFailure::new(
-            CuaDriverStatus::InvalidArgument,
-            "explicit runtime ceiling conflicts with managed configuration disabling unrestricted mode",
-        ));
-    }
-
-    let environment_manifest =
-        std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV).map(std::path::PathBuf::from);
-    if let Some(environment_manifest) = environment_manifest {
-        let Some(explicit_manifest) = authorization
-            .compatibility_capability_manifest_path
-            .as_deref()
-            .map(std::path::Path::new)
-        else {
-            return Err(AbiFailure::new(
-                CuaDriverStatus::InvalidArgument,
-                "explicit runtime authorization conflicts with a compatibility capability-manifest environment value",
-            ));
-        };
-        let environment_manifest =
-            std::fs::canonicalize(&environment_manifest).map_err(|error| {
-                AbiFailure::new(
-                    CuaDriverStatus::InvalidArgument,
-                    format!(
-                        "canonicalize compatibility capability manifest {}: {error}",
-                        environment_manifest.display()
-                    ),
-                )
-            })?;
-        let explicit_manifest = std::fs::canonicalize(explicit_manifest).map_err(|error| {
-            AbiFailure::new(
-                CuaDriverStatus::InvalidArgument,
-                format!(
-                    "canonicalize explicit compatibility capability manifest {}: {error}",
-                    explicit_manifest.display()
-                ),
-            )
-        })?;
-        if environment_manifest != explicit_manifest {
-            return Err(AbiFailure::new(
-                CuaDriverStatus::InvalidArgument,
-                "explicit compatibility capability manifest conflicts with the trusted environment path",
-            ));
-        }
-    } else if environment_flag(CAPABILITY_MANIFEST_APPROVED_ENV)
-        && authorization
-            .compatibility_capability_manifest_path
-            .is_none()
-    {
-        return Err(AbiFailure::new(
-            CuaDriverStatus::InvalidArgument,
-            "explicit runtime authorization conflicts with a compatibility capability-manifest approval",
-        ));
-    }
-    Ok(())
-}
-
 fn runtime_options_from_abi(options: AbiDriverOptions) -> Result<RuntimeOptions, AbiFailure> {
-    use cua_driver_core::restrictions::Restrictions;
     let invalid = |message: String| AbiFailure::new(CuaDriverStatus::InvalidArgument, message);
-    cua_driver_core::restrictions::validate_configured_policy()
-        .map_err(|e| invalid(e.to_string()))?;
-    let mut restrictions = options
-        .policy_file
-        .as_deref()
-        .map(Restrictions::from_policy_file)
-        .transpose()
-        .map_err(invalid)?;
-    if let Some(exclusions) = options.excluded_apps {
-        restrictions = Some(
-            restrictions
-                .unwrap_or_default()
-                .with_excluded_apps(exclusions)
-                .map_err(invalid)?,
-        );
+    let mut runtime = RuntimeOptions::embedded();
+    if let Some(path) = options.policy_file {
+        runtime.policy = HostPolicy::from_file(&path).map_err(invalid)?;
     }
-    let mut runtime = match options.authorization {
-        Some(authorization) => {
-            validate_explicit_authorization_sources(&authorization)?;
-            let ceiling = SessionModeCeiling::for_trusted_sessions(
-                authorization.allowed_modes.clone(),
-                authorization.unrestricted_acknowledged,
-                Duration::from_secs(authorization.max_session_ttl_seconds),
-                Duration::from_secs(authorization.max_idle_ttl_seconds),
-            )
-            .map_err(|error| AbiFailure::new(CuaDriverStatus::InvalidArgument, error))?;
-            let manifest = authorization
-                .compatibility_capability_manifest_path
-                .as_deref()
-                .map(std::path::Path::new)
-                .map(load_manifest)
-                .transpose()
-                .map_err(|error| AbiFailure::new(CuaDriverStatus::InvalidArgument, error))?
-                .map(Arc::new);
-            RuntimeOptions::embedded_with_ceiling(
-                ceiling,
-                authorization.compatibility_mode,
-                manifest,
-            )
-        }
-        None => RuntimeOptions::embedded(),
-    };
-    runtime.restrictions = restrictions.map(Arc::new);
+    if let Some(policy) = options.policy {
+        let policy = HostPolicy::from_value(policy).map_err(invalid)?;
+        runtime.policy = runtime.policy.intersect(&policy);
+    }
+    if let Some(apps) = options.excluded_apps {
+        runtime.policy = runtime.policy.with_excluded_apps(apps).map_err(invalid)?;
+    }
     Ok(runtime)
-}
-
-fn environment_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AbiTrustedSessionOptions {
     public_session: String,
-    mode: PermissionMode,
     ttl_seconds: u64,
     idle_ttl_seconds: u64,
-    #[serde(default)]
-    capability_manifest_path: Option<String>,
     /// Host-generated lifecycle lease identity. This field is accepted only
     /// by the in-process Rust bridge; it is not part of the generated public
     /// TrustedSessionOptions record or any agent-visible tool schema.
@@ -741,9 +587,9 @@ pub unsafe extern "C" fn cua_driver_buffer_free_v1(buffer: *mut CuaDriverBuffer)
 
 #[no_mangle]
 /// Create an in-process driver. `options_json` is empty or a UTF-8 JSON object.
-/// Optional `policy_file` and `excluded_apps` narrow every session. Invalid
-/// configuration returns INVALID_ARGUMENT and leaves the handle null.
-/// It accepts an optional immutable `authorization` ceiling. Unknown fields fail closed.
+/// Optional `policy`, `policy_file` and `excluded_apps` narrow every session.
+/// Invalid configuration returns INVALID_ARGUMENT and leaves the handle null.
+/// Unknown fields fail closed.
 pub unsafe extern "C" fn cua_driver_create_v1(
     options_json: *const u8,
     options_len: usize,
@@ -846,16 +692,12 @@ pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
 ) -> CuaDriverStatus {
     with_ffi_guard(out_error, || {
         let driver = required_handle(handle)?;
-        let tools = driver
-            .runtime
-            .tools_list()
-            .map_err(|error| AbiFailure::new(CuaDriverStatus::RuntimeUnavailable, error))?
-            .ok_or_else(|| {
-                AbiFailure::new(
-                    CuaDriverStatus::Shutdown,
-                    "the Cua Driver SDK has been shut down",
-                )
-            })?;
+        let tools = driver.runtime.tools_list().ok_or_else(|| {
+            AbiFailure::new(
+                CuaDriverStatus::Shutdown,
+                "the Cua Driver SDK has been shut down",
+            )
+        })?;
         let out_json = out_json.as_mut().ok_or_else(|| {
             AbiFailure::new(CuaDriverStatus::NullPointer, "out_json must not be null")
         })?;
@@ -1126,7 +968,7 @@ unsafe fn invoke_abi(
 }
 
 #[no_mangle]
-/// Create a trusted, immutable session binding below this runtime's ceiling.
+/// Create a session only the returned handle can use.
 ///
 /// This is a host API, not an agent tool. The returned handle carries its
 /// authority in memory and cannot be reconstructed from a public session ID.
@@ -1161,39 +1003,21 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
         // physical-pixel DPI contract; cleanup of existing sessions remains
         // allowed.
         require_physical_pixel_executor()?;
-        let capability_manifest = options
-            .capability_manifest_path
-            .as_deref()
-            .map(|path| {
-                cua_driver_core::restrictions::load_manifest(std::path::Path::new(path))
-                    .map(Arc::new)
-                    .map_err(|error| {
-                        AbiFailure::new(
-                            CuaDriverStatus::InvalidArgument,
-                            format!("invalid capability manifest: {error}"),
-                        )
-                    })
-            })
-            .transpose()?;
-        let request = DelegatedSessionRequest {
+        let request = TrustedSessionRequest {
             public_session: options.public_session,
             transport_session: options
                 .transport_session
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| format!("direct-{}", uuid::Uuid::new_v4())),
-            mode: options.mode,
             ttl: Duration::from_secs(options.ttl_seconds),
             idle_ttl: Duration::from_secs(options.idle_ttl_seconds),
-            capability_manifest,
+            policy: HostPolicy::default(),
         };
         let session = driver
             .runtime
             .create_trusted_session(request)
             .map_err(|error| {
-                let status = if matches!(
-                    error,
-                    cua_driver_core::wire::SessionAuthorizationError::RuntimeUnavailable
-                ) {
+                let status = if error == TrustedSessionError::RuntimeUnavailable {
                     CuaDriverStatus::Shutdown
                 } else {
                     CuaDriverStatus::InvalidArgument
@@ -1206,7 +1030,7 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
 }
 
 #[no_mangle]
-/// Destroy a trusted session handle and revoke its connection-bound grants.
+/// Destroy a trusted session handle and end its session.
 pub unsafe extern "C" fn cua_driver_session_destroy_v1(handle: *mut *mut CuaDriverSessionHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some(handle) = handle.as_mut() else {
@@ -1564,38 +1388,22 @@ impl NativeAbiDriver {
         })
     }
 
-    pub(crate) fn create_configured_with_authorization_provider(
+    pub(crate) fn create_with_host(
         options: Value,
-        provider: Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>,
+        policy_hook: Option<Arc<dyn HostPolicyHook>>,
         activity_observer: Option<Arc<dyn crate::DriverActivityObserver>>,
     ) -> Result<Self, DriverError> {
         let options: AbiDriverOptions =
             serde_json::from_value(options).map_err(|error| DriverError::Configuration {
                 reason: format!("invalid configured host options: {error}"),
             })?;
-        let mut runtime_options =
+        let mut options =
             runtime_options_from_abi(options).map_err(|error| DriverError::Configuration {
                 reason: error.message,
             })?;
-        runtime_options.authorization_host = Some(provider);
-        runtime_options.activity_observer = activity_observer;
-        Self::create_for_host(runtime_options)
-    }
-
-    pub(crate) fn create_configured_with_activity_observer(
-        options: Value,
-        observer: Arc<dyn crate::DriverActivityObserver>,
-    ) -> Result<Self, DriverError> {
-        let options: AbiDriverOptions =
-            serde_json::from_value(options).map_err(|error| DriverError::Configuration {
-                reason: format!("invalid configured host options: {error}"),
-            })?;
-        let mut runtime_options =
-            runtime_options_from_abi(options).map_err(|error| DriverError::Configuration {
-                reason: error.message,
-            })?;
-        runtime_options.activity_observer = Some(observer);
-        Self::create_for_host(runtime_options)
+        options.policy_hook = policy_hook;
+        options.activity_observer = activity_observer;
+        Self::create_for_host(options)
     }
 
     pub(crate) fn create_for_host(options: RuntimeOptions) -> Result<Self, DriverError> {
@@ -1609,38 +1417,6 @@ impl NativeAbiDriver {
             handle: Mutex::new(handle),
             runtime_scope_key,
         })
-    }
-
-    // This is the narrow ABI bridge between the public host options and the
-    // runtime options. Keeping the fields explicit avoids exposing the
-    // internal RuntimeOptions type across the bridge.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_configured_for_host(
-        options: Value,
-        cursor: cursor_overlay::CursorConfig,
-        host_owns_permission_ux: bool,
-        host_bundle_id: Option<String>,
-        prepare_desktop_environment: bool,
-        register_host_tools: Option<fn(&mut cua_driver_core::wire::Wire)>,
-        authorization_host: Option<Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
-        activity_observer: Option<Arc<dyn crate::DriverActivityObserver>>,
-    ) -> Result<Self, DriverError> {
-        let options: AbiDriverOptions =
-            serde_json::from_value(options).map_err(|error| DriverError::Configuration {
-                reason: format!("invalid configured host options: {error}"),
-            })?;
-        let mut runtime_options =
-            runtime_options_from_abi(options).map_err(|error| DriverError::Configuration {
-                reason: error.message,
-            })?;
-        runtime_options.cursor = cursor;
-        runtime_options.host_owns_permission_ux = host_owns_permission_ux;
-        runtime_options.host_bundle_id = host_bundle_id;
-        runtime_options.prepare_desktop_environment = prepare_desktop_environment;
-        runtime_options.register_host_tools = register_host_tools;
-        runtime_options.authorization_host = authorization_host;
-        runtime_options.activity_observer = activity_observer;
-        Self::create_for_host(runtime_options)
     }
 
     fn raw_handle(&self) -> *mut ffi::Handle {
@@ -2012,7 +1788,7 @@ fn runtime_create_failure(error: RuntimeCreateError) -> AbiFailure {
             CuaDriverStatus::RuntimeConflict,
             "runtime_already_exists: one direct Cua Driver runtime is already active in this process",
         ),
-        RuntimeCreateError::Authorization(reason) => {
+        RuntimeCreateError::Policy(reason) => {
             AbiFailure::new(CuaDriverStatus::InvalidArgument, reason)
         }
         RuntimeCreateError::Unavailable(reason) => {
@@ -2024,7 +1800,7 @@ fn runtime_create_failure(error: RuntimeCreateError) -> AbiFailure {
 fn map_runtime_create_error(error: RuntimeCreateError) -> DriverError {
     match error {
         RuntimeCreateError::AlreadyExists => DriverError::RuntimeAlreadyExists,
-        RuntimeCreateError::Authorization(reason) => DriverError::Configuration { reason },
+        RuntimeCreateError::Policy(reason) => DriverError::Configuration { reason },
         RuntimeCreateError::Unavailable(reason) => DriverError::Protocol { reason },
     }
 }
@@ -2094,7 +1870,7 @@ mod tests {
         assert!(header.contains("Do not edit"));
         for declaration in [
             "#define CUA_DRIVER_ABI_MAJOR 1",
-            "#define CUA_DRIVER_ABI_MINOR 3",
+            "#define CUA_DRIVER_ABI_MINOR 4",
             "#define CUA_DRIVER_ABI_PATCH 0",
             "CUA_DRIVER_STATUS_OK = 0",
             "CUA_DRIVER_STATUS_INVALID_ARGUMENT = 1",

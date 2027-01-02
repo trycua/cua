@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver};
+use cua_driver_testkit::{harness_app, spawn_in_job, DaemonDriver, Driver, FixtureJournal};
 
 const MARKER: &str = "WEB_HARNESS_MARKER_v1";
 const LAUNCHES: usize = 20;
@@ -32,7 +32,7 @@ fn allocate_loopback_port() -> u16 {
     listener.local_addr().expect("read CDP port").port()
 }
 
-fn fixture_window(driver: &mut McpDriver, pid: u32) -> Option<u64> {
+fn fixture_window(driver: &mut DaemonDriver, pid: u32) -> Option<u64> {
     driver
         .call("list_windows", serde_json::json!({ "pid": pid }))
         .structured()["windows"]
@@ -52,7 +52,7 @@ fn first_snapshot_after_launch(launch: usize) {
         electron.exists(),
         "the Electron fixture is not staged at {electron:?}"
     );
-    let mut driver = McpDriver::spawn_unrecorded().expect("start source-built Linux driver");
+    let mut driver = DaemonDriver::spawn_unrecorded().expect("start source-built Linux driver");
     let journal = FixtureJournal::start();
     let mut command = Command::new(&electron);
     command

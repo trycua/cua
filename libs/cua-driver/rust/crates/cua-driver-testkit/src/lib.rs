@@ -4,24 +4,17 @@
 //! Shared test harness for cua-driver integration tests.
 //!
 //! Before this crate, every `tests/*.rs` re-implemented the same machinery:
-//! `workspace_root()` / `driver_binary()` (×9), the JSON-RPC-over-stdio client
+//! `workspace_root()` / `driver_binary()` (×9), the tool client
 //! (`send`/`call`/`init`, ×10), the Windows kill-on-close Job Object reaper
 //! (×2), and the `result_text`/`is_error` response accessors. This crate is the
 //! single home for all of it.
 //!
-//! ## Two transports, one shape
-//! cua-driver is driven two ways, and a test should be able to target either:
-//!   - **MCP** ([`McpDriver`]) — one long-lived `cua-driver` stdio proxy backed
-//!     by a test-owned daemon. State persists in the daemon.
-//!     Returns the `{"result":{"content",…,"structuredContent"}}` envelope.
-//!   - **CLI** ([`CliDriver`]) — a fresh `cua-driver call <tool> <json>` process
-//!     per action, backed by the same test-owned daemon. Prints
-//!     `structuredContent` (or text) directly, NOT the JSON-RPC envelope.
-//!
-//! Both implement [`Driver`] and normalize their differing payloads into one
-//! [`ToolResponse`], so a scenario reads `resp.text()` / `resp.structured()` /
-//! `resp.is_error()` regardless of transport. This is what makes the
-//! transport axis (CLI vs MCP) testable instead of MCP-only.
+//! ## Primitives and protocol
+//! Behavior tests call the driver's typed primitives on a test-owned daemon
+//! through [`DaemonDriver`], the way the SDK does. A scenario reads
+//! `resp.text()` / `resp.structured()` / `resp.is_error()` from one
+//! [`ToolResponse`]. MCP protocol tests speak raw JSON-RPC to `cua-driver mcp`
+//! through [`RawDriver`].
 //!
 //! ## Child hygiene
 //! [`ChildReaper`] kills every spawned child on drop. On Windows it also assigns
@@ -43,13 +36,12 @@
 pub mod ax;
 pub mod boundary_fuzz;
 mod browser_fixture;
-mod cli;
 mod daemon;
+mod daemon_driver;
 mod driver;
 pub mod e2e;
 mod host_state;
 mod journal;
-mod mcp;
 pub mod observer;
 mod paths;
 mod raw;
@@ -60,11 +52,10 @@ pub mod vertex;
 mod windows_setup;
 
 pub use browser_fixture::BrowserFixtureServer;
-pub use cli::CliDriver;
+pub use daemon_driver::DaemonDriver;
 pub use driver::{BehaviorRecording, Driver};
 pub use host_state::{IsolatedStateRoot, SHARE_HOST_STATE};
 pub use journal::FixtureJournal;
-pub use mcp::McpDriver;
 pub use paths::{
     driver_binary, driver_binary_required, ensure_driver_binary, harness_app, workspace_root,
     REQUIRE_DRIVER_BIN_ENV,

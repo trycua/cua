@@ -7,16 +7,12 @@
 //!
 //! With `--pid` it serves only `computer`, and a Stop, cancellation or
 //! disconnect ends the session. The desktop surface adds `apps` and `browser`.
-//! All three share the runtime's registry. A Stop or
-//! cancellation interrupts the live turn and clears the selection while
-//! keeping the desktop session open. A v1 tools-only connection uses
-//! the daemon's ordinary call boundary, with no live selection or routers.
+//! A Stop or cancellation interrupts the live turn and clears the selection
+//! while keeping the desktop session open. A named session also keeps its
+//! selection and view between connections.
 
 use super::{apps, browser, preview, program, text, Journal, Live};
-use crate::{
-    direct::{DirectTransport, Registry},
-    SdkAdapter,
-};
+use crate::{identity::Transport, SdkAdapter};
 use anyhow::Result;
 use cua_driver_core::{
     image_defaults::ImageDefaults,
@@ -47,131 +43,53 @@ fn parse(line: &[u8]) -> Message {
     serde_json::from_slice(line).map_err(|_| Response::parse_error())
 }
 
-/// The registry side of the desktop surface.
+/// What the desktop surface offers beyond `computer`.
 pub struct Desktop {
-    direct: Arc<DirectTransport>,
+    transport: Transport,
     pub(super) browser: Option<browser::Access>,
-    // Some for the full registry. Packed sessions are the only ones
-    // that expose the live actor, preview and selection tools.
-    registry: Option<Registry>,
 }
 
 enum Call {
     Turn(program::Turn),
     Apps(apps::Request),
     Browser(browser::Request),
-    Forward(Request),
 }
 
 impl Desktop {
     pub async fn load(sdk: Arc<cua_driver_sdk::CuaDriver>) -> Result<Self> {
-        let direct = DirectTransport::open(sdk).await?;
-        Ok(Self::from_direct(direct))
+        Ok(Self::from_adapter(SdkAdapter::load(sdk).await?))
     }
 
     pub fn from_adapter(sdk: Arc<SdkAdapter>) -> Self {
-        Self::from_direct(DirectTransport::from_adapter(sdk))
-    }
-
-    pub fn registry(sdk: Arc<SdkAdapter>, registry: Registry) -> Self {
-        Self {
-            direct: Arc::new(DirectTransport::from_adapter(sdk)),
-            registry: Some(registry),
+        let transport = Transport::attach(sdk);
+        // The policy-filtered inventory of primitives gates every tool.
+        let mut desktop = Self {
+            transport,
             browser: None,
-        }
-    }
-
-    fn from_direct(direct: DirectTransport) -> Self {
-        // The policy-filtered legacy inventory gates every packed tool.
-        let listed = direct.sdk.inventory();
-        let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
-        let lists = |name: &str| tools.iter().any(|t| t["name"] == name);
-        let browser = if lists("get_browser_state") && lists("browser_cdp") {
-            browser::Access::configured(lists("browser_prepare"))
-        } else {
-            None
         };
-        Self {
-            direct: Arc::new(direct),
-            browser,
-            registry: None,
+        if desktop.lists("get_browser_state") && desktop.lists("browser_cdp") {
+            let policy = desktop.transport.sdk.policy();
+            desktop.browser = Some(browser::Access::new(
+                desktop.lists("browser_prepare"),
+                policy,
+            ));
         }
+        desktop
     }
 
     pub(super) fn lists(&self, name: &str) -> bool {
-        self.direct.sdk.inventory()["tools"]
+        self.transport.sdk.inventory()["tools"]
             .as_array()
             .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
     }
 
-    fn route(&self, req: &Request, name: &str, args: Value) -> Result<Call, String> {
-        // Packed clients must use live tab selection and policy checks.
-        if name.starts_with("browser_")
-            || name == "get_browser_state"
-            || !self.direct.sdk.is_known_tool(name)
-        {
-            return Err("unknown tool".into());
-        }
-        // Preserve the protocol era when forwarding unlisted registry calls.
-        let mut params = json!({"name":name,"arguments":args});
-        if let Some(meta) = req.params.as_ref().and_then(|p| p.get("_meta")) {
-            params["_meta"] = meta.clone();
-        }
-        Ok(Call::Forward(Request {
-            jsonrpc: "2.0".into(),
-            id: req.id.clone(),
-            method: "tools/call".into(),
-            params: Some(params),
-        }))
-    }
-
-    async fn forward(&self, request: Request) -> (Response, Option<Encoded>) {
-        let id = request.id.clone().unwrap_or_default();
-        let name = request.params.as_ref().and_then(|p| p["name"].as_str());
-        let lifecycle = name.is_some_and(crate::dispatch::is_session_lifecycle_tool);
-        let screenshot = matches!(name, Some("get_window_state" | "get_desktop_state"))
-            && !matches!(self.registry, Some(Registry::Mcp { text_only: true }));
-        // Poll the platform registry on its own task. Some backends do
-        // synchronous work before yielding, and their deep call stacks
-        // must not include the entire live actor and connection dispatcher.
-        let direct = self.direct.clone();
-        let registry = self.registry;
-        let task = tokio::spawn(async move {
-            let call = async {
-                match registry {
-                    Some(registry) => direct.daemon_call(request, registry).await,
-                    None => direct.call(request, false).await,
-                }
-            };
-            if screenshot {
-                cua_driver_core::desktop_state::Dispatch::with_binary_screenshot(call).await
-            } else {
-                (call.await, None)
-            }
-        });
-        // A partially committed session transition must finish its
-        // tombstone bookkeeping. Other calls abort at the next yield.
-        struct Cancel(tokio::task::AbortHandle);
-        impl Drop for Cancel {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
-        let _cancel = (!lifecycle).then(|| Cancel(task.abort_handle()));
-        task.await
-            .unwrap_or_else(|_| (Response::error(id, -32603, "tool worker stopped"), None))
-    }
-
     /// The connection's transport session, carried by every call on it.
     pub fn transport(&self) -> &str {
-        self.direct.transport()
+        self.transport.id()
     }
 }
 
 fn tools(desktop: Option<&Desktop>) -> Value {
-    if desktop.is_some_and(|d| d.registry.is_some()) {
-        return Value::Null; // Borrow the SDK inventory on demand.
-    }
     // Advertise the platform surface independently of the connection's
     // foreground grant. Check that grant again at dispatch.
     let mut tools = program::inventory(super::os::menus(true), desktop.is_some());
@@ -204,8 +122,7 @@ fn parse_call(
         ("browser", Some(d)) if d.browser.is_some() => browser::Request::parse(&call.args, image)
             .map(Call::Browser)
             .map_err(|e| format!("Invalid browser request, nothing sent: {e}")),
-        (name, Some(desktop)) => desktop.route(req, name, call.args),
-        (_, None) => Err("unknown tool".into()),
+        _ => Err("unknown tool".into()),
     }
 }
 
@@ -255,23 +172,7 @@ async fn answer(
     tools: &Value,
     desktop: Option<&Desktop>,
     busy: bool,
-    era: mcp_wire::ProtocolEra,
 ) -> Response {
-    if let Some(d) = desktop.filter(|d| d.registry.is_some()) {
-        if let Some(reply) = mcp_wire::handle_metadata_request(req, id.clone()) {
-            return reply;
-        }
-        return match req.method.as_str() {
-            "tools/list" => Response::ok(id, d.direct.sdk.tools_list().await),
-            "initialize" if era == mcp_wire::ProtocolEra::Legacy => {
-                Response::ok(id, initialize_result())
-            }
-            "tools/call" if busy => {
-                Response::error(id, -32000, "A call is in progress. No actions queued.")
-            }
-            method => Response::method_not_found(id, method),
-        };
-    }
     let browser = desktop.and_then(|d| d.browser.as_ref());
     let desktop = desktop.is_some();
     if desktop && skill_request(req) {
@@ -331,7 +232,6 @@ async fn send_metadata(
     era: mcp_wire::ProtocolEra,
 ) -> Result<()> {
     if req.method == "resources/read"
-        && !desktop.is_some_and(|d| d.registry.is_some())
         && req
             .params
             .as_ref()
@@ -343,7 +243,7 @@ async fn send_metadata(
         }
     }
     let streaming = viewer.streaming();
-    let reply = answer(req, id, viewer, tools, desktop, busy, era).await;
+    let reply = answer(req, id, viewer, tools, desktop, busy).await;
     if streaming && !viewer.streaming() {
         out.clear_preview();
     }
@@ -400,20 +300,32 @@ fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(input: R) -> mpsc::Recei
 
 pub async fn serve(
     live: &mut Live,
-    viewer: preview::Viewer,
+    mut viewer: preview::Viewer,
     desktop: Option<&Desktop>,
 ) -> Result<()> {
     let out = Output::open(io::stdout())?;
-    serve_with(live, viewer, desktop, read_stdin(), out).await
+    let result = serve_with(live, &mut viewer, desktop, read_stdin(), &out).await;
+    finish(live, result, out).await
 }
 
+/// Revoke the camera and input before waiting for terminal receipts. Dropping
+/// a sender cannot unblock a thread inside write().
+async fn finish(live: &mut Live, result: Result<()>, out: Output) -> Result<()> {
+    live.stop().await;
+    result?;
+    out.finish().await
+}
+
+/// Serve one connection. A `parked` session keeps its app and view for the
+/// next one, unless this connection broke off in the middle of a call.
 pub async fn serve_io<R, W>(
     live: &mut Live,
-    mut viewer: preview::Viewer,
+    viewer: &mut preview::Viewer,
     desktop: Option<&Desktop>,
     reader: R,
     writer: W,
     frames: Option<FrameWriter>,
+    parked: bool,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
@@ -421,38 +333,32 @@ where
 {
     viewer.native = frames.is_some();
     let out = Output::open_async(writer, frames);
-    serve_with(live, viewer, desktop, read_async(reader), out).await
+    let result = serve_with(live, viewer, desktop, read_async(reader), &out).await;
+    viewer.rest();
+    if parked && result.is_ok() {
+        return out.finish().await;
+    }
+    finish(live, result, out).await
 }
 
 async fn serve_with(
     live: &mut Live,
-    viewer: preview::Viewer,
+    viewer: &mut preview::Viewer,
     desktop: Option<&Desktop>,
     rx: mpsc::Receiver<Message>,
-    out: Output,
+    out: &Output,
 ) -> Result<()> {
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         _ = out.closed() => Err(anyhow::anyhow!("live output closed")),
         // One allocation per session keeps the whole actor out of the
         // listener's future, including both arms of the upgrade handshake.
-        result = Box::pin(requests(live, viewer, &out, desktop, rx)) => result,
-    };
-    // Revoke the camera and input grants before waiting for terminal
-    // receipts. Dropping a sender cannot unblock a thread inside write().
-    live.stop().await;
-    result?;
-    out.finish().await
+        result = Box::pin(requests(live, viewer, out, desktop, rx)) => result,
+    }
 }
 
-/// Run one admitted call. A forwarded call answers for itself; the others
-/// report through the journal.
-async fn run(
-    live: &mut Live,
-    call: Call,
-    desktop: Option<&Desktop>,
-    log: &mut Journal,
-) -> Option<Response> {
+/// Run one admitted call. It reports through the journal.
+async fn run(live: &mut Live, call: Call, desktop: Option<&Desktop>, log: &mut Journal) {
     match call {
         Call::Turn(turn) => live.turn(turn, log).await,
         Call::Browser(request) => {
@@ -463,33 +369,25 @@ async fn run(
             .apps(request, desktop.expect("apps requires desktop surface"))
             .await
         {
-            Ok(message) => log.push(message),
+            Ok((message, data)) => {
+                log.push(message);
+                log.apps = data;
+            }
             Err(error) => log.fail(error.to_string()),
         },
-        Call::Forward(request) => {
-            let (reply, image) = desktop
-                .expect("forwarded call requires desktop surface")
-                .forward(request)
-                .await;
-            log.images.extend(image);
-            return Some(reply);
-        }
     }
-    None
 }
 
 async fn requests(
     live: &mut Live,
-    mut viewer: preview::Viewer,
+    viewer: &mut preview::Viewer,
     out: &Output,
     desktop: Option<&Desktop>,
     mut rx: mpsc::Receiver<Message>,
 ) -> Result<()> {
     let tools = tools(desktop);
     let mut protocol = Commands::default();
-    let registry = desktop.filter(|d| d.registry.is_some());
-    let mut observed =
-        desktop.is_none() || registry.is_some_and(|d| matches!(d.registry, Some(Registry::Cli)));
+    let mut observed = desktop.is_none();
     let desktop_state = cua_driver_core::desktop_state::desktop();
     let mut seen = desktop_state.snapshot();
     let mut warned = None;
@@ -560,17 +458,7 @@ async fn requests(
                     observed = true;
                 }
             }
-            send_metadata(out, &req, id, &mut viewer, &tools, desktop, false, era).await?;
-            continue;
-        }
-        // An interrupted worker can still be unwinding a native call.
-        // The single worker holds the only additional transport reference.
-        if desktop.is_some_and(|d| Arc::strong_count(&d.direct) > 1) {
-            out.send(Response::error(
-                id,
-                -32000,
-                "Previous call still stopping. No actions queued.",
-            ))?;
+            send_metadata(out, &req, id, viewer, &tools, desktop, false, era).await?;
             continue;
         }
         let token = req.params.as_ref().unwrap_or(&Value::Null)["_meta"]["progressToken"].clone();
@@ -579,15 +467,7 @@ async fn requests(
             .params
             .as_ref()
             .is_some_and(|p| p["_meta"]["ai.cua/stream"] == true);
-        let call = if let Some(d) = registry {
-            if let Err(reply) =
-                mcp_wire::validate_tool_call(&req, id.clone(), era, d.direct.sdk.inventory())
-            {
-                out.send(reply)?;
-                continue;
-            }
-            Call::Forward(req)
-        } else {
+        let call = {
             match parse_call(&req, desktop, live.driver.image) {
                 Ok(call) => call,
                 Err(message) => {
@@ -643,7 +523,8 @@ async fn requests(
                     }
                     live.push = push;
                 }
-                Ok::<_, anyhow::Error>(run(live, call, desktop, &mut log).await)
+                run(live, call, desktop, &mut log).await;
+                Ok::<_, anyhow::Error>(())
             };
             tokio::pin!(running);
             loop {
@@ -662,7 +543,7 @@ async fn requests(
                                     out,
                                     &other.request,
                                     other.id,
-                                    &mut viewer,
+                                    viewer,
                                     &tools,
                                     desktop,
                                     true,
@@ -674,13 +555,13 @@ async fn requests(
                         }
                     },
                     Some((n, ok)) = steps.recv() => progress(out, &token, n, total, ok)?,
-                    reply = &mut running => break Ok(reply?),
+                    done = &mut running => { done?; break Ok(()); }
                     notice = viewer.notification() => out.update(notice)?,
                 }
             }
         };
-        let reply = match outcome {
-            Ok(reply) => reply,
+        match outcome {
+            Ok(()) => {}
             Err(stop) => {
                 live.stop().await;
                 // Dropping the request revoked further input. A native
@@ -697,7 +578,7 @@ async fn requests(
                 if let Some(stop) = stop {
                     log.content.retain(|item| item["type"] == "text");
                     log.fail("Stopped. Check earlier actions before retrying.");
-                    let receipt = log.finish(None);
+                    let receipt = log.finish(None, None);
                     out.send(mcp_wire::finish_response(
                         era,
                         &method,
@@ -734,17 +615,22 @@ async fn requests(
                 }
                 continue;
             }
-        };
+        }
         while let Ok((n, ok)) = steps.try_recv() {
             progress(out, &token, n, total, ok)?;
         }
         out.epoch(live.ready().map_or(0, |(v, _)| v.id));
-        let attachments = if log.images.is_empty() {
+        if live.driver.text_only {
+            log.withhold_images();
+        }
+        let images = std::mem::take(&mut log.images);
+        let attachments = if images.is_empty() {
             media::Attachments::Forwarded
         } else {
-            media::Attachments::Images(std::mem::take(&mut log.images))
+            media::Attachments::Images(images)
         };
-        let reply = reply.unwrap_or_else(|| Response::ok(id, log.finish(live.ready())));
+        let receipt = log.finish(live.ready(), live.desktop_view());
+        let reply = Response::ok(id, receipt);
         out.send_with(mcp_wire::finish_response(era, &method, reply), attachments)?;
     }
 }

@@ -3,7 +3,7 @@
 
 //! The window session locates controls and observes fixture state. The
 //! desktop session gets pixels and never receives a pid or window id.
-use cua_driver_testkit::{spawn_in_job, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{spawn_in_job, DaemonDriver, Driver, ToolResponse};
 use serde_json::json;
 use std::{
     process::{Command, Stdio},
@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn launch(driver: &mut McpDriver) -> (u32, u64) {
+pub fn launch(driver: &mut DaemonDriver) -> (u32, u64) {
     let exe = super::harness_exe();
     let child = spawn_in_job(
         Command::new(&exe)
@@ -47,7 +47,7 @@ pub fn launch(driver: &mut McpDriver) -> (u32, u64) {
     }
 }
 
-pub fn start_session(driver: &mut McpDriver, session: &str) {
+pub fn start_session(driver: &mut DaemonDriver, session: &str) {
     let r = driver.call("start_session", json!({ "session": session }));
     assert!(
         !r.is_error(),
@@ -56,7 +56,7 @@ pub fn start_session(driver: &mut McpDriver, session: &str) {
     );
 }
 
-pub fn snapshot(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> ToolResponse {
+pub fn snapshot(driver: &mut DaemonDriver, session: &str, pid: u32, wid: u64) -> ToolResponse {
     driver.call(
         "get_window_state",
         json!({"session": session, "pid": pid, "window_id": wid}),
@@ -95,7 +95,7 @@ pub fn center(
 }
 
 /// Locate the fixture control and read its counter in the same snapshot.
-pub fn increment(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> (i64, i64, u64) {
+pub fn increment(driver: &mut DaemonDriver, session: &str, pid: u32, wid: u64) -> (i64, i64, u64) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let state = snapshot(driver, session, pid, wid);
@@ -125,7 +125,7 @@ pub fn increment(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> (
 
 /// Use desktop action units as the reference grid, including on Retina.
 /// A full capture scaled to 240 px cannot supply the detail of this tile.
-pub fn click_crop(driver: &mut McpDriver, window: &str, desktop: &str, pid: u32, wid: u64) {
+pub fn click_crop(driver: &mut DaemonDriver, window: &str, desktop: &str, pid: u32, wid: u64) {
     let (x, y, before) = increment(driver, window, pid, wid);
     let full = driver.call(
         "get_desktop_state",

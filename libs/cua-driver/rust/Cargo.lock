@@ -938,7 +938,6 @@ dependencies = [
 name = "cua-driver"
 version = "0.91.1"
 dependencies = [
- "aes",
  "anyhow",
  "async-trait",
  "base64",
@@ -952,19 +951,15 @@ dependencies = [
  "cua-driver-testkit",
  "cua-telemetry",
  "cursor-overlay",
- "des",
  "dispatch2",
  "embed-resource",
  "flate2",
  "image",
  "jsonschema",
  "libc",
- "md-5",
- "num-bigint",
  "platform-linux",
  "platform-macos",
  "platform-windows",
- "ring",
  "rustix",
  "semver",
  "serde",
@@ -981,7 +976,6 @@ dependencies = [
  "uuid",
  "windows 0.61.3",
  "zbus",
- "zeroize",
 ]
 
 [[package]]
@@ -1047,7 +1041,6 @@ dependencies = [
  "cua-driver-sdk",
  "cua-driver-testkit",
  "cursor-overlay",
- "flate2",
  "futures-util",
  "image",
  "jsonschema",
@@ -1057,7 +1050,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tar",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -1121,21 +1113,28 @@ dependencies = [
 name = "cua-driver-testkit"
 version = "0.91.1"
 dependencies = [
+ "aes",
  "arbitrary",
  "async-trait",
+ "clap",
  "core-foundation",
  "cua-driver-contract",
  "cua-driver-core",
+ "des",
  "image",
  "jsonschema",
  "libc",
+ "md-5",
+ "num-bigint",
  "objc2-app-kit 0.2.2",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "windows 0.61.3",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

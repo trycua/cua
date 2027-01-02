@@ -30,7 +30,9 @@ pub(super) struct Journal {
     unconfirmed: bool,
     window_change_ms: Option<u64>,
     pub history: Option<Value>,
-    browser_error: Option<Value>,
+    /// What `apps` listed, as data beside the text.
+    pub apps: Option<Value>,
+    error: Option<Value>,
 }
 
 impl Journal {
@@ -46,7 +48,8 @@ impl Journal {
             unconfirmed: false,
             window_change_ms: None,
             history: None,
-            browser_error: None,
+            apps: None,
+            error: None,
         }
     }
 
@@ -60,6 +63,16 @@ impl Journal {
         self.content
             .push(json!({"type":"image", "mimeType":image.encoding.mime_type()}));
         self.images.push(image);
+    }
+
+    /// Keep each picture's place, for a client that takes no images.
+    pub fn withhold_images(&mut self) {
+        self.images.clear();
+        for item in &mut self.content {
+            if item["type"] == "image" {
+                *item = text("[picture left out: this client takes text only]");
+            }
+        }
     }
 
     pub fn fail(&mut self, message: impl AsRef<str>) {
@@ -100,8 +113,9 @@ impl Journal {
         });
     }
 
-    pub fn browser_failure(&mut self, code: &str, step: Option<usize>, message: String) {
-        self.browser_error
+    /// Fail with a code a client can switch on. The first one is reported.
+    pub fn refuse(&mut self, code: &str, step: Option<usize>, message: impl AsRef<str>) {
+        self.error
             .get_or_insert_with(|| json!({"code":code,"step":step}));
         self.fail(message);
     }
@@ -161,7 +175,9 @@ impl Journal {
             && self.steps.iter().any(|step| step.action != "expect")
     }
 
-    pub fn finish(mut self, ready: Option<(&View, &Camera)>) -> Value {
+    /// `ready` is the app view this call ends with, and `desktop` the desktop
+    /// view. At most one is there.
+    pub fn finish(mut self, ready: Option<(&View, &Camera)>, desktop: Option<u64>) -> Value {
         let attempted = self.steps.len();
         let completed = self
             .steps
@@ -171,7 +187,7 @@ impl Journal {
         let missing = self.steps.last().is_some_and(|step| step.ok.is_none());
         let unattempted = self.requested - attempted;
         if self.unconfirmed {
-            let advice = if ready.is_some() {
+            let advice = if ready.is_some() || desktop.is_some() {
                 "Sent = outcome unconfirmed. Check the attached view. Do not repeat one-time actions."
             } else {
                 "Outcome unconfirmed. Do not repeat one-time actions."
@@ -198,7 +214,7 @@ impl Journal {
         // Keep receipts, control indices and image labels in content.
         let mut result = json!({"content":self.content,"isError":self.failed,
             "_meta":{"ai.cua/live":{
-                "view":ready.map(|(v, _)| v.id), "window":ready.map(|(v, _)| v.window),
+                "view":ready.map(|(v, _)| v.id).or(desktop), "window":ready.map(|(v, _)| v.window),
                 "source":ready.map(|(_, c)| c.backend),
                 "requested":self.requested, "attempted":attempted, "completed":completed,
                 "unattempted":unattempted, "missing_receipt":missing,
@@ -208,7 +224,10 @@ impl Journal {
                 }
             }}
         });
-        if let Some(error) = self.browser_error {
+        if let Some(apps) = self.apps {
+            result["_meta"]["ai.cua/apps"] = apps;
+        }
+        if let Some(error) = self.error {
             result["_meta"]["ai.cua/live"]["error"] = error;
         }
         result
@@ -226,9 +245,9 @@ mod tests {
         log.receipt(true);
         log.begin_step("cdp");
         log.receipt(false);
-        log.browser_failure("command_failed", Some(2), "denied".into());
-        log.browser_failure("observe", None, "tab closed".into());
-        let reply = log.finish(None);
+        log.refuse("command_failed", Some(2), "denied");
+        log.refuse("observe", None, "tab closed");
+        let reply = log.finish(None, None);
         let meta = &reply["_meta"]["ai.cua/live"];
         assert_eq!(meta["unattempted"], 1);
         assert_eq!(meta["completed"], 1);
@@ -266,7 +285,7 @@ mod tests {
         assert_eq!(log.content[2]["text"], "3. set [0] sent (not committed)");
         assert_eq!(log.content[3]["text"], "4. set [0] sent (commit unproven)");
         assert_eq!(log.content[4]["text"], "5. set [0] sent");
-        let reply = log.finish(None).to_string();
+        let reply = log.finish(None, None).to_string();
         assert!(!reply.contains("private value"));
         assert_eq!(reply.matches("Do not repeat").count(), 1);
         assert!(!reply.contains("attached view"));
@@ -282,7 +301,7 @@ mod tests {
         journal.receipt(true);
         journal.begin(&Action::Expect("sensitive value".into()));
         journal.fail("connection closed");
-        let mut reply = journal.finish(None);
+        let mut reply = journal.finish(None, None);
         assert_eq!(reply["isError"], true);
         assert_eq!(reply["content"][1]["text"], "Action 1: recorded");
         assert_eq!(reply["content"][2]["text"], "connection closed");

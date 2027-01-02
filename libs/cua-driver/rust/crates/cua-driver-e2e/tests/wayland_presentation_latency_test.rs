@@ -35,7 +35,7 @@ use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, wayland_input_route, CaseSpec, Delivery, Evidence,
     Observation, OracleKind, Scope, Targeting,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -355,7 +355,7 @@ impl Fixture {
 }
 
 /// The window's Driver-reported bounds, or `None` while it is not listed.
-fn bounds(driver: &mut McpDriver, window_id: u64) -> Option<(i64, i64, i64, i64)> {
+fn bounds(driver: &mut DaemonDriver, window_id: u64) -> Option<(i64, i64, i64, i64)> {
     let response = driver.call("list_windows", json!({}));
     let windows = response.structured()["windows"].as_array()?.clone();
     let window = windows
@@ -376,7 +376,7 @@ fn bounds(driver: &mut McpDriver, window_id: u64) -> Option<(i64, i64, i64, i64)
 /// `click_region` asserts the two frames agree and would fail loudly, but that
 /// is a guard against a real defect, not a reason to measure during a move.
 /// Wait for two consecutive identical reads before returning.
-fn settle_window(driver: &mut McpDriver, window_id: u64) {
+fn settle_window(driver: &mut DaemonDriver, window_id: u64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut previous = bounds(driver, window_id);
     loop {
@@ -402,7 +402,7 @@ fn settle_window(driver: &mut McpDriver, window_id: u64) {
 /// A pixel click is refused until the session has read the target window, and
 /// the published region centers are in that frame. The window does not resize
 /// after `settle_window`, so one read serves every measured click.
-fn read_window(driver: &mut McpDriver, pid: u32, window_id: u64) {
+fn read_window(driver: &mut DaemonDriver, pid: u32, window_id: u64) {
     let state = driver.call(
         "get_window_state",
         json!({"pid": pid as i64, "window_id": window_id}),
@@ -415,7 +415,7 @@ fn read_window(driver: &mut McpDriver, pid: u32, window_id: u64) {
     );
 }
 
-fn launch(driver: &mut McpDriver, directory: &Path) -> Fixture {
+fn launch(driver: &mut DaemonDriver, directory: &Path) -> Fixture {
     let path = harness_app(
         "harness-wayland-presentation",
         "CuaTestHarness.WaylandPresentation",
@@ -488,7 +488,7 @@ fn launch(driver: &mut McpDriver, directory: &Path) -> Fixture {
 /// Click one published region center, bracketing the call with Driver-side
 /// monotonic stamps, and return the new fixture rows joined to them.
 fn click_region(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     fixture: &Fixture,
     region: &str,
     expected_rows: usize,
@@ -578,7 +578,7 @@ fn wayland_presentation_feedback_attributes_action_latency_across_the_boundary()
         let directory = artifact_dir().join("wayland-presentation");
         std::fs::create_dir_all(&directory).expect("artifact directory");
 
-        let mut driver = McpDriver::spawn_named("linux-wayland-presentation-latency")
+        let mut driver = DaemonDriver::spawn_named("linux-wayland-presentation-latency")
             .expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let fixture = launch(&mut driver, &directory);

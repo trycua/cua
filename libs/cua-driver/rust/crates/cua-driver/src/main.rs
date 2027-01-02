@@ -23,9 +23,6 @@ mod doctor;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod duplicate_copies;
 mod env_vars;
-mod grant;
-mod perception_cli;
-mod perception_install;
 mod platform_main;
 mod private_worker;
 mod release_channel;
@@ -39,9 +36,8 @@ mod telemetry;
 mod test_support;
 mod updater;
 mod version_check;
-mod vnc;
 
-use cua_driver_core::ipc::lanes::Surface;
+use cua_driver_core::ipc::policy_host::Bridge;
 use platform_main::{Platform, PlatformMainHooks};
 use std::sync::Arc;
 #[cfg(test)]
@@ -78,84 +74,32 @@ mod log_filter_tests {
     }
 }
 
-/// Fix the daemon's authorization from its trusted `serve` options. The core
-/// reads the environment, so the options are exported there first.
-fn configure_serve_authorization(options: &cli::ServeOptions) -> anyhow::Result<()> {
-    use cua_driver_core::restrictions;
-    if let Some(mode) = &options.permission_mode {
-        std::env::set_var(restrictions::PERMISSION_MODE_ENV, mode);
-    } else if options.dangerously_bypass_approvals
-        && std::env::var_os(restrictions::PERMISSION_MODE_ENV).is_none()
-    {
-        // The flag both selects unrestricted mode and acknowledges its risk.
-        // Environment-driven launchers keep the two-part contract.
-        std::env::set_var(restrictions::PERMISSION_MODE_ENV, "unrestricted");
-    }
-    if options.dangerously_bypass_approvals {
-        std::env::set_var(restrictions::DANGEROUS_BYPASS_ENV, "1");
-    }
-    if let Some(path) = &options.capability_manifest {
-        std::env::set_var(restrictions::CAPABILITY_MANIFEST_FILE_ENV, path);
-    }
-    if options.approve_capability_manifest {
-        std::env::set_var(restrictions::CAPABILITY_MANIFEST_APPROVED_ENV, "1");
-    }
-    configure_launch_authorization(&options.grants)
-}
-
-/// Compile the process policy from the final environment and `grants`. Nothing
-/// may read the mode or a policy earlier.
-fn configure_launch_authorization(grants: &[String]) -> anyhow::Result<()> {
-    use cua_driver_core::restrictions::{self, PermissionMode};
-    restrictions::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
-    let mode = restrictions::configured_permission_mode().map_err(anyhow::Error::msg)?;
-    if !grants.is_empty() && mode != PermissionMode::Standard {
-        anyhow::bail!("--grant is valid only in standard permission mode");
-    }
-    restrictions::validate_startup_authorization()?;
-    if mode == PermissionMode::Unrestricted {
-        eprintln!(
-            "DANGER: Cua Driver is running in unrestricted mode. Runtime approval prompts are disabled; prompt injection or unintended input may act with every capability allowed by the built-in, managed, and user policy ceilings. Use only in a disposable or fully trusted environment."
-        );
-    }
-    Ok(())
-}
-
 // ── Public SDK runtime host ──────────────────────────────────────────────
+
+/// Refuse to start with a policy file that cannot be read, and with a setting
+/// that used to limit the driver and no longer does.
+fn check_host_policy() -> anyhow::Result<&'static cua_driver_core::HostPolicy> {
+    cua_driver_core::HostPolicy::configured()
+        .map_err(|error| anyhow::anyhow!("host policy: {error}"))
+}
 
 /// Construct the canonical SDK-owned runtime for the CLI or daemon host.
 /// The private socket and MCP layers consume this object downstream.
 fn build_driver(
     cursor: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
+    policy_host: Option<Arc<Bridge>>,
 ) -> Result<Arc<cua_driver_sdk::CuaDriver>, cua_driver_sdk::DriverError> {
-    cua_driver_sdk::CuaDriver::try_create_service_for_host(cua_driver_sdk::DriverHostOptions {
+    cua_driver_sdk::CuaDriver::try_create_for_host(cua_driver_sdk::DriverHostOptions {
         cursor,
         host_owns_permission_ux,
         host_bundle_id: std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok(),
         prepare_desktop_environment: true,
-        register_host_tools: Some(check_update_tool::register_into),
-        authorization_host: None,
-        activity_observer: None,
-    })
-}
-
-/// Load the canonical SDK inventory without constructing an action runtime.
-///
-/// Finite metadata commands remain usable from non-interactive Windows
-/// sessions, while `serve`, MCP, and direct SDK creation still fail closed
-/// before accepting desktop actions.
-fn inspect_tools_without_runtime() -> serde_json::Value {
-    cua_driver_sdk::CuaDriver::inspect_host_tools(cua_driver_sdk::DriverHostOptions {
-        cursor: cursor_overlay::CursorConfig {
-            enabled: false,
-            ..cursor_overlay::CursorConfig::default()
-        },
-        host_owns_permission_ux: false,
-        host_bundle_id: None,
-        prepare_desktop_environment: false,
-        register_host_tools: Some(check_update_tool::register_into),
-        authorization_host: None,
+        // A host app ships and updates the driver inside it.
+        register_host_tools: (!cua_driver_core::embedded_mode())
+            .then_some(check_update_tool::register_into),
+        policy: cua_driver_core::HostPolicy::default(),
+        policy_hook: policy_host.map(|bridge| bridge as Arc<dyn cua_driver_core::HostPolicyHook>),
         activity_observer: None,
     })
 }
@@ -163,10 +107,7 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
 fn direct_driver(
     cursor: cursor_overlay::CursorConfig,
 ) -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
-    // Validate immutable process policy before platform initialization. The
-    // adapter repeats this check before reading stdin as defense in depth.
-    cua_driver_core::restrictions::validate_startup_authorization()?;
-    cua_driver_core::policy::validate_configured_policy()?;
+    check_host_policy()?;
     // A plain stdio MCP process does not provide the required AppKit
     // main-thread host adapter. Explicit direct mode on macOS must therefore
     // expose facility_unavailable instead of initializing an overlay that can
@@ -178,7 +119,7 @@ fn direct_driver(
         cursor.enabled = false;
         cursor
     };
-    Ok(build_driver(cursor, true)?)
+    Ok(build_driver(cursor, true, None)?)
 }
 
 /// Serve MCP on stdio from a runtime this process owns.
@@ -251,15 +192,6 @@ fn mcp_uses_direct_runtime_for(
 mod mcp_runtime_selection_tests {
     use super::mcp_uses_direct_runtime_for;
 
-    #[test]
-    fn default_mcp_on_all_oses_serves_the_packed_surface_unless_opted_out() {
-        use super::mcp_serves_packed_surface as packed;
-        assert!(packed(false, false, false));
-        assert!(!packed(true, false, false));
-        assert!(!packed(false, true, false));
-        assert!(!packed(false, false, true));
-    }
-
     /// macOS keeps its app service, embedded hosts name their own endpoint,
     /// and only `--direct` or a plain Linux or Windows start owns a runtime.
     #[test]
@@ -301,7 +233,6 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = Platform::early_exit() {
         return exit_code(code);
     }
-    perception_install::register_client_resolver();
     init_logging();
     let code = dispatch();
     cli::complete(code);
@@ -344,20 +275,25 @@ fn run_serve(options: cli::ServeOptions) -> i32 {
     // `stop` and `status` see this launch as starting. A disclaimed relaunch
     // inherits the claim.
     let socket_lock = serve::claim_socket_for_launch(&socket);
-    if let Err(error) = configure_serve_authorization(&options) {
-        eprintln!("cua-driver: authorization startup error: {error}");
-        return Platform::STARTUP_AUTHORIZATION_EXIT;
-    }
+    let policy = match check_host_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("cua-driver: {error}");
+            return Platform::STARTUP_POLICY_EXIT;
+        }
+    };
     responsibility::reexec_disclaimed_if_needed(socket_lock.as_ref());
     responsibility::warn_if_unbundled();
-    let gate =
-        Platform::serve_preflight(options.no_permissions_gate, options.no_automation_prompts);
+    let gate = Platform::serve_preflight();
     telemetry::capture_serve_start();
 
     // The daemon performs clicks and AX presses, so it owns the agent-cursor
     // overlay; the MCP proxy never renders.
     let cursor = options.cursor.config();
-    let driver = match build_driver(cursor.clone(), cua_driver_core::embedded_mode()) {
+    let embedded = cua_driver_core::embedded_mode();
+    // Only the process that embeds this daemon can attach to it.
+    let policy_host = (embedded || policy.require_hook).then(|| Bridge::new(policy.require_hook));
+    let driver = match build_driver(cursor.clone(), embedded, policy_host.clone()) {
         Ok(driver) => driver,
         Err(error) => {
             eprintln!("cua-driver: cannot create desktop runtime: {error}");
@@ -372,7 +308,7 @@ fn run_serve(options: cli::ServeOptions) -> i32 {
     // main thread.
     Platform::run_long_lived(
         move || {
-            serve::run_serve_cmd(serve_driver, &socket, pid_file, socket_lock);
+            serve::run_serve_cmd(serve_driver, policy_host, &socket, pid_file, socket_lock);
             0
         },
         move || {
@@ -399,50 +335,15 @@ fn run_private_worker(generation: String) -> i32 {
     )
 }
 
-/// The packed `apps` and `computer` surface is the default on every OS. A
-/// legacy, embedded or `--text-only` selector keeps the full tool list.
-fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> bool {
-    !embedded && !legacy && !text_only
-}
-
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
-    let live = options.live();
-    // A host-locked session always runs in this process.
-    let direct = options.pid.is_some()
-        || mcp_uses_direct_runtime(options.socket.as_deref(), options.owns_runtime())?;
-    let cli::McpOptions {
-        socket,
-        grants,
-        text_only,
-        legacy_mcp,
-        cursor,
-        ..
-    } = options;
-    let embedded = cua_driver_core::embedded_mode();
-    // Packed-surface options refuse every legacy selector at parse time.
-    let packed = live.is_some() || mcp_serves_packed_surface(embedded, legacy_mcp, text_only);
-    let live = live.unwrap_or_default();
-    if !direct {
-        let surface = if packed {
-            Surface::Live(live)
-        } else {
-            Surface::Tools { text_only }
-        };
-        return cli::daemon::run_mcp_proxy(socket, grants, surface).map(|()| 0);
+    let grant = options.grant();
+    if !mcp_uses_direct_runtime(options.socket.as_deref(), options.owns_runtime())? {
+        return cli::daemon::run_mcp_proxy(options.socket, grant).map(|()| 0);
     }
     telemetry::capture_mcp_startup(true);
-    let open = move || {
-        configure_launch_authorization(&grants)?;
-        direct_driver(cursor.config())
-    };
+    let cursor = options.cursor;
     Ok(run_direct(move || {
-        if packed {
-            return cua_driver_live::serve_live(live, open);
-        }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(cua_driver_live::serve_registry(open()?, text_only))
+        cua_driver_live::serve_live(grant, move || direct_driver(cursor.config()))
     }))
 }

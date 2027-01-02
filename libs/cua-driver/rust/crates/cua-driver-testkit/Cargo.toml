@@ -13,6 +13,15 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
 tempfile = "3"
+# The `cua-vnc` bin: VNC password (DES) and Apple Remote Desktop
+# (Diffie-Hellman, MD5, AES) authentication.
+aes = "0.8"
+clap = { version = "4.6", features = ["derive"] }
+des = "0.8"
+md-5 = "0.10"
+num-bigint = "0.4"
+ring = "0.17"
+zeroize = { workspace = true }
 # Tool-call boundary fuzz target bodies (`boundary_fuzz`). The testkit is the
 # only in-workspace home that never ships, so the fuzz-only crates and the
 # core/contract path dependencies they exercise live here rather than behind a

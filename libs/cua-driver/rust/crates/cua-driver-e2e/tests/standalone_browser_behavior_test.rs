@@ -27,7 +27,7 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::ForegroundSentinel;
-use cua_driver_testkit::{spawn_in_job, BrowserFixtureServer, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{spawn_in_job, BrowserFixtureServer, DaemonDriver, Driver, ToolResponse};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -332,7 +332,7 @@ fn select_browser_products(
 }
 
 struct BrowserFixture {
-    driver: McpDriver,
+    driver: DaemonDriver,
     server: BrowserFixtureServer,
     _profile: tempfile::TempDir,
     cdp_port: u16,
@@ -883,52 +883,37 @@ fn profile_entries(root: &Path) -> HashSet<std::ffi::OsString> {
 // Standalone browser E2E observes host-owned browser profiles
 // that must stay visible to sandboxed browser packages, so these
 // daemons deliberately share the runner's per-user state.
-fn spawn_driver(label: &str) -> McpDriver {
+fn spawn_driver(label: &str) -> DaemonDriver {
     #[cfg(target_os = "macos")]
-    let driver = McpDriver::spawn_macos_daemon_proxy_named(label);
+    let driver = DaemonDriver::spawn_macos_daemon_proxy_named(label);
     #[cfg(target_os = "linux")]
     let driver = if std::env::var("CUA_E2E_WAYLAND_SESSION").as_deref() == Ok("generic") {
         // Keep Sway IPC available to the out-of-band test oracle while the
         // product under test sees only standard/generic Wayland capabilities.
-        McpDriver::spawn_named_with_env(
+        DaemonDriver::spawn_named_with_env(
             label,
             &[
                 ("SWAYSOCK", "/dev/null/cua-e2e-withheld"),
                 cua_driver_testkit::SHARE_HOST_STATE,
-                ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-                ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
             ],
         )
     } else {
-        McpDriver::spawn_named_with_env(
-            label,
-            &[
-                cua_driver_testkit::SHARE_HOST_STATE,
-                ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-                ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-            ],
-        )
+        DaemonDriver::spawn_named_with_env(label, &[cua_driver_testkit::SHARE_HOST_STATE])
     };
     #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
-    let driver = McpDriver::spawn_named_with_env(
-        label,
-        &[
-            cua_driver_testkit::SHARE_HOST_STATE,
-            ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
-            ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
-        ],
-    );
+    let driver = DaemonDriver::spawn_named_with_env(label, &[cua_driver_testkit::SHARE_HOST_STATE]);
     driver.expect("cua-driver binary/daemon is required for standalone browser E2E")
 }
 
+/// A driver whose host policy keeps it out of the user's own browser.
 #[cfg(not(target_os = "macos"))]
-fn spawn_standard_driver(label: &str) -> McpDriver {
-    McpDriver::spawn_named_with_env(
+fn spawn_isolated_only_driver(label: &str, policy: &Path) -> DaemonDriver {
+    std::fs::write(policy, "existing_browser_profiles: false").expect("write host policy");
+    DaemonDriver::spawn_named_with_env(
         label,
         &[
             cua_driver_testkit::SHARE_HOST_STATE,
-            ("CUA_DRIVER_PERMISSION_MODE", "standard"),
-            ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "0"),
+            ("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap()),
         ],
     )
     .expect("cua-driver binary/daemon is required for standalone browser E2E")
@@ -1084,7 +1069,7 @@ fn browser_stderr() -> Stdio {
     }
 }
 
-fn window_ids(driver: &mut McpDriver) -> HashSet<u64> {
+fn window_ids(driver: &mut DaemonDriver) -> HashSet<u64> {
     driver
         .call("list_windows", serde_json::json!({}))
         .structured()["windows"]
@@ -1096,7 +1081,7 @@ fn window_ids(driver: &mut McpDriver) -> HashSet<u64> {
 }
 
 fn wait_for_fixture_window(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     before: &HashSet<u64>,
     server: &BrowserFixtureServer,
 ) -> Option<(u32, u64)> {
@@ -1151,7 +1136,7 @@ fn browser_app_name_matches(spec: &BrowserSpec, app_name: &str) -> bool {
 }
 
 fn wait_for_new_browser_window(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     before: &HashSet<u64>,
     spec: &BrowserSpec,
     launched_pid: u32,
@@ -1194,7 +1179,7 @@ fn wait_for_new_browser_window(
 }
 
 fn wait_for_exact_browser_binding(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     session: &str,
 ) -> Option<(u64, ToolResponse)> {
@@ -1233,7 +1218,7 @@ fn wait_for_exact_browser_binding(
     }
 }
 
-fn wait_for_pid_windows_to_close(driver: &mut McpDriver, pid: u32) {
+fn wait_for_pid_windows_to_close(driver: &mut DaemonDriver, pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let windows = driver.call("list_windows", serde_json::json!({ "pid": pid }));
@@ -1260,7 +1245,7 @@ struct BrowserLaunchFlags {
 }
 
 fn spawn_browser_command(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     spec: &BrowserSpec,
     profile: &Path,
     cdp_port: u16,
@@ -1332,7 +1317,7 @@ fn launch_browser_with_driver(
     spec: &BrowserSpec,
     label: &str,
     html: String,
-    mut driver: McpDriver,
+    mut driver: DaemonDriver,
 ) -> BrowserFixture {
     let server = BrowserFixtureServer::start(&html);
     let profile = browser_profile("cua-e2e browser-");
@@ -1506,7 +1491,7 @@ fn bind(fixture: &mut BrowserFixture, session: &str) -> (String, String) {
 }
 
 fn cdp(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     session: &str,
     target: &str,
     tab: &str,
@@ -1529,7 +1514,7 @@ fn cdp(
 }
 
 fn evaluate(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     session: &str,
     target: &str,
     tab: &str,
@@ -2844,7 +2829,7 @@ fn run_background_web_menu_button(spec: &BrowserSpec) {
     });
 }
 
-fn start_prepare_recording(driver: &mut McpDriver, spec: &BrowserSpec) {
+fn start_prepare_recording(driver: &mut DaemonDriver, spec: &BrowserSpec) {
     // These cases record a newly launched Helium window before the background
     // sentinel takes focus. Allow its first macOS AX walk to finish so the
     // recorder can also capture the after state on the same worker.
@@ -2974,35 +2959,36 @@ fn run_prepare_isolated_launch(spec: &BrowserSpec) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_existing_profile_standard_refusal(spec: &BrowserSpec) {
+fn run_existing_profile_policy_refusal(spec: &BrowserSpec) {
     let scenario = format!(
-        "{}-{}-standalone-existing-profile-standard-refusal",
+        "{}-{}-standalone-existing-profile-policy-refusal",
         std::env::consts::OS,
         spec.name
     );
     execute_case(
         refusal_case(
             &spec.name,
-            "browser_prepare_existing_profile_standard_refusal",
+            "browser_prepare_existing_profile_policy_refusal",
             RefusalCode::BrowserConsentRequired,
         ),
         |evidence| {
-            // Fixture discovery, posture, and evidence capture are protected
-            // desktop operations in their own right. Keep those on the
-            // explicitly unrestricted disposable-test driver, then use a
-            // separate standard daemon solely as the authorization subject.
+            // The fixture's own driver has no limits. A second one has the
+            // policy under test.
             let mut fixture = launch_browser(spec, &scenario);
-            let mut standard_driver =
-                spawn_standard_driver(&format!("{scenario}-authorization-subject"));
+            let directory = tempfile::tempdir().expect("policy directory");
+            let mut limited = spawn_isolated_only_driver(
+                &format!("{scenario}-policy-subject"),
+                &directory.path().join("policy.yaml"),
+            );
             fixture.driver.start_behavior_recording();
             *evidence = recording_evidence(fixture.driver.recording_dir());
             run_with_background_oracles(&mut fixture, |fixture| {
-                let session = format!("standalone-standard-refusal-{}", fixture.pid);
-                let started = standard_driver
-                    .call("start_session", serde_json::json!({ "session": session }));
+                let session = format!("standalone-policy-refusal-{}", fixture.pid);
+                let started =
+                    limited.call("start_session", serde_json::json!({ "session": session }));
                 assert!(!started.is_error(), "start_session failed: {}", started.raw);
 
-                let refused = standard_driver.call(
+                let refused = limited.call(
                     "browser_prepare",
                     serde_json::json!({
                         "pid": fixture.pid as i64,
@@ -3017,12 +3003,6 @@ fn run_existing_profile_standard_refusal(spec: &BrowserSpec) {
                     "{}",
                     refused.raw
                 );
-                assert_eq!(
-                    refused.structured()["refusal"]["detail"]["permission_mode"],
-                    "standard",
-                    "{}",
-                    refused.raw
-                );
                 wait_for_text(&fixture.server, "lbl-counter", "counter=0");
                 let observation = Observation::refused(
                     RefusalCode::BrowserConsentRequired,
@@ -3030,8 +3010,7 @@ fn run_existing_profile_standard_refusal(spec: &BrowserSpec) {
                     refused.text(),
                     Evidence::default(),
                 );
-                let ended =
-                    standard_driver.call("end_session", serde_json::json!({ "session": session }));
+                let ended = limited.call("end_session", serde_json::json!({ "session": session }));
                 assert!(!ended.is_error(), "end_session failed: {}", ended.raw);
                 observation
             })
@@ -3633,7 +3612,11 @@ fn browser_owned_permission_evidence_dir(spec: &BrowserSpec) -> (PathBuf, PathBu
     (absolute, relative)
 }
 
-fn browser_window_bounds(driver: &mut McpDriver, pid: u32, window_id: u64) -> (f64, f64, f64, f64) {
+fn browser_window_bounds(
+    driver: &mut DaemonDriver,
+    pid: u32,
+    window_id: u64,
+) -> (f64, f64, f64, f64) {
     let windows = driver.call("list_windows", serde_json::json!({"pid": pid as i64}));
     let bounds = windows.structured()["windows"]
         .as_array()
@@ -3705,7 +3688,7 @@ fn desktop_window_crop(
 }
 
 fn capture_desktop_window_crop(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     session: &str,
     desktop_path: &Path,
     bounds: (f64, f64, f64, f64),
@@ -4845,8 +4828,8 @@ standalone_browser_test!(
 );
 #[cfg(not(target_os = "macos"))]
 standalone_browser_test!(
-    standalone_browser_existing_profile_standard_refusal,
-    run_existing_profile_standard_refusal
+    standalone_browser_existing_profile_policy_refusal,
+    run_existing_profile_policy_refusal
 );
 standalone_browser_test!(
     standalone_browser_existing_profile,

@@ -21,9 +21,7 @@
 //! - [`reap_on_drop`](ManagedChildBuilder::reap_on_drop): dropping a child
 //!   that is still running kills and waits for it, so no zombie remains.
 //!
-//! This is process ownership, not a security boundary. Sandboxed children
-//! (`perception_client::containment`) build their own spawn; on Windows they
-//! share `resume_suspended`.
+//! This is process ownership, not a security boundary.
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
@@ -442,9 +440,6 @@ pub(crate) fn process_group_target(pid: u32) -> Option<i32> {
 }
 
 #[cfg(windows)]
-pub(crate) use win::resume_suspended;
-
-#[cfg(windows)]
 mod win {
     use std::ffi::{OsStr, OsString};
     use std::io;
@@ -526,7 +521,7 @@ mod win {
 
     /// Resume the only thread of a process created suspended. `Child` does
     /// not expose its primary thread handle, so find it by owner pid.
-    pub(crate) unsafe fn resume_suspended(pid: u32) -> io::Result<()> {
+    unsafe fn resume_suspended(pid: u32) -> io::Result<()> {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
         let mut entry = THREADENTRY32 {
             dwSize: std::mem::size_of::<THREADENTRY32>() as u32,

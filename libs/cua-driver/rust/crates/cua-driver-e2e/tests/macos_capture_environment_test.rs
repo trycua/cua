@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{driver_binary, Driver, McpDriver};
+use cua_driver_testkit::{driver_binary, DaemonDriver, Driver};
 use serde_json::json;
 
 struct StopDaemon<'a> {
@@ -52,12 +52,7 @@ fn desktop_capture_does_not_require_sbin_on_path() {
             .arg(app)
             .args(["--args", "serve", "--socket"])
             .arg(&socket)
-            .args([
-                "--permission-mode",
-                "unrestricted",
-                "--dangerously-bypass-approvals",
-                "--no-overlay"
-            ])
+            .arg("--no-overlay")
             .status()
             .expect("launch the installed app")
             .success());
@@ -69,7 +64,7 @@ fn desktop_capture_does_not_require_sbin_on_path() {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        let mut driver = McpDriver::spawn_daemon_proxy_unrecorded(socket.to_str().unwrap())
+        let mut driver = DaemonDriver::spawn_daemon_proxy_unrecorded(socket.to_str().unwrap())
             .expect("connect to the owned daemon");
         let session = driver.call("start_session", json!({"session": "capture-path"}));
         assert!(!session.is_error(), "{}", session.text());

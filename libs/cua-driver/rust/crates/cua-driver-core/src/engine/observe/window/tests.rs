@@ -46,6 +46,8 @@ pub(crate) struct Desktop {
     browser: Option<native_browser::Fixture>,
     pub generation: std::sync::atomic::AtomicU64,
     pub displays: Mutex<Display>,
+    /// The on-screen windows, for hit tests of desktop input.
+    pub windows: Mutex<Vec<WindowRecord>>,
     locked: bool,
     session_locked: std::sync::atomic::AtomicBool,
     verified: bool,
@@ -78,6 +80,7 @@ impl Default for Desktop {
                 scale: 1.,
                 monitors: None,
             }),
+            windows: Default::default(),
             locked: false,
             session_locked: Default::default(),
             verified: true,
@@ -360,7 +363,10 @@ impl<const OS: char> Os for Fake<OS> {
         }
     }
     fn windows(&self, _: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
-        unimplemented!()
+        Ok(WindowInventory {
+            windows: self.0.windows.lock().unwrap().clone(),
+            ..Default::default()
+        })
     }
     async fn bring_forward(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
@@ -1723,18 +1729,19 @@ mod exclusion {
     use crate::{
         command::Pixels,
         wire::{Bound, ToolDef},
-        Driver, Restrictions, Session,
+        Driver, HostPolicy, Session,
     };
 
     type Fixture = Fake<LINUX>;
 
-    fn session(os: &Fixture, restrictions: Restrictions) -> Arc<Session<Fixture>> {
+    fn session(os: &Fixture, restrictions: HostPolicy) -> Arc<Session<Fixture>> {
         let mut driver = Driver::new(os.clone(), restrictions);
         for op in [
             Operation::Desktop,
             Operation::ListApps,
             Operation::Window,
             Operation::Click,
+            Operation::Drag,
             Operation::TypeText,
         ] {
             driver.services.operations.insert(op.name().into(), op);
@@ -1793,7 +1800,7 @@ mod exclusion {
     #[tokio::test]
     async fn default_apps_checks_live_aliases_and_never_reads_the_full_inventory() {
         let os = Fixture::default();
-        let unrestricted = session(&os, Restrictions::default());
+        let unrestricted = session(&os, HostPolicy::default());
         let app = unrestricted.default_apps().await.unwrap().editor.unwrap();
         assert_eq!(app.source, crate::PreferredAppSource::OsDefault);
         assert_eq!(app.name, "Private editor");
@@ -1803,7 +1810,7 @@ mod exclusion {
             "exclude_bundle_ids: [org.keepassxc]",
             "exclude_pids: [4]",
         ] {
-            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
+            let restrictions = HostPolicy::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
             let restricted = session(&os, restrictions);
             let defaults = restricted.default_apps().await.unwrap();
             if rule.starts_with("exclude_pids") {
@@ -1823,7 +1830,10 @@ mod exclusion {
                 })
             );
         }
-        let denied = session(&os, Restrictions::parse("default_decision: deny").unwrap());
+        let denied = session(
+            &os,
+            HostPolicy::parse("disabled_tools: [list_apps]").unwrap(),
+        );
         assert!(denied.default_apps().await.is_err());
         untouched(&os);
     }
@@ -1836,7 +1846,7 @@ mod exclusion {
             "exclude_bundle_ids: [org.keepassxc]",
         ] {
             let os = Fixture::default();
-            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
+            let restrictions = HostPolicy::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
             let session = session(&os, restrictions);
             let context = call(&session, "active_context", json!({})).await;
             let data = context.structured_content.as_ref().unwrap();
@@ -1849,15 +1859,81 @@ mod exclusion {
             for (name, args) in inputs() {
                 refused(&session, name, args, "app_excluded").await;
             }
-            refused(
-                &session,
-                "click",
-                json!({"scope":"desktop","x":2,"y":3}),
-                "app_excluded",
-            )
-            .await;
             untouched(&os);
         }
+    }
+
+    /// Two windows side by side: the vault (pid 4) at 0..4 and an editor
+    /// (pid 7) at 4..8, with the editor in front where they meet.
+    fn side_by_side(os: &Fixture) {
+        let window = |id, pid, x, z| WindowRecord {
+            id: WindowId(id),
+            pid: Some(Pid(pid)),
+            app: if pid == 7 { "Editor" } else { "Vault" }.into(),
+            title: String::new(),
+            frame: crate::accessibility::Frame::Points([x, 0., 4., 4.]),
+            on_screen: true,
+            z_index: Some(z),
+            native: WindowDetail::Linux,
+        };
+        *os.0.windows.lock().unwrap() = vec![window(9, 4, 0., 1), window(12, 7, 4., 2)];
+    }
+
+    fn excluding_pid_4() -> HostPolicy {
+        HostPolicy::parse("excluded_apps: {exclude_pids: [4]}").unwrap()
+    }
+
+    /// The point names no app, so the driver looks up who is there.
+    #[tokio::test]
+    async fn desktop_clicks_reach_open_apps_and_stop_at_excluded_ones() {
+        let os = Fixture::default();
+        side_by_side(&os);
+        let session = session(&os, excluding_pid_4());
+        call(&session, "get_desktop_state", json!({})).await;
+        let click = |x: f64| json!({"scope":"desktop", "x":x, "y":1, "delivery_mode":"foreground"});
+        let open = call(&session, "click", click(6.)).await;
+        assert_ne!(open.is_error, Some(true), "{open:?}");
+        assert_eq!(os.0.acts.aimed.lock().unwrap().len(), 1);
+        refused(&session, "click", click(1.), "excluded_app_blocked").await;
+        // Nothing can be proven about a window without an owner.
+        os.0.windows.lock().unwrap()[1].pid = None;
+        refused(&session, "click", click(6.), "excluded_app_blocked").await;
+        assert_eq!(os.0.acts.aimed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_desktop_drag_checks_both_ends() {
+        let os = Fixture::default();
+        side_by_side(&os);
+        let session = session(&os, excluding_pid_4());
+        call(&session, "get_desktop_state", json!({})).await;
+        for (from, to) in [(6, 1), (1, 6)] {
+            let drag = json!({"scope":"desktop", "from_x":from, "from_y":1, "to_x":to, "to_y":1,
+                "delivery_mode":"foreground"});
+            refused(&session, "drag", drag, "excluded_app_blocked").await;
+        }
+        assert!(crate::engine::act::tests::steps(&os).is_empty());
+    }
+
+    /// The fake's focused window belongs to pid 4.
+    #[tokio::test]
+    async fn desktop_keys_are_refused_while_an_excluded_app_has_focus() {
+        let os = Fixture::default();
+        let typed = json!({"scope":"desktop", "text":"secret", "delivery_mode":"foreground"});
+        let closed = session(&os, excluding_pid_4());
+        refused(&closed, "type_text", typed, "excluded_app_blocked").await;
+        assert!(crate::engine::act::tests::steps(&os).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_host_that_turns_desktop_input_off_still_lets_the_desktop_be_seen() {
+        let os = Fixture::default();
+        let session = session(&os, HostPolicy::parse("desktop: false").unwrap());
+        let seen = call(&session, "get_desktop_state", json!({})).await;
+        assert_ne!(seen.is_error, Some(true), "{seen:?}");
+        let click = json!({"scope":"desktop", "x":1, "y":1});
+        refused(&session, "click", click, "desktop_mode_not_allowed").await;
+        assert!(crate::engine::act::tests::steps(&os).is_empty());
     }
 
     #[tokio::test]
@@ -1866,17 +1942,13 @@ mod exclusion {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("policy.yaml");
         std::fs::write(&file, "excluded_apps: {exclude_pids: [91]}").unwrap();
-        let session = session(&os, Restrictions::from_policy_file(&file).unwrap());
+        let session = session(&os, HostPolicy::from_file(&file).unwrap());
         let context = call(&session, "active_context", json!({}))
             .await
             .structured_content
             .unwrap();
         assert_eq!(context["window_title"], "private vault");
-        for contents in [
-            Some("excluded_apps: ["),
-            Some("default_decision: allow"),
-            None,
-        ] {
+        for contents in [Some("excluded_apps: ["), Some("desktop: true"), None] {
             if let Some(bytes) = contents {
                 std::fs::write(&file, bytes).unwrap();
             } else {
@@ -1900,7 +1972,7 @@ mod exclusion {
     #[tokio::test]
     async fn lock_transitions_are_observable_while_pixels_and_input_are_withheld() {
         let os = Fixture::default();
-        let session = session(&os, Restrictions::default());
+        let session = session(&os, HostPolicy::default());
         let status = call(&session, "screen_lock", json!({}))
             .await
             .structured_content

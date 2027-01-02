@@ -16,10 +16,10 @@ use cua_driver_testkit::e2e::{
     execute_case, native_readonly_case, recording_evidence, DriverRoute, Evidence, Observation,
     OracleKind, Targeting,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver, ToolResponse};
 
 fn launch_fixture(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     fixture: &str,
     executable: &str,
     title: &str,
@@ -61,7 +61,7 @@ fn launch_fixture(
 }
 
 fn settled_snapshot(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     window_id: u64,
     marker: &str,
@@ -100,7 +100,7 @@ fn gtk4_tree_resolves_after_foreign_gtk3_application() {
         vec![OracleKind::AxState],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named("linux-gtk4-foreign-app-target-selection")
+        let mut driver = DaemonDriver::spawn_named("linux-gtk4-foreign-app-target-selection")
             .expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
 

@@ -567,13 +567,9 @@ fn connect_cursor(env: &Env, bin: &str, dry_run: bool) -> AgentResult {
 
 // ── Factory Droid ─────────────────────────────────────────────────────────
 
-/// Tools Droid keeps at its own default (`high`) because they cannot be
-/// undone. Every other tool without `readOnlyHint` is rated `medium`.
-const DROID_KEEP_DEFAULT: &[&str] = &["kill_app"];
-
 /// Droid rates an MCP tool `low` when it declares `readOnlyHint` and `high`
 /// otherwise, so every click or keystroke needs `--auto high`, while the same
-/// actions run as `cua-driver call` commands are rated `medium`. Add a
+/// actions run as `cua-driver computer` commands are rated `medium`. Add a
 /// `medium` rating for each such tool to `settings.json`'s
 /// `mcpAutonomyOverrides`, keeping every value already there. `Ok(None)`
 /// means nothing was missing.
@@ -616,7 +612,7 @@ pub fn merge_droid_settings(
         };
         let read_only =
             tool.pointer("/annotations/readOnlyHint") == Some(&serde_json::Value::Bool(true));
-        if read_only || DROID_KEEP_DEFAULT.contains(&name) || rated.contains_key(name) {
+        if read_only || rated.contains_key(name) {
             continue;
         }
         rated.insert(name.to_owned(), serde_json::json!("medium"));
@@ -1314,12 +1310,7 @@ mod tests {
     }
 
     fn droid_tools() -> serde_json::Value {
-        serde_json::json!({ "tools": [
-            { "name": "list_windows", "annotations": { "readOnlyHint": true } },
-            { "name": "click", "annotations": { "readOnlyHint": false, "destructiveHint": true } },
-            { "name": "start_session", "annotations": { "readOnlyHint": false } },
-            { "name": "kill_app", "annotations": { "readOnlyHint": false, "destructiveHint": true } },
-        ]})
+        cua_driver_live::tool_list()
     }
 
     #[test]
@@ -1329,7 +1320,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"logoAnimation":"off","mcpAutonomyOverrides":{"cua-driver":{"tools":{"click":"high"}}}}"#,
+            r#"{"logoAnimation":"off","mcpAutonomyOverrides":{"cua-driver":{"tools":{"browser":"high"}}}}"#,
         )
         .unwrap();
         let r = connect_agents(
@@ -1353,16 +1344,9 @@ mod tests {
                 .unwrap();
         let rated = &settings["mcpAutonomyOverrides"]["cua-driver"]["tools"];
         assert_eq!(settings["logoAnimation"], "off");
-        assert_eq!(rated["click"], "high", "a rating the user chose is kept");
-        assert_eq!(rated["start_session"], "medium");
-        assert!(
-            rated.get("list_windows").is_none(),
-            "read-only tools are already low"
-        );
-        assert!(
-            rated.get("kill_app").is_none(),
-            "kill_app keeps Droid's default"
-        );
+        assert_eq!(rated["browser"], "high", "a rating the user chose is kept");
+        assert_eq!(rated["apps"], "medium");
+        assert_eq!(rated["computer"], "medium");
 
         let again = connect_agents(
             &f.env,

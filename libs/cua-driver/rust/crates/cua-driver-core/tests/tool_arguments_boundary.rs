@@ -11,7 +11,6 @@
 //! `Wire::invoke_authorized` and panicked the dispatcher.
 
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::restrictions::PermissionMode;
 
 use cua_driver_core::wire::{ToolDef, Wire};
 use serde_json::json;
@@ -19,7 +18,6 @@ use std::sync::Arc;
 
 fn registry_with(name: &str) -> Arc<Wire> {
     let mut registry = Wire::new();
-    registry.mode = PermissionMode::Unrestricted;
     registry.register_handler(
         ToolDef {
             name: name.to_owned(),

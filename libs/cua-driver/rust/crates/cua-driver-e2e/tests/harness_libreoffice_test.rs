@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 // ── LO paths ─────────────────────────────────────────────────────────────────
 
@@ -59,7 +59,7 @@ fn swriter_exe() -> Option<PathBuf> {
 /// background daemon that outlives the launcher so the next test starts
 /// clean.
 struct LoSession {
-    driver: McpDriver,
+    driver: DaemonDriver,
     writer_pid: u32,
     writer_wid: u64,
 }
@@ -86,7 +86,7 @@ fn setup() -> LoSession {
         .output();
     std::thread::sleep(Duration::from_millis(800));
 
-    let mut driver = McpDriver::spawn().expect("start the source-built driver");
+    let mut driver = DaemonDriver::spawn().expect("start the source-built driver");
 
     // `-norestore` skips the Document Recovery dialog (which would
     // block the Writer top-level window from ever appearing if the

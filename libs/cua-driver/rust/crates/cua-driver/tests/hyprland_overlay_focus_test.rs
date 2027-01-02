@@ -251,7 +251,6 @@ fn native_overlay_never_maps_an_active_hyprland_client() {
     let child = Command::new(binary)
         .args(["serve", "--socket"])
         .arg(&socket)
-        .args(["--no-permissions-gate", "--dangerously-bypass-approvals"])
         .envs(state.env())
         .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")

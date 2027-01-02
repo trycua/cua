@@ -5,9 +5,8 @@
 //!
 //! The tool owns no input logic and finds nothing. Every step is dispatched
 //! through the same [`Session::run`] pipeline a direct call uses, inside
-//! the batch's own authorization scope. Policy, permission mode, capability
-//! manifest, protected-resource consent, desktop coordination and recording
-//! therefore run once per step exactly as for a single call, and a batch
+//! the batch's own session. The host policy and its hook, desktop coordination
+//! and recording therefore run once per step exactly as for a single call, and a batch
 //! cannot reach any tool or argument that a single call could not. The batch
 //! itself is up-front validation, an ordered loop and one optional read.
 

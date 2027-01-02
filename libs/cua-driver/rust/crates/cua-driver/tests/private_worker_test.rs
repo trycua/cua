@@ -4,9 +4,8 @@
 use cua_driver_testkit::IsolatedStateRoot;
 
 use cua_driver_sdk::{
-    ConfiguredDriverOptions, DriverExecutionMode, EmbeddedDriverHostOptions,
-    EmbeddedEnvironmentVariable, EmbeddedPermissionMode, PrivateWorkerOptions,
-    RuntimeAuthorizationOptions, SessionPermissionMode, TrustedSessionOptions,
+    ConfiguredDriverOptions, DriverExecutionMode, DriverPolicy, EmbeddedDriverHostOptions,
+    EmbeddedEnvironmentVariable, PrivateWorkerOptions, TrustedSessionOptions,
 };
 
 /// Per-user state variables for a source-built driver, isolated from the
@@ -32,16 +31,9 @@ fn worker_options(state: &IsolatedStateRoot) -> PrivateWorkerOptions {
         startup_timeout_ms: Some(10_000),
         shutdown_timeout_ms: Some(2_000),
         configured_driver: ConfiguredDriverOptions {
-            authorization: RuntimeAuthorizationOptions {
-                allowed_modes: vec![
-                    SessionPermissionMode::Standard,
-                    SessionPermissionMode::Unrestricted,
-                ],
-                compatibility_mode: SessionPermissionMode::Standard,
-                compatibility_capability_manifest_path: None,
-                unrestricted_acknowledged: true,
-                max_session_ttl_seconds: 60,
-                max_idle_ttl_seconds: 30,
+            policy: DriverPolicy {
+                disabled_tools: vec!["kill_app".into()],
+                ..DriverPolicy::default()
             },
         },
         environment: isolated_environment(state),
@@ -65,17 +57,23 @@ async fn private_worker_owns_one_runtime_without_a_reconnect_endpoint() {
     assert_ne!(metadata.pid, std::process::id());
     let tools: serde_json::Value =
         serde_json::from_str(&driver.list_tools_json().await.unwrap()).unwrap();
-    assert!(tools["tools"]
+    // The host's limits reach the worker's runtime.
+    let names: Vec<_> = tools["tools"]
         .as_array()
-        .is_some_and(|tools| !tools.is_empty()));
+        .unwrap()
+        .iter()
+        .map(|t| &t["name"])
+        .collect();
+    assert!(names.iter().any(|name| *name == "click"));
+    assert!(!names.iter().any(|name| *name == "kill_app"));
+    // The host app ships the updates of a driver inside it.
+    assert!(!names.iter().any(|name| *name == "check_for_update"));
 
     let session = driver
         .create_trusted_session(TrustedSessionOptions {
             public_session: "worker-trusted".into(),
-            mode: SessionPermissionMode::Standard,
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
-            capability_manifest_path: None,
         })
         .unwrap();
     let healthy = session
@@ -152,10 +150,8 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
     let standard = driver
         .create_trusted_session(TrustedSessionOptions {
             public_session: "worker-standard-display-scope".into(),
-            mode: SessionPermissionMode::Standard,
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
-            capability_manifest_path: None,
         })
         .unwrap();
     let observed = standard
@@ -164,7 +160,7 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
         .unwrap();
     assert!(
         !observed.is_error,
-        "routine standard-mode observation must not require an authorization host: {}",
+        "observation must not require a policy hook: {}",
         observed.text
     );
     standard.close();
@@ -172,10 +168,8 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
     let session = driver
         .create_trusted_session(TrustedSessionOptions {
             public_session: "worker-display-scope".into(),
-            mode: SessionPermissionMode::Unrestricted,
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
-            capability_manifest_path: None,
         })
         .unwrap();
     let started = session
@@ -274,10 +268,6 @@ async fn embedded_service_binds_authority_to_the_original_host_connection() {
         socket_path: None,
         startup_timeout_ms: Some(10_000),
         shutdown_timeout_ms: Some(2_000),
-        permission_mode: Some(EmbeddedPermissionMode::Standard),
-        capability_manifest_path: None,
-        approve_capability_manifest: false,
-        dangerously_bypass_approvals: false,
         environment: isolated_environment(&state),
         inherit_stderr: true,
         // No overlay window on the developer's display.
@@ -291,10 +281,8 @@ async fn embedded_service_binds_authority_to_the_original_host_connection() {
     let session = driver
         .create_trusted_session(TrustedSessionOptions {
             public_session: "service-trusted".into(),
-            mode: SessionPermissionMode::Standard,
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
-            capability_manifest_path: None,
         })
         .unwrap();
     let result = session
@@ -332,10 +320,8 @@ fn service_untrusted_child_probe() {
     let driver = cua_driver_sdk::CuaDriver::connect(Some(socket)).unwrap();
     let result = driver.create_trusted_session(TrustedSessionOptions {
         public_session: "forged-service-session".into(),
-        mode: SessionPermissionMode::Standard,
         ttl_seconds: 60,
         idle_ttl_seconds: 30,
-        capability_manifest_path: None,
     });
     assert!(
         result.is_err(),

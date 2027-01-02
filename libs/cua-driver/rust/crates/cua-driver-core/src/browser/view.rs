@@ -2,10 +2,9 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Pinned, strictly read-only renderer observation script used by packed MCP's
-//! `browser` tool. Both the caller and [`crate::restrictions::Restrictions`]
-//! share this exact script and parameter validator so a manifest-scoped session
-//! can run the built-in snapshot on an approved origin without ever admitting
-//! arbitrary `Runtime.evaluate` code.
+//! `browser` tool. The caller and the dispatcher share this exact script and
+//! its validator, so a host's policy hook can allow the built-in snapshot and
+//! still refuse any `Runtime.evaluate` code a caller wrote.
 
 use serde_json::{json, Value};
 

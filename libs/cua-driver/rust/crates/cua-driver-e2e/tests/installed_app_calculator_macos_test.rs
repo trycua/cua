@@ -18,7 +18,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{Driver, McpDriver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 const CALCULATOR_BUNDLE: &str = "com.apple.calculator";
 
@@ -66,7 +66,7 @@ fn oracle_static_texts() -> Vec<String> {
         .collect()
 }
 
-fn read_state(driver: &mut McpDriver, pid: i64, window_id: u64) -> serde_json::Value {
+fn read_state(driver: &mut DaemonDriver, pid: i64, window_id: u64) -> serde_json::Value {
     let state = driver.call(
         "get_window_state",
         serde_json::json!({
@@ -87,7 +87,7 @@ fn read_state(driver: &mut McpDriver, pid: i64, window_id: u64) -> serde_json::V
 /// Launch Calculator and find its keypad window. WindowServer may list
 /// helper windows, and titles are unavailable without Screen Recording, so
 /// select the window whose tree holds the Equals button.
-fn launch_calculator(driver: &mut McpDriver) -> (i64, u64) {
+fn launch_calculator(driver: &mut DaemonDriver) -> (i64, u64) {
     let launch = driver.call(
         "launch_app",
         serde_json::json!({ "bundle_id": CALCULATOR_BUNDLE }),
@@ -128,7 +128,7 @@ fn launch_calculator(driver: &mut McpDriver) -> (i64, u64) {
     }
 }
 
-fn click_button(driver: &mut McpDriver, pid: i64, window_id: u64, label: &str) {
+fn click_button(driver: &mut DaemonDriver, pid: i64, window_id: u64, label: &str) {
     let state = read_state(driver, pid, window_id);
     let token = state["elements"]
         .as_array()
@@ -159,7 +159,7 @@ fn calculator_result_is_an_observation() {
     std::thread::sleep(Duration::from_millis(500));
     // The installed, TCC-authorized daemon: a raw test binary has no
     // Accessibility grant of its own.
-    let mut driver = McpDriver::spawn_macos_daemon_proxy_named("installed-app-calculator")
+    let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named("installed-app-calculator")
         .expect("start installed macOS daemon proxy");
     let _quit = QuitCalculator;
     let (pid, window_id) = launch_calculator(&mut driver);

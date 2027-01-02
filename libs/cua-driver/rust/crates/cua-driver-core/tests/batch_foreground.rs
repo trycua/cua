@@ -5,7 +5,6 @@ use cua_driver_contract::Platform;
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, Dispatch, Mode, Window, Worker},
     protocol::ToolResult,
-    restrictions::PermissionMode,
     wire::{Operation, Wire},
 };
 use serde_json::json;
@@ -62,7 +61,6 @@ async fn foreground_runs_share_one_handback_including_on_drop() {
 
     let take = || std::mem::take(&mut *EVENTS.lock().unwrap());
     let mut wire = Wire::new();
-    wire.mode = PermissionMode::Unrestricted;
     wire.lock_probe = Some(Arc::new(|_| Ok(())));
     wire.register_session_tools();
     let key = Operation::PressKey.definition(Platform::Macos);

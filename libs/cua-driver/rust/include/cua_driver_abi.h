@@ -23,7 +23,7 @@
 
 #define CUA_DRIVER_ABI_MAJOR 1
 
-#define CUA_DRIVER_ABI_MINOR 3
+#define CUA_DRIVER_ABI_MINOR 4
 
 #define CUA_DRIVER_ABI_PATCH 0
 
@@ -69,7 +69,7 @@ typedef struct CuaDriverOperation CuaDriverOperation;
 
 /**
  * Opaque session handle whose actions are already bound to one immutable
- * authorization context.
+ * session and its host policy.
  */
 typedef struct CuaDriverSessionHandle CuaDriverSessionHandle;
 
@@ -124,9 +124,9 @@ CUA_DRIVER_API void cua_driver_buffer_free_v1(CuaDriverBuffer *buffer);
 
 /**
  * Create an in-process driver. `options_json` is empty or a UTF-8 JSON object.
- * Optional `policy_file` and `excluded_apps` narrow every session. Invalid
- * configuration returns INVALID_ARGUMENT and leaves the handle null.
- * It accepts an optional immutable `authorization` ceiling. Unknown fields fail closed.
+ * Optional `policy`, `policy_file` and `excluded_apps` limit every session, and
+ * all that are given apply. Invalid configuration, which includes any unknown
+ * field, returns INVALID_ARGUMENT and leaves the handle null.
  */
 CUA_DRIVER_API
 CuaDriverStatus cua_driver_create_v1(const uint8_t *options_json,

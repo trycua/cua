@@ -22,7 +22,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, spawn_in_job, DaemonDriver, Driver, ToolResponse};
 use image::RgbaImage;
 
 const SESSION: &str = "hyprland-element-reveal";
@@ -51,7 +51,7 @@ fn cursor_centroid(image: &RgbaImage) -> Option<(f64, f64)> {
 }
 
 /// Capture the desktop through the driver.
-fn capture_desktop(driver: &mut McpDriver) -> RgbaImage {
+fn capture_desktop(driver: &mut DaemonDriver) -> RgbaImage {
     let response = driver.call("get_desktop_state", serde_json::json!({}));
     assert!(
         !response.is_error(),
@@ -144,9 +144,11 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     let exe = harness_app("harness-gtk3", "CuaTestHarness.Gtk3");
     assert!(exe.exists(), "required GTK3 harness is missing: {exe:?}");
 
-    let mut driver =
-        McpDriver::spawn_named_with_overlay_and_env(CELL, &[("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")])
-            .expect("start source-built driver with the native cursor overlay");
+    let mut driver = DaemonDriver::spawn_named_with_overlay_and_env(
+        CELL,
+        &[("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")],
+    )
+    .expect("start source-built driver with the native cursor overlay");
 
     let child = spawn_in_job(
         Command::new(&exe)
@@ -200,7 +202,7 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     );
 
     // Cursor settings + a neutral starting position inside the window.
-    let call_ok = |driver: &mut McpDriver, name: &str, args: serde_json::Value| {
+    let call_ok = |driver: &mut DaemonDriver, name: &str, args: serde_json::Value| {
         let response = driver.call(name, args);
         assert!(!response.is_error(), "{name} failed: {}", response.text());
         response

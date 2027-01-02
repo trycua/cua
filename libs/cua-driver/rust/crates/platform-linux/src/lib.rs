@@ -393,24 +393,17 @@ pub fn register_tools() -> Wire {
 }
 
 pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
-    register_tools_with_cursor_and_provider(None, cfg)
-}
-
-pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
-    cfg: cursor_overlay::CursorConfig,
-) -> Wire {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
     }
-    registry::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
+    registry::build_registry_with_overlay(cursor_overlay_enabled)
 }
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:
-/// read-only commands such as describe/list-tools must not mutate X11 devices.
+/// reading the inventory must not mutate X11 devices.
 #[cfg(target_os = "linux")]
 pub fn recover_orphaned_mpx_devices() {
     input::release_orphaned_master_pairs();

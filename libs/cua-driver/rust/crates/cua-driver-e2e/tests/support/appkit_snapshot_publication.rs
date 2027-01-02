@@ -52,14 +52,14 @@ struct PendingCapture<R> {
     bytes: Vec<u8>,
 }
 
-impl PendingCapture<(ToolResponse, McpDriver)> {
+impl PendingCapture<(ToolResponse, DaemonDriver)> {
     fn start(directory: &Path, pid: u32, window: u64, response_path: PathBuf) -> Self {
         let path = directory.join("pending.png.pipe");
         let reader = fifo_reader(&path);
         let home = std::env::var("HOME").unwrap();
         let socket = std::env::var("CUA_E2E_MACOS_DAEMON_SOCKET")
             .unwrap_or_else(|_| format!("{home}/Library/Caches/cua-driver/cua-driver.sock"));
-        let mut driver = McpDriver::spawn_daemon_proxy_unrecorded(&socket)
+        let mut driver = DaemonDriver::spawn_daemon_proxy_unrecorded(&socket)
             .expect("second proxy must connect to the same installed daemon");
         let task = std::thread::spawn(move || {
             let response = driver.call(
@@ -238,7 +238,7 @@ fn harness_appkit_pending_snapshot_cannot_retarget_token() {
     );
     let label = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&label)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&label)
             .expect("native publication test requires a running, TCC-authorized installed daemon");
         *evidence = recording_evidence(driver.recording_dir());
         let output = driver
@@ -328,41 +328,43 @@ fn harness_appkit_pending_snapshot_cannot_retarget_token() {
             "old token activated replacement control during built-in capture; old response: {}",
             attempted.text()
         );
-        let recover =
-            |session: &mut McpDriver, snapshot: &ToolResponse, expected_clicks: u64, file: &str| {
-                assert!(
-                    !snapshot.is_error(),
-                    "replacement native snapshot: {}",
-                    snapshot.text()
-                );
-                assert_ne!(first.snapshot_id(), snapshot.snapshot_id());
-                assert_eq!(
-                    element_index_by_id(snapshot.tree_text(), "snapshot-replacement"),
-                    Some(original_index),
-                    "fixture must replace the exact index addressed by the old token"
-                );
-                let fresh = element_token_by_id(snapshot, "snapshot-replacement");
-                let recovered = session.call(
-                    "click",
-                    serde_json::json!({
-                        "pid": harness.pid, "window_id": window, "element_token": fresh,
-                        "delivery_mode": "foreground"
-                    }),
-                );
-                assert!(
-                    !recovered.is_error(),
-                    "fresh token recovery: {}",
-                    recovered.text()
-                );
-                let after = fixture_state(directory.path(), |state| {
-                    state["replacement_clicks"].as_u64() == Some(expected_clicks)
-                });
-                std::fs::write(
-                    output.join(file),
-                    serde_json::to_vec_pretty(&after).unwrap(),
-                )
-                .unwrap();
-            };
+        let recover = |session: &mut DaemonDriver,
+                       snapshot: &ToolResponse,
+                       expected_clicks: u64,
+                       file: &str| {
+            assert!(
+                !snapshot.is_error(),
+                "replacement native snapshot: {}",
+                snapshot.text()
+            );
+            assert_ne!(first.snapshot_id(), snapshot.snapshot_id());
+            assert_eq!(
+                element_index_by_id(snapshot.tree_text(), "snapshot-replacement"),
+                Some(original_index),
+                "fixture must replace the exact index addressed by the old token"
+            );
+            let fresh = element_token_by_id(snapshot, "snapshot-replacement");
+            let recovered = session.call(
+                "click",
+                serde_json::json!({
+                    "pid": harness.pid, "window_id": window, "element_token": fresh,
+                    "delivery_mode": "foreground"
+                }),
+            );
+            assert!(
+                !recovered.is_error(),
+                "fresh token recovery: {}",
+                recovered.text()
+            );
+            let after = fixture_state(directory.path(), |state| {
+                state["replacement_clicks"].as_u64() == Some(expected_clicks)
+            });
+            std::fs::write(
+                output.join(file),
+                serde_json::to_vec_pretty(&after).unwrap(),
+            )
+            .unwrap();
+        };
         recover(
             &mut publication_driver,
             &second,
@@ -391,7 +393,7 @@ fn harness_appkit_relabelled_cached_click_fails_closed() {
     );
     let label = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&label)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&label)
             .expect("requires a TCC-authorized candidate daemon");
         *evidence = recording_evidence(driver.recording_dir());
         let directory = tempfile::tempdir().unwrap();
@@ -459,7 +461,7 @@ fn harness_appkit_cached_click_cannot_press_behind_sheet() {
     );
     let label = case.cell_id.clone();
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_macos_daemon_proxy_named(&label)
+        let mut driver = DaemonDriver::spawn_macos_daemon_proxy_named(&label)
             .expect("requires a TCC-authorized candidate daemon");
         *evidence = recording_evidence(driver.recording_dir());
         let directory = tempfile::tempdir().unwrap();

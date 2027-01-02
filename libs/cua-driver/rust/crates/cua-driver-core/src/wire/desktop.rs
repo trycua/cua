@@ -255,8 +255,7 @@ impl Operation {
                     address, then the cell receives one entry and Return. Empty clears it. Tabs and returns are \
                     refused. A note says when the cell reads something else. On the Name Box itself, the value navigates to a cell.\n\nFor a \
                     Finder file name cell pass the full name including extension. Renaming uses scripting and disk \
-                    readback and may prompt for Automation consent. With --no-automation-prompts missing consent \
-                    returns permission_denied. Get Info's Name field returns set_value_unavailable.",
+                    readback and may prompt for Automation consent. Get Info's Name field returns set_value_unavailable.",
             },
             Window => match platform {
                 Linux => "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token \

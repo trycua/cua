@@ -5,9 +5,9 @@
 //! process boundary (or an encoded host tool) requires a decoder.
 
 use crate::{scope_label, structured, Driver, MAX_FRAME_BYTES};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cua_driver_core::image_utils::RgbaFrame;
+use cua_driver_core::image_utils::{EncodedScreenshot, RgbaFrame, ScreenshotEncoding};
 use cua_driver_sdk::ImageContent;
 use serde_json::Value;
 use std::sync::Arc;
@@ -85,6 +85,36 @@ pub(super) async fn read(driver: &Driver, mut args: Value) -> Result<WindowRead>
     })
 }
 
+/// A desktop picture as the core encoded it: handed over in process, or as
+/// the one image of the reply.
+pub(super) fn encoded(
+    image: Option<EncodedScreenshot>,
+    images: Vec<ImageContent>,
+    data: &Value,
+) -> Result<EncodedScreenshot> {
+    if let Some(image) = image {
+        return Ok(image);
+    }
+    let [image] = images.as_slice() else {
+        bail!("no unique frame");
+    };
+    let encoding = match image.mime_type.as_str() {
+        "image/png" => ScreenshotEncoding::Png,
+        "image/jpeg" => ScreenshotEncoding::Jpeg { quality: 85 },
+        _ => bail!("unsupported driver frame format"),
+    };
+    let side = |name: &str| data[name].as_u64().and_then(|n| u32::try_from(n).ok());
+    let (width, height) = side("screenshot_width")
+        .zip(side("screenshot_height"))
+        .context("driver frame has no size")?;
+    Ok(EncodedScreenshot {
+        bytes: STANDARD.decode(&image.data_base64)?,
+        width,
+        height,
+        encoding,
+    })
+}
+
 fn from_sdk(
     pixels: Option<Arc<RgbaFrame>>,
     images: Vec<ImageContent>,
@@ -123,7 +153,7 @@ fn from_sdk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::image_utils::{PixelFormat, ScreenshotEncoding};
+    use cua_driver_core::image_utils::PixelFormat;
 
     #[test]
     fn embedded_reads_share_native_pixels_and_remote_reads_decode_once() {

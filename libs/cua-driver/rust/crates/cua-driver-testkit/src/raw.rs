@@ -3,10 +3,9 @@
 
 //! Raw JSON-RPC transport — lockstep send/recv with **no** auto-initialize.
 //!
-//! [`crate::McpDriver`] auto-`initialize`s on spawn and only exposes
-//! `tools/call`, which is the right ergonomics for behavior tests. The MCP
-//! *protocol* tests need the opposite: drive the `initialize` handshake
-//! themselves, send arbitrary methods (`tools/list`, `unknown/method`,
+//! [`crate::DaemonDriver`] calls the daemon's primitives, which is the right
+//! level for behavior tests. The MCP *protocol* tests need the opposite: drive
+//! the `initialize` handshake of `cua-driver mcp` themselves, send arbitrary methods (`tools/list`, `unknown/method`,
 //! malformed frames), and read each raw response line in order. `RawDriver`
 //! gives them exactly that, shared across the `protocol_*` test files so they
 //! don't each re-implement `send_request`/`read_response`.
@@ -65,8 +64,8 @@ impl RawDriver {
 
     /// Spawn the daemon-backed driver with an explicit test environment.
     ///
-    /// Permission-mode tests use this to model a trusted host's launch-time
-    /// configuration without mutating the test process environment.
+    /// Policy tests use this to model a host's launch-time configuration
+    /// without mutating the test process environment.
     pub fn spawn_with_env(env: &[(&str, &str)]) -> Option<Self> {
         Self::spawn_daemon_backed(driver_binary(), false, env)
     }
@@ -95,7 +94,7 @@ impl RawDriver {
         };
         let mut command = Command::new(&bin);
         command
-            .args(["mcp", "--legacy-mcp", "--socket", &daemon.socket])
+            .args(["mcp", "--socket", &daemon.socket])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -115,28 +114,26 @@ impl RawDriver {
         })
     }
 
-    /// Spawn the platform-default direct MCP runtime without a service,
-    /// serving the legacy tool surface these contract tests pin.
+    /// Spawn the platform-default direct MCP runtime without a service.
     ///
     /// Standalone macOS intentionally retains the signed app/service topology,
     /// so this helper is available only where bare `mcp` owns its runtime.
     #[cfg(not(target_os = "macos"))]
     pub fn spawn_direct() -> Option<Self> {
-        Self::spawn_direct_with_args(&["mcp", "--legacy-mcp"])
+        Self::spawn_direct_with_args(&["mcp"])
     }
 
-    /// Spawn the explicitly selected direct MCP runtime without a service,
-    /// serving the legacy tool surface.
+    /// Spawn the explicitly selected direct MCP runtime without a service.
     ///
     /// Unlike [`Self::spawn_direct`], this is available on macOS because the
     /// caller has deliberately opted out of the signed app/service default.
     pub fn spawn_explicit_direct() -> Option<Self> {
-        Self::spawn_direct_with_args(&["mcp", "--direct", "--legacy-mcp"])
+        Self::spawn_direct_with_args(&["mcp", "--direct"])
     }
 
     /// Spawn `cua-driver mcp <args>` as an MCP host would, in an isolated
-    /// state root. A direct runtime serves the packed surface unless `args`
-    /// select `--legacy-mcp`, or the live `computer` tool alone with `--pid`.
+    /// state root. A direct runtime serves the three tools, or `computer` alone
+    /// with `--pid`.
     pub fn spawn_mcp(args: &[&str]) -> Option<Self> {
         let args: Vec<&str> = std::iter::once("mcp").chain(args.iter().copied()).collect();
         Self::spawn_direct_with_args(&args)

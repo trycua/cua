@@ -392,8 +392,8 @@ mod tests {
 
         let id = wire.runtime_session_key("work");
         let retained = find(&id).unwrap();
-        assert_eq!(wire.revoke_session("work"), Ok(1));
-        assert_eq!(wire.revoke_session("work"), Ok(0));
+        assert_eq!(wire.stop_session("work"), Ok(1));
+        assert_eq!(wire.stop_session("work"), Ok(0));
         assert!(retained.life().finished());
         assert!(!LIVE.lock().unwrap().contains_key(&id));
         let second = wire.runtime_session_key("work-2");

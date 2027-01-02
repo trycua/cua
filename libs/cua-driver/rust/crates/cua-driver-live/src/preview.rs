@@ -174,6 +174,19 @@ impl Viewer {
         self.demand.borrow().desktop
     }
 
+    /// Nobody watches between two connections of a named session.
+    pub(super) fn rest(&mut self) {
+        self.native = false;
+        #[cfg(feature = "experimental-realtime")]
+        {
+            self.push = false;
+        }
+        self.demand.send_modify(|demand| {
+            demand.desktop = false;
+            demand.subscribed = false;
+        });
+    }
+
     /// Only consume snapshots during a native watch. Push, subscribe
     /// and unwatch share the same demand, including during a turn.
     pub(super) async fn notification(&mut self) -> Update {

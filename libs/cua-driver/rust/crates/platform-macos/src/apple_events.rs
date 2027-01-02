@@ -13,26 +13,18 @@
 //! touching the pointer, so these routes keep the user's front app untouched.
 //!
 //! Apple Events need the user's Automation consent for each target app. The
-//! permission is read first without asking. By default, ungranted permission
-//! may trigger a consent prompt. With `serve --no-automation-prompts`, only
-//! explicitly granted targets may receive scripting actions.
+//! permission is read first without asking. A target the user denied gets no
+//! event. One they were never asked about may make macOS ask.
 
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cua_driver_core::{pacing::poll_until, process::wait_or_kill};
 
 use crate::permissions::panel::host_app_name;
-
-static REFUSE_UNGRANTED_AUTOMATION: AtomicBool = AtomicBool::new(false);
-
-pub fn refuse_ungranted_automation(refuse: bool) {
-    REFUSE_UNGRANTED_AUTOMATION.store(refuse, Ordering::Release);
-}
 
 /// Whether this process may send Apple Events to an app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,19 +183,11 @@ fn script_error_refusal(stderr: &str, host_app: impl FnOnce() -> String) -> Scri
 }
 
 pub(crate) fn ensure_permitted(bundle_id: &str, app_name: &str) -> Result<(), ScriptRefusal> {
-    check_permission(
-        automation_permission(bundle_id),
-        REFUSE_UNGRANTED_AUTOMATION.load(Ordering::Acquire),
-        bundle_id,
-        app_name,
-        host_app_name,
-    )
+    check_permission(automation_permission(bundle_id), app_name, host_app_name)
 }
 
 fn check_permission(
     permission: AutomationPermission,
-    refuse_ungranted: bool,
-    bundle_id: &str,
     app_name: &str,
     host_app: impl FnOnce() -> String,
 ) -> Result<(), ScriptRefusal> {
@@ -220,23 +204,6 @@ fn check_permission(
             code: "automation_failed",
             reason: format!("{app_name} is not running"),
         }),
-        AutomationPermission::NeedsConsent | AutomationPermission::Unknown(_)
-            if refuse_ungranted =>
-        {
-            let detail = match permission {
-                AutomationPermission::Unknown(status) => {
-                    format!(" (permission status {status}; consent has not been established)")
-                }
-                _ => String::new(),
-            };
-            Err(ScriptRefusal {
-                code: "automation_consent_required",
-                reason: format!(
-                    "Automation permission for {app_name} ({bundle_id}) is not granted{detail}. \
-                     No scripting action was sent. Grant access in System Settings > Privacy & Security > Automation."
-                ),
-            })
-        }
         _ => Ok(()),
     }
 }
@@ -413,13 +380,7 @@ pub fn save_document(
     path: &Path,
 ) -> Result<SavedDocument, ScriptRefusal> {
     let permission = automation_permission(bundle_id);
-    check_permission(
-        permission,
-        REFUSE_UNGRANTED_AUTOMATION.load(Ordering::Acquire),
-        bundle_id,
-        app_name,
-        host_app_name,
-    )?;
+    check_permission(permission, app_name, host_app_name)?;
     let before = modified_time(path);
     let path_text = path.to_string_lossy();
     let result = run_script(
@@ -574,47 +535,22 @@ mod tests {
     }
 
     #[test]
-    fn unattended_actions_require_explicit_automation_consent() {
-        for refuse in [false, true] {
-            for (permission, expected) in [
-                (AutomationPermission::Granted, None),
-                (AutomationPermission::Denied, Some("automation_denied")),
-                (AutomationPermission::NotRunning, Some("automation_failed")),
-                (
-                    AutomationPermission::NeedsConsent,
-                    refuse.then_some("automation_consent_required"),
-                ),
-                (
-                    AutomationPermission::Unknown(-50),
-                    refuse.then_some("automation_consent_required"),
-                ),
-            ] {
-                let result =
-                    check_permission(permission, refuse, "com.apple.TextEdit", "TextEdit", || {
-                        assert_eq!(permission, AutomationPermission::Denied);
-                        "Example Host".into()
-                    });
-                assert_eq!(result.as_ref().err().map(|r| r.code), expected);
-                if expected == Some("automation_denied") {
-                    let reason = &result.as_ref().unwrap_err().reason;
-                    assert!(
-                        reason.contains("allow Example Host to control TextEdit"),
-                        "{reason}"
-                    );
-                }
-                if expected == Some("automation_consent_required") {
-                    let reason = result.unwrap_err().reason;
-                    for text in [
-                        "TextEdit",
-                        "com.apple.TextEdit",
-                        "System Settings > Privacy & Security > Automation",
-                    ] {
-                        assert!(reason.contains(text), "{reason}");
-                    }
-                    if let AutomationPermission::Unknown(status) = permission {
-                        assert!(reason.contains(&status.to_string()));
-                    }
-                }
+    fn only_a_denied_or_absent_target_is_refused_up_front() {
+        for (permission, expected) in [
+            (AutomationPermission::Granted, None),
+            (AutomationPermission::NeedsConsent, None),
+            (AutomationPermission::Unknown(-50), None),
+            (AutomationPermission::Denied, Some("automation_denied")),
+            (AutomationPermission::NotRunning, Some("automation_failed")),
+        ] {
+            let result = check_permission(permission, "TextEdit", || "Example Host".into());
+            assert_eq!(result.as_ref().err().map(|r| r.code), expected);
+            if expected == Some("automation_denied") {
+                let reason = result.unwrap_err().reason;
+                assert!(
+                    reason.contains("allow Example Host to control TextEdit"),
+                    "{reason}"
+                );
             }
         }
     }

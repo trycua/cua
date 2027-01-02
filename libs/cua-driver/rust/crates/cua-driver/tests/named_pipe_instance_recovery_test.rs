@@ -25,7 +25,7 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::{CliDriver, Driver};
+use cua_driver_testkit::{DaemonDriver, Driver};
 
 type Handle = *mut c_void;
 
@@ -217,12 +217,9 @@ fn wait_for_listening_instance(socket: &str, timeout: Duration) -> bool {
 
 #[test]
 fn daemon_keeps_serving_after_a_later_pipe_instance_fails() {
-    let mut driver = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
-    assert!(driver.available(), "test daemon failed to start");
-    let socket = driver
-        .daemon_socket()
-        .expect("test daemon socket")
-        .to_string();
+    let mut driver =
+        DaemonDriver::spawn_with_binary(env!("CARGO_BIN_EXE_cua-driver")).expect("test daemon");
+    let socket = driver.socket().to_owned();
 
     let before = driver.call("get_config", serde_json::json!({}));
     assert!(
@@ -261,7 +258,10 @@ fn daemon_keeps_serving_after_a_later_pipe_instance_fails() {
     );
 
     let recovered = wait_for_listening_instance(&socket, RECOVERY_WINDOW);
-    let after = driver.call("get_config", serde_json::json!({}));
+    // A new connection, which is what the lost instance was for.
+    let after = DaemonDriver::spawn_daemon_proxy_unrecorded(&socket)
+        .expect("connect after the instance failure")
+        .call("get_config", serde_json::json!({}));
     assert!(
         recovered && !after.is_error(),
         "daemon stopped serving after one pipe instance failed \

@@ -14,13 +14,6 @@ use crate::{
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::time::Duration;
-/// Registered host overrides are subject to the same browser protections.
-pub(crate) enum HostBrowser {
-    None,
-    ExistingProfile,
-    Tab(crate::browser::TabTarget),
-}
-
 #[async_trait::async_trait]
 impl<B: Os> Bound for Session<B> {
     fn retain_call(&self) -> bool {
@@ -38,8 +31,8 @@ impl<B: Os> Bound for Session<B> {
     fn end_idle(&self, ttl: Duration) {
         self.transition(Some(SessionEndReason::IdleTimeout), Some(ttl))
     }
-    fn permits_lifecycle(&self, name: &str, args: &Value) -> bool {
-        self.restrictions.decision(name, args) == crate::Decision::Allow
+    fn permits(&self, name: &str) -> bool {
+        self.policy.allows_tool(name)
     }
     fn recording_active(&self) -> bool {
         self.driver
@@ -177,12 +170,6 @@ impl<B: Os> Session<B> {
             coerce_string_scalars(&def.input_schema, &mut args);
         }
         normalize_delivery_mode_args(def, &mut args);
-        if name == "browser_prepare" && self.restrictions.bounded() {
-            self.restrictions
-                .check(name, &args, &Default::default())
-                .map_err(|message| protected_refusal("permission_denied", &message))?;
-        }
-
         if let Some(arg) = unknown_argument(def, &args) {
             return Err(
                 ToolResult::error(format!("{name}: unknown {arg}")).with_structured(
@@ -197,7 +184,7 @@ impl<B: Os> Session<B> {
         if args["pid"].as_i64() == Some(i64::from(std::process::id())) {
             return Err(protected_refusal(
                 "permission_denied",
-                "cannot target the authorization process",
+                "cannot target Cua Driver itself",
             ));
         }
         if let Some(policy) = &self.exclusions {
@@ -212,7 +199,7 @@ impl<B: Os> Session<B> {
             &args,
             Some(self.id()),
             Some(&self.life.owner),
-            PromptInput::for_mode(self.mode),
+            PromptInput::allowed(self.policy.security_prompts),
             pixels,
         );
         if B::PLATFORM == cua_driver_contract::Platform::Macos
@@ -261,7 +248,7 @@ impl<B: Os> Session<B> {
         if !call.desktop_frame {
             frames.map(name, &mut args, None, captures, &mut call)?;
         }
-        let decode = || {
+        let command = {
             let body = if let Some(op) = operation {
                 Body::Native(super::decode(
                     &self.os,
@@ -279,19 +266,7 @@ impl<B: Os> Session<B> {
                     )
                     .into());
                 }
-                let browser = match name {
-                    "browser_prepare"
-                        if args.pointer("/strategy/kind").and_then(Value::as_str)
-                            == Some("existing_profile") =>
-                    {
-                        HostBrowser::ExistingProfile
-                    }
-                    "browser_cdp" if self.restrictions.bounded() => {
-                        HostBrowser::Tab(crate::browser::TabTarget::for_host(&args))
-                    }
-                    _ => HostBrowser::None,
-                };
-                Body::Host(call.clone(), browser)
+                Body::Host(call.clone())
             } else {
                 match name {
                     "active_context" => Body::ActiveContext,
@@ -311,14 +286,6 @@ impl<B: Os> Session<B> {
                     "start_recording" => Body::Start(crate::recording::tools::parse_start(&args)?),
                     "stop_recording" => Body::Stop,
                     "get_recording_state" => Body::Recording,
-                    "parse_visual_regions" => {
-                        let binding = self
-                            .snapshots
-                            .captures
-                            .session_binding(Some(self.id()))
-                            .map_err(|e| ToolResult::error(format!("{e:?}")))?;
-                        Body::Perceive(parse_typed_projection(name, &args)?, binding)
-                    }
                     "get_browser_state" | "browser_prepare" | "browser_cdp" => {
                         if self.life.label.as_deref().is_none_or(|l| l == "default") {
                             return Err(ToolResult::error(
@@ -330,9 +297,7 @@ impl<B: Os> Session<B> {
                             &args,
                             self.id(),
                             &self.life.owner,
-                            self.mode,
-                            self.restrictions.clone(),
-                            d.provider.is_some(),
+                            self.policy.existing_browser_profiles,
                         )?)
                     }
                     "run_steps" => Body::Steps(crate::batch_tools::parse(self, &args)?),
@@ -341,7 +306,7 @@ impl<B: Os> Session<B> {
             };
             let mut target = Target::from_args(&args);
             target.prompt = body.prompt();
-            Ok(Command {
+            Command {
                 name: name.into(),
                 body,
                 target,
@@ -353,25 +318,9 @@ impl<B: Os> Session<B> {
                 source: Source::Wire(args.clone()),
                 read_only: def.read_only,
                 internal_view: view,
-            })
+            }
         };
-        let command = decode()?;
-        let attach = command.existing_profile();
-        let mut outcome = Box::pin(self.run(WireRequest(command))).await;
-        if let (Err(Refusal::NeedsConsent(prompt)), Some(provider)) = (&outcome, &d.provider) {
-            self.grant(prompt.ask(provider.as_ref()).await.map_err(|e| {
-                if attach {
-                    protected_refusal(
-                        "browser_consent_required",
-                        "existing-profile authorization was not granted",
-                    )
-                } else {
-                    e
-                }
-            })?)
-            .map_err(|e| refusal(e, self.life.label.as_deref()))?;
-            outcome = Box::pin(self.run(WireRequest(decode()?))).await;
-        }
+        let outcome = Box::pin(self.run(WireRequest(command))).await;
         let mut result = outcome.map_err(|e| refusal(e, self.life.label.as_deref()))?;
         if result.is_error != Some(true) && result.action_record.is_some() {
             // Internal steps consume the record directly. Never serialize an
@@ -402,10 +351,6 @@ fn output_mismatch(name: &str, code: &str, detail: String) -> ToolResult {
 fn refusal(error: Refusal, label: Option<&str>) -> ToolResult {
     match error {
         Refusal::SessionEnded => session_ended_refusal(label),
-        Refusal::NeedsConsent(_) => protected_refusal(
-            "authorization_required",
-            "this operation requires host approval",
-        ),
         Refusal::Denied(message) => protected_refusal("permission_denied", &message),
         Refusal::Failed(e) => *e,
     }
@@ -452,7 +397,6 @@ mod tests {
     #[tokio::test]
     async fn guards_see_the_normalized_window_before_revision_refusals() {
         let mut wire = Wire::new();
-        wire.mode = crate::restrictions::PermissionMode::Standard;
         let probes = Arc::new(Mutex::new(Vec::new()));
         let locks = probes.clone();
         wire.lock_probe = Some(Arc::new(move |scope| {
@@ -494,7 +438,6 @@ mod tests {
     #[tokio::test]
     async fn read_only_state_tools_probe_lock_with_capture_scope() {
         let mut wire = Wire::new();
-        wire.mode = crate::restrictions::PermissionMode::Standard;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_probe = Arc::clone(&seen);
         wire.lock_probe = Some(Arc::new(move |&scope| {

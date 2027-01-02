@@ -454,7 +454,7 @@ fn background_unavailable(detail: String) -> Refusal {
 fn save_failure(message: &str, refusal: crate::apple_events::ScriptRefusal) -> Refusal {
     let detail = format!("{message}, and saving by script failed: {}", refusal.reason);
     match refusal.code {
-        "automation_consent_required" | "save_unconfirmed" | "automation_timeout" => {
+        "save_unconfirmed" | "automation_timeout" => {
             super::refuse::script_refused(refusal.code, detail)
         }
         _ => background_unavailable(detail),
@@ -1429,11 +1429,6 @@ mod tests {
             (
                 "automation_failed",
                 RefusalCode::BackgroundUnavailable,
-                Effect::Refused,
-            ),
-            (
-                "automation_consent_required",
-                RefusalCode::PermissionDenied,
                 Effect::Refused,
             ),
         ] {

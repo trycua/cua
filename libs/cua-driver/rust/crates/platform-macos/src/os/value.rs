@@ -419,9 +419,7 @@ fn finder_rename_result(
     let old = path.file_name().unwrap_or_default().to_string_lossy();
     let detail = format!("renaming \"{old}\" through Finder: {}", refused.reason);
     Err(match refused.code {
-        "automation_consent_required" | "automation_timeout" | "rename_unconfirmed" => {
-            script_refused(refused.code, detail)
-        }
+        "automation_timeout" | "rename_unconfirmed" => script_refused(refused.code, detail),
         _ => names_a_file(detail),
     })
 }
@@ -960,11 +958,6 @@ mod tests {
         assert_eq!(sent.record.effect, ActionEffect::Confirmed);
         for (cause, code, uncertain) in [
             ("automation_denied", RefusalCode::SetValueUnavailable, false),
-            (
-                "automation_consent_required",
-                RefusalCode::PermissionDenied,
-                false,
-            ),
             ("automation_timeout", RefusalCode::OperationFailed, true),
             ("rename_unconfirmed", RefusalCode::OperationFailed, true),
         ] {

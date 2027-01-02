@@ -47,7 +47,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 time = { workspace = true }
 # Validate the raw wire payload; serde permits some shapes the schema rejects.
 jsonschema = { version = "0.46", default-features = false }
-# Private per-request working directory for the optional perception worker.
+# A changed config file replaces the old one in one step.
 tempfile = "3"
 
 # SHA-256 with the CPU's SHA instructions on arm64 (Apple silicon, Graviton):
@@ -62,8 +62,8 @@ memmap2 = "0.9"
 rustix = { version = "1.1", features = ["fs", "net", "shm"] }
 
 # Used by `cursor_sampler::sample_cursor` to poll the OS mouse position
-# during video recording, and by `perception_client::containment` for the
-# worker's Job Object, and by `ipc` for named-pipe I/O. Same version as
+# during video recording, by `process` for the Job Object of a child, and by
+# `ipc` for named-pipe I/O. Same version as
 # platform-windows uses to avoid a duplicate crate version.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

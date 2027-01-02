@@ -8,8 +8,8 @@ use std::time::Instant;
 use tracing::warn;
 
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
+use crate::policy::admit_call;
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
-use crate::restrictions::authorize_tool_call;
 use crate::session::SessionTransport;
 use crate::wire::Wire;
 
@@ -54,7 +54,7 @@ pub trait ToolProvider: Send + Sync {
 #[async_trait::async_trait]
 impl ToolProvider for Wire {
     async fn tools_list(&self) -> serde_json::Value {
-        Wire::tools_list_live(self).await
+        Wire::tools_list(self)
     }
 
     fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
@@ -240,6 +240,9 @@ impl ToolErrorClass {
                 Self::BackgroundUnavailable
             }
             "permission_denied"
+            | "denied_by_host"
+            | "desktop_mode_not_allowed"
+            | "excluded_app_blocked"
             | "accessibility_permission_denied"
             | "screen_recording_permission_denied"
             | "tcc_permission_denied" => Self::PermissionDenied,
@@ -250,7 +253,7 @@ impl ToolErrorClass {
             "authorization_required"
             | "browser_consent_required"
             | "browser_consent_revoked"
-            | "foreign_process_termination_denied"
+            | "confirmation_required"
             | "protected_resource_scope_invalid"
             | "protected_resource_scope_stale" => Self::AuthorizationRequired,
             "stale_element_token"
@@ -296,7 +299,6 @@ pub enum ToolRefusalCode {
     BrowserConsentRequired,
     BrowserConsentRevoked,
     BrowserActionUnavailable,
-    BrowserOriginOutsideScope,
     Other,
 }
 
@@ -313,7 +315,6 @@ impl ToolRefusalCode {
             Self::BrowserConsentRequired => "browser_consent_required",
             Self::BrowserConsentRevoked => "browser_consent_revoked",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
-            Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
             Self::Other => "other",
         }
     }
@@ -333,7 +334,6 @@ impl ToolRefusalCode {
             Some("browser_consent_required") => Self::BrowserConsentRequired,
             Some("browser_consent_revoked") => Self::BrowserConsentRevoked,
             Some("browser_action_unavailable") => Self::BrowserActionUnavailable,
-            Some("browser_origin_outside_scope") => Self::BrowserOriginOutsideScope,
             Some(_) | None => Self::Other,
         }
     }
@@ -952,13 +952,13 @@ async fn dispatch_request(
                         ),
                     );
                 }
-                if let Err(error) = authorize_tool_call(&call.name, &call.args) {
+                if let Err(error) = admit_call(&call.name, &call.args) {
                     return Response::ok(
                         id,
                         conforming_tool_result(
                             &call.name,
                             tool_error_result(
-                                error.to_string(),
+                                error,
                                 serde_json::json!({"code": "permission_denied"}),
                             ),
                         ),
@@ -1120,17 +1120,17 @@ mod dispatch_contract_tests {
     }
 
     #[tokio::test]
-    async fn custom_providers_cannot_run_unreviewed_tools() {
+    async fn no_provider_can_be_asked_to_target_this_process() {
         let provider = StubProvider(Ok(serde_json::json!({"content": [], "isError": false})));
-        let result = result_of(
-            handle_request_with_transport_session(
-                call_request("echo"),
-                serde_json::json!(1),
-                &provider,
-                "grpc-test",
-            )
-            .await,
+        let mut request = call_request("click");
+        request.params.as_mut().unwrap()["arguments"]["pid"] = std::process::id().into();
+        let reply = handle_request_with_transport_session(
+            request,
+            serde_json::json!(1),
+            &provider,
+            "grpc-test",
         );
+        let result = result_of(reply.await);
         assert_eq!(result["isError"], true);
         assert_eq!(result["structuredContent"]["code"], "permission_denied");
     }

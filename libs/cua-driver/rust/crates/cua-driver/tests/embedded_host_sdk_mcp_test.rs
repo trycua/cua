@@ -3,18 +3,19 @@
 
 //! One embedded daemon, two public client models.
 //!
-//! The SDK route uses the generated UniFFI implementation crate directly; the
-//! agent route uses the ordinary stdio MCP proxy returned by the same host.
+//! The SDK route reaches the typed primitives; the agent route is the stdio MCP
+//! proxy the same host returns, which serves the three agent tools.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cua_driver_contract::{GetSessionInput, StartSessionInput};
+use cua_driver_contract::StartSessionInput;
+use cua_driver_core::{ipc::policy_host, HostAction, HostDecision, HostPolicyHook};
 use cua_driver_sdk::{
-    CuaDriver, DriverError, EmbeddedCuaDriverHost, EmbeddedDriverHostOptions,
-    EmbeddedDriverHostState, EmbeddedEnvironmentVariable,
+    CuaDriver, EmbeddedCuaDriverHost, EmbeddedDriverHostOptions, EmbeddedDriverHostState,
+    EmbeddedEnvironmentVariable,
 };
 use cua_driver_testkit::{spawn_in_job, ChildReaper, IsolatedStateRoot};
 use serde_json::{json, Value};
@@ -38,10 +39,6 @@ fn isolated_driver_host(
         socket_path: None,
         startup_timeout_ms: None,
         shutdown_timeout_ms: None,
-        permission_mode: None,
-        capability_manifest_path: None,
-        approve_capability_manifest: false,
-        dangerously_bypass_approvals: false,
         environment: state
             .env()
             .into_iter()
@@ -129,10 +126,6 @@ fn capturing_host(
         socket_path: None,
         startup_timeout_ms: None,
         shutdown_timeout_ms: None,
-        permission_mode: None,
-        capability_manifest_path: None,
-        approve_capability_manifest: false,
-        dangerously_bypass_approvals: false,
         environment: Vec::new(),
         inherit_stderr: false,
         no_overlay: false,
@@ -142,7 +135,7 @@ fn capturing_host(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
+async fn embedded_host_serves_primitives_to_the_sdk_and_three_tools_to_mcp() {
     let (host, _state) = isolated_driver_host("com.trycua.embedded-contract-test");
     let connection = host.clone().start().await.expect("start embedded host");
     assert_eq!(host.state(), EmbeddedDriverHostState::Ready);
@@ -207,9 +200,14 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     stdin.flush().unwrap();
     let listed = read_json(&mut stdout);
     let mcp_tools = tool_names(&listed["result"], "tools");
-    assert_eq!(mcp_tools, tool_names(&sdk_tools, "tools"));
-    assert!(mcp_tools.contains("get_desktop_state"));
-    assert!(mcp_tools.contains("start_session"));
+    assert_eq!(
+        mcp_tools,
+        ["apps", "browser", "computer"].map(str::to_owned).into()
+    );
+    let sdk_tools = tool_names(&sdk_tools, "tools");
+    assert!(sdk_tools.contains("get_desktop_state") && sdk_tools.contains("start_session"));
+    // The host app ships the updates of the driver it embeds.
+    assert!(!sdk_tools.contains("check_for_update"));
 
     let sdk_session = sdk
         .start_session(StartSessionInput {
@@ -220,6 +218,7 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
         .expect("start SDK-owned session");
     assert_eq!(sdk_session.state.session, "embedded-sdk-window");
 
+    // An agent cannot name the SDK's session, or reach any primitive.
     writeln!(
         stdin,
         "{}",
@@ -228,60 +227,15 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "start_session",
-                "arguments": {
-                    "session": "embedded-mcp-desktop",
-                }
+                "name": "end_session",
+                "arguments": {"session": "embedded-sdk-window"}
             }
         })
     )
     .unwrap();
     stdin.flush().unwrap();
-    let mcp_started = read_json(&mut stdout);
-    assert_eq!(
-        mcp_started["result"]["structuredContent"]["session"],
-        "embedded-mcp-desktop"
-    );
-
-    // SDK and MCP connections can inspect only their own session labels.
-    let sdk_state = sdk
-        .get_session(GetSessionInput {
-            session: Some("embedded-sdk-window".into()),
-        })
-        .await
-        .expect("read SDK session");
-    let foreign = sdk
-        .get_session(GetSessionInput {
-            session: Some("embedded-mcp-desktop".into()),
-        })
-        .await
-        .expect_err("SDK transport must not inspect an MCP-created session");
-    assert_eq!(sdk_state.session.as_deref(), Some("embedded-sdk-window"));
-    assert!(matches!(
-        foreign,
-        DriverError::Tool { error_code, .. } if error_code == "session_not_started"
-    ));
-
-    writeln!(
-        stdin,
-        "{}",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "get_session",
-                "arguments": {"session": "embedded-mcp-desktop"}
-            }
-        })
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-    let mcp_state = read_json(&mut stdout);
-    assert_eq!(
-        mcp_state["result"]["structuredContent"]["session"],
-        "embedded-mcp-desktop"
-    );
+    let refused = read_json(&mut stdout);
+    assert_eq!(refused["error"]["message"], "unknown tool", "{refused}");
 
     drop(stdin);
     let mut reaper = ChildReaper::new();
@@ -289,6 +243,49 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     host.clone().stop().await.expect("stop embedded host");
     assert_eq!(host.state(), EmbeddedDriverHostState::Stopped);
     assert!(!std::path::Path::new(&connection.socket_path).exists());
+}
+
+/// The app that started the daemon decides about what runs in it. Its child
+/// processes, which share its account, cannot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_embedding_app_is_the_policy_host_over_the_socket() {
+    struct NoConfig;
+    #[async_trait::async_trait]
+    impl HostPolicyHook for NoConfig {
+        async fn decide(&self, action: &HostAction) -> HostDecision {
+            match action.verb.as_str() {
+                "get_config" => HostDecision::Deny {
+                    reason: "config is private".into(),
+                },
+                _ => HostDecision::Allow,
+            }
+        }
+    }
+
+    let (host, _state) = isolated_driver_host("com.trycua.embedded-policy-test");
+    let connection = host.clone().start().await.expect("start embedded host");
+    let sdk = CuaDriver::connect(Some(connection.socket_path.clone())).expect("connect SDK");
+    let read = || sdk.call_tool("get_config".into(), "{}".into());
+    assert!(!read().await.unwrap().is_error);
+
+    let answering = policy_host::attach(&connection.socket_path, std::sync::Arc::new(NoConfig))
+        .await
+        .expect("the embedding process may attach");
+    let answering = tokio::spawn(answering);
+    let refused = read().await.unwrap();
+    assert!(
+        refused.is_error && refused.text.contains("config is private"),
+        "{}",
+        refused.text
+    );
+
+    answering.abort();
+    let _ = answering.await;
+    assert!(
+        read().await.unwrap().is_error,
+        "a host that left still counts"
+    );
+    host.stop().await.expect("stop embedded host");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

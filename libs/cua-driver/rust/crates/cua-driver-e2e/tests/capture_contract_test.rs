@@ -32,7 +32,7 @@ use cua_driver_testkit::e2e::{CaseSpec, Delivery, Scope};
 use cua_driver_testkit::observer::TargetWindow;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use cua_driver_testkit::sentinel::ForegroundSentinel;
-use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, DaemonDriver, Driver, ToolResponse};
 
 /// The aid every harness exposes on its increment button — the tree marker
 /// (WPF AutomationId / AppKit AX identifier / GTK3 AT-SPI accessible name).
@@ -43,16 +43,16 @@ fn strict() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_driver(label: &str) -> Option<McpDriver> {
-    McpDriver::spawn_macos_daemon_proxy_named(label)
+fn spawn_driver(label: &str) -> Option<DaemonDriver> {
+    DaemonDriver::spawn_macos_daemon_proxy_named(label)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn spawn_driver(label: &str) -> Option<McpDriver> {
-    McpDriver::spawn_named(label)
+fn spawn_driver(label: &str) -> Option<DaemonDriver> {
+    DaemonDriver::spawn_named(label)
 }
 
-fn test_driver(label: &str) -> Option<McpDriver> {
+fn test_driver(label: &str) -> Option<DaemonDriver> {
     let driver = spawn_driver(label);
     assert!(
         driver.is_some() || !strict(),
@@ -105,7 +105,7 @@ fn tree_has_marker(resp: &ToolResponse) -> bool {
 
 /// Snapshot with default arguments, retrying
 /// until the tree settles.
-fn snapshot_settled_default(driver: &mut McpDriver, pid: u32, wid: u64) -> ToolResponse {
+fn snapshot_settled_default(driver: &mut DaemonDriver, pid: u32, wid: u64) -> ToolResponse {
     // A cold window can serve its tree before its first frame is capturable,
     // so settle on both halves of the default response, not the tree alone.
     let args = serde_json::json!({ "pid": pid as i64, "window_id": wid });
@@ -121,7 +121,7 @@ fn snapshot_settled_default(driver: &mut McpDriver, pid: u32, wid: u64) -> ToolR
 
 /// Snapshot with `include_screenshot:false` (the perf opt-out), retrying until
 /// the tree settles.
-fn snapshot_settled_tree_only(driver: &mut McpDriver, pid: u32, wid: u64) -> ToolResponse {
+fn snapshot_settled_tree_only(driver: &mut DaemonDriver, pid: u32, wid: u64) -> ToolResponse {
     let args =
         serde_json::json!({ "pid": pid as i64, "window_id": wid, "include_screenshot": false });
     let mut resp = driver.call("get_window_state", args.clone());
@@ -221,13 +221,13 @@ fn response_has_screenshot_metadata(response: &ToolResponse) -> bool {
 // would race onto that stale instance.
 
 #[cfg(target_os = "windows")]
-fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
+fn launch(driver: &mut DaemonDriver) -> Option<(u32, u64)> {
     let exe = harness_app("harness-wpf", "CuaTestHarness.Wpf.exe");
     launch_new_instance(driver, &exe, "CuaTestHarness")
 }
 
 #[cfg(target_os = "linux")]
-fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
+fn launch(driver: &mut DaemonDriver) -> Option<(u32, u64)> {
     let exe = std::env::var("HARNESS_GTK3_EXE")
         .map(std::path::PathBuf::from)
         .ok()
@@ -237,7 +237,7 @@ fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
 }
 
 #[cfg(target_os = "macos")]
-fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
+fn launch(driver: &mut DaemonDriver) -> Option<(u32, u64)> {
     let app = std::env::var("HARNESS_APPKIT_APP")
         .map(std::path::PathBuf::from)
         .ok()
@@ -251,7 +251,7 @@ fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
 /// Spawn `exe` under the driver's reaper and resolve the window of the *new*
 /// instance (its pid was not among the harness windows before the spawn).
 fn launch_new_instance(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     exe: &std::path::Path,
     title: &str,
 ) -> Option<(u32, u64)> {
@@ -278,7 +278,7 @@ fn launch_new_instance(
 }
 
 /// The pids of all currently-open windows whose title contains `title`.
-fn harness_pids(driver: &mut McpDriver, title: &str) -> std::collections::HashSet<u32> {
+fn harness_pids(driver: &mut DaemonDriver, title: &str) -> std::collections::HashSet<u32> {
     let mut pids = std::collections::HashSet::new();
     let r = driver.call("list_windows", serde_json::json!({}));
     if let Some(wins) = r.structured()["windows"].as_array() {
@@ -296,7 +296,7 @@ fn harness_pids(driver: &mut McpDriver, title: &str) -> std::collections::HashSe
 /// Poll `list_windows` until a `title` window whose pid is NOT in `before`
 /// appears; returns (pid, window_id) and tracks the pid with the reaper.
 fn resolve_new_window(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     title: &str,
     before: &std::collections::HashSet<u32>,
 ) -> Option<(u32, u64)> {
@@ -328,7 +328,7 @@ fn resolve_new_window(
 fn run_capture_case(
     action: &str,
     oracles: Vec<OracleKind>,
-    test: impl FnOnce(u32, u64, &mut McpDriver),
+    test: impl FnOnce(u32, u64, &mut DaemonDriver),
 ) {
     let case = native_readonly_case(
         capture_toolkit(),
@@ -604,7 +604,7 @@ fn background_screenshot_preserves_desktop() {
         ],
     );
     execute_case(case, |evidence| {
-        let mut driver = McpDriver::spawn_named("windows-wpf-screenshot-px-background")
+        let mut driver = DaemonDriver::spawn_named("windows-wpf-screenshot-px-background")
             .expect("required source-built driver did not start");
         *evidence = recording_evidence(driver.recording_dir());
         let (pid, wid) = launch(&mut driver).expect("required WPF capture harness did not start");
@@ -909,7 +909,7 @@ fn downscaled_cua_compositor_px_type_text_reaches_the_field() {
         let tree = snapshot_settled_tree_only(&mut driver, pid, wid);
         assert!(tree_has_marker(&tree), "fixture tree never settled");
         let text = "cua-downscaled";
-        let type_at = |driver: &mut McpDriver, x: f64, y: f64| {
+        let type_at = |driver: &mut DaemonDriver, x: f64, y: f64| {
             driver.call(
                 "type_text",
                 serde_json::json!({
@@ -1036,7 +1036,7 @@ fn jpeg_session(case: &str) -> String {
 /// both present, or a bounded deadline passes.
 #[cfg(target_os = "macos")]
 fn snapshot_with(
-    driver: &mut McpDriver,
+    driver: &mut DaemonDriver,
     pid: u32,
     wid: u64,
     session: &str,

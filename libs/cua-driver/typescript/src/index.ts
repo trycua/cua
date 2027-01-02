@@ -40,10 +40,10 @@ NativeCuaDriver.create = (options?: CreateOptions) => {
 }
 NativeCuaDriver.createConfigured = (options) =>
   NativeCuaDriver.createConfiguredWithClientKind(options, SdkClientKind.Typescript)
-NativeCuaDriver.createConfiguredWithAuthorizationHost = (options, host) =>
-  NativeCuaDriver.createConfiguredWithAuthorizationHostAndClientKind(
+NativeCuaDriver.createConfiguredWithPolicyHook = (options, hook) =>
+  NativeCuaDriver.createConfiguredWithPolicyHookAndClientKind(
     options,
-    host,
+    hook,
     SdkClientKind.Typescript,
   )
 NativeCuaDriver.createConfiguredWithActivityObserver = (options, observer) =>
@@ -52,10 +52,10 @@ NativeCuaDriver.createConfiguredWithActivityObserver = (options, observer) =>
     observer,
     SdkClientKind.Typescript,
   )
-NativeCuaDriver.createConfiguredWithHostIntegrations = (options, host, observer) =>
+NativeCuaDriver.createConfiguredWithHostIntegrations = (options, hook, observer) =>
   NativeCuaDriver.createConfiguredWithHostIntegrationsAndClientKind(
     options,
-    host,
+    hook,
     observer,
     SdkClientKind.Typescript,
   )

@@ -12,12 +12,7 @@ fn registry_constructs_portable_menu_stub() {
     #[cfg(not(target_os = "macos"))]
     let registries = [
         platform_macos::register_tools(),
-        platform_macos::register_tools_with_cursor_and_provider(
-            None,
-            Default::default(),
-            false,
-            None,
-        ),
+        platform_macos::register_tools_with_cursor(Default::default(), false, None),
     ];
 
     let contract = cua_driver_contract::tool_contract("invoke_menu").unwrap();

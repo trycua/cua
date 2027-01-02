@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use cua_driver_testkit::CliDriver;
+use cua_driver_testkit::DaemonDriver;
 
 fn recording(socket: &str, cwd: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cua-driver"))
@@ -34,9 +34,8 @@ fn record(socket: &str, cwd: &Path, home: &Path, dir: &str) -> String {
 
 #[test]
 fn a_recording_lands_in_the_directory_the_caller_named() {
-    let driver = CliDriver::new();
-    assert!(driver.available(), "test daemon failed to start");
-    let socket = driver.daemon_socket().expect("test daemon socket");
+    let driver = DaemonDriver::spawn().expect("test daemon");
+    let socket = driver.socket();
     let root = tempfile::tempdir().unwrap();
     // Unix reports a working directory with links resolved. Windows resolves to
     // a verbatim path, which cannot be a working directory.
@@ -73,9 +72,8 @@ fn a_recording_lands_in_the_directory_the_caller_named() {
 
 #[test]
 fn a_start_over_an_earlier_recording_is_refused_and_keeps_it() {
-    let driver = CliDriver::new();
-    assert!(driver.available(), "test daemon failed to start");
-    let socket = driver.daemon_socket().expect("test daemon socket");
+    let driver = DaemonDriver::spawn().expect("test daemon");
+    let socket = driver.socket();
     let root = tempfile::tempdir().unwrap();
     let demo = root.path().join("demo");
     std::fs::create_dir_all(demo.join("turn-00001")).unwrap();
@@ -100,18 +98,11 @@ fn a_start_over_an_earlier_recording_is_refused_and_keeps_it() {
 #[test]
 fn a_recording_the_daemon_refused_is_not_reported_as_started() {
     let root = tempfile::tempdir().unwrap();
-    let manifest = root.path().join("manifest.yaml");
-    std::fs::write(&manifest, "version: 3\nallow:\n  tools: [get_config]\n").unwrap();
-    let driver = CliDriver::with_daemon_env(&[
-        ("CUA_DRIVER_PERMISSION_MODE", "standard"),
-        (
-            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
-            manifest.to_str().unwrap(),
-        ),
-        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
-    ]);
-    assert!(driver.available(), "test daemon failed to start");
-    let socket = driver.daemon_socket().expect("test daemon socket");
+    let policy = root.path().join("policy.yaml");
+    std::fs::write(&policy, "disabled_tools: [start_recording, stop_recording]").unwrap();
+    let env = [("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap())];
+    let driver = DaemonDriver::spawn_with_env(&env).expect("test daemon");
+    let socket = driver.socket();
 
     let out = root.path().join("demo");
     for args in [&["start", out.to_str().unwrap()][..], &["stop"]] {
@@ -120,6 +111,6 @@ fn a_recording_the_daemon_refused_is_not_reported_as_started() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {stdout}{stderr}");
         assert!(stdout.is_empty(), "{args:?}: {stdout}");
-        assert!(stderr.contains("capability manifest"), "{args:?}: {stderr}");
+        assert!(stderr.contains("host policy"), "{args:?}: {stderr}");
     }
 }

@@ -287,7 +287,7 @@ fn connect(socket_path: &str) -> Result<LocalIpcClient, DriverError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{SessionPermissionMode, TrustedSessionOptions};
+    use crate::TrustedSessionOptions;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
@@ -439,10 +439,8 @@ mod tests {
             socket.to_string_lossy().into_owned(),
             TrustedSessionOptions {
                 public_session: "resume-test".into(),
-                mode: SessionPermissionMode::Standard,
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
-                capability_manifest_path: None,
             },
             DaemonClientKind::Unknown,
         )

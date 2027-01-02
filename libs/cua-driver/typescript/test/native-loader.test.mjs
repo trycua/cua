@@ -53,7 +53,7 @@ const server = net.createServer(socket => {
     const request = JSON.parse(buffer.split("\\n", 1)[0]);
     const result = request.method === "metadata" ? {
       driver_version: "0.10.0",
-      contract_version: "0.12.0",
+      contract_version: "1.0.0",
       tools_list_schema_version: "1",
       capability_version: "1",
       mcp_protocol_version: "2025-06-18",
@@ -114,7 +114,7 @@ test(
           fixture.on("error", reject)
           fixture.on("message", (message) => {
             if (message.request) requests.push(message.request)
-            if (requests.length === 12) resolve(requests)
+            if (requests.length === 11) resolve(requests)
           })
         }),
     )
@@ -133,8 +133,6 @@ test(
         ClickInput,
         CuaDriver,
         GetDesktopStateInput,
-        ParseVisualRegionsInput,
-        ParseVisualRegionsOptions,
       } = sdk
       assert.equal("StdioMcpTransport" in sdk, false)
       await assert.rejects(
@@ -163,7 +161,6 @@ test(
         "scroll",
         "typeText",
         "pressKey",
-        "parseVisualRegions",
       ]
       assert.equal(
         expectedMethods.every((name) => typeof driver[name] === "function"),
@@ -215,12 +212,6 @@ test(
           return true
         })
       }
-      const visualResult = await driver.parseVisualRegions(
-        ParseVisualRegionsInput.new({
-          captureId: "capture-123",
-          options: ParseVisualRegionsOptions.new({}),
-        }),
-      )
       // A pixel click bound to a capture must reach the daemon with its capture_id.
       const capturedAction = await driver.click(
         ClickInput.new({
@@ -245,7 +236,6 @@ test(
       assert.equal(JSON.parse(desktopResult.structuredJson).screenshot_width, 2)
       assert.equal(actionResult.effect, ActionEffect.Unverifiable)
       assert.equal(actionResult.route, ActionRoute.GlobalInput)
-      assert.equal(JSON.parse(visualResult.structuredJson).schema, "cua.visual_regions_v1")
       assert.equal("verified" in actionResult, false)
       assert.deepEqual(requests[2].args, {})
       assert.deepEqual(requests[3].args, { pid: 42, on_screen_only: true })
@@ -261,24 +251,19 @@ test(
       })
       assert.equal(requests[6].args.element_token, "stale-token")
       assert.equal(requests[7].args.target.window_id, 124)
-      assert.equal(requests[8].name, "parse_visual_regions")
-      assert.deepEqual(requests[8].args, {
-        capture_id: "capture-123",
-        options: {},
-      })
       assert.equal(capturedAction.effect, ActionEffect.Unverifiable)
-      assert.equal(requests[9].name, "click")
-      assert.deepEqual(requests[9].args, {
+      assert.equal(requests[8].name, "click")
+      assert.deepEqual(requests[8].args, {
         x: 56,
         y: 78,
         capture_id: "capture-123",
         target: { kind: "desktop", display_id: "primary" },
         delivery_mode: "foreground",
       })
-      assert.equal(requests[10].name, "browser_window_tabs")
-      assert.deepEqual(requests[10].args, { pid: 42, window_id: 123 })
-      assert.equal(requests[11].name, "select_browser_tab")
-      assert.deepEqual(requests[11].args, { pid: 42, window_id: 123, tab_ref: "native-tab" })
+      assert.equal(requests[9].name, "browser_window_tabs")
+      assert.deepEqual(requests[9].args, { pid: 42, window_id: 123 })
+      assert.equal(requests[10].name, "select_browser_tab")
+      assert.deepEqual(requests[10].args, { pid: 42, window_id: 123, tab_ref: "native-tab" })
       assert.equal(requests[0].name, "get_desktop_state")
       assert.deepEqual(requests[0].args, { session: "node-run", max_image_dimension: 1600 })
       assert.equal(requests[0].client_kind, "typescript_sdk")

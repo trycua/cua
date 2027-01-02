@@ -44,7 +44,7 @@ use cua_driver_testkit::e2e::{
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::ForegroundSentinel;
 use cua_driver_testkit::{
-    harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver, ToolResponse,
+    harness_app, spawn_in_job, DaemonDriver, Driver, FixtureJournal, ToolResponse,
 };
 
 struct HostSpec {
@@ -377,26 +377,27 @@ fn resume_first_failure(failure: Option<Box<dyn Any + Send>>) {
     }
 }
 
-fn spawn_driver(recording_label: &str, cdp_port: Option<u16>) -> Option<McpDriver> {
+fn spawn_driver(recording_label: &str, cdp_port: Option<u16>) -> Option<DaemonDriver> {
     #[cfg(target_os = "macos")]
     {
         let _ = cdp_port;
-        McpDriver::spawn_macos_daemon_proxy_named(recording_label)
+        DaemonDriver::spawn_macos_daemon_proxy_named(recording_label)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let port = cdp_port.map(|value| value.to_string());
         match port.as_deref() {
-            Some(port) => {
-                McpDriver::spawn_named_with_env(recording_label, &[("CUA_DRIVER_CDP_PORT", port)])
-            }
-            None => McpDriver::spawn_named(recording_label),
+            Some(port) => DaemonDriver::spawn_named_with_env(
+                recording_label,
+                &[("CUA_DRIVER_CDP_PORT", port)],
+            ),
+            None => DaemonDriver::spawn_named(recording_label),
         }
     }
 }
 
 struct Fixture {
-    driver: McpDriver,
+    driver: DaemonDriver,
     pid: u32,
     wid: u64,
     window_x: f64,
@@ -492,7 +493,7 @@ impl Fixture {
     }
 }
 
-fn evidence_for_driver(driver: &McpDriver) -> Evidence {
+fn evidence_for_driver(driver: &DaemonDriver) -> Evidence {
     recording_evidence(driver.recording_dir())
 }
 
@@ -1315,27 +1316,7 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         CuaDriver::connect(Some(fixture.driver.socket().to_owned()))
             .expect("connect SDK to the fixture's KWin daemon")
     } else {
-        use cua_driver_sdk::{
-            ConfiguredDriverOptions, RuntimeAuthorizationOptions, SessionPermissionMode,
-        };
-
-        // Match the disposable desktop opt-in that McpDriver applies only to
-        // its child process, without changing this test process's environment.
-        if std::env::var_os("CUA_E2E_UNRESTRICTED_GUI").is_some() {
-            CuaDriver::create_configured(ConfiguredDriverOptions {
-                authorization: RuntimeAuthorizationOptions {
-                    allowed_modes: vec![SessionPermissionMode::Unrestricted],
-                    compatibility_mode: SessionPermissionMode::Unrestricted,
-                    compatibility_capability_manifest_path: None,
-                    unrestricted_acknowledged: true,
-                    max_session_ttl_seconds: 300,
-                    max_idle_ttl_seconds: 300,
-                },
-            })
-        } else {
-            CuaDriver::create(None)
-        }
-        .expect("create in-process native SDK runtime")
+        CuaDriver::create(None).expect("create in-process native SDK runtime")
     };
 
     runtime.block_on(async {

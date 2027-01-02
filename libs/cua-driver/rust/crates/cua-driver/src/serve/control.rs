@@ -182,7 +182,7 @@ pub(crate) fn wait_for_release(socket_path: &str) {
 pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
     let presence = probe_presence(socket_path);
     if let DaemonPresence::Serving { gate, pid } = presence {
-        let request = DaemonRequest::direct("authorization_status", None);
+        let request = DaemonRequest::policy_status();
         let response = send_request(socket_path, &request);
         if let Err(error) = &response {
             eprintln!("Cua Driver daemon endpoint exists but is not reachable");
@@ -215,68 +215,8 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                 if let Some(line) = format_capture_ready_status(&status) {
                     println!("  {line}");
                 }
-                println!(
-                    "  permission mode: {} ({})",
-                    status["permission_mode"].as_str().unwrap_or("invalid"),
-                    status["permission_mode_source"]
-                        .as_str()
-                        .unwrap_or("unknown source")
-                );
-                println!(
-                    "  user policy: configured={}, active={}, valid={}",
-                    status["user_policy_configured"].as_bool().unwrap_or(false),
-                    status["user_policy_active"].as_bool().unwrap_or(false),
-                    status["user_policy_valid"].as_bool().unwrap_or(false),
-                );
-                if let Some(hash) = status["user_policy_sha256"].as_str() {
-                    println!("  user policy sha256: {hash}");
-                }
-                println!(
-                    "  managed policy: configured={}, active={}, valid={}",
-                    status["managed_policy_configured"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    status["managed_policy_active"].as_bool().unwrap_or(false),
-                    status["managed_policy_valid"].as_bool().unwrap_or(false),
-                );
-                if let Some(hash) = status["managed_policy_sha256"].as_str() {
-                    println!("  managed policy sha256: {hash}");
-                }
-                println!(
-                    "  authorization host: {} ({})",
-                    status["authorization_host"]
-                        .as_str()
-                        .unwrap_or("unavailable"),
-                    status["authorization_host_assurance"]
-                        .as_str()
-                        .unwrap_or("unavailable")
-                );
-                let grant_lines = crate::grant::format_grants_for_status(&status);
-                if grant_lines.is_empty() {
-                    println!("  active grants: none");
-                } else {
-                    println!("  active grants: {}", grant_lines.join("; "));
-                }
-                println!(
-                    "  capability manifest: configured={}, approved_at_startup={}, valid={}",
-                    status["capability_manifest_configured"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    status["capability_manifest_approved_at_startup"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    status["capability_manifest_valid"]
-                        .as_bool()
-                        .unwrap_or(false),
-                );
-                if let Some(manifest) = status["capability_manifest"].as_object() {
-                    println!(
-                        "  capability manifest sha256: {}",
-                        manifest
-                            .get("sha256")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown")
-                    );
+                for line in format_policy_status(&status) {
+                    println!("  {line}");
                 }
             }
         }
@@ -284,6 +224,46 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
         report_not_serving(socket_path, presence);
         crate::cli::exit(1);
     }
+}
+
+/// The host's limits, naming only what is switched off.
+fn format_policy_status(status: &Value) -> Vec<String> {
+    if status["policy_valid"] != true {
+        return vec!["policy: unreadable, so input is refused".into()];
+    }
+    let policy = &status["policy"];
+    let mut limits: Vec<String> = [
+        ("desktop", "no desktop input"),
+        ("foreground", "no foreground input"),
+        ("existing_browser_profiles", "no existing browser profiles"),
+    ]
+    .into_iter()
+    .filter(|(key, _)| policy[*key] == false)
+    .map(|(_, limit)| limit.to_owned())
+    .collect();
+    limits.extend(
+        [
+            ("excludes_apps", "excluded apps"),
+            ("require_hook", "host decides"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| policy[*key] == true)
+        .map(|(_, limit)| limit.to_owned()),
+    );
+    let off = policy["disabled_tools"].as_array().into_iter().flatten();
+    limits.extend(off.filter_map(|tool| Some(format!("{} off", tool.as_str()?))));
+    let limits = if limits.is_empty() {
+        "no limits".into()
+    } else {
+        limits.join(", ")
+    };
+    let mut lines = vec![format!("policy: {limits}")];
+    match status["policy_host"].as_str() {
+        Some("attached") => lines.push("policy host: attached".into()),
+        Some("detached") => lines.push("policy host: not attached".into()),
+        _ => {}
+    }
+    lines
 }
 
 fn format_capture_ready_status(status: &Value) -> Option<String> {
@@ -344,12 +324,7 @@ fn report_not_serving(socket_path: &str, presence: DaemonPresence) {
 
 /// Ask the daemon for `method` and return its result. Exits with the daemon's
 /// own refusal, or `{what} failed` when it gives none.
-pub(crate) fn ask_or_exit(
-    socket_path: &str,
-    method: &str,
-    args: Option<Value>,
-    what: &str,
-) -> Value {
+fn ask_or_exit(socket_path: &str, method: &str, args: Option<Value>, what: &str) -> Value {
     let (message, exit_code) = match send_request(socket_path, &DaemonRequest::direct(method, args))
     {
         Ok(response) if response.ok => return response.result.unwrap_or_default(),
@@ -363,77 +338,70 @@ pub(crate) fn ask_or_exit(
     crate::cli::exit(exit_code)
 }
 
-/// `cua-driver sessions list` implementation. This is an operator surface,
-/// not an MCP tool: the daemon returns only content-free lifecycle metadata
-/// and redacts transport ownership to a short correlation id.
-pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
-    let result = ask_or_exit(socket_path, "sessions_list", None, "session listing");
+/// `cua-driver session list`.
+pub fn run_session_list_cmd(socket_path: &str, json: bool) {
+    let args = json!({"action": "list"});
+    let result = ask_or_exit(socket_path, "session", Some(args), "session list");
     if json {
         println!("{result}");
         return;
     }
     let sessions = result["sessions"].as_array().map_or(&[][..], Vec::as_slice);
     if sessions.is_empty() {
-        println!("No live sessions.");
+        println!("No open sessions.");
         return;
     }
-    println!("STATE\tTRANSPORT\tCLIENT\tSESSION\tOWNER\tIDLE");
+    println!("SESSION\tSELECTED\tIDLE");
     for session in sessions {
-        let text = |key: &str, missing| session[key].as_str().unwrap_or(missing).to_owned();
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}s",
-            text("state", "unknown"),
-            text("transport", "unknown"),
-            text("client_kind", "unknown"),
-            text("session", "(implicit)"),
-            text("owner_short_id", "unknown"),
+            "{}\t{}\t{}s",
+            session["session"].as_str().unwrap_or("unknown"),
+            session["selected"].as_str().unwrap_or("(busy)"),
             session["idle_seconds"].as_u64().unwrap_or(0),
         );
     }
 }
 
-/// Revoke one authorization/session scope, one runtime grant, or every live
-/// scope and grant. This local control is intentionally deny-only and never
-/// accepts a grant token.
-pub fn run_revoke_cmd(
-    socket_path: &str,
-    session: Option<&str>,
-    all: bool,
-    grant: Option<&str>,
-    browsers: &[String],
-    json_out: bool,
-) {
-    if let Some(grant) = grant {
-        crate::grant::run_revoke_grant(socket_path, grant, browsers, json_out);
-        return;
-    }
-    let args = if all {
-        json!({"all": true})
-    } else {
-        json!({"session": session})
-    };
-    let result = ask_or_exit(
-        socket_path,
-        "revoke_authorization",
-        Some(args),
-        "authorization revocation",
-    );
-    if json_out {
+/// `cua-driver session start|stop`.
+pub fn run_session_cmd(socket_path: &str, action: &str, name: &str, json: bool) {
+    let args = json!({"action": action, "name": name});
+    let what = format!("session {action}");
+    let result = ask_or_exit(socket_path, "session", Some(args), &what);
+    if json {
         println!("{result}");
-        return;
-    }
-    let revoked = result["revoked"].as_u64().unwrap_or(0);
-    match result["revoked_grants"].as_u64() {
-        Some(grants) if grants > 0 => {
-            println!("Revoked {revoked} authorization scope(s) and {grants} grant(s).")
-        }
-        _ => println!("Revoked {revoked} authorization scope(s)."),
+    } else if result["stopped"] == false {
+        println!("No open session named {name}.");
+    } else if action == "start" {
+        println!("Session {name} is open. Pass --session {name} to use it.");
+    } else {
+        println!("Session {name} ended.");
     }
 }
 
 #[cfg(test)]
 mod status_tests {
-    use super::format_capture_ready_status;
+    use super::{format_capture_ready_status, format_policy_status};
+    use serde_json::json;
+
+    #[test]
+    fn the_policy_line_names_each_limit() {
+        let open = cua_driver_core::HostPolicy::status_json();
+        assert_eq!(format_policy_status(&open), ["policy: no limits"]);
+        let limited = json!({"policy_valid":true, "policy_host":"detached", "policy":{
+            "desktop":false, "foreground":true, "existing_browser_profiles":false,
+            "require_hook":true, "excludes_apps":true, "disabled_tools":["kill_app"]
+        }});
+        assert_eq!(
+            format_policy_status(&limited),
+            [
+                "policy: no desktop input, no existing browser profiles, excluded apps, \
+                 host decides, kill_app off",
+                "policy host: not attached"
+            ]
+        );
+        let broken = format_policy_status(&json!({"policy_valid":false}));
+        assert!(broken[0].contains("refused"));
+    }
 
     #[test]
     fn capture_ready_status_line_formats_reason_and_warmup_ms() {
@@ -477,7 +445,7 @@ mod presence_tests {
         StopOutcome, ToolGate,
     };
     use crate::serve::claim::{claim_daemon_lock, claim_socket, serving_daemon};
-    use crate::serve::{run_serve, serve_claimed_socket};
+    use crate::serve::{connection::Service, run_serve, serve_claimed_socket};
     use cua_driver_core::paths::AppPaths;
     use std::time::Duration;
 
@@ -721,7 +689,10 @@ mod presence_tests {
         assert!(!stop.is_finished(), "stop gave up on a starting daemon");
         let server = tokio::spawn({
             let socket = socket.clone();
-            async move { serve_claimed_socket(sdk, &socket, None, lock, std::future::pending()).await }
+            async move {
+                let service = Service::new(sdk, None);
+                serve_claimed_socket(service, &socket, None, lock, std::future::pending()).await
+            }
         });
 
         assert_eq!(stop.await.unwrap().unwrap(), StopOutcome::Stopped);
@@ -786,7 +757,7 @@ mod presence_tests {
 mod pipe_release_tests {
     use super::{is_released, probe_presence, stop_daemon, DaemonPresence, StopOutcome};
     use crate::serve::claim::{claim_daemon_lock, serving_daemon};
-    use crate::serve::{serve_claimed_socket, PidFile};
+    use crate::serve::{connection::Service, serve_claimed_socket, PidFile};
     use cua_driver_core::paths::AppPaths;
     use std::time::Duration;
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -894,7 +865,7 @@ mod pipe_release_tests {
         let error = tokio::time::timeout(
             Duration::from_secs(10),
             serve_claimed_socket(
-                sdk,
+                Service::new(sdk, None),
                 &pipe,
                 Some(&PidFile::At(pid_file.to_str().unwrap().to_owned())),
                 Some(lock),

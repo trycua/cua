@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.92.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.92.1...cua-driver-rs-v0.92.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cua-driver:** handle clicks and scrolls on helper-hosted macOS panes ([#12037](https://github.com/trycua/cua/issues/12037)) ([38198e2](https://github.com/trycua/cua/commit/38198e2bdc2c4fdb1092234f8755c2c82b2de806))
+* **cua-driver:** keep window-targeted foreground pointer actions inside the window ([#12036](https://github.com/trycua/cua/issues/12036)) ([316522f](https://github.com/trycua/cua/commit/316522f07e8f25c27a4063cbde3e2364f21aee01))
+
 ## [0.92.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.92.0...cua-driver-rs-v0.92.1) (2027-01-02)
 
 

@@ -119,6 +119,8 @@ class GRPCEmulatorTransport(Transport):
         self._channel: Optional[grpc.Channel] = None
         self._stub: Optional[pb2_grpc.EmulatorControllerStub] = None
         self._pressed = False  # between mouse_down and mouse_up
+        #: Where the last mouse action was: a touch screen has no pointer to ask.
+        self._pointer: Optional[tuple[int, int]] = None
         self._forwards = AdbForwards(self._adb_cmd)
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -185,6 +187,15 @@ class GRPCEmulatorTransport(Transport):
     async def _send_touch(self, event: pb2.TouchEvent) -> None:
         await self._rpc(self._stub.sendTouch, event)
 
+    def _point(self, params: Dict[str, Any]) -> tuple[int, int]:
+        """The point of a mouse action: without one, that of the action before it."""
+        x, y = params.get("x"), params.get("y")
+        if x is not None and y is not None:
+            self._pointer = int(x), int(y)
+        if self._pointer is None:
+            raise ValueError("no pointer position yet: pass x and y, or move the mouse first")
+        return self._pointer
+
     def _tap(self, x: int, y: int, count: int) -> None:
         """Blocks. In one thread, which a cancelled caller does not stop between
         the press and the release: that finger would be part of every later touch."""
@@ -236,21 +247,19 @@ class GRPCEmulatorTransport(Transport):
         assert self._stub is not None, "Transport not connected"
 
         if action in ("left_click", "right_click", "double_click"):
-            x, y = int(params["x"]), int(params["y"])
+            x, y = self._point(params)
             await asyncio.to_thread(self._tap, x, y, 2 if action == "double_click" else 1)
             return {}
 
-        # A touch screen has no pointer: a move does nothing unless a finger is down.
-        if action in ("mouse_down", "mouse_up") or (action == "move_cursor" and self._pressed):
+        if action in ("mouse_down", "mouse_up", "move_cursor"):
+            x, y = self._point(params)
+            # A move touches nothing unless a finger is down.
+            if action == "move_cursor" and not self._pressed:
+                return {}
             # Before the call: a press without an answer may have arrived.
             self._pressed = action != "mouse_up"
-            touch = pb2.Touch(
-                x=int(params["x"]), y=int(params["y"]), identifier=0, pressure=int(self._pressed)
-            )
+            touch = pb2.Touch(x=x, y=y, identifier=0, pressure=int(self._pressed))
             await self._send_touch(pb2.TouchEvent(touches=[touch]))
-            return {}
-
-        if action == "move_cursor":
             return {}
 
         if action in ("shell", "execute", "run_command"):

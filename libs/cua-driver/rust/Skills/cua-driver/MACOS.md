@@ -812,9 +812,12 @@ mouse events (LibreOffice) refuse the background drag with
 `background_unavailable` before anything is sent.
 
 A foreground window-scoped **pixel** `click` (`x`/`y` with `window_id`) is delivered like a desktop-scope click, not through the per-pid path: Cua Driver
-activates the exact window (refusing with `foreground_unavailable` when that
-window never becomes focused), moves the hardware pointer to the mapped
-screen point, and posts through the HID event tap. The pointer stays at the
+activates the exact window and waits until its app is active and the window is
+on top at the point, moves the hardware pointer to the mapped screen point, and
+posts through the HID event tap. It refuses before the press with
+`foreground_unavailable` when the window never takes the focus or its app never
+becomes active, and with `target_occluded` when another window stays over the
+point. The pointer stays at the
 target afterward, matching Windows `SendInput` and X11 XTest foreground
 clicks, and the prior frontmost app is restored. The result reports
 `route: "global_input"` and says the pointer moved.
@@ -881,6 +884,13 @@ There is no backgrounded path that reaches these apps today.
   cheaply; their background result stays "not driver-verified" and says the
   pointer was not moved. Retry with `delivery_mode:"foreground"`, which moves
   the pointer first.
+- **Parts of a window that another process draws** (System Settings panes,
+  system panels). Mouse events sent to the app in the background never reach
+  them. A background click, button hold or drag that would need them returns
+  `background_unavailable` with `reason: "helper_process_surface"`. Press the
+  control by its `element_token` if it offers a press, or retry with
+  `delivery_mode:"foreground"`. A web page inside such a part is not
+  recognized: its result stays "not driver-verified".
 
 - **Chromium `<video>` play/pause**: pixel click is often rejected
   by HTML5's click-to-play handler on some builds. Use keyboard

@@ -50,7 +50,8 @@ daemon=""
 approver=""
 trap 'kill ${daemon} ${approver} 2>/dev/null || true' EXIT
 
-"${DRIVER}" serve --socket "${SOCKET}" --no-permissions-gate --no-overlay >> "${LOG}" 2>&1 &
+CUA_DRIVER_PERMISSION_MODE=unrestricted CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1 \
+  "${DRIVER}" serve --socket "${SOCKET}" --no-permissions-gate --no-overlay >> "${LOG}" 2>&1 &
 daemon=$!
 for _ in $(seq 100); do
   [[ -S "${SOCKET}" ]] && break

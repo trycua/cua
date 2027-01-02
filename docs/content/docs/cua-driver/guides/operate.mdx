@@ -138,18 +138,54 @@ cua-driver stop
 `stop` ends the daemon. With the macOS `KeepAlive` setting above, launchd
 starts it again immediately with the same arguments and environment.
 
-### Configure a policy file
+### Pin a permission mode
 
-Set `CUA_DRIVER_POLICY_FILE` to an absolute path in the environment of the
-process that runs `serve`. On macOS use the LaunchAgent's
-`EnvironmentVariables` dictionary. On Windows use a User environment
-variable. On Linux set `Environment=CUA_DRIVER_POLICY_FILE=%h/policy.json`
-in the service. Restart once to pick up the path. Subsequent edits apply to
-connected clients without restarting the daemon.
+Mode flags are read once at start, so put them in the autostart entry.
 
-Set `CUA_DRIVER_MANAGED_POLICY_FILE` separately for an administrator's
-immutable limits. A malformed document prevents startup. See
-[Set permissions](/cua-driver/guides/permissions) for examples.
+<Tabs items={['macOS', 'Windows', 'Linux']}>
+  <Tab value="macOS">
+
+Add each flag as its own `<string>` after `serve`, with an absolute path
+(`launchd` does not expand `~`), then `launchctl unload` and `load` the plist:
+
+```xml skip="host-install"
+  <string>serve</string>
+  <string>--permission-mode</string>
+  <string>bounded</string>
+  <string>--capability-manifest</string>
+  <string>/Users/you/cua-session.yaml</string>
+  <string>--approve-capability-manifest</string>
+```
+
+  </Tab>
+  <Tab value="Windows">
+
+The task always runs a bare `serve`, so set User environment variables and
+restart:
+
+```powershell test="cli-shape" id="cua-driver-stop"
+setx CUA_DRIVER_PERMISSION_MODE bounded
+setx CUA_DRIVER_CAPABILITY_MANIFEST_FILE "$env:USERPROFILE\cua-capabilities.yaml"
+setx CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED 1
+cua-driver stop
+cua-driver autostart kick
+```
+
+  </Tab>
+  <Tab value="Linux">
+
+```ini skip="host-install"
+ExecStart=%h/.local/bin/cua-driver serve --permission-mode bounded --capability-manifest %h/cua-session.yaml --approve-capability-manifest
+```
+
+Then `systemctl --user daemon-reload` and `systemctl --user restart cua-driver.service`.
+
+  </Tab>
+</Tabs>
+
+A bad configuration fails startup instead of falling back to `standard`. A
+user policy file works the same way: set `CUA_DRIVER_POLICY_FILE` in the
+plist's `EnvironmentVariables`, the unit, or the User environment.
 
 ### Allow a brief foreground step (macOS)
 
@@ -363,10 +399,35 @@ wrappers that act on elements before you update:
    current snapshots. Earlier releases reported a token from another runtime
    as `generation_mismatch`.
 
-Each one-shot `cua-driver call` without a `session` label runs in its own
-disposable session, and that session's snapshots are retired when the call
-returns. Pass the same `session` label to the read and to the actions that use
-its tokens or pixels.
+### Sessions for shell calls
+
+Snapshots, screenshots and launched apps belong to a session. Each
+`cua-driver call` is its own process, so the CLI picks the session by name, from
+the first of these that is set:
+
+1. `--session <name>`
+2. `session` in the JSON arguments
+3. `CUA_DRIVER_SESSION`
+4. On macOS and Linux, the terminal the call runs in
+
+Commands typed in one terminal window therefore share a session. Without any of
+these, the session ends with the call: a later click is refused with
+`screenshot_context_missing`, and in `standard` mode `kill_app` is refused for
+an app an earlier call launched. Agents should pass `--session` on every call,
+because most agent shells have no terminal or open a new one per command.
+Windows consoles can't be identified reliably, so on Windows always give a name.
+
+```bash test="cli-shape" id="cua-driver-session-calls"
+cua-driver call get_window_state '{"pid":844,"window_id":10725}' --session research
+cua-driver call click '{"pid":844,"window_id":10725,"x":100,"y":200}' --session research
+cua-driver sessions end --session research
+```
+
+Unnamed calls in a terminal no longer clean up after each response. What they
+started, such as an isolated browser, stays until `cua-driver sessions end` or
+five idle minutes. After you end the terminal's session, calls in it are refused
+until you run `cua-driver call start_session`. Set `CUA_DRIVER_SESSION=default`
+to keep unnamed calls separate, as before.
 
 ### Channels
 

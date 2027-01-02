@@ -320,7 +320,7 @@ fn standard_mode_refuses_existing_profile_without_a_launch_grant() {
             .as_str()
             .is_some_and(|message| {
                 message.contains("--grant existing-profile")
-                    && message.contains("embedding permission UI")
+                    && message.contains("embedding authorization host")
             }),
         "unexpected refusal: {}",
         response.structured()
@@ -382,13 +382,13 @@ fn a_capability_manifest_narrows_every_permission_mode() {
 
         let allowed = driver.call("get_config", serde_json::json!({}));
         assert!(!allowed.is_error(), "{mode}: {}", allowed.text());
-        for tool in ["list_apps", "list_windows"] {
+        for (tool, refusal) in [
+            ("list_apps", "capability manifest denies tool 'list_apps'"),
+            ("list_windows", "outside the capability manifest"),
+        ] {
             let denied = driver.call(tool, serde_json::json!({}));
-            assert_eq!(
-                denied.structured()["refusal"]["code"],
-                "permission_denied",
-                "{mode}: {tool}"
-            );
+            assert!(denied.is_error(), "{mode}: {tool} ran");
+            assert!(denied.text().contains(refusal), "{mode}: {}", denied.text());
         }
     }
 }
@@ -462,7 +462,7 @@ fn grant_cli_fails_closed_without_tty_and_supports_status_and_revoke() {
 }
 
 #[test]
-fn grant_ipc_refused_for_denied_browser_and_existing_startup_grant() {
+fn grant_ipc_refused_in_bounded_and_unrestricted_modes() {
     use cua_driver_core::daemon::{send_request, DaemonRequest};
 
     let challenge = DaemonRequest {
@@ -474,9 +474,11 @@ fn grant_ipc_refused_for_denied_browser_and_existing_startup_grant() {
         client_kind: None,
         display_frame_path: None,
         display_frame_info: None,
+        window_frame_path: None,
+        window_frame_info: None,
     };
 
-    // The tool list excludes browser_prepare, so the grant is refused with exit 77.
+    // Bounded mode refuses live grant RPC with exit 77.
     let dir = tempfile::tempdir().expect("tempdir");
     let manifest_path = dir.path().join("bounded.yaml");
     std::fs::write(
@@ -495,7 +497,7 @@ fn grant_ipc_refused_for_denied_browser_and_existing_startup_grant() {
     assert!(!resp.ok, "{resp:?}");
     assert_eq!(resp.exit_code, Some(77), "{resp:?}");
 
-    // A redundant grant over an existing startup grant is refused with exit 77.
+    // Unrestricted mode refuses live grant RPC with exit 77.
     let unrestricted = CliDriver::with_daemon_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
         ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),

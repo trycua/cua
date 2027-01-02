@@ -102,18 +102,22 @@ See the [migration guide](../docs/native-window-sdk-migration.md) for input and
 return-type changes, and the [complete Python and TypeScript examples](https://cua.ai/docs/cua-driver/guides/use-the-sdk)
 for discovery, token selection, verification, and shutdown.
 
-## Policies and prompts
+## Authorization integrations
 
-Pass a [JSON policy](https://cua.ai/docs/cua-driver/guides/permissions)
-string to `setPolicy` on an embedded driver or a connected daemon client.
-Replacing a policy clears the client's grants. `daemonStatus` reports the OS
-permission gate and grant count without running an action.
+`standard` is promptless for normal automation. An application that needs to
+authorize attachment to an existing logged-in Chromium profile can construct a
+configured runtime with
+`CuaDriver.createConfiguredWithAuthorizationHost(options, host)`. Implement
+the `DriverAuthorizationHost` interface in trusted application code and return
+the request's exact digest with `Allow`, `Deny`, or `Cancel`.
 
-Use `createWithPermissionUi(ui, observer)` to install optional callbacks in an embedded runtime.
-Implement `showPrompt(request)` in a trusted `PermissionUI`. The request carries
-the tool, summary, target and requested delivery. Return
-`new AskReply.AllowOnce()`, `new AskReply.AllowFor({ ttlMs: 30_000n })` or `new AskReply.Deny()`. The activity observer receives content-free events and cannot
-change a decision.
+`CuaDriver.createConfiguredWithActivityObserver(options, observer)` emits
+content-free action, refusal, grant, and session events. The observer cannot
+change authorization or tool results. Use
+`createConfiguredWithHostIntegrations` when the application needs both.
+
+See the [SDK reference](https://cua.ai/docs/cua-driver/guides/use-the-sdk#constructors)
+for complete examples and the callback trust rules.
 
 `CuaDriver.connect(socketPath)` remains available while existing applications
 migrate. It exposes the same methods over the installed daemon, but it does not
@@ -178,7 +182,9 @@ if (!hasRequiredMacOSPermissions(permissions) && !permissions.screenRecording) {
 
 The adapter does not provide dialogs, settings rows, or onboarding policy. Do
 not start the daemon until `hasRequiredMacOSPermissions()` returns true. Stop the
-daemon before the host exits. Use `daemonStatus()` to check the live gate. Changes to a client policy or the user file take effect without a restart.
+daemon before the host exits. If grants change while it is running, destroy all
+SDK clients and MCP proxies, call `embedded.restart()`, and reconnect using the
+new connection: every restart changes the generation, PID, and endpoint.
 
 `start()` is concurrency-safe and coalesces callers. `stop()` cancels an
 in-progress start and is idempotent. Treat a returned connection as valid only

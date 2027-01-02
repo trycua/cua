@@ -265,7 +265,8 @@ pub(super) fn bare_row(
             None,
             format!(
                 "element_token \"{row}\" is a row number, and pid {pid} has no current \
-                 snapshot. Call get_window_state, then pass \"<snapshot_id>:{row}\"."
+                 snapshot in this session. Call get_window_state, then pass \
+                 \"<snapshot_id>:{row}\". {SESSION_SCOPED_SNAPSHOTS}"
             ),
         ),
     };

@@ -195,7 +195,7 @@ impl Challenged {
             kind,
             node_key: key.public(),
             disco_key: SecretKey::generate().public(),
-            quic_pin: "pin".into(),
+            quic_pin: "0".repeat(64),
             name: "node".into(),
             endpoints: Vec::new(),
             proof: proto::hello_proof(key, &self.server_key, &self.nonce),
@@ -761,7 +761,7 @@ async fn pair(client: &mut Node, node: &mut Node, id: &str) {
     let request = ClientMsg::Pair {
         machine_id: id.into(),
         ts: 0,
-        proof: String::new(),
+        proof: "0".repeat(64),
     };
     client.socket.send(send(request)).await.unwrap();
     let request_id = loop {
@@ -1124,7 +1124,7 @@ async fn another_machines_answer_does_not_use_up_a_pairing_request() {
     let request = ClientMsg::Pair {
         machine_id: ID.into(),
         ts: 0,
-        proof: String::new(),
+        proof: "0".repeat(64),
     };
     client.socket.send(send(request)).await.unwrap();
     let request_id = loop {

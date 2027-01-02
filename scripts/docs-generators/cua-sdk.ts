@@ -418,7 +418,7 @@ export const PAGES: PageSpec[] = [
       {
         object: 'SpacesdClient',
         title: 'File methods',
-        methods: ['upload', 'upload_file', 'download', 'download_file', 'stat', 'list_dir', 'make_dir', 'move_path', 'remove'],
+        methods: ['upload', 'upload_file', 'download', 'download_range', 'download_file', 'stat', 'list_dir', 'make_dir', 'move_path', 'remove'],
       },
     ],
     items: ['FileEntry', 'TransferResult', 'UploadOptions'],

@@ -20,6 +20,7 @@ use cua_relay::storage::StorageLimits;
 use reqwest::StatusCode;
 use ring::signature::KeyPair as _;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const ISSUER: &str = "https://auth.test/realms/cua";
 
@@ -40,7 +41,7 @@ async fn start_with(
     state: Option<std::path::PathBuf>,
     storage_limits: StorageLimits,
 ) -> String {
-    let relay = Relay::new(RelayConfig {
+    serve(Relay::new(RelayConfig {
         oidc: Some(Arc::new(OidcValidator::with_jwks(
             OidcConfig::new(ISSUER),
             issuer.jwks(),
@@ -48,7 +49,11 @@ async fn start_with(
         state_file: state,
         storage_limits,
         ..RelayConfig::default()
-    });
+    }))
+    .await
+}
+
+async fn serve(relay: Relay) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -659,6 +664,398 @@ async fn the_mailbox_holds_a_limited_number_of_bytes() {
         t.abort();
     }
     waiting(0).await;
+}
+
+/// Without a length, its size shows only as it arrives. A client that is told
+/// "busy" would send it again, and again.
+#[tokio::test]
+async fn a_body_past_the_limit_is_too_large_and_not_busy() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let chunk = bytes::Bytes::from(vec![b' '; 1 << 20]);
+    let chunks = (0..70).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+    let body = reqwest::Body::wrap(http_body_util::StreamBody::new(futures_util::stream::iter(
+        chunks.map(|c| c.map(http_body::Frame::data)),
+    )));
+    let r = reqwest::Client::new()
+        .post(format!("{base}/v1/pool/log"))
+        .bearer_auth(&holder.token)
+        .header("x-cua-device-session", &holder.session)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// This client reads only once it has sent everything, long after the refusal.
+/// The connection used to be reset under it, and the answer lost.
+#[tokio::test]
+async fn a_client_still_sending_a_body_past_the_limit_gets_the_answer() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let mut upload = Upload::start(&base, &holder, "POST /v1/pool/log").await;
+    upload.send(100 << 20).await.expect("still read");
+    upload.0.write_all(b"0\r\n\r\n").await.unwrap();
+    let answer = upload.answer().await;
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+}
+
+/// A request whose body is sent a piece at a time, over HTTP/1.
+struct Upload(tokio::net::TcpStream);
+
+impl Upload {
+    async fn start(base: &str, device: &Device, call: &str) -> Self {
+        let host = base.strip_prefix("http://").unwrap();
+        let mut tcp = tokio::net::TcpStream::connect(host).await.unwrap();
+        let head = format!(
+            "{call} HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {}\r\n\
+             x-cua-device-session: {}\r\ncontent-type: application/json\r\n\
+             connection: close\r\ntransfer-encoding: chunked\r\n\r\n",
+            device.token, device.session
+        );
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        Self(tcp)
+    }
+
+    /// Sends `bytes` more of the body, which does not end with them.
+    async fn send(&mut self, bytes: usize) -> std::io::Result<()> {
+        let piece = [b' '; 64 << 10];
+        assert_eq!(bytes % piece.len(), 0);
+        for _ in 0..bytes / piece.len() {
+            let size = format!("{:x}\r\n", piece.len());
+            self.0.write_all(size.as_bytes()).await?;
+            self.0.write_all(&piece).await?;
+            self.0.write_all(b"\r\n").await?;
+        }
+        Ok(())
+    }
+
+    /// What the relay sent by the time the connection ended, however it did.
+    async fn answer(mut self) -> String {
+        let mut answer = Vec::new();
+        let _ = self.0.read_to_end(&mut answer).await;
+        String::from_utf8(answer).unwrap()
+    }
+}
+
+/// Well under the time the relay reads the rest of a body for.
+const AT_ONCE: Duration = Duration::from_secs(8);
+
+/// Only so many bodies are read past their refusal at a time, of one account
+/// and of all. The others' connections end at once, and these soon after.
+#[tokio::test]
+async fn the_rest_of_few_refused_bodies_is_read_at_a_time() {
+    const OF_ACCOUNT: usize = 2;
+    const OF_RELAY: usize = 16;
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let mut open = tokio::task::JoinSet::new();
+    // Refused, and then neither sends more nor leaves.
+    let stall = async |open: &mut tokio::task::JoinSet<String>, device: &Device| {
+        let mut upload = Upload::start(&base, device, "PUT /v1/pool/keys").await;
+        upload.send((4 << 20) + (64 << 10)).await.unwrap();
+        open.spawn(upload.answer());
+    };
+    let ends = async |open: &mut tokio::task::JoinSet<String>, why: &str| {
+        let answer = tokio::time::timeout(AT_ONCE, open.join_next()).await;
+        let answer = answer.expect(why).unwrap().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+    };
+
+    let ada = device(&issuer, &base, "ada").await;
+    for _ in 0..=OF_ACCOUNT {
+        stall(&mut open, &ada).await;
+    }
+    ends(&mut open, "one more than an account may have").await;
+    for n in 1..OF_RELAY / OF_ACCOUNT {
+        let other = device(&issuer, &base, &format!("other-{n}")).await;
+        for _ in 0..OF_ACCOUNT {
+            stall(&mut open, &other).await;
+        }
+    }
+    let last = device(&issuer, &base, "last").await;
+    stall(&mut open, &last).await;
+    ends(&mut open, "one more than the relay may have").await;
+    let more = tokio::time::timeout(Duration::from_millis(500), open.join_next()).await;
+    assert!(more.is_err(), "the others are still read");
+    assert_eq!(open.len(), OF_RELAY);
+
+    let rest = async {
+        while let Some(answer) = open.join_next().await {
+            let answer = answer.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), rest)
+        .await
+        .expect("not read for longer than that");
+}
+
+/// No more is read of a refused body than its route takes: 4 MiB here, and not
+/// the 64 MiB of the largest one.
+#[tokio::test]
+async fn the_rest_of_a_refused_body_is_read_up_to_its_routes_limit() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let ada = device(&issuer, &base, "ada").await;
+    let mut upload = Upload::start(&base, &ada, "PUT /v1/pool/keys").await;
+    // The connection may end under it.
+    let _ = upload.send(12 << 20).await;
+    tokio::time::timeout(AT_ONCE, upload.answer())
+        .await
+        .expect("the connection ended");
+}
+
+/// A body refused because others take the room is not read on: a client that is
+/// told to retry would otherwise hold a connection each time.
+#[tokio::test]
+async fn the_rest_of_a_body_there_is_no_room_for_is_not_read() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let ada = device(&issuer, &base, "ada").await;
+    let mut large = Upload::start(&base, &ada, "POST /v1/pool/log").await;
+    large.send(63 << 20).await.unwrap();
+    // Together more than the account's 65 MiB.
+    let mut refused = Upload::start(&base, &ada, "PUT /v1/pool/keys").await;
+    let _ = refused.send(3 << 20).await;
+    tokio::time::timeout(AT_ONCE, async {
+        tokio::select! {
+            _ = refused.answer() => {}
+            _ = large.answer() => {}
+        }
+    })
+    .await
+    .expect("the connection ended");
+}
+
+/// What one computer sends another through the pool spends the relay's
+/// monthly budget, and stops at it with the reason; the lease and the log's
+/// writes, which are passed on to nobody, go on.
+#[tokio::test]
+async fn the_pool_spends_the_monthly_budget_and_stops_at_it() {
+    const CAP: u64 = 24 << 20;
+    const MIB: usize = 1 << 20;
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::new(RelayConfig {
+        oidc: Some(Arc::new(OidcValidator::with_jwks(
+            OidcConfig::new(ISSUER),
+            issuer.jwks(),
+        ))),
+        state_file: Some(dir.path().join("relay.json")),
+        storage_limits: StorageLimits {
+            reserve_percent: 0,
+            reserve_min_bytes: 0,
+            ..StorageLimits::default()
+        },
+        monthly_cap_bytes: CAP,
+        ..RelayConfig::default()
+    });
+    let budget = relay.budget().clone();
+    let used = || budget.snapshot().used_bytes;
+    let base = serve(relay).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let client = device(&issuer, &base, "ada").await;
+    keys(&base, &holder, &[&holder, &client]).await;
+    let (_, v) = holder.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let large = || {
+        let mut v = sealed(1);
+        v["c"] = json!("A".repeat(MIB));
+        v
+    };
+
+    // A request counts when the holder takes it, its answer when the client
+    // gets it.
+    let before = used();
+    let ask = json!({"method": "submit", "params": {"sealed": large()}});
+    let (asked, ()) = tokio::join!(client.post(&base, "/v1/pool/rpc", ask), async {
+        let body = json!({"epoch": e, "wait_ms": 10_000});
+        let (s, v) = holder.post(&base, "/v1/pool/rpc/take", body).await;
+        assert_eq!(s, StatusCode::OK);
+        let taken = used() - before;
+        assert!((MIB..MIB * 3 / 2).contains(&(taken as usize)), "{taken}");
+        let replies = json!([{"id": v["requests"][0]["id"], "body": {"sealed": large()}}]);
+        let body = json!({"epoch": e, "replies": replies});
+        let (s, v) = holder.post(&base, "/v1/pool/rpc/reply", body).await;
+        assert_eq!((s, &v["delivered"]), (StatusCode::OK, &json!(1)));
+    });
+    assert_eq!(asked.0, StatusCode::OK);
+    let both = (used() - before) as usize;
+    assert!((2 * MIB..3 * MIB).contains(&both), "{both}");
+
+    // Writing the log and a snapshot costs nothing; reading them does.
+    let before = used();
+    let snapshot = base64::engine::general_purpose::STANDARD.encode(large().to_string());
+    let body = json!({"epoch": e, "seq": 0, "data": snapshot});
+    let (s, v) = holder.put(&base, "/v1/pool/snapshot", body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let entry = json!([{"kind": "submit", "run": "r", "data": large()}]);
+    let (s, v) = holder.append(&base, e, 0, entry).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(used(), before);
+    for path in ["/v1/pool/snapshot", "/v1/pool/log"] {
+        let before = used();
+        assert_eq!(client.get(&base, path).await.0, StatusCode::OK);
+        assert!(used() - before > MIB as u64, "{path}");
+    }
+
+    // Read until what is left is too little. Every answer is whole, or a
+    // refusal: none breaks off where the budget ends.
+    let mut reads = 0;
+    let refusal = loop {
+        let (s, v) = client.get(&base, "/v1/pool/log").await;
+        if s != StatusCode::OK {
+            break (s, v);
+        }
+        assert!(v["entries"].is_array(), "read {reads} breaks off");
+        reads += 1;
+        assert!(reads < 40, "no limit");
+    };
+    assert!(used() <= CAP);
+    let refused = |(s, v): (StatusCode, Value), what: &str| {
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{what}: {v}");
+        assert_eq!(v["code"], cua_relay::egress::LIMIT_REACHED, "{what}");
+        assert!(v["retry_after_ms"].as_u64().unwrap() > 0, "{what}");
+    };
+    refused(refusal, "log");
+    // A request too large for what is left is refused as well, at once; a
+    // small one is not.
+    assert!(!budget.snapshot().exhausted);
+    let ask = json!({"method": "submit", "params": {"sealed": large()}});
+    let answer = client.post(&base, "/v1/pool/rpc", ask);
+    let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+    refused(answer.expect("waits for the holder"), "large rpc");
+    assert_eq!(client.get(&base, "/v1/pool/keys").await.0, StatusCode::OK);
+
+    // Two requests wait, and there is budget for one: the holder gets that
+    // one whole, and the other stays in the mailbox.
+    let mut half = sealed(1);
+    let left = CAP - CAP / 100 - used();
+    half["c"] = json!("A".repeat(left as usize * 6 / 10));
+    let ask = json!({"method": "submit", "params": {"sealed": half}});
+    let take = || {
+        let body = json!({"epoch": e, "wait_ms": 5_000});
+        holder.post(&base, "/v1/pool/rpc/take", body)
+    };
+    let holder_side = async {
+        for _ in 0..200 {
+            if holder.get(&base, "/v1/pool").await.1["waiting_requests"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (s, v) = take().await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["requests"].as_array().unwrap().len(), 1);
+        refused(take().await, "take");
+        let (_, v) = holder.get(&base, "/v1/pool").await;
+        assert_eq!(v["waiting_requests"], 1);
+    };
+    tokio::select! {
+        r = client.post(&base, "/v1/pool/rpc", ask.clone()) => panic!("{r:?}"),
+        r = client.post(&base, "/v1/pool/rpc", ask) => panic!("{r:?}"),
+        () = holder_side => {}
+    }
+
+    // The rest of the month.
+    loop {
+        use cua_relay::egress::{Class, Refusal, MAX_CHUNK};
+        match budget.reserve(Class::Data, MAX_CHUNK) {
+            Ok(_) => {}
+            Err(Refusal::Claiming) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(_) => break,
+        }
+    }
+    assert!(used() <= CAP);
+    for path in ["/v1/pool/snapshot", "/v1/pool/keys"] {
+        refused(client.get(&base, path).await, path);
+    }
+    let ask = json!({"method": "submit", "params": {"sealed": sealed(1)}});
+    refused(client.post(&base, "/v1/pool/rpc", ask).await, "rpc");
+
+    let (s, v) = holder.lease(&base, e, 10, 120_000).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let more = entries(1, json!([{"kind": "x"}]));
+    let (s, v) = holder.append(&base, e, 1, more).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let body = json!({"epoch": e, "wait_ms": 0});
+    let (s, v) = holder.post(&base, "/v1/pool/rpc/take", body).await;
+    assert_eq!((s, &v["requests"]), (StatusCode::OK, &json!([])));
+}
+
+/// A request fits in what is left of the month, and the answer that would hand
+/// it to the holder does not, by one byte: its sender hears that at once, and
+/// does not wait for a holder that cannot be given it.
+#[tokio::test]
+async fn a_request_the_holder_could_not_be_given_is_refused_at_once() {
+    use cua_relay::egress::{Class, Refusal};
+    const CAP: u64 = 24 << 20;
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::new(RelayConfig {
+        oidc: Some(Arc::new(OidcValidator::with_jwks(
+            OidcConfig::new(ISSUER),
+            issuer.jwks(),
+        ))),
+        state_file: Some(dir.path().join("relay.json")),
+        storage_limits: StorageLimits {
+            reserve_percent: 0,
+            reserve_min_bytes: 0,
+            ..StorageLimits::default()
+        },
+        monthly_cap_bytes: CAP,
+        ..RelayConfig::default()
+    });
+    let budget = relay.budget().clone();
+    let used = || budget.snapshot().used_bytes;
+    let base = serve(relay).await;
+    let holder = device(&issuer, &base, "ada").await;
+    let client = device(&issuer, &base, "ada").await;
+    keys(&base, &holder, &[&holder, &client]).await;
+    let (_, v) = holder.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let mut data = sealed(1);
+    data["c"] = json!("A".repeat(200_000));
+    let ask = json!({"method": "submit", "params": {"sealed": data}});
+
+    // What handing it over costs.
+    let before = used();
+    let taken = tokio::select! {
+        r = client.post(&base, "/v1/pool/rpc", ask.clone()) => panic!("{r:?}"),
+        taken = async {
+            let body = json!({"epoch": e, "wait_ms": 10_000});
+            let (_, v) = holder.post(&base, "/v1/pool/rpc/take", body).await;
+            assert_eq!(v["requests"].as_array().unwrap().len(), 1, "{v}");
+            used() - before
+        } => taken,
+    };
+    assert!(taken > 200_000);
+
+    // Leave one byte less. A packet of up to 1,400 bytes costs 80 more.
+    let mut rest = CAP - CAP / 100 - used() - (taken - 1);
+    while rest > 0 {
+        let cost = match rest {
+            2960.. => 1480,
+            1481.. => rest / 2,
+            _ => rest,
+        };
+        match budget.reserve(Class::Data, cost as usize - 80) {
+            Ok(_) => rest -= cost,
+            Err(Refusal::Claiming) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(refusal) => panic!("{refusal}"),
+        }
+    }
+    let answer = client.post(&base, "/v1/pool/rpc", ask);
+    let (s, v) = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("waits for the holder");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["code"], cua_relay::egress::LIMIT_REACHED);
 }
 
 #[tokio::test]

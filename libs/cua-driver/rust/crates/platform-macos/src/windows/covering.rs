@@ -318,6 +318,20 @@ fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
         && y < bounds.y + bounds.height
 }
 
+/// The front window of `pid` itself at a screen point, from a front-to-back on-screen window list.
+/// A hit-test of the app answers for this one.
+pub(crate) fn front_window_at(
+    windows: &[WindowDescription],
+    pid: i32,
+    x: f64,
+    y: f64,
+) -> Option<u32> {
+    windows
+        .iter()
+        .find(|w| w.pid == pid && is_visible_window(w) && bounds_contain_point(&w.bounds, x, y))
+        .map(|window| window.window_id)
+}
+
 /// Foreground pointer input can be intercepted by any visible layer, including
 /// panels and menus. Ignore the driver's own windows and click-through overlays.
 pub(crate) fn window_covering(target: u32, x: f64, y: f64) -> Cover {
@@ -329,6 +343,51 @@ pub(crate) fn window_covering(target: u32, x: f64, y: f64) -> Cover {
         std::process::id() as i32,
         |below| crate::input::skylight::window_at_point_below(x, y, below),
     )
+}
+
+/// Whether a real press at a point reaches window `target` of `pid`, or a
+/// surface that belongs over it: a popup or menu of the same app, or a window
+/// attached to it, such as a sheet. WindowServer's own hit-test decides, so the
+/// answer follows a raise only once it has happened on screen.
+pub(crate) fn press_cover(pid: i32, target: u32, x: f64, y: f64) -> Cover {
+    press_cover_in(
+        on_screen_descriptions_shared,
+        (pid, target),
+        (x, y),
+        std::process::id() as i32,
+        |below| crate::input::skylight::window_at_point_below(x, y, below),
+        crate::input::skylight::window_parent_id,
+    )
+}
+
+fn press_cover_in(
+    windows: impl FnOnce() -> Arc<[WindowDescription]>,
+    (pid, target): (i32, u32),
+    (x, y): (f64, f64),
+    own_pid: i32,
+    mut hit_below: impl FnMut(u32) -> Option<u32>,
+    parent_of: impl Fn(u32) -> Option<u32>,
+) -> Cover {
+    let hit = hit_below(kCGNullWindowID);
+    if hit == Some(target) {
+        return Cover::Uncovered;
+    }
+    let windows = windows();
+    let belongs = |id: u32| {
+        let popup = |w: &WindowDescription| w.window_id == id && popup_candidate_at(w, pid, x, y);
+        windows.iter().any(popup)
+            || std::iter::successors(parent_of(id), |parent| parent_of(*parent))
+                .take(MAX_POPUP_HIT_DEPTH)
+                .any(|parent| parent == target)
+    };
+    if hit.is_some_and(&belongs) {
+        return Cover::Uncovered;
+    }
+    match covering_in(&windows, target, x, y, own_pid, hit_below) {
+        // A service can draw a sheet's content in a window of its own.
+        Cover::Covered(by) if belongs(by.id as u32) => Cover::Uncovered,
+        cover => cover,
+    }
 }
 
 fn covering_in(
@@ -375,6 +434,20 @@ mod tests {
         })
     }
 
+    /// A helper's element is the named window's only where no sibling lies in front.
+    #[test]
+    fn the_front_window_at_a_point_is_the_apps_own() {
+        let small = |id, pid| fixture(id, pid, 0, [0.0, 0.0, 50.0, 50.0]);
+        let clear = WindowDescription {
+            alpha: 0.0,
+            ..small(4, 42)
+        };
+        let main = fixture(7, 42, 0, [0.0, 0.0, 100.0, 100.0]);
+        let windows = [small(5, 99), clear, small(6, 42), main];
+        let at = |x| front_window_at(&windows, 42, x, 10.0);
+        assert_eq!((at(10.0), at(60.0), at(100.0)), (Some(6), Some(7), None));
+    }
+
     #[test]
     fn covering_reports_missing_target_and_out_of_bounds_points() {
         const OWN: i32 = 1;
@@ -412,6 +485,43 @@ mod tests {
             );
         }
         assert_eq!(check(9, 0.0, 50.0), Cover::PointOutsideTarget);
+    }
+
+    #[test]
+    fn a_press_reaches_its_window_only_once_nothing_foreign_is_over_it() {
+        let titled = |id, pid| WindowDescription {
+            title: "Document".into(),
+            ..cover_window(id, pid, 0, 1.0, 0.0)
+        };
+        let target = titled(7, 42);
+        let menu = cover_window(8, 42, MENU_WINDOW_LAYER, 1.0, 0.0);
+        let check = |over: &WindowDescription, hit: Option<u32>, parent: Option<(u32, u32)>| {
+            press_cover_in(
+                || Arc::from([over.clone(), target.clone()]),
+                (42, 7),
+                (50.0, 50.0),
+                1,
+                |_| hit,
+                |id| parent.filter(|(child, _)| *child == id).map(|(_, of)| of),
+            )
+        };
+        let (foreign, sibling) = (titled(3, 40), titled(9, 42));
+        // Still behind another app's window, or another window of its own app.
+        assert_eq!(check(&foreign, Some(3), None), covered_by(&foreign));
+        assert_eq!(check(&sibling, Some(9), None), covered_by(&sibling));
+        // Without an answer from WindowServer, the window list decides.
+        assert_eq!(check(&foreign, None, None), covered_by(&foreign));
+        // On top now, whatever an older list says.
+        assert_eq!(check(&foreign, Some(7), None), Cover::Uncovered);
+        // Its own menu, and a sheet attached to it, take the press.
+        assert_eq!(check(&menu, Some(8), None), Cover::Uncovered);
+        assert_eq!(check(&sibling, Some(9), Some((9, 7))), Cover::Uncovered);
+        assert_eq!(check(&sibling, Some(99), Some((9, 7))), Cover::Uncovered);
+        assert_eq!(
+            check(&sibling, Some(9), Some((9, 6))),
+            covered_by(&sibling),
+            "attached to another window"
+        );
     }
 
     #[test]

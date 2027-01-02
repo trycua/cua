@@ -252,10 +252,7 @@ async fn admitted_worker() -> (
         wire::{ToolDef, Wire},
     };
     let mut wire = Wire::new();
-    wire.configure_permissions(Some(cua_driver_core::Policy::new(vec![
-        cua_driver_core::Rule::new("worker", cua_driver_core::Decision::Allow),
-    ])))
-    .unwrap();
+    wire.narrow(&cua_driver_core::Restrictions::parse("allow: [worker]").unwrap());
     let (send, recv) = tokio::sync::oneshot::channel();
     let send = std::sync::Mutex::new(Some(send));
     wire.register_call_handler(

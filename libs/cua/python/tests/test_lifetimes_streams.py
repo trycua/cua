@@ -58,6 +58,12 @@ async def exercise(c, fx):
     while (c_ := await d.next_chunk()) is not None:
         chunks.append(bytes(c_))
     assert b"".join(chunks) == blob and len(chunks) > 1
+    for offset, length in ((0, 9), (2**20 - 1, 2), (len(blob) - 3, None), (len(blob), 1), (5, 0)):
+        end = None if length is None else offset + length
+        assert await env.download_range(guest, offset, length) == blob[offset:end]
+    assert await env.download_range(guest, 2**64 - 1, 1) == b""
+    with pytest.raises(cua.CuaError.NotFound):
+        await env.download_range("/does/not/exist", 1, 0)
     missing = await env.open_download("/does/not/exist", None)
     with pytest.raises(cua.CuaError.NotFound):
         await missing.next_chunk()

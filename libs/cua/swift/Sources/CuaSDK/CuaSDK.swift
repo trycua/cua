@@ -15270,7 +15270,8 @@ public protocol SpacesdClientProtocol: AnyObject, Sendable {
 
     /**
      * Downloads `path` into memory. `user` reads as that guest user (see
-     * `UploadOptions.user`).
+     * `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+     * `open_download`, or use `download_file`.
      */
     func download(path: String, user: String?) async throws  -> Data
 
@@ -15278,6 +15279,14 @@ public protocol SpacesdClientProtocol: AnyObject, Sendable {
      * Downloads `path` to a local file. `user` reads as that guest user.
      */
     func downloadFile(path: String, localPath: String, user: String?) async throws  -> TransferResult
+
+    /**
+     * Downloads `length` bytes of `path` from byte `offset` into memory
+     * (`None`: to the end), and only those: a range past the end of the file
+     * is cut short there, or empty. More than 1 GiB is an error. `user`
+     * reads as that guest user.
+     */
+    func downloadRange(path: String, offset: UInt64, length: UInt64?, user: String?) async throws  -> Data
 
     /**
      * Drags with the left button.
@@ -15758,7 +15767,8 @@ open func doubleClick(x: Double, y: Double)async throws   {
 
     /**
      * Downloads `path` into memory. `user` reads as that guest user (see
-     * `UploadOptions.user`).
+     * `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+     * `open_download`, or use `download_file`.
      */
 open func download(path: String, user: String? = nil)async throws  -> Data  {
     return
@@ -15793,6 +15803,29 @@ open func downloadFile(path: String, localPath: String, user: String? = nil)asyn
             completeFunc: ffi_cua_sdk_rust_future_complete_rust_buffer,
             freeFunc: ffi_cua_sdk_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeTransferResult_lift,
+            errorHandler: FfiConverterTypeCuaError_lift
+        )
+}
+
+    /**
+     * Downloads `length` bytes of `path` from byte `offset` into memory
+     * (`None`: to the end), and only those: a range past the end of the file
+     * is cut short there, or empty. More than 1 GiB is an error. `user`
+     * reads as that guest user.
+     */
+open func downloadRange(path: String, offset: UInt64, length: UInt64? = nil, user: String? = nil)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_cua_sdk_fn_method_spacesdclient_download_range(
+                    self.uniffiCloneHandle(),
+                    FfiConverterString.lower(path),FfiConverterUInt64.lower(offset),FfiConverterOptionUInt64.lower(length),FfiConverterOptionString.lower(user)
+                )
+            },
+            pollFunc: ffi_cua_sdk_rust_future_poll_rust_buffer,
+            completeFunc: ffi_cua_sdk_rust_future_complete_rust_buffer,
+            freeFunc: ffi_cua_sdk_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
             errorHandler: FfiConverterTypeCuaError_lift
         )
 }
@@ -55958,10 +55991,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_cua_sdk_checksum_method_spacesdclient_double_click() != 10956) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cua_sdk_checksum_method_spacesdclient_download() != 8616) {
+    if (uniffi_cua_sdk_checksum_method_spacesdclient_download() != 200) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cua_sdk_checksum_method_spacesdclient_download_file() != 30168) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cua_sdk_checksum_method_spacesdclient_download_range() != 52254) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cua_sdk_checksum_method_spacesdclient_drag() != 32232) {

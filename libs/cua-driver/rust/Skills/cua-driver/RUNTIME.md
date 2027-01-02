@@ -17,11 +17,12 @@ Use the advertised `tools/list` contract over MCP. Tool names are `snake_case`; 
 
 | Client                                     | State ownership                                                                      |
 | ------------------------------------------ | ------------------------------------------------------------------------------------ |
-| CLI with an explicit non-default `session` | Calls to the same daemon share the named CLI lifecycle until `end_session` or expiry |
-| CLI without a named session                | Disposable implicit lease, cleaned up after the response                             |
+| CLI with `--session`, `"session"` in the JSON or `CUA_DRIVER_SESSION` | Calls to the same daemon share the named CLI lifecycle until `end_session` or expiry |
+| CLI without a name, in a macOS or Linux terminal | The terminal's own named session, `terminal-<id>`, with the same lifecycle |
+| CLI without a name or a terminal, and every unnamed call on Windows | Disposable implicit lease, cleaned up after the response |
 | Persistent MCP/SDK connection              | One private transport lifecycle; implicit or explicitly named runs live within it    |
 
-Use the CLI by default when a shell is available, or the existing MCP connection when the caller provides one. A multi-call CLI workflow must pass the same nonempty, non-`default` label on every call that accepts it. Tools without a public session parameter, particularly recording controls, need one persistent MCP connection for a coherent lifecycle.
+Use the CLI by default when a shell is available, or the existing MCP connection when the caller provides one. An agent must pass the same `--session <name>` on every CLI call, or set `CUA_DRIVER_SESSION` once if its shell keeps environment variables between commands. Tools without a public session parameter, particularly recording controls, need one persistent MCP connection for a coherent lifecycle.
 
 Bare MCP owns a runtime on Windows/Linux and upgrades through the signed `CuaDriver.app` service identity on macOS. Across all three OSes, bare `cua-driver mcp` and `cua-driver mcp --socket <endpoint>` serve the [packed tools](SKILL.md#packed-mcp-tools) (`apps`, `computer` and, when allowed, `browser`) by default. `--legacy-mcp`, `--text-only`, and embedded hosts serve the full tool list, including the individual recording controls. `cua-driver mcp --socket <endpoint>` explicitly selects a service; pass `--legacy-mcp` alongside `--socket` for the full tool list. One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
 
@@ -36,10 +37,16 @@ For multi-call work, prefer a short public label and pass the same label on ever
 `start_session` is optional: actions can establish the run. Use it to set the initial cursor badge or revive a name after `end_session`. The default idle TTL is five minutes. After an idle end, the next action or window read with the same label (or none) starts the session again, but its old snapshots and element tokens stay retired, so re-read the window state after a long wait. Only `end_session` makes a label refuse until `start_session`.
 
 ```bash
-cua-driver start_session '{"session":"run-1"}'
-# Discover, observe, act, and verify; repeat session:"run-1".
-cua-driver end_session '{"session":"run-1"}'
+cua-driver get_window_state '{"pid":844,"window_id":10725}' --session run-1
+cua-driver click '{"pid":844,"element_token":"s0000002a:14"}' --session run-1
+cua-driver sessions end --session run-1
 ```
+
+The CLI takes the name from `--session`, then `session` in the JSON, then `CUA_DRIVER_SESSION`, then the controlling terminal. `cua-driver sessions start` without `--session` prints a new name. `sessions get`, `list` and `end` inspect and end sessions.
+
+Do not rely on the terminal's session. Agent shells usually have no terminal, or a new one for each command, and agents that do share a terminal would share its session and each other's snapshots. A Windows console cannot be told apart from another reliably, so Windows always needs a name. Without a shared session, a pixel click is refused with `screenshot_context_missing`, and in standard mode `kill_app` is refused for an app an earlier call launched.
+
+Unnamed calls in a terminal no longer clean up after each response. An isolated browser or a held button they started stays until `cua-driver sessions end` or five idle minutes, and an app they launched stays killable with `kill_app` for as long.
 
 Choose a window or desktop on each action and use `get_session` for session state. The transport owns reserved fields such as `_session_id`.
 
@@ -55,10 +62,32 @@ Use Cua's tools rather than shell activation/input shims. `bring_to_front` is re
 
 ## Keep authorization separate from sessions
 
-The host can set a managed policy and a live user policy. Each JSON document
-uses its first matching rule and denies unmatched tools. Client rules can only
-narrow the result. Ask the user to review refusals. An MCP tool cannot grant
-itself access. macOS privacy approvals are separate. See [MACOS.md](MACOS.md#install-and-approve-permissions).
+This section is about Cua Driver's authorization profile. It is separate from the macOS privacy approvals (TCC) that the app itself needs; see [MACOS.md](MACOS.md#install-and-approve-permissions).
+
+The trusted host selects one permission profile at startup. `standard` keeps
+the normal profile behavior and residual approval requirements, `bounded`
+requires a reviewed capability manifest and has no runtime approval path, and
+`unrestricted` bypasses Cua approval prompts after explicit risk acceptance.
+Hard invariants plus managed and user policy remain binding in every profile.
+
+An optional capability manifest is a deny-by-default ceiling in `standard` and
+`unrestricted`; `bounded` requires one. It can remove tools or typed resources
+from the selected profile, but it cannot grant a tool, resource, or approval
+bypass that another authorization layer denies. Approval is considered only
+after the tool and every adapter-attested resource are inside manifest scope.
+
+Use the canonical startup pair together:
+
+```bash
+cua-driver mcp \
+  --permission-mode standard \
+  --capability-manifest ./capabilities.yaml \
+  --approve-capability-manifest
+```
+
+Capability manifest v3 omits file-level `mode` and `ask.tools`. Its
+`allow.tools` list is nonempty. Lifetime fields are optional in `standard` and
+`unrestricted`; `bounded` requires both `expires_after` and `idle_timeout`.
 
 Starting, ending, naming, reconnecting, or omitting a session never changes
 permission authority. A public session label is lifecycle metadata, never a

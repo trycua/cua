@@ -310,9 +310,9 @@ impl Command {
             }
         };
         let os = session.os.clone();
-        let policy = session.policies().exclusions();
+        let policy = session.exclusions.clone();
         let generation = session.life.generation.clone();
-        let prompt = PromptInput::Refuse;
+        let prompt = PromptInput::for_mode(session.mode);
         let process = os.processes(pid.into()).await;
         let stamp = process.as_ref().and_then(|p| p.start_time);
         let executable = process.as_ref().and_then(|p| p.executable.clone());
@@ -401,7 +401,7 @@ impl Command {
                 return Err(unavailable());
             }
         }
-        if let Some(policy) = &session.policies().exclusions() {
+        if let Some(policy) = &session.exclusions {
             policy.verify()?;
         }
         Ok(match report {

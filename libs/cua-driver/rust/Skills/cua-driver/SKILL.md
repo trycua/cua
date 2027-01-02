@@ -2,7 +2,7 @@
 name: cua-driver
 description: Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
-  version: 0.91.1 # x-release-please-version
+  version: 0.92.0 # x-release-please-version
   openclaw:
     requires:
       bins:
@@ -68,7 +68,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 | Drive supported browser page content      | Use the [page workflow](BROWSER.md) for your transport      | [Browser](BROWSER.md)                                 |
 | Browser tools refuse in the background   | Not blocked: fill the page through `get_window_state` + `set_value`/click; if the first read shows only browser chrome, read again. BLOCKED only after that fails | [Browser](BROWSER.md) |
 | Record an explicitly requested run        | `start_recording` → actions → `stop_recording`; verify artifacts                                      | [Recording](RECORDING.md)                             |
-| Finish                                    | Stop after proof; `end_session` for this run, not `cua-driver stop` on a shared service               | [Runtime](RUNTIME.md)                                 |
+| Finish                                    | Stop after proof; `end_session` (CLI: `cua-driver sessions end --session <name>`) for this run, not `cua-driver stop` on a shared service               | [Runtime](RUNTIME.md)                                 |
 
 ## Detect
 
@@ -78,7 +78,7 @@ Check the installed version and advertised schema before using unfamiliar parame
 
 ## Rules
 
-1. Select the exact target on each action. A session grants no permission and does not select a target, but it does scope state: captures, screenshot frames and element tokens resolve only in the session that read them. Over the CLI, an unnamed call's session ends with that call, so pass one explicit `session` label on every call of a multi-call run ([Runtime](RUNTIME.md#session-lifecycle)).
+1. Select the exact target on each action. A session grants no permission and does not select a target, but it does scope state: captures, screenshot frames and element tokens resolve only in the session that read them. Over the CLI, pass the same `--session <name>` on every call: agent shells usually have no terminal, or a new one per command, so an unnamed call's session ends with that call and the next click or `kill_app` is refused ([Runtime](RUNTIME.md#session-lifecycle)).
 2. Observe before input and verify the outcome at checkpoints, not after every action. `effect:"unverifiable"` and a successful exit are not task success; never replay a partial, canceled, or unknown action blindly.
 3. Use returned tokens, never invented indices. A fresh snapshot replaces your session's prior element handles for that window and lists them in `invalidated_snapshot_ids`; another session's read leaves them valid; act with `element_token`. Reads are bounded and return one tree form by default; follow up with `since:"latest"` instead of re-reading a large window.
 4. Keep background window actions non-interfering. Foreground delivery and desktop input require authorization for visible control; an unavailable route is not permission to escalate.

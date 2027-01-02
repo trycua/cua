@@ -9,8 +9,8 @@ import { extractDocumentation, resolveDriverBinary, type DumpDocsOutput } from '
 test('native docs are complete while ordinary discovery remains policy-filtered', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'cua-docs-policy-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const policy = join(directory, 'policy.json');
-  const content = JSON.stringify({ rules: [{ tool: 'get_window_state', decision: 'allow' }] });
+  const policy = join(directory, 'policy.yaml');
+  const content = 'allow:\n  tools: [get_window_state]\n';
   writeFileSync(policy, content);
   const binary = resolveDriverBinary();
   const environment = {

@@ -260,6 +260,19 @@ pub enum ServerMsg {
     },
     /// Keepalive answer.
     Pong,
+    /// The relay forwards this node's packets to no one for now (its monthly
+    /// limit is reached). Everything else goes on: the connection, the
+    /// network map, path discovery and direct paths. Repeated while the node
+    /// keeps sending packets to relay.
+    RelayUnavailable {
+        /// Stable reason (`relay_monthly_limit_reached`).
+        code: String,
+        /// Why, in plain words.
+        message: String,
+        /// Unix seconds when relaying starts again, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<u64>,
+    },
     /// Refused; the connection closes.
     Error {
         /// Why.

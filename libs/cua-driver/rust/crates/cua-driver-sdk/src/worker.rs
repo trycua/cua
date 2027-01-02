@@ -9,7 +9,8 @@
 
 use crate::{
     embedded::{allowed_environment_name, prevent_console_window, safe_environment},
-    DriverError, DriverMetadata, EmbeddedEnvironmentVariable, TrustedSessionOptions,
+    ConfiguredDriverOptions, DriverError, DriverMetadata, EmbeddedEnvironmentVariable,
+    TrustedSessionOptions,
 };
 use cua_driver_core::process::{ManagedChild, ManagedChildBuilder};
 use serde::{Deserialize, Serialize};
@@ -98,7 +99,7 @@ impl ChannelResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerInitialization {
-    pub policy: Option<String>,
+    pub configured_driver: ConfiguredDriverOptions,
     pub host_bundle_id: String,
 }
 
@@ -108,7 +109,7 @@ pub(crate) struct ValidatedWorkerOptions {
     pub host_bundle_id: String,
     pub startup_timeout: Duration,
     pub shutdown_timeout: Duration,
-    pub policy: Option<String>,
+    pub configured_driver: ConfiguredDriverOptions,
     pub environment: Vec<EmbeddedEnvironmentVariable>,
     pub inherit_stderr: bool,
 }
@@ -293,7 +294,7 @@ impl PrivateWorkerClient {
 
         let host_bundle_id = options.host_bundle_id.clone();
         let initialization = serde_json::to_value(WorkerInitialization {
-            policy: options.policy,
+            configured_driver: options.configured_driver,
             host_bundle_id: options.host_bundle_id,
         })
         .map_err(|error| DriverError::Protocol {
@@ -838,7 +839,7 @@ pub(crate) fn validate_worker_options(
     host_bundle_id: String,
     startup_timeout_ms: Option<u64>,
     shutdown_timeout_ms: Option<u64>,
-    policy: Option<String>,
+    configured_driver: ConfiguredDriverOptions,
     environment: Vec<EmbeddedEnvironmentVariable>,
     inherit_stderr: bool,
 ) -> Result<ValidatedWorkerOptions, DriverError> {
@@ -885,7 +886,7 @@ pub(crate) fn validate_worker_options(
         host_bundle_id,
         startup_timeout: Duration::from_millis(startup_timeout_ms),
         shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
-        policy,
+        configured_driver,
         environment,
         inherit_stderr,
     })
@@ -903,7 +904,10 @@ mod tests {
         allowed_environment_name, inherited_managed_environment_name,
         prevent_console_window_for_host,
     };
-    use crate::EmbeddedEnvironmentVariable;
+    use crate::{
+        ConfiguredDriverOptions, EmbeddedEnvironmentVariable, RuntimeAuthorizationOptions,
+        SessionPermissionMode,
+    };
     use cua_driver_core::process::ManagedChild;
     use std::ffi::OsStr;
     #[cfg(target_os = "windows")]
@@ -938,7 +942,16 @@ mod tests {
             host_bundle_id: "com.example.host".into(),
             startup_timeout: Duration::from_secs(10),
             shutdown_timeout: Duration::from_secs(2),
-            policy: None,
+            configured_driver: ConfiguredDriverOptions {
+                authorization: RuntimeAuthorizationOptions {
+                    allowed_modes: vec![SessionPermissionMode::Standard],
+                    compatibility_mode: SessionPermissionMode::Standard,
+                    compatibility_capability_manifest_path: None,
+                    unrestricted_acknowledged: false,
+                    max_session_ttl_seconds: 60,
+                    max_idle_ttl_seconds: 30,
+                },
+            },
             environment: vec![
                 EmbeddedEnvironmentVariable {
                     name: "CUA_DRIVER_KEY_GAP_MS".into(),

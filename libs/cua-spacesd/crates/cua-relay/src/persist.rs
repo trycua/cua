@@ -137,6 +137,15 @@ impl Durable {
     /// next write retries it).
     pub fn detach(self) {}
 
+    /// The outcome if the write is done, without waiting. `None` while it is
+    /// not; once it answered, ask no more.
+    pub fn try_result(&mut self) -> Option<Result<(), WriteError>> {
+        match &self.0 {
+            None => Some(Ok(())),
+            Some(slot) => slot.state.lock().expect("durable slot").0.take(),
+        }
+    }
+
     /// Blocks the calling thread until the write is done. Never call this
     /// on an async worker.
     pub fn wait_blocking(self) -> Result<(), WriteError> {
@@ -533,9 +542,7 @@ fn run(shared: &Shared) {
 }
 
 fn write_snapshot(path: &std::path::Path, encode: Encode) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    std::fs::create_dir_all(crate::handover::dir_of(path))?;
     crate::assertion::write_private_with(path, encode)
 }
 

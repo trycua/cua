@@ -5,12 +5,11 @@
 //! generated reference pages (`cua-driver dump-docs`).
 
 use crate::release_channel::ReleaseChannel;
-use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser, TypedValueParser as _};
 use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
 use cua_driver_core::ipc::lanes::LiveGrant as Grant;
-use cua_driver_core::policy::{self, Policy};
 use cursor_overlay::CursorConfig;
 use std::path::PathBuf;
 
@@ -60,8 +59,8 @@ Examples:
 Examples:
   # Run the daemon in the foreground
   cua-driver serve
-  # Read a live user policy
-  CUA_DRIVER_POLICY_FILE=./policy.json cua-driver serve
+  # Start a bounded daemon with a reviewed capability manifest
+  cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest
   # Run without the agent cursor overlay
   cua-driver serve --no-overlay")]
     Serve(ServeOptions),
@@ -88,8 +87,12 @@ Examples:
         pid_file: Option<String>,
     },
 
-    /// List content-free lifecycle summaries for sessions owned by the daemon.
+    /// Start, inspect, list or end the named sessions `call` runs in.
+    ///
+    /// Also spelled `cua-driver session`. Listings are content-free and cover
+    /// every session the daemon owns.
     #[command(
+        alias = "session",
         after_help = "Examples:\n  # List live sessions as JSON\n  cua-driver sessions --json"
     )]
     Sessions {
@@ -117,6 +120,13 @@ Examples:
     ///
     /// Requires a Cua Driver daemon. JSON arguments may be passed as a
     /// positional JSON object or through stdin.
+    ///
+    /// Snapshots, screenshots and launched processes belong to a session. Its
+    /// name is --session, else "session" in the JSON, else
+    /// CUA_DRIVER_SESSION, else on macOS and Linux one for the terminal the
+    /// call runs in. Without any of them, as in most agent shells and always
+    /// on Windows, the session ends with the call. Agents should pass
+    /// --session on every call.
     #[command(after_help = "\
 Examples:
   # Call a tool with no arguments
@@ -128,8 +138,9 @@ Examples:
   # Inspect browser chrome or select a tab by its returned reference
   cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'
   cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'
-  # Click at window coordinates
-  cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'
+  # Read a window, then click at its coordinates in the same session
+  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --session run-1
+  cua-driver call click '{\"pid\":844,\"window_id\":10725,\"x\":100,\"y\":200}' --session run-1
   # Save the screenshot from a tool response
   cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png
   # Print a tool's text output instead of its structured JSON
@@ -142,8 +153,9 @@ Examples:
 
     /// Manage live, in-memory runtime grants on a running daemon.
     ///
-    /// A live grant belongs to one connected client. Granting requires
-    /// an interactive terminal and daemon-enforced confirmation (macOS
+    /// Grants are kept only in daemon memory (never written to disk) and apply
+    /// only in standard permission mode. Granting requires an interactive
+    /// terminal and daemon-enforced human confirmation (macOS
     /// LocalAuthentication or a single-use terminal code). Revocation is
     /// deny-only and works without a terminal. Without a subcommand, shows the
     /// active grants.
@@ -634,7 +646,7 @@ impl McpOptions {
 }
 
 /// Trusted daemon start-up inputs.
-#[derive(Debug, Default, Args)]
+#[derive(Debug, Args)]
 pub struct ServeOptions {
     /// Override the daemon socket or named-pipe path.
     #[arg(long, value_name = "PATH")]
@@ -642,20 +654,22 @@ pub struct ServeOptions {
     /// Override the pid-file path.
     #[arg(long, value_name = "PATH")]
     pub pid_file: Option<String>,
-    /// Compatibility setting for older launchers. Accepts standard, bounded, or unrestricted.
+    /// Immutable agent authorization mode: standard (the default), bounded, or
+    /// unrestricted.
     #[arg(long, value_name = "MODE")]
     pub permission_mode: Option<String>,
-    /// Acknowledge an older unrestricted launch. Managed and user policy still apply.
+    /// Select unrestricted mode and acknowledge its risk.
     #[arg(long)]
     pub dangerously_bypass_approvals: bool,
-    /// Path to a flat policy or a legacy capability manifest. Required for bounded launches.
+    /// Narrow-only tool and resource ceiling; required in bounded mode.
     #[arg(long, value_name = "PATH")]
     pub capability_manifest: Option<String>,
     /// Trusted-launcher confirmation that the exact capability manifest was
     /// reviewed.
     #[arg(long)]
     pub approve_capability_manifest: bool,
-    /// Grant existing-profile access to each new client at startup.
+    /// Pre-authorize a residual standard-mode boundary. Repeatable; supported
+    /// value: existing-profile.
     #[arg(long = "grant", value_name = "GRANT")]
     pub grants: Vec<String>,
     /// Skip the macOS first-launch permissions gate.
@@ -680,53 +694,6 @@ impl ServeOptions {
         if self.parent_liveness_stdio {
             std::env::set_var(cua_driver_core::PARENT_LIVENESS_STDIN_ENV, "1");
         }
-    }
-    /// Compile older launcher flags once, before creating a runtime.
-    pub fn launch_policy(&self) -> anyhow::Result<(Option<Policy>, bool)> {
-        use anyhow::{bail, ensure};
-        use std::env::var;
-        let arg = |v: &Option<String>, key| v.clone().or_else(|| var(key).ok());
-        let flag = |key| matches!(var(key).as_deref(), Ok("1" | "true" | "on" | "yes"));
-        let bypass =
-            self.dangerously_bypass_approvals || flag("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS");
-        let approved =
-            self.approve_capability_manifest || flag("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED");
-        let path = arg(
-            &self.capability_manifest,
-            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
-        );
-        let mode = arg(&self.permission_mode, "CUA_DRIVER_PERMISSION_MODE");
-        let mode = mode
-            .as_deref()
-            .unwrap_or(if bypass { "unrestricted" } else { "standard" });
-        match mode {
-            "unrestricted" => {
-                ensure!(bypass, "unrestricted requires --dangerously-bypass-approvals");
-                ensure!(!flag("CUA_DRIVER_DISABLE_UNRESTRICTED"), "unrestricted is disabled by managed startup configuration");
-            }
-            "standard" | "bounded" => ensure!(!bypass, "--dangerously-bypass-approvals cannot be combined with a non-unrestricted --permission-mode"),
-            _ => bail!("unknown permission mode {mode}"),
-        }
-        let policy = match (path.as_deref(), approved) {
-            (Some(path), true) => {
-                let bounded = mode == "bounded";
-                let p = Policy::from_approved_file(path.as_ref(), bounded)
-                    .map_err(anyhow::Error::msg)?;
-                ensure!(
-                    !bounded || p.ttl.is_some() && p.idle_timeout.is_some(),
-                    "bounded requires capability manifest expires_after and idle_timeout"
-                );
-                Some(p)
-            }
-            (None, false) if mode != "bounded" => None,
-            (Some(_), false) => bail!("this launch requires --approve-capability-manifest"),
-            _ => bail!("this launch requires --capability-manifest"),
-        };
-        for grant in &self.grants {
-            policy::normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
-        }
-        policy::validate_configured_policy()?;
-        Ok((policy, bypass || !self.grants.is_empty()))
     }
 }
 
@@ -758,6 +725,8 @@ pub struct CallArgs {
     /// piped.
     #[arg(id = "json-args", value_name = "json-args")]
     pub json: Option<String>,
+    #[command(flatten)]
+    pub session: SessionArg,
     /// Write the first image content block from the response to this path.
     #[arg(long, value_name = "PATH")]
     pub screenshot_out_file: Option<PathBuf>,
@@ -766,6 +735,15 @@ pub struct CallArgs {
     pub text: bool,
     #[command(flatten)]
     pub socket: SocketArg,
+}
+
+#[derive(Debug, Args)]
+#[group(skip)]
+pub struct SessionArg {
+    /// Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own
+    /// session.
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -908,6 +886,34 @@ pub enum SessionsCommand {
     #[default]
     #[command(after_help = "Examples:\n  # List live sessions\n  cua-driver sessions list")]
     List,
+    /// Start a session and print its name.
+    ///
+    /// A session that has ended starts again. Any call with a new name also
+    /// starts one, so this is only needed for a generated name or an ended one.
+    #[command(after_help = "\
+Examples:
+  # Give every later call in this shell one new session
+  export CUA_DRIVER_SESSION=\"$(cua-driver sessions start)\"
+  # Start a session by name
+  cua-driver sessions start --session run-1")]
+    Start {
+        /// Session name. Without one, a new name is generated.
+        #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+        session: Option<String>,
+    },
+    /// Show one session's state and when it expires.
+    #[command(
+        after_help = "Examples:\n  # Show the session calls from this terminal use\n  cua-driver sessions get"
+    )]
+    Get(SessionArg),
+    /// End a session and release what it holds.
+    ///
+    /// Calls on an ended name are refused until `sessions start` starts it
+    /// again.
+    #[command(
+        after_help = "Examples:\n  # End a session by name\n  cua-driver sessions end --session run-1"
+    )]
+    End(SessionArg),
 }
 
 #[derive(Debug, Default, Subcommand)]
@@ -921,12 +927,13 @@ pub enum GrantCommand {
     /// Grant attachment to existing logged-in Chromium browser profiles.
     ///
     /// Requires an interactive terminal (stdin and stderr must be a TTY) and
-    /// daemon-enforced confirmation. All policy rules still apply.
+    /// daemon-enforced confirmation. Optional capability manifests still narrow
+    /// what an agent can access.
     #[command(after_help = "\
 Examples:
   # Grant Chrome for 30 minutes
   cua-driver grant existing-profile --browser chrome --ttl 30m
-  # Grant every Chromium browser to the connected client
+  # Grant every Chromium browser until exit or revoke
   cua-driver grant existing-profile")]
     ExistingProfile {
         /// Chromium browser to grant (chrome, chromium, edge, brave, arc,
@@ -934,7 +941,7 @@ Examples:
         #[arg(long)]
         browser: Vec<String>,
         /// Optional expiry between 1s and 24h (for example 30m or 2h). Omit to
-        /// keep the grant until revocation, policy replacement or disconnect.
+        /// keep the grant until daemon exit or revoke.
         #[arg(long, value_name = "DURATION")]
         ttl: Option<String>,
     },

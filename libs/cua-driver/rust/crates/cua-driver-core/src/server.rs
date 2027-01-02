@@ -8,8 +8,8 @@ use std::time::Instant;
 use tracing::warn;
 
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
-use crate::policy::authorize_tool_call;
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
+use crate::restrictions::authorize_tool_call;
 use crate::session::SessionTransport;
 use crate::wire::Wire;
 
@@ -194,7 +194,7 @@ pub enum ToolErrorClass {
     /// An agent asked for an OS permission or security prompt, which only a
     /// trusted host may start.
     PromptRefused,
-    /// The call requires an approval or a grant.
+    /// The call needs authorization (consent, grant or a higher mode).
     AuthorizationRequired,
     /// The element, window state or page reference the call used is out of
     /// date; read state again.

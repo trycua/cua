@@ -14,9 +14,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use cua_driver_core::browser::{
     probe_active_port, ActivePortStatus, BrowserClassification, BrowserProcessRole, BrowserProduct,
 };
-use cua_driver_core::{
-    driver::{Client, Permissions},
-    policy::Decision,
+use cua_driver_core::restrictions::{
+    grant_covers_product, has_any_active_grant, Decision, PermissionMode, Restrictions,
 };
 
 use cua_driver_sdk::ToolResult;
@@ -259,7 +258,8 @@ fn advice(refusal: &Value) -> Option<String> {
             ));
         }
         "existing_profile_not_authorized" => {
-            "This browser profile is not authorized by the current policy. Use apps to select this browser and control it with computer."
+            "This browser profile is not authorized by the current host policy or capability \
+             manifest. Use apps to select this browser and control it with computer."
         }
         "remote_debugging_off" => {
             let page = detail["settings_page"].as_str()?;
@@ -303,23 +303,39 @@ fn supported(class: &BrowserClassification) -> bool {
 /// What the daemon's policy allows. Reading it never opens a connection,
 /// changes the foreground or asks for approval.
 pub(crate) struct Access {
-    permissions: Arc<Permissions>,
-    client: Arc<Client>,
+    context: Arc<Restrictions>,
+    mode: PermissionMode,
     prepare: bool,
+    #[cfg(test)]
+    grant_override: Option<bool>,
 }
 
 impl Access {
-    pub(crate) fn new(permissions: Arc<Permissions>, transport: &str, prepare: bool) -> Self {
-        let client = permissions.client(Some(transport));
-        Self {
-            permissions,
-            client,
+    pub(crate) fn configured(prepare: bool) -> Option<Self> {
+        let context = cua_driver_core::restrictions::configured_restrictions();
+        Some(Self {
+            context: Arc::new(context.ok()?),
+            mode: cua_driver_core::restrictions::configured_permission_mode().ok()?,
             prepare,
+            #[cfg(test)]
+            grant_override: None,
+        })
+    }
+
+    fn needs_grant(&self, product: Option<BrowserProduct>) -> bool {
+        if self.mode != PermissionMode::Standard {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(granted) = self.grant_override {
+            return !granted;
+        }
+        match product {
+            Some(product) => !grant_covers_product("existing_profile", Some(product)),
+            None => !has_any_active_grant("existing_profile"),
         }
     }
-    fn needs_grant(&self, product: Option<BrowserProduct>) -> bool {
-        !self.client.covers(product)
-    }
+
     pub(crate) fn instructions(&self) -> &'static str {
         if self.prepare && self.needs_grant(None) {
             "Select a PID with apps, then use computer. For browser.cdp=grant_required, run `cua-driver grant existing-profile` (no restart) or start the driver with --grant existing-profile to enable browser attachment, or pass profile:\"isolated\" to browser to launch a fresh isolated browser."
@@ -329,11 +345,11 @@ impl Access {
     }
 
     fn listed(&self, tool: &str) -> bool {
-        self.permissions.policies(&self.client).listable(tool)
+        self.context.listable(tool)
     }
 
     fn allows(&self, tool: &str, args: &Value) -> bool {
-        self.permissions.policies(&self.client).decision(tool, args) == Decision::Allow
+        self.context.decision(tool, args) == Decision::Allow
     }
 
     /// Whether `browser` may start an isolated browser and work in it.
@@ -370,7 +386,8 @@ impl Access {
             return "open";
         }
 
-        let profile = profile.map(Path::to_owned);
+        let readable = |profile: &&Path| !self.context.path_touches_denied(profile);
+        let profile = profile.filter(readable).map(Path::to_owned);
         let Some(profile) = profile.filter(|_| status == "endpoint_required") else {
             return "unknown";
         };
@@ -450,9 +467,8 @@ impl Live {
     ) -> Value {
         let here = |page: &&Attached| Some(page.window_id) == window && page.is(pid);
         let attached = self.browser.attached.as_ref().filter(here);
-        let profile = profile.filter(|path| path.to_str().is_some());
-        let anchor = json!({"pid":pid, "window_id":window,
-            "session":self.driver.transport.as_deref(), "profile_dir":profile});
+        let anchor =
+            json!({"pid":pid, "window_id":window, "session":self.driver.transport.as_deref()});
         let status = match attached {
             Some(_) => "attached",
             None => access.status(class, anchor, self.driver.foreground),
@@ -758,7 +774,7 @@ impl Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::policy::{GrantScope, GrantSource, Policy};
+    use cua_driver_core::restrictions::load_manifest;
 
     #[test]
     fn tabs_follow_active_until_pinned_and_never_recycle_closed_names() {
@@ -846,7 +862,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_is_only_looked_up_for_a_browser_the_actor_may_attach_to() {
-        let access = Access::new(Arc::default(), "client", true);
+        let access = Access::configured(true).unwrap();
         let profile = tempfile::tempdir().unwrap();
         let file = profile.path().join(cua_driver_core::browser::ACTIVE_PORT);
         let endpoint = |status| access.endpoint(status, Some(profile.path()));
@@ -877,17 +893,15 @@ mod tests {
 
     #[test]
     fn hints_distinguish_profile_grants_from_endpoints() {
-        let mut access = Access::new(Arc::default(), "client", true);
+        let mut access = Access::configured(true).unwrap();
+        access.grant_override = Some(false);
         let status = |access: &Access, identity: &str| {
             access.status(&class(identity), json!({"pid":42,"window_id":7}), false)
         };
         assert_eq!(status(&access, "/opt/google/chrome"), "grant_required");
         assert!(access.can_launch_isolated());
         assert_eq!(status(&access, "/opt/electron"), "endpoint_required");
-        access
-            .client
-            .grant(GrantScope::All, None, GrantSource::Startup)
-            .unwrap();
+        access.grant_override = Some(true);
         assert_eq!(status(&access, "/opt/google/chrome"), "endpoint_required");
         assert_eq!(status(&access, "/usr/bin/firefox"), "unavailable");
         assert_eq!(
@@ -899,50 +913,54 @@ mod tests {
         assert_eq!(status(&access, "/opt/google/chrome"), "unavailable");
     }
 
-    #[test]
-    fn excluded_profiles_are_never_marked_for_endpoint_discovery() {
-        let access = Access::new(Arc::default(), "client", true);
-        let dir = tempfile::tempdir().unwrap();
-        let excluded = dir.path().join("private");
-        let allowed = dir.path().join("public");
-        for profile in [&allowed, &excluded] {
-            std::fs::create_dir(profile).unwrap();
-        }
-        let policy = dir.path().join("manifest");
-        let manifest = json!({"version":3,"allow":["*"],"resources":{
-            "browser":{"existing_profiles":[{"pid":42,"window_id":7}]},
-            "files":{"deny":[excluded]}}});
-        std::fs::write(&policy, manifest.to_string()).unwrap();
-        access
-            .client
-            .set_policy(Policy::from_file(&policy).unwrap());
-        access
-            .client
-            .grant(GrantScope::All, None, GrantSource::Startup)
-            .unwrap();
-        let status = |profile: &Path| {
-            access.status(
-                &class("/opt/google/chrome"),
-                json!({"pid":42,"window_id":7,"profile_dir":profile}),
-                false,
-            )
-        };
-        assert_eq!(status(&allowed), "endpoint_required");
-        assert_eq!(status(&excluded), "unavailable");
+    /// Access in each permission mode, under a manifest with these resources.
+    fn accesses(browser: &str) -> [Access; 3] {
+        use PermissionMode::{Bounded, Standard, Unrestricted};
+        let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        let manifest = format!(
+            r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+allow:
+  tools: [get_browser_state, browser_prepare, browser_cdp]
+resources:
+  browser:
+    {browser}
+"#
+        );
+        std::fs::write(file.path(), manifest).unwrap();
+        let manifest = Arc::new(load_manifest(file.path()).unwrap());
+        [Standard, Bounded, Unrestricted].map(|mode| Access {
+            mode,
+            context: manifest.clone(),
+            prepare: true,
+            grant_override: Some(mode == Standard),
+        })
     }
 
     #[test]
-    fn an_isolated_launch_must_match_the_profile_rule() {
-        let access = Access::new(Arc::default(), "client", true);
-        for mode in ["isolated_named", "isolated_new"] {
-            let policy = json!({"rules":[
-                {"tool":"browser_prepare","decision":"allow","constraints":{"profile":{"allowed":[{"mode":mode}]}}},
-                {"tool":"browser_cdp","decision":"allow"},{"tool":"get_browser_state","decision":"allow"}
-            ]});
-            access
-                .client
-                .set_policy(Policy::parse(&policy.to_string()).unwrap());
-            assert_eq!(access.can_launch_isolated(), mode == "isolated_new");
+    fn a_manifest_must_match_the_listed_window_even_with_a_launch_grant() {
+        for access in accesses("existing_profiles: [{pid: 42, window_id: 7}]") {
+            let status =
+                |id| access.status(&class("chrome"), json!({"pid":42,"window_id":id}), false);
+            assert_eq!(status(7), "endpoint_required");
+            assert_eq!(status(8), "unavailable");
+        }
+    }
+
+    #[test]
+    fn a_manifest_must_name_the_isolated_profile_to_launch_it() {
+        for (browser, expected) in [
+            ("existing_profiles: [{pid: 42, window_id: 7}]", false),
+            ("profiles: [{kind: existing_profile}]", false),
+            ("profiles: [{kind: isolated_named}]", false),
+            ("profiles: [{kind: isolated_new}]", true),
+            ("profiles: [{kind: isolated}]", true),
+        ] {
+            for access in accesses(browser) {
+                assert_eq!(access.can_launch_isolated(), expected, "{browser}");
+            }
         }
     }
 
@@ -996,14 +1014,47 @@ mod tests {
         assert!(off.contains("at edge://inspect/"));
     }
 
-    #[test]
-    fn live_grants_update_access_visibility_within_the_window_rule() {
+    #[tokio::test]
+    async fn live_grants_update_access_visibility_dynamically_and_respect_manifests() {
+        use cua_driver_core::restrictions::{
+            grant_live_authorization, revoke_all_grants, revoke_grant, GrantScope,
+        };
         use std::collections::BTreeSet;
-        let access = Access::new(Arc::default(), "client", true);
-        access.client.set_policy(Policy::parse(r#"{"rules":[
-            {"tool":"browser_prepare","decision":"allow","constraints":{"pid":{"allowed":[42]},"window_id":{"allowed":[7]}}},
-            {"tool":"get_browser_state","decision":"allow"},{"tool":"browser_cdp","decision":"allow"}
-        ]}"#).unwrap());
+
+        struct ClearGrants;
+        impl Drop for ClearGrants {
+            fn drop(&mut self) {
+                let _ = revoke_all_grants();
+            }
+        }
+
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let _clear = ClearGrants;
+        let _ = revoke_all_grants();
+
+        let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+allow:
+  tools: [get_browser_state, browser_prepare, browser_cdp]
+resources:
+  browser:
+    existing_profiles: [{pid: 42, window_id: 7}]
+"#,
+        )
+        .unwrap();
+        let manifest = Arc::new(load_manifest(file.path()).unwrap());
+        let access = Access {
+            mode: PermissionMode::Standard,
+            context: manifest,
+            prepare: true,
+            grant_override: None,
+        };
+
         let check = |identity: &str, window_id: u64| {
             access.status(
                 &class(identity),
@@ -1015,22 +1066,20 @@ mod tests {
         assert_eq!(check("Brave Browser", 7), "grant_required");
         assert!(access.instructions().contains("grant_required"));
 
-        // Scoped grant unlocks only Chrome; window 8 stays unavailable due to policy.
-        access
-            .client
-            .grant(
-                GrantScope::Products(BTreeSet::from([BrowserProduct::GoogleChrome])),
-                None,
-                GrantSource::Live,
-            )
-            .unwrap();
+        // Scoped grant unlocks only Chrome; window 8 stays unavailable due to manifest.
+        grant_live_authorization(
+            "existing-profile",
+            GrantScope::Products(BTreeSet::from([BrowserProduct::GoogleChrome])),
+            None,
+        )
+        .unwrap();
         assert_eq!(check("/opt/google/chrome/chrome", 7), "endpoint_required");
         assert_eq!(check("Brave Browser", 7), "grant_required");
         assert_eq!(check("/opt/google/chrome/chrome", 8), "unavailable");
         assert!(!access.instructions().contains("browser.cdp=grant_required"));
 
         // Revoking immediately returns Chrome to grant_required on the same Access instance.
-        access.client.revoke(None).unwrap();
+        revoke_grant("existing-profile", None).unwrap();
         assert_eq!(check("/opt/google/chrome/chrome", 7), "grant_required");
         assert!(access.instructions().contains("grant_required"));
     }

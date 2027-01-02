@@ -204,13 +204,6 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
             },
             None => println!("  pid: {pid}"),
         }
-        // Use the current gate from the same read as the grant table. Older
-        // daemons report it only through metadata.
-        let gate = match response.as_ref().ok().and_then(|r| r.result.as_ref()) {
-            Some(v) if v["permissions_pending"] == true => ToolGate::PermissionsPending,
-            Some(v) if v["permissions_pending"] == false => ToolGate::Open,
-            _ => gate,
-        };
         match gate {
             ToolGate::Open => println!("  tool calls: open"),
             ToolGate::PermissionsPending => println!(
@@ -222,11 +215,68 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                 if let Some(line) = format_capture_ready_status(&status) {
                     println!("  {line}");
                 }
+                println!(
+                    "  permission mode: {} ({})",
+                    status["permission_mode"].as_str().unwrap_or("invalid"),
+                    status["permission_mode_source"]
+                        .as_str()
+                        .unwrap_or("unknown source")
+                );
+                println!(
+                    "  user policy: configured={}, active={}, valid={}",
+                    status["user_policy_configured"].as_bool().unwrap_or(false),
+                    status["user_policy_active"].as_bool().unwrap_or(false),
+                    status["user_policy_valid"].as_bool().unwrap_or(false),
+                );
+                if let Some(hash) = status["user_policy_sha256"].as_str() {
+                    println!("  user policy sha256: {hash}");
+                }
+                println!(
+                    "  managed policy: configured={}, active={}, valid={}",
+                    status["managed_policy_configured"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    status["managed_policy_active"].as_bool().unwrap_or(false),
+                    status["managed_policy_valid"].as_bool().unwrap_or(false),
+                );
+                if let Some(hash) = status["managed_policy_sha256"].as_str() {
+                    println!("  managed policy sha256: {hash}");
+                }
+                println!(
+                    "  authorization host: {} ({})",
+                    status["authorization_host"]
+                        .as_str()
+                        .unwrap_or("unavailable"),
+                    status["authorization_host_assurance"]
+                        .as_str()
+                        .unwrap_or("unavailable")
+                );
                 let grant_lines = crate::grant::format_grants_for_status(&status);
                 if grant_lines.is_empty() {
                     println!("  active grants: none");
                 } else {
                     println!("  active grants: {}", grant_lines.join("; "));
+                }
+                println!(
+                    "  capability manifest: configured={}, approved_at_startup={}, valid={}",
+                    status["capability_manifest_configured"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    status["capability_manifest_approved_at_startup"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    status["capability_manifest_valid"]
+                        .as_bool()
+                        .unwrap_or(false),
+                );
+                if let Some(manifest) = status["capability_manifest"].as_object() {
+                    println!(
+                        "  capability manifest sha256: {}",
+                        manifest
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                    );
                 }
             }
         }

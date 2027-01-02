@@ -5,7 +5,7 @@
 //! handshake every daemon-backed command shares.
 
 use super::args::CallArgs;
-use super::{exit, print_json};
+use super::{exit, print_json, session};
 use crate::serve::{send_request, DaemonRequest, DaemonResponse};
 use cua_driver_core::daemon::DaemonClientKind;
 use serde_json::{json, Value};
@@ -220,24 +220,19 @@ pub(super) fn shell_argument(value: &str) -> String {
     }
 }
 
-/// Invoke a tool through the running daemon: result on stdout, errors on
-/// stderr. Calls never bypass the daemon, so policy, session state and
-/// platform identity keep one enforcement point.
-pub fn call(call: CallArgs) {
-    let tool = call.tool.as_str();
-    let json_args = json_argument(call.json.as_deref(), tool);
-    let socket_path = call.socket.path();
-    require_daemon(&socket_path, || {
+/// Run one tool through the daemon on `socket_path`. Exits when no daemon
+/// answers or it rejects the call; a tool's own error is a result. Calls never
+/// bypass the daemon, so policy, session state and platform identity keep one
+/// enforcement point.
+pub(super) fn ask(socket_path: &str, tool: &str, args: &Value) -> Option<Value> {
+    require_daemon(socket_path, || {
         format!(
             "Cua Driver daemon is not running on {socket_path}. \
              `call` does not start it automatically.\n{}",
-            daemon_start_hint(&socket_path)
+            daemon_start_hint(socket_path)
         )
     });
-
-    let mut args = json_args.unwrap_or_else(|| json!({}));
-    cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
-    let response = cua_driver_live::cli_call(&socket_path, tool, &args).unwrap_or_else(|error| {
+    let response = cua_driver_live::cli_call(socket_path, tool, args).unwrap_or_else(|error| {
         eprintln!("Cua Driver daemon request on {socket_path} failed: {error}");
         exit(1);
     });
@@ -247,7 +242,16 @@ pub fn call(call: CallArgs) {
         }
         exit(response.exit_code.unwrap_or(1));
     }
-    let Some(result) = response.result else {
+    response.result
+}
+
+/// Invoke a tool: result on stdout, errors on stderr.
+pub fn call(call: CallArgs) {
+    let tool = call.tool.as_str();
+    let mut args = json_argument(call.json.as_deref(), tool).unwrap_or_else(|| json!({}));
+    cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
+    session::apply(call.session.session.as_deref(), &mut args);
+    let Some(result) = ask(&call.socket.path(), tool, &args) else {
         return;
     };
 

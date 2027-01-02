@@ -31,10 +31,6 @@ def profile_environment(profile, inherited=None):
         assert Path(manifest).is_file(), 'manifest does not exist'
         env['CUA_DRIVER_CAPABILITY_MANIFEST_FILE'] = str(Path(manifest).resolve())
         env['CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED'] = '1'
-    if managed := profile.get('managed'):
-        key = 'CUA_DRIVER_MANAGED_POLICY_FILE'
-        assert key not in env, 'cannot replace inherited managed policy'
-        env[key] = str(Path(managed).resolve(strict=True))
     return env
 
 
@@ -73,7 +69,7 @@ class DirectMCP(MCP):
         # Direct MCP reads the immutable authorization configuration from
         # profile_environment. Permission CLI flags are serve-only and cause
         # MCP to exit before initialize, even when their environment agrees.
-        command = [str(driver), 'mcp', '--direct', '--legacy-mcp']
+        command = [str(driver), 'mcp', '--direct']
         try:
             self.process = subprocess.Popen(
                 command, env=env,

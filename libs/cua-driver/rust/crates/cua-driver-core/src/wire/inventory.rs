@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Public discovery metadata. Enforcement is determined by Policy.
+//! Public discovery metadata. Enforcement is determined by Restrictions.
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 static ADAPTERS: LazyLock<Value> = LazyLock::new(|| {

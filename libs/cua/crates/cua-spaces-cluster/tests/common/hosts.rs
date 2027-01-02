@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -222,6 +223,8 @@ pub struct Host {
     pub gate: Gate,
     pub cpus: u32,
     pub rt: Option<tokio::runtime::Runtime>,
+    /// [`NodeJobs::stopped`] of the running "daemon".
+    stopped: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Host {
@@ -234,6 +237,7 @@ impl Host {
             gate: Gate::start().await,
             cpus,
             rt: None,
+            stopped: None,
         };
         h.start();
         h
@@ -260,9 +264,10 @@ impl Host {
         let spaces = self.spaces.clone();
         let name = self.name.clone();
         // Not on this (async) thread: a runtime cannot block inside one.
-        let (rt, port) = std::thread::spawn(move || {
-            let port = rt.block_on(async move {
+        let (rt, (port, stopped)) = std::thread::spawn(move || {
+            let up = rt.block_on(async move {
                 let jobs = NodeJobs::open(cfg, Arc::new(exec)).unwrap();
+                let stopped = jobs.stopped();
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = l.local_addr().unwrap().port();
                 let svc = FakeSpacesSvc {
@@ -278,13 +283,14 @@ impl Host {
                         )
                         .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(l)),
                 );
-                port
+                (port, stopped)
             });
-            (rt, port)
+            (rt, up)
         })
         .join()
         .unwrap();
         self.rt = Some(rt);
+        self.stopped = Some(Box::pin(stopped));
         self.gate.open(port);
     }
 
@@ -298,12 +304,27 @@ impl Host {
         self.gate.open.store(true, Ordering::SeqCst);
     }
 
-    /// Kills the "daemon": every task of it stops at once.
+    /// Kills the "daemon". As with a killed process, nothing of it runs or
+    /// writes to its directory once this returns: neither its tasks nor the
+    /// thread that writes its ledger.
     pub fn kill(&mut self) {
         self.gate.close();
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_background();
-        }
+        let (Some(rt), Some(stopped)) = (self.rt.take(), self.stopped.take()) else {
+            return;
+        };
+        // Not on this (async) thread, as in `start`.
+        std::thread::spawn(move || {
+            const WITHIN: Duration = Duration::from_secs(30);
+            rt.shutdown_timeout(WITHIN);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async { tokio::time::timeout(WITHIN, stopped).await })
+                .expect("the killed host's ledger writer still runs");
+        })
+        .join()
+        .unwrap();
     }
 
     pub fn row(&self) -> NodeRow {

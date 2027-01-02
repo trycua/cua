@@ -151,8 +151,8 @@ described in [the test matrix](test-matrix.md).
 ## Capture-bound parse and action
 
 Keep capture, parse, action, and reobservation on one persistent MCP connection
-or typed SDK runtime. Each one-shot CLI process owns a disposable capture
-registry, so a later process cannot resolve its `capture_id`.
+or typed SDK runtime. CLI calls share captures only when they pass the same
+`--session`.
 
 1. Call `get_window_state` for the exact native `(pid, window_id)` target. Use
    `get_desktop_state` only when full-desktop observation is explicitly allowed

@@ -3063,6 +3063,11 @@ const DEFINITIONS = {
       ret: FfiType.Handle,
       hasRustCallStatus: false,
     },
+    "uniffi_cua_sdk_fn_method_spacesdclient_download_range": {
+      args: [FfiType.Handle, FfiType.RustBuffer, FfiType.UInt64, FfiType.RustBuffer, FfiType.RustBuffer],
+      ret: FfiType.Handle,
+      hasRustCallStatus: false,
+    },
     "uniffi_cua_sdk_fn_method_spacesdclient_drag": {
       args: [FfiType.Handle, FfiType.Float64, FfiType.Float64, FfiType.Float64, FfiType.Float64],
       ret: FfiType.Handle,
@@ -5718,6 +5723,11 @@ const DEFINITIONS = {
       ret: FfiType.UInt16,
       hasRustCallStatus: false,
     },
+    "uniffi_cua_sdk_checksum_method_spacesdclient_download_range": {
+      args: [],
+      ret: FfiType.UInt16,
+      hasRustCallStatus: false,
+    },
     "uniffi_cua_sdk_checksum_method_spacesdclient_drag": {
       args: [],
       ret: FfiType.UInt16,
@@ -6757,6 +6767,7 @@ interface NativeModuleInterface {
     uniffi_cua_sdk_fn_method_spacesdclient_double_click(uniffiSelf: bigint, x: number, y: number): bigint;
     uniffi_cua_sdk_fn_method_spacesdclient_download(uniffiSelf: bigint, path: Uint8Array, user: Uint8Array): bigint;
     uniffi_cua_sdk_fn_method_spacesdclient_download_file(uniffiSelf: bigint, path: Uint8Array, localPath: Uint8Array, user: Uint8Array): bigint;
+    uniffi_cua_sdk_fn_method_spacesdclient_download_range(uniffiSelf: bigint, path: Uint8Array, offset: bigint, length: Uint8Array, user: Uint8Array): bigint;
     uniffi_cua_sdk_fn_method_spacesdclient_drag(uniffiSelf: bigint, fromX: number, fromY: number, toX: number, toY: number): bigint;
     uniffi_cua_sdk_fn_method_spacesdclient_endpoint(uniffiSelf: bigint, uniffi_out_err: UniffiRustCallStatus): Uint8Array;
     uniffi_cua_sdk_fn_method_spacesdclient_forward_tcp(uniffiSelf: bigint, port: number, bind: Uint8Array): bigint;
@@ -7288,6 +7299,7 @@ interface NativeModuleInterface {
     uniffi_cua_sdk_checksum_method_spacesdclient_double_click(): number;
     uniffi_cua_sdk_checksum_method_spacesdclient_download(): number;
     uniffi_cua_sdk_checksum_method_spacesdclient_download_file(): number;
+    uniffi_cua_sdk_checksum_method_spacesdclient_download_range(): number;
     uniffi_cua_sdk_checksum_method_spacesdclient_drag(): number;
     uniffi_cua_sdk_checksum_method_spacesdclient_endpoint(): number;
     uniffi_cua_sdk_checksum_method_spacesdclient_forward_tcp(): number;

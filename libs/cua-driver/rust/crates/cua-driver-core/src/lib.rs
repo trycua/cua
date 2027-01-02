@@ -98,9 +98,9 @@ pub mod clipboard;
 pub mod command;
 pub mod driver;
 pub use driver::{
-    Command, Driver, KillApp, ListApps, Outcome, Refusal, Request, Session, SnapshotRing,
+    Command, Driver, Grant, KillApp, ListApps, Outcome, Refusal, Request, Session, SnapshotRing,
 };
-pub use policy::{Decision, Delivery, Match, Policy, Rule};
+pub use restrictions::{Decision, DeliveryPolicy, ExcludedAppsPolicy, Restrictions, Rule};
 pub mod config_file;
 pub mod config_tools;
 pub mod coordinate_space;
@@ -140,6 +140,7 @@ pub mod process;
 pub mod protocol;
 pub mod recording;
 mod region;
+pub mod restrictions;
 pub mod screen_lock;
 pub mod security_prompt;
 pub mod server;
@@ -159,6 +160,7 @@ pub mod ui_tree_revision;
 pub mod user_activity;
 pub mod walk_budget;
 pub mod walk_defaults;
+pub mod window_frame_info;
 pub mod window_inspection;
 pub mod window_observation;
 pub mod window_state_view;

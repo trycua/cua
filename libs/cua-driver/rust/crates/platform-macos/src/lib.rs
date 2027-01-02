@@ -58,6 +58,8 @@ pub mod input;
 #[cfg(target_os = "macos")]
 pub mod key_focus_guard;
 #[cfg(target_os = "macos")]
+pub mod kinfo;
+#[cfg(target_os = "macos")]
 mod os;
 #[cfg(target_os = "macos")]
 mod permission_observation;
@@ -138,9 +140,9 @@ pub fn register_tools_with_cursor(
 /// Register all macOS tools with a constructor-installed protected host.
 ///
 /// This is used by the canonical SDK runtime. The original public constructor
-/// remains unchanged for callers that do not host a permission UI.
+/// remains unchanged for callers that do not host protected consent.
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::driver::PermissionUI>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
@@ -170,7 +172,7 @@ pub fn register_tools_with_cursor_and_provider(
         // Keep the display awake while tools run, so the screen saver and
         // display sleep do not lock the session mid-task.
         display_awake::install();
-        let mut r = Wire::with_ui(provider);
+        let mut r = Wire::new_with_protected_consent_provider(provider);
         registry::register_all_with_overlay_reason(
             &mut r,
             cursor_overlay_available,

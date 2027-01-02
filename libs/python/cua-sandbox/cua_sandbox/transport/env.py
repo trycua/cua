@@ -48,6 +48,8 @@ SPACESD_SERVICES = ("env", "viewer")
 #: cua-spacesd.
 DISPLAY_SERVICES = ("novnc", "display", "web")
 
+_U64_MAX = 2**64 - 1
+
 
 def display_service_name(services: Mapping[str, Optional[int]]) -> Optional[str]:
     """The first legacy web display service in ``services`` (name to guest
@@ -187,6 +189,14 @@ def _button(button: str) -> str:
 
 def _point(x: float, y: float) -> dict:
     return {"x": float(x), "y": float(y)}
+
+
+def _button_at(x: Optional[float], y: Optional[float], button: str) -> dict:
+    """A press or release. Without a position it happens where the pointer is."""
+    action: dict = {"button": _button(button)}
+    if x is not None and y is not None:
+        action["position"] = _point(x, y)
+    return action
 
 
 def _abnormal_end(exit_info: Any) -> Optional[str]:
@@ -753,11 +763,23 @@ class EnvTransport(Transport):
             },
         )
 
-    async def _do_mouse_down(self, client: Any, x: float, y: float, button: str = "left") -> None:
-        await self._pointer(client, {"down": {"position": _point(x, y), "button": _button(button)}})
+    async def _do_mouse_down(
+        self,
+        client: Any,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        button: str = "left",
+    ) -> None:
+        await self._pointer(client, {"down": _button_at(x, y, button)})
 
-    async def _do_mouse_up(self, client: Any, x: float, y: float, button: str = "left") -> None:
-        await self._pointer(client, {"up": {"position": _point(x, y), "button": _button(button)}})
+    async def _do_mouse_up(
+        self,
+        client: Any,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        button: str = "left",
+    ) -> None:
+        await self._pointer(client, {"up": _button_at(x, y, button)})
 
     async def _do_drag(self, client: Any, path: list, button: str = "left", **_: Any) -> None:
         if len(path) < 2:
@@ -888,6 +910,20 @@ class EnvTransport(Transport):
 
     @staticmethod
     async def _download(client: Any, path: str, offset: int, length: Optional[int]) -> bytes:
+        # Older cua releases have no download_range. A negative bound counts from
+        # the end: cut from one whole read, it cannot mix two versions of the file.
+        read_range = getattr(client, "download_range", None)
+        bounds = (offset, 0 if length is None else length)
+        if (
+            read_range is not None
+            and (offset, length) != (0, None)
+            and all(isinstance(n, int) and n >= 0 for n in bounds)
+        ):
+            # The binding takes u64: a range that ends past the largest one
+            # ends there, where no file reaches.
+            offset = min(offset, _U64_MAX)
+            length = None if length is None else min(length, _U64_MAX - offset)
+            return bytes(await read_range(path, offset, length))
         data = bytes(await client.download(path))
         return data[offset : None if length is None else offset + length]
 

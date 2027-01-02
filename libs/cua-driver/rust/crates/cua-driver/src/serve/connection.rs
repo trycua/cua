@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cua_driver_core::ipc::lanes;
-use cua_driver_core::wire::DelegatedSessionRequest;
 use cua_driver_live::SdkAdapter;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
@@ -69,7 +68,7 @@ impl Service {
 struct Connection {
     service: Service,
     is_embedded_host: bool,
-    /// One policy and grant lifetime per accepted control connection.
+    /// Legacy `session_begin` binds cleanup to the control connection.
     control_session: Option<String>,
     trusted: Option<TrustedConnectionSession>,
 }
@@ -197,97 +196,27 @@ impl Connection {
             .ok_or_else(|| DaemonResponse::err("invalid daemon protocol or grant", 65))
     }
 
-    async fn answer(&mut self, mut request: DaemonRequest) -> DaemonResponse {
+    async fn answer(&mut self, request: DaemonRequest) -> DaemonResponse {
         let sdk = &self.service.sdk;
-        let permissions = sdk.driver().local_permissions().expect("local service");
-        // Only this accepted stream can address a server-issued control id.
-        if request
-            .session_id
-            .as_deref()
-            .is_some_and(cua_driver_core::driver::Permissions::issued)
-            || request.session_id.is_some()
-                && matches!(request.method.as_str(), "status" | "set_policy")
-        {
-            return DaemonResponse::err("cannot select another connection's session", 77);
-        }
-        let bind = matches!(
-            request.method.as_str(),
-            "status" | "set_policy" | "list" | "describe"
-        ) || request.method == "call"
-            && request
-                .name
-                .as_deref()
-                .is_some_and(|name| sdk.is_known_tool(name));
-        // Legacy one-shot proxies may name their own lifecycle. An accepted
-        // stream always uses the server's id, even if a caller repeats a label.
-        if bind && (self.control_session.is_some() || request.session_id.is_none()) {
-            if self.trusted.is_some() {
-                return DaemonResponse::err("connection already bound", 77);
-            }
-            let id = self
-                .control_session
-                .get_or_insert_with(|| format!("control-{}", uuid::Uuid::new_v4()));
-            request.session_id = Some(id.clone());
-        }
-
         match request.method.as_str() {
             "metadata" => daemon_metadata_response(
                 sdk,
                 #[cfg(target_os = "macos")]
                 self.service.display_frame_root.is_some(),
             ),
-            "set_policy" | "status" if self.control_session.is_some() => {
-                let client = permissions.client(self.control_session.as_deref());
-                if request.method == "set_policy" {
-                    let policy = match cua_driver_core::Policy::parse(
-                        &request.args.unwrap_or_default().to_string(),
-                    ) {
-                        Ok(policy) => policy,
-                        Err(error) => return DaemonResponse::err(error, 64),
-                    };
-                    client.set_policy(policy);
-                }
-                DaemonResponse::ok(json!(sdk.driver().local_status(&client)))
-            }
-            "list" => {
-                let mut list = sdk.daemon_tools_list().await;
-                let policies =
-                    permissions.policies(&permissions.client(request.session_id.as_deref()));
-                if let Some(tools) = list["tools"].as_array_mut() {
-                    tools.retain(|t| {
-                        t["name"]
-                            .as_str()
-                            .is_some_and(|name| policies.listable(name))
-                    });
-                }
-                DaemonResponse::ok(list)
-            }
+            "list" => DaemonResponse::ok(sdk.daemon_tools_list().await),
             "describe" => {
                 let name = request.name.as_deref().unwrap_or("");
                 sdk.describe(name)
-                    .filter(|_| {
-                        permissions
-                            .policies(&permissions.client(request.session_id.as_deref()))
-                            .listable(name)
-                    })
                     .map(DaemonResponse::ok)
                     .unwrap_or_else(|| DaemonResponse::err(format!("Unknown tool: {name}"), 64))
             }
             "authorization_status" => {
-                let client = match &self.control_session {
-                    Some(id) => permissions.client(Some(id)),
-                    // A fresh operator can inspect daemon-wide startup grants
-                    // even when no single client's live grants can be selected.
-                    None => permissions
-                        .operator_client()
-                        .unwrap_or_else(|_| permissions.local.clone()),
-                };
-                let mut status = json!(sdk.driver().local_status(&client));
-                service_authorization_status(&client, self.is_embedded_host, &mut status);
-                DaemonResponse::ok(status)
+                DaemonResponse::ok(service_authorization_status(self.is_embedded_host))
             }
             "grant_challenge" | "grant_authorization" => {
                 if let Err(refusal) = grants::check_grant_ipc_allowed(
+                    cua_driver_core::restrictions::configured_permission_mode(),
                     cua_driver_core::embedded_mode(),
                     self.is_embedded_host,
                     self.is_fresh(),
@@ -295,35 +224,10 @@ impl Connection {
                     return refusal;
                 }
                 let args = request.args.unwrap_or_else(empty_object);
-                let client = match permissions.operator_client() {
-                    Ok(client) => client,
-                    Err(e) => return DaemonResponse::err(e, 77),
-                };
-                if Arc::ptr_eq(&client, &permissions.local) {
-                    return DaemonResponse::err(
-                        "live grants require exactly one connected client",
-                        77,
-                    );
-                }
-                let policies = permissions.policies(&client);
-                if !policies.listable("browser_prepare")
-                    || client.active_grants().iter().any(|g| {
-                        g.source == cua_driver_core::policy::GrantSource::Startup
-                            && g.scope == "all"
-                    })
-                {
-                    return DaemonResponse::err(
-                        "live grant is unavailable under the current policy or startup grant",
-                        77,
-                    );
-                }
                 let result = if request.method == "grant_challenge" {
-                    self.service.grants.challenge(args, policies).await
+                    self.service.grants.challenge(args).await
                 } else {
-                    self.service
-                        .grants
-                        .authorize(args, &permissions, &client)
-                        .await
+                    self.service.grants.authorize(args).await
                 };
                 result.map_or_else(|refusal| refusal, DaemonResponse::ok)
             }
@@ -334,16 +238,23 @@ impl Connection {
             "call" => {
                 #[cfg(target_os = "macos")]
                 if request.name.as_deref() == Some("get_window_state") {
-                    if let (Some(root), Some(path)) = (
-                        self.service.display_frame_root.clone(),
-                        request.display_frame_path.as_deref(),
-                    ) {
-                        let handoff = display_frame_handoff(root, path, &request);
-                        return cua_driver_core::desktop_state::Dispatch::with_display_frame(
-                            handoff,
-                            cua_driver_live::invoke_daemon_tool(sdk, request),
-                        )
-                        .await;
+                    if let Some(root) = self.service.display_frame_root.clone() {
+                        let window = request
+                            .window_frame_path
+                            .as_deref()
+                            .map(|path| window_frame_handoff(root.clone(), path, &request));
+                        let display = request
+                            .display_frame_path
+                            .as_deref()
+                            .map(|path| display_frame_handoff(root.clone(), path, &request));
+                        if window.is_some() || display.is_some() {
+                            return run_with_frame_handoffs(
+                                window,
+                                display,
+                                cua_driver_live::invoke_daemon_tool(sdk, request),
+                            )
+                            .await;
+                        }
                     }
                 }
                 cua_driver_live::invoke_daemon_tool(sdk, request).await
@@ -371,8 +282,11 @@ impl Connection {
                 }
             }
             "trusted_session_end" => {
-                // Closing a transport is a host lifecycle action. Cleanup
-                // never depends on admission of the end_session tool.
+                if let Some(trusted) = &self.trusted {
+                    if let Err(error) = end_trusted_connection(trusted).await {
+                        return DaemonResponse::err(error, 77);
+                    }
+                }
                 if let Some(trusted) = self.trusted.take() {
                     trusted.session.close();
                 }
@@ -380,19 +294,12 @@ impl Connection {
             }
             "sessions_list" => DaemonResponse::ok(sdk.operator_sessions_json()),
             "session_begin" if self.is_fresh() => {
-                let id = format!("control-{}", uuid::Uuid::new_v4());
-                permissions.client(Some(&id));
-                self.control_session = Some(id);
+                self.control_session = request.session_id;
                 DaemonResponse::ok(json!({"session_begin": true}))
             }
             "session_end" => {
                 // Released proxies may explicitly end a session on another connection.
-                if let Some(sid) = self
-                    .control_session
-                    .take()
-                    .or(request.session_id)
-                    .as_deref()
-                {
+                if let Some(sid) = request.session_id.as_deref() {
                     if sdk.end_transport_sessions(sid) == 0 {
                         if let Err(error) = sdk.end_session(sid).await {
                             tracing::warn!("legacy session_end failed: {error}");
@@ -427,7 +334,10 @@ impl Connection {
                     serde_json::from_value(options)
                         .map_err(|error| format!("invalid trusted session options: {error}"))
                 })
-                .and_then(|options| bind_trusted_connection(sdk, options))
+                .and_then(|options| {
+                    let transport = format!("trusted-{}", uuid::Uuid::new_v4());
+                    bind_trusted_connection(sdk, options, transport)
+                })
         } else {
             let credential = request
                 .args
@@ -508,6 +418,49 @@ fn display_frame_handoff(
     }
 }
 
+/// The per-request window-frame handoff for an accepted `window_frame_path`.
+/// `window_frame_info` is kept only when it validates as a supported version;
+/// otherwise it is dropped so the capture skips the staged window frame and
+/// falls through cleanly.
+#[cfg(target_os = "macos")]
+fn window_frame_handoff(
+    root: std::path::PathBuf,
+    path: &str,
+    request: &DaemonRequest,
+) -> cua_driver_core::desktop_state::WindowFrameHandoff {
+    cua_driver_core::desktop_state::WindowFrameHandoff {
+        root,
+        path: std::path::PathBuf::from(path),
+        info: request
+            .window_frame_info
+            .as_ref()
+            .and_then(cua_driver_core::window_frame_info::WindowFrameInfo::from_value),
+    }
+}
+
+/// Scope `future` with the optional single-use window-frame and display-frame
+/// handoffs. Nesting the inner scope inside an `async` block ensures it inherits
+/// the outer task-local dispatch context instead of overwriting it.
+#[cfg(target_os = "macos")]
+async fn run_with_frame_handoffs<F: std::future::Future>(
+    window: Option<cua_driver_core::desktop_state::WindowFrameHandoff>,
+    display: Option<cua_driver_core::desktop_state::DisplayFrameHandoff>,
+    future: F,
+) -> F::Output {
+    use cua_driver_core::desktop_state::Dispatch;
+    match (window, display) {
+        (Some(window), Some(display)) => {
+            Dispatch::with_window_frame_handoff(window, async move {
+                Dispatch::with_display_frame(display, future).await
+            })
+            .await
+        }
+        (Some(window), None) => Dispatch::with_window_frame_handoff(window, future).await,
+        (None, Some(display)) => Dispatch::with_display_frame(display, future).await,
+        (None, None) => future.await,
+    }
+}
+
 fn daemon_metadata_response(
     sdk: &SdkAdapter,
     #[cfg(target_os = "macos")] display_frame_handoff: bool,
@@ -524,26 +477,16 @@ fn daemon_metadata_response(
             metadata.display_frame_handoff = Some(true);
             metadata.display_frame_info_version =
                 Some(cua_driver_core::display_frame_info::DISPLAY_FRAME_INFO_VERSION);
+            metadata.window_frame_handoff = Some(true);
+            metadata.window_frame_info_version =
+                Some(cua_driver_core::window_frame_info::WINDOW_FRAME_INFO_VERSION);
         }
     }
     DaemonResponse::ok(serde_json::to_value(metadata).expect("daemon metadata is serializable"))
 }
 
-fn service_authorization_status(
-    client: &cua_driver_core::driver::Client,
-    trusted_host_connection: bool,
-    status: &mut Value,
-) {
-    let grants = client.active_grants();
-    let launch: Vec<_> = grants
-        .iter()
-        .filter(|g| g.source == cua_driver_core::policy::GrantSource::Startup)
-        .map(|g| &g.grant)
-        .collect();
-    status["launch_grants"] = json!(launch);
-    status["active_grants"] = json!(grants);
-    status["trusted_session_binding"] = json!(trusted_host_connection);
-    #[cfg(target_os = "macos")]
+fn service_authorization_status(trusted_host_connection: bool) -> Value {
+    let mut status = cua_driver_core::restrictions::status_json_with_provider(None);
     let object = status
         .as_object_mut()
         .expect("authorization status is always an object");
@@ -558,52 +501,50 @@ fn service_authorization_status(
             object.insert("capture_warmup_ms".into(), json!(warmup_ms));
         }
     }
+    if trusted_host_connection {
+        object.extend([
+            ("session_mode_delegation_enabled".into(), json!(true)),
+            ("session_mode_delegation_ready".into(), json!(true)),
+            ("session_mode_delegation_blocker".into(), Value::Null),
+            (
+                "session_mode_binding".into(),
+                json!("authenticated_embedded_host_connection"),
+            ),
+        ]);
+    }
+    status
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TrustedResumeRecord {
-    request: DelegatedSessionRequest,
+    options: cua_driver_sdk::TrustedSessionOptions,
+    transport_session: String,
     expires_at: Instant,
 }
 
 struct TrustedConnectionSession {
     session: Arc<cua_driver_sdk::CuaDriverSession>,
-    request: DelegatedSessionRequest,
+    options: cua_driver_sdk::TrustedSessionOptions,
+    transport_session: String,
     resume_credential: String,
 }
 
 type TrustedResumeRegistry = Arc<Mutex<HashMap<String, TrustedResumeRecord>>>;
 
+fn resume_expiry(options: &cua_driver_sdk::TrustedSessionOptions) -> Instant {
+    Instant::now() + Duration::from_secs(options.idle_ttl_seconds.max(1))
+}
+
 fn bind_trusted_connection(
     sdk: &SdkAdapter,
     options: cua_driver_sdk::TrustedSessionOptions,
+    transport_session: String,
 ) -> Result<TrustedConnectionSession, String> {
-    let request = DelegatedSessionRequest {
-        public_session: options.public_session,
-        transport_session: format!("trusted-{}", uuid::Uuid::new_v4()),
-        policy: options
-            .policy
-            .as_deref()
-            .map(cua_driver_core::Policy::parse)
-            .transpose()?
-            .unwrap_or_else(cua_driver_core::Policy::allow_all),
-    };
-    bind(sdk, request)
-}
-
-fn bind(
-    sdk: &SdkAdapter,
-    request: DelegatedSessionRequest,
-) -> Result<TrustedConnectionSession, String> {
-    // Clone the compiled document with its original Instant. Re-parsing
-    // the options on reconnect would restart the authorization lifetime.
-    let session = sdk
-        .driver()
-        .create_trusted_session_for_transport(request.clone())
-        .map_err(|e| e.to_string())?;
+    let session = sdk.create_trusted_session_for_transport(options.clone(), &transport_session)?;
     Ok(TrustedConnectionSession {
         session,
-        request,
+        options,
+        transport_session,
         resume_credential: format!("resume-{}", uuid::Uuid::new_v4()),
     })
 }
@@ -613,12 +554,8 @@ async fn resume_trusted_connection(
     registry: &TrustedResumeRegistry,
     credential: &str,
 ) -> Result<TrustedConnectionSession, String> {
-    bind(
-        sdk,
-        take_trusted_resume_record(registry, credential)
-            .await?
-            .request,
-    )
+    let record = take_trusted_resume_record(registry, credential).await?;
+    bind_trusted_connection(sdk, record.options, record.transport_session)
 }
 
 async fn take_trusted_resume_record(
@@ -631,13 +568,11 @@ async fn take_trusted_resume_record(
     let record = {
         let mut records = registry.lock().await;
         let record = records.remove(credential);
-        records.retain(|_, candidate| {
-            candidate.expires_at > now && !candidate.request.policy.expired()
-        });
+        records.retain(|_, candidate| candidate.expires_at > now);
         record
     }
     .ok_or_else(|| "trusted session resume credential is unavailable or already used".to_owned())?;
-    if now >= record.expires_at || record.request.policy.expired() {
+    if now >= record.expires_at {
         return Err("trusted session resume credential expired".to_owned());
     }
     Ok(record)
@@ -650,21 +585,34 @@ async fn detach_trusted_connection(
     connection.session.close();
     let now = Instant::now();
     let mut records = registry.lock().await;
-    records
-        .retain(|_, candidate| candidate.expires_at > now && !candidate.request.policy.expired());
-    let idle = connection
-        .request
-        .policy
-        .idle_timeout
-        .unwrap_or(60)
-        .min(3600);
+    records.retain(|_, candidate| candidate.expires_at > now);
     records.insert(
         connection.resume_credential,
         TrustedResumeRecord {
-            expires_at: now + Duration::from_secs(idle),
-            request: connection.request,
+            expires_at: resume_expiry(&connection.options),
+            options: connection.options,
+            transport_session: connection.transport_session,
         },
     );
+}
+
+async fn end_trusted_connection(connection: &TrustedConnectionSession) -> Result<(), String> {
+    let result = connection
+        .session
+        .call_tool(
+            "end_session".to_owned(),
+            json!({"session": connection.options.public_session}).to_string(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if result.is_error {
+        return Err(if result.text.is_empty() {
+            "trusted session cleanup did not complete".to_owned()
+        } else {
+            result.text
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -930,7 +878,10 @@ mod disconnect_tests {
             if method == "trusted_session_call" {
                 let options = cua_driver_sdk::TrustedSessionOptions {
                     public_session: "eof-test".into(),
-                    policy: None,
+                    mode: cua_driver_sdk::SessionPermissionMode::Standard,
+                    ttl_seconds: 60,
+                    idle_ttl_seconds: 30,
+                    capability_manifest_path: None,
                 };
                 let begin = json!({"method":"trusted_session_begin","args":options});
                 socket
@@ -1153,153 +1104,6 @@ mod permission_gate_tests {
         result.pointer("/structuredContent/refusal/code")?.as_str()
     }
 
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_controls_follow_one_socket_and_a_shared_disk_floor() {
-        use cua_driver_core::policy::{GrantScope, GrantSource};
-        use cua_driver_sdk::{CuaDriver, DriverError};
-        use std::{fs, sync::Arc, time::Duration};
-
-        const ALLOW: &str = r#"{"version":3,"rules":[{"tool":"*","decision":"allow"}]}"#;
-        const DENY: &str = r#"{"rules":[]}"#;
-        let _guard = crate::test_runtime_lock().lock().await;
-        let (host, sdk, calls) = crate::probe_sdk().await;
-        let daemon = crate::test_support::TestDaemon::start(sdk.clone()).await;
-        let policy = daemon.socket().with_file_name("policy.json");
-        fs::write(&policy, ALLOW).unwrap();
-        let permissions = host.local_permissions().unwrap();
-        crate::serve::watch_floor(&permissions, policy.clone());
-        let connect = || CuaDriver::connect(Some(daemon.socket().display().to_string())).unwrap();
-        let first = connect();
-        let probe = |driver: Arc<CuaDriver>| async move {
-            driver
-                .call_tool("list_windows".into(), "{}".into())
-                .await
-                .unwrap()
-        };
-
-        host.set_awaiting_permissions(true);
-        assert!(first.daemon_status().await.unwrap().permissions_pending);
-        host.set_awaiting_permissions(false);
-        assert!(!first.daemon_status().await.unwrap().permissions_pending);
-        let client = permissions.operator_client().unwrap();
-        assert!(!Arc::ptr_eq(&client, &permissions.local));
-        let grant = || {
-            client
-                .grant(GrantScope::All, None, GrantSource::Live)
-                .unwrap()
-        };
-        grant();
-        assert_eq!(first.daemon_status().await.unwrap().grant_count, 1);
-        let operator_status = || daemon.send(super::DaemonRequest::new("authorization_status"));
-        let status = operator_status().await.result.unwrap();
-        assert_eq!(status["grant_count"], 1);
-        assert_eq!(status["active_grants"][0]["source"], "live");
-        assert_eq!(status["launch_grants"], serde_json::json!([]));
-        for method in ["status", "set_policy", "session_begin", "call"] {
-            let request = super::DaemonRequest {
-                session_id: Some("mcp-control-forged".into()),
-                ..super::DaemonRequest::new(method)
-            };
-            let rejected = daemon.send(request).await;
-            assert_eq!(rejected.exit_code, Some(77));
-            assert_eq!(
-                rejected.error.as_deref(),
-                Some("cannot select another connection's session")
-            );
-        }
-        let second = connect();
-        assert_eq!(second.daemon_status().await.unwrap().grant_count, 0);
-        assert!(permissions.operator_client().is_err());
-        let status = operator_status().await.result.unwrap();
-        assert_eq!(status["permissions_pending"], false);
-        assert_eq!(status["grant_count"], 0);
-        for invalid in [
-            "{}",
-            r#"{"version":4,"rules":[]}"#,
-            r#"{"rules":[],"idle_timout":1}"#,
-        ] {
-            assert!(matches!(
-                first.set_policy(invalid.into()).await,
-                Err(DriverError::Configuration { .. })
-            ));
-        }
-        assert_eq!(first.daemon_status().await.unwrap().grant_count, 1);
-        first.set_policy(DENY.into()).await.unwrap();
-        assert_eq!(first.daemon_status().await.unwrap().grant_count, 0);
-        assert_eq!(
-            probe(first.clone()).await.error_code.as_deref(),
-            Some("permission_denied")
-        );
-        assert!(!probe(second.clone()).await.is_error);
-        let inventory = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
-        assert_eq!(
-            inventory(first.list_tools_json().await.unwrap())["tools"],
-            serde_json::json!([])
-        );
-        let list = inventory(second.list_tools_json().await.unwrap());
-        assert!(list["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["name"] != "set_policy" && t["name"] != "status"));
-        first.set_policy(ALLOW.into()).await.unwrap();
-        assert!(!probe(first.clone()).await.is_error);
-
-        for content in [
-            Some(
-                r#"{"rules":[{"tool":"*","decision":"allow"}],"excluded_apps":{"exclude_pids":[42]}}"#,
-            ),
-            Some("{"),
-            None,
-            Some(DENY),
-        ] {
-            match content {
-                Some(bytes) => fs::write(&policy, bytes).unwrap(),
-                None => fs::remove_file(&policy).unwrap(),
-            }
-            for driver in [&first, &second] {
-                let result = probe(driver.clone()).await;
-                assert_eq!(
-                    result.error_code.as_deref(),
-                    Some("permission_denied"),
-                    "{}",
-                    result.raw_json
-                );
-                if content.is_some_and(|s| s.contains("excluded_apps")) {
-                    assert!(result.raw_json.contains("exclusion_unavailable"));
-                }
-            }
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        fs::write(&policy, ALLOW).unwrap();
-        assert!(!probe(first.clone()).await.is_error);
-        assert!(!probe(second.clone()).await.is_error);
-        grant();
-        first.shutdown().await.unwrap();
-        second.shutdown().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while client.grant_count() != 0
-                || !permissions
-                    .operator_client()
-                    .is_ok_and(|c| Arc::ptr_eq(&c, &permissions.local))
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("EOF must detach both clients and clear their grants");
-        assert_eq!(
-            sdk.operator_sessions_json()["sessions"],
-            serde_json::json!([])
-        );
-        assert!(matches!(
-            first.daemon_status().await,
-            Err(DriverError::Shutdown)
-        ));
-        daemon.stop().await;
-    }
-
     /// A pending gate answers `permissions_pending` even for an unknown tool,
     /// an ended session or a call authorization would refuse. Each of those
     /// keeps its own answer once the gate opens.
@@ -1356,14 +1160,15 @@ mod permission_gate_tests {
             refusal_code(&refused.result.unwrap()),
             Some("session_ended")
         );
-        let refused = daemon.send(unknown()).await;
-        assert_eq!(refused.exit_code, Some(64));
-        assert_eq!(refused.error.as_deref(), Some("Unknown tool: no_such_tool"));
-        let refused = daemon.send(unauthorized()).await;
-        assert_eq!(
-            refusal_code(&refused.result.unwrap()),
-            Some("permission_denied")
-        );
+        for (request, code, text) in [
+            (unknown(), 64, "Unknown tool: no_such_tool"),
+            (unauthorized(), 1, "own authorization process"),
+        ] {
+            let refused = daemon.send(request).await;
+            assert_eq!(refused.exit_code, Some(code), "{:?}", refused.error);
+            let error = refused.error.unwrap();
+            assert!(error.contains(text), "{error}");
+        }
         let open = daemon.send(probe(None)).await;
         assert!(open.ok, "{:?}", open.error);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1406,54 +1211,19 @@ mod permission_gate_tests {
     }
 
     #[tokio::test]
-    async fn resume_preserves_the_first_deadline_and_issues_a_fresh_binding() {
-        use super::{detach_trusted_connection, resume_trusted_connection, TrustedResumeRegistry};
-        let _guard = crate::test_runtime_lock().lock().await;
-        let (driver, sdk, _) = crate::probe_sdk().await;
-        let options = cua_driver_sdk::TrustedSessionOptions {
-            public_session: "ttl-test".into(),
-            policy: Some(
-                r#"{"ttl":1,"rules":[{"tool":"list_windows","decision":"allow"}]}"#.into(),
-            ),
-        };
-        let registry = TrustedResumeRegistry::default();
-        let first = bind_trusted_connection(&sdk, options).unwrap();
-        let key = first.resume_credential.clone();
-        detach_trusted_connection(&registry, first).await;
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let second = resume_trusted_connection(&sdk, &registry, &key)
-            .await
-            .unwrap();
-        assert_ne!(key, second.resume_credential);
-        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
-        let result = second
-            .session
-            .call_tool("list_windows".into(), "{}".into())
-            .await
-            .unwrap();
-        assert_eq!(result.error_code.as_deref(), Some("permission_denied"));
-        let key = second.resume_credential.clone();
-        detach_trusted_connection(&registry, second).await;
-        assert_eq!(
-            resume_trusted_connection(&sdk, &registry, &key)
-                .await
-                .err()
-                .as_deref(),
-            Some("trusted session resume credential expired")
-        );
-        driver.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn trusted_session_call_waits_for_the_permission_gate() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (driver, sdk, calls) = crate::probe_sdk().await;
         let options = cua_driver_sdk::TrustedSessionOptions {
             public_session: "pending-trusted".into(),
-            policy: None,
+            mode: cua_driver_sdk::SessionPermissionMode::Standard,
+            ttl_seconds: 60,
+            idle_ttl_seconds: 30,
+            capability_manifest_path: None,
         };
         // The `trusted_session_call` arm calls this bound session directly.
-        let connection = bind_trusted_connection(&sdk, options).expect("bind trusted session");
+        let connection = bind_trusted_connection(&sdk, options, "trusted-pending".into())
+            .expect("bind trusted session");
         let call = || {
             connection
                 .session
@@ -1481,6 +1251,7 @@ mod permission_gate_tests {
 #[cfg(test)]
 mod trusted_resume_tests {
     use super::{take_trusted_resume_record, TrustedResumeRecord, TrustedResumeRegistry};
+    use cua_driver_sdk::{SessionPermissionMode, TrustedSessionOptions};
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1488,11 +1259,14 @@ mod trusted_resume_tests {
 
     fn record(expires_at: Instant, transport_session: &str) -> TrustedResumeRecord {
         TrustedResumeRecord {
-            request: super::DelegatedSessionRequest {
+            options: TrustedSessionOptions {
                 public_session: "public-test".into(),
-                policy: cua_driver_core::Policy::allow_all(),
-                transport_session: transport_session.into(),
+                mode: SessionPermissionMode::Standard,
+                ttl_seconds: 60,
+                idle_ttl_seconds: 30,
+                capability_manifest_path: None,
             },
+            transport_session: transport_session.into(),
             expires_at,
         }
     }
@@ -1518,7 +1292,7 @@ mod trusted_resume_tests {
         let live = take_trusted_resume_record(&registry, "live")
             .await
             .expect("live credential is consumed once");
-        assert_eq!(live.request.transport_session, "live-lease");
+        assert_eq!(live.transport_session, "live-lease");
         let replay = take_trusted_resume_record(&registry, "live")
             .await
             .expect_err("consumed credential must not replay");
@@ -1543,6 +1317,8 @@ mod display_frame_metadata_tests {
         let without = without.result.unwrap();
         assert!(without.get("display_frame_handoff").is_none());
         assert!(without.get("display_frame_info_version").is_none());
+        assert!(without.get("window_frame_handoff").is_none());
+        assert!(without.get("window_frame_info_version").is_none());
 
         let (custom_service, _) = Service::new(Arc::clone(&sdk));
         let custom_service =
@@ -1553,6 +1329,8 @@ mod display_frame_metadata_tests {
         let with = with.result.unwrap();
         assert_eq!(with["display_frame_handoff"], true);
         assert_eq!(with["display_frame_info_version"], 1);
+        assert_eq!(with["window_frame_handoff"], true);
+        assert_eq!(with["window_frame_info_version"], 1);
     }
 
     #[test]
@@ -1593,6 +1371,69 @@ mod display_frame_metadata_tests {
             );
         }
     }
+
+    #[test]
+    fn handoff_keeps_only_valid_window_frame_info() {
+        use cua_driver_core::daemon::DaemonRequest;
+        let valid = serde_json::json!({
+            "version": 1,
+            "window": {
+                "window_id": 42, "pid": 1234, "layer": 0,
+                "x": 10.0, "y": 20.0, "width": 400.0, "height": 300.0
+            },
+            "pixel_width": 800,
+            "pixel_height": 600,
+            "scale": 2.0,
+            "captured_uptime_ns": 99_000_000u64
+        });
+        let request = |info: Option<serde_json::Value>| DaemonRequest {
+            window_frame_path: Some("/var/tmp/sockdir/stage/window.png".into()),
+            window_frame_info: info,
+            ..DaemonRequest::new("call")
+        };
+        let root = PathBuf::from("/var/tmp/sockdir");
+        let path = "/var/tmp/sockdir/stage/window.png";
+
+        let with = super::window_frame_handoff(root.clone(), path, &request(Some(valid.clone())));
+        assert_eq!(with.root, root);
+        assert_eq!(with.path, PathBuf::from(path));
+        assert_eq!(with.info.expect("valid info kept").pixel_width, 800);
+
+        let mut unsupported = valid;
+        unsupported["version"] = serde_json::json!(2);
+        for info in [None, Some(unsupported), Some(serde_json::json!("x"))] {
+            let handoff = super::window_frame_handoff(root.clone(), path, &request(info));
+            assert_eq!(handoff.info, None);
+            assert_eq!(handoff.path, PathBuf::from(path));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_with_frame_handoffs_preserves_both_when_present() {
+        use cua_driver_core::desktop_state::{
+            spawn_blocking, Dispatch, DisplayFrameHandoff, WindowFrameHandoff,
+        };
+        let root = PathBuf::from("/var/tmp/sockdir");
+        let win = WindowFrameHandoff {
+            root: root.clone(),
+            path: root.join("stage/window.png"),
+            info: None,
+        };
+        let disp = DisplayFrameHandoff {
+            root: root.clone(),
+            path: root.join("stage/display.png"),
+            info: None,
+        };
+        let (got_w, got_d) =
+            super::run_with_frame_handoffs(Some(win.clone()), Some(disp.clone()), async {
+                let w = spawn_blocking(Dispatch::take_window_frame).await.unwrap();
+                let d = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
+                (w, d)
+            })
+            .await;
+        assert_eq!(got_w, Some(win));
+        assert_eq!(got_d, Some(disp));
+    }
 }
 
 #[cfg(test)]
@@ -1601,12 +1442,21 @@ mod service_authorization_status_tests {
 
     #[test]
     fn only_an_embedded_authenticated_service_reports_binding_ready() {
-        let permissions = cua_driver_core::driver::Permissions::default();
-        for trusted in [false, true] {
-            let mut status = serde_json::json!({});
-            service_authorization_status(&permissions.local, trusted, &mut status);
-            assert_eq!(status["trusted_session_binding"], trusted);
-            assert_eq!(status["active_grants"], serde_json::json!([]));
-        }
+        let standalone = service_authorization_status(false);
+        assert_eq!(standalone["session_mode_delegation_ready"], false);
+        #[cfg(target_os = "macos")]
+        assert_eq!(standalone["capture_ready"], false);
+
+        let embedded = service_authorization_status(true);
+        assert_eq!(embedded["session_mode_delegation_enabled"], true);
+        assert_eq!(embedded["session_mode_delegation_ready"], true);
+        assert_eq!(
+            embedded["session_mode_delegation_blocker"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            embedded["session_mode_binding"],
+            "authenticated_embedded_host_connection"
+        );
     }
 }

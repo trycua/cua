@@ -26,20 +26,22 @@ pub(crate) use cache::{
     thread_ipc_counters_for_test, thread_presence_lookups_for_test, WINDOW_CACHE_TEST_LOCK,
 };
 pub(crate) use covering::{
-    is_visible_window, same_app_surface_over_in, same_app_surface_over_targeted, window_covering,
-    Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
+    front_window_at, is_visible_window, press_cover, same_app_surface_over_in,
+    same_app_surface_over_targeted, window_covering, Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
 };
 #[cfg(test)]
 pub(crate) use services::{
     has_cached_panel_negative_for_test, has_cached_panel_service_windows_for_test,
-    seed_panel_negative_for_test, seed_panel_service_windows_for_test, TestPanelServiceGate,
+    seed_panel_negative_for_test, seed_panel_service_windows_for_test, PanelCheckSource,
+    PanelPrewarmOutcome, TestPanelServiceGate,
 };
 pub(crate) use services::{
     invalidate_panel_negative_cache, invalidate_panel_negative_for_pid,
     invalidate_panel_negative_window, is_bounds_indicator_shaped, is_description_indicator_shaped,
-    is_indicator_shaped, is_open_save_panel_within, panel_key_recipient,
-    prewarm_panel_service_cache, prewarm_panel_service_for_pid, prewarm_panel_service_if_single,
-    window_sharing_indicator_ids, window_sharing_indicator_ids_in, PanelRoute,
+    is_indicator_shaped, is_open_save_panel_for_request_within, is_open_save_panel_within,
+    panel_key_recipient, prewarm_panel_classification, prewarm_panel_service_cache,
+    prewarm_panel_service_for_pid, prewarm_panel_service_if_single, window_sharing_indicator_ids,
+    window_sharing_indicator_ids_in, PanelCheckMeta, PanelRoute,
 };
 
 use crate::input::skylight::SpaceQuery;

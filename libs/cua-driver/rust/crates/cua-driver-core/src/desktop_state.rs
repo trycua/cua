@@ -73,6 +73,7 @@ tokio::task_local! {
 /// The SDK executor and native blocking workers carry this in memory. The
 /// outer request alone owns cancellation. Cloning the watch cannot extend it.
 type DisplayFrameSlot = Arc<std::sync::Mutex<Option<DisplayFrameHandoff>>>;
+type WindowFrameSlot = Arc<std::sync::Mutex<Option<WindowFrameHandoff>>>;
 
 /// A caller-staged display frame for one `get_window_state` request.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +84,17 @@ pub struct DisplayFrameHandoff {
     pub path: std::path::PathBuf,
     /// Validated metadata captured with the frame, if the caller sent any.
     pub info: Option<crate::display_frame_info::DisplayFrameInfo>,
+}
+
+/// A caller-staged single-window frame for one `get_window_state` request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowFrameHandoff {
+    /// The socket directory the frame must sit beneath.
+    pub root: std::path::PathBuf,
+    /// The staged frame file.
+    pub path: std::path::PathBuf,
+    /// Validated metadata captured with the frame, if the caller sent any.
+    pub info: Option<crate::window_frame_info::WindowFrameInfo>,
 }
 
 /// One receiver per call. A late native worker cannot reach another call's
@@ -126,6 +138,7 @@ pub struct Dispatch {
     pub(crate) window_report: Option<Arc<crate::window_observation::WindowReport>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
     display_frame: Option<DisplayFrameSlot>,
+    window_frame: Option<WindowFrameSlot>,
     frame_sink: Option<FrameSink>,
     replay: Option<Arc<OnceLock<CaptureCheck>>>,
 }
@@ -291,6 +304,28 @@ impl Dispatch {
             .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
     }
 
+    /// Attach a single-use window-frame handoff to the current request scope
+    /// so a blocking window capture worker spawned via [`spawn_blocking`] can
+    /// consume it at most once.
+    pub fn with_window_frame_handoff<F: Future>(
+        handoff: WindowFrameHandoff,
+        future: F,
+    ) -> impl Future<Output = F::Output> {
+        let mut context = Self::current();
+        context.window_frame = Some(Arc::new(std::sync::Mutex::new(Some(handoff))));
+        context.scope(future)
+    }
+
+    /// Take the single-use window-frame handoff attached to the current
+    /// request scope, returning `None` if absent or already consumed.
+    pub fn take_window_frame() -> Option<WindowFrameHandoff> {
+        CURRENT
+            .try_with(|d| d.window_frame.clone())
+            .ok()
+            .flatten()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+    }
+
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
         CURRENT.scope(self, future)
     }
@@ -310,7 +345,7 @@ pub fn spawn_blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod frame_tests {
-    use super::{spawn_blocking, Dispatch, DisplayFrameHandoff};
+    use super::{spawn_blocking, Dispatch, DisplayFrameHandoff, WindowFrameHandoff};
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -371,6 +406,39 @@ mod frame_tests {
         .await;
         assert_eq!(first, Some(handoff));
         assert_eq!(second, None);
+        assert_eq!(Dispatch::take_display_frame(), None);
+    }
+
+    #[tokio::test]
+    async fn window_frame_handoff_propagates_to_spawn_blocking_and_is_single_use() {
+        assert_eq!(Dispatch::take_window_frame(), None);
+        let root = PathBuf::from("/var/tmp/sockdir");
+        let window_handoff = WindowFrameHandoff {
+            root: root.clone(),
+            path: PathBuf::from("/var/tmp/sockdir/stage/window.png"),
+            info: None,
+        };
+        let display_handoff = DisplayFrameHandoff {
+            root,
+            path: PathBuf::from("/var/tmp/sockdir/stage/display.png"),
+            info: None,
+        };
+        let (w1, w2, d1, d2) = Dispatch::with_window_frame_handoff(window_handoff.clone(), async {
+            Dispatch::with_display_frame(display_handoff.clone(), async {
+                let w1 = spawn_blocking(Dispatch::take_window_frame).await.unwrap();
+                let w2 = spawn_blocking(Dispatch::take_window_frame).await.unwrap();
+                let d1 = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
+                let d2 = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
+                (w1, w2, d1, d2)
+            })
+            .await
+        })
+        .await;
+        assert_eq!(w1, Some(window_handoff));
+        assert_eq!(w2, None);
+        assert_eq!(d1, Some(display_handoff));
+        assert_eq!(d2, None);
+        assert_eq!(Dispatch::take_window_frame(), None);
         assert_eq!(Dispatch::take_display_frame(), None);
     }
 }

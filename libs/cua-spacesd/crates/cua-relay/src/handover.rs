@@ -39,6 +39,14 @@ pub fn lock_path(dir: &Path) -> PathBuf {
     dir.join(LOCK_FILE)
 }
 
+/// The directory `file` is in (`.` for a bare name).
+pub fn dir_of(file: &Path) -> PathBuf {
+    match file.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// Exclusive ownership of a state directory, held until dropped or until
 /// the process exits.
 #[derive(Debug)]
@@ -101,6 +109,31 @@ impl StateLock {
         Ok(lock)
     }
 
+    /// Takes the lock of every directory in `dirs`, each once however it is
+    /// written, in one order for every relay, so two never wait for each
+    /// other. A directory that takes no lock file is an error before the
+    /// first wait: this relay could not run, so it must not take over.
+    pub async fn acquire_all(dirs: &[PathBuf]) -> std::io::Result<Vec<Self>> {
+        let mut real: Vec<PathBuf> = Vec::new();
+        for dir in dirs {
+            std::fs::create_dir_all(dir)?;
+            let dir = std::fs::canonicalize(dir)?;
+            if !real.contains(&dir) {
+                real.push(dir);
+            }
+        }
+        real.sort();
+        let paths: Vec<PathBuf> = real.iter().map(|dir| lock_path(dir)).collect();
+        for path in &paths {
+            Self::open(path)?;
+        }
+        let mut locks = Vec::new();
+        for path in &paths {
+            locks.push(Self::acquire(path).await?);
+        }
+        Ok(locks)
+    }
+
     /// The lock file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -120,6 +153,35 @@ pub async fn serve_health(listener: tokio::net::TcpListener) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_file_name_is_in_the_current_directory() {
+        assert_eq!(dir_of(Path::new("relay.json")), Path::new("."));
+        assert_eq!(dir_of(Path::new("a/relay.json")), Path::new("a"));
+    }
+
+    #[tokio::test]
+    async fn every_directory_is_locked_once_in_one_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        for dirs in [[a.clone(), b.clone(), a.clone()], [b.clone(), a.clone(), b]] {
+            let locks = StateLock::acquire_all(&dirs).await.unwrap();
+            let held: Vec<_> = locks
+                .iter()
+                .map(|l| l.path().parent().unwrap().file_name().unwrap())
+                .collect();
+            assert_eq!(held, ["a", "b"]);
+        }
+        // A directory that takes no lock file: refused without waiting for
+        // the other one, which a running relay owns.
+        let _running = StateLock::acquire(&lock_path(&a)).await.unwrap();
+        let bad = dir.path().join("c");
+        std::fs::create_dir_all(lock_path(&bad)).unwrap();
+        let both = [a, bad];
+        let refused = StateLock::acquire_all(&both);
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(5), refused).await;
+        assert!(refused.expect("did not wait").is_err());
+    }
 
     #[test]
     fn one_owner_at_a_time() {

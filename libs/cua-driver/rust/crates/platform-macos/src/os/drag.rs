@@ -9,6 +9,7 @@ use super::{
     cursor::{pointer_location, resolve_cursor_key},
     foreground::{self, Front, Guard},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
+    helper_surface::Hit,
     pixel_route::{self, PointerGesture},
     px_frame,
     refuse::{bad_argument, needs_window},
@@ -148,6 +149,9 @@ impl Native {
             pixel_route::resolve(pid, Some(wid), PointerGesture::Other).await?;
             let (x, y) = waypoints[0].screen;
             windows = cover::refuse_point_under_own_popup(pid, wid, x, y, windows).await?;
+            // What takes the button down gets the whole gesture.
+            let hit = Hit::at(input.call.prompt, (pid, wid), (x, y)).await?;
+            hit.refuse_mouse((pid, wid))?;
         }
         Ok(DragAim {
             window: wid,
@@ -249,6 +253,7 @@ impl Native {
 impl Native {
     fn real_drag(&self, front: &Guard, act: &Act) -> anyhow::Result<DeliveryOutcome> {
         let (pid, prompt) = (act.input.pid as i32, act.input.call.prompt);
+        front.await_reachable(prompt, act.aim.from().screen)?;
         front.send(|| {
             posted(self, act, |gesture, observe| {
                 drag_foreground(prompt, gesture, observe)

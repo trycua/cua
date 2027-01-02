@@ -60,6 +60,11 @@ pub struct ControlState {
     /// The relay answered that it has no mesh coordinator (it was turned
     /// off), until it is welcomed again.
     pub unsupported: bool,
+    /// Why the relay forwards no packets for now, as it last said on this
+    /// connection ([`ServerMsg::RelayUnavailable`]); cleared once it has not
+    /// repeated it for a while. Direct paths still work;
+    /// see [`crate::Mesh::relay_unavailable`].
+    pub relay_unavailable: Option<String>,
     /// Connections made since start.
     pub connects: u64,
     /// The [`ClientMsg::Usage`] version the coordinator meters (0: none).
@@ -651,6 +656,7 @@ async fn session(
     let (out_tx, mut out_rx) = mpsc::channel::<ClientMsg>(64);
     let (relay_tx, mut relay_rx) = mpsc::channel::<(PublicKey, Vec<u8>)>(2048);
     *control.out.lock().expect("out") = Some(out_tx.clone());
+    engine.release_relay();
     engine.set_relay(Some(relay_tx));
     control.state.send_modify(|s| {
         s.connected = true;
@@ -660,6 +666,7 @@ async fn session(
         s.last_error = None;
         s.denied = None;
         s.unsupported = false;
+        s.relay_unavailable = None;
         s.connects += 1;
         s.usage = usage;
     });
@@ -785,6 +792,21 @@ fn handle(
             reason,
         } => control.finish_pair(&machine_id, if ok { Ok(()) } else { Err(reason) }),
         ServerMsg::Pong | ServerMsg::Challenge { .. } | ServerMsg::Welcome { .. } => {}
+        ServerMsg::RelayUnavailable {
+            code,
+            message,
+            resets_at,
+        } => {
+            engine.hold_relay();
+            control.state.send_if_modified(|s| {
+                let news = s.relay_unavailable.as_ref() != Some(&message);
+                if news {
+                    tracing::warn!(%code, %message, resets_at, "the relay forwards no packets");
+                    s.relay_unavailable = Some(message);
+                }
+                news
+            });
+        }
         ServerMsg::Error { message } => {
             tracing::warn!(%message, "mesh coordinator error");
             ended.server_error = Some(message);
@@ -1195,6 +1217,42 @@ mod tests {
         let _ = rx.try_recv();
         control.usage_reconnected();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_forwards_nothing_keeps_the_session_and_the_map() {
+        let grant = proto::Grant {
+            user: "ada".into(),
+            account: "acct".into(),
+            role: "owner".into(),
+            ..proto::Grant::default()
+        };
+        let peer = listed(Some(grant));
+        let then = vec![
+            ServerMsg::RelayUnavailable {
+                code: "relay_monthly_limit_reached".into(),
+                message: "relay monthly limit reached".into(),
+                resets_at: Some(1_798_761_600),
+            },
+            ServerMsg::Netmap {
+                peers: vec![peer.clone()],
+            },
+        ];
+        let url = coordinator(Mode::Account, then, true).await;
+        let n = start(config(url, crate::static_auth(Vec::new()))).await;
+        n.until("the map after the notice", |s| s.connected && s.has_netmap)
+            .await;
+        let state = n.control.state.borrow().clone();
+        assert_eq!(
+            state.relay_unavailable.as_deref(),
+            Some("relay monthly limit reached")
+        );
+        assert_eq!((state.denied, state.last_error), (None, None));
+        assert!(n.engine.peer(&peer.node_key).is_some());
+        // The node was started pinned to the relay.
+        assert!(n.engine.relay_held() && !n.engine.relay_only());
+        n.shutdown.cancel();
+        n.task.await.unwrap();
     }
 
     #[test]

@@ -21,7 +21,8 @@
 //!   token; the machine checks the proof and approves (the relay only
 //!   passes it along);
 //! - **distributes keys and endpoints** (the network map), recomputed when
-//!   any of that changes;
+//!   any of that changes, and sent to the nodes whose map it changes, on the
+//!   relay's monthly budget and at each account's own pace ([`crate::fair`]);
 //! - **relays packets** between two peers only, and only WireGuard or
 //!   disco ciphertext: it never holds a session key, so it cannot read
 //!   or alter a session;
@@ -82,12 +83,12 @@
 //! 4. `pairs`
 //! 5. `conns`
 //! 6. one leaf at a time: a connection's `allowed`, `joining`, `pending`,
-//!    `denied`, `pair_seen`, `new_nodes`, and the locks inside the directory,
-//!    the device store (its audit log too), `grants` and [`crate::erasure`],
-//!    which never call back into the mesh.
+//!    `denied`, `pair_seen`, `new_nodes`, `endpoint_changes`, `fair`, and the
+//!    locks inside the directory, the device store (its audit log too),
+//!    `grants`, [`crate::erasure`] and [`crate::egress`], which never call
+//!    back into the mesh.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::{Hash as _, Hasher as _};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -108,6 +109,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::devices::AuditEvent;
 use crate::directory::MACHINE_TOKEN_PREFIX;
+use crate::egress::{self, Class};
+use crate::fair;
 use crate::meter::MeterStream;
 use crate::oidc::Identity;
 use crate::server::{account_token, bearer, Machine, Registrant, Relay};
@@ -134,6 +137,15 @@ const QUEUE: usize = 1024;
 /// [`proto::MAX_RELAY_PACKET`], so their number alone would let a node that
 /// stops reading hold 64 MiB.
 const QUEUE_BYTES: usize = 2 << 20;
+/// The same over every connection, so that many nodes that stop reading
+/// cannot fill the relay's memory together.
+const QUEUES_BYTES: usize = 256 << 20;
+/// What a connection may queue though [`QUEUES_BYTES`] is spent: a node that
+/// reads keeps its queue this short, and does not lose packets to those that
+/// do not. Two of the largest packets.
+const QUEUE_SHARE_BYTES: usize = 2 * (proto::MAX_RELAY_PACKET + FRAME_HEAD);
+/// What [`proto::frame`] puts before a packet.
+const FRAME_HEAD: usize = 33;
 /// Most streams one usage report may hold open for one peer.
 const MAX_OPEN_PER_PEER: u32 = 64;
 /// How often a machine's metered mesh sessions are checked for relayed
@@ -195,6 +207,41 @@ enum LimitedLog {
 /// ([`FORGET_AFTER_SECS`], 30 days), so minutes of it lost to a crash do
 /// not matter; a clean shutdown writes it anyway.
 pub const LAST_SEEN_SAVE_EVERY: Duration = Duration::from_secs(300);
+
+/// What a node says about itself goes into the network map of every peer. So
+/// each field has a fixed form or a small size (the keys are fixed by their
+/// type), and may change only so often: too little to carry traffic.
+///
+/// Hex digits of a [`ClientMsg::Hello`]'s `quic_pin`, a SHA-256.
+const QUIC_PIN_LEN: usize = 64;
+/// Characters of a display name that are passed on.
+const NAME_MAX: usize = 64;
+/// Endpoints of a node that are passed on.
+const MAX_ENDPOINTS: usize = 32;
+/// Times a node may change its endpoints per [`CONNECT_WINDOW`], over all its
+/// connections and with what it says when it connects. A node looks for changes every 2 seconds and rarely finds
+/// one; past this the latest ones wait for their turn.
+const MAX_ENDPOINT_CHANGES_PER_WINDOW: usize = 20;
+
+/// Least time between two [`ServerMsg::RelayUnavailable`] notices to a node.
+const UNAVAILABLE_NOTICE_EVERY: Duration = Duration::from_secs(30);
+/// Discovery packets one node may send each peer through the relay past its
+/// traffic budget: the engine sends one call-me-maybe every 5 seconds, and a
+/// few more when its endpoints change.
+const DISCOVERY_PER_SEC: f64 = 1.0;
+const DISCOVERY_BURST: f64 = 16.0;
+/// Pairing requests one connection may have passed on.
+const PAIRING_PER_SEC: f64 = 1.0;
+const PAIRING_BURST: f64 = 32.0;
+/// A pairing proof is a hex HMAC-SHA256.
+const PAIR_PROOF_LEN: usize = 64;
+/// Characters of a machine's reason for a pairing answer that are passed on.
+const PAIR_REASON_MAX: usize = 200;
+/// Longest machine id a pairing may name.
+const PAIR_ID_MAX: usize = 128;
+/// The longest pairing answer: both texts (a character takes at most 6 bytes
+/// in JSON) and the message around them.
+const PAIR_ANSWER_MAX: usize = 6 * (PAIR_REASON_MAX + PAIR_ID_MAX) + 128;
 
 /// Per-connection WebSocket read buffer: room for a few relayed packets
 /// (a larger message grows it for that read).
@@ -475,6 +522,16 @@ impl Node {
     }
 }
 
+/// Whether `pin` has the form of a [`ClientMsg::Hello`]'s `quic_pin`.
+fn is_quic_pin(pin: &str) -> bool {
+    pin.len() == QUIC_PIN_LEN && pin.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The part of a display name that is passed on.
+fn short_name(name: &str) -> String {
+    name.chars().take(NAME_MAX).collect()
+}
+
 /// Whether `MeshState::encode` persists a node with these attributes.
 fn is_stored(ephemeral: bool, owner: &Owner, paired: bool) -> bool {
     !ephemeral && (*owner != Owner::Static || paired)
@@ -487,11 +544,90 @@ struct Persisted {
     pairs: Vec<(String, PublicKey)>,
 }
 
+/// What waits in one connection's queue, apart from small control messages
+/// (their number is bounded by [`QUEUE`]).
+#[derive(Default)]
+struct Queued {
+    /// Bytes of relayed packets (see [`QUEUE_BYTES`]).
+    packets: AtomicUsize,
+    /// The same over every connection.
+    all: Arc<AtomicUsize>,
+    /// A network map waits. One may be large, and the next replaces it, so a
+    /// node that does not read is not queued another.
+    netmap: AtomicBool,
+}
+
+impl Queued {
+    fn new(all: &Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::new(Self {
+            all: all.clone(),
+            ..Self::default()
+        })
+    }
+
+    /// Room for a packet of `bytes`, if there is any.
+    fn packet(self: &Arc<Self>, bytes: usize) -> Option<Waiting> {
+        let held = self
+            .packets
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes).filter(|n| *n <= QUEUE_BYTES)
+            })
+            .ok()?;
+        let all = self.all.fetch_add(bytes, Ordering::AcqRel);
+        // Gives both back when it does not fit after all.
+        let waiting = Waiting::Packet(self.clone(), bytes);
+        (all + bytes <= QUEUES_BYTES || held + bytes <= QUEUE_SHARE_BYTES).then_some(waiting)
+    }
+
+    /// The place of the one network map, if it is free.
+    fn netmap(self: &Arc<Self>) -> Option<Waiting> {
+        let free = !self.netmap.swap(true, Ordering::AcqRel);
+        free.then(|| Waiting::Netmap(self.clone()))
+    }
+}
+
+/// A message counted in [`Queued`] until this is dropped. It goes with the
+/// message, so it is given back however that leaves the queue.
+enum Waiting {
+    Packet(Arc<Queued>, usize),
+    Netmap(Arc<Queued>),
+}
+
+impl Waiting {
+    /// `data`, counted for as long as it is held.
+    fn with(self, data: Vec<u8>) -> bytes::Bytes {
+        struct Held(Vec<u8>, #[allow(dead_code)] Waiting);
+        impl AsRef<[u8]> for Held {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        bytes::Bytes::from_owner(Held(data, self))
+    }
+
+    /// `message` as text, counted for as long as it is held.
+    fn text(self, message: String) -> Message {
+        let text = axum::extract::ws::Utf8Bytes::try_from(self.with(message.into_bytes()));
+        Message::Text(text.expect("it was a String"))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        match self {
+            Self::Packet(queued, bytes) => {
+                queued.packets.fetch_sub(*bytes, Ordering::AcqRel);
+                queued.all.fetch_sub(*bytes, Ordering::AcqRel);
+            }
+            Self::Netmap(queued) => queued.netmap.store(false, Ordering::Release),
+        }
+    }
+}
+
 struct Conn {
     tx: mpsc::Sender<Message>,
-    /// Bytes of relayed packets in `tx` (see [`QUEUE_BYTES`]); the writer
-    /// takes them off once they are sent.
-    queued: Arc<AtomicUsize>,
+    /// What waits in `tx`.
+    queued: Arc<Queued>,
     /// Who this connection authenticated as (its node may meanwhile be
     /// registered again by a newer one).
     owner: Owner,
@@ -504,15 +640,17 @@ struct Conn {
     since: Instant,
     /// Peer keys this node may send relayed packets to.
     allowed: Arc<RwLock<HashSet<PublicKey>>>,
-    /// Hash of the last network map successfully queued to `tx` (`None` until
-    /// the initial map has been queued, so a `0` hash or a transiently full
-    /// queue never suppresses delivery).
-    netmap_hash: Option<u64>,
-    /// Whether the most recent delivery attempt deferred because `tx` was full.
+    /// The last network map queued to `tx` (`None` until the first one was).
+    netmap: Option<Arc<fair::Map>>,
+    /// Whether the most recent delivery attempt deferred because `tx` was
+    /// full, the map before it still waited there, or the budget's next block
+    /// was being saved.
     /// Only the `false -> true` transition kicks an immediate recompute so a
     /// persistently stalled client falls back to the 2 s periodic tick instead
     /// of pinning the relay in a ~4 Hz full-fleet recompute loop.
     netmap_deferred: bool,
+    /// Its map changed and waits for its account's pace or the budget.
+    netmap_held: bool,
 }
 
 impl Conn {
@@ -531,8 +669,9 @@ impl Conn {
             generation,
             since: Instant::now(),
             allowed,
-            netmap_hash: None,
+            netmap: None,
             netmap_deferred: false,
+            netmap_held: false,
         }
     }
 
@@ -605,6 +744,8 @@ pub struct MeshState {
     nodes: Mutex<HashMap<PublicKey, Node>>,
     pairs: Mutex<BTreeSet<(String, PublicKey)>>,
     conns: Mutex<HashMap<PublicKey, Conn>>,
+    /// Bytes of relayed packets queued over every connection.
+    queued: Arc<AtomicUsize>,
     pending: Mutex<HashMap<String, PendingPair>>,
     joining: Mutex<HashMap<u64, (String, String)>>,
     /// Held while the registry is encoded and written, so an older snapshot
@@ -641,12 +782,23 @@ pub struct MeshState {
     /// When each registrant ([`Owner::registrant`]) lately added a node to the
     /// registry.
     new_nodes: Mutex<Recent<String>>,
+    /// When each node changed its endpoints lately.
+    endpoint_changes: Mutex<Recent<PublicKey>>,
     /// Connects turned away for coming too often since start.
     reconnects_limited: AtomicU64,
     /// Duration of the most recent network map recomputation in microseconds.
     recompute_last_us: AtomicU64,
-    /// Network maps deferred for retry because the connection's queue was full.
+    /// Network maps deferred for retry because the connection's queue was full
+    /// or the budget's next block was being saved.
     netmap_deferred: AtomicU64,
+    /// Network maps held back ([`fair`]) since start.
+    netmap_held: AtomicU64,
+    /// What each account's maps and discovery packets used lately.
+    fair: Mutex<fair::Ledger>,
+    hashes: fair::Hashes,
+    /// Network maps written out as JSON since start.
+    #[cfg(test)]
+    netmaps_written: AtomicU64,
     /// Per node: when its refusals were last logged, and how many came since.
     limited_logs: Mutex<HashMap<PublicKey, (Instant, u64)>>,
     /// Where write failures are counted and reported.
@@ -670,6 +822,13 @@ impl std::fmt::Debug for MeshState {
 }
 
 impl MeshState {
+    /// A network map is about to be written out.
+    #[cfg(test)]
+    fn note_written(&self) {
+        assert!(self.fair.try_lock().is_ok(), "the ledger is locked");
+        self.netmaps_written.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Loads the registry from `path` (missing: empty).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Self> {
         Self::open_with(path, Arc::default())
@@ -695,6 +854,9 @@ impl MeshState {
             .nodes
             .into_iter()
             .filter(|n| !n.ephemeral && n.last_seen + FORGET_AFTER_SECS > now)
+            // Registered before pins were checked. No peer can connect to it,
+            // and it is known again once it says a real one.
+            .filter(|n| is_quic_pin(&n.quic_pin))
             .map(|mut n| {
                 // Registries written before endpoints stopped being
                 // persisted still carry them.
@@ -716,6 +878,7 @@ impl MeshState {
             dirty: Notify::new(),
             relayed_bytes: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            queued: Arc::default(),
             pair_seen: Mutex::new(HashMap::new()),
             usage_reports: AtomicU64::new(0),
             usage_rejected: AtomicU64::new(0),
@@ -725,9 +888,15 @@ impl MeshState {
             connects: Mutex::default(),
             account_connects: Mutex::default(),
             new_nodes: Mutex::default(),
+            endpoint_changes: Mutex::default(),
             reconnects_limited: AtomicU64::new(0),
             recompute_last_us: AtomicU64::new(0),
             netmap_deferred: AtomicU64::new(0),
+            netmap_held: AtomicU64::default(),
+            fair: Mutex::default(),
+            hashes: fair::Hashes::default(),
+            #[cfg(test)]
+            netmaps_written: AtomicU64::default(),
             limited_logs: Mutex::default(),
             storage,
             save_asked: AtomicU64::new(0),
@@ -1105,11 +1274,15 @@ impl MeshState {
              # HELP cua_relay_mesh_recompute_duration_seconds Duration of the last mesh network map recomputation.\n\
              # TYPE cua_relay_mesh_recompute_duration_seconds gauge\n\
              cua_relay_mesh_recompute_duration_seconds {recompute_secs:.6}\n\
-             # HELP cua_relay_mesh_netmap_deferred_total Mesh network maps deferred for retry because the outbound queue was full.\n\
+             # HELP cua_relay_mesh_netmap_deferred_total Mesh network maps deferred for retry because the outbound queue was full or the traffic count was being saved.\n\
              # TYPE cua_relay_mesh_netmap_deferred_total counter\n\
-             cua_relay_mesh_netmap_deferred_total {}\n",
+             cua_relay_mesh_netmap_deferred_total {}\n\
+             # HELP cua_relay_mesh_netmap_held_total Changed mesh network maps that had to wait because their account's changed too much or the monthly cap is reached.\n\
+             # TYPE cua_relay_mesh_netmap_held_total counter\n\
+             cua_relay_mesh_netmap_held_total {}\n",
             self.reconnects_limited.load(Ordering::Relaxed),
             self.netmap_deferred.load(Ordering::Relaxed),
+            self.netmap_held.load(Ordering::Relaxed),
         )
     }
 
@@ -1680,7 +1853,7 @@ fn peers_for(
                                     user: who.user,
                                     account: who.account,
                                     email: who.email,
-                                    name: who.name,
+                                    name: who.name.as_deref().map(short_name),
                                     role: role.as_str().to_owned(),
                                     device: device.map(str::to_owned),
                                 }),
@@ -1833,38 +2006,169 @@ fn peers_for(
     out
 }
 
-/// One connection's new network map, computed off the locks.
+/// What came of one connection's new network map.
+enum Delivered {
+    /// The node has it already.
+    Same,
+    Sent(fair::Map),
+    /// There was no room for it just now.
+    Deferred,
+    /// It waits for its turn ([`fair`]) or for the budget.
+    Held,
+}
+
+/// What one connection's entry in the table is updated with.
 struct MapUpdate {
     key: PublicKey,
     generation: u64,
-    /// The map to send and its hash, or why the connection is cut.
-    outcome: Result<(String, u64), (u16, &'static str)>,
+    /// Or why the connection is cut.
+    outcome: Result<Delivered, (u16, &'static str)>,
 }
 
-/// Queues `json` on `conn` when `hash` differs from the last queued map,
-/// updating `netmap_hash` only if `try_send` accepted it and tracking
-/// `conn.netmap_deferred`. Returns `true` when the map was deferred because
-/// `conn.tx` was full.
-fn deliver_netmap(conn: &mut Conn, json: String, hash: u64) -> bool {
-    if conn.netmap_hash == Some(hash) {
-        conn.netmap_deferred = false;
-        return false;
+/// Queues the network map `peers` on `tx` if it says anything else than
+/// `sent`, the last one queued there, and may be sent now. `shared`: whether
+/// the node is of an account, among others on this relay.
+///
+/// A map is written out only once it is paid for, and the ledger is locked
+/// only to look something up in it: neither a large map nor one that has to
+/// wait holds up a map that takes access away.
+fn deliver_netmap(
+    relay: &Relay,
+    tx: &mpsc::Sender<Message>,
+    queued: &Arc<Queued>,
+    sent: Option<&fair::Map>,
+    mut map: fair::Map,
+    mut peers: Vec<PeerInfo>,
+    shared: bool,
+) -> Delivered {
+    let budget = &relay.budget;
+    let now = budget.clock().now();
+    let ledger = || relay.mesh.fair.lock().expect("fair");
+    let mut reserve = None;
+    loop {
+        let Some(change) = map.change_since(sent) else {
+            return Delivered::Same;
+        };
+        let judged = ledger().judge(map, change, sent, reserve, now);
+        let Some(granted) = judged else {
+            return Delivered::Held;
+        };
+        let Ok(slot) = tx.try_reserve() else {
+            return if tx.is_closed() {
+                Delivered::Same
+            } else {
+                Delivered::Deferred
+            };
+        };
+        let Some(waiting) = queued.netmap() else {
+            return Delivered::Deferred;
+        };
+        if peers.len() != granted.map.len() {
+            peers.retain(|p| granted.map.has(&p.node_key));
+        }
+        if !peers.is_empty() {
+            let class = match reserve {
+                None => Class::Data,
+                Some(_) if granted.urgent => Class::Revocation,
+                Some(_) => Class::Map,
+            };
+            match budget.try_reserve(class, netmap_at_most(&peers)) {
+                Ok(paid) => {
+                    #[cfg(test)]
+                    relay.mesh.note_written();
+                    let json = serde_json::to_string(&ServerMsg::Netmap { peers });
+                    let json = json.expect("netmap json");
+                    budget.settle(paid, json.len());
+                    ledger().charge(&granted, egress::wire_bytes(json.len()), reserve, now);
+                    slot.send(waiting.text(json));
+                    return Delivered::Sent(granted.map);
+                }
+                Err(egress::Refusal::LimitReached { period, .. }) if reserve.is_none() => {
+                    reserve = Some(fair::Reserve {
+                        period,
+                        bytes: budget.reserve_bytes(),
+                        shared,
+                    });
+                    map = granted.map;
+                    continue;
+                }
+                Err(egress::Refusal::Claiming) if !(granted.urgent && budget.claims_fail()) => {
+                    return Delivered::Deferred;
+                }
+                Err(_) if !granted.urgent => return Delivered::Held,
+                // Who is left cannot be said: not even the reserve has room,
+                // or the disk takes no claims. A node that may have lost a
+                // peer is told that it has none.
+                Err(_) => {}
+            }
+        }
+        let none = ServerMsg::Netmap { peers: Vec::new() };
+        slot.send(waiting.text(serde_json::to_string(&none).expect("netmap json")));
+        return Delivered::Sent(granted.map.emptied());
     }
-    match conn.tx.try_send(Message::Text(json.into())) {
-        Ok(()) => {
-            conn.netmap_hash = Some(hash);
-            conn.netmap_deferred = false;
-            false
-        }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            conn.netmap_deferred = true;
-            true
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            conn.netmap_deferred = false;
-            false
-        }
-    }
+}
+
+/// The most the network map `peers` can take as JSON, without writing it.
+fn netmap_at_most(peers: &[PeerInfo]) -> usize {
+    const MAP: usize = r#"{"type":"netmap","peers":[]}"#.len();
+    // Every field, with the longest value of those of no more than so many.
+    const PEER: usize = concat!(
+        r#"{"node_key":"","disco_key":"","quic_pin":"","kind":"machine","machine_id":"","#,
+        r#""name":"","endpoints":[],"online":false,"version":4294967295,"grant":{"user":"","#,
+        r#""account":"","email":"","name":"","role":"","device":""}},"#
+    )
+    .len();
+    const KEY: usize = 44;
+    const V4: usize = r#""255.255.255.255:65535","#.len();
+    const V6: usize = r#""[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535","#.len();
+    let string = |s: &str| -> usize {
+        let escaped = |b| match b {
+            b'"' | b'\\' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        };
+        s.bytes().map(escaped).sum()
+    };
+    let maybe = |s: &Option<String>| s.as_deref().map_or(0, string);
+    let peer = |p: &PeerInfo| {
+        // Named, so that a field added to either type is not forgotten here.
+        let PeerInfo {
+            node_key: _,
+            disco_key: _,
+            quic_pin,
+            kind: _,
+            machine_id,
+            name,
+            endpoints,
+            online: _,
+            version: _,
+            grant,
+        } = p;
+        let endpoints = endpoints.iter().map(|e| if e.is_ipv4() { V4 } else { V6 });
+        let grant = grant.as_ref().map_or(0, |g| {
+            let Grant {
+                user,
+                account,
+                email,
+                name,
+                role,
+                device,
+            } = g;
+            string(user)
+                + string(account)
+                + maybe(email)
+                + maybe(name)
+                + string(role)
+                + maybe(device)
+        });
+        PEER + 2 * KEY
+            + string(quic_pin)
+            + maybe(machine_id)
+            + string(name)
+            + endpoints.sum::<usize>()
+            + grant
+    };
+    MAP + peers.iter().map(peer).sum::<usize>()
 }
 
 /// Recomputes every connection's network map and sends the ones that
@@ -1872,8 +2176,8 @@ fn deliver_netmap(conn: &mut Conn, json: String, hash: u64) -> bool {
 ///
 /// Blocking: it snapshots the relay's stores and runs indexed peer resolution
 /// on the blocking pool. The connection table is locked only to take a
-/// snapshot and to apply the result, never while maps are computed: every
-/// relayed packet looks its destination up in that table (CUA-2323).
+/// snapshot and to note the result, never while maps are computed and sent:
+/// every relayed packet looks its destination up in that table (CUA-2323).
 fn recompute(relay: &Relay) {
     recompute_at(relay, Instant::now());
 }
@@ -1890,7 +2194,11 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             conns.keys().copied().collect(),
             conns
                 .iter()
-                .map(|(k, c)| (*k, c.generation, c.since, c.allowed.clone()))
+                .map(|(k, c)| {
+                    let queue = (c.tx.clone(), c.queued.clone());
+                    let (allowed, netmap) = (c.allowed.clone(), c.netmap.clone());
+                    (*k, c.generation, c.since, allowed, queue, netmap)
+                })
                 .collect(),
         )
     };
@@ -1907,8 +2215,13 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             d.clone()
         };
         let inputs = MapInputs::gather(relay, &nodes, &pairs);
+        let accounts: HashMap<PublicKey, u64> = nodes
+            .iter()
+            .filter_map(|(k, n)| Some((*k, mesh.hashes.account(&n.owner.registrant()?))))
+            .collect();
+        let of = |key: &PublicKey| accounts.get(key).copied();
         let mut updates = Vec::with_capacity(conn_count);
-        for (key, generation, since, allowed) in conns {
+        for (key, generation, since, allowed, (tx, queued), sent) in conns {
             let Some(node) = nodes.get(&key) else {
                 continue;
             };
@@ -1941,13 +2254,18 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             // limit nowhere else, so the same rule holds for a modified client.
             peers.retain(|p| !denied.contains_key(&(key, p.node_key)));
             *allowed.write().expect("allowed") = peers.iter().map(|p| p.node_key).collect();
-            let json = serde_json::to_string(&ServerMsg::Netmap { peers }).expect("netmap json");
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            json.hash(&mut h);
-            let hash = h.finish();
-            update(Ok((json, hash)));
+            let map = mesh.hashes.map(of(&key), &peers, of);
+            let shared = match &node.owner {
+                Owner::Machine { registrant, .. } => is_account(registrant),
+                Owner::Account { .. } => true,
+                Owner::Static => false,
+            };
+            let sent = sent.as_deref();
+            update(Ok(deliver_netmap(
+                relay, &tx, &queued, sent, map, peers, shared,
+            )));
         }
-        let mut deferred = 0u64;
+        let (mut deferred, mut held) = (0u64, 0u64);
         let mut newly_deferred = false;
         {
             let mut conns = mesh.conns.lock().expect("conns");
@@ -1961,13 +2279,16 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
                     continue;
                 };
                 match u.outcome {
-                    Ok((json, hash)) => {
-                        let was_deferred = conn.netmap_deferred;
-                        if deliver_netmap(conn, json, hash) {
-                            deferred += 1;
-                            if !was_deferred {
-                                newly_deferred = true;
-                            }
+                    Ok(delivered) => {
+                        let now_deferred = matches!(delivered, Delivered::Deferred);
+                        let now_held = matches!(delivered, Delivered::Held);
+                        deferred += u64::from(now_deferred);
+                        newly_deferred |= now_deferred && !conn.netmap_deferred;
+                        held += u64::from(now_held && !conn.netmap_held);
+                        conn.netmap_deferred = now_deferred;
+                        conn.netmap_held = now_held;
+                        if let Delivered::Sent(map) = delivered {
+                            conn.netmap = Some(Arc::new(map));
                         }
                     }
                     Err((code, reason)) => {
@@ -1980,6 +2301,9 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
         }
         if deferred > 0 {
             mesh.netmap_deferred.fetch_add(deferred, Ordering::Relaxed);
+        }
+        if held > 0 {
+            mesh.netmap_held.fetch_add(held, Ordering::Relaxed);
         }
         if newly_deferred {
             mesh.changed();
@@ -2154,10 +2478,12 @@ impl Drop for MachineUsage {
     }
 }
 
+fn text(msg: &ServerMsg) -> Message {
+    Message::Text(serde_json::to_string(msg).expect("json").into())
+}
+
 fn send(tx: &mpsc::Sender<Message>, msg: &ServerMsg) {
-    let _ = tx.try_send(Message::Text(
-        serde_json::to_string(msg).expect("json").into(),
-    ));
+    let _ = tx.try_send(text(msg));
 }
 
 fn refuse(status: StatusCode, message: &str) -> Response {
@@ -2619,6 +2945,10 @@ fn register_node(relay: &Relay, joining: &Joining, mut node: Node) -> Result<Reg
                 }
             }
         }
+        // Until the session says where it can be reached now.
+        if let Some(old) = locks.nodes.get(&key) {
+            node.endpoints = old.endpoints.clone();
+        }
         let generation = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
         node.generation = generation;
         node.joining = true;
@@ -2752,6 +3082,12 @@ async fn session(
             .await;
         return;
     }
+    if !is_quic_pin(&quic_pin) {
+        let _ = sink
+            .send(error("the QUIC certificate pin is malformed"))
+            .await;
+        return;
+    }
     let mesh = &relay.mesh;
     // The key is proven, so this counts one node, not whoever claims it.
     if let Err(wait) = mesh.admit(&node_key, Instant::now()) {
@@ -2790,8 +3126,9 @@ async fn session(
             quic_pin,
             kind,
             owner: owner.clone(),
-            name: name.chars().take(64).collect(),
-            endpoints: endpoints.into_iter().take(32).collect(),
+            name: short_name(&name),
+            // Those of a hello are a change like any other, below.
+            endpoints: Vec::new(),
             version,
             last_seen: crate::assertion::now_secs(),
             ephemeral,
@@ -2856,10 +3193,10 @@ async fn session(
     let allowed: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
     let conn = Conn {
         token_sha256: joining.token_sha256.clone(),
+        queued: Queued::new(&mesh.queued),
         ..Conn::new(tx.clone(), owner.clone(), generation, allowed.clone())
     };
     let ended = conn.ended.clone();
-    let queued = conn.queued.clone();
     let old = match go_live(&relay, &joining, node_key, conn) {
         Ok(old) => old,
         Err(refusal) => {
@@ -2884,18 +3221,14 @@ async fn session(
         );
     }
     tracing::info!(node = %node_key.short(), ?kind, "mesh node connected");
+    let mut later = change_endpoints(&relay, &node_key, endpoints, Instant::now());
     mesh.changed();
     let mut writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             let close = matches!(m, Message::Close(_));
-            let packet = match &m {
-                Message::Binary(b) => b.len(),
-                _ => 0,
-            };
             if sink.send(m).await.is_err() || close {
                 return;
             }
-            queued.fetch_sub(packet, Ordering::AcqRel);
         }
     });
 
@@ -2909,7 +3242,16 @@ async fn session(
         warned: false,
     });
     let source = PairSource::new(&owner, ip, node_key);
-    let mut marks: HashMap<PublicKey, Instant> = HashMap::new();
+    let mut sender = Sender::new(node_key, disco_key, tx.clone());
+    sender.account = owner
+        .registrant()
+        .filter(|account| is_account(account))
+        .map(|account| mesh.hashes.account(&account));
+    let mut pairing = Bucket::full(PAIRING_BURST, relay.budget.clock().now());
+    // A node that joins while nothing is forwarded hears it at once.
+    if let Err(refusal) = relay.budget.check() {
+        sender.notice(&refusal, relay.budget.clock().now());
+    }
     let mut attribute = tokio::time::interval(ATTRIBUTE_EVERY);
     attribute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
@@ -2924,6 +3266,12 @@ async fn session(
                 }
                 continue;
             }
+            () = tokio::time::sleep_until(later.as_ref().map_or(heard, |l| l.at.into())), if later.is_some() => {
+                if let Some(l) = later.take() {
+                    later = change_endpoints(&relay, &node_key, l.endpoints, Instant::now());
+                }
+                continue;
+            }
             m = tokio::time::timeout_at(heard + IDLE, stream.next()) => match m {
                 Ok(Some(Ok(m))) => m,
                 _ => break,
@@ -2931,7 +3279,7 @@ async fn session(
         };
         heard = tokio::time::Instant::now();
         match msg {
-            Message::Binary(b) => relay_packet(&relay, &node_key, &allowed, &mut marks, &b),
+            Message::Binary(b) => relay_packet(&relay, &mut sender, &allowed, &b),
             Message::Text(t) => {
                 let Ok(msg) = serde_json::from_str::<ClientMsg>(t.as_str()) else {
                     continue;
@@ -2953,7 +3301,12 @@ async fn session(
                     }
                     continue;
                 }
-                control(&relay, &node_key, &owner, &source, &tx, msg);
+                if let ClientMsg::Endpoints { endpoints } = msg {
+                    // In place of any that still wait.
+                    later = change_endpoints(&relay, &node_key, endpoints, Instant::now());
+                    continue;
+                }
+                control(&relay, &node_key, &owner, &source, &mut pairing, &tx, msg);
             }
             Message::Close(_) => break,
             _ => {}
@@ -2980,11 +3333,143 @@ async fn session(
     tracing::info!(node = %node_key.short(), "mesh node disconnected");
 }
 
+/// A token bucket on a caller-supplied clock.
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn full(burst: f64, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            at: now,
+        }
+    }
+
+    fn take(&mut self, per_sec: f64, burst: f64, now: Instant) -> bool {
+        let gained = now.saturating_duration_since(self.at).as_secs_f64() * per_sec;
+        self.tokens = (self.tokens + gained).min(burst);
+        self.at = now;
+        let ok = self.tokens >= 1.0;
+        if ok {
+            self.tokens -= 1.0;
+        }
+        ok
+    }
+}
+
+/// What a session remembers about the packets its node sends.
+struct Sender {
+    key: PublicKey,
+    /// The disco key the node registered: its discovery packets name it.
+    disco_key: PublicKey,
+    tx: mpsc::Sender<Message>,
+    /// When traffic to each peer was last noted for relay hours.
+    marks: HashMap<PublicKey, Instant>,
+    /// Discovery allowance per peer.
+    discovery: HashMap<PublicKey, Bucket>,
+    /// When the node was last told that the relay forwards nothing.
+    noticed: Option<Instant>,
+    /// The account whose share of the reserve its discovery packets use
+    /// (`None`: a static relay's node, which shares it with no other account).
+    account: Option<u64>,
+}
+
+impl Sender {
+    fn new(key: PublicKey, disco_key: PublicKey, tx: mpsc::Sender<Message>) -> Self {
+        Self {
+            key,
+            disco_key,
+            tx,
+            marks: HashMap::new(),
+            discovery: HashMap::new(),
+            noticed: None,
+            account: None,
+        }
+    }
+
+    /// Whether `packet` is path discovery. The relay cannot read it (it is
+    /// sealed between the peers), so it goes by its exact shape, the sender's
+    /// own disco key and a rate no real node passes; anything else is traffic.
+    fn class_of(&mut self, dst: &PublicKey, packet: &[u8], now: Instant) -> Class {
+        if !cua_mesh::disco::is_well_formed(packet)
+            || cua_mesh::disco::sender(packet) != Some(self.disco_key)
+        {
+            return Class::Data;
+        }
+        if self.discovery.len() > 4096 {
+            self.discovery.clear();
+        }
+        let bucket = self
+            .discovery
+            .entry(*dst)
+            .or_insert_with(|| Bucket::full(DISCOVERY_BURST, now));
+        if bucket.take(DISCOVERY_PER_SEC, DISCOVERY_BURST, now) {
+            Class::Discovery
+        } else {
+            Class::Data
+        }
+    }
+
+    /// Tells the node why its packets go nowhere, now and then. A notice its
+    /// queue had no room for is sent with the next refusal.
+    fn notice(&mut self, refusal: &egress::Refusal, now: Instant) {
+        let due = self
+            .noticed
+            .is_none_or(|at| now.saturating_duration_since(at) >= UNAVAILABLE_NOTICE_EVERY);
+        if due && self.tx.try_send(text(&unavailable(refusal))).is_ok() {
+            self.noticed = Some(now);
+        }
+    }
+}
+
+/// What nodes are told about `refusal`: no totals, which are the operator's.
+fn unavailable(refusal: &egress::Refusal) -> ServerMsg {
+    ServerMsg::RelayUnavailable {
+        code: refusal.code().into(),
+        message: refusal.message(),
+        resets_at: match refusal {
+            egress::Refusal::LimitReached { resets_at, .. } => Some(*resets_at),
+            egress::Refusal::Unsaved | egress::Refusal::Claiming => None,
+        },
+    }
+}
+
+/// The budget for a discovery packet of `account`: out of the reserve once
+/// there is no other, and then no more than its share, which leaves the rest
+/// to everyone else.
+fn pay_for_discovery(
+    relay: &Relay,
+    account: Option<u64>,
+    bytes: usize,
+) -> Result<egress::Reservation, egress::Refusal> {
+    let refusal = match relay.budget.try_reserve(Class::Data, bytes) {
+        Err(refusal @ egress::Refusal::LimitReached { .. }) => refusal,
+        other => return other,
+    };
+    let (Some(account), egress::Refusal::LimitReached { period, .. }) = (account, refusal) else {
+        return relay.budget.reserve(Class::Discovery, bytes);
+    };
+    let reserve = fair::Reserve {
+        period,
+        bytes: relay.budget.reserve_bytes(),
+        shared: true,
+    };
+    let now = relay.budget.clock().now();
+    let ledger = || relay.mesh.fair.lock().expect("fair");
+    if !ledger().may_discover(account, reserve, now) {
+        return Err(refusal);
+    }
+    let paid = relay.budget.reserve(Class::Discovery, bytes)?;
+    ledger().discovered(account, egress::wire_bytes(bytes), reserve, now);
+    Ok(paid)
+}
+
 fn relay_packet(
     relay: &Relay,
-    src: &PublicKey,
+    sender: &mut Sender,
     allowed: &RwLock<HashSet<PublicKey>>,
-    marks: &mut HashMap<PublicKey, Instant>,
     b: &[u8],
 ) {
     let mesh = &relay.mesh;
@@ -2998,55 +3483,128 @@ fn relay_packet(
         mesh.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let is_disco = cua_mesh::disco::is_disco(packet);
+    let now = relay.budget.clock().now();
+    let class = sender.class_of(&dst, packet, now);
+    let refuse = |sender: &mut Sender, refusal: egress::Refusal| {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        // Room is on its way: a lost packet is sent again.
+        if refusal != egress::Refusal::Claiming {
+            sender.notice(&refusal, now);
+        }
+    };
+    // Before the connection table, which everything else needs too.
+    if class == Class::Data {
+        if let Err(refusal) = relay.budget.check() {
+            return refuse(sender, refusal);
+        }
+    }
     let target = mesh
         .conns
         .lock()
         .expect("conns")
         .get(&dst)
         .map(|c| (c.tx.clone(), c.queued.clone()));
-    match target {
-        Some((t, queued)) => {
-            let frame = proto::frame(proto::FRAME_RECV, src, packet);
-            let bytes = frame.len();
-            let fits = queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                    held.checked_add(bytes).filter(|n| *n <= QUEUE_BYTES)
-                })
-                .is_ok();
-            let sent = fits && t.try_send(Message::Binary(frame.into())).is_ok();
-            if fits && !sent {
-                queued.fetch_sub(bytes, Ordering::AcqRel);
+    let Some((t, queued)) = target else {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    // Room at the destination first: a packet it cannot take costs nothing.
+    let bytes = FRAME_HEAD + packet.len();
+    let Ok(slot) = t.try_reserve() else {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let Some(waiting) = queued.packet(bytes) else {
+        mesh.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let paid = match class {
+        Class::Discovery => pay_for_discovery(relay, sender.account, bytes),
+        class => relay.budget.reserve(class, bytes),
+    };
+    if let Err(refusal) = paid {
+        return refuse(sender, refusal);
+    }
+    let frame = proto::frame(proto::FRAME_RECV, &sender.key, packet);
+    slot.send(Message::Binary(waiting.with(frame)));
+    mesh.relayed_bytes
+        .fetch_add(packet.len() as u64, Ordering::Relaxed);
+    // WireGuard traffic of the pair crossed the relay (disco pings only look
+    // for a direct path): noted at most once a second per destination, for
+    // relay hours.
+    if !is_disco {
+        let now = Instant::now();
+        let due = sender
+            .marks
+            .get(&dst)
+            .is_none_or(|t| now.saturating_duration_since(*t) >= PAIR_MARK_EVERY);
+        if due {
+            if sender.marks.len() > 4096 {
+                sender.marks.clear();
             }
-            if sent {
-                mesh.relayed_bytes
-                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
-                // WireGuard traffic of the pair crossed the relay (disco
-                // pings only look for a direct path): noted at most once a
-                // second per destination, for relay hours.
-                if !cua_mesh::disco::is_disco(packet) {
-                    let now = Instant::now();
-                    let due = marks
-                        .get(&dst)
-                        .is_none_or(|t| now.saturating_duration_since(*t) >= PAIR_MARK_EVERY);
-                    if due {
-                        if marks.len() > 4096 {
-                            marks.clear();
-                        }
-                        marks.insert(dst, now);
-                        mesh.pair_seen
-                            .lock()
-                            .expect("pair seen")
-                            .insert(pair(*src, dst), now);
-                    }
-                }
-            } else {
-                mesh.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        None => {
-            mesh.dropped.fetch_add(1, Ordering::Relaxed);
+            sender.marks.insert(dst, now);
+            mesh.pair_seen
+                .lock()
+                .expect("pair seen")
+                .insert(pair(sender.key, dst), now);
         }
     }
+}
+
+/// Endpoints a node changed to too soon after others, and when they are due.
+struct LaterEndpoints {
+    endpoints: Vec<SocketAddr>,
+    at: Instant,
+}
+
+/// Node `me` can now be reached at `endpoints`: its peers are told, unless it
+/// changed them too often lately. Then they are returned, to try again later.
+#[must_use]
+fn change_endpoints(
+    relay: &Relay,
+    me: &PublicKey,
+    mut endpoints: Vec<SocketAddr>,
+    now: Instant,
+) -> Option<LaterEndpoints> {
+    let mesh = &relay.mesh;
+    endpoints.truncate(MAX_ENDPOINTS);
+    let (changed, stored) = {
+        let mut nodes = mesh.nodes.lock().expect("nodes");
+        let n = nodes.get_mut(me)?;
+        let changed = n.endpoints != endpoints;
+        if changed {
+            let admitted = mesh
+                .endpoint_changes
+                .lock()
+                .expect("endpoint changes")
+                .admit(me, MAX_ENDPOINT_CHANGES_PER_WINDOW, now);
+            if let Err(wait) = admitted {
+                let at = now + Duration::from_secs(wait);
+                return Some(LaterEndpoints { endpoints, at });
+            }
+            n.endpoints = endpoints;
+        }
+        n.last_seen = crate::assertion::now_secs();
+        let paired = !n.ephemeral
+            && n.owner == Owner::Static
+            && mesh
+                .pairs
+                .lock()
+                .expect("pairs")
+                .iter()
+                .any(|(_, c)| c == me);
+        (changed, is_stored(n.ephemeral, &n.owner, paired))
+    };
+    // Endpoints are never written: only `last_seen` changes on disk, and only
+    // for nodes `encode()` persists.
+    if stored {
+        mesh.touched();
+    }
+    if changed {
+        mesh.changed();
+    }
+    None
 }
 
 fn control(
@@ -3054,44 +3612,23 @@ fn control(
     me: &PublicKey,
     owner: &Owner,
     source: &PairSource,
+    pairing: &mut Bucket,
     tx: &mpsc::Sender<Message>,
     msg: ClientMsg,
 ) {
     let mesh = &relay.mesh;
     match msg {
         ClientMsg::Ping => send(tx, &ServerMsg::Pong),
-        ClientMsg::Endpoints { endpoints } => {
-            let stored = {
-                let mut nodes = mesh.nodes.lock().expect("nodes");
-                if let Some(n) = nodes.get_mut(me) {
-                    n.endpoints = endpoints.into_iter().take(32).collect();
-                    n.last_seen = crate::assertion::now_secs();
-                    let paired = !n.ephemeral
-                        && n.owner == Owner::Static
-                        && mesh
-                            .pairs
-                            .lock()
-                            .expect("pairs")
-                            .iter()
-                            .any(|(_, c)| c == me);
-                    is_stored(n.ephemeral, &n.owner, paired)
-                } else {
-                    false
-                }
-            };
-            // Endpoints are never written: only `last_seen` changes on disk,
-            // and only for nodes `encode()` persists.
-            if stored {
-                mesh.touched();
-            }
-            mesh.changed();
-        }
         ClientMsg::Pair {
             machine_id,
             ts,
             proof,
         } => {
             if !matches!(owner, Owner::Static | Owner::Account { .. }) {
+                return;
+            }
+            // Longer than any id: every answer repeats it.
+            if machine_id.len() > PAIR_ID_MAX {
                 return;
             }
             let fail = |reason: &str| {
@@ -3104,6 +3641,14 @@ fn control(
                     },
                 )
             };
+            let at = relay.budget.clock().now();
+            if !pairing.take(PAIRING_PER_SEC, PAIRING_BURST, at) {
+                return fail("too many pairing requests from this client; try again later");
+            }
+            // It is passed on as it is, so it is nothing but a proof.
+            if proof.len() != PAIR_PROOF_LEN || !proof.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return fail("the pairing proof is malformed");
+            }
             let machine = mesh
                 .nodes
                 .lock()
@@ -3149,16 +3694,33 @@ fn control(
                 .get(me)
                 .map(|n| n.name.clone())
                 .unwrap_or_default();
-            send(
-                &conn,
-                &ServerMsg::PairRequest {
-                    request_id: id,
-                    client_key: *me,
-                    ts,
-                    proof,
-                    name,
-                },
-            );
+            let request = text(&ServerMsg::PairRequest {
+                request_id: id.clone(),
+                client_key: *me,
+                ts,
+                proof,
+                name,
+            });
+            // Pairing leads to direct paths as discovery does, and is charged
+            // like it, the longest answer included.
+            let size = request.to_text().map_or(0, str::len) + PAIR_ANSWER_MAX;
+            // A request that is not passed on waits for no answer.
+            let forget = || mesh.take_pair(&id, &machine_id, &machine.node_key, now);
+            let account = owner
+                .registrant()
+                .map(|account| mesh.hashes.account(&account));
+            let reserved = match pay_for_discovery(relay, account, size) {
+                Ok(reserved) => reserved,
+                Err(refusal) => {
+                    forget();
+                    return fail(&refusal.message());
+                }
+            };
+            if conn.try_send(request).is_err() {
+                forget();
+                relay.budget.settle(reserved, 0);
+                fail("that machine is not answering; try again later");
+            }
         }
         ClientMsg::PairReply {
             request_id,
@@ -3175,6 +3737,7 @@ fn control(
             let Some(p) = mesh.take_pair(&request_id, id, me, Instant::now()) else {
                 return;
             };
+            let reason: String = reason.chars().take(PAIR_REASON_MAX).collect();
             if accept {
                 let added = mesh
                     .pairs
@@ -3236,7 +3799,8 @@ fn control(
                 );
             }
         }
-        ClientMsg::Hello { .. } | ClientMsg::Usage { .. } => {}
+        // The session itself handles these.
+        ClientMsg::Hello { .. } | ClientMsg::Usage { .. } | ClientMsg::Endpoints { .. } => {}
     }
 }
 
@@ -3287,11 +3851,25 @@ pub struct MeshStatus {
     /// Connects turned away because the node connected too often.
     #[serde(default)]
     pub reconnects_limited: u64,
+    /// The UTC month (`YYYY-MM`) the relay's traffic budget counts now. The
+    /// budget covers all relayed traffic, tunnels included.
+    #[serde(default)]
+    pub monthly_period: String,
+    /// Bytes the relay forwarded in it.
+    #[serde(default)]
+    pub monthly_relayed_bytes: u64,
+    /// The monthly cap (`0`: unlimited).
+    #[serde(default)]
+    pub monthly_cap_bytes: u64,
+    /// Whether relayed traffic is refused until the next month.
+    #[serde(default)]
+    pub monthly_cap_reached: bool,
 }
 
 /// The coordinator's counters.
 pub fn status(relay: &Relay) -> MeshStatus {
     let mesh = &relay.mesh;
+    let budget = relay.budget.snapshot();
     let nodes = mesh.nodes.lock().expect("nodes");
     MeshStatus {
         nodes: nodes.len(),
@@ -3308,6 +3886,10 @@ pub fn status(relay: &Relay) -> MeshStatus {
         usage_rejected: mesh.usage_rejected.load(Ordering::Relaxed),
         sessions_refused: mesh.sessions_refused.load(Ordering::Relaxed),
         reconnects_limited: mesh.reconnects_limited.load(Ordering::Relaxed),
+        monthly_period: budget.period,
+        monthly_relayed_bytes: budget.used_bytes,
+        monthly_cap_bytes: budget.cap_bytes,
+        monthly_cap_reached: budget.exhausted,
     }
 }
 
@@ -3408,7 +3990,7 @@ mod tests {
             Node {
                 node_key: key,
                 disco_key: SecretKey::generate().public(),
-                quic_pin: "pin".into(),
+                quic_pin: "0".repeat(QUIC_PIN_LEN),
                 kind: NodeKind::Machine,
                 owner: Owner::Machine {
                     id: "machine-0001".into(),
@@ -3448,7 +4030,7 @@ mod tests {
                 Node {
                     node_key: key,
                     disco_key: SecretKey::generate().public(),
-                    quic_pin: "pin".into(),
+                    quic_pin: "0".repeat(QUIC_PIN_LEN),
                     kind: NodeKind::Machine,
                     owner: Owner::Machine {
                         id: format!("machine-{name}"),
@@ -3519,7 +4101,7 @@ mod tests {
             Node {
                 node_key: key,
                 disco_key: SecretKey::generate().public(),
-                quic_pin: "pin".into(),
+                quic_pin: "0".repeat(QUIC_PIN_LEN),
                 kind: NodeKind::Machine,
                 owner: Owner::Machine {
                     id: "machine-0001".into(),
@@ -3556,7 +4138,7 @@ mod tests {
         worker.join().unwrap();
         // And the map still goes out once the store answers.
         assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
     }
 
     /// A live connection; its owner matters only to joins and revocations.
@@ -3572,7 +4154,7 @@ mod tests {
         Node {
             node_key: SecretKey::generate().public(),
             disco_key: SecretKey::generate().public(),
-            quic_pin: "pin".into(),
+            quic_pin: "0".repeat(QUIC_PIN_LEN),
             kind,
             owner,
             name: "n".into(),
@@ -4143,7 +4725,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_initial_netmap_and_zero_hash_sentinel_are_delivered() {
+    fn an_empty_first_netmap_is_delivered_once() {
         let relay = Relay::new(crate::server::RelayConfig::default());
         let mesh = relay.mesh.clone();
         let client = node(
@@ -4170,17 +4752,9 @@ mod tests {
         };
         let msg: ServerMsg = serde_json::from_str(&raw).unwrap();
         assert_eq!(msg, ServerMsg::Netmap { peers: Vec::new() });
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
+        recompute(&relay);
         assert!(rx.try_recv().is_err(), "no duplicate map when unchanged");
-
-        // A netmap whose hash collides with 0 is still delivered once.
-        let (tx0, mut rx0) = mpsc::channel(2);
-        let mut conn0 = test_conn(tx0, 1, Arc::default());
-        assert!(!deliver_netmap(&mut conn0, raw.to_string(), 0));
-        assert_eq!(conn0.netmap_hash, Some(0));
-        assert!(matches!(rx0.try_recv(), Ok(Message::Text(_))));
-        assert!(!deliver_netmap(&mut conn0, raw.to_string(), 0));
-        assert!(rx0.try_recv().is_err());
     }
 
     #[test]
@@ -4209,7 +4783,7 @@ mod tests {
 
         recompute(&relay);
         assert_eq!(
-            mesh.conns.lock().unwrap()[&key].netmap_hash,
+            mesh.conns.lock().unwrap()[&key].netmap,
             None,
             "deferred map must not be marked delivered"
         );
@@ -4227,7 +4801,7 @@ mod tests {
             serde_json::from_str::<ServerMsg>(&raw).unwrap(),
             ServerMsg::Netmap { peers: Vec::new() }
         );
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
     }
 
     #[test]
@@ -4312,7 +4886,7 @@ mod tests {
         recompute(&relay);
         assert!(take_kick(&mesh).await, "first deferral kicks recompute");
         assert!(mesh.conns.lock().unwrap()[&key].netmap_deferred);
-        assert_eq!(mesh.conns.lock().unwrap()[&key].netmap_hash, None);
+        assert_eq!(mesh.conns.lock().unwrap()[&key].netmap, None);
 
         // Subsequent deferral while still full must not re-kick `changed()`.
         recompute(&relay);
@@ -4328,7 +4902,7 @@ mod tests {
         assert!(!take_kick(&mesh).await);
         assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
         assert!(!mesh.conns.lock().unwrap()[&key].netmap_deferred);
-        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(mesh.conns.lock().unwrap()[&key].netmap.is_some());
 
         // A later netmap change hitting a full queue triggers one retry again.
         let machine = node(
@@ -4528,7 +5102,6 @@ mod tests {
     fn endpoints_only_mark_stale_for_persisted_nodes() {
         let relay = Relay::new(crate::server::RelayConfig::default());
         let mesh = relay.mesh.clone();
-        let (tx, _rx) = mpsc::channel(4);
         let ep: SocketAddr = "203.0.113.10:41641".parse().unwrap();
         let acct = Owner::Account {
             user: "ada".into(),
@@ -4560,16 +5133,7 @@ mod tests {
                 mesh.pairs.lock().unwrap().insert(("m-1".into(), key));
             }
             mesh.stale.store(false, Ordering::Relaxed);
-            control(
-                &relay,
-                &key,
-                &owner,
-                &PairSource::Node(key),
-                &tx,
-                ClientMsg::Endpoints {
-                    endpoints: vec![ep],
-                },
-            );
+            assert!(change_endpoints(&relay, &key, vec![ep], Instant::now()).is_none());
             assert_eq!(mesh.nodes.lock().unwrap()[&key].endpoints, vec![ep]);
             assert_eq!(
                 mesh.stale.load(Ordering::Relaxed),
@@ -4581,17 +5145,107 @@ mod tests {
         // Missing node does not mark stale either.
         let ghost = SecretKey::generate().public();
         mesh.stale.store(false, Ordering::Relaxed);
-        control(
-            &relay,
-            &ghost,
-            &Owner::Static,
-            &PairSource::Node(ghost),
-            &tx,
-            ClientMsg::Endpoints {
-                endpoints: vec![ep],
-            },
-        );
+        assert!(change_endpoints(&relay, &ghost, vec![ep], Instant::now()).is_none());
         assert!(!mesh.stale.load(Ordering::Relaxed));
+    }
+
+    /// Every change goes to all peers: past the limit the latest endpoints
+    /// wait, on this connection or the next, and none is lost.
+    #[tokio::test]
+    async fn endpoints_change_only_so_often_and_the_last_ones_arrive() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let n = node(NodeKind::Client, Owner::Static);
+        let key = n.node_key;
+        relay.mesh.nodes.lock().unwrap().insert(key, n);
+        let told = || relay.mesh.nodes.lock().unwrap()[&key].endpoints.clone();
+        let at = |port: usize| vec![SocketAddr::from(([203, 0, 113, 10], port as u16))];
+        let t0 = Instant::now();
+        let many = at(1).repeat(MAX_ENDPOINTS + 1);
+        assert!(change_endpoints(&relay, &key, many, t0).is_none());
+        assert_eq!(told().len(), MAX_ENDPOINTS);
+        for port in 2..=MAX_ENDPOINT_CHANGES_PER_WINDOW {
+            assert!(change_endpoints(&relay, &key, at(port), t0).is_none());
+            // The same again is no change: peers hear nothing, and it is free.
+            relay.mesh.kick.notified().await;
+            assert!(change_endpoints(&relay, &key, at(port), t0).is_none());
+            let kicked = futures_util::poll!(std::pin::pin!(relay.mesh.kick.notified()));
+            assert!(kicked.is_pending());
+        }
+        let last = told();
+        let later = change_endpoints(&relay, &key, at(1000), t0).expect("one too many");
+        assert_eq!(told(), last);
+        assert!(later.at > t0 && later.at <= t0 + CONNECT_WINDOW + Duration::from_secs(1));
+        assert!(change_endpoints(&relay, &key, later.endpoints, later.at).is_none());
+        assert_eq!(told(), at(1000));
+    }
+
+    /// The identity provider lets its users choose their display name: in a
+    /// network map it is cut like a node's own.
+    #[test]
+    fn a_long_account_name_is_cut_in_the_network_map() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let record = machine_record("m-ada", "ada", true, None, &[], &[]);
+        relay.directory.insert_for_test(record);
+        let machine = Owner::Machine {
+            id: "m-ada".into(),
+            registrant: "account:ada".into(),
+        };
+        let client = Owner::Account {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: Some("\u{1F980}".repeat(5000)),
+            device: None,
+        };
+        let (machine, client) = (
+            node(NodeKind::Machine, machine),
+            node(NodeKind::Client, client),
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let conn = test_conn(tx, 1, Arc::default());
+        relay
+            .mesh
+            .conns
+            .lock()
+            .unwrap()
+            .insert(machine.node_key, conn);
+        for n in [machine, client] {
+            relay.mesh.nodes.lock().unwrap().insert(n.node_key, n);
+        }
+        recompute(&relay);
+        let Ok(Message::Text(map)) = rx.try_recv() else {
+            panic!("no map");
+        };
+        let ServerMsg::Netmap { peers } = serde_json::from_str(map.as_str()).unwrap() else {
+            panic!("{map}");
+        };
+        let name = peers[0].grant.as_ref().unwrap().name.as_deref().unwrap();
+        assert_eq!(name.chars().count(), NAME_MAX);
+    }
+
+    /// A registry written before pins were checked may hold anything.
+    #[test]
+    fn a_stored_node_without_a_real_pin_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.mesh.json");
+        let mesh = MeshState::open(Some(path.clone())).unwrap();
+        let owner = Owner::Machine {
+            id: "machine-0001".into(),
+            registrant: "account:ada".into(),
+        };
+        let (good, mut bad) = (
+            node(NodeKind::Machine, owner.clone()),
+            node(NodeKind::Machine, owner),
+        );
+        bad.quic_pin = "x".repeat(60_000);
+        let kept = good.node_key;
+        for n in [good, bad] {
+            mesh.nodes.lock().unwrap().insert(n.node_key, n);
+        }
+        mesh.save_now().unwrap();
+        let again = MeshState::open(Some(path)).unwrap();
+        let nodes = again.nodes.lock().unwrap();
+        assert_eq!(nodes.keys().collect::<Vec<_>>(), [&kept]);
     }
 
     /// A client pairs again (it reinstalled, or lost the answer) while the
@@ -4640,6 +5294,7 @@ mod tests {
                 &machine,
                 &owner,
                 &PairSource::Node(machine),
+                &mut Bucket::full(PAIRING_BURST, Instant::now()),
                 &tx,
                 ClientMsg::PairReply {
                     request_id,
@@ -5314,9 +5969,10 @@ mod tests {
             .insert(dst, test_conn(tx, 1, allowed.clone()));
         let packet = vec![0u8; proto::MAX_RELAY_PACKET];
         let frame = proto::frame(proto::FRAME_SEND, &dst, &packet);
-        let mut marks = HashMap::new();
+        let (src_tx, _src_rx) = mpsc::channel(QUEUE);
+        let mut sender = Sender::new(src, SecretKey::generate().public(), src_tx);
         for _ in 0..QUEUE {
-            relay_packet(&relay, &src, &allowed, &mut marks, &frame);
+            relay_packet(&relay, &mut sender, &allowed, &frame);
         }
         let mut queued = 0;
         while let Ok(Message::Binary(b)) = rx.try_recv() {
@@ -5324,5 +5980,594 @@ mod tests {
         }
         assert!(queued >= proto::MAX_RELAY_PACKET, "nothing was relayed");
         assert!(queued <= 4 << 20, "{queued} bytes queued");
+    }
+
+    /// A relay whose budget is used up, and a pair of connected nodes.
+    struct Capped {
+        _dir: tempfile::TempDir,
+        clock: crate::clock::Clock,
+        relay: Relay,
+        sender: Sender,
+        disco: SecretKey,
+        to_sender: mpsc::Receiver<Message>,
+        dst: PublicKey,
+        to_dst: mpsc::Receiver<Message>,
+        allowed: Arc<RwLock<HashSet<PublicKey>>>,
+    }
+
+    /// A relay with a monthly cap of which `used` is used, its clock and the
+    /// directory of its count.
+    fn capped(cap: u64, used: u64) -> (tempfile::TempDir, crate::clock::Clock, Relay) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = crate::clock::Clock::default();
+        let file = dir.path().join("egress.json");
+        let month = crate::clock::period_of(clock.unix_secs());
+        let count = format!(r#"{{"period":"{month}","relayed_bytes":{used}}}"#);
+        std::fs::write(&file, count).unwrap();
+        let relay = Relay::new(crate::server::RelayConfig {
+            monthly_cap_bytes: cap,
+            egress_file: Some(file),
+            egress_clock: clock.clone(),
+            ..crate::server::RelayConfig::default()
+        });
+        (dir, clock, relay)
+    }
+
+    /// An account's connected machine, which its clients peer with.
+    struct Hosted {
+        relay: Relay,
+        account: String,
+        rx: mpsc::Receiver<Message>,
+    }
+
+    impl Hosted {
+        fn new(relay: &Relay, account: &str, clients: usize) -> Self {
+            let id = format!("m-{account}");
+            let record = machine_record(&id, account, true, None, &[], &[]);
+            relay.directory.insert_for_test(record);
+            let registrant = format!("account:{account}");
+            let machine = node(NodeKind::Machine, Owner::Machine { id, registrant });
+            let key = machine.node_key;
+            relay.mesh.nodes.lock().unwrap().insert(key, machine);
+            let (tx, rx) = mpsc::channel(8);
+            let conn = test_conn(tx, 1, Arc::default());
+            relay.mesh.conns.lock().unwrap().insert(key, conn);
+            let hosted = Self {
+                relay: relay.clone(),
+                account: account.into(),
+                rx,
+            };
+            for _ in 0..clients {
+                hosted.join();
+            }
+            hosted
+        }
+
+        /// A new client of the account.
+        fn join(&self) -> PublicKey {
+            let client = node(NodeKind::Client, client_of(&self.account, None));
+            let key = client.node_key;
+            self.relay.mesh.nodes.lock().unwrap().insert(key, client);
+            key
+        }
+
+        fn leave(&self, client: &PublicKey) {
+            self.relay.mesh.nodes.lock().unwrap().remove(client);
+        }
+
+        fn moves(&self, client: &PublicKey, port: u16) {
+            let mut nodes = self.relay.mesh.nodes.lock().unwrap();
+            nodes.get_mut(client).unwrap().endpoints =
+                vec![SocketAddr::from(([203, 0, 113, 10], port)); MAX_ENDPOINTS];
+        }
+
+        /// The map the machine gets now, and its size.
+        fn told(&mut self) -> Option<(Vec<PeerInfo>, usize)> {
+            recompute(&self.relay);
+            let Ok(Message::Text(map)) = self.rx.try_recv() else {
+                return None;
+            };
+            assert!(self.rx.try_recv().is_err(), "more than one map");
+            match serde_json::from_str(map.as_str()).unwrap() {
+                ServerMsg::Netmap { peers } => Some((peers, map.len())),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn names(&mut self, client: &PublicKey) -> Option<bool> {
+            let (peers, _) = self.told()?;
+            Some(peers.iter().any(|p| p.node_key == *client))
+        }
+    }
+
+    /// Every map is counted for what it takes, and one that says nothing new
+    /// is not sent.
+    #[tokio::test]
+    async fn network_maps_spend_the_monthly_budget() {
+        let (_dir, _, relay) = capped(1 << 30, 0);
+        let mut ada = Hosted::new(&relay, "ada", 20);
+        let client = ada.join();
+        let used = || relay.budget.snapshot().used_bytes;
+        let (peers, size) = ada.told().unwrap();
+        assert_eq!(peers.len(), 21);
+        assert_eq!(used(), egress::wire_bytes(size));
+        assert!(ada.told().is_none());
+        ada.moves(&client, 1);
+        let before = used();
+        let (_, size) = ada.told().unwrap();
+        assert_eq!(used() - before, egress::wire_bytes(size));
+    }
+
+    /// The nodes of one account change without end. The relay sends it so
+    /// much and no more, and another account hears of its own changes as if
+    /// nothing else went on.
+    #[tokio::test]
+    async fn one_account_cannot_make_the_relay_send_maps_without_end() {
+        let (_dir, clock, relay) = capped(0, 0);
+        let mut ada = Hosted::new(&relay, "ada", MAX_CLIENTS_PER_ACCOUNT - 1);
+        let client = ada.join();
+        let nodes = relay.mesh.nodes.lock().unwrap().clone();
+        for (port, key) in (1..).zip(nodes.keys()) {
+            ada.moves(key, port);
+        }
+        let mut sent = 0;
+        let mut passes = 0;
+        while let Some((_, size)) = {
+            ada.moves(&client, 1000 + passes);
+            ada.told()
+        } {
+            sent += size;
+            passes += 1;
+            assert!(sent < 80 << 20, "no end");
+        }
+        assert!(sent > 32 << 20, "{sent} is too little for a large account");
+        let metrics = relay.mesh.metrics();
+        assert!(metrics.contains("\ncua_relay_mesh_netmap_held_total 1\n"));
+
+        let mut bob = Hosted::new(&relay, "bob", 1);
+        assert!(bob.told().is_some());
+        let his = bob.join();
+        assert_eq!(bob.names(&his), Some(true));
+        // What takes access away is sent at once, with what waited.
+        ada.leave(&client);
+        assert_eq!(ada.names(&client), Some(false));
+        // The rest when its turn comes.
+        let late = ada.join();
+        assert_eq!(ada.names(&late), None);
+        clock.advance(Duration::from_secs(120));
+        assert_eq!(ada.names(&late), Some(true));
+    }
+
+    /// Relayed traffic has used the month up. Maps go on for peers that are
+    /// new or gone, out of the reserve, and never past the cap; when that is
+    /// empty a machine that lost a peer is told that it has none.
+    #[tokio::test]
+    async fn at_the_monthly_limit_maps_go_on_until_the_cap() {
+        const CAP: u64 = 1 << 30;
+        let (_dir, _, relay) = capped(CAP, CAP - CAP / 100);
+        let used = || relay.budget.snapshot().used_bytes;
+        let mut ada = Hosted::new(&relay, "ada", 2);
+        let client = ada.join();
+        assert_eq!(ada.names(&client), Some(true));
+        // Peers that know each other need no map for new endpoints.
+        ada.moves(&client, 1);
+        assert!(ada.told().is_none());
+        let late = ada.join();
+        assert_eq!(ada.names(&late), Some(true));
+        assert!(used() > CAP - CAP / 100);
+
+        // One account's share is used up long before the reserve is.
+        let mut joined = 0;
+        while {
+            let more = ada.join();
+            ada.moves(&more, 2);
+            ada.told().is_some()
+        } {
+            joined += 1;
+            assert!(joined < 200, "no end");
+        }
+        assert!(used() < CAP - CAP / 100 / 10 * 9, "{}", used());
+        let mut bob = Hosted::new(&relay, "bob", 1);
+        assert!(bob.told().is_some());
+        let his = bob.join();
+        assert_eq!(bob.names(&his), Some(true));
+        ada.leave(&late);
+        assert_eq!(ada.names(&late), Some(false));
+
+        // Nothing is left at all.
+        spend_all(&relay).await;
+        let new = bob.join();
+        // What cannot be paid is not written out, however often it is tried.
+        let written = || relay.mesh.netmaps_written.load(Ordering::Relaxed);
+        let before = written();
+        for _ in 0..3 {
+            assert_eq!(bob.names(&new), None);
+        }
+        assert_eq!(written(), before);
+        bob.leave(&his);
+        let (peers, _) = bob.told().unwrap();
+        assert!(peers.is_empty());
+        assert!(bob.told().is_none());
+        assert!(used() <= CAP);
+    }
+
+    /// Uses up all of the budget, the reserve too.
+    async fn spend_all(relay: &Relay) {
+        loop {
+            match relay.budget.reserve(Class::Revocation, 500) {
+                Ok(_) => {}
+                Err(egress::Refusal::Claiming) => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Uses up what is claimed on disk, and asks for more.
+    fn spend_claimed(relay: &Relay) {
+        while relay.budget.reserve(Class::Data, egress::MAX_CHUNK).is_ok() {}
+        while relay.budget.reserve(Class::Data, 1).is_ok() {}
+    }
+
+    /// While the disk takes no claims, a machine that lost a peer is told that
+    /// it has none, also while the next claim is tried.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn access_is_taken_away_while_the_disk_fails() {
+        let (dir, clock, relay) = capped(1 << 30, 0);
+        let file = dir.path().join("egress.json");
+        let mut hosts = ["ada", "bob"].map(|account| Hosted::new(&relay, account, 2));
+        let gone = hosts.each_ref().map(Hosted::join);
+        for (host, gone) in hosts.iter_mut().zip(&gone) {
+            assert_eq!(host.names(gone), Some(true));
+        }
+        // A directory in the file's place: renames onto it fail.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        spend_claimed(&relay);
+        relay.flush_state().await;
+        for (host, gone) in hosts.iter_mut().zip(&gone) {
+            host.leave(gone);
+            let (peers, _) = host.told().expect("told at once");
+            assert!(peers.is_empty());
+            clock.advance(Duration::from_secs(5));
+        }
+        // Those who are left come back with the disk.
+        std::fs::remove_dir(&file).unwrap();
+        assert!(hosts[0].told().is_none());
+        relay.flush_state().await;
+        let (peers, _) = hosts[0].told().unwrap();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.iter().all(|p| p.node_key != gone[0]));
+    }
+
+    /// A claim under way is waited for, and not for long.
+    #[tokio::test]
+    async fn access_is_taken_away_while_the_disk_hangs() {
+        let (_dir, clock, relay) = capped(1 << 30, 0);
+        let mut ada = Hosted::new(&relay, "ada", 2);
+        let gone = ada.join();
+        assert_eq!(ada.names(&gone), Some(true));
+        let _stall = relay.budget.stall();
+        spend_claimed(&relay);
+        ada.leave(&gone);
+        assert!(ada.told().is_none());
+        clock.advance(egress::CLAIM_SLOW);
+        let (peers, _) = ada.told().expect("told");
+        assert!(peers.is_empty());
+    }
+
+    /// Maps are paid for and written out while others use the ledger.
+    #[tokio::test]
+    async fn the_ledger_is_not_locked_while_a_map_is_paid_for() {
+        const CAP: u64 = 1 << 30;
+        let (_dir, _, relay) = capped(CAP, CAP - CAP / 100);
+        let mut ada = Hosted::new(&relay, "ada", 2);
+        let looks = Arc::new(AtomicU64::new(0));
+        let (mesh, seen) = (relay.mesh.clone(), looks.clone());
+        relay.budget.on_look(move |_| {
+            assert!(mesh.fair.try_lock().is_ok(), "the ledger is locked");
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(ada.told().is_some());
+        assert!(looks.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_map_is_never_larger_than_it_is_paid_for() {
+        let long = |c: &str| c.repeat(40);
+        let mut peers = vec![];
+        for strings in ["a", "\"", "\\", "\n", "\u{1}", "\u{7f}", "é", "\u{2028}"].map(long) {
+            for endpoint in [
+                "255.255.255.255:65535",
+                "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535",
+            ] {
+                peers.push(PeerInfo {
+                    node_key: SecretKey::generate().public(),
+                    disco_key: SecretKey::generate().public(),
+                    quic_pin: strings.clone(),
+                    kind: NodeKind::Machine,
+                    machine_id: Some(strings.clone()),
+                    name: strings.clone(),
+                    endpoints: vec![endpoint.parse().unwrap(); 3],
+                    online: false,
+                    version: u32::MAX,
+                    grant: Some(Grant {
+                        user: strings.clone(),
+                        account: strings.clone(),
+                        email: Some(strings.clone()),
+                        name: Some(strings.clone()),
+                        role: strings.clone(),
+                        device: Some(strings.clone()),
+                    }),
+                });
+            }
+        }
+        let written = |peers: &[PeerInfo]| {
+            let peers = peers.to_vec();
+            serde_json::to_string(&ServerMsg::Netmap { peers })
+                .unwrap()
+                .len()
+        };
+        for n in 0..=peers.len() {
+            let (most, is) = (netmap_at_most(&peers[..n]), written(&peers[..n]));
+            assert!(is <= most, "{n}: {is} > {most}");
+        }
+        // And what is paid for first is not far off.
+        let real = node(NodeKind::Client, client_of("ada", None)).info(true, None);
+        let real = vec![real; 100];
+        assert!(netmap_at_most(&real) < written(&real) * 3 / 2);
+    }
+
+    /// A packet the budget refuses costs its account nothing.
+    #[tokio::test]
+    async fn refused_discovery_is_not_charged_to_the_account() {
+        let mut c = Capped::new();
+        c.sender.account = Some(1);
+        spend_all(&c.relay).await;
+        let real = c.call_me_maybe(&c.disco);
+        for _ in 0..200 {
+            c.clock.advance(Duration::from_secs(1));
+            assert!(!c.passes(&real));
+        }
+        let reserve = fair::Reserve {
+            period: crate::clock::period_key_of(c.clock.unix_secs()),
+            bytes: c.relay.budget.reserve_bytes(),
+            shared: true,
+        };
+        let ledger = c.relay.mesh.fair.lock().unwrap();
+        assert!(ledger.may_discover(1, reserve, c.clock.now()));
+    }
+
+    /// Discovery goes on at the limit, for each account out of its own share.
+    #[tokio::test]
+    async fn one_account_cannot_use_up_the_reserve_with_discovery() {
+        let mut c = Capped::new();
+        let real = c.call_me_maybe(&c.disco);
+        let mut passed = [0; 2];
+        for (account, passed) in (1..).zip(&mut passed) {
+            c.sender.account = Some(account);
+            for _ in 0..2000 {
+                c.clock.advance(Duration::from_secs(1));
+                *passed += usize::from(c.passes(&real));
+            }
+        }
+        assert!(passed[0] > 10 && passed[0] < 100, "{passed:?}");
+        assert_eq!(passed[0], passed[1]);
+    }
+
+    impl Capped {
+        fn new() -> Self {
+            const CAP: u64 = 64 << 20;
+            let (dir, clock, relay) = capped(CAP, CAP - CAP / 100);
+            let dst = SecretKey::generate().public();
+            let allowed = Arc::new(RwLock::new(HashSet::from([dst])));
+            let (dst_tx, to_dst) = mpsc::channel(QUEUE);
+            relay
+                .mesh
+                .conns
+                .lock()
+                .unwrap()
+                .insert(dst, test_conn(dst_tx, 1, allowed.clone()));
+            let (src_tx, to_sender) = mpsc::channel(1);
+            let disco = SecretKey::generate();
+            Self {
+                _dir: dir,
+                clock,
+                relay,
+                sender: Sender::new(SecretKey::generate().public(), disco.public(), src_tx),
+                disco,
+                to_sender,
+                dst,
+                to_dst,
+                allowed,
+            }
+        }
+
+        /// Sends `packet`; whether it reached the other node.
+        fn passes(&mut self, packet: &[u8]) -> bool {
+            let frame = proto::frame(proto::FRAME_SEND, &self.dst, packet);
+            relay_packet(&self.relay, &mut self.sender, &self.allowed, &frame);
+            self.to_dst.try_recv().is_ok()
+        }
+
+        fn call_me_maybe(&self, from: &SecretKey) -> Vec<u8> {
+            cua_mesh::disco::Sealer::new(from, &SecretKey::generate().public()).seal(
+                &cua_mesh::disco::Message::CallMeMaybe {
+                    endpoints: vec!["198.51.100.10:41641".parse().unwrap(); 32],
+                },
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn at_the_monthly_limit_only_real_discovery_passes() {
+        let mut c = Capped::new();
+        assert!(!c.passes(&[4; 100]));
+        let real = c.call_me_maybe(&c.disco);
+        assert!(c.passes(&real));
+        // Bulk data that starts like a discovery packet.
+        let mut bulk = real.clone();
+        bulk.resize(60_000, 7);
+        assert!(!c.passes(&bulk));
+        // Another node's disco key.
+        let other = c.call_me_maybe(&SecretKey::generate());
+        assert!(!c.passes(&other));
+        // The right shape, at a rate no node needs.
+        let passed = (0..200).filter(|_| c.passes(&real)).count();
+        assert!(passed < DISCOVERY_BURST as usize, "{passed} passed");
+        c.clock.advance(Duration::from_secs(5));
+        assert!(c.passes(&real));
+    }
+
+    #[tokio::test]
+    async fn a_node_is_told_why_now_and_then_and_never_the_totals() {
+        let mut c = Capped::new();
+        // Its queue is full: the notice is not lost, only later.
+        c.sender.tx.try_send(text(&ServerMsg::Pong)).unwrap();
+        assert!(!c.passes(&[4; 100]));
+        assert!(c.to_sender.try_recv().is_ok());
+        assert!(!c.passes(&[4; 100]));
+        let Ok(Message::Text(t)) = c.to_sender.try_recv() else {
+            panic!("no notice");
+        };
+        let sent: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+        let mut keys: Vec<_> = sent.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "resets_at", "type"]);
+        assert_eq!(sent["code"], egress::LIMIT_REACHED);
+        assert!(!c.passes(&[4; 100]));
+        assert!(c.to_sender.try_recv().is_err());
+        c.clock.advance(UNAVAILABLE_NOTICE_EVERY);
+        assert!(!c.passes(&[4; 100]));
+        assert!(c.to_sender.try_recv().is_ok());
+        // The next month relays again, once its first claim is saved.
+        c.clock.advance(Duration::from_secs(32 * 86_400));
+        assert_eq!(c.relay.budget.check(), Ok(()));
+        c.relay.flush_state().await;
+        assert!(c.passes(&[4; 100]));
+    }
+
+    /// A pairing request is passed on whole, so it may carry a proof and
+    /// nothing else, and not without end.
+    #[tokio::test]
+    async fn pairing_requests_carry_no_bulk_data() {
+        let c = Capped::new();
+        let me = SecretKey::generate().public();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut pairing = Bucket::full(PAIRING_BURST, Instant::now());
+        let mut answer = |proof: String| {
+            control(
+                &c.relay,
+                &me,
+                &Owner::Static,
+                &PairSource::Node(me),
+                &mut pairing,
+                &tx,
+                ClientMsg::Pair {
+                    machine_id: "machine-0001".into(),
+                    ts: 0,
+                    proof,
+                },
+            );
+            match rx.try_recv() {
+                Ok(Message::Text(t)) => t.to_string(),
+                other => panic!("no answer: {other:?}"),
+            }
+        };
+        for bad in ["x".repeat(60_000), "z".repeat(64), String::new()] {
+            let said = answer(bad);
+            assert!(said.contains("malformed") && said.len() < 200, "{said}");
+        }
+        // Malformed ones count too.
+        for _ in 3..PAIRING_BURST as usize {
+            assert!(answer("0".repeat(64)).contains("not on the mesh"));
+        }
+        assert!(answer("0".repeat(64)).contains("too many pairing requests"));
+    }
+
+    /// A packet its destination has no room for costs no budget.
+    #[tokio::test]
+    async fn a_dropped_packet_is_not_charged() {
+        let mut c = Capped::new();
+        c.clock.advance(Duration::from_secs(32 * 86_400));
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(text(&ServerMsg::Pong)).unwrap();
+        let conn = test_conn(tx, 2, c.allowed.clone());
+        c.relay.mesh.conns.lock().unwrap().insert(c.dst, conn);
+        assert!(!c.passes(&[4; 100]));
+        assert_eq!(c.relay.budget.snapshot().used_bytes, 0);
+    }
+
+    /// The largest packet, as it is queued.
+    const LARGEST: usize = proto::MAX_RELAY_PACKET + FRAME_HEAD;
+
+    #[test]
+    fn nodes_that_do_not_read_share_one_limit_and_spare_those_that_do() {
+        let all = Arc::default();
+        let held = || Arc::<AtomicUsize>::clone(&all).load(Ordering::Relaxed);
+        let stalled: Vec<_> = (0..QUEUES_BYTES / QUEUE_BYTES + 8)
+            .map(|_| {
+                let queued = Queued::new(&all);
+                std::iter::from_fn(|| queued.packet(LARGEST)).collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(held() <= QUEUES_BYTES + stalled.len() * QUEUE_SHARE_BYTES);
+        assert!(held() + LARGEST > QUEUES_BYTES);
+        // A node that takes its packets goes on as before, also with the
+        // largest ones.
+        let reads = Queued::new(&all);
+        for _ in 0..1000 {
+            let packet = reads.packet(LARGEST).expect("room for a node that reads");
+            drop(packet.with(vec![0; LARGEST]));
+        }
+        assert_eq!(reads.packets.load(Ordering::Relaxed), 0);
+        // Connections that end give back what they never sent.
+        drop(stalled);
+        assert_eq!(held(), 0);
+    }
+
+    /// Every change in an account makes a new map for each of its nodes: one
+    /// that stopped reading used to be queued all of them.
+    #[tokio::test]
+    async fn a_node_that_stops_reading_is_queued_one_network_map() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let client = node(NodeKind::Client, client_of("ada", None));
+        let key = client.node_key;
+        relay.mesh.nodes.lock().unwrap().insert(key, client);
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        let conn = test_conn(tx, 1, Arc::default());
+        relay.mesh.conns.lock().unwrap().insert(key, conn);
+        let another_machine = |n: usize| {
+            let id = format!("m-ada-{n}");
+            let record = machine_record(&id, "ada", true, None, &[], &[]);
+            relay.directory.insert_for_test(record);
+            let registrant = "account:ada".into();
+            let machine = node(NodeKind::Machine, Owner::Machine { id, registrant });
+            let mut nodes = relay.mesh.nodes.lock().unwrap();
+            nodes.insert(machine.node_key, machine);
+        };
+        let peers = |message: &Message| {
+            let Message::Text(json) = message else {
+                panic!("not a map");
+            };
+            match serde_json::from_str(json.as_str()).unwrap() {
+                ServerMsg::Netmap { peers } => peers.len(),
+                other => panic!("{other:?}"),
+            }
+        };
+        recompute(&relay);
+        for n in 1..=5 {
+            another_machine(n);
+            recompute(&relay);
+        }
+        let first = rx.try_recv().unwrap();
+        assert_eq!(peers(&first), 0);
+        assert!(rx.try_recv().is_err(), "only one was queued");
+        // Once it is sent, the newest goes out.
+        drop(first);
+        recompute(&relay);
+        assert_eq!(peers(&rx.try_recv().unwrap()), 5);
     }
 }

@@ -677,6 +677,18 @@ async fn try_mesh(
     // within a round trip or two); without one the call is relayed.
     let path = dialer.mesh().warm(&route.peer, WARM).await;
     tracing::debug!(machine = %machine_id, ?path, "mesh path");
+    // No direct path, and the relay carries no traffic: nothing to probe.
+    let relay_stopped = || {
+        let direct = matches!(
+            dialer.mesh().path(&route.peer),
+            Some(cua_mesh::Path::Direct(_))
+        );
+        dialer.mesh().relay_unavailable().filter(|_| !direct)
+    };
+    if let Some(why) = relay_stopped() {
+        dialer.forget(machine_id).await;
+        return Err(why);
+    }
     // Check the path answers before committing to it.
     let probe = options.clone().probe_timeout(Duration::from_secs(8));
     match SpacesdClient::connect(probe).await {
@@ -688,8 +700,9 @@ async fn try_mesh(
             },
         )),
         Err(e) => {
+            let why = relay_stopped();
             dialer.forget(machine_id).await;
-            Err(format!("the mesh path did not answer: {e}"))
+            Err(why.unwrap_or_else(|| format!("the mesh path did not answer: {e}")))
         }
     }
 }
@@ -835,6 +848,58 @@ mod tests {
             .unwrap();
         assert!(tokio::net::TcpStream::connect(again.local).await.is_ok());
         machine.shutdown();
+    }
+
+    /// Without a direct path, a relay at its monthly limit is the reason a
+    /// connection gives, well before the probe would time out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relay_at_its_monthly_limit_is_named_at_once() {
+        let coord = cua_mesh::testing::FakeCoordinator::start(cua_mesh::Mode::Account).await;
+        coord.set_relay_limited(true);
+        coord.disable_discovery();
+        let cfg = cua_mesh::MeshConfig::new(
+            coord.url.clone(),
+            cua_mesh::NodeKind::Machine,
+            None,
+            cua_mesh::static_auth(vec![("x-cua-machine-id".into(), "m1".into())]),
+        );
+        let machine = cua_mesh::Mesh::start(cfg).await.unwrap();
+        machine.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let cfg = cua_mesh::MeshConfig::new(
+            coord.url.clone(),
+            cua_mesh::NodeKind::Client,
+            None,
+            cua_mesh::static_auth(Vec::new()),
+        );
+        let dialer = Dialer::start_with_config(cfg, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let clients = MeshClients::default();
+        clients.insert_for_test(&coord.url, dialer).await;
+        let a = account(&coord.url);
+        for _ in 0..2 {
+            let err = connect_options(&clients, Via::Account(&a), "m1", MeshPolicy::Require)
+                .await
+                .err()
+                .expect("no path");
+            assert!(
+                err.to_string().contains("relay monthly limit reached"),
+                "{err}"
+            );
+        }
+        // The second one knew before it dialed.
+        let started = Instant::now();
+        let route = connect_options(&clients, Via::Account(&a), "m1", MeshPolicy::Prefer)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let Route::Relay {
+            fallback: Some(reason),
+        } = route
+        else {
+            panic!("a fallback with its reason");
+        };
+        assert!(reason.contains("relay monthly limit reached"), "{reason}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

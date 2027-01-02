@@ -15,11 +15,12 @@ mod manifest;
 mod mcp_config;
 pub mod permissions;
 pub mod recording;
+mod session;
 pub mod tools;
 mod update;
 mod vnc;
 
-use args::{Cli, Cmd, KwinCommand, PermissionsCommand, SessionsCommand, TelemetryCommand};
+use args::{Cli, Cmd, KwinCommand, PermissionsCommand, TelemetryCommand};
 use clap::{CommandFactory as _, FromArgMatches as _};
 use std::sync::Mutex;
 
@@ -236,8 +237,11 @@ fn run_finite(command: Cmd) {
             crate::serve::run_status_cmd(&socket.path(), pid_file.as_deref())
         }
         Cmd::Sessions { daemon, command } => {
-            let SessionsCommand::List = command.unwrap_or_default();
-            crate::serve::run_sessions_list_cmd(&daemon.socket.path(), daemon.json);
+            session::run(
+                &daemon.socket.path(),
+                daemon.json,
+                command.unwrap_or_default(),
+            );
         }
         Cmd::Grant { daemon, command } => crate::grant::run_grant_cmd(
             command.unwrap_or_default(),
@@ -400,6 +404,10 @@ mod tests {
             "stop --socket /s --expected-pid 42",
             "sessions --json",
             "sessions list --json --socket /s",
+            "session start",
+            "session start --session run-1 --json",
+            "sessions get --session run-1",
+            "session end --socket /s",
             "permissions --json --socket /s",
             "permissions status --json",
             "permissions grant",
@@ -422,6 +430,7 @@ mod tests {
             "telemetry install-event",
             "dump-docs --type cli -p",
             "call click {} --socket /s --screenshot-out-file a.png",
+            "call click {} --session run-1",
             "update --apply --json",
             "check-update --json --no-cache",
             "channel",
@@ -460,6 +469,10 @@ mod tests {
             "serve --permision-mode bounded",
             "serve -psn_0_x",
             "sessions --json=yes",
+            "session start run-1",
+            "session list --session run-1",
+            "call click {} --session",
+            "call click {} --session=",
             "stop --expected-pid 0",
             "permissions grant --socket /s",
             "permissions --socket /s grant",
@@ -537,6 +550,8 @@ mod tests {
             ("--json doctor", "doctor --json"),
             ("--socket /s stop", "stop --socket /s"),
             ("--json sessions list", "sessions list --json"),
+            ("session start", "sessions start"),
+            ("--session run-1 click {}", "click --session run-1 {}"),
             (
                 "--json --socket /s permissions status",
                 "permissions status --json --socket /s",
@@ -620,6 +635,7 @@ mod tests {
             ("call click {}", "call"),
             ("private_input", "call"),
             ("recording start /private/path", "recording"),
+            ("session start --session private", "sessions"),
             ("list-tools", "list_tools"),
             ("", "mcp"),
         ] {
@@ -698,69 +714,6 @@ mod tests {
         ] {
             assert!(parse_line(line).is_err(), "{line}");
         }
-    }
-
-    #[test]
-    fn approved_launcher_lists_compile_to_the_same_flat_rules_as_json() {
-        use cua_driver_core::Decision::{Allow, Ask, Deny};
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("policy");
-        let start = |text: &str| {
-            std::fs::write(&file, text).unwrap();
-            let (cli, _) = parse(vec![
-                "serve".into(),
-                "--permission-mode".into(),
-                "bounded".into(),
-                "--capability-manifest".into(),
-                file.display().to_string(),
-                "--approve-capability-manifest".into(),
-            ])
-            .unwrap();
-            let Some(Cmd::Serve(options)) = cli.command else {
-                unreachable!()
-            };
-            options.launch_policy().map(|(p, grant)| {
-                assert!(!grant);
-                p.unwrap()
-            })
-        };
-        let lists = "expires_after: 1h\nidle_timeout: 10m\nresources: {desktop: {display: true}}\ndeny: [click]\nask: [hover]\nallow:\n  tools: [click, hover, list_apps]\n";
-        for version in [
-            "version: 1\nmode: bounded",
-            "version: 2\nmode: bounded",
-            "version: 3",
-        ] {
-            let p = start(&format!("{version}\n{lists}")).unwrap();
-            assert_eq!((p.ttl, p.idle_timeout), (Some(3600), Some(600)));
-            for (tool, decision) in [
-                ("click", Deny),
-                ("hover", Ask),
-                ("list_apps", Allow),
-                ("kill_app", Deny),
-            ] {
-                assert_eq!(p.decision(tool, &serde_json::json!({})), decision);
-            }
-        }
-        for (doc, reason) in [
-            (format!("version: 3\n{lists}deny: []"), "duplicate entry"),
-            (
-                format!("version: 1\n{lists}"),
-                "unsupported capability manifest version or mode",
-            ),
-            (
-                format!("version: 3\n{lists}").replace("10m", "2h"),
-                "invalid manifest lifetime",
-            ),
-        ] {
-            let e = start(&doc).unwrap_err().to_string();
-            assert!(e.contains(reason), "{e}");
-        }
-        let p = start(
-            r#"{"rules":[{"tool":"list_apps","decision":"allow"}],"ttl":12,"idle_timeout":6}"#,
-        )
-        .unwrap();
-        assert_eq!(p.decision("list_apps", &serde_json::json!({})), Allow);
-        assert_eq!((p.ttl, p.idle_timeout), (Some(12), Some(6)));
     }
 
     #[test]

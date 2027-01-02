@@ -36,7 +36,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_util::compat::FuturesAsyncReadCompatExt as _;
@@ -44,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::assertion::{self, AssertionClaims, RelayKey, ASSERTION_HEADER};
 use crate::auth_log::{self, Reason, Route};
+use crate::client_socket::ClientSocket;
 use crate::devices::{DevicePolicy, DeviceStore, DEVICE_SESSION_HEADER};
 use crate::directory::{Directory, DirectoryError, MachineRecord, MACHINE_TOKEN_PREFIX};
 use crate::erasure::SyncHold;
@@ -51,6 +52,7 @@ use crate::join_limit::{Share, Throttled};
 use crate::meter::{Meter, MeterStream};
 use crate::mux::{self, Counted, Counters, MuxHandle};
 use crate::oidc::{Identity, OidcValidator};
+use crate::process_memory::{InBudget, NoPlace, StreamBudget};
 use crate::ws::WsIo;
 use crate::{
     valid_machine_id, CONNECT_PATH, HEARTBEAT_BYTE, MACHINE_ID_HEADER, PHONE_SUPPORT_HEADER,
@@ -219,6 +221,9 @@ pub struct RelayConfig {
     /// one user's worth of machines and slow readers cannot, by itself,
     /// exhaust the pod and drop every other machine's connection with it.
     pub max_global_streams: u64,
+    /// Clients' connections are probed once idle for this long, to notice one
+    /// that is gone ([`crate::client_socket`]).
+    pub client_keepalive: Duration,
     /// yamux's own per-machine-connection stream cap, the machine's own
     /// streams included: clients get at most [`mux::max_outbound`] of them,
     /// whatever `max_streams_per_machine` says. Must satisfy `machine_window_bytes >= machine_max_streams * 256 KiB`.
@@ -231,6 +236,15 @@ pub struct RelayConfig {
     /// Where the mesh registry persists (default: next to the state file,
     /// `<state>.mesh.json`; in memory without one).
     pub mesh_file: Option<PathBuf>,
+    /// Hard cap on the bytes this relay forwards per UTC month, over the mesh
+    /// and the tunnels together (0: unlimited). Needs `egress_file` or
+    /// `state_file`. See [`crate::egress`].
+    pub monthly_cap_bytes: u64,
+    /// Where this month's count persists (default: next to the state file,
+    /// `<state>.egress.json`).
+    pub egress_file: Option<PathBuf>,
+    /// The clock the months are read from (only tests advance it).
+    pub egress_clock: crate::clock::Clock,
     /// Free-space reserve and per-account quota for pool writes (see
     /// [`crate::storage`]).
     pub storage_limits: crate::storage::StorageLimits,
@@ -278,6 +292,13 @@ pub struct RelayConfig {
     pub cors_origins: CorsOrigins,
 }
 
+impl RelayConfig {
+    /// The file of the monthly traffic count, when there is one.
+    pub fn egress_path(&self) -> Option<PathBuf> {
+        crate::egress::count_file(self.egress_file.as_deref(), self.state_file.as_deref())
+    }
+}
+
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
@@ -310,10 +331,14 @@ impl Default for RelayConfig {
             // comfortably inside a 1 GiB pod alongside the rest of the
             // process. Tune to the deployed pod's actual memory limit.
             max_global_streams: 4096,
+            client_keepalive: crate::client_socket::KEEPALIVE,
             machine_max_streams: crate::mux::MAX_STREAMS,
             machine_window_bytes: crate::mux::DEFAULT_WINDOW_BYTES,
             mesh: crate::mesh::MeshConfig::default(),
             mesh_file: None,
+            monthly_cap_bytes: 0,
+            egress_file: None,
+            egress_clock: crate::clock::Clock::default(),
             storage_limits: crate::storage::StorageLimits::default(),
             push: None,
             #[cfg(feature = "hosted")]
@@ -589,12 +614,14 @@ pub struct Relay {
     pub(crate) pending_deletions: Arc<crate::pending_deletions::PendingDeletions>,
     pub(crate) key: Arc<RelayKey>,
     /// Open client streams across every machine (S7): the global memory
-    /// budget's live counter.
-    pub(crate) global_streams: Arc<AtomicU64>,
+    /// budget.
+    pub(crate) streams: Arc<StreamBudget>,
     /// Client streams refused at the global budget since start.
     pub(crate) streams_refused: Arc<AtomicU64>,
     /// The mesh coordinator's registry and connections.
     pub(crate) mesh: Arc<crate::mesh::MeshState>,
+    /// The monthly cap on everything the relay forwards.
+    pub(crate) budget: Arc<crate::egress::Budget>,
     /// Each account's pool: coordinator lease, job log, mailbox.
     pub(crate) pool: Arc<crate::pool::PoolState>,
     /// The state volume's health (write failures, budget, probe).
@@ -692,10 +719,8 @@ impl Relay {
             .state_file
             .as_ref()
             .or(devices_file.as_ref())
-            .map(|p| match p.parent() {
-                Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-                _ => PathBuf::from("."),
-            });
+            .or(config.egress_file.as_ref())
+            .map(|p| crate::handover::dir_of(p));
         if let Some(dir) = &state_dir {
             std::fs::create_dir_all(dir)?;
         }
@@ -771,6 +796,12 @@ impl Relay {
             mesh_file,
             storage.clone(),
         )?);
+        let budget = Arc::new(crate::egress::Budget::open(
+            config.egress_path(),
+            config.monthly_cap_bytes,
+            config.egress_clock.clone(),
+            storage.clone(),
+        )?);
         let pool = Arc::new(crate::pool::PoolState::open_with(
             config.state_file.as_ref().map(|p| p.with_extension("pool")),
             storage.clone(),
@@ -799,6 +830,7 @@ impl Relay {
             config.join_burst,
             Instant::now(),
         )));
+        let streams = Arc::new(StreamBudget::new(config.max_global_streams));
         let relay = Self {
             config: Arc::new(config),
             machines: Arc::default(),
@@ -815,9 +847,10 @@ impl Relay {
             spaces: Arc::new(spaces),
             pending_deletions: Arc::new(pending_deletions),
             key,
-            global_streams: Arc::default(),
+            streams,
             streams_refused: Arc::default(),
             mesh,
+            budget,
             pool,
             storage,
             meter,
@@ -914,6 +947,11 @@ impl Relay {
     /// The mesh coordinator (registry, connections, counters).
     pub fn mesh(&self) -> &Arc<crate::mesh::MeshState> {
         &self.mesh
+    }
+
+    /// The monthly traffic budget.
+    pub fn budget(&self) -> &Arc<crate::egress::Budget> {
+        &self.budget
     }
 
     /// The relay's allowance meter.
@@ -1553,14 +1591,14 @@ impl Relay {
     pub async fn drain(&self) -> DrainReport {
         let begun = Instant::now();
         self.draining.store(true, Ordering::SeqCst);
-        let streams_at_start = self.global_streams.load(Ordering::SeqCst);
+        let streams_at_start = self.streams.open();
         let machines = self.machine_ids().len();
         let mesh = self.mesh.connected();
         let deadline = begun + self.config.drain;
-        while self.global_streams.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        while self.streams.open() > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let streams_left = self.global_streams.load(Ordering::SeqCst);
+        let streams_left = self.streams.open();
         let waited = begun.elapsed();
         // Orderly close first; the abort below only catches what did not end.
         for machine in self.machines.lock().expect("machines").values() {
@@ -1598,6 +1636,7 @@ impl Relay {
             crate::mesh::spawn(&self);
         }
         self.meter.spawn();
+        self.budget.spawn();
         {
             let relay = self.clone();
             tokio::spawn(async move {
@@ -1614,6 +1653,7 @@ impl Relay {
         #[cfg(feature = "hosted")]
         crate::team_sharing::spawn(&self);
         crate::tcp_shares::spawn(&self);
+        crate::pool::spawn(&self);
         let router = self.router();
         let tracker = tokio_util::task::TaskTracker::new();
         let closing = CancellationToken::new();
@@ -1628,6 +1668,7 @@ impl Relay {
                 // across a restart.
                 handle.meter.persist(true);
                 handle.mesh.flush_last_seen();
+                handle.budget.save();
                 handle.flush_state().await;
             }
         };
@@ -1645,12 +1686,13 @@ impl Relay {
                             continue;
                         }
                     };
-                    // Small frames (gRPC calls, yamux window updates,
-                    // heartbeats) must not wait for Nagle: with delayed ACKs
-                    // each relayed call took about 80 ms longer than the
-                    // network round trip.
-                    let _ = tcp.set_nodelay(true);
-                    tracker.spawn(serve_connection(tcp, remote, router.clone(), closing.clone()));
+                    tracker.spawn(serve_connection(
+                        tcp,
+                        remote,
+                        router.clone(),
+                        closing.clone(),
+                        self.config.client_keepalive,
+                    ));
                 }
             }
         }
@@ -1670,8 +1712,58 @@ impl Relay {
     }
 }
 
-/// Serves one connection until it ends, `closing` is cancelled, or it has had
-/// no request open for [`HEADER_READ_TIMEOUT`].
+/// The connection a request came on. Cancelled when its client is gone, and
+/// to end it.
+#[derive(Clone)]
+pub(crate) struct ClientConnection(pub(crate) CancellationToken);
+
+tokio::task_local! {
+    /// Cancelled to end the HTTP/2 stream whose request is being answered.
+    static CLIENT_STREAM: CancellationToken;
+}
+
+/// Runs the HTTP/2 streams of clients' connections, each so that it can be
+/// ended by itself. hyper does not poll a response body while its client
+/// takes nothing, so the body alone could not end its stream. Dropping the
+/// task does: what waits to be sent is discarded, and the client gets a
+/// `RST_STREAM`.
+#[derive(Clone)]
+struct ClientStreams;
+
+impl<F> hyper::rt::Executor<F> for ClientStreams
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, stream: F) {
+        let end = CancellationToken::new();
+        let ended = end.clone().cancelled_owned();
+        tokio::spawn(CLIENT_STREAM.scope(end, async move {
+            tokio::select! {
+                () = stream => {}
+                () = ended => {}
+            }
+        }));
+    }
+}
+
+/// How clients' connections are served.
+fn client_http() -> hyper_util::server::conn::auto::Builder<ClientStreams> {
+    let mut builder = hyper_util::server::conn::auto::Builder::new(ClientStreams);
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .max_buf_size(MAX_HEADER_BYTES);
+    builder
+        .http2()
+        .max_concurrent_streams(CLIENT_HTTP2_STREAMS)
+        .max_send_buf_size(CLIENT_HTTP2_SEND_BYTES);
+    builder
+}
+
+/// Serves one connection until it ends, `closing` is cancelled, its client is
+/// gone ([`crate::client_socket`]), or it has had no request open for
+/// [`HEADER_READ_TIMEOUT`].
 ///
 /// hyper's own header timeout starts only once it knows the protocol, and it
 /// has none for HTTP/2: a client that sends nothing, part of an HTTP/2
@@ -1681,16 +1773,22 @@ async fn serve_connection(
     remote: SocketAddr,
     router: Router,
     closing: CancellationToken,
+    keepalive: Duration,
 ) {
     use tower::ServiceExt as _;
+    let (io, gone) = ClientSocket::watch(tcp, keepalive);
     let (open, mut requests) = tokio::sync::watch::channel(0usize);
     let open = Arc::new(open);
     let service = {
         let open = open.clone();
+        let gone = gone.clone();
         hyper::service::service_fn(move |mut request: http::Request<hyper::body::Incoming>| {
             request
                 .extensions_mut()
                 .insert(axum::extract::ConnectInfo(remote));
+            request
+                .extensions_mut()
+                .insert(ClientConnection(gone.clone()));
             let answer = router.clone().oneshot(request.map(axum::body::Body::new));
             let request = OpenRequest::new(&open);
             async move {
@@ -1703,19 +1801,16 @@ async fn serve_connection(
             }
         })
     };
-    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    builder
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
-        .max_buf_size(MAX_HEADER_BYTES);
+    let builder = client_http();
     // Upgrades are needed for the machines' tunnels and WebSockets.
-    let connection = builder.serve_connection_with_upgrades(TokioIo::new(tcp), service);
+    let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
     tokio::pin!(connection);
     let mut told = false;
     loop {
         tokio::select! {
             _ = &mut connection => return,
+            // It may be waiting for a computer, not for its client.
+            () = gone.cancelled() => return,
             () = idle(&mut requests) => {
                 // Told to go once already, and still here with nothing to do.
                 if told {
@@ -1893,7 +1988,7 @@ fn refuse(
     code: GrpcCode,
     message: impl Into<String>,
 ) -> Response {
-    refuse_as(headers, status, code, message, None)
+    refuse_as(headers, status, code, message, &[])
 }
 
 /// The `code` of the JSON body an offline computer is refused with.
@@ -2015,17 +2110,63 @@ fn refuse_offline(headers: &HeaderMap, id: &str) -> Response {
     response
 }
 
+/// Refuses a request because the relay forwards no more traffic for now:
+/// `503` with the reason in plain words, its code in `x-cua-relay-error`, and
+/// when to come back.
+fn refuse_over_budget(
+    relay: &Relay,
+    headers: &HeaderMap,
+    refusal: crate::egress::Refusal,
+) -> Response {
+    let wait = over_budget_wait(relay, &refusal);
+    let wait_ms = wait.saturating_mul(1000).to_string();
+    let response = refuse_as(
+        headers,
+        StatusCode::SERVICE_UNAVAILABLE,
+        GrpcCode::ResourceExhausted,
+        refusal.message(),
+        &[("kind", refusal.code()), ("retry_after_ms", &wait_ms)],
+    );
+    mark_over_budget(response, &refusal, wait)
+}
+
+/// Seconds after which a request refused with `refusal` is worth repeating.
+pub(crate) fn over_budget_wait(relay: &Relay, refusal: &crate::egress::Refusal) -> u64 {
+    match refusal {
+        crate::egress::Refusal::LimitReached { resets_at, .. } => resets_at
+            .saturating_sub(relay.budget.clock().unix_secs())
+            .max(1),
+        crate::egress::Refusal::Unsaved | crate::egress::Refusal::Claiming => 5,
+    }
+}
+
+/// The headers every answer refused with `refusal` carries.
+pub(crate) fn mark_over_budget(
+    mut response: Response,
+    refusal: &crate::egress::Refusal,
+    wait: u64,
+) -> Response {
+    let h = response.headers_mut();
+    h.insert(
+        "x-cua-relay-error",
+        HeaderValue::from_static(refusal.code()),
+    );
+    h.insert(header::RETRY_AFTER, HeaderValue::from(wait));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// The `ErrorInfo.metadata["kind"]` of a refused thread grant
 /// ([`thread_grant`]): clients tell it from any other refusal by it.
 pub const THREAD_GRANT_REFUSED: &str = "thread_grant_refused";
 
-/// [`refuse`], typed with `kind` (`ErrorInfo.metadata["kind"]`) when given.
+/// [`refuse`], with `ErrorInfo.metadata` for clients to match on (`kind`).
 fn refuse_as(
     headers: &HeaderMap,
     status: StatusCode,
     code: GrpcCode,
     message: impl Into<String>,
-    kind: Option<&str>,
+    metadata: &[(&str, &str)],
 ) -> Response {
     let message = message.into();
     let content_type = headers
@@ -2046,7 +2187,7 @@ fn refuse_as(
     let details = {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD_NO_PAD
-            .encode(status_details(code, &message, kind))
+            .encode(status_details(code, &message, metadata))
     };
     Response::builder()
         .status(StatusCode::OK)
@@ -2080,7 +2221,7 @@ fn put_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
 /// `google.rpc.Status{code, message, details: [Any(cua.env.v1.ErrorInfo)]}`,
 /// encoded by hand so the relay needs no protobuf toolchain. `ErrorInfo`
 /// reasons follow `cua.env.v1.ErrorReason`.
-fn status_details(code: GrpcCode, message: &str, kind: Option<&str>) -> Vec<u8> {
+fn status_details(code: GrpcCode, message: &str, metadata: &[(&str, &str)]) -> Vec<u8> {
     let reason: u64 = match code {
         GrpcCode::Unauthenticated => 1,  // ERROR_REASON_UNAUTHENTICATED
         GrpcCode::PermissionDenied => 3, // ERROR_REASON_PERMISSION_DENIED
@@ -2094,11 +2235,11 @@ fn status_details(code: GrpcCode, message: &str, kind: Option<&str>) -> Vec<u8> 
         put_varint(&mut info, reason);
     }
     put_bytes(&mut info, 2, message.as_bytes());
-    if let Some(kind) = kind {
-        // `map<string, string> metadata = 4`: one {key, value} entry.
+    for (key, value) in metadata {
+        // `map<string, string> metadata = 4`: one {key, value} entry each.
         let mut entry = Vec::new();
-        put_bytes(&mut entry, 1, b"kind");
-        put_bytes(&mut entry, 2, kind.as_bytes());
+        put_bytes(&mut entry, 1, key.as_bytes());
+        put_bytes(&mut entry, 2, value.as_bytes());
         put_bytes(&mut info, 4, &entry);
     }
     let mut any = Vec::new();
@@ -2276,6 +2417,8 @@ async fn machine_connect_inner(
     let mut response = upgrade
         .max_message_size(mux::MAX_MESSAGE_BYTES)
         .max_frame_size(mux::MAX_MESSAGE_BYTES)
+        // Allocated per tunnel up front, however idle it is.
+        .read_buffer_size(mux::READ_BUFFER_BYTES)
         .on_upgrade(move |socket| async move {
             // Joins, registrations, removals and a drain can all happen while
             // the upgrade completes, so the join is checked again under the
@@ -2348,10 +2491,18 @@ async fn machine_connect_inner(
             tracing::info!(machine = %id, "machine connected");
             // Heartbeat streams opened by the machine: echo one byte.
             let echo_machine = machine.clone();
+            let idle = relay.config.machine_idle_timeout;
             let echo = tokio::spawn(async move {
+                // A machine opens one at a time; each may hold a whole stream
+                // window, which no stream budget counts.
+                let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HEARTBEATS));
                 while let Some(mut stream) = inbound_rx.recv().await {
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
                     let machine = echo_machine.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(tokio::time::timeout(idle, async move {
+                        let _slot = slot;
                         let mut buf = [0u8; 1];
                         if stream.read_exact(&mut buf).await.is_ok() && buf[0] == HEARTBEAT_BYTE {
                             *machine.last_heartbeat.lock().expect("heartbeat") = Instant::now();
@@ -2359,10 +2510,9 @@ async fn machine_connect_inner(
                             let _ = stream.flush().await;
                         }
                         let _ = stream.close().await;
-                    });
+                    }));
                 }
             });
-            let idle = relay.config.machine_idle_timeout;
             let watchdog_machine = machine.clone();
             let watchdog = tokio::spawn(async move {
                 loop {
@@ -2374,7 +2524,7 @@ async fn machine_connect_inner(
                     }
                 }
             });
-            let _ = driver.await;
+            let ended = driver.await;
             echo.abort();
             watchdog.abort();
             machine.cut_clients();
@@ -2385,7 +2535,12 @@ async fn machine_connect_inner(
             {
                 machines.remove(&id);
             }
-            tracing::info!(machine = %id, "machine disconnected");
+            let reason = match ended {
+                Ok(Ok(())) => "closed by the computer".to_owned(),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "closed by the relay".to_owned(),
+            };
+            tracing::info!(machine = %id, %reason, "machine disconnected");
         });
     if let (Some(owner), Some(jwks)) = (owner, jwks) {
         if let (Ok(owner), Ok(jwks)) = (HeaderValue::from_str(&owner), HeaderValue::from_str(&jwks))
@@ -2486,19 +2641,24 @@ async fn metrics(State(relay): State<Relay>, headers: HeaderMap) -> Response {
         .unwrap_or_default();
     text.push_str(&relay.conns.render());
     text.push_str(&relay.mesh.metrics());
+    text.push_str(&relay.budget.metrics());
     text.push_str(&crate::auth_log::metrics());
     text.push_str(&crate::process_memory::metrics());
     text.push_str(&format!(
         "# HELP cua_relay_client_streams Client streams open now, across every machine.\n\
          # TYPE cua_relay_client_streams gauge\n\
          cua_relay_client_streams {}\n\
+         # HELP cua_relay_client_streams_budget_used What they take of the budget (an unfinished HTTP/2 upload counts for three).\n\
+         # TYPE cua_relay_client_streams_budget_used gauge\n\
+         cua_relay_client_streams_budget_used {}\n\
          # HELP cua_relay_client_streams_budget Most client streams open at once (the memory budget, S7).\n\
          # TYPE cua_relay_client_streams_budget gauge\n\
          cua_relay_client_streams_budget {}\n\
          # HELP cua_relay_client_streams_refused_total Client streams refused because the budget was spent.\n\
          # TYPE cua_relay_client_streams_refused_total counter\n\
          cua_relay_client_streams_refused_total {}\n",
-        relay.global_streams.load(Ordering::Relaxed),
+        relay.streams.open(),
+        relay.streams.used(),
         relay.config.max_global_streams,
         relay.streams_refused.load(Ordering::Relaxed),
     ));
@@ -3239,6 +3399,45 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most a request's headers may take (hyper's buffer for them).
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 
+/// Heartbeats one computer may have open at once.
+const MAX_HEARTBEATS: usize = 8;
+
+/// What the relay's own HTTP connection to a computer buffers per client
+/// stream. hyper's defaults (a 2 MiB HTTP/2 window, 1 MiB to send, 408 KiB for
+/// HTTP/1.1) are for one connection shared by many requests; here each request
+/// has its own, inside a tunnel stream whose window is 256 KiB, so a larger
+/// window is only ever filled for a client that does not read. Smaller buffers
+/// than these slow the upload of a distant client, which comes in bursts
+/// (`examples/throughput.rs`).
+const COMPUTER_HTTP2_WINDOW: u32 = 256 * 1024;
+const COMPUTER_HTTP2_SEND_BYTES: usize = 512 * 1024;
+const COMPUTER_HTTP1_BYTES: usize = 256 * 1024;
+
+/// What waits in the relay for one HTTP/2 stream of a client whose connection
+/// is full. With the computer's window and the tunnel's it stays inside
+/// `process_memory::STREAM_WORST_CASE_BYTES`; hyper's default of 400 KiB does
+/// not.
+const CLIENT_HTTP2_SEND_BYTES: usize = 128 * 1024;
+const _: () = assert!(
+    (256 * 1024 + COMPUTER_HTTP2_WINDOW as usize + CLIENT_HTTP2_SEND_BYTES) as u64
+        <= crate::process_memory::STREAM_WORST_CASE_BYTES * 7 / 8
+);
+
+/// How long the relay's connection to a computer may take to close once its
+/// request is over, and a client to take the end of a response that is cut.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long a computer has to take what its WebSocket client sent before it
+/// was gone.
+const LAST_WORDS: Duration = Duration::from_secs(10);
+
+/// Requests one client connection may have open at once. Each open stream has
+/// a place in the stream budget; this bounds what is kept for those that do
+/// not (the relay's own answers, the end of a response that was all handed
+/// over). More than a computer carries, and than hyper's default of 200: a
+/// client that reaches it waits without hearing why.
+const CLIENT_HTTP2_STREAMS: u32 = 256;
+
 /// The refusal of a client stream past what a computer's tunnel carries.
 const TOO_MANY_STREAMS: &str = "too many concurrent streams for this computer";
 
@@ -3275,7 +3474,8 @@ impl StreamCut {
 struct ActiveGuard(
     Arc<Machine>,
     Option<String>,
-    Arc<AtomicU64>,
+    // Held for its Drop: the place in the stream budget.
+    #[allow(dead_code)] InBudget,
     // Held for its Drop: the metered stream closes with the guard.
     #[allow(dead_code)] Option<MeterStream>,
 );
@@ -3283,7 +3483,6 @@ struct ActiveGuard(
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::SeqCst);
-        self.2.fetch_sub(1, Ordering::SeqCst);
         if let Some(user) = &self.1 {
             self.0.client_leave(user);
         }
@@ -3438,14 +3637,14 @@ async fn authorize_account_client(
                     StatusCode::FORBIDDEN,
                     GrpcCode::PermissionDenied,
                     message,
-                    Some(THREAD_GRANT_REFUSED),
+                    &[("kind", THREAD_GRANT_REFUSED)],
                 ),
                 ThreadGrant::Granted { space, .. } => refuse_as(
                     headers,
                     StatusCode::FORBIDDEN,
                     GrpcCode::PermissionDenied,
                     format!("relay:{space} is not a Space this computer provides"),
-                    Some(THREAD_GRANT_REFUSED),
+                    &[("kind", THREAD_GRANT_REFUSED)],
                 ),
             });
         }
@@ -3639,7 +3838,7 @@ async fn authorize_account_client(
                             StatusCode::FORBIDDEN,
                             GrpcCode::PermissionDenied,
                             message,
-                            Some(THREAD_GRANT_REFUSED),
+                            &[("kind", THREAD_GRANT_REFUSED)],
                         ));
                     }
                     ThreadGrant::Granted { space, role, teams } => (role, teams, Some(space)),
@@ -4421,6 +4620,11 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let Some(machine) = machine else {
         return refuse_offline(request.headers(), &id);
     };
+    // Checked before the stream opens, so a client hears why instead of
+    // losing a stream that starts and dies.
+    if let Err(refusal) = relay.budget.check() {
+        return refuse_over_budget(&relay, request.headers(), refusal);
+    }
     if machine.active.fetch_add(1, Ordering::SeqCst) >= relay.config.max_streams_per_machine {
         machine.active.fetch_sub(1, Ordering::SeqCst);
         return refuse(
@@ -4435,33 +4639,49 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     // many slow-reading clients) cannot by itself buffer enough to bring
     // down every other machine's connection. Backpressure, not buffering:
     // refused outright, never queued.
-    if relay.global_streams.fetch_add(1, Ordering::SeqCst) >= relay.config.max_global_streams {
-        relay.global_streams.fetch_sub(1, Ordering::SeqCst);
-        machine.active.fetch_sub(1, Ordering::SeqCst);
-        relay.streams_refused.fetch_add(1, Ordering::Relaxed);
-        let mut response = refuse(
+    let upload =
+        request.version() == Version::HTTP_2 && !http_body::Body::is_end_stream(request.body());
+    let holder = match &machine.registrant {
+        Registrant::Account(owner) => account_registrant(owner),
+        // The operator's own: no account to tell them apart by.
+        Registrant::Static(_) => format!("machine:{id}"),
+    };
+    let places = relay.streams.take(&holder, upload);
+    let (in_budget, upload) = match places {
+        Ok(places) => places,
+        Err(full) => {
+            machine.active.fetch_sub(1, Ordering::SeqCst);
+            relay.streams_refused.fetch_add(1, Ordering::Relaxed);
+            let mut response = refuse(
             request.headers(),
             StatusCode::SERVICE_UNAVAILABLE,
             GrpcCode::ResourceExhausted,
-            "the relay is at its concurrent-stream budget; retry shortly",
+            match full {
+                NoPlace::Relay => "the relay is at its concurrent-stream budget; retry shortly",
+                NoPlace::Account => {
+                    "this computer's account has its share of the relay's concurrent streams open; \
+                     close some, or retry shortly"
+                }
+            },
         );
-        // Like the join-limit refusals: a jittered 1 to 5 s, so clients that
-        // all reopen their streams after a relay restart do not return
-        // together (`transport.rs` honors it).
-        let unit = {
-            use rand::Rng as _;
-            rand::thread_rng().gen::<f64>()
-        };
-        let secs = crate::join_limit::retry_after_secs(
-            Duration::from_secs(1),
-            Duration::from_secs(4),
-            unit,
-        );
-        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-            response.headers_mut().insert(header::RETRY_AFTER, v);
+            // Like the join-limit refusals: a jittered 1 to 5 s, so clients that
+            // all reopen their streams after a relay restart do not return
+            // together (`transport.rs` honors it).
+            let unit = {
+                use rand::Rng as _;
+                rand::thread_rng().gen::<f64>()
+            };
+            let secs = crate::join_limit::retry_after_secs(
+                Duration::from_secs(1),
+                Duration::from_secs(4),
+                unit,
+            );
+            if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return response;
         }
-        return response;
-    }
+    };
     if let Some(who) = &identity {
         machine.client_enter(who);
     }
@@ -4494,7 +4714,6 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         Some(who) if hold => match relay.meter.enter_enforced(who, &id) {
             Ok(m) => m,
             Err(refusal) => {
-                relay.global_streams.fetch_sub(1, Ordering::SeqCst);
                 machine.active.fetch_sub(1, Ordering::SeqCst);
                 if let Some(i) = &identity {
                     machine.client_leave(&i.user);
@@ -4541,7 +4760,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let guard = ActiveGuard(
         machine.clone(),
         identity.map(|w| w.user),
-        relay.global_streams.clone(),
+        in_budget,
         metered.map(|(stream, _)| stream),
     );
     // A revoke that landed between authorizing this request and taking
@@ -4577,11 +4796,45 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             )
         }
     };
-    let io = TokioIo::new(Counted::new(stream, machine.counters.clone()).compat());
+    let stream = Counted::new(stream, machine.counters.clone(), relay.budget.clone());
+    // The budget can still run out once the stream is open: the client hears
+    // that, and not that the computer failed.
+    let refused = stream.refused();
+    let content_type: HeaderMap = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| (header::CONTENT_TYPE, v.clone()))
+        .into_iter()
+        .collect();
+    let failed = |step: &str, e: hyper::Error| match refused.get() {
+        Some(refusal) => refuse_over_budget(&relay, &content_type, *refusal),
+        None => text(StatusCode::BAD_GATEWAY, format!("{step}: {e}")),
+    };
+    let io = TokioIo::new(stream.compat());
 
     let is_upgrade =
         request.version() <= Version::HTTP_11 && request.headers().contains_key(header::UPGRADE);
     let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
+    let client_connection = request.extensions_mut().remove::<ClientConnection>();
+    let client_connection = client_connection.map(|ClientConnection(token)| token);
+    // What ends the request on the client's side.
+    let client = CLIENT_STREAM.try_with(CancellationToken::clone).ok();
+    let client = client.or_else(|| client_connection.clone());
+    let done = CancellationToken::new();
+    let carried = Carried {
+        tasks: ComputerTasks::default(),
+        done: done.clone(),
+        client,
+    };
+    let done = done.drop_guard();
+    if let Some(upload) = upload {
+        request = request.map(|body| {
+            Body::new(UploadBody {
+                body,
+                in_budget: Some(upload),
+            })
+        });
+    }
     if !prefix.is_empty() {
         if let Ok(value) = HeaderValue::from_str(&prefix) {
             request.headers_mut().insert("x-forwarded-prefix", value);
@@ -4589,22 +4842,22 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     }
     if request.version() == Version::HTTP_2 {
         let (mut sender, connection) =
-            match hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await {
+            match hyper::client::conn::http2::Builder::new(carried.tasks.clone())
+                .initial_stream_window_size(COMPUTER_HTTP2_WINDOW)
+                .initial_connection_window_size(COMPUTER_HTTP2_WINDOW)
+                .max_send_buf_size(COMPUTER_HTTP2_SEND_BYTES)
+                .handshake(io)
+                .await
+            {
                 Ok(pair) => pair,
-                Err(e) => return text(StatusCode::BAD_GATEWAY, format!("h2 handshake: {e}")),
+                Err(e) => return failed("h2 handshake", e),
             };
         // hyper drives the h2 connection on its own task, so the response
         // body (not the connection future) carries the guard and the cut.
         let guard = Arc::new(guard);
         let body_guard = guard.clone();
         let body_cut = cut.clone();
-        tokio::spawn(async move {
-            let _guard = guard;
-            tokio::select! {
-                _ = connection => {}
-                _ = cut.cancelled() => {}
-            }
-        });
+        tokio::spawn(carried.run(connection, guard, cut));
         let authority = request
             .headers()
             .get(header::HOST)
@@ -4651,15 +4904,19 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
                         .headers_mut()
                         .insert(crate::meter::ALLOWANCE_HEADER, v);
                 }
-                response.map(|b| Body::new(GuardedBody::new(b, body_guard, body_cut)))
+                response.map(|b| Body::new(GuardedBody::new(b, body_guard, body_cut, done)))
             }
-            Err(e) => text(StatusCode::BAD_GATEWAY, format!("forward: {e}")),
+            Err(e) => failed("forward", e),
         };
     }
 
-    let (mut sender, connection) = match hyper::client::conn::http1::handshake(io).await {
+    let (mut sender, connection) = match hyper::client::conn::http1::Builder::new()
+        .max_buf_size(COMPUTER_HTTP1_BYTES)
+        .handshake(io)
+        .await
+    {
         Ok(pair) => pair,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, format!("h1 handshake: {e}")),
+        Err(e) => return failed("h1 handshake", e),
     };
     let upgrade_cut = cut.clone();
     // The upgraded socket outlives the HTTP connection task; both hold the
@@ -4668,13 +4925,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let upgrade_guard = guard.clone();
     let body_guard = guard.clone();
     let body_cut = cut.clone();
-    tokio::spawn(async move {
-        let _guard = guard;
-        tokio::select! {
-            _ = connection.with_upgrades() => {}
-            _ = cut.cancelled() => {}
-        }
-    });
+    tokio::spawn(carried.run(connection.with_upgrades(), guard, cut));
     match forwarded.parse() {
         Ok(uri) => *request.uri_mut() = uri,
         Err(_) => return text(StatusCode::BAD_REQUEST, "invalid path"),
@@ -4686,7 +4937,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     }
     let mut response = match sender.send_request(request).await {
         Ok(r) => r,
-        Err(e) => return text(StatusCode::BAD_GATEWAY, format!("forward: {e}")),
+        Err(e) => return failed("forward", e),
     };
     if let Some(client) = &ticket_client {
         if crate::viewer::refused_by_machine(response.status(), response.headers()) {
@@ -4727,21 +4978,34 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             let machine_upgrade = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
                 let _guard = upgrade_guard;
-                match tokio::try_join!(client_upgrade, machine_upgrade) {
-                    Ok((client, machine)) => {
-                        let mut client = TokioIo::new(client);
-                        let mut machine = TokioIo::new(machine);
-                        tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut client, &mut machine) => {}
-                            _ = upgrade_cut.cancelled() => {}
-                        }
+                // The client's side is there once it has taken the answer,
+                // which may be never.
+                let relayed = async {
+                    let (client, machine) = tokio::try_join!(client_upgrade, machine_upgrade)?;
+                    let (mut client, mut machine) = (TokioIo::new(client), TokioIo::new(machine));
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut machine).await;
+                    Ok::<_, hyper::Error>(())
+                };
+                // Blocked on a computer that does not read, the copy would not
+                // notice that the client is gone.
+                let gone = async {
+                    match &client_connection {
+                        Some(gone) => gone.cancelled().await,
+                        None => std::future::pending().await,
                     }
-                    Err(e) => tracing::debug!(%e, "upgrade failed"),
+                    tokio::time::sleep(LAST_WORDS).await;
+                };
+                tokio::select! {
+                    ended = relayed => if let Err(e) = ended {
+                        tracing::debug!(%e, "upgrade failed");
+                    },
+                    () = upgrade_cut.cancelled() => {}
+                    () = gone => {}
                 }
             });
         }
     }
-    response.map(|b| Body::new(GuardedBody::new(b, body_guard, body_cut)))
+    response.map(|b| Body::new(GuardedBody::new(b, body_guard, body_cut, done)))
 }
 
 /// Path prefix of the HTML5 viewer spacesd serves at a fixed location
@@ -4966,21 +5230,147 @@ fn harden_machine_response(headers: &mut HeaderMap, forwarded_path: &str, phone:
     );
 }
 
+/// One request on its way to a computer.
+struct Carried {
+    tasks: ComputerTasks,
+    /// The response was sent, given up, or never came.
+    done: CancellationToken,
+    /// Ends the request on the client's side, where there is a way to.
+    client: Option<CancellationToken>,
+}
+
+impl Carried {
+    /// Drives `connection` to the computer until the response is done or cut.
+    /// However that ends, nothing of the connection is left: blocked on a
+    /// computer that does not read, it would not notice that its client is
+    /// gone.
+    async fn run(
+        self,
+        connection: impl std::future::Future,
+        guard: Arc<ActiveGuard>,
+        cut: StreamCut,
+    ) {
+        let Self {
+            tasks,
+            done,
+            client,
+        } = self;
+        let end_tasks = tasks.end.clone().drop_guard();
+        let closed = async {
+            connection.await;
+            tasks.running.close();
+            tasks.running.wait().await;
+        };
+        {
+            tokio::pin!(closed);
+            tokio::select! {
+                () = &mut closed => {}
+                () = cut.clone().cancelled() => {}
+                () = done.cancelled() => {
+                    // Says goodbye to the computer, or hands an upgraded
+                    // connection over.
+                    let _ = tokio::time::timeout(CLOSE_WITHIN, closed).await;
+                    return;
+                }
+            }
+        }
+        drop((end_tasks, guard));
+        // The response has its own guard, and ends with an error once it is
+        // cut. Unless its client takes nothing: then it is not asked for more,
+        // and would keep its place for as long as the client likes.
+        tokio::select! {
+            () = done.cancelled() => return,
+            () = cut.cancelled() => {}
+        }
+        let taken = tokio::time::timeout(CLOSE_WITHIN, done.cancelled()).await;
+        if let (Err(_), Some(client)) = (taken, client) {
+            client.cancel();
+        }
+    }
+}
+
+/// Runs hyper's tasks of one connection to a computer, so that they can be
+/// ended with it.
+#[derive(Clone, Default)]
+struct ComputerTasks {
+    running: tokio_util::task::TaskTracker,
+    end: CancellationToken,
+}
+
+impl<F> hyper::rt::Executor<F> for ComputerTasks
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send,
+{
+    fn execute(&self, task: F) {
+        let end = self.end.clone();
+        self.running.spawn(async move {
+            tokio::select! {
+                _ = task => {}
+                () = end.cancelled() => {}
+            }
+        });
+    }
+}
+
+/// An HTTP/2 request body. It counts as an upload in the stream budget until
+/// the connection to the computer has taken the last of it.
+struct UploadBody {
+    body: Body,
+    in_budget: Option<InBudget>,
+}
+
+impl http_body::Body for UploadBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
+        let ended = match &frame {
+            std::task::Poll::Ready(Some(Ok(_))) => self.body.is_end_stream(),
+            std::task::Poll::Ready(_) => true,
+            std::task::Poll::Pending => false,
+        };
+        if ended {
+            self.in_budget = None;
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// A forwarded response body that keeps the stream's [`ActiveGuard`] alive
 /// until it ends and fails as soon as the machine's clients are cut.
 struct GuardedBody {
     inner: hyper::body::Incoming,
     _guard: Arc<ActiveGuard>,
     cut: futures_util::future::BoxFuture<'static, ()>,
+    _done: tokio_util::sync::DropGuard,
 }
 
 impl GuardedBody {
-    fn new(inner: hyper::body::Incoming, guard: Arc<ActiveGuard>, cut: StreamCut) -> Self {
+    fn new(
+        inner: hyper::body::Incoming,
+        guard: Arc<ActiveGuard>,
+        cut: StreamCut,
+        done: tokio_util::sync::DropGuard,
+    ) -> Self {
         Self {
             inner,
             _guard: guard,
             // Stays ready: a body may be polled again after its error.
             cut: Box::pin(futures_util::future::maybe_done(cut.cancelled())),
+            _done: done,
         }
     }
 }
@@ -6451,7 +6841,13 @@ mod connection_tests {
         let (stop, tracker) = (closing.clone(), served.clone());
         tokio::spawn(async move {
             while let Ok((tcp, remote)) = listener.accept().await {
-                tracker.spawn(serve_connection(tcp, remote, router.clone(), stop.clone()));
+                tracker.spawn(serve_connection(
+                    tcp,
+                    remote,
+                    router.clone(),
+                    stop.clone(),
+                    crate::client_socket::KEEPALIVE,
+                ));
             }
         });
         (addr, closing, served)
@@ -6473,7 +6869,7 @@ mod connection_tests {
             let io = TokioIo::new(tokio::net::TcpStream::connect(addr).await.unwrap());
             let response = if h2 {
                 let (mut send, conn) =
-                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                    hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
                         .await
                         .unwrap();
                 tokio::spawn(conn);
@@ -6499,6 +6895,57 @@ mod connection_tests {
         assert_eq!((e.len(), f.len()), (LARGE, LARGE));
         assert_eq!((&a[..], &b[..]), (&b"late"[..], &b"late"[..]));
         assert_eq!((&c[..], &d[..]), (&b"partpart"[..], &b"partpart"[..]));
+    }
+
+    /// A client whose window is open and whose connection is full: what its
+    /// stream is given waits here, and the stream budget counts on how much.
+    #[tokio::test]
+    async fn an_http2_response_nobody_takes_waits_in_a_bounded_buffer() {
+        use std::convert::Infallible;
+        const CHUNK: usize = 16 * 1024;
+        const WINDOW: u32 = 16 << 20;
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let given = Arc::new(AtomicU64::new(0));
+        let (tell, count) = (asked.clone(), given.clone());
+        let service = hyper::service::service_fn(move |_| {
+            tell.notify_one();
+            let count = count.clone();
+            let body = futures_util::stream::repeat_with(move || {
+                count.fetch_add(CHUNK as u64, Ordering::Relaxed);
+                Ok::<_, Infallible>(vec![b'x'; CHUNK])
+            });
+            async { Ok::<_, Infallible>(Response::new(Body::from_stream(body))) }
+        });
+        let (client, mut near) = tokio::io::duplex(1024);
+        let (mut far, relay) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let builder = client_http();
+            let _ = builder.serve_connection(TokioIo::new(relay), service).await;
+        });
+        let (mut send, conn) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .initial_stream_window_size(WINDOW)
+                .initial_connection_window_size(WINDOW)
+                .handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+        let _answer = send.send_request(ask("127.0.0.1:1".parse().unwrap(), "/"));
+        tokio::spawn(conn);
+        // Nothing gets through any more once it has asked.
+        tokio::select! {
+            biased;
+            () = asked.notified() => {}
+            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => panic!("it ended"),
+        }
+        let (mut before, mut now) = (0, 0);
+        while now == 0 || now != before {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (before, now) = (now, given.load(Ordering::Relaxed));
+        }
+        // And what was being written, and the last that did not fit.
+        let most = CLIENT_HTTP2_SEND_BYTES + 3 * CHUNK;
+        assert!(now > 2 * CHUNK as u64, "{now}: its window is open");
+        assert!(now <= most as u64, "{now} bytes wait for one stream");
     }
 
     /// A relay that stops does not wait for connections nobody is using.

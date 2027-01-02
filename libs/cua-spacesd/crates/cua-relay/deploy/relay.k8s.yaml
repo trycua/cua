@@ -71,6 +71,10 @@ spec:
             # coordinate it (and expose UDP 3478 for STUN).
             # - { name: CUA_RELAY_MESH, value: "on" }
             # - { name: CUA_RELAY_MESH_STUN_LISTEN, value: "0.0.0.0:3478" }
+            # Hard cap on relayed traffic per UTC month, in bytes, for this
+            # pod alone (unset: unlimited). 500000000000 is 500 GB. The
+            # count is kept next to the state file.
+            # - { name: CUA_RELAY_MONTHLY_CAP_BYTES, value: "500000000000" }
           volumeMounts: [{ name: state, mountPath: /var/lib/cua-relay }]
           readinessProbe:
             httpGet: { path: /healthz, port: health }

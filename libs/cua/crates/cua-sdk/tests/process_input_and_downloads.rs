@@ -81,6 +81,60 @@ async fn a_failed_write_does_not_break_the_next_one() {
     assert_eq!(output(&p).await, "one two three");
 }
 
+/// A range is the slice of the whole file, however the guest's file answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_download_range_is_a_slice_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(Default::default()).await;
+    let file: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    server.state.put_file("/plain", file.clone());
+    server.state.put_file("/empty", Vec::new());
+    server.state.put_kernel_file("/sysctl", file.clone(), false);
+    server.state.put_kernel_file("/pipe", file.clone(), true);
+    let client = cua(&dir).spacesd(server.url(), None).await.unwrap();
+
+    for (path, whole) in [
+        ("/plain", &file[..]),
+        ("/empty", &[]),
+        ("/sysctl", &file),
+        ("/pipe", &file),
+    ] {
+        for offset in [
+            0,
+            1,
+            999,
+            1000,
+            1001,
+            1 << 50,
+            i64::MAX as u64 + 1,
+            u64::MAX,
+        ] {
+            for length in [None, Some(0), Some(1), Some(7), Some(1000), Some(u64::MAX)] {
+                let start = offset.min(whole.len() as u64);
+                let end = start.saturating_add(length.unwrap_or(u64::MAX));
+                let want = &whole[start as usize..end.min(whole.len() as u64) as usize];
+                let got = client
+                    .download_range(path.into(), offset, length, None)
+                    .await
+                    .unwrap();
+                assert_eq!(got, want, "{path} {offset} {length:?}");
+            }
+        }
+    }
+    // A file put again is a plain one.
+    server.state.put_file("/pipe", vec![7; 3]);
+    let got = client.download_range("/pipe".into(), 1, None, None).await;
+    assert_eq!(got.unwrap(), [7, 7]);
+    for length in [None, Some(0), Some(5)] {
+        for offset in [0, 5, u64::MAX] {
+            let missing = client
+                .download_range("/missing".into(), offset, length, None)
+                .await;
+            assert!(matches!(missing, Err(CuaError::NotFound(_))), "{missing:?}");
+        }
+    }
+}
+
 /// `None` says the whole file arrived: a cancelled download never says it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_download_does_not_read_as_a_whole_file() {

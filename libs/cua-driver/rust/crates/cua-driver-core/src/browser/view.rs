@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Pinned, strictly read-only renderer observation script used by packed MCP's
-//! `browser` tool. Both the caller and [`crate::policy::Policy`]
+//! `browser` tool. Both the caller and [`crate::restrictions::Restrictions`]
 //! share this exact script and parameter validator so a manifest-scoped session
 //! can run the built-in snapshot on an approved origin without ever admitting
 //! arbitrary `Runtime.evaluate` code.

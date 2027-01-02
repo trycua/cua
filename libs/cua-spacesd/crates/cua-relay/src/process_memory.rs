@@ -7,12 +7,17 @@
 //!
 //! Each client stream can hold up to its yamux receive window (256 KiB)
 //! plus the HTTP and WebSocket buffers on the way to a client that reads
-//! slowly: about 600 KiB measured on 3 Nov 2026 (200 streams that never
-//! read, +120 MiB). The fixed default of 4096 streams was about 2.4 GiB of
-//! buffers alone, more than the 2 GiB pod that was OOM-killed that day.
+//! slowly. The relay sets the size of each of those buffers itself
+//! (`server.rs`, `COMPUTER_*` and `CLIENT_HTTP2_SEND_BYTES`): with a library's
+//! defaults a gRPC response nobody read took 2.9 MB, and a budget that counts
+//! streams bounds nothing.
+//! `examples/slow_streams.rs` measures every kind of stream.
 
-/// Worst-case bytes one client stream buffers, with margin over the
-/// ~600 KiB measured (`examples/slow_streams.rs`).
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Worst-case bytes one client stream buffers, with margin over the largest
+/// measured (`examples/slow_streams.rs`).
 pub const STREAM_WORST_CASE_BYTES: u64 = 768 * 1024;
 
 /// Share of the memory limit client stream buffers may take; the rest is
@@ -24,6 +29,126 @@ const STREAM_SHARE_PERCENT: u64 = 50;
 /// someone), never above the old fixed default.
 const MIN_STREAMS: u64 = 64;
 const MAX_STREAMS: u64 = 4096;
+
+/// Streams an HTTP/2 upload counts for, beside itself, until it is finished.
+/// Its client may send 1 MiB ahead of the computer (hyper's default window,
+/// kept: a distant client needs it), which no other stream can hold.
+const UPLOAD_EXTRA: u64 = 2;
+
+/// Places an account may always take, while the budget has any: one part in
+/// this many, and at least [`MIN_SHARE`]. Past it, it takes only what leaves
+/// half of the budget to the others, so that no account alone, nor a few
+/// together, can keep the rest from opening a stream.
+const SHARES: u64 = 16;
+const MIN_SHARE: u64 = 8;
+
+/// The relay's client streams: how many may be open, and whose they are. A
+/// stream is the account's whose computer it goes to.
+#[derive(Debug)]
+pub(crate) struct StreamBudget {
+    max: u64,
+    share: u64,
+    taken: Mutex<Taken>,
+}
+
+#[derive(Debug, Default)]
+struct Taken {
+    streams: u64,
+    places: u64,
+    /// By account. One without any is not here.
+    accounts: HashMap<Arc<str>, u64>,
+}
+
+/// Why there is no place for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoPlace {
+    /// The account has its share, and others need the rest.
+    Account,
+    /// The whole budget is taken.
+    Relay,
+}
+
+impl StreamBudget {
+    pub(crate) fn new(max: u64) -> Self {
+        Self {
+            max,
+            share: (max / SHARES).max(MIN_SHARE),
+            taken: Mutex::default(),
+        }
+    }
+
+    fn taken(&self) -> MutexGuard<'_, Taken> {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Client streams open now.
+    pub(crate) fn open(&self) -> u64 {
+        self.taken().streams
+    }
+
+    /// What they take of the budget.
+    pub(crate) fn used(&self) -> u64 {
+        self.taken().places
+    }
+
+    /// Places for one more stream of `account`. The second part is for an
+    /// `upload`, until its body has been sent on. What does not fit takes
+    /// nothing, at no moment: refusals never keep another stream out.
+    pub(crate) fn take(
+        self: &Arc<Self>,
+        account: &str,
+        upload: bool,
+    ) -> Result<(InBudget, Option<InBudget>), NoPlace> {
+        let extra = if upload { UPLOAD_EXTRA } else { 0 };
+        let mut taken = self.taken();
+        let places = taken.places + 1 + extra;
+        if places > self.max {
+            return Err(NoPlace::Relay);
+        }
+        let (account, had) = match taken.accounts.get_key_value(account) {
+            Some((account, had)) => (account.clone(), *had),
+            None => (account.into(), 0),
+        };
+        let has = had + 1 + extra;
+        if has > self.share && places > self.max / 2 {
+            return Err(NoPlace::Account);
+        }
+        taken.streams += 1;
+        taken.places = places;
+        taken.accounts.insert(account.clone(), has);
+        drop(taken);
+        let part = |streams, places| InBudget {
+            budget: self.clone(),
+            account: account.clone(),
+            streams,
+            places,
+        };
+        Ok((part(1, 1), upload.then(|| part(0, UPLOAD_EXTRA))))
+    }
+}
+
+/// Places in a [`StreamBudget`], until dropped.
+#[derive(Debug)]
+pub(crate) struct InBudget {
+    budget: Arc<StreamBudget>,
+    account: Arc<str>,
+    streams: u64,
+    places: u64,
+}
+
+impl Drop for InBudget {
+    fn drop(&mut self) {
+        let mut taken = self.budget.taken();
+        taken.streams -= self.streams;
+        taken.places -= self.places;
+        if let Some(has) = taken.accounts.get_mut(&self.account) {
+            *has -= self.places;
+            if *has == 0 {
+                taken.accounts.remove(&self.account);
+            }
+        }
+    }
+}
 
 /// The client stream budget for a container memory limit of `limit` bytes.
 pub fn stream_budget_for(limit: u64) -> u64 {
@@ -201,6 +326,71 @@ mod tests {
         assert_eq!(resolve_stream_budget(None, Some(4 << 30)), 2730);
         assert_eq!(resolve_stream_budget(None, Some(512 << 20)), 341);
         assert_eq!(resolve_stream_budget(None, None), 4096, "no limit");
+    }
+
+    #[test]
+    fn an_upload_takes_more_of_the_budget_until_it_is_finished() {
+        let budget = Arc::new(StreamBudget::new(4));
+        let (stream, upload) = budget.take("ada", true).unwrap();
+        assert!(upload.is_some());
+        assert_eq!((budget.open(), budget.used()), (1, 3));
+        assert_eq!(budget.take("ada", true).unwrap_err(), NoPlace::Relay);
+        let (_plain, none) = budget.take("ada", false).unwrap();
+        assert!(none.is_none());
+        drop(upload);
+        assert_eq!((budget.open(), budget.used()), (2, 2));
+        drop(stream);
+        assert_eq!((budget.open(), budget.used()), (1, 1));
+    }
+
+    #[test]
+    fn a_few_accounts_cannot_take_every_place() {
+        const MAX: u64 = 640;
+        let budget = Arc::new(StreamBudget::new(MAX));
+        let all_of = |account: &str| {
+            let mut has = Vec::new();
+            let full = loop {
+                match budget.take(account, true) {
+                    Ok(places) => has.push(places),
+                    Err(full) => break full,
+                }
+            };
+            (has, full)
+        };
+        // Alone, an account may take half.
+        let (greedy, full) = all_of("greedy");
+        assert_eq!(full, NoPlace::Account);
+        assert!((MAX / 2 - 2..=MAX / 2).contains(&budget.used()));
+        // Each of the next has its share, and there is still room.
+        let more: Vec<_> = (0..4).map(|n| all_of(&format!("greedy-{n}"))).collect();
+        for (has, full) in &more {
+            assert_eq!(*full, NoPlace::Account);
+            assert_eq!(has.len() as u64, MAX / SHARES / 3);
+        }
+        let other = budget.take("other", true).unwrap();
+        drop((greedy, more, other));
+        assert_eq!((budget.open(), budget.used()), (0, 0));
+        assert!(budget.taken().accounts.is_empty());
+    }
+
+    /// A refusal used to be counted before it was refused: a burst of them
+    /// kept out streams there was room for.
+    #[test]
+    fn what_is_refused_never_keeps_out_what_fits() {
+        let budget = Arc::new(StreamBudget::new(4));
+        let _held: Vec<_> = (0..3).map(|_| budget.take("ada", false).unwrap()).collect();
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| {
+                    for _ in 0..50_000 {
+                        assert!(budget.take("burst", true).is_err());
+                    }
+                });
+            }
+            for _ in 0..50_000 {
+                budget.take("ada", false).expect("the last place is free");
+            }
+        });
     }
 
     #[test]

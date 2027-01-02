@@ -8,9 +8,9 @@ Use this guide for page content in Chromium-family browsers and Electron when pa
 
 Check `browser.cdp` in `apps({})` for the intended app's front window:
 
-- `grant_required` or `unavailable`: select the PID with `apps({"select":PID})` and use `computer`. Attachment needs a runtime grant for an existing profile: either run `cua-driver grant existing-profile` interactively (no restart, optionally scoped with `--browser` and `--ttl`) or start the driver with `--grant existing-profile`.
+- `grant_required` or `unavailable`: select the PID with `apps({"select":PID})` and use `computer`. Standard mode needs a runtime grant for an existing profile: either run `cua-driver grant existing-profile` interactively (no restart, optionally scoped with `--browser` and `--ttl`) or start the driver with `--grant existing-profile`. Bounded mode needs a matching approved manifest.
 - `endpoint_required` or `attached`: on a fresh connection, call `browser({})` to read the selected or frontmost supported browser without launching one. If remote debugging is off, only the user can turn it on at `chrome://inspect/#remote-debugging`; use `computer` until then.
-- For a driver-owned browser, explicitly call `browser({"profile":"isolated"})` for a throwaway profile or `browser({"profile":"isolated:work"})` for a named, reusable profile. The host must allow the launch and the policy must cover the requested profile and tools.
+- For a driver-owned browser, explicitly call `browser({"profile":"isolated"})` for a throwaway profile or `browser({"profile":"isolated:work"})` for a named, reusable profile. The host must allow the launch and any applicable manifest must cover the requested profile and tools.
 
 Pass exactly one selector (`{"pid":844}` or exact `{"app":"Google Chrome"}`) to select and act in one call; use `pid` when several processes share a name. That process also becomes the selection for `computer`. With host permission, the driver can focus the window for the DevTools prompt; if window order is ambiguous, bring the intended window forward with permission.
 
@@ -56,8 +56,8 @@ target IDs and native tab references belong to separate interfaces.
 
 The CLI, SDK, and full MCP registry expose `browser_prepare`, `get_browser_state`, and `browser_cdp`. Replace sample IDs in the examples below with returned values, and pass a non-empty, non-`default` `session` on every call (`start_session` is optional except to revive an ended name):
 
-- **CLI named session:** pass the same `session` label on every call against the running daemon. Calls share the daemon's CLI lifecycle (bindings and isolated browsers) until `end_session` or idle expiry (5 minutes by default). See [SKILL.md](SKILL.md) and [RUNTIME.md](RUNTIME.md#session-lifecycle).
-- **CLI unnamed call:** creates a disposable lease closed right after the response. Browser tools reject missing or `"default"` sessions.
+- **CLI named session:** pass the same `--session <name>` on every call against the running daemon. Calls share the daemon's CLI lifecycle (bindings and isolated browsers) until `end_session` or idle expiry (5 minutes by default). See [SKILL.md](SKILL.md) and [RUNTIME.md](RUNTIME.md#session-lifecycle).
+- **CLI unnamed call:** uses the terminal's own session on macOS and Linux. Without a terminal, and on Windows, it gets a disposable lease closed right after the response, which browser tools reject, as they do `"default"`.
 - **Persistent MCP/SDK connection:** keeps one private transport lifecycle. Bindings are never shared across different MCP connections or between CLI and MCP.
 
 ## 1. Isolated browser
@@ -79,7 +79,7 @@ get_browser_state '{"pid":4242,"window_id":991,"session":"run-1"}'
 Attaching to the user's running browser reaches live pages, cookies, and storage. Use it only on a trusted machine when an isolated browser cannot do the task. `get_browser_state` never launches a browser, attaches to a profile, or changes settings.
 
 1. **Enable remote debugging (user):** open `chrome://inspect/#remote-debugging` (`edge://`, `brave://`, or `helium://` for those browsers; Chromium 144+) and turn it on, or launch the browser with `--remote-debugging-port`. The driver never flips this setting or edits browser preferences.
-2. **Grant runtime access.** A local operator can confirm `cua-driver grant existing-profile` on a running daemon, optionally scoped with `--browser chrome --ttl 30m`. A host can instead pass `--grant existing-profile` at launch or supply `PermissionUI`. All policies must still allow attachment. Inspect with `cua-driver grant status` and revoke with `cua-driver revoke --grant existing-profile`.
+2. **Grant runtime access (host):** in standard mode, either run `cua-driver grant existing-profile` from a local terminal while the daemon is already running (requires human confirmation via macOS LocalAuthentication or a single-use terminal code; optionally scope to specific browsers with `--browser <name>` or set an expiry with `--ttl <dur>` such as `30m`), start the driver with `--grant existing-profile` (if a daemon is already running with that grant, re-passing it succeeds; otherwise run `cua-driver stop` and restart it), or embed a `DriverAuthorizationHost`. Live grants stay in daemon memory only, still obey any capability manifest, and can be inspected with `cua-driver grant status` or revoked immediately without a restart (`cua-driver revoke --grant existing-profile` or `cua-driver grant revoke existing-profile`). In bounded mode, supply a manifest with `resources.browser.profiles: [{kind: existing_profile}]` or an `existing_profiles` window entry.
 
 ```bash
 # Grant without restarting (interactive confirmation required):
@@ -144,7 +144,7 @@ Check both `isError` and `status` (a structured refusal returns `status: "refuse
 | `browser_consent_revoked` | User chose **Cancel**. Stop. |
 | `background_unavailable`, `prompt_needs_foreground` (macOS) | Prompt would foreground the browser over the user's app. Use native fallback, or pass `delivery_mode: "foreground"` if authorized. |
 | `browser_binding_stale` / `browser_tab_not_found` | Window or tab changed. Call `list_windows` and bind again, or pass `refresh_target_id` to `get_browser_state`. |
-| `browser_origin_outside_scope` | Blocked by an origin rule. Stop and observe with `Page.getFrameTree` only if authorized. |
+| `browser_origin_outside_scope` | Blocked by an origin-scoped manifest. Stop; observe with `Page.getFrameTree` only if authorized. |
 | `invalid_arguments` | Malformed `browser_prepare` or `get_browser_state` arguments (e.g., `existing_profile` combined with `profile`/`allow_launch` or missing `window_id`). |
 
 Run `cua-driver doctor` for a read-only check of the grant, detected Chromium binaries, and `DevToolsActivePort` readability. Call `end_session` when finished to release bindings and close session-owned isolated browsers.

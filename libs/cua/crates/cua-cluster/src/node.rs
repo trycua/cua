@@ -682,6 +682,15 @@ impl NodeJobs {
         Ok(me)
     }
 
+    /// Resolves once this runner is dropped and its ledger writer has ended:
+    /// from then on nothing of it writes to its directory. Dropping it alone
+    /// does not say so, as the writer first finishes what is queued.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<> {
+        // The writer's `publish` holds the other sender.
+        let mut changed = self.changed.subscribe();
+        async move { while changed.changed().await.is_ok() {} }
+    }
+
     /// Gang members stop after `after` without a feed call from their
     /// scheduler (zero: never). Default [`SELF_FENCE_AFTER`] or
     /// `CUA_SELF_FENCE_AFTER_SECS`.
@@ -2198,16 +2207,16 @@ mod acceptance_tests {
         tokio::spawn(async move { jobs.run_batch(vec![spec], "s").await })
     }
 
-    /// A newer attempt supersedes a running one, the old one stops, and only
-    /// then does the ledger write of the newer one fail. The old attempt
-    /// recorded no end (it was superseded), so taking the newer one back must
-    /// end it: nothing else ever would, and the host would report it running
-    /// for good.
-    #[tokio::test]
-    async fn a_failed_acceptance_leaves_no_job_running_that_already_ended() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A runner on `dir` whose ledger writes go through the test.
+    fn intercepted(
+        dir: &std::path::Path,
+    ) -> (
+        Arc<NodeJobs>,
+        Receiver<ledger::Batch>,
+        std::sync::mpsc::Sender<ledger::Batch>,
+    ) {
         let cfg = NodeConfig {
-            dir: dir.path().to_path_buf(),
+            dir: dir.to_path_buf(),
             millicpus_total: 4000,
             memory_total_mb: 64 * 1024,
             jobs_max: 0,
@@ -2220,7 +2229,33 @@ mod acceptance_tests {
             .expect("nothing to recover holds the runner");
         let (writer, batches, disk) = host.writer.intercept();
         host.writer = writer;
-        let jobs = Arc::new(host);
+        (Arc::new(host), batches, disk)
+    }
+
+    /// The ledger writer outlives the runner while it has records to write.
+    #[tokio::test]
+    async fn a_runner_has_stopped_only_once_its_ledger_writer_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jobs, _batches, disk) = intercepted(dir.path());
+        let mut stopped = std::pin::pin!(jobs.stopped());
+        drop(jobs);
+        let soon = tokio::time::timeout(Duration::from_millis(200), &mut stopped).await;
+        assert!(soon.is_err(), "its writer still runs");
+        drop(disk);
+        tokio::time::timeout(Duration::from_secs(10), stopped)
+            .await
+            .expect("the writer ended");
+    }
+
+    /// A newer attempt supersedes a running one, the old one stops, and only
+    /// then does the ledger write of the newer one fail. The old attempt
+    /// recorded no end (it was superseded), so taking the newer one back must
+    /// end it: nothing else ever would, and the host would report it running
+    /// for good.
+    #[tokio::test]
+    async fn a_failed_acceptance_leaves_no_job_running_that_already_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jobs, batches, disk) = intercepted(dir.path());
 
         let first = deliver(&jobs, 1);
         disk.send(next_batch(&batches).await).unwrap();

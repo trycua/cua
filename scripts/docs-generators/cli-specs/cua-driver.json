@@ -333,13 +333,13 @@
   },
   {
    "abstract": "Run Cua Driver as a long-running daemon",
-   "after_help": "Examples:\n  # Run the daemon in the foreground\n  cua-driver serve\n  # Read a live user policy\n  CUA_DRIVER_POLICY_FILE=./policy.json cua-driver serve\n  # Run without the agent cursor overlay\n  cua-driver serve --no-overlay",
+   "after_help": "Examples:\n  # Run the daemon in the foreground\n  cua-driver serve\n  # Start a bounded daemon with a reviewed capability manifest\n  cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest\n  # Run without the agent cursor overlay\n  cua-driver serve --no-overlay",
    "arguments": [],
    "discussion": "The daemon owns per-process state such as accessibility snapshots, recording state, and cursor overlay state.",
    "flags": [
     {
      "default_value": false,
-     "help": "Acknowledge an older unrestricted launch. Managed and user policy still apply",
+     "help": "Select unrestricted mode and acknowledge its risk",
      "hidden": false,
      "name": "dangerously-bypass-approvals",
      "short_name": null
@@ -414,7 +414,7 @@
     },
     {
      "default_value": null,
-     "help": "Compatibility setting for older launchers. Accepts standard, bounded, or unrestricted",
+     "help": "Immutable agent authorization mode: standard (the default), bounded, or unrestricted",
      "hidden": false,
      "is_optional": true,
      "name": "permission-mode",
@@ -425,7 +425,7 @@
     },
     {
      "default_value": null,
-     "help": "Path to a flat policy or a legacy capability manifest. Required for bounded launches",
+     "help": "Narrow-only tool and resource ceiling; required in bounded mode",
      "hidden": false,
      "is_optional": true,
      "name": "capability-manifest",
@@ -436,7 +436,7 @@
     },
     {
      "default_value": null,
-     "help": "Grant existing-profile access to each new client at startup",
+     "help": "Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile",
      "hidden": false,
      "is_optional": true,
      "name": "grant",
@@ -557,10 +557,10 @@
    "subcommands": []
   },
   {
-   "abstract": "List content-free lifecycle summaries for sessions owned by the daemon",
+   "abstract": "Start, inspect, list or end the named sessions `call` runs in",
    "after_help": "Examples:\n  # List live sessions as JSON\n  cua-driver sessions --json",
    "arguments": [],
-   "discussion": "",
+   "discussion": "Also spelled `cua-driver session`. Listings are content-free and cover every session the daemon owns.",
    "flags": [
     {
      "default_value": false,
@@ -618,6 +618,135 @@
      ],
      "subcommand_optional": false,
      "subcommands": []
+    },
+    {
+     "abstract": "Start a session and print its name",
+     "after_help": "Examples:\n  # Give every later call in this shell one new session\n  export CUA_DRIVER_SESSION=\"$(cua-driver sessions start)\"\n  # Start a session by name\n  cua-driver sessions start --session run-1",
+     "arguments": [],
+     "discussion": "A session that has ended starts again. Any call with a new name also starts one, so this is only needed for a generated name or an ended one.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "start",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session name. Without one, a new name is generated",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "Show one session's state and when it expires",
+     "after_help": "Examples:\n  # Show the session calls from this terminal use\n  cua-driver sessions get",
+     "arguments": [],
+     "discussion": "",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "get",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    },
+    {
+     "abstract": "End a session and release what it holds",
+     "after_help": "Examples:\n  # End a session by name\n  cua-driver sessions end --session run-1",
+     "arguments": [],
+     "discussion": "Calls on an ended name are refused until `sessions start` starts it again.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "end",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
+       "hidden": false,
+       "is_optional": true,
+       "name": "session",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path",
+       "hidden": false,
+       "is_optional": true,
+       "name": "socket",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
     }
    ]
   },
@@ -659,7 +788,7 @@
   },
   {
    "abstract": "Invoke an MCP tool through the running daemon",
-   "after_help": "Examples:\n  # Call a tool with no arguments\n  cua-driver call list_apps\n  # Read preferred apps without the full inventory\n  cua-driver call list_apps '{\"defaults_only\":true}'\n  # Open a web URL with the OS default browser\n  cua-driver call launch_app '{\"urls\":[\"https://example.org/\"]}'\n  # Inspect browser chrome or select a tab by its returned reference\n  cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'\n  cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'\n  # Click at window coordinates\n  cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'\n  # Save the screenshot from a tool response\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png\n  # Print a tool's text output instead of its structured JSON\n  cua-driver call --text list_windows\n  # Read only what changed since an earlier snapshot_id\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'\n  # Return the structured elements instead of the markdown tree\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"tree_format\":\"elements\"}'",
+   "after_help": "Examples:\n  # Call a tool with no arguments\n  cua-driver call list_apps\n  # Read preferred apps without the full inventory\n  cua-driver call list_apps '{\"defaults_only\":true}'\n  # Open a web URL with the OS default browser\n  cua-driver call launch_app '{\"urls\":[\"https://example.org/\"]}'\n  # Inspect browser chrome or select a tab by its returned reference\n  cua-driver call browser_window_tabs '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725}'\n  cua-driver call select_browser_tab '{\"session\":\"tabs\",\"pid\":844,\"window_id\":10725,\"tab_ref\":\"TAB_REF\"}'\n  # Read a window, then click at its coordinates in the same session\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --session run-1\n  cua-driver call click '{\"pid\":844,\"window_id\":10725,\"x\":100,\"y\":200}' --session run-1\n  # Save the screenshot from a tool response\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png\n  # Print a tool's text output instead of its structured JSON\n  cua-driver call --text list_windows\n  # Read only what changed since an earlier snapshot_id\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'\n  # Return the structured elements instead of the markdown tree\n  cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"tree_format\":\"elements\"}'",
    "arguments": [
     {
      "default_value": null,
@@ -684,7 +813,7 @@
      "type": "string"
     }
    ],
-   "discussion": "Requires a Cua Driver daemon. JSON arguments may be passed as a positional JSON object or through stdin.",
+   "discussion": "Requires a Cua Driver daemon. JSON arguments may be passed as a positional JSON object or through stdin.\n\nSnapshots, screenshots and launched processes belong to a session. Its name is --session, else \"session\" in the JSON, else CUA_DRIVER_SESSION, else on macOS and Linux one for the terminal the call runs in. Without any of them, as in most agent shells and always on Windows, the session ends with the call. Agents should pass --session on every call.",
    "flags": [
     {
      "default_value": false,
@@ -697,6 +826,17 @@
    "hidden": false,
    "name": "call",
    "options": [
+    {
+     "default_value": null,
+     "help": "Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session",
+     "hidden": false,
+     "is_optional": true,
+     "name": "session",
+     "possible_values": [],
+     "repeatable": false,
+     "short_name": null,
+     "type": "string"
+    },
     {
      "default_value": null,
      "help": "Write the first image content block from the response to this path",
@@ -727,7 +867,7 @@
    "abstract": "Manage live, in-memory runtime grants on a running daemon",
    "after_help": "Examples:\n  # Show active startup and live grants\n  cua-driver grant",
    "arguments": [],
-   "discussion": "A live grant belongs to one connected client. Granting requires an interactive terminal and daemon-enforced confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.",
+   "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.",
    "flags": [
     {
      "default_value": false,
@@ -788,9 +928,9 @@
     },
     {
      "abstract": "Grant attachment to existing logged-in Chromium browser profiles",
-     "after_help": "Examples:\n  # Grant Chrome for 30 minutes\n  cua-driver grant existing-profile --browser chrome --ttl 30m\n  # Grant every Chromium browser to the connected client\n  cua-driver grant existing-profile",
+     "after_help": "Examples:\n  # Grant Chrome for 30 minutes\n  cua-driver grant existing-profile --browser chrome --ttl 30m\n  # Grant every Chromium browser until exit or revoke\n  cua-driver grant existing-profile",
      "arguments": [],
-     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. All policy rules still apply.",
+     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
      "flags": [
       {
        "default_value": false,
@@ -816,7 +956,7 @@
       },
       {
        "default_value": null,
-       "help": "Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until revocation, policy replacement or disconnect",
+       "help": "Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until daemon exit or revoke",
        "hidden": false,
        "is_optional": true,
        "name": "ttl",

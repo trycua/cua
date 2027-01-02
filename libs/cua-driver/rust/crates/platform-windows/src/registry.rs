@@ -3,11 +3,11 @@
 
 //! The Windows runtime registry. Other hosts expose the portable menu contract.
 
-use cua_driver_core::{driver::PermissionUI, wire::Wire};
+use cua_driver_core::{wire::ProtectedConsentProvider, wire::Wire};
 use std::sync::Arc;
 
 pub(crate) fn build_registry(
-    provider: Option<Arc<dyn PermissionUI>>,
+    provider: Option<Arc<dyn ProtectedConsentProvider>>,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
     cursor_overlay_enabled: bool,
@@ -58,13 +58,13 @@ pub(crate) mod native {
     }
 
     pub(super) fn build(
-        provider: Option<Arc<dyn PermissionUI>>,
+        provider: Option<Arc<dyn ProtectedConsentProvider>>,
         host: Host,
         cursor_overlay_enabled: bool,
     ) -> Wire {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
         crate::pin_mta_or_warn();
-        let mut r = Wire::with_ui(provider);
+        let mut r = Wire::new_with_protected_consent_provider(provider);
         let state = State::new(None, cursor_overlay_enabled);
         r.install_desktop(
             Native {

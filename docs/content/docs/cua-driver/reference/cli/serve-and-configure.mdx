@@ -28,8 +28,11 @@ description: "Serve MCP and call tools from the shell; connect agents; run the d
 | [`cua-driver serve`](#cua-driver-serve) | Run Cua Driver as a long-running daemon. |
 | [`cua-driver stop`](#cua-driver-stop) | Ask the running daemon to exit gracefully. |
 | [`cua-driver status`](#cua-driver-status) | Report whether a Cua Driver daemon is running. |
-| [`cua-driver sessions`](#cua-driver-sessions) | List content-free lifecycle summaries for sessions owned by the daemon. |
+| [`cua-driver sessions`](#cua-driver-sessions) | Start, inspect, list or end the named sessions `call` runs in. |
 | [`cua-driver sessions list`](#cua-driver-sessions-list) | List live sessions. |
+| [`cua-driver sessions start`](#cua-driver-sessions-start) | Start a session and print its name. |
+| [`cua-driver sessions get`](#cua-driver-sessions-get) | Show one session's state and when it expires. |
+| [`cua-driver sessions end`](#cua-driver-sessions-end) | End a session and release what it holds. |
 | [`cua-driver grant`](#cua-driver-grant) | Manage live, in-memory runtime grants on a running daemon. |
 | [`cua-driver grant status`](#cua-driver-grant-status) | Show active startup and live grants. |
 | [`cua-driver grant existing-profile`](#cua-driver-grant-existing-profile) | Grant attachment to existing logged-in Chromium browser profiles. |
@@ -155,6 +158,8 @@ Invoke an MCP tool through the running daemon.
 
 Requires a Cua Driver daemon. JSON arguments may be passed as a positional JSON object or through stdin.
 
+Snapshots, screenshots and launched processes belong to a session. Its name is --session, else "session" in the JSON, else CUA_DRIVER_SESSION, else on macOS and Linux one for the terminal the call runs in. Without any of them, as in most agent shells and always on Windows, the session ends with the call. Agents should pass --session on every call.
+
 ```text output
 cua-driver call [OPTIONS] <tool-name> [<json-args>]
 ```
@@ -166,6 +171,7 @@ cua-driver call [OPTIONS] <tool-name> [<json-args>]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="cua-driver-call--session"></span>`--session` | string |  | Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session. |
 | <span id="cua-driver-call--screenshot-out-file"></span>`--screenshot-out-file` | path |  | Write the first image content block from the response to this path. |
 | <span id="cua-driver-call--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
 | <span id="cua-driver-call--text"></span>`--text` | boolean | `false` | Print the result's text content instead of its structured JSON. |
@@ -186,8 +192,9 @@ cua-driver call launch_app '{"urls":["https://example.org/"]}'
 cua-driver call browser_window_tabs '{"session":"tabs","pid":844,"window_id":10725}'
 cua-driver call select_browser_tab '{"session":"tabs","pid":844,"window_id":10725,"tab_ref":"TAB_REF"}'
 
-# Click at window coordinates
-cua-driver call click '{"pid":844,"x":100,"y":200}'
+# Read a window, then click at its coordinates in the same session
+cua-driver call get_window_state '{"pid":844,"window_id":10725}' --session run-1
+cua-driver call click '{"pid":844,"window_id":10725,"x":100,"y":200}' --session run-1
 
 # Save the screenshot from a tool response
 cua-driver call get_window_state '{"pid":844,"window_id":10725}' --screenshot-out-file state.png
@@ -443,13 +450,13 @@ cua-driver serve [OPTIONS]
 | --- | --- | --- | --- |
 | <span id="cua-driver-serve--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
 | <span id="cua-driver-serve--pid-file"></span>`--pid-file` | path |  | Override the pid-file path. |
-| <span id="cua-driver-serve--permission-mode"></span>`--permission-mode` | string |  | Compatibility setting for older launchers. Accepts standard, bounded, or unrestricted. |
-| <span id="cua-driver-serve--capability-manifest"></span>`--capability-manifest` | path |  | Path to a flat policy or a legacy capability manifest. Required for bounded launches. |
-| <span id="cua-driver-serve--grant"></span>`--grant` | string |  | Grant existing-profile access to each new client at startup. Repeatable. |
+| <span id="cua-driver-serve--permission-mode"></span>`--permission-mode` | string |  | Immutable agent authorization mode: standard (the default), bounded, or unrestricted. |
+| <span id="cua-driver-serve--capability-manifest"></span>`--capability-manifest` | path |  | Narrow-only tool and resource ceiling; required in bounded mode. |
+| <span id="cua-driver-serve--grant"></span>`--grant` | string |  | Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile. |
 | <span id="cua-driver-serve--host-bundle-id"></span>`--host-bundle-id` | string |  | Host bundle id label echoed in check_permissions output (embedded mode). |
 | <span id="cua-driver-serve--idle-hide-ms"></span>`--idle-hide-ms` | number |  | How long an idle agent cursor stays visible, in milliseconds. 0 never hides it. |
 | <span id="cua-driver-serve--cursor-reduced-motion"></span>`--cursor-reduced-motion` | `auto` \| `on` \| `off` |  | on moves the agent cursor without gliding; auto and off glide. |
-| <span id="cua-driver-serve--dangerously-bypass-approvals"></span>`--dangerously-bypass-approvals` | boolean | `false` | Acknowledge an older unrestricted launch. Managed and user policy still apply. |
+| <span id="cua-driver-serve--dangerously-bypass-approvals"></span>`--dangerously-bypass-approvals` | boolean | `false` | Select unrestricted mode and acknowledge its risk. |
 | <span id="cua-driver-serve--approve-capability-manifest"></span>`--approve-capability-manifest` | boolean | `false` | Trusted-launcher confirmation that the exact capability manifest was reviewed. |
 | <span id="cua-driver-serve--no-permissions-gate"></span>`--no-permissions-gate` | boolean | `false` | Skip the macOS first-launch permissions gate. |
 | <span id="cua-driver-serve--no-automation-prompts"></span>`--no-automation-prompts` | boolean | `false` | Refuse scripting actions without granted macOS Automation consent. |
@@ -462,8 +469,8 @@ cua-driver serve [OPTIONS]
 # Run the daemon in the foreground
 cua-driver serve
 
-# Read a live user policy
-CUA_DRIVER_POLICY_FILE=./policy.json cua-driver serve
+# Start a bounded daemon with a reviewed capability manifest
+cua-driver serve --permission-mode bounded --capability-manifest manifest.yaml --approve-capability-manifest
 
 # Run without the agent cursor overlay
 cua-driver serve --no-overlay
@@ -511,7 +518,9 @@ cua-driver status
 
 ## `cua-driver sessions`
 
-List content-free lifecycle summaries for sessions owned by the daemon.
+Start, inspect, list or end the named sessions `call` runs in.
+
+Also spelled `cua-driver session`. Listings are content-free and cover every session the daemon owns.
 
 ```text output
 cua-driver sessions [OPTIONS] [COMMAND]
@@ -549,11 +558,81 @@ cua-driver sessions list [OPTIONS]
 cua-driver sessions list
 ```
 
+### `cua-driver sessions start`
+
+Start a session and print its name.
+
+A session that has ended starts again. Any call with a new name also starts one, so this is only needed for a generated name or an ended one.
+
+```text output
+cua-driver sessions start [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-sessions-start--session"></span>`--session` | string |  | Session name. Without one, a new name is generated. |
+| <span id="cua-driver-sessions-start--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-sessions-start--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-sessions-start"
+# Give every later call in this shell one new session
+export CUA_DRIVER_SESSION="$(cua-driver sessions start)"
+
+# Start a session by name
+cua-driver sessions start --session run-1
+```
+
+### `cua-driver sessions get`
+
+Show one session's state and when it expires.
+
+```text output
+cua-driver sessions get [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-sessions-get--session"></span>`--session` | string |  | Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session. |
+| <span id="cua-driver-sessions-get--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-sessions-get--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-sessions-get"
+# Show the session calls from this terminal use
+cua-driver sessions get
+```
+
+### `cua-driver sessions end`
+
+End a session and release what it holds.
+
+Calls on an ended name are refused until `sessions start` starts it again.
+
+```text output
+cua-driver sessions end [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-sessions-end--session"></span>`--session` | string |  | Session name. Defaults to CUA_DRIVER_SESSION, then to the terminal's own session. |
+| <span id="cua-driver-sessions-end--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-sessions-end--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-sessions-end"
+# End a session by name
+cua-driver sessions end --session run-1
+```
+
 ## `cua-driver grant`
 
 Manage live, in-memory runtime grants on a running daemon.
 
-A live grant belongs to one connected client. Granting requires an interactive terminal and daemon-enforced confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.
+Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal. Without a subcommand, shows the active grants.
 
 ```text output
 cua-driver grant [OPTIONS] [COMMAND]
@@ -595,7 +674,7 @@ cua-driver grant status --json
 
 Grant attachment to existing logged-in Chromium browser profiles.
 
-Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. All policy rules still apply.
+Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.
 
 ```text output
 cua-driver grant existing-profile [OPTIONS]
@@ -604,7 +683,7 @@ cua-driver grant existing-profile [OPTIONS]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="cua-driver-grant-existing-profile--browser"></span>`--browser` | string |  | Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several. Repeatable. |
-| <span id="cua-driver-grant-existing-profile--ttl"></span>`--ttl` | string |  | Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until revocation, policy replacement or disconnect. |
+| <span id="cua-driver-grant-existing-profile--ttl"></span>`--ttl` | string |  | Optional expiry between 1s and 24h (for example 30m or 2h). Omit to keep the grant until daemon exit or revoke. |
 | <span id="cua-driver-grant-existing-profile--socket"></span>`--socket` | path |  | Override the daemon socket or named-pipe path. |
 | <span id="cua-driver-grant-existing-profile--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
 
@@ -614,7 +693,7 @@ cua-driver grant existing-profile [OPTIONS]
 # Grant Chrome for 30 minutes
 cua-driver grant existing-profile --browser chrome --ttl 30m
 
-# Grant every Chromium browser to the connected client
+# Grant every Chromium browser until exit or revoke
 cua-driver grant existing-profile
 ```
 

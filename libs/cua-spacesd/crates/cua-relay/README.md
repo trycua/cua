@@ -548,7 +548,7 @@ register machines: `CUA_RELAY_TOKENS`/`CUA_RELAY_TOKEN_FILE` or
 | `CUA_RELAY_MAX_STREAMS` | `256` | Concurrent client streams per machine (app-level check; S7). |
 | `CUA_RELAY_MACHINE_MAX_STREAMS` | `256` | yamux's own per-machine stream cap (S7), the computer's heartbeats included. Clients get at most 15/16 of it (240 of 256), also when the value above is higher; one more is refused with `503`. |
 | `CUA_RELAY_MACHINE_WINDOW_BYTES` | `67108864` (64 MiB) | yamux's per-machine connection receive window (S7); must be `>=` `machine-max-streams * 256 KiB`. |
-| `CUA_RELAY_MAX_GLOBAL_STREAMS` | from the memory limit | Concurrent client streams across every machine at once: the relay-wide memory budget (S7). Unset, the relay derives it from its container's memory limit (cgroup): half the limit divided by 768 KiB, the worst case one slow-reading stream buffers, between 64 and 4096. Without a limit, 4096. `/metrics` shows it as `cua_relay_client_streams_budget`, next to `cua_relay_client_streams` and `cua_relay_client_streams_refused_total`. |
+| `CUA_RELAY_MAX_GLOBAL_STREAMS` | from the memory limit | Concurrent client streams across every machine at once: the relay-wide memory budget (S7). Unset, the relay derives it from its container's memory limit (cgroup): half the limit divided by 768 KiB, the worst case one slow-reading stream buffers, between 64 and 4096. Without a limit, 4096. An HTTP/2 upload (a gRPC client stream) counts for three until it is finished: its client may send 1 MiB ahead. Streams to an account's computers take at most half of the budget, and a sixteenth (at least 8) once more than that is taken, so a few accounts cannot keep the others out; with static tokens this holds per computer. A client that reads nothing keeps its place for as long as it is connected. `/metrics` shows the budget as `cua_relay_client_streams_budget`, next to `cua_relay_client_streams`, `cua_relay_client_streams_budget_used` and `cua_relay_client_streams_refused_total`. |
 | `CUA_RELAY_IDLE_SECS` | `90` | Seconds without a heartbeat before a machine is dropped (min 5). |
 | `CUA_RELAY_SHUTDOWN_GRACE_SECS` | `10` | Seconds open requests get after SIGTERM / SIGINT, counted after the drain. |
 | `CUA_RELAY_DRAIN_SECS` | `0` | Connection draining on SIGTERM / SIGINT: new machine tunnels and mesh connections get 503 with `Retry-After` for this long at most, while client streams already open finish (tunnels stay up). Then every tunnel is closed cleanly (yamux GoAway, mesh close code 4000) just before exit, so they reconnect to the relay that takes over. `0` closes tunnels at once. The hard stop is drain plus grace: keep the pod's `terminationGracePeriodSeconds` above `preStop + drain + grace`. A longer drain also lengthens the time the next relay waits on the state lock. |
@@ -567,6 +567,8 @@ register machines: `CUA_RELAY_TOKENS`/`CUA_RELAY_TOKEN_FILE` or
 | `CUA_RELAY_MESH_STUN_LISTEN` | unset | UDP address to answer STUN on (`0.0.0.0:3478`). |
 | `CUA_RELAY_MESH_STUN` | the public host on the STUN port | STUN servers advertised to nodes (`host:port`, comma-separated). |
 | `CUA_RELAY_MESH_FILE` | `<state>.mesh.json` | The mesh registry. |
+| `CUA_RELAY_MONTHLY_CAP_BYTES` | `0` (unlimited) | Hard cap on the bytes this relay forwards per UTC calendar month, mesh packets and computer tunnels together. Per relay instance. See "Monthly traffic cap". |
+| `CUA_RELAY_EGRESS_FILE` | `<state>.egress.json` | Where this month's count is kept. A relay with a cap does not start without this or `CUA_RELAY_STATE_FILE`. |
 | `CUA_RELAY_ANALYTICS_KEY_FILE` | `<state file>.analytics-key`, else next to the devices or mesh file | 32-byte secret behind the PostHog distinct id, the short tags log lines carry for an account and the names of static tokens in the mesh registry (HMAC-SHA256; created 0600 on first use). Back it up with the state files; a new key only changes the ids, and forgets which static token an offline machine joined with. |
 | `CUA_RELAY_AUDIT_RETENTION_DAYS` | `400` | Days audit entries (devices and teams) are kept, on top of the per-account count limit. `0`: count limit only. Expired entries leave the file at start and hourly; the hash chain of what is left still verifies. |
 | `CUA_RELAY_MESH_ENDPOINT_RETENTION_DAYS` | `7` | A mesh node offline longer than this loses its stored endpoints (its key registration stays). `0`: never. |
@@ -595,6 +597,68 @@ to the old pod before it stops serving. See `deploy/relay.k8s.yaml` and
 first deploy this version with Recreate (the old version takes no lock),
 then the rolling update.
 
+## Monthly traffic cap
+
+A relay pays for the traffic it forwards. `CUA_RELAY_MONTHLY_CAP_BYTES` is a
+hard limit on it: `500000000000` is 500 GB (466 GiB) per UTC calendar
+month. The default, `0`, is no limit; the relay says which one applies when it
+starts.
+
+- **Everything relayed counts, once:** mesh packets, every stream to a
+  computer through its tunnel (`/m/<id>`, host mode, share links, TCP shares),
+  and what the account's pool passes from one computer to another
+  (`/v1/pool/*`: requests, answers, log pages, snapshots, the keyring).
+  Clients use the tunnel when the mesh does not answer, so all spend one
+  budget.
+- **At the cap** the relay cuts open tunnel streams, answers new requests with
+  `503`, `x-cua-relay-error: relay_monthly_limit_reached` and `Retry-After`
+  (gRPC: `RESOURCE_EXHAUSTED`), and drops mesh packets, telling each node why.
+  Computers stay registered, and peers with a direct path are not affected.
+  A pool keeps its coordinator, which can still write its log. Its answers are
+  paid for before they start, so one that does not fit is refused, not cut.
+  The last 1% of the cap is kept for what direct connections need, so the total
+  never passes the cap: first network maps with new peers stop (after 40% of
+  it), then the small packets that find direct paths (90%). The rest is for
+  maps that take access away.
+- **Network maps count.** A map names all peers of a node and is sent again when
+  one of them changes, never when nothing did. Each account's maps have a pace
+  of their own (64 MiB at once, 32 KiB/s after that; 8 times that for what it
+  shares with others, and no more than one of the 8 with each), so one whose
+  nodes or share list change all the time delays its own news and nobody else's.
+  Changes that wait go out together in one map; a map that takes access away
+  does not wait, but counts. At the cap these are shares of the 1% (1/200, 8
+  times that with others, and 1/20 for discovery), and a map
+  is sent only when a peer is new, changed or gone: peers that know each other
+  tell each other their new addresses. So at the cap a node is told that
+  nothing is relayed and until when, keeps its map and its direct connections,
+  and can find new direct paths to the peers it knows. A new peer may not reach
+  it before the next month once the share is used up. If not even a removal can
+  be paid for, the node is told that it has no peers.
+- **The count is an estimate of the bill.** Each chunk is charged its size plus
+  80 bytes per 1,400 for TCP/IP, TLS and WebSocket framing. STUN, the relay's
+  own API answers (sign-in, devices, leases), the mesh's other control messages
+  and TCP retransmissions are not counted: leave some headroom. What a node says
+  about itself is small, and it changes its endpoints for its peers at most 20
+  times a minute, connecting included.
+- **It is per relay instance.** Relays do not share a count. With several,
+  divide the budget between them.
+- **It fails closed.** The relay claims budget on disk before it spends it (1%
+  of the cap at a time, 16 to 256 MiB), so a crash costs at most one claim and
+  never forgets traffic. A cap without a count file, or with one it cannot
+  read, is a startup error before the relay takes over from a running one, and
+  so is a `CUA_RELAY_EGRESS_FILE` that names no file; a volume it cannot write
+  is one too. Later, streams wait for a slow disk once the claim is used up;
+  if the write fails or takes 30 s, relaying stops (`relay_usage_unsaved`) and
+  goes on when writes work again. Until then a node that loses a peer is told
+  that it has none, rather than keep a direct connection it may no longer have.
+  To start a month over, stop the relay and
+  delete the file.
+
+`/metrics` has `cua_relay_egress_month_bytes`,
+`cua_relay_egress_month_cap_bytes`, `cua_relay_egress_cap_reached` and
+`cua_relay_egress_refused_total`; `cua_relay_mesh_netmap_held_total` counts the
+maps that had to wait. `GET /relay/v1/mesh` (admin) has the month's count as well. Alert before the cap, for example at 80%.
+
 ## State and monitoring
 
 Everything the relay keeps lives next to the state file, on one volume:
@@ -606,6 +670,7 @@ Everything the relay keeps lives next to the state file, on one volume:
 | Audit log | `<devices>.audit.jsonl` | One fsynced line per event; the last 5000 per account and nothing older than `CUA_RELAY_AUDIT_RETENTION_DAYS` in memory; rewritten when trimmed lines pass 50 000 and at once when entries expire by age. A failed write drops the event (counted). |
 | Device sessions | `<devices>.sessions.jsonl` | One fsynced line per session opened or ended; rewritten with the live ones when it holds 4096 lines more than twice their number. Best effort: a lost line only costs a client a new session (an ended device's sessions are refused regardless). |
 | Mesh registry | `<state>.mesh.json` | Compact JSON, one coalesced write per burst of changes (off the async workers), retried with backoff on failure. A new node waits for the write that covers it; a pairing is confirmed only once saved. Soft state: nodes register again on reconnect. Endpoint addresses nodes report are never written to it. |
+| Monthly traffic | `<state>.egress.json` | The month and the bytes forwarded in it. With a cap it is written ahead of use and names at least what was forwarded (see "Monthly traffic cap"); without one, at most once a minute. |
 | Pools | `<state>.pool/<account>/` | `log.jsonl` and `terminal.txt` appended (fsynced) per append; `lease.json`, `keys.json`, `snapshot.bin` replaced whole. A new snapshot is written as `snapshot-<seq>.bin` and becomes `snapshot.bin` once `lease.json` names its seq, so a stop in between leaves the old one or the new one, never a mix. A failed append is cut back (no torn line) and answered `500 storage`. |
 | Pairing codes | `<state>.pairing.json` | Compact JSON, rewritten (streamed) per mint, spend or revoke. A failed write refuses the mint or spend (`500`); the code stays as it was. |
 | Space settings | `<state>.spaces.json` | Compact JSON of each account's default Space and fallback, rewritten (streamed) per change. A failed write refuses the change (`500`). |

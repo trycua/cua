@@ -414,7 +414,7 @@ impl SpacesdClient {
         let window = lane.header.slot_bytes;
         let end_limit = (options.length > 0).then(|| options.offset.saturating_add(options.length));
         let mut size_end: Option<u64> = None;
-        let mut next = options.offset + *received;
+        let mut next = crate::fs::position(options, *received)?;
         let mut inflight: VecDeque<Window> = VecDeque::new();
         let stopped = loop {
             // The file's size is known after the first window: until then

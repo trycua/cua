@@ -33,11 +33,12 @@ test(
 
     assert.equal(embedded.EmbeddedCuaDriverHost, root.EmbeddedCuaDriverHost)
     assert.equal(embedded.EmbeddedDriverHostOptions, root.EmbeddedDriverHostOptions)
-    assert.equal(embedded.DaemonStatus, root.DaemonStatus)
+    assert.equal(embedded.EmbeddedPermissionMode, root.EmbeddedPermissionMode)
 
     const requiredOptions = {
       binaryPath: "/example/cua-driver",
       hostBundleId: "com.example.host",
+      dangerouslyBypassApprovals: false,
       environment: [],
       inheritStderr: false,
     }
@@ -57,6 +58,7 @@ test(
           embedded.EmbeddedDriverHostOptions.new({
             binaryPath: "/example/cua-driver",
             hostBundleId: "com.example.host",
+            dangerouslyBypassApprovals: false,
             environment: [
               embedded.EmbeddedEnvironmentVariable.new({
                 name: "CUA_DRIVER_PERMISSION_MODE",

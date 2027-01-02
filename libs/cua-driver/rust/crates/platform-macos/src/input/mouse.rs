@@ -502,6 +502,9 @@ extern "C" {
 
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
 
+    /// `<time.h>`, macOS 10.12+; the `libc` crate does not declare it.
+    fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+
     /// Quartz mouse constructor with a null source, matching established
     /// foreground controller libraries and the global scroll path above.
     fn CGEventCreateMouseEvent(
@@ -597,11 +600,15 @@ pub(crate) fn prepare_background_pixel_click_with_focus(
 #[derive(Clone, Copy)]
 pub(super) struct WindowStamp {
     pub(super) wid: u32,
-    /// The `CGEventSetWindowLocation` point.
+    /// The `CGEventSetWindowLocation` point, window-local as a real click
+    /// carries it. AppKit takes it as `locationInWindow` unless the event is
+    /// older than the window's last frame change; only then does it work the
+    /// point out from the screen location.
     pub(super) location: (f64, f64),
-    /// Field 58: one ID across a gesture, so WindowServer and Chromium
-    /// coalesce its events.
-    pub(super) gesture: i64,
+    /// Field 58, the event's timestamp: [`gesture_time`] of the gesture's
+    /// start, shared by all its events so WindowServer and Chromium coalesce
+    /// them.
+    pub(super) gesture_time: i64,
     /// Field 1, `kCGMouseEventClickState`.
     pub(super) click_state: i64,
     /// Field 3, `kCGMouseEventButtonNumber`.
@@ -623,6 +630,18 @@ fn stamp_window(event: &CGEvent, wid: u32, (x, y): (f64, f64)) {
     }
 }
 
+/// Field 0, `kCGMouseEventNumber`, of every pointer event posted to a pid: a
+/// number WindowServer never raises a window for.
+///
+/// On a press in a window that is not key, AppKit asks WindowServer to order
+/// that window front, passing the press's event number and timestamp.
+/// WindowServer ignores the request unless the number is above that of the last
+/// mouse-up it handled. It counts real clicks in a signed 16-bit field that
+/// wraps, so only the lowest value is never above it; 0 is above a wrapped one.
+/// The timestamp is no substitute: an old one only keeps the window behind the
+/// last one clicked, and crashes Chromium (see [`gesture_time`]).
+pub(super) const NEVER_RAISES: i64 = i16::MIN as i64;
+
 /// Stamp `event` and post it to `pid` over `route`.
 fn post_stamped(route: PostRoute, pid: i32, event: &CGEvent, stamp: Option<WindowStamp>) {
     let set = |field, value| set_integer_field(event.as_ptr().cast(), field, value);
@@ -631,7 +650,10 @@ fn post_stamped(route: PostRoute, pid: i32, event: &CGEvent, stamp: Option<Windo
         set(1, stamp.click_state);
         set(3, stamp.button);
         set(7, stamp.subtype);
-        set(58, stamp.gesture);
+        set(58, stamp.gesture_time);
+    }
+    if !matches!(event.get_type(), CGEventType::ScrollWheel) {
+        set(0, NEVER_RAISES);
     }
     // Chromium's synthetic-event filter checks for the target pid here.
     set(40, pid.into());
@@ -644,13 +666,14 @@ pub(super) fn post_mouse_event(pid: i32, event: &CGEvent, stamp: WindowStamp) {
     post_stamped(PostRoute::SkyLightAndPublic, pid, event, Some(stamp));
 }
 
-/// An ID for one gesture's events (see [`WindowStamp::gesture`]).
-fn gesture_id() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos()
-        .into()
+/// Now, as an event timestamp: nanoseconds of uptime, the unit and clock of
+/// `CGEventTimestamp`, which AppKit divides by 1e9 into `NSEvent.timestamp`.
+/// Take it once per gesture (see [`WindowStamp::gesture_time`]). It has to be a
+/// real time: a click that looks older than its page crashes Chromium's
+/// renderer on a same-document navigation (#7292).
+pub(crate) fn gesture_time() -> i64 {
+    // SAFETY: takes a clock ID by value and has no other preconditions.
+    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
 }
 
 /// One event of a PID-routed gesture.
@@ -662,15 +685,12 @@ struct PointerStep {
     /// The window-local point, as WindowServer stamps a real click.
     local: (f64, f64),
     click_state: i64,
-    /// Field 0, the gesture phase of the Chromium recipe: move 2, primer down
-    /// 1, primer up 2, target 3. 0 leaves the field alone.
-    phase: i64,
     subtype: i64,
     delay_after_ms: u64,
 }
 
 const OFF_SCREEN: (f64, f64) = (-1.0, -1.0);
-/// The off-screen primer's stamp where the stamp is window-local. (-1, -1)
+/// The off-screen primer's window-local stamp. (-1, -1)
 /// there is the window's own corner, on the resize edge of a resizable
 /// window, and AppKit replays a press on that edge to the view the target
 /// click reached about half a second later (#8725). No window edge reaches
@@ -689,28 +709,26 @@ const CHROMIUM_PRIMER_GAP_MS: u64 = 100;
 impl PointerStep {
     /// The stamped move and the off-screen down/up at (-1, -1) that satisfies
     /// Chromium's user-activation gate without hitting any DOM element.
-    /// `primer_local` is the primer pair's `CGEventSetWindowLocation` stamp
-    /// ([`PRIMER_WINDOW_LOCAL`] where the stamp is window-local, [`OFF_SCREEN`]
-    /// where it is a screen point).
-    fn chromium_primer(
-        point: (f64, f64),
-        local: (f64, f64),
-        primer_local: (f64, f64),
-    ) -> [Self; 3] {
-        let step = |kind, point, local, click_state, phase, delay_after_ms| Self {
+    fn chromium_primer(point: (f64, f64), local: (f64, f64)) -> [Self; 3] {
+        let step = |kind, point, local, click_state, delay_after_ms| Self {
             kind,
             point,
             local,
             click_state,
-            phase,
             subtype: 3,
             delay_after_ms,
         };
         use PointerKind::*;
         [
-            step(Move, point, local, 0, 2, CHROMIUM_MOVE_SETTLE_MS),
-            step(Down, OFF_SCREEN, primer_local, 1, 1, 1),
-            step(Up, OFF_SCREEN, primer_local, 1, 2, CHROMIUM_PRIMER_GAP_MS),
+            step(Move, point, local, 0, CHROMIUM_MOVE_SETTLE_MS),
+            step(Down, OFF_SCREEN, PRIMER_WINDOW_LOCAL, 1, 1),
+            step(
+                Up,
+                OFF_SCREEN,
+                PRIMER_WINDOW_LOCAL,
+                1,
+                CHROMIUM_PRIMER_GAP_MS,
+            ),
         ]
     }
 
@@ -726,8 +744,6 @@ impl PointerStep {
 struct ClickRecipe {
     /// Send the off-screen activation primer of the Chromium recipe.
     primer: bool,
-    /// Stamp the gesture phases.
-    phases: bool,
     subtype: i64,
     settle_ms: u64,
     hold_ms: u64,
@@ -738,7 +754,6 @@ impl ClickRecipe {
     /// The Chromium-compatible background left click.
     const CHROMIUM: Self = Self {
         primer: true,
-        phases: true,
         subtype: 3,
         settle_ms: CHROMIUM_MOVE_SETTLE_MS,
         hold_ms: 1,
@@ -748,11 +763,10 @@ impl ClickRecipe {
     /// A mouse's pacing. An NSButton's mouseDown enters a modal tracking loop
     /// that polls for the matching mouseUp, and too short a hold can race its
     /// first poll and drop the click.
-    fn mouse(phases: bool, subtype: i64) -> Self {
+    fn mouse(subtype: i64) -> Self {
         let ms = |duration: Duration| duration.as_millis() as u64;
         Self {
             primer: false,
-            phases,
             subtype,
             settle_ms: ms(pacing::mouse_primer_settle()),
             hold_ms: ms(pacing::click_gap()),
@@ -771,32 +785,25 @@ fn click_plan(
     count: usize,
     recipe: ClickRecipe,
 ) -> Vec<PointerStep> {
-    let phase = |phase| if recipe.phases { phase } else { 0 };
-    let step = |kind, click_state, phase, delay_after_ms| PointerStep {
+    let step = |kind, click_state, delay_after_ms| PointerStep {
         kind,
         point,
         local,
         click_state,
-        phase,
         subtype: recipe.subtype,
         delay_after_ms,
     };
     let (mut steps, count) = if recipe.primer {
-        let primer = PointerStep::chromium_primer(point, local, PRIMER_WINDOW_LOCAL);
+        let primer = PointerStep::chromium_primer(point, local);
         (primer.to_vec(), count.clamp(1, 2))
     } else {
-        let settled = step(PointerKind::Move, 0, phase(2), recipe.settle_ms);
+        let settled = step(PointerKind::Move, 0, recipe.settle_ms);
         (vec![settled], count.max(1))
     };
     for pair in 1..=count {
         let gap = if pair < count { recipe.gap_ms } else { 0 };
-        steps.push(step(
-            PointerKind::Down,
-            pair as i64,
-            phase(3),
-            recipe.hold_ms,
-        ));
-        steps.push(step(PointerKind::Up, pair as i64, phase(3), gap));
+        steps.push(step(PointerKind::Down, pair as i64, recipe.hold_ms));
+        steps.push(step(PointerKind::Up, pair as i64, gap));
     }
     steps
 }
@@ -817,7 +824,8 @@ struct Gesture {
     wid: Option<u32>,
     button: PointerButton,
     flags: CGEventFlags,
-    id: i64,
+    /// See [`WindowStamp::gesture_time`].
+    time: i64,
 }
 
 impl Gesture {
@@ -837,13 +845,10 @@ impl Gesture {
         // modifiers the HID state holds, so a held or stuck Control would turn
         // a background click into a Control-click (a context menu).
         event.set_flags(self.flags);
-        if step.phase != 0 {
-            set_integer_field(event.as_ptr().cast(), 0, step.phase);
-        }
         let stamp = self.wid.map(|wid| WindowStamp {
             wid,
             location: step.local,
-            gesture: self.id,
+            gesture_time: self.time,
             click_state: step.click_state,
             button: button_number(button),
             subtype: step.subtype,
@@ -872,7 +877,7 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> a
         wid: Some(wid),
         button: button_named(&button.name).ok_or_else(|| anyhow::anyhow!("Invalid button"))?,
         flags: CGEventFlags::CGEventFlagNull,
-        id: button.gesture,
+        time: button.gesture_time,
     };
     if down {
         Dispatch::current().admit()?;
@@ -886,7 +891,6 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> a
         point: button.screen,
         local: button.local,
         click_state: 1,
-        phase: 0,
         subtype: 3,
         delay_after_ms: 0,
     })
@@ -935,26 +939,24 @@ pub fn click_pid(
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
     let (route, recipe, count) = match (button, aim.window, delivery) {
-        (PointerButton::Left, None, _) => (
-            PostRoute::SkyLightAndPublic,
-            ClickRecipe::mouse(false, 3),
-            count,
-        ),
+        (PointerButton::Left, None, _) => {
+            (PostRoute::SkyLightAndPublic, ClickRecipe::mouse(3), count)
+        }
         (PointerButton::Left, _, PidClick::Foreground) => {
-            (PostRoute::PublicPid, ClickRecipe::mouse(false, 3), count)
+            (PostRoute::PublicPid, ClickRecipe::mouse(3), count)
         }
         (PointerButton::Left, _, PidClick::JavaAwt) => {
-            (background_route(), ClickRecipe::mouse(true, 0), count)
+            (background_route(), ClickRecipe::mouse(0), count)
         }
         (PointerButton::Left, _, PidClick::Background) => {
             (background_route(), ClickRecipe::CHROMIUM, count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
-            (background_route(), ClickRecipe::mouse(false, 0), 1)
+            (background_route(), ClickRecipe::mouse(0), 1)
         }
         // Posting a right click through both transports delivered it to an
         // AppKit view twice: down, down, up, up (#4679).
-        _ => (background_route(), ClickRecipe::mouse(false, 3), 1),
+        _ => (background_route(), ClickRecipe::mouse(3), 1),
     };
     let (wid, local) = aim.window.unzip();
     let steps = click_plan(aim.screen, local.unwrap_or(aim.screen), count, recipe);
@@ -966,7 +968,7 @@ pub fn click_pid(
         wid,
         button,
         flags: CGEventFlags::CGEventFlagNull,
-        id: gesture_id(),
+        time: gesture_time(),
     };
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     for (index, step) in steps.iter().enumerate() {
@@ -990,16 +992,6 @@ pub struct Drag<'a> {
     pub steps: usize,
     pub modifiers: &'a [&'a str],
     pub button: PointerButton,
-}
-
-/// Whether the background drag stamps the window-local point as its
-/// `CGEventSetWindowLocation` (macOS 27+) rather than the screen point. On
-/// macOS 27 a screen-point stamp arrives as `locationInWindow == (screen_x,
-/// height - screen_y)`, so the drag lands shifted by the window's origin.
-fn window_location_is_window_local() -> bool {
-    crate::health_report::sw_vers_product_version()
-        .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
-        .is_some_and(|major| major >= 27)
 }
 
 /// How a background drag gesture ended.
@@ -1027,23 +1019,17 @@ const DRAG_SESSION_POLL: Duration = Duration::from_millis(4);
 /// The complete background drag gesture, as data.
 ///
 /// The Chromium primer, then one down, `steps` interpolated drags and one up.
-/// Every event is posted exactly once. `window_origin` is the window's screen
-/// origin on macOS 27+, which reads the location stamp as window-local (giving
-/// the primer pair [`PRIMER_WINDOW_LOCAL`]), and `None` before, which reads it
-/// as the screen point.
+/// Every event is posted exactly once. `origin` is the window's screen origin,
+/// which makes each point's stamp window-local (see [`WindowStamp::location`]).
 fn background_drag_plan(
     waypoints: &[(f64, f64)],
     steps: usize,
     duration_ms: u64,
-    window_origin: Option<(f64, f64)>,
+    origin: (f64, f64),
 ) -> Vec<PointerStep> {
     let path = DragPath::through(waypoints.to_vec(), steps);
     let (from, to) = (path.start(), path.end());
     let pause = path.pause(Duration::from_millis(duration_ms)).as_millis() as u64;
-    let (origin, primer_local) = match window_origin {
-        Some(origin) => (origin, PRIMER_WINDOW_LOCAL),
-        None => ((0.0, 0.0), OFF_SCREEN),
-    };
     let local = |(x, y): (f64, f64)| (x - origin.0, y - origin.1);
     // A plain mouse drag (subtype 0), like the foreground drag.
     let step = |kind, point, delay_after_ms| PointerStep {
@@ -1051,11 +1037,10 @@ fn background_drag_plan(
         point,
         local: local(point),
         click_state: 1,
-        phase: 3,
         subtype: 0,
         delay_after_ms,
     };
-    let mut plan = PointerStep::chromium_primer(from, local(from), primer_local).to_vec();
+    let mut plan = PointerStep::chromium_primer(from, local(from)).to_vec();
     // A short hold before the first drag lets drag sources (NSTableView,
     // Chromium pointer capture) arm their tracking.
     plan.push(step(PointerKind::Down, from, 30));
@@ -1103,8 +1088,7 @@ pub fn drag_background(
     let (wid, local) = drag.waypoints[0].window.ok_or_else(|| {
         anyhow::anyhow!("a background drag needs the exact target window (window_id)")
     })?;
-    let window_origin =
-        window_location_is_window_local().then_some((from.0 - local.0, from.1 - local.1));
+    let origin = (from.0 - local.0, from.1 - local.1);
     let gesture = Gesture {
         source: agent_event_source()?,
         route: background_route(),
@@ -1112,10 +1096,10 @@ pub fn drag_background(
         wid: Some(wid),
         button: drag.button,
         flags: modifier_flags(drag.modifiers),
-        id: gesture_id(),
+        time: gesture_time(),
     };
     let screen_points: Vec<(f64, f64)> = drag.waypoints.iter().map(|aim| aim.screen).collect();
-    let plan = background_drag_plan(&screen_points, drag.steps, drag.duration_ms, window_origin);
+    let plan = background_drag_plan(&screen_points, drag.steps, drag.duration_ms, origin);
     let drop_point = *plan
         .iter()
         .rfind(|step| step.kind == PointerKind::Dragged)
@@ -1372,7 +1356,7 @@ pub fn scroll_wheel_at(
     let stamp = aim.window.map(|(wid, location)| WindowStamp {
         wid,
         location,
-        gesture: gesture_id(),
+        gesture_time: gesture_time(),
         click_state: 0,
         button: 0,
         subtype: 3,
@@ -1463,6 +1447,8 @@ mod post_sink {
         /// `(MOUSE_EVENT_DELTA_X, MOUSE_EVENT_DELTA_Y)`, parallel to `posted`.
         deltas: Vec<(i64, i64)>,
         locations: Vec<(f64, f64)>,
+        /// Field 0 (`kCGMouseEventNumber`), parallel to `posted`.
+        event_numbers: Vec<i64>,
     }
 
     thread_local! {
@@ -1487,6 +1473,7 @@ mod post_sink {
                     click_states: Vec::new(),
                     deltas: Vec::new(),
                     locations: Vec::new(),
+                    event_numbers: Vec::new(),
                 });
             });
             Self
@@ -1538,6 +1525,10 @@ mod post_sink {
         /// Each posted event's screen location.
         pub(super) fn locations(&self) -> Vec<(f64, f64)> {
             STATE.with(|state| state.borrow().as_ref().unwrap().locations.clone())
+        }
+
+        pub(super) fn event_numbers(&self) -> Vec<i64> {
+            STATE.with(|state| state.borrow().as_ref().unwrap().event_numbers.clone())
         }
     }
 
@@ -1603,6 +1594,7 @@ mod post_sink {
             ));
             let location = event.location();
             state.locations.push((location.x, location.y));
+            state.event_numbers.push(event.get_integer_value_field(0));
             true
         })
     }
@@ -1735,7 +1727,7 @@ mod tests {
         assert_eq!(routing.len(), 3);
         for fields in &routing {
             assert_eq!(&fields[..3], &[7, 7, 7]);
-            assert_ne!(fields[3], 0, "window stamps require a click-group ID");
+            assert_ne!(fields[3], 0, "window stamps require a gesture time");
         }
         assert_eq!(routing[0][3], routing[1][3]);
         assert_eq!(routing[1][3], routing[2][3]);
@@ -1746,6 +1738,95 @@ mod tests {
                 Posted::new("OtherMouseDown", PostRoute::SkyLight, 2),
                 Posted::new("OtherMouseUp", PostRoute::SkyLight, 2),
             ]
+        );
+    }
+
+    /// WindowServer raises a pressed window only for an event number above the
+    /// last mouse-up's, a wrapping signed 16-bit count.
+    #[test]
+    fn pointer_events_posted_to_a_pid_never_ask_for_their_window_to_be_raised() {
+        let numbers = |post: &dyn Fn()| {
+            let capture = Capture::start(true);
+            post();
+            capture.event_numbers()
+        };
+        for delivery in [
+            PidClick::Background,
+            PidClick::JavaAwt,
+            PidClick::Foreground,
+        ] {
+            for aim in [in_window(), Aim::desktop(AT.0, AT.1)] {
+                let clicked = numbers(&|| {
+                    click_pid(1, aim, PointerButton::Left, 2, delivery, &|| true).unwrap();
+                });
+                assert!(!clicked.is_empty());
+                assert!(
+                    clicked.iter().all(|n| *n == i64::from(i16::MIN)),
+                    "{delivery:?}: {clicked:?}"
+                );
+            }
+        }
+        let dragged = numbers(&|| {
+            let path = window_drag((100.0, 100.0), (200.0, 100.0), 2);
+            drag_background(42, path, |_, _| {}, || false).unwrap();
+        });
+        assert_eq!(dragged, [i64::from(i16::MIN); 7]);
+    }
+
+    /// Field 58 is the event's timestamp, so the value a gesture's events share
+    /// has to be a real uptime: Chromium's renderer crashes on a click that
+    /// looks older than its page (#7292).
+    #[test]
+    fn a_gestures_events_share_its_start_as_their_uptime_timestamp() {
+        extern "C" {
+            fn CGEventGetTimestamp(event: core_graphics::sys::CGEventRef) -> u64;
+        }
+        // Read apart from `gesture_time`, so a wrong clock or unit there fails.
+        let uptime = || {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) },
+                0
+            );
+            now.tv_sec * 1_000_000_000 + now.tv_nsec
+        };
+        let capture = Capture::start(true);
+        let before = uptime();
+        let double = click_pid(
+            1,
+            in_window(),
+            PointerButton::Left,
+            2,
+            PidClick::Background,
+            &|| true,
+        );
+        assert!(double.unwrap());
+        let after = uptime();
+        let times: Vec<_> = capture
+            .window_routing()
+            .iter()
+            .map(|fields| fields[3])
+            .collect();
+        assert_eq!(times.len(), 7, "the primer's three events and two pairs");
+        assert!(
+            times.iter().all(|time| *time == times[0]),
+            "one gesture, one timestamp: {times:?}"
+        );
+        assert!(
+            (before..=after).contains(&times[0]),
+            "{} is not an uptime in {before}..={after}",
+            times[0]
+        );
+
+        let event = CGEvent::new(agent_event_source().unwrap()).unwrap();
+        event.set_integer_value_field(58, times[0]);
+        assert_eq!(
+            unsafe { CGEventGetTimestamp(event.as_ptr()) },
+            times[0] as u64,
+            "field 58 is the event's timestamp"
         );
     }
 
@@ -1831,23 +1912,22 @@ mod tests {
         assert_eq!(
             plan,
             [
-                (Move, screen, local, 0, 2, 15),
-                (Down, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 1, 1),
-                (Up, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 2, 100),
-                (Down, screen, local, 1, 3, 1),
-                (Up, screen, local, 1, 3, 0),
+                (Move, screen, local, 0, 15),
+                (Down, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 1),
+                (Up, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 100),
+                (Down, screen, local, 1, 1),
+                (Up, screen, local, 1, 0),
             ]
-            .map(|(kind, point, local, click_state, phase, delay_after_ms)| {
-                PointerStep {
+            .map(
+                |(kind, point, local, click_state, delay_after_ms)| PointerStep {
                     kind,
                     point,
                     local,
                     click_state,
-                    phase,
                     subtype: 3,
                     delay_after_ms,
                 }
-            })
+            )
         );
     }
 
@@ -2111,7 +2191,7 @@ mod tests {
             settle_ms: 12,
             hold_ms: 28,
             gap_ms: 80,
-            ..ClickRecipe::mouse(true, 0)
+            ..ClickRecipe::mouse(0)
         };
         let plan = click_plan((564.0, 504.0), (394.0, 310.0), 2, recipe);
         assert_eq!(
@@ -2240,6 +2320,21 @@ mod tests {
         }
     }
 
+    /// A window that is no longer on top takes no press, and no click is
+    /// reported.
+    #[test]
+    fn a_failed_check_before_the_press_leaves_only_the_pointer_move() {
+        let capture = Capture::start(true);
+        let (allow, left) = (PromptInput::Allow, PointerButton::Left);
+        let covered = || -> anyhow::Result<()> { anyhow::bail!("another window lies over it") };
+        let sent = click_desktop(allow, (5.0, 5.0), left, 2, &[], false, &covered);
+        assert!(sent.unwrap_err().to_string().contains("lies over"));
+        assert_eq!(
+            capture.posted(),
+            [Posted::new("MouseMoved", PostRoute::Hid, 0)]
+        );
+    }
+
     #[test]
     fn window_less_right_click_posts_one_down_up_pair() {
         let capture = Capture::start(true);
@@ -2266,7 +2361,7 @@ mod tests {
     #[test]
     fn background_drag_plan_is_one_gesture_from_start_to_drop() {
         use PointerKind::*;
-        let plan = background_drag_plan(&[(100.0, 200.0), (300.0, 100.0)], 4, 400, None);
+        let plan = background_drag_plan(&[(100.0, 200.0), (300.0, 100.0)], 4, 400, (0.0, 0.0));
         let kinds: Vec<_> = plan.iter().map(|step| step.kind).collect();
         assert_eq!(
             kinds,
@@ -2287,7 +2382,6 @@ mod tests {
         );
         assert_eq!(plan[8].point, (300.0, 100.0));
         for step in &plan[3..] {
-            assert_eq!(step.phase, 3, "down, drags and up share one gesture phase");
             assert_eq!(step.click_state, 1);
         }
         assert_eq!(plan[4].delay_after_ms, 100);
@@ -2300,7 +2394,12 @@ mod tests {
     #[test]
     fn background_drag_plan_follows_multipoint_waypoints_with_single_press_and_release() {
         use PointerKind::*;
-        let plan = background_drag_plan(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)], 4, 400, None);
+        let plan = background_drag_plan(
+            &[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)],
+            4,
+            400,
+            (0.0, 0.0),
+        );
         let gesture: Vec<_> = plan[3..]
             .iter()
             .map(|step| (step.kind, step.point))
@@ -2319,12 +2418,13 @@ mod tests {
     }
 
     #[test]
-    fn macos_27_background_drag_stamps_window_local_points() {
-        // A window at (170, 194): on macOS 27 a screen-point stamp at
-        // (270, 294) would land at (270, 294) inside the window, not (100, 100).
+    fn background_drag_stamps_window_local_points() {
+        // A window at (170, 194): a screen-point stamp at (270, 294) lands at
+        // (270, 294) inside the window, not (100, 100), once the event's time
+        // is real.
         let origin = (170.0, 194.0);
         let plan = |origin| background_drag_plan(&[(270.0, 294.0), (370.0, 394.0)], 2, 0, origin);
-        let stamps: Vec<_> = plan(Some(origin))
+        let stamps: Vec<_> = plan(origin)
             .iter()
             .map(|step| (step.kind, step.local))
             .collect();
@@ -2341,21 +2441,17 @@ mod tests {
                 (Up, (200.0, 200.0)),
             ]
         );
-        assert!(
-            plan(None).iter().all(|step| step.local == step.point),
-            "before macOS 27 the stamp stays the screen point"
-        );
-        let at_zero = plan(Some((0.0, 0.0)));
+        let at_zero = plan((0.0, 0.0));
         assert_eq!(
             [at_zero[1].local, at_zero[2].local],
             [(-10_000.0, -10_000.0); 2],
-            "a macOS 27+ window at (0, 0) still gets the window-local primer stamp"
+            "a window at (0, 0) still gets the window-local primer stamp"
         );
     }
 
     #[test]
     fn background_drag_plan_keeps_one_drag_for_zero_steps() {
-        let plan = background_drag_plan(&[(0.0, 0.0), (10.0, 0.0)], 0, 0, None);
+        let plan = background_drag_plan(&[(0.0, 0.0), (10.0, 0.0)], 0, 0, (0.0, 0.0));
         let drags: Vec<_> = plan
             .iter()
             .filter(|step| step.kind == PointerKind::Dragged)
@@ -2406,7 +2502,7 @@ mod tests {
                 &[7, 7, 7],
                 "every event names the exact window"
             );
-            assert_eq!(fields[3], gesture, "every event carries one gesture ID");
+            assert_eq!(fields[3], gesture, "every event carries one gesture time");
         }
         assert!(capture
             .modifiers()

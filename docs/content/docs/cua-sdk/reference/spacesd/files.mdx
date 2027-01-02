@@ -175,7 +175,8 @@ pub async fn upload_file(&self, local_path: String, path: String, options: Optio
 ### `SpacesdClient.download`
 
 Downloads `path` into memory. `user` reads as that guest user (see
-`UploadOptions.user`).
+`UploadOptions.user`). A file over 1 GiB is an error: stream it with
+`open_download`, or use `download_file`.
 
 <Tabs items={['Python', 'TypeScript', 'Swift', 'Kotlin', 'Rust']} groupId="sdk-lang" persist>
 <Tab value="Python">
@@ -219,6 +220,61 @@ pub async fn download(&self, path: String, user: Option<String>) -> Result<Vec<u
 | Parameter | Type | Default |
 | --- | --- | --- |
 | `path` | `String` | required |
+| `user` | `Option<String>` | `None` |
+
+**Returns** `Vec<u8>` · **Async** · **Raises** [`CuaError`](/cua-sdk/reference/errors)
+
+### `SpacesdClient.download_range`
+
+Downloads `length` bytes of `path` from byte `offset` into memory
+(`None`: to the end), and only those: a range past the end of the file
+is cut short there, or empty. More than 1 GiB is an error. `user`
+reads as that guest user.
+
+<Tabs items={['Python', 'TypeScript', 'Swift', 'Kotlin', 'Rust']} groupId="sdk-lang" persist>
+<Tab value="Python">
+
+```python
+async def download_range(self, path: str, offset: int, length: Optional[int] = None, user: Optional[str] = None) -> bytes
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts
+downloadRange(path: string, offset: bigint, length: bigint | undefined = undefined, user: string | undefined = undefined, asyncOpts_?: { signal: AbortSignal }): Promise<ArrayBuffer>
+```
+
+</Tab>
+<Tab value="Swift">
+
+```swift
+func downloadRange(path: String, offset: UInt64, length: UInt64? = nil, user: String? = nil) async throws -> Data
+```
+
+</Tab>
+<Tab value="Kotlin">
+
+```kotlin
+@Throws(CuaException::class)
+suspend fun downloadRange(path: String, offset: ULong, length: ULong? = null, user: String? = null): ByteArray
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+pub async fn download_range(&self, path: String, offset: u64, length: Option<u64>, user: Option<String>) -> Result<Vec<u8>, CuaError>
+```
+
+</Tab>
+</Tabs>
+
+| Parameter | Type | Default |
+| --- | --- | --- |
+| `path` | `String` | required |
+| `offset` | `u64` | required |
+| `length` | `Option<u64>` | `None` |
 | `user` | `Option<String>` | `None` |
 
 **Returns** `Vec<u8>` · **Async** · **Raises** [`CuaError`](/cua-sdk/reference/errors)

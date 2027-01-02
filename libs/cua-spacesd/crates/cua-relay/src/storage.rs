@@ -4,7 +4,7 @@
 //! The health of the relay's state volume (CUA-1297).
 //!
 //! Every state store (devices, audit log, device sessions, machine
-//! directory, mesh registry, pool, usage, teams, pairing codes, grants, Space settings, pending deletions)
+//! directory, mesh registry, monthly traffic, pool, usage, teams, pairing codes, grants, Space settings, pending deletions)
 //! reports each write here. A failed write
 //! is counted, logged with a stable line (`state persist failed`, field
 //! `alert = "state_persist_failed"`) and remembered as the store's last
@@ -76,6 +76,9 @@ pub mod store {
     pub const DIRECTORY: &str = "directory";
     /// The mesh registry.
     pub const MESH: &str = "mesh";
+    /// `<state>.egress.json` (or `CUA_RELAY_EGRESS_FILE`): the bytes this
+    /// relay forwarded this month.
+    pub const EGRESS: &str = "egress";
     /// The pools (lease, log, snapshot, terminal keys, keyring).
     pub const POOL: &str = "pool";
     /// `<state>.usage.json` (or `CUA_RELAY_USAGE_FILE`): this month's
@@ -94,12 +97,13 @@ pub mod store {
     /// delete on them.
     pub const PENDING_DELETIONS: &str = "pending_deletions";
     /// Every store, in report order.
-    pub const ALL: [&str; 12] = [
+    pub const ALL: [&str; 13] = [
         DEVICES,
         AUDIT,
         SESSIONS,
         DIRECTORY,
         MESH,
+        EGRESS,
         POOL,
         USAGE,
         TEAMS,

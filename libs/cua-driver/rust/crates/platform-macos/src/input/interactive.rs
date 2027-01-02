@@ -41,7 +41,9 @@ const SCROLL_MOMENTUM_PHASE_FIELD: u32 = 123;
 // The event, batch, receipt and error types are the cross-platform contract
 // in `cua_driver_core::interactive_input`; this module is the macOS native
 // session behind it.
-use super::mouse::{button_number, mouse_event, post_mouse_event, PointerKind, WindowStamp};
+use super::mouse::{
+    button_number, gesture_time, mouse_event, post_mouse_event, PointerKind, WindowStamp,
+};
 use cua_driver_core::interactive_input::extract_integral;
 pub use cua_driver_core::interactive_input::{
     GesturePhase, InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputError,
@@ -248,7 +250,8 @@ struct NativeInputState {
     config: InteractiveInputConfig,
     source: CGEventSource,
     pressed_button: Option<PointerButton>,
-    click_group_id: i64,
+    /// See [`WindowStamp::gesture_time`].
+    gesture_time: i64,
     scroll_residual_x: f64,
     scroll_residual_y: f64,
     bounds: crate::windows::WindowBounds,
@@ -265,7 +268,7 @@ impl NativeInputState {
             config,
             source,
             pressed_button: None,
-            click_group_id: 1,
+            gesture_time: gesture_time(),
             scroll_residual_x: 0.0,
             scroll_residual_y: 0.0,
             bounds,
@@ -402,9 +405,10 @@ impl NativeInputState {
             .map_err(|_| native("pointer event creation failed"))?;
         event.set_flags(modifier_flags(modifiers));
 
-        if phase == PointerPhase::Down {
+        let press = phase == PointerPhase::Down;
+        self.time_gesture(press);
+        if press {
             self.pressed_button = Some(effective_button);
-            self.click_group_id = self.click_group_id.wrapping_add(1).max(1);
         }
         self.post_pointer(
             &event,
@@ -464,12 +468,21 @@ impl NativeInputState {
         );
         unsafe { CGEventSetLocation(event.as_ptr().cast(), point.x, point.y) };
 
+        self.time_gesture(false);
         if self.is_foreground() {
             event.post(CGEventTapLocation::HID);
         } else {
             self.post_to_window(&event, window_local, 0, 0, 0);
         }
         Ok(())
+    }
+
+    /// A press starts a gesture, which keeps its time through the release. With
+    /// no button held, every event is its own.
+    fn time_gesture(&mut self, press: bool) {
+        if press || self.pressed_button.is_none() {
+            self.gesture_time = gesture_time();
+        }
     }
 
     fn resolve_point(&self, x: f64, y: f64) -> Result<(CGPoint, (f64, f64))> {
@@ -533,7 +546,7 @@ impl NativeInputState {
         let stamp = WindowStamp {
             wid: self.config.window_id,
             location,
-            gesture: self.click_group_id,
+            gesture_time: self.gesture_time,
             click_state,
             button,
             subtype,
@@ -655,6 +668,28 @@ mod tests {
             state.prepare_target().is_ok(),
             "a display activates nothing"
         );
+    }
+
+    #[test]
+    fn a_held_button_keeps_the_time_of_its_press() {
+        let config = InteractiveInputConfig::display(0.0, 0.0, 1024.0, 768.0);
+        let bounds = target_window_bounds(&config).unwrap();
+        let source = crate::input::source::agent_event_source().unwrap();
+        let mut state = NativeInputState::new(config, source, bounds);
+        let mut time = |press, held| {
+            thread::sleep(Duration::from_millis(1));
+            state.pressed_button = held;
+            state.time_gesture(press);
+            state.gesture_time
+        };
+        let held = Some(PointerButton::Left);
+        let hover = time(false, None);
+        let press = time(true, None);
+        assert!(press > hover, "a press starts a gesture");
+        assert_eq!(time(false, held), press, "a drag or release belongs to it");
+        let after = time(false, None);
+        assert!(after > press, "a later move or scroll is not stamped old");
+        assert!(time(true, held) > after, "a second press starts its own");
     }
 
     #[test]

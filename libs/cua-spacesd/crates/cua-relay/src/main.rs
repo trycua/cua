@@ -246,6 +246,18 @@ struct Args {
     /// `off`; the relay only ever forwards ciphertext).
     #[arg(long, env = "CUA_RELAY_MESH_RELAY", default_value = "on")]
     mesh_relay: String,
+    /// Hard cap in bytes on all traffic this relay forwards per UTC calendar
+    /// month, mesh packets and computer tunnels together (`0`: unlimited).
+    /// Once reached, relayed traffic is refused until the next month; direct
+    /// connections, their discovery and STUN go on. Counted per relay
+    /// instance. Needs a file to keep the count in (see
+    /// `--egress-file`).
+    #[arg(long, env = "CUA_RELAY_MONTHLY_CAP_BYTES", default_value_t = 0)]
+    monthly_cap_bytes: u64,
+    /// Where this month's traffic count persists (default:
+    /// `<state>.egress.json`).
+    #[arg(long, env = "CUA_RELAY_EGRESS_FILE")]
+    egress_file: Option<std::path::PathBuf>,
     /// UDP address to answer STUN on (e.g. `0.0.0.0:3478`), so mesh nodes
     /// learn their public address.
     #[arg(long, env = "CUA_RELAY_MESH_STUN_LISTEN")]
@@ -516,23 +528,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (meter, org_access) = args
         .hosted
         .configs(oidc.is_some(), args.oidc_issuer.as_deref())?;
+    cua_relay::egress::preflight(
+        cua_relay::egress::count_file(args.egress_file.as_deref(), args.state_file.as_deref())
+            .as_deref(),
+        args.monthly_cap_bytes,
+    )?;
     // One relay per state directory (CUA-1774): wait here, in standby, until
     // the relay before this one exits. Every config error above surfaces
     // before this point, so a bad deploy never takes over.
-    let state_dir = args
-        .state_file
-        .as_ref()
-        .or(args.devices_file.as_ref())
-        .map(|p| match p.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-            _ => std::path::PathBuf::from("."),
-        });
-    let _state_lock = match &state_dir {
-        Some(dir) => Some(
-            cua_relay::handover::StateLock::acquire(&cua_relay::handover::lock_path(dir)).await?,
-        ),
-        None => None,
-    };
+    // The traffic count's directory is locked too when it is another one: two
+    // relays on one count would each overwrite what the other forwarded.
+    let state_dirs: Vec<_> = [
+        args.state_file.as_ref().or(args.devices_file.as_ref()),
+        args.egress_file.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|p| cua_relay::handover::dir_of(p))
+    .collect();
+    let _state_locks = cua_relay::handover::StateLock::acquire_all(&state_dirs).await?;
     let signing_key = match &args.signing_key_file {
         Some(path) => Some(std::sync::Arc::new(
             cua_relay::assertion::RelayKey::load_or_create(path)?,
@@ -662,7 +676,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         explicit = args.max_global_streams.is_some(),
         "client stream budget"
     );
-    let relay = Relay::try_new(RelayConfig {
+    let config = RelayConfig {
         tcp_shares,
         push,
         tokens,
@@ -671,6 +685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         join_burst: args.join_burst,
         max_streams_per_machine: args.max_streams_per_machine,
         max_global_streams,
+        client_keepalive: RelayConfig::default().client_keepalive,
         machine_max_streams: args.machine_max_streams,
         machine_window_bytes: args.machine_window_bytes,
         machine_idle_timeout: Duration::from_secs(args.idle_secs.max(5)),
@@ -699,6 +714,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             stun: mesh_stun,
         },
         mesh_file: args.mesh_file,
+        monthly_cap_bytes: args.monthly_cap_bytes,
+        egress_file: args.egress_file,
+        egress_clock: cua_relay::clock::Clock::default(),
         storage_limits: cua_relay::storage::StorageLimits {
             reserve_percent: args.state_reserve_percent.min(90),
             reserve_min_bytes: args.state_reserve_mib << 20,
@@ -725,7 +743,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             per_machine_rps: args.share_public_rps_per_machine.max(0.1),
             per_machine_burst: args.share_public_burst_per_machine.max(1.0),
         },
-    })?;
+    };
+    match (config.monthly_cap_bytes, config.egress_path()) {
+        (0, _) => tracing::info!(
+            "relayed traffic is not capped (set CUA_RELAY_MONTHLY_CAP_BYTES to bound it)"
+        ),
+        (cap_bytes, file) => tracing::info!(
+            cap_bytes,
+            file = file.map(|p| p.display().to_string()),
+            "relayed traffic is capped per UTC month, for this relay instance alone"
+        ),
+    }
+    let relay = Relay::try_new(config)?;
     if mesh_enabled {
         if let Some(addr) = args.mesh_stun_listen {
             let sock = tokio::net::UdpSocket::bind(addr).await?;

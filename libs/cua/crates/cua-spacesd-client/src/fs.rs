@@ -586,13 +586,86 @@ impl SpacesdClient {
     /// [`SpacesdClient::download`] into a `Vec` (sized from the file's
     /// entry up front, so the bytes are copied once).
     pub async fn download_vec(&self, path: &str) -> Result<Vec<u8>> {
+        self.download_vec_with(path, DownloadOptions::default())
+            .await
+    }
+
+    /// [`SpacesdClient::download_vec`] with options, under the same limit.
+    pub async fn download_vec_with(&self, path: &str, options: DownloadOptions) -> Result<Vec<u8>> {
         let mut sink = InMemory {
             client: self,
             bytes: Vec::new(),
         };
-        self.download_with(path, DownloadOptions::default(), &mut sink)
-            .await?;
+        self.download_with(path, options, &mut sink).await?;
         Ok(sink.bytes)
+    }
+
+    /// The bytes `offset .. offset + length` of `path` (`None`: to the end),
+    /// as slicing a whole download would give them: every byte comes from one
+    /// read, and a range past the end is cut short there, or empty. Reads as
+    /// `run_as`, and keeps at most
+    /// [`crate::ConnectOptions::max_collected_bytes`].
+    pub async fn download_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        run_as: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let read = async |offset, length| {
+            let options = DownloadOptions {
+                offset,
+                length,
+                run_as: run_as.map(Into::into),
+                ..Default::default()
+            };
+            self.download_vec_with(path, options).await
+        };
+        // No bytes to ask for (no file reaches past `i64::MAX`), but the
+        // errors of a read.
+        if length == Some(0) || offset > i64::MAX as u64 {
+            read(0, 1).await?;
+            return Ok(Vec::new());
+        }
+        // To `DownloadOptions`, a length of 0 means to the end.
+        let limit = length.map_or(0, |n| n.min(u64::MAX - offset));
+        let ranged = read(offset, limit).await;
+        // Files the kernel makes up have no size, and many cannot be read
+        // from an offset: they answer with nothing or an error.
+        let maybe_unseekable = match &ranged {
+            Ok(bytes) => bytes.is_empty(),
+            Err(e) => matches!(e, Error::Internal(_)) || is_invalid_argument(e),
+        };
+        if offset == 0 || !maybe_unseekable {
+            return ranged;
+        }
+        let access = FileAccess {
+            run_as: run_as.map(Into::into),
+            ..Default::default()
+        };
+        let Ok(entry) = self.stat_with(path, false, &access).await else {
+            return ranged;
+        };
+        let seek_refused = ranged.as_ref().is_err_and(is_invalid_argument);
+        if entry.size > 0 {
+            // A filesystem refuses to seek past its largest file: that is the
+            // end of a file that can be read. Any other error stands, even if
+            // the file has become shorter than `offset` since.
+            if seek_refused && offset >= entry.size && read(0, 1).await.is_ok() {
+                return Ok(Vec::new());
+            }
+            return ranged;
+        }
+        let end = length.and_then(|n| offset.checked_add(n)).unwrap_or(0);
+        let mut whole = read(0, end).await?;
+        // Nothing read does not show that the offset was what failed, except
+        // for a seek refused in an empty file (as above).
+        if whole.is_empty() && !seek_refused {
+            return ranged;
+        }
+        let start = usize::try_from(offset).map_or(whole.len(), |o| o.min(whole.len()));
+        whole.drain(..start);
+        Ok(whole)
     }
 
     /// Downloads `path` to the exact local file named, replacing it. For a
@@ -692,7 +765,7 @@ impl SpacesdClient {
             .bulk_lane()
             .filter(|_| options.run_as.as_deref().is_none_or(str::is_empty));
         loop {
-            let offset = options.offset + received;
+            let offset = position(&options, received)?;
             let length = end_limit.map(|e| e - offset).unwrap_or(0);
             if end_limit.is_some() && length == 0 {
                 break;
@@ -736,15 +809,17 @@ impl SpacesdClient {
                         }
                         None => {}
                         Some(ReadMsg::Chunk(c)) => {
-                            if c.offset != options.offset + received {
+                            let expected = position(&options, received)?;
+                            if c.offset != expected {
                                 return Err(Error::Protocol(format!(
-                                    "chunk at {} but expected {}",
-                                    c.offset,
-                                    options.offset + received
+                                    "chunk at {} but expected {expected}",
+                                    c.offset
                                 )));
                             }
+                            // The chunk ends at an offset there is.
+                            position(&options, received.saturating_add(c.data.len() as u64))?;
                             // Never more than was asked for.
-                            let left = end_limit.map(|e| e - options.offset - received);
+                            let left = end_limit.map(|e| e - expected);
                             if left.is_some_and(|left| c.data.len() as u64 > left) {
                                 return Err(Error::Protocol(format!(
                                     "the Space sent more than the {} bytes asked for",
@@ -1188,6 +1263,18 @@ async fn read_chunk(f: &mut tokio::fs::File, len: usize) -> Result<Vec<u8>> {
     }
     buf.truncate(filled);
     Ok(buf)
+}
+
+/// The offset in the file after `received` bytes of the download.
+pub(crate) fn position(options: &DownloadOptions, received: u64) -> Result<u64> {
+    options
+        .offset
+        .checked_add(received)
+        .ok_or_else(|| Error::Protocol("the download goes past the largest offset".into()))
+}
+
+fn is_invalid_argument(e: &Error) -> bool {
+    matches!(e, Error::Rpc(d) if d.code == tonic::Code::InvalidArgument as i32)
 }
 
 /// Where the asked range ends, if it does.

@@ -27,6 +27,12 @@
 //!   until they are written to whoever they are for ([`Mailbox`]); past
 //!   either limit a request is refused (`429` `busy`, `503` `retry`). A
 //!   sender that times out or disconnects takes its request with it.
+//! - **Traffic.** What a device gets that another one sent (taken requests,
+//!   answers, log pages, snapshots, the keyring) spends the relay's monthly
+//!   budget ([`crate::egress`]), all of it before the answer starts: one that
+//!   does not fit is refused whole (`503` with the budget's code), not cut, and
+//!   a request stays in the mailbox. New requests are refused too then; the
+//!   lease, appends and snapshot writes, which are passed on to nobody, go on.
 //! - **Keys.** What jobs are and produce never reaches this relay in the
 //!   clear: the devices seal it end to end (`cua-spaces-cluster`'s
 //!   `pool::seal`). The relay keeps each device's certified pool key
@@ -73,17 +79,18 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::devices::AuditEvent;
+use crate::egress::{self, Prepaid, Reservation};
 use crate::oidc::Identity;
 use crate::server::Relay;
 use crate::storage::{store, Refusal, Storage};
@@ -162,6 +169,28 @@ const _: () = assert!(
 /// goes alone).
 const TAKE_MAX: usize = 64;
 const TAKE_MAX_BYTES: usize = 16 << 20;
+/// Request bodies being read or worked on, of one account and of all: one may
+/// be [`BODY_LIMIT`], and a device that sends slowly holds what it has sent.
+const BODIES_RELAY_BYTES: usize = 256 << 20;
+/// What an account's bodies may take though [`BODIES_RELAY_BYTES`] is spent:
+/// a few accounts sending large ones do not keep the calls of every other
+/// one out.
+const BODIES_SHARE_BYTES: usize = 1 << 20;
+/// The largest body, and the account's other calls beside it.
+const BODIES_ACCOUNT_BYTES: usize = BODY_LIMIT + BODIES_SHARE_BYTES;
+const _: () = assert!(BODIES_RELAY_BYTES >= BODIES_ACCOUNT_BYTES);
+/// A pool nobody has used for this long leaves memory: its files stay, and it
+/// is opened again when asked for. Longer than any lease.
+const IDLE_MAX: Duration = Duration::from_secs(600);
+const _: () = assert!(IDLE_MAX.as_secs() > TTL_MAX.as_secs());
+/// How long the rest of a body that is too large is read for, before it is
+/// refused all the same ([`PoolState::read_rest`]).
+const REST_TIME: Duration = Duration::from_secs(20);
+/// Bodies whose rest is being read, of one account and of all.
+const RESTS_ACCOUNT: usize = 2;
+const RESTS_RELAY: usize = 16;
+/// How often idle pools are looked for.
+const IDLE_SWEEP: Duration = Duration::from_secs(60);
 /// Mailbox bytes are handed to the connection in pieces of this size, so
 /// what it buffers past their charge stays small.
 const FRAME_BYTES: usize = 64 << 10;
@@ -298,6 +327,15 @@ impl Budget {
             bytes,
         })
     }
+
+    /// Counts `bytes` also past the limit.
+    fn charge_over(self: &Arc<Self>, bytes: usize) -> Charge {
+        self.used.fetch_add(bytes, Ordering::AcqRel);
+        Charge {
+            budget: self.clone(),
+            bytes,
+        }
+    }
 }
 
 /// Bytes counted in a [`Budget`] until this is dropped: the only way they
@@ -305,6 +343,13 @@ impl Budget {
 struct Charge {
     budget: Arc<Budget>,
     bytes: usize,
+}
+
+impl Charge {
+    /// Takes over what `other`, of the same budget, counts.
+    fn absorb(&mut self, mut other: Self) {
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
 }
 
 impl Drop for Charge {
@@ -375,6 +420,151 @@ impl Budgets {
             json,
             _charges: charges,
         }))
+    }
+}
+
+/// The account a [`PoolCaller`] belongs to, for [`PoolJson`].
+#[derive(Clone)]
+struct PoolAccount(String);
+
+/// A JSON request body. Its bytes are counted as they arrive and until the
+/// second field is dropped.
+struct PoolJson<T>(T, Arc<BodyBytes>);
+
+/// What a request body holds of the account's budget and the relay's.
+struct BodyBytes {
+    budgets: Budgets,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// Of the body, as it arrived.
+    bytes: usize,
+    charges: Option<[Charge; 2]>,
+    /// The limit it did not fit.
+    full: Option<Full>,
+    /// What its reader left of it.
+    rest: Body,
+}
+
+impl BodyBytes {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, bytes: usize) -> Result<(), Full> {
+        let Budgets { account, relay } = &self.budgets;
+        let charge = || {
+            let of_account = account.charge(bytes).ok_or(Full::Account)?;
+            let has_little = account.used.load(Ordering::Acquire) <= BODIES_SHARE_BYTES;
+            let of_relay = relay
+                .charge(bytes)
+                .or_else(|| has_little.then(|| relay.charge_over(bytes)))
+                .ok_or(Full::Relay)?;
+            Ok([of_account, of_relay])
+        };
+        let mut held = self.held();
+        held.bytes += bytes;
+        // Too large for any call: the extractor says so (413), which a client
+        // does not retry. It reads no further.
+        if held.bytes > BODY_LIMIT {
+            return Ok(());
+        }
+        let [account, relay] = charge().inspect_err(|full| held.full = Some(*full))?;
+        match &mut held.charges {
+            Some([a, r]) => {
+                a.absorb(account);
+                r.absorb(relay);
+            }
+            none => *none = Some([account, relay]),
+        }
+        Ok(())
+    }
+}
+
+/// A request body counted in `bytes`.
+struct CountedBody {
+    body: Body,
+    bytes: Arc<BodyBytes>,
+}
+
+impl Drop for CountedBody {
+    fn drop(&mut self) {
+        self.bytes.held().rest = std::mem::take(&mut self.body);
+    }
+}
+
+/// The largest body a route takes, for [`PoolJson`].
+#[derive(Clone, Copy)]
+struct BodyLimit(usize);
+
+impl http_body::Body for CountedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        if let Some(Ok(data)) = frame.as_ref().map(|f| f.as_ref().map(|f| f.data_ref())) {
+            if self.bytes.add(data.map_or(0, Bytes::len)).is_err() {
+                return Poll::Ready(Some(Err(axum::Error::new("no room for the body"))));
+            }
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> FromRequest<Relay> for PoolJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        relay: &Relay,
+    ) -> Result<Self, Self::Rejection> {
+        // Set by `PoolCaller`, which every handler takes first.
+        let account = request.extensions().get::<PoolAccount>().cloned();
+        let Some(PoolAccount(account)) = account else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        };
+        let bytes = Arc::new(BodyBytes {
+            budgets: relay.pool.bodies(&account),
+            held: Mutex::default(),
+        });
+        // HTTP/2 ends one stream without the connection.
+        let http1 = request.version() < axum::http::Version::HTTP_2;
+        let limit = request.extensions().get::<BodyLimit>().copied();
+        let counted = request.map(|body| {
+            Body::new(CountedBody {
+                body,
+                bytes: bytes.clone(),
+            })
+        });
+        let rejection = match Json::<T>::from_request(counted, relay).await {
+            Ok(Json(body)) => return Ok(Self(body, bytes)),
+            Err(rejection) => rejection.into_response(),
+        };
+        // Nothing of it is in memory any more: this gives its bytes back.
+        let Held { full, rest, .. } = std::mem::take(&mut *bytes.held());
+        if let Some(full) = full {
+            return Err(full.into_response());
+        }
+        if let (true, StatusCode::PAYLOAD_TOO_LARGE, Some(limit)) =
+            (http1, rejection.status(), limit)
+        {
+            relay.pool.read_rest(&account, rest, limit).await;
+        }
+        Err(rejection)
     }
 }
 
@@ -449,37 +639,43 @@ impl Mailbox {
 
     /// Moves the oldest requests to the holder: at most [`TAKE_MAX`] and
     /// `max_bytes`, but always one if any waits. `None`: none does.
-    fn take(&self, max_bytes: usize) -> Option<JsonParts> {
+    ///
+    /// `pay` is asked for the size of the answer before anything moves (it
+    /// must not wait); if it refuses, every request stays where it is.
+    fn take<P, E>(
+        &self,
+        max_bytes: usize,
+        pay: impl FnOnce(usize) -> Result<P, E>,
+    ) -> Result<Option<(JsonParts, P)>, E> {
         let mut out = JsonParts::default();
-        out.push(Bytes::from_static(b"{\"requests\":["));
-        let mut count = 0;
+        out.push(Bytes::from_static(JSON_START));
+        let mut ids = Vec::new();
         let mut q = self.queue();
-        while count < TAKE_MAX {
-            let Some(next) = q.waiting.first_entry() else {
-                break;
-            };
-            if next.get().reply.is_closed() {
-                next.remove();
-                continue;
-            }
-            let id = *next.key();
-            let comma = if count > 0 { "," } else { "" };
+        q.waiting.retain(|_, w| !w.reply.is_closed());
+        for (id, next) in q.waiting.iter().take(TAKE_MAX) {
+            let comma = if ids.is_empty() { "" } else { "," };
             let head = Bytes::from(format!("{comma}{{\"id\":{id},"));
             // The id goes first in the request's own object.
-            let rest = next.get().request.slice(1..);
+            let rest = next.request.slice(1..);
             let more = head.len() + rest.len() + JSON_END.len();
-            if count > 0 && out.left.saturating_add(more) > max_bytes {
+            if !ids.is_empty() && out.left.saturating_add(more) > max_bytes {
                 break;
             }
-            let reply = next.remove().reply;
-            q.taken.insert(id, reply);
             out.push(head);
             out.push(rest);
-            count += 1;
+            ids.push(*id);
         }
-        drop(q);
+        if ids.is_empty() {
+            return Ok(None);
+        }
         out.push(Bytes::from_static(JSON_END));
-        (count > 0).then_some(out)
+        let paid = pay(out.left)?;
+        for id in ids {
+            if let Some(w) = q.waiting.remove(&id) {
+                q.taken.insert(id, w.reply);
+            }
+        }
+        Ok(Some((out, paid)))
     }
 
     /// Hands the holder's answer to the sender of request `id`: whether it
@@ -519,25 +715,23 @@ struct Ticket {
 }
 
 impl Ticket {
-    async fn response(mut self, wait: Duration) -> Response {
+    /// The holder's answer, or the relay's own when there is none.
+    async fn answer(mut self, wait: Duration) -> Result<(StatusCode, JsonParts), Response> {
         match tokio::time::timeout(wait, &mut self.answer).await {
-            Ok(Ok((status, body))) => {
-                let mut parts = JsonParts::default();
-                parts.push(body);
-                parts.response(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                )
-            }
-            Ok(Err(_)) => error(
+            Ok(Ok((status, body))) => Ok((
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                body.into(),
+            )),
+            Ok(Err(_)) => Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "retry",
                 "the coordinator changed; retry",
-            ),
-            Err(_) => error(
+            )),
+            Err(_) => Err(error(
                 StatusCode::GATEWAY_TIMEOUT,
                 "timeout",
                 "the coordinating machine did not answer in time",
-            ),
+            )),
         }
     }
 }
@@ -553,7 +747,15 @@ impl Drop for Ticket {
     }
 }
 
+const JSON_START: &[u8] = b"{\"requests\":[";
 const JSON_END: &[u8] = b"]}";
+
+/// The most the holder's answer takes that hands it a request of `len` bytes
+/// alone: [`Mailbox::take`] puts the request's id in it, and it in a list.
+fn taken_alone(len: usize) -> usize {
+    const LONGEST_ID: usize = "{\"id\":18446744073709551615,".len();
+    JSON_START.len() + LONGEST_ID + len.saturating_sub(1) + JSON_END.len()
+}
 
 /// A JSON response body in parts, each freed (and its charge with it) once
 /// it is handed to the connection.
@@ -569,13 +771,22 @@ impl JsonParts {
         self.parts.push_back(part);
     }
 
-    fn response(self, status: StatusCode) -> Response {
+    /// The response, with the budget for it taken from `relay`'s.
+    fn response(self, relay: &Relay, status: StatusCode, paid: Reservation) -> Response {
         (
             status,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
-            Body::new(self),
+            Body::new(Prepaid::new(self, paid, relay.budget.clone())),
         )
             .into_response()
+    }
+}
+
+impl From<Bytes> for JsonParts {
+    fn from(body: Bytes) -> Self {
+        let mut parts = Self::default();
+        parts.push(body);
+        parts
     }
 }
 
@@ -1103,13 +1314,45 @@ impl std::io::Write for Counted<'_> {
     }
 }
 
+/// One account's pool in memory.
+struct Open {
+    /// Opened once, on the blocking pool (an open reads the files and may cut
+    /// a torn tail).
+    pool: Arc<tokio::sync::OnceCell<AccountRef>>,
+    /// The request bodies being read for it.
+    bodies: Arc<Budget>,
+    /// See [`RESTS_ACCOUNT`].
+    rests: Arc<tokio::sync::Semaphore>,
+    used: Instant,
+}
+
+impl Open {
+    /// Nothing refers to it, waits in it or holds its lease: reading its
+    /// files again finds the same pool.
+    fn is_idle(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.used) >= IDLE_MAX
+            && Arc::strong_count(&self.pool) == 1
+            && Arc::strong_count(&self.bodies) == 1
+            && self.pool.get().is_none_or(|pool| {
+                Arc::strong_count(pool) == 1
+                    && pool.try_lock().is_ok_and(|a| {
+                        !a.holder_live(now)
+                            && Arc::strong_count(&a.mailbox) == 1
+                            // Something on its way to a slow reader.
+                            && [&a.reads, &a.mailbox.requests, &a.mailbox.answers]
+                                .iter()
+                                .all(|sent| Arc::strong_count(&sent.account) == 1)
+                    })
+            })
+    }
+}
+
 /// Every account's pool on this relay.
 pub struct PoolState {
     dir: Option<PathBuf>,
     storage: Arc<Storage>,
-    /// Opened once each, on the blocking pool (an open reads the files and
-    /// may cut a torn tail).
-    accounts: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<AccountRef>>>>,
+    started: Instant,
+    accounts: Mutex<HashMap<String, Open>>,
     /// Wakes holders waiting for mailbox requests.
     notify: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Every account's mailbox bytes: requests, and answers.
@@ -1117,6 +1360,10 @@ pub struct PoolState {
     answer_bytes: Arc<Budget>,
     /// Every account's log pages and snapshots being read.
     read_bytes: Arc<Budget>,
+    /// Every account's request bodies.
+    body_bytes: Arc<Budget>,
+    /// See [`RESTS_RELAY`].
+    rests: tokio::sync::Semaphore,
 }
 
 impl PoolState {
@@ -1135,11 +1382,14 @@ impl PoolState {
         Ok(Self {
             dir,
             storage,
+            started: Instant::now(),
             accounts: Mutex::default(),
             notify: Mutex::default(),
             request_bytes: Budget::new(MAILBOX_RELAY_BYTES),
             answer_bytes: Budget::new(MAILBOX_RELAY_BYTES),
             read_bytes: Budget::new(READS_RELAY_BYTES),
+            body_bytes: Budget::new(BODIES_RELAY_BYTES),
+            rests: tokio::sync::Semaphore::new(RESTS_RELAY),
         })
     }
 
@@ -1155,14 +1405,69 @@ impl PoolState {
         })
     }
 
-    async fn account(&self, id: &str) -> Result<AccountRef, String> {
-        let cell = self
-            .accounts
+    fn open_pool<T>(&self, id: &str, get: impl FnOnce(&Open) -> T) -> T {
+        let mut accounts = self.accounts.lock().expect("pool accounts");
+        let open = accounts.entry(id.to_string()).or_insert_with(|| Open {
+            pool: Arc::default(),
+            bodies: Budget::new(BODIES_ACCOUNT_BYTES),
+            rests: Arc::new(tokio::sync::Semaphore::new(RESTS_ACCOUNT)),
+            used: Instant::now(),
+        });
+        open.used = Instant::now();
+        get(open)
+    }
+
+    fn bodies(&self, id: &str) -> Budgets {
+        Budgets {
+            account: self.open_pool(id, |open| open.bodies.clone()),
+            relay: self.body_bytes.clone(),
+        }
+    }
+
+    /// Reads the rest of a body that is too large, and throws it away, so that
+    /// its client gets the answer (413) and does not send it all again: an
+    /// HTTP/1 connection closes after a refusal, and closing one with bytes
+    /// unread resets it, which can lose the answer.
+    ///
+    /// Only for so long ([`REST_TIME`]), only as much again as the route takes,
+    /// and only a few at a time: past any of these the connection just closes.
+    /// The request is open meanwhile, and a client that leaves ends it.
+    async fn read_rest(&self, id: &str, rest: Body, limit: BodyLimit) {
+        use http_body_util::BodyExt as _;
+        let of_account = self.open_pool(id, |open| open.rests.clone());
+        let (Ok(_account), Ok(_relay)) = (of_account.try_acquire(), self.rests.try_acquire())
+        else {
+            return;
+        };
+        let mut rest = http_body_util::Limited::new(rest, limit.0);
+        let read = async { while let Some(Ok(_)) = rest.frame().await {} };
+        let _ = tokio::time::timeout(REST_TIME, read).await;
+    }
+
+    /// Takes the pools nobody uses out of memory. Only those with files: one
+    /// kept in memory alone would be lost.
+    fn forget_idle(&self, now: Instant) -> usize {
+        if self.dir.is_none() {
+            return 0;
+        }
+        let idle: Vec<Open> = {
+            let mut accounts = self.accounts.lock().expect("pool accounts");
+            accounts
+                .extract_if(|_, open| open.is_idle(now))
+                .map(|(_, open)| open)
+                .collect()
+        };
+        // Nobody waits on a notifier that only this map holds.
+        self.notify
             .lock()
-            .expect("pool accounts")
-            .entry(id.to_string())
-            .or_default()
-            .clone();
+            .expect("pool notify")
+            .retain(|_, notify| Arc::strong_count(notify) > 1);
+        // A log may be large: freed without the locks.
+        idle.len()
+    }
+
+    async fn account(&self, id: &str) -> Result<AccountRef, String> {
+        let cell = self.open_pool(id, |open| open.pool.clone());
         cell.get_or_try_init(|| async {
             let dir = self.dir.as_ref().map(|d| {
                 let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
@@ -1175,13 +1480,18 @@ impl PoolState {
                 account: Budget::new(READS_ACCOUNT_BYTES),
                 relay: self.read_bytes.clone(),
             };
-            crate::erasure::spawn_blocking(move || {
-                Account::open(dir, TTL_DEFAULT, storage, mailbox, reads)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map(|a| Arc::new(tokio::sync::Mutex::new(a)))
-            .map_err(|e| e.to_string())
+            // A lease from before a restart is honoured for a while, until its
+            // holder is back. Later, one that was not renewed has lapsed.
+            let ttl = if self.started.elapsed() < TTL_MAX {
+                TTL_DEFAULT
+            } else {
+                Duration::ZERO
+            };
+            crate::erasure::spawn_blocking(move || Account::open(dir, ttl, storage, mailbox, reads))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|a| Arc::new(tokio::sync::Mutex::new(a)))
+                .map_err(|e| e.to_string())
         })
         .await
         .cloned()
@@ -1223,6 +1533,20 @@ impl PoolState {
     }
 }
 
+/// Starts the sweep of idle pools.
+pub(crate) fn spawn(relay: &Relay) {
+    let pool = relay.pool.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(IDLE_SWEEP);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let pool = pool.clone();
+            let _ = tokio::task::spawn_blocking(move || pool.forget_idle(Instant::now())).await;
+        }
+    });
+}
+
 fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into(), "code": code}))).into_response()
 }
@@ -1243,8 +1567,36 @@ fn refused(r: &Refusal) -> Response {
         .into_response()
 }
 
+/// Whether the relay's monthly budget lets it pass `bytes` on now (0:
+/// anything).
+fn admit(relay: &Relay, bytes: usize) -> Result<(), Response> {
+    let checked = relay.budget.check_for(bytes);
+    checked.map_err(|refusal| over_budget(relay, &refusal))
+}
+
+fn over_budget(relay: &Relay, refusal: &egress::Refusal) -> Response {
+    let wait = crate::server::over_budget_wait(relay, refusal);
+    let response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "code": refusal.code(), "error": refusal.message(),
+            "retryable": true, "retry_after_ms": wait.saturating_mul(1000),
+        })),
+    );
+    crate::server::mark_over_budget(response.into_response(), refusal, wait)
+}
+
+/// The answer `parts`, which another device sent: it spends the relay's
+/// monthly budget before it starts, or is refused whole.
+async fn metered(relay: &Relay, status: StatusCode, parts: JsonParts) -> Response {
+    match relay.budget.reserve_when_claimed(parts.left).await {
+        Ok(paid) => parts.response(relay, status, paid),
+        Err(refusal) => over_budget(relay, &refusal),
+    }
+}
+
 pub(crate) fn routes() -> Router<Relay> {
-    let limit = DefaultBodyLimit::max;
+    let limit = |bytes| (DefaultBodyLimit::max(bytes), Extension(BodyLimit(bytes)));
     Router::new()
         .route("/v1/pool", get(status))
         .route("/v1/pool/lease", post(lease).layer(limit(SMALL_BODY_LIMIT)))
@@ -1292,6 +1644,7 @@ impl FromRequestParts<Relay> for PoolCaller {
 
     async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
         let (who, device) = caller(state, &parts.headers).await?;
+        parts.extensions.insert(PoolAccount(who.account.clone()));
         Ok(Self(who, device))
     }
 }
@@ -1573,23 +1926,27 @@ struct AppendBody {
 async fn append(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<AppendBody>,
+    PoolJson(body, counted): PoolJson<AppendBody>,
 ) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
     };
     let devices = enrolled_devices(&relay, &who.account);
-    crate::erasure::spawn_blocking(move || append_now(&pool, &device, &devices, body))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "pool append task failed");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "internal server error",
-            )
-        })
+    crate::erasure::spawn_blocking(move || {
+        // The work goes on when the client hangs up, and still has the body.
+        let _counted = counted;
+        append_now(&pool, &device, &devices, body)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "pool append task failed");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal server error",
+        )
+    })
 }
 
 fn append_now(
@@ -1787,15 +2144,11 @@ impl Serialize for Base64<'_> {
     }
 }
 
-/// JSON made by [`Budgets::json`]; its bytes stay counted until the
-/// connection has taken them.
-fn counted(body: Result<Bytes, Full>) -> Response {
+/// JSON made by [`Budgets::json`], [`metered`]; its bytes stay counted until
+/// the connection has taken them.
+async fn counted(relay: &Relay, body: Result<Bytes, Full>) -> Response {
     match body {
-        Ok(body) => {
-            let mut parts = JsonParts::default();
-            parts.push(body);
-            parts.response(StatusCode::OK)
-        }
+        Ok(body) => metered(relay, StatusCode::OK, body.into()).await,
         Err(full) => full.into_response(),
     }
 }
@@ -1805,6 +2158,9 @@ async fn read_log(
     PoolCaller(who, _): PoolCaller,
     Query(q): Query<ReadQuery>,
 ) -> Response {
+    if let Err(r) = admit(&relay, 0) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1845,7 +2201,7 @@ async fn read_log(
         })
     })
     .await;
-    counted(body)
+    counted(&relay, body).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1859,7 +2215,7 @@ struct SnapshotBody {
 async fn put_snapshot(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<SnapshotBody>,
+    PoolJson(body, counted): PoolJson<SnapshotBody>,
 ) -> Response {
     use base64::Engine as _;
     let pool = match pool_of(&relay, &who).await {
@@ -1871,6 +2227,8 @@ async fn put_snapshot(
     };
     let devices = enrolled_devices(&relay, &who.account);
     crate::erasure::spawn_blocking(move || {
+        // As in `append`.
+        let _counted = counted;
         let mut a = pool.blocking_lock();
         let holder_ok = a.lease.holder.as_ref().is_some_and(|h| h.device == device);
         if body.epoch != a.lease.epoch || !holder_ok {
@@ -1959,6 +2317,9 @@ async fn put_snapshot(
 }
 
 async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
+    if let Err(r) = admit(&relay, 0) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1971,7 +2332,7 @@ async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCalle
         })
     })
     .await;
-    counted(body)
+    counted(&relay, body).await
 }
 
 #[derive(Deserialize)]
@@ -1989,8 +2350,11 @@ struct RpcBody {
 async fn rpc(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<RpcBody>,
+    PoolJson(body, bytes): PoolJson<RpcBody>,
 ) -> Response {
+    if let Err(r) = admit(&relay, 0) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -2013,6 +2377,11 @@ async fn rpc(
                        "device": device}),
     });
     drop(params);
+    // One the holder could not be given would only wait for its time-out.
+    let size = request.as_ref().map_or(0, |r| taken_alone(r.len()));
+    if let Err(r) = admit(&relay, size) {
+        return r;
+    }
     let ticket = {
         let a = pool.lock().await;
         let members = a.members(&devices);
@@ -2050,8 +2419,14 @@ async fn rpc(
         ticket
     };
     drop(meta);
+    drop(bytes);
     relay.pool.notifier(&who.account).notify_waiters();
-    ticket.response(RPC_WAIT).await
+    match ticket.answer(RPC_WAIT).await {
+        Ok((status, parts)) => metered(&relay, status, parts).await,
+        // The budget may have run out before the holder got the request: that
+        // is the answer then.
+        Err(none) => admit(&relay, size).err().unwrap_or(none),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2073,9 +2448,13 @@ async fn take(
     };
     let notify = relay.pool.notifier(&who.account);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(body.wait_ms.min(25_000));
+    let none = || Json(json!({"requests": []})).into_response();
+    // Budget that was waited for, and how many bytes it is for.
+    let mut held: Option<(usize, Prepaid<()>)> = None;
     loop {
         let notified = notify.notified();
-        {
+        let mut size = 0;
+        let taken = {
             let a = pool.lock().await;
             let holder_ok = a.lease.holder.as_ref().is_some_and(|h| h.device == device);
             if body.epoch != a.lease.epoch || !holder_ok {
@@ -2085,12 +2464,41 @@ async fn take(
                 )
                     .into_response();
             }
-            if let Some(requests) = a.mailbox.take(TAKE_MAX_BYTES) {
-                return requests.response(StatusCode::OK);
+            let most = held.as_ref().map_or(TAKE_MAX_BYTES, |(bytes, _)| *bytes);
+            let mut pay = |bytes| {
+                size = bytes;
+                // Other requests may wait by now than it was for.
+                let kept = held.take().filter(|(enough, _)| bytes <= *enough);
+                match kept.and_then(|(_, room)| room.into_reserved()) {
+                    Some(room) => Ok(room),
+                    None => relay.budget.reserve(egress::Class::Data, bytes),
+                }
+            };
+            match a.mailbox.take(most, &mut pay) {
+                // What is left may still do for the first one alone.
+                Err(egress::Refusal::LimitReached { .. }) => a.mailbox.take(0, &mut pay),
+                taken => taken,
             }
+        };
+        match taken {
+            Ok(Some((requests, paid))) => return requests.response(&relay, StatusCode::OK, paid),
+            Ok(None) => held = None,
+            // Waits for the disk without the account's lock, then looks again.
+            Err(egress::Refusal::Claiming) => {
+                let room = relay.budget.reserve_when_claimed(size);
+                match tokio::time::timeout_at(deadline, room).await {
+                    Ok(Ok(room)) => {
+                        held = Some((size, Prepaid::new((), room, relay.budget.clone())));
+                    }
+                    Ok(Err(refusal)) => return over_budget(&relay, &refusal),
+                    Err(_) => return none(),
+                }
+                continue;
+            }
+            Err(refusal) => return over_budget(&relay, &refusal),
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            return Json(json!({"requests": []})).into_response();
+            return none();
         }
     }
 }
@@ -2117,7 +2525,7 @@ fn ok() -> u16 {
 async fn reply(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<ReplyBody>,
+    PoolJson(body, _bytes): PoolJson<ReplyBody>,
 ) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
@@ -2229,6 +2637,9 @@ async fn member(
 
 /// The account's keyring, its version and members.
 async fn read_keys(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
+    if let Err(r) = admit(&relay, 0) {
+        return r;
+    }
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -2237,11 +2648,13 @@ async fn read_keys(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -
     let a = pool.lock().await;
     let members = a.members(&devices);
     let stale = a.keys.keyring.as_ref().is_some_and(|k| k.stale(&members));
-    Json(json!({
+    let keys = json!({
         "keyring": a.keys.keyring, "version": a.keys.version,
         "members": members, "stale": stale,
-    }))
-    .into_response()
+    });
+    drop(a);
+    let keys = Bytes::from(keys.to_string());
+    metered(&relay, StatusCode::OK, keys.into()).await
 }
 
 #[derive(Deserialize)]
@@ -2322,7 +2735,7 @@ fn check_keyring(
 async fn put_keys(
     State(relay): State<Relay>,
     PoolCaller(who, device): PoolCaller,
-    Json(body): Json<PutKeysBody>,
+    PoolJson(body, _bytes): PoolJson<PutKeysBody>,
 ) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
@@ -2414,6 +2827,197 @@ pub async fn describe(state: &PoolState, account: &str) -> Option<BTreeMap<Strin
 }
 
 #[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    /// An idle pool leaves memory and is the same one when it is asked for
+    /// again; one that is used, waited in or leased stays.
+    #[tokio::test]
+    async fn an_idle_pool_leaves_memory_and_comes_back_from_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PoolState::open(Some(dir.path().to_path_buf())).unwrap();
+        let later = || Instant::now() + IDLE_MAX + TTL_MAX;
+        let open = |state: &PoolState| state.accounts.lock().unwrap().len();
+        {
+            let pool = state.account("ada").await.unwrap();
+            let mut a = pool.lock().await;
+            a.keys.version = 7;
+            let keys = serde_json::to_vec(&a.keys).unwrap();
+            std::fs::write(a.dir.clone().unwrap().join("keys.json"), keys).unwrap();
+        }
+        state.notifier("ada");
+
+        assert_eq!(state.forget_idle(Instant::now()), 0, "used just now");
+        let used = state.account("ada").await.unwrap();
+        assert_eq!(state.forget_idle(later()), 0, "in use");
+        let mailbox = used.lock().await.mailbox.clone();
+        drop(used);
+        assert_eq!(state.forget_idle(later()), 0, "a request waits");
+        drop(mailbox);
+        let body = state.bodies("ada");
+        assert_eq!(state.forget_idle(later()), 0, "a body is being read");
+        drop(body);
+        let sent: [fn(&Account) -> &Budgets; 3] = [
+            |a| &a.reads,
+            |a| &a.mailbox.requests,
+            |a| &a.mailbox.answers,
+        ];
+        for budgets in sent {
+            let page = {
+                let pool = state.account("ada").await.unwrap();
+                let a = pool.lock().await;
+                budgets(&a).json(&"a page").unwrap()
+            };
+            assert_eq!(state.forget_idle(later()), 0, "a page is being sent");
+            drop(page);
+        }
+
+        assert_eq!(state.forget_idle(later()), 1);
+        assert_eq!(open(&state), 0);
+        assert!(state.notify.lock().unwrap().is_empty());
+        let again = state.account("ada").await.unwrap();
+        assert_eq!(again.lock().await.keys.version, 7);
+    }
+
+    #[tokio::test]
+    async fn a_leased_pool_and_one_without_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PoolState::open(Some(dir.path().to_path_buf())).unwrap();
+        {
+            let pool = state.account("ada").await.unwrap();
+            let mut a = pool.lock().await;
+            a.lease.holder = Some(Holder {
+                device: "dev_1".into(),
+                name: String::new(),
+                machine: String::new(),
+                priority: 0,
+            });
+            a.expires = Instant::now() + IDLE_MAX * 9;
+        }
+        assert_eq!(state.forget_idle(Instant::now() + IDLE_MAX * 2), 0);
+
+        let in_memory = PoolState::open(None).unwrap();
+        in_memory.account("ada").await.unwrap();
+        assert_eq!(in_memory.forget_idle(Instant::now() + IDLE_MAX * 9), 0);
+    }
+
+    #[test]
+    fn a_body_is_counted_as_it_arrives_and_given_back() {
+        let (account, relay) = (Budget::new(100), Budget::new(150));
+        let body = |account: &Arc<Budget>| BodyBytes {
+            budgets: Budgets {
+                account: account.clone(),
+                relay: relay.clone(),
+            },
+            held: Mutex::default(),
+        };
+        let used = |b: &Arc<Budget>| b.used.load(Ordering::Relaxed);
+        let first = body(&account);
+        assert!(first.add(40).is_ok() && first.add(40).is_ok());
+        assert_eq!((used(&account), used(&relay)), (80, 80));
+        // Past the account's.
+        let over = body(&account);
+        assert_eq!(over.add(30), Err(Full::Account));
+        assert_eq!(over.held().full, Some(Full::Account));
+        assert_eq!((used(&account), used(&relay)), (80, 80), "nothing leaks");
+        drop(first);
+        assert_eq!((used(&account), used(&relay)), (0, 0));
+    }
+
+    /// A client that hangs up ends its request, and not the work on it: that
+    /// waits for the account (or the disk) with the whole body in memory.
+    #[tokio::test]
+    async fn a_body_is_counted_until_the_work_on_it_is_over() {
+        const SIZE: usize = 1000;
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let pool = relay.pool.account("ada").await.unwrap();
+        let used = || relay.pool.body_bytes.used.load(Ordering::Acquire);
+        let caller = || {
+            let who = Identity {
+                user: "ada".into(),
+                account: "ada".into(),
+                email: None,
+                name: None,
+                auth_time: None,
+                issued_at: None,
+                mfa: false,
+                orgs: Vec::new(),
+                azp: None,
+            };
+            PoolCaller(who, "dev_1".into())
+        };
+        let bytes = || {
+            let bytes = Arc::new(BodyBytes {
+                budgets: relay.pool.bodies("ada"),
+                held: Mutex::default(),
+            });
+            bytes.add(SIZE).unwrap();
+            bytes
+        };
+        let append = async {
+            let (epoch, from, entries) = (1, 0, Vec::new());
+            let body = AppendBody {
+                epoch,
+                from,
+                entries,
+            };
+            super::append(State(relay.clone()), caller(), PoolJson(body, bytes())).await
+        };
+        let snapshot = async {
+            let (epoch, seq, data) = (1, 0, String::new());
+            let body = SnapshotBody { epoch, seq, data };
+            put_snapshot(State(relay.clone()), caller(), PoolJson(body, bytes())).await
+        };
+        let requests: [Pin<Box<dyn std::future::Future<Output = Response> + '_>>; 2] =
+            [Box::pin(append), Box::pin(snapshot)];
+        for request in requests {
+            let busy = pool.lock().await;
+            let hung_up = tokio::time::timeout(Duration::from_millis(100), request).await;
+            assert!(hung_up.is_err(), "it waits for the account");
+            assert_eq!(used(), SIZE);
+            drop(busy);
+            let given_back = async {
+                while used() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), given_back)
+                .await
+                .expect("given back once it is over");
+        }
+    }
+
+    /// Accounts that send the largest bodies, slowly, fill the relay's limit.
+    /// The calls of everyone else are far smaller, and go on.
+    #[test]
+    fn a_few_large_bodies_do_not_keep_small_ones_out() {
+        let relay = Budget::new(BODIES_RELAY_BYTES);
+        let body = || BodyBytes {
+            budgets: Budgets {
+                account: Budget::new(BODIES_ACCOUNT_BYTES),
+                relay: relay.clone(),
+            },
+            held: Mutex::default(),
+        };
+        let large: Vec<_> = (0..BODIES_RELAY_BYTES / BODY_LIMIT)
+            .map(|_| {
+                let body = body();
+                body.add(BODY_LIMIT).unwrap();
+                body
+            })
+            .collect();
+        for _ in 0..100 {
+            let small = body();
+            small.add(BODIES_SHARE_BYTES / 2).unwrap();
+            small.add(BODIES_SHARE_BYTES / 2).unwrap();
+            assert_eq!(small.add(1), Err(Full::Relay), "no more than its share");
+        }
+        drop(large);
+        assert_eq!(relay.used.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
 mod mailbox_tests {
     use super::*;
 
@@ -2488,11 +3092,18 @@ mod mailbox_tests {
         m.push(m.requests.json(&request(len))?)
     }
 
-    async fn read(r: Response) -> Value {
-        let raw = axum::body::to_bytes(r.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        serde_json::from_slice(&raw).unwrap()
+    async fn read<B: http_body::Body<Data = Bytes>>(body: B) -> Value
+    where
+        B::Error: std::fmt::Debug,
+    {
+        use http_body_util::BodyExt as _;
+        serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    /// What the holder gets, for free.
+    fn take(m: &Mailbox, max_bytes: usize) -> Option<JsonParts> {
+        let taken = m.take(max_bytes, |_| Ok::<_, std::convert::Infallible>(()));
+        taken.unwrap().map(|(parts, ())| parts)
     }
 
     fn ids(v: &Value) -> Vec<u64> {
@@ -2560,7 +3171,7 @@ mod mailbox_tests {
             let r = full.into_response();
             assert_eq!(r.status(), status);
             assert!(r.headers().contains_key("retry-after"));
-            assert_eq!(read(r).await["code"], code);
+            assert_eq!(read(r.into_body()).await["code"], code);
         }
     }
 
@@ -2570,10 +3181,10 @@ mod mailbox_tests {
         let m = mailbox(1000, &relay);
         let kept = send(&m, 100).unwrap();
         let late = send(&m, 800).unwrap();
-        let r = late.response(Duration::from_millis(10)).await;
+        let r = late.answer(Duration::from_millis(10)).await.err().unwrap();
         assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!((m.len(), used(&relay)), (1, 100));
-        let v = read(m.take(1000).unwrap().response(StatusCode::OK)).await;
+        let v = read(take(&m, 1000).unwrap()).await;
         assert_eq!(ids(&v), [kept.id]);
     }
 
@@ -2582,16 +3193,16 @@ mod mailbox_tests {
         let relay = Budget::new(1000);
         let m = mailbox(1000, &relay);
         // Before the holder took it.
-        let mut waiting = Box::pin(send(&m, 800).unwrap().response(RPC_WAIT));
+        let mut waiting = Box::pin(send(&m, 800).unwrap().answer(RPC_WAIT));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         assert_eq!((m.len(), used(&relay)), (1, 800));
         drop(waiting);
         assert_eq!((m.len(), used(&relay)), (0, 0));
-        assert!(m.take(1000).is_none());
+        assert!(take(&m, 1000).is_none());
         // And after: nothing of it stays among the taken ones.
-        let mut waiting = Box::pin(send(&m, 800).unwrap().response(RPC_WAIT));
+        let mut waiting = Box::pin(send(&m, 800).unwrap().answer(RPC_WAIT));
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        drop(m.take(1000).unwrap());
+        drop(take(&m, 1000).unwrap());
         assert_eq!(m.queue().taken.len(), 1);
         drop(waiting);
         assert!(m.queue().taken.is_empty());
@@ -2605,14 +3216,10 @@ mod mailbox_tests {
         let sizes = [300, 300, 5000, 300, 300, 300, 300];
         let held: Vec<_> = sizes.iter().map(|n| send(&m, *n).unwrap()).collect();
         let mut batches = Vec::new();
-        while let Some(parts) = m.take(1000) {
+        while let Some(parts) = take(&m, 1000) {
             let len = parts.left;
-            let r = parts.response(StatusCode::OK);
-            assert_eq!(
-                http_body::Body::size_hint(r.body()).exact(),
-                Some(len as u64)
-            );
-            let got = ids(&read(r).await);
+            assert_eq!(http_body::Body::size_hint(&parts).exact(), Some(len as u64));
+            let got = ids(&read(parts).await);
             assert!(len <= 1000 || got.len() == 1, "{len} bytes in {got:?}");
             batches.push(got);
         }
@@ -2622,9 +3229,29 @@ mod mailbox_tests {
 
         // The number per take is limited too.
         let _held: Vec<_> = (0..TAKE_MAX + 1).map(|_| send(&m, 20).unwrap()).collect();
-        let v = read(m.take(100_000).unwrap().response(StatusCode::OK)).await;
+        let v = read(take(&m, 100_000).unwrap()).await;
         assert_eq!(ids(&v).len(), TAKE_MAX);
         assert_eq!(m.len(), 1);
+    }
+
+    /// The budget is asked for exactly what would be sent, and a refusal
+    /// loses nothing.
+    #[tokio::test]
+    async fn requests_that_cannot_be_paid_for_stay_in_order() {
+        let relay = Budget::new(10_000);
+        let m = mailbox(10_000, &relay);
+        let _held = [send(&m, 300).unwrap(), send(&m, 300).unwrap()];
+        let mut asked = 0;
+        let refused = m.take(1000, |bytes| {
+            asked = bytes;
+            Err::<(), _>("no")
+        });
+        assert_eq!(refused.err(), Some("no"));
+        assert_eq!((m.len(), used(&relay)), (2, 600));
+        assert!(m.queue().taken.is_empty());
+        let parts = take(&m, 1000).unwrap();
+        assert_eq!(parts.left, asked);
+        assert_eq!(ids(&read(parts).await), [1, 2]);
     }
 
     /// A holder that takes and does not read cannot empty the budget into
@@ -2636,7 +3263,7 @@ mod mailbox_tests {
         let relay = Budget::new(len);
         let m = mailbox(len, &relay);
         let _ticket = send(&m, len).unwrap();
-        let mut parts = m.take(len).unwrap();
+        let mut parts = take(&m, len).unwrap();
         // The envelope's start and id, then the request in three pieces.
         for _ in 0..5 {
             assert_eq!(used(&relay), len);
@@ -2654,21 +3281,21 @@ mod mailbox_tests {
         let relay = Budget::new(1000);
         let m = mailbox(1000, &relay);
         let (a, b) = (send(&m, 20).unwrap(), send(&m, 20).unwrap());
-        drop(m.take(1000).unwrap());
+        drop(take(&m, 1000).unwrap());
         assert!(m.answer(a.id, 201, &request(900)));
         assert!(!m.answer(a.id, 200, &request(20)), "answered once");
         assert!(!m.answer(b.id, 200, &request(200)));
-        let b = b.response(RPC_WAIT).await;
-        assert_eq!(b.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (status, b) = b.answer(RPC_WAIT).await.ok().unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(read(b).await["code"], "retry");
-        let a = a.response(RPC_WAIT).await;
-        assert_eq!(a.status(), StatusCode::CREATED);
+        let (status, a) = a.answer(RPC_WAIT).await.ok().unwrap();
+        assert_eq!(status, StatusCode::CREATED);
         assert_eq!(used(&m.answers.account), 900);
         assert_eq!(read(a).await, request(900));
         assert_eq!(used(&m.answers.account), 0);
         // An answer whose sender left before it read it.
         let c = send(&m, 20).unwrap();
-        drop(m.take(1000).unwrap());
+        drop(take(&m, 1000).unwrap());
         assert!(m.answer(c.id, 200, &request(900)));
         drop(c);
         assert_eq!(used(&m.answers.account), 0);
@@ -2679,12 +3306,12 @@ mod mailbox_tests {
         let relay = Budget::new(1000);
         let m = mailbox(1000, &relay);
         let taken = send(&m, 100).unwrap();
-        drop(m.take(1000).unwrap());
+        drop(take(&m, 1000).unwrap());
         let waiting = send(&m, 100).unwrap();
         m.holder_changed();
         assert!(!m.answer(taken.id, 200, &request(20)));
-        let r = taken.response(RPC_WAIT).await;
-        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (status, r) = taken.answer(RPC_WAIT).await.ok().unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(read(r).await["code"], "retry");
         assert_eq!((m.len(), used(&relay)), (1, 100));
         drop(waiting);
@@ -2709,10 +3336,10 @@ mod mailbox_tests {
                         };
                         let wait = Duration::from_micros(rand::random::<u64>() % 3000);
                         if rand::random() {
-                            drop(t.response(wait).await);
+                            drop(t.answer(wait).await);
                         } else {
                             // The connection closes while the sender waits.
-                            let _ = tokio::time::timeout(wait, t.response(RPC_WAIT)).await;
+                            let _ = tokio::time::timeout(wait, t.answer(RPC_WAIT)).await;
                         }
                     }
                 }));
@@ -2720,9 +3347,9 @@ mod mailbox_tests {
             let m = m.clone();
             tasks.push(tokio::spawn(async move {
                 for i in 0..1500 {
-                    if let Some(parts) = m.take(4000) {
+                    if let Some(parts) = take(&m, 4000) {
                         if i % 5 != 0 {
-                            for id in ids(&read(parts.response(StatusCode::OK)).await) {
+                            for id in ids(&read(parts).await) {
                                 m.answer(id, 200, &request(500));
                             }
                         }
@@ -2745,5 +3372,76 @@ mod mailbox_tests {
             assert_eq!(used(&m.answers.relay), 0);
         }
         assert_eq!(used(&relay), 0);
+    }
+
+    /// A request is let in by what the holder's answer takes, not by its own
+    /// size: else one could wait for an answer that never fits.
+    #[test]
+    fn a_request_is_admitted_for_all_that_taking_it_sends() {
+        let relay = Budget::new(1_000_000);
+        let m = mailbox(1_000_000, &relay);
+        for last_id in [0, 9, 12_345, u64::MAX - 1] {
+            m.queue().last_id = last_id;
+            let _ticket = send(&m, 5000).unwrap();
+            let sent = take(&m, 0).unwrap().left;
+            let admitted = taken_alone(5000);
+            assert!(
+                sent <= admitted && admitted < sent + 20,
+                "{sent} {admitted}"
+            );
+        }
+    }
+
+    /// A holder asks for at most `wait_ms`, also while the relay's disk is
+    /// slow; the request is there when it asks again.
+    #[tokio::test]
+    async fn a_take_ends_in_time_while_the_budget_is_being_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Relay::new(crate::server::RelayConfig {
+            monthly_cap_bytes: 1 << 30,
+            egress_file: Some(dir.path().join("egress.json")),
+            ..crate::server::RelayConfig::default()
+        });
+        let who = Identity {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        let pool = pool_of(&relay, &who).await.ok().unwrap();
+        let mailbox = {
+            let mut a = pool.lock().await;
+            a.lease.holder = Some(Holder {
+                device: "d".into(),
+                name: String::new(),
+                machine: String::new(),
+                priority: 0,
+            });
+            a.mailbox.clone()
+        };
+        let epoch = pool.lock().await.lease.epoch;
+        let ask = |wait_ms| {
+            let (relay, who) = (relay.clone(), who.clone());
+            async move {
+                let body = Json(TakeBody { epoch, wait_ms });
+                let asked = super::take(State(relay), PoolCaller(who, "d".into()), body);
+                let r = tokio::time::timeout(Duration::from_secs(10), asked).await;
+                read(r.expect("waits past wait_ms").into_body()).await
+            }
+        };
+        let stall = relay.budget.stall();
+        for size in [egress::MAX_CHUNK, 1000] {
+            while relay.budget.reserve(egress::Class::Data, size).is_ok() {}
+        }
+        let ticket = send(&mailbox, 5000).unwrap();
+        assert_eq!(ids(&ask(100).await), Vec::<u64>::new());
+        assert_eq!(mailbox.len(), 1);
+        drop(stall);
+        assert_eq!(ids(&ask(5000).await), [ticket.id]);
     }
 }

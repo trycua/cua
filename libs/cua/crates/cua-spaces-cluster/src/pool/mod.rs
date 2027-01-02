@@ -500,6 +500,13 @@ impl PoolAgent {
                     self.set_no_pool(&relay);
                     self.discover_own().await;
                 }
+                // Asking again soon does not help, and the reason is the
+                // relay's, not that no machine coordinates.
+                Err(PoolError::Refused { code, message, .. })
+                    if relay::RELAY_STOPPED.contains(&code.as_str()) =>
+                {
+                    return (503, json!({"error": message, "code": code}));
+                }
                 Err(PoolError::Refused {
                     code,
                     message,

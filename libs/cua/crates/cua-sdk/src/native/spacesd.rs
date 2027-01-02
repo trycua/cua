@@ -850,14 +850,30 @@ impl SpacesdClient {
     }
 
     /// Downloads `path` into memory. `user` reads as that guest user (see
-    /// `UploadOptions.user`).
+    /// `UploadOptions.user`). A file over 1 GiB is an error: stream it with
+    /// `open_download`, or use `download_file`.
     #[uniffi::method(default(user = None))]
     pub async fn download(&self, path: String, user: Option<String>) -> Result<Vec<u8>> {
         let options = download_options(user, 0);
+        env_call!(self, |c| Ok(c.download_vec_with(&path, options).await?))
+    }
+
+    /// Downloads `length` bytes of `path` from byte `offset` into memory
+    /// (`None`: to the end), and only those: a range past the end of the file
+    /// is cut short there, or empty. More than 1 GiB is an error. `user`
+    /// reads as that guest user.
+    #[uniffi::method(default(length = None, user = None))]
+    pub async fn download_range(
+        &self,
+        path: String,
+        offset: u64,
+        length: Option<u64>,
+        user: Option<String>,
+    ) -> Result<Vec<u8>> {
+        let user = user.filter(|u| !u.is_empty());
         env_call!(self, |c| {
-            let mut out = Vec::new();
-            c.download_with(&path, options, &mut out).await?;
-            Ok(out)
+            Ok(c.download_range(&path, offset, length, user.as_deref())
+                .await?)
         })
     }
 
@@ -1377,6 +1393,37 @@ mod tests {
             disable_video: false,
             request_json: None,
         }
+    }
+
+    /// What a download keeps in memory is bounded, whatever the guest sends.
+    #[tokio::test]
+    async fn downloads_into_memory_stop_at_the_limit() {
+        let server = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        server.state.put_file("/big", vec![7; 4096]);
+        server.state.put_file("/fits", vec![7; 1024]);
+        let o = cua_spacesd_client::ConnectOptions::parse(&server.url())
+            .unwrap()
+            .max_collected_bytes(1024);
+        let inner = cua_spacesd_client::SpacesdClient::connect(o).await.unwrap();
+        let client = SpacesdClient::new(inner, vec![]);
+
+        let too_big = [
+            client.download("/big".into(), None).await,
+            client.download_range("/big".into(), 1, None, None).await,
+            client
+                .download_range("/big".into(), 0, Some(1025), None)
+                .await,
+        ];
+        for got in too_big {
+            let e = got.expect_err("more than the limit was kept");
+            assert!(e.to_string().contains("limit exceeded"), "{e}");
+        }
+        assert_eq!(
+            client.download("/fits".into(), None).await.unwrap().len(),
+            1024
+        );
+        let part = client.download_range("/big".into(), 4000, None, None).await;
+        assert_eq!(part.unwrap().len(), 96);
     }
 
     /// A long-lived client to a Space behind a gateway: its bearer expires

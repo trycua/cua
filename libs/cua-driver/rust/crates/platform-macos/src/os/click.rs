@@ -18,6 +18,7 @@ use super::{
     foreground::{Front, Guard},
     gate::{self, Asked, SpeculativeClickOutcome},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
+    helper_surface::Hit,
     pixel_route::{self, PixelClickRoute},
     px_frame,
     refuse::{bad_argument, input_failed},
@@ -26,10 +27,10 @@ use super::{
 };
 use crate::{
     apps,
-    ax::bindings::{AXUIElementRef, Ax},
+    ax::bindings::AXUIElementRef,
     focus::key_focus::FocusGuard,
     input::{
-        mouse::{button_named, click_desktop, click_pid, Aim, PidClick},
+        mouse::{button_named, click_desktop, click_pid, gesture_time, Aim, PidClick},
         skylight::ForegroundTarget,
     },
     key_focus_guard::{protect_with_front_windows, stacked, KEY_FOCUS},
@@ -44,7 +45,7 @@ use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, Dispatch, UndoWatch},
     element_token::ResolvedElement,
     interactive_input::PointerButton,
-    os::{Aimed, Attempt, Click, DeliveryOutcome, Input, Refusal},
+    os::{Aimed, Attempt, Click, DeliveryOutcome, Effect, Hold, Input, Refusal},
     security_prompt::PromptInput,
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
@@ -52,7 +53,7 @@ use element::{
     ensure_enabled, ensure_observed_identity, ensure_sheet_target, resolve_element_click_action,
     validate_click_action, Admitted, AdmittedClick, ElementClick,
 };
-use hit_test::{press_under_point, refuse_menu_at};
+use hit_test::{press_under_point, refuse_menu_at, FailedPress};
 use link::{resolve_live_link_point, PixelElementOrigin};
 use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -105,8 +106,8 @@ pub(crate) struct PixelClick {
 #[derive(Default)]
 struct PixelFacts {
     snapshot: ActionWindowSnapshot,
-    /// The element read at the point, or `None` when it must be read again.
-    under_point: Option<Option<Ax>>,
+    /// What was read at the point, or `None` when it must be read again.
+    under_point: Option<Hit>,
     /// A press of the element there failed, with this app in front before it.
     failed_press: Option<Option<i32>>,
 }
@@ -129,6 +130,19 @@ pub(crate) struct ClickAim {
 enum ClickTarget {
     Element(Arc<AdmittedClick>),
     Pixel(Box<PixelClick>, Box<PixelFacts>),
+}
+
+impl ClickTarget {
+    /// Refuse mouse events to the app when another process draws the target.
+    fn refuse_mouse(&self) -> Result<(), Refusal> {
+        match self {
+            Self::Element(click) => click.refuse_mouse(),
+            Self::Pixel(click, facts) => match (click.window(), &facts.under_point) {
+                (Some(window), Some(hit)) => hit.refuse_mouse((click.pid, window)),
+                _ => Ok(()),
+            },
+        }
+    }
 }
 
 impl ClickAim {
@@ -163,6 +177,10 @@ impl Native {
     pub(super) async fn button_target(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
         let pid = input.pid as i32;
         let aimed = self.click_aim(&input).await?;
+        // A button that is down must come up wherever the pointer is.
+        if input.action.hold != Some(Hold::Up) {
+            aimed.to.refuse_mouse()?;
+        }
         let (aim, windows) = match aimed.to {
             ClickTarget::Element(click) => {
                 let target = spawn_blocking(move || {
@@ -188,13 +206,15 @@ impl Native {
             .ok_or_else(|| bad_argument("A pointer hold needs a window."))?;
         pixel_route::resolve(pid, Some(wid), pixel_route::PointerGesture::Other).await?;
         cover::refuse_point_under_own_popup(pid, wid, aim.screen.0, aim.screen.1, windows).await?;
-        Ok(Button::new(
+        let mut button = Button::new(
             WindowTarget::new(input.pid, wid.into()),
             wid.into(),
             input.action.button,
             aim.screen,
             local,
-        ))
+        );
+        button.gesture_time = gesture_time();
+        Ok(button)
     }
 
     async fn click_aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {
@@ -243,10 +263,10 @@ impl Native {
     /// the process all the same.
     fn click_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {
         let window = aim.window()?;
-        let modified = !input.action.modifiers.is_empty();
         let (hid, owner_verified, windows) = match &aim.to {
-            // Held modifier keys need the real input queue.
-            ClickTarget::Element(_) => (modified, false, OnScreenWindows::default()),
+            ClickTarget::Element(click) => {
+                (click.needs_real_input(), false, OnScreenWindows::default())
+            }
             // The HID tap has no pid addressing, so the window is proven.
             ClickTarget::Pixel(click, facts) => (
                 true,
@@ -277,7 +297,10 @@ impl Native {
         }
         let started = Instant::now();
         let pressed = match &mut aim.to {
-            ClickTarget::Element(click) if click.by_pointer => return Ok(Attempt::Fallback),
+            ClickTarget::Element(click) if click.by_pointer => {
+                click.refuse_mouse()?;
+                return Ok(Attempt::Fallback);
+            }
             ClickTarget::Element(click) => {
                 let click = Arc::clone(click);
                 let pressed = spawn_blocking(move || click.press()).await;
@@ -285,14 +308,21 @@ impl Native {
                 pressed.map_err(Refusal::task).and_then(|pressed| pressed)
             }
             ClickTarget::Pixel(click, facts) => {
-                let Some(window) = click.window().filter(|_| presses(&input.action, click)) else {
+                let Some(window) = click.window() else {
                     return Ok(Attempt::Fallback);
                 };
-                let focus = input.action.action == "focus";
-                let under = facts.under_point.take();
                 let (pid, point) = (click.pid, click.aim.screen);
-                let snapshot = &mut facts.snapshot;
-                let pressed = press_under_point(snapshot, pid, window, point, focus, under).await;
+                let mut hit = match facts.under_point.take() {
+                    Some(hit) => hit,
+                    None => Hit::at(input.call.prompt, (pid, window), point).await?,
+                };
+                if !presses(&input.action, click) {
+                    hit.refuse_mouse((pid, window))?;
+                    return Ok(Attempt::Fallback);
+                }
+                let focus = input.action.action == "focus";
+                let (snapshot, element) = (&mut facts.snapshot, hit.element.take());
+                let pressed = press_under_point(snapshot, pid, window, focus, element).await;
                 aim.steps.add("hit_test_ms", started);
                 match pressed {
                     Ok(sent) => {
@@ -307,6 +337,8 @@ impl Native {
                         Err(Refusal::background(why).reason("point_not_focused"))
                     }
                     Err(failed) => {
+                        hit.refuse_mouse((pid, window))
+                            .map_err(|refusal| after_press(refusal, failed.as_ref()))?;
                         facts.failed_press = failed.map(|failed| failed.prior_front);
                         return Ok(Attempt::Fallback);
                     }
@@ -358,6 +390,17 @@ impl Native {
             }
         }
     }
+}
+
+/// A refusal of the mouse events that would follow a press. A press that failed may have acted.
+fn after_press(refusal: Refusal, failed: Option<&FailedPress>) -> Refusal {
+    let Some(FailedPress { error, .. }) = failed else {
+        return refusal;
+    };
+    refusal.effect(Effect::Uncertain).beside(format!(
+        "An accessibility press was tried first ({error}), so read the window before you click \
+         again."
+    ))
 }
 
 /// Whether a pixel click may press the element at its point. A link already is addressed, and a
@@ -415,10 +458,11 @@ impl Native {
             return Ok(match admitted? {
                 Admitted::Element(click) => ClickTarget::Element(click.into()),
                 Admitted::Link(link) => {
-                    let (aim, origin, snapshot) = *link;
+                    let (aim, origin, snapshot, hit) = *link;
                     let origin = Some(origin);
                     let facts = PixelFacts {
                         snapshot,
+                        under_point: Some(hit),
                         ..PixelFacts::default()
                     };
                     ClickTarget::Pixel(Box::new(PixelClick { pid, aim, origin }), Box::new(facts))
@@ -449,7 +493,8 @@ impl Native {
             }
             let menu_started = Instant::now();
             let context = button == "right";
-            let checked = refuse_menu_at(&mut snapshot, pid, wid, aim.screen, context).await;
+            let (prompt, point) = (input.call.prompt, aim.screen);
+            let checked = refuse_menu_at(prompt, &mut snapshot, pid, wid, point, context).await;
             steps.add("menu_check_ms", menu_started);
             under_point = checked?;
         }
@@ -971,8 +1016,10 @@ impl PixelClick {
         } = &input.action;
         let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
         let (prompt, button) = (input.call.prompt, pointer(button));
+        front.await_reachable(prompt, point)?;
+        let reachable = || front.prove_reachable(point);
         front
-            .send(|| click_desktop(prompt, point, button, *count, &modifiers, false, &|| Ok(())))?;
+            .send(|| click_desktop(prompt, point, button, *count, &modifiers, false, &reachable))?;
         Ok(point)
     }
 

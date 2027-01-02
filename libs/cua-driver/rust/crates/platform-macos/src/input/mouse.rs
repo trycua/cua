@@ -2311,6 +2311,20 @@ mod tests {
         assert!(posted[1..].iter().all(|post| post.event == "ScrollWheel"));
     }
 
+    /// A process-posted wheel stops in the app, so a helper's part needs every event on the HID tap.
+    #[test]
+    fn a_real_scroll_moves_the_pointer_and_posts_every_event_through_hid() {
+        let capture = Capture::start(true);
+        scroll_wheel_desktop(PromptInput::Allow, 163.0, 159.0, -600, 0, 2).unwrap();
+        assert_eq!(capture.warps(), 1);
+        let moved = Posted::new("MouseMoved", PostRoute::Hid, 0);
+        let posted = capture.posted();
+        assert_eq!(posted[..2], [moved.clone(), moved]);
+        assert_eq!(posted.len(), 4, "{posted:?}");
+        let wheel = |post: &Posted| post.event == "ScrollWheel" && post.route == PostRoute::Hid;
+        assert!(posted[2..].iter().all(wheel), "{posted:?}");
+    }
+
     #[tokio::test]
     async fn only_a_borrowed_desktop_gets_its_pointer_back() {
         use cua_driver_core::desktop_state::DesktopMode;

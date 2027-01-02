@@ -75,11 +75,38 @@ impl Ax {
         Some(app)
     }
 
-    /// The process that owns this element.
+    /// The process that presents this element. A view that a helper process draws in an app's
+    /// window names the app here; [`Self::drawing_pid`] names the helper.
     pub fn pid(&self) -> Option<i32> {
         let mut pid = 0;
         let error = unsafe { AXUIElementGetPid(self.0, &mut pid) };
         (error == kAXErrorSuccess && pid > 0).then_some(pid)
+    }
+
+    /// The process that answers for this element, whoever presents it. Reads only the reference,
+    /// so it costs no call to any process. [`Self::pid`] where macOS has no such accessor.
+    pub(crate) fn drawing_pid(&self) -> Option<i32> {
+        let Some(actual_pid) = actual_pid_fn() else {
+            return self.pid();
+        };
+        let mut pid = 0;
+        let error = unsafe { actual_pid(self.0, &mut pid) };
+        (error == kAXErrorSuccess && pid > 0).then_some(pid)
+    }
+
+    /// `pid`'s application element as `presenter` presents it in its own window.
+    #[cfg(test)]
+    pub(crate) fn presented(pid: i32, presenter: i32) -> Option<Self> {
+        type Create = unsafe extern "C" fn(i32, i32) -> AXUIElementRef;
+        let name = c"_AXUIElementCreateApplicationWithPresenterPid";
+        unsafe {
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+            if symbol.is_null() {
+                return None;
+            }
+            let create = std::mem::transmute::<*mut c_void, Create>(symbol);
+            Self::adopt(create(pid, presenter))
+        }
     }
 
     /// The deepest element this application reports at a screen point.
@@ -95,6 +122,20 @@ impl Ax {
     pub fn set_timeout(&self, seconds: f32) {
         unsafe { AXUIElementSetMessagingTimeout(self.0, seconds) };
     }
+}
+
+type ActualPid = unsafe extern "C" fn(AXUIElementRef, *mut i32) -> AXError;
+
+/// `_AXUIElementGetActualPid`, a private accessor, resolved once.
+fn actual_pid_fn() -> Option<ActualPid> {
+    static SYMBOL: std::sync::OnceLock<Option<ActualPid>> = std::sync::OnceLock::new();
+    *SYMBOL.get_or_init(|| {
+        let name = c"_AXUIElementGetActualPid";
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        // SAFETY: it has the signature of `AXUIElementGetPid`.
+        (!symbol.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut c_void, ActualPid>(symbol) })
+    })
 }
 
 impl std::ops::Deref for Ax {

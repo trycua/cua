@@ -893,10 +893,11 @@ There is no backgrounded path that reaches these apps today.
   the pointer first.
 - **Parts of a window that another process draws** (System Settings panes,
   system panels). Mouse events sent to the app in the background never reach
-  them. A background click, button hold or drag that would need them returns
-  `background_unavailable` with `reason: "helper_process_surface"`. Press the
-  control by its `element_token` if it offers a press, or retry with
-  `delivery_mode:"foreground"`. A web page inside such a part is not
+  them. A background click, button hold, drag or scroll that would need them
+  returns `background_unavailable` with `reason: "helper_process_surface"`, and
+  nothing was sent. Press the control by its `element_token` if it offers a
+  press, or retry with `delivery_mode:"foreground"`, which uses the real
+  pointer. A web page inside such a part is not
   recognized: its result stays "not driver-verified".
 
 - **Chromium `<video>` play/pause**: pixel click is often rejected

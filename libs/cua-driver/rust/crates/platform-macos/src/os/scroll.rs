@@ -12,6 +12,7 @@ use super::{
     foreground::{Front, Guard},
     gate::Asked,
     guarded::{run_guarded_with_snapshot, run_input},
+    helper_surface::{self, Drawer, Hit},
     key_scope::{acquire_key_scope, window_keyboard_action, KeyScopeHints},
     px_frame,
     refuse::{bad_argument, needs_window},
@@ -60,6 +61,9 @@ const WHEEL_STEP_LINE_PX: i32 = 120;
 const WHEEL_STEP_PAGE_PX: i32 = 600;
 const SCROLL_PRE_FOCUS_SETTLE: Duration = Duration::from_millis(30);
 const SCROLL_KEY_INTERVAL: Duration = Duration::from_millis(50);
+/// WindowServer gives a real wheel event to the window under the pointer when it handles it, so the
+/// window stays in front for a moment after the last one.
+const REAL_WHEEL_SETTLE: Duration = Duration::from_millis(50);
 
 /// Quartz wheel deltas, `(y, x)`: they point the other way from the content.
 fn wheel_delta(scroll: &Scroll) -> (i32, i32) {
@@ -106,6 +110,8 @@ pub(crate) struct ScrollAim {
     element: Option<RetainedElement>,
     /// A background Chromium browser takes a wheel only while in front.
     browser: bool,
+    /// Another process that draws what is scrolled.
+    drawer: Option<Drawer>,
     snapshot: ActionWindowSnapshot,
     route: Route,
     steps: Steps,
@@ -113,6 +119,23 @@ pub(crate) struct ScrollAim {
 }
 
 impl ScrollAim {
+    /// Wheel events posted to the app don't reach what is scrolled, so only the real pointer does.
+    fn needs_real_wheel(&self) -> bool {
+        self.drawer
+            .as_ref()
+            .is_some_and(|drawer| !drawer.takes_mouse())
+    }
+
+    /// Refuse a wheel posted to the app when another process draws what is scrolled. One exact
+    /// window in front takes the real wheel instead.
+    fn refuse_posted_wheel(&self, pid: i32, foreground: bool) -> Result<(), Refusal> {
+        match (&self.drawer, self.window) {
+            (Some(drawer), Some(window)) if !foreground => drawer.refuse_mouse((pid, window)),
+            (Some(drawer), None) if !drawer.takes_mouse() => Err(needs_window()),
+            _ => Ok(()),
+        }
+    }
+
     /// Prove for `action` that the exact window can take it in the background,
     /// seeding `snapshot` and recording gate timings in `steps`.
     async fn admit(
@@ -214,11 +237,21 @@ impl Native {
             element,
             browser: !foreground
                 && is_chromium_identity(&apps::bundle_id_for_pid(pid).unwrap_or_default()),
+            drawer: None,
             snapshot,
             route: Route::Keys,
             steps,
             _cache_guard,
         };
+        let drawn = aim.element.as_ref().and_then(|element| {
+            let element = element.ax()?;
+            Some((Drawer::of(pid, element)?, element.clone()))
+        });
+        if let Some((drawer, element)) = drawn {
+            let prompt = input.call.prompt;
+            let admitted = spawn_blocking(move || drawer.admit(prompt, &element).map(|()| drawer));
+            aim.drawer = Some(admitted.await.map_err(Refusal::task)??);
+        }
         // AppKit exposes the scroll bar's buttons beneath the text area's
         // AXScrollArea parent.
         let upright = matches!(
@@ -257,7 +290,10 @@ impl Native {
     fn scroll_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {
         let window = aim.window.filter(|_| !matches!(aim.route, Route::Keys))?;
         Some(Front::Window {
-            target: ForegroundTarget::assist(input.pid as i32, window),
+            target: ForegroundTarget {
+                hid: aim.needs_real_wheel(),
+                ..ForegroundTarget::assist(input.pid as i32, window)
+            },
             undo_others: true,
             windows: aim.snapshot.on_screen().clone(),
         })
@@ -306,6 +342,9 @@ impl Native {
     ) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = InvalidateWindowCacheGuard::new();
         let (pid, mode, amount) = (input.pid as i32, input.call.delivery, input.action.amount);
+        if aim.needs_real_wheel() {
+            return real_wheel(front, input, aim);
+        }
         let sent = front.send(|| {
             let at = match &aim.route {
                 Route::Wheel(at) => Some(*at),
@@ -315,17 +354,9 @@ impl Native {
                     main_thread_turn(pid, Duration::from_millis(100));
                     return Ok(DeliveryOutcome::sent(ActionTransport::MacosAxAction, mode));
                 }
-                _ => aim.element.as_ref().and_then(|element| unsafe {
-                    scrolled_into_view(element.as_ptr() as AXUIElementRef, aim.window)
-                        .map(|(at, _)| at)
-                }),
+                _ => element_in_view(aim),
             };
-            let at = at.ok_or_else(|| {
-                Refusal::new(
-                    RefusalCode::ElementNotVisible,
-                    "the element shows nowhere on screen",
-                )
-            })?;
+            let at = at.ok_or_else(shows_nowhere)?;
             // The wheel is addressed to the exact window, so no other app gets
             // it, but the window can have moved since the point was resolved.
             if let Some((window, _)) = at.window {
@@ -367,6 +398,7 @@ impl Native {
             // AXScrollToVisible changes the app, so prove first that the cached
             // element still belongs to the requested window.
             aim.admit(input, BackgroundAction::AxSemantic).await?;
+            aim.refuse_posted_wheel(pid, foreground)?;
             let window = aim.window;
             let at = spawn_blocking(move || unsafe {
                 scrolled_into_view(element.as_ptr() as AXUIElementRef, window)
@@ -390,13 +422,15 @@ impl Native {
                 &mut aim.steps,
             )
             .await?;
+            aim.find_drawer(input, at).await?;
             return Ok(Route::Wheel(at));
         } else {
             None
         };
         let Some((at, bounds)) = aimed else {
-            return Ok(Route::Keys);
+            return focus_route(input, aim).await;
         };
+        aim.find_drawer(input, at).await?;
         if !foreground {
             if let Some(((window, local), bounds)) = at.window.zip(bounds.as_ref()) {
                 px_frame::refuse_outside(window, local, bounds)?;
@@ -408,6 +442,92 @@ impl Native {
         }
         Ok(Route::Wheel(at))
     }
+}
+
+impl ScrollAim {
+    /// Read who draws the point that takes the wheel, and refuse a wheel that can't reach it.
+    async fn find_drawer(&mut self, input: &Input<Native, Scroll>, at: Aim) -> Result<(), Refusal> {
+        let pid = input.pid as i32;
+        if let Some((window, _)) = at.window.filter(|_| !self.needs_real_wheel()) {
+            let hit = Hit::at(input.call.prompt, (pid, window), at.screen).await?;
+            self.drawer = hit.into_drawer();
+        }
+        self.refuse_posted_wheel(pid, input.call.delivery.is_foreground())
+    }
+}
+
+/// Keys scroll the focused view. They don't reach one that a helper process draws, so there the
+/// foreground turns the real wheel over it.
+async fn focus_route(input: &Input<Native, Scroll>, aim: &mut ScrollAim) -> Result<Route, Refusal> {
+    if aim.needs_real_wheel() {
+        return Err(shows_nowhere());
+    }
+    let (pid, window, prompt) = (input.pid as i32, aim.window, input.call.prompt);
+    let foreground = input.call.delivery.is_foreground();
+    let found = spawn_blocking(move || -> Result<Option<(Aim, Drawer)>, Refusal> {
+        let Some((element, drawer)) = helper_surface::focused(pid, window) else {
+            return Ok(None);
+        };
+        drawer.admit(prompt, &element)?;
+        if !foreground {
+            drawer.refuse_keys((pid, window))?;
+        }
+        let window = window.ok_or_else(needs_window)?;
+        let rect = unsafe { element_screen_rect(*element) }.ok_or_else(shows_nowhere)?;
+        let (at, bounds) = aim_over(rect, Some(window));
+        let bounds = bounds.ok_or_else(|| windows::gone(window))?;
+        cover::refuse_outside_window((pid, window), &bounds, &[at.screen])?;
+        Ok(Some((at, drawer)))
+    });
+    let Some((at, drawer)) = found.await.map_err(Refusal::task)?? else {
+        return Ok(Route::Keys);
+    };
+    aim.drawer = Some(drawer);
+    Ok(Route::Wheel(at))
+}
+
+/// Scroll what a helper process draws: with its scroll bar's button, or with the real wheel, which
+/// WindowServer gives to whatever shows under the pointer.
+fn real_wheel(
+    front: &Guard,
+    input: &Input<Native, Scroll>,
+    aim: &ScrollAim,
+) -> Result<DeliveryOutcome, Refusal> {
+    let (pid, mode, amount) = (input.pid as i32, input.call.delivery, input.action.amount);
+    let at = match &aim.route {
+        Route::Wheel(at) => Some(*at),
+        Route::Button(button) => {
+            if front.send(|| Ok(unsafe { press_button(pid, button, amount) }))? {
+                return Ok(DeliveryOutcome::sent(ActionTransport::MacosAxAction, mode));
+            }
+            front.send(|| Ok(element_in_view(aim)))?
+        }
+        Route::Keys => None,
+    };
+    let (x, y) = at.ok_or_else(shows_nowhere)?.screen;
+    let (delta_y, delta_x) = wheel_delta(&input.action);
+    let prompt = input.call.prompt;
+    front.await_reachable(prompt, (x, y))?;
+    front.send(|| {
+        front.prove_reachable((x, y))?;
+        scroll_wheel_desktop(prompt, x, y, delta_y, delta_x, amount)?;
+        sleep(REAL_WHEEL_SETTLE);
+        Ok(())
+    })?;
+    Ok(DeliveryOutcome::sent(ActionTransport::MacosCgEventHid, mode).at(x, y))
+}
+
+fn shows_nowhere() -> Refusal {
+    Refusal::new(
+        RefusalCode::ElementNotVisible,
+        "the element shows nowhere on screen",
+    )
+}
+
+/// The addressed element, brought into view.
+fn element_in_view(aim: &ScrollAim) -> Option<Aim> {
+    let element = aim.element.as_ref()?.as_ptr() as AXUIElementRef;
+    unsafe { scrolled_into_view(element, aim.window) }.map(|(at, _)| at)
 }
 
 async fn roll_wheel(
@@ -584,6 +704,11 @@ unsafe fn scrolled_into_view(
         .then(|| settled_move(before, read))
         .flatten()
         .or_else(read)?;
+    Some(aim_over(rect, window))
+}
+
+/// Aim at the part of `rect` that the window shows.
+fn aim_over(rect: [f64; 4], window: Option<u32>) -> (Aim, Option<WindowBounds>) {
     let bounds = window.and_then(window_bounds_by_id);
     let frame = bounds.as_ref().map(|b| [b.x, b.y, b.width, b.height]);
     let point = element_wheel_point(rect, frame);
@@ -591,7 +716,7 @@ unsafe fn scrolled_into_view(
         Some((window, bounds)) => Aim::over(window, point, bounds),
         None => Aim::desktop(point.0, point.1),
     };
-    Some((aim, bounds))
+    (aim, bounds)
 }
 
 /// Send the key `amount` times, for as long as `send` finds its recipient.
@@ -812,6 +937,46 @@ mod tests {
             ([0.0, 50.0, 800.0, 3000.0], None, (400.0, 1550.0)),
         ] {
             assert_eq!(element_wheel_point(element, window), point, "{element:?}");
+        }
+    }
+
+    fn aim(executable: Option<&str>, window: Option<u32>) -> ScrollAim {
+        ScrollAim {
+            window,
+            element: None,
+            browser: false,
+            drawer: executable.map(|path| Drawer::running(20, path)),
+            snapshot: ActionWindowSnapshot::default(),
+            route: Route::Keys,
+            steps: Steps::start("scroll", (10, window.map(u64::from)), false),
+            _cache_guard: InvalidateWindowCacheGuard::on_drop(),
+        }
+    }
+
+    /// Neither a wheel posted to the app nor an unproven window reaches a helper's part.
+    #[test]
+    fn a_helpers_part_takes_only_the_real_wheel_of_one_window() {
+        let pane = Some("/S/Desktop.appex/Contents/MacOS/Desktop");
+        let behind = aim(pane, Some(7));
+        assert!(behind.needs_real_wheel());
+        let refused = behind.refuse_posted_wheel(10, false).unwrap_err();
+        assert!(refused.is(RefusalCode::BackgroundUnavailable));
+        let fault = refused.fault().unwrap();
+        assert_eq!(fault.reason, Some("helper_process_surface"));
+        assert!(behind.refuse_posted_wheel(10, true).is_ok());
+        for foreground in [false, true] {
+            assert!(aim(pane, None).refuse_posted_wheel(10, foreground).is_err());
+        }
+    }
+
+    #[test]
+    fn an_ordinary_app_keeps_the_posted_wheel() {
+        for executable in [None, Some("/Applications/A.app/Contents/MacOS/A")] {
+            for (window, foreground) in [(Some(7), false), (Some(7), true), (None, false)] {
+                let aim = aim(executable, window);
+                assert!(!aim.needs_real_wheel(), "{executable:?}");
+                assert!(aim.refuse_posted_wheel(10, foreground).is_ok());
+            }
         }
     }
 

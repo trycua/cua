@@ -19,6 +19,7 @@ mod capture;
 pub(crate) mod compositor;
 mod compositor_peer;
 mod connection;
+mod cosmic;
 mod cua_compositor;
 mod cua_compositor_capture;
 mod dynamic_library;
@@ -71,6 +72,8 @@ mod shm;
 #[cfg(feature = "portal-capture")]
 pub(crate) mod spa_pod;
 pub mod sway_ipc;
+#[cfg(test)]
+mod test_wire;
 mod text_keys;
 pub mod umbriel_ipc;
 mod virtual_keyboard;

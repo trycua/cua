@@ -316,6 +316,7 @@ impl Backend {
             Self::Sway => &super::sway_ipc::Adapter,
             Self::Gnome => &super::shell_helper::Adapter,
             Self::KWin => &super::kwin::Adapter,
+            Self::Cosmic => &super::cosmic::Adapter,
             Self::Injected => &super::cua_compositor::Adapter,
             Self::Wlr => &super::foreign_toplevel::Adapter,
             Self::Ext => &super::ext_toplevel::Adapter,

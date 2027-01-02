@@ -1308,7 +1308,8 @@ pub(super) mod tests {
     }
 
     pub(crate) mod vptr_output_mode_tests {
-        use std::io::{Read, Write};
+        use crate::wayland::test_wire::{global_event, message, push_string, read_request, word};
+        use std::io::Write;
         use std::os::unix::net::UnixStream;
 
         use super::super::super::connection::is_current_output_mode;
@@ -1343,36 +1344,6 @@ pub(super) mod tests {
             Destroy,
         }
 
-        pub(crate) fn push_string(out: &mut Vec<u8>, s: &str) {
-            let bytes = s.as_bytes();
-            let padded = (bytes.len() + 4) & !3;
-            out.extend_from_slice(&((bytes.len() + 1) as u32).to_ne_bytes());
-            out.extend_from_slice(bytes);
-            out.resize(out.len() + padded - bytes.len(), 0);
-        }
-
-        pub(crate) fn message(object: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
-            let size = (8 + payload.len()) as u32;
-            let mut out = Vec::with_capacity(size as usize);
-            out.extend_from_slice(&object.to_ne_bytes());
-            out.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
-            out.extend_from_slice(payload);
-            out
-        }
-
-        pub(crate) fn global_event(
-            registry: u32,
-            name: u32,
-            interface: &str,
-            version: u32,
-        ) -> Vec<u8> {
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&name.to_ne_bytes());
-            push_string(&mut payload, interface);
-            payload.extend_from_slice(&version.to_ne_bytes());
-            message(registry, 0, &payload)
-        }
-
         fn output_geometry_event(output: u32, transform: i32) -> Vec<u8> {
             let mut payload = Vec::new();
             for v in [0i32, 0, 309, 174, 0] {
@@ -1399,11 +1370,6 @@ pub(super) mod tests {
             message(output, 4, &payload)
         }
 
-        pub(crate) fn word(bytes: &[u8], index: usize) -> u32 {
-            let start = index * 4;
-            u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap())
-        }
-
         pub(crate) fn serve(
             mut stream: UnixStream,
             outputs: Vec<OutputSpec>,
@@ -1420,19 +1386,9 @@ pub(super) mod tests {
             let mut primary_output = 0u32;
             let mut next_output = outputs.into_iter();
             let mut pending = Vec::new();
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 4096];
             let mut recorded = Vec::new();
             let mut syncs = 0usize;
-            loop {
-                while buffer.len() < 8 || buffer.len() < (word(&buffer, 1) >> 16) as usize {
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => return recorded,
-                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
-                    }
-                }
-                let size = (word(&buffer, 1) >> 16) as usize;
-                let req: Vec<u8> = buffer.drain(..size).collect();
+            while let Some(req) = read_request(&mut stream) {
                 let (object, opcode) = (word(&req, 0), word(&req, 1) & 0xffff);
                 match (object, opcode) {
                     (1, 0) => {
@@ -1510,6 +1466,7 @@ pub(super) mod tests {
                     _ => {}
                 }
             }
+            recorded
         }
 
         fn snapshot_without_pointer() -> DesktopSnapshot {

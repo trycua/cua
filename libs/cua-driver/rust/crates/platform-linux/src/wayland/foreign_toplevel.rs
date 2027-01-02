@@ -486,9 +486,11 @@ impl WaylandCompositor for Adapter {
 /// the activation was not confirmed.
 fn activate(req: Request<'_>, id: u64) -> anyhow::Result<bool> {
     let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    if client.state.manager.is_none() {
+        return Ok(false);
+    }
     client.roundtrips(4, None)?;
-    let (Some(_), Some(seat), Some(handle)) = (
-        client.state.manager.as_ref(),
+    let (Some(seat), Some(handle)) = (
         client.state.seats.selected(),
         matching_handle(&client.state, id),
     ) else {

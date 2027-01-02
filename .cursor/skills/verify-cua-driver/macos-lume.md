@@ -13,9 +13,10 @@ H=.cursor/skills/verify-cua-driver/scripts/verify-macos.sh
 $H doctor                                              # host + seed readiness, no VM started
 $H prune [--dry-run]                                   # run-store retention only; see Host notes
 $H --source /abs/clean/checkout focus <cell>           # one registered cell, one attempt
-$H --source /abs/clean/checkout full                   # full matrix (about an hour)
-$H --source /abs/clean/checkout full --standalone-browser
+$H --source /abs/clean/checkout full                   # includes the standalone browser matrix
 ```
+
+The full matrix can outlast the host wrapper's default 3600-second timeout. To use a wrapper configured with a longer timeout, run `LUME_E2E=/path/to/lume-e2e $H --source /abs/clean/checkout full`.
 
 `--source` defaults to this checkout. The source must be a clean git root, and its `HEAD` is the SHA under test. Use a detached worktree at the PR head, not a working branch with edits. The helper runs `lume-e2e --doctor` first. The wrapper prints `evidence=<run dir>` before it clones and `result.json` at the end. Exit 0 means the runner passed and the wrapper verified the evidence and the standard-daemon restore. Exit 1 means a test or infrastructure failure. Exit 2 means it was blocked before execution.
 

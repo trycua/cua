@@ -198,6 +198,22 @@ Examples:
         command: Option<PermissionsCommand>,
     },
 
+    /// Validate permission policies and dry-run tool calls offline.
+    ///
+    /// Runs completely offline without contacting a daemon. Validates syntax
+    /// and rule constraints, and optionally evaluates a tool call against a
+    /// single policy file or intersected managed and user policy layers.
+    #[command(after_help = "\
+Examples:
+  # Validate a policy file offline
+  cua-driver policy check policy.yaml
+  # Dry-run a tool call against a policy file
+  cua-driver policy check policy.yaml --tool type_text --args '{\"text\":\"hello\"}'")]
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
+
     /// Control trajectory recording on a running daemon.
     ///
     /// Recording state lives in the daemon and survives client reconnects.
@@ -1065,6 +1081,50 @@ pub enum VncCommand {
 fn not_blank(text: &str) -> Result<String, &'static str> {
     let named = !text.trim().is_empty();
     named.then(|| text.to_owned()).ok_or("name the prompt")
+}
+
+fn not_blank_tool(text: &str) -> Result<String, &'static str> {
+    let named = !text.trim().is_empty();
+    named
+        .then(|| text.to_owned())
+        .ok_or("`--tool` cannot be empty")
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Validate a policy file or dry-run a tool call against one or two policy layers.
+    ///
+    /// Without --tool, validates policy syntax and prints the sha256 and rule
+    /// counts. With --tool, evaluates the tool call against the policy
+    /// layer(s) and exits 0 on ALLOW or 1 on ASK or DENY. An excluded_apps
+    /// section is validated but not evaluated, because it depends on the live
+    /// target.
+    #[command(after_help = "\
+Examples:
+  # Validate policy syntax and print its sha256 and rule counts
+  cua-driver policy check policy.yaml
+  # Evaluate intersected managed and user policies as JSON
+  cua-driver policy check user.yaml --managed managed.yaml --tool type_text --args '{\"text\":\"sudo ls\"}' --json")]
+    Check(PolicyCheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyCheckArgs {
+    /// Path to a YAML or JSON policy file.
+    #[arg(value_name = "policy-file")]
+    pub policy_file: PathBuf,
+    /// Optional administrator-owned managed policy path to intersect.
+    #[arg(long, value_name = "PATH")]
+    pub managed: Option<PathBuf>,
+    /// Tool name to evaluate against the policy layer(s).
+    #[arg(long, value_name = "NAME", value_parser = not_blank_tool)]
+    pub tool: Option<String>,
+    /// JSON object of tool arguments for --tool evaluation (defaults to {}).
+    #[arg(long, value_name = "JSON", requires = "tool")]
+    pub args: Option<String>,
+    /// Emit machine-readable validation or evaluation JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Default, Subcommand)]

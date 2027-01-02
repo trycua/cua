@@ -14,6 +14,7 @@ mod docs;
 mod manifest;
 mod mcp_config;
 pub mod permissions;
+mod policy;
 pub mod recording;
 mod session;
 pub mod tools;
@@ -203,7 +204,8 @@ pub fn run() -> Option<Command> {
         Some(command) => command,
     };
     crate::broken_pipe::install();
-    if !matches!(command, Cmd::Telemetry { .. }) {
+    // Offline policy checks must never trigger a pending telemetry upload.
+    if !matches!(command, Cmd::Telemetry { .. } | Cmd::Policy { .. }) {
         *FINITE.lock().unwrap_or_else(|p| p.into_inner()) = Some(name);
     }
     run_finite(command);
@@ -265,6 +267,7 @@ fn run_finite(command: Cmd) {
                 PermissionsCommand::Vnc { server, command } => vnc::run(server, command),
             }
         }
+        Cmd::Policy { command } => policy::run(command),
         Cmd::Recording { socket, command } => {
             recording::run(&socket.path(), command.unwrap_or_default())
         }
@@ -414,6 +417,8 @@ mod tests {
             "permissions vnc shot s.png --server mac:5901",
             "permissions vnc --server mac click 10 20 --label=Accessibility",
             "permissions vnc type-env VM_PASSWORD",
+            "policy check policy.yaml",
+            "policy check user.yaml --managed managed.yaml --tool browser_navigate --args {} --json",
             "recording",
             "recording render in out.mp4 --scale 2 --no-zoom --fast-forward",
             "config set max_image_dimension -1",
@@ -488,6 +493,12 @@ mod tests {
             "permissions vnc click 1 2 --label=",
             "permissions vnc click 1 -2 --label x",
             "permissions vnc click 1 65536 --label x",
+            "policy",
+            "policy bogus",
+            "policy check",
+            "policy check p.yaml --args {}",
+            "policy check p.yaml --tool=",
+            "policy check p.yaml --bogus",
             "revoke",
             // A misspelled guard must not stop the daemon without its check.
             "stop --expected-pidd 1",
@@ -749,6 +760,47 @@ mod tests {
         for ignored in ["-1", "NaN"] {
             let line = format!("mcp --cursor-reduced-motion auto --idle-hide-ms {ignored}");
             assert_eq!(mcp(&line).cursor.config(), defaults, "{ignored}");
+        }
+    }
+
+    #[test]
+    fn policy_check_parser_accepts_flags_and_rejects_usage_errors() {
+        let (cli, name) = parse(
+            [
+                "policy",
+                "check",
+                "user.yaml",
+                "--managed",
+                "managed.yaml",
+                "--tool",
+                "browser_navigate",
+                "--args",
+                r#"{"url":"https://example.com"}"#,
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+        .unwrap();
+        assert_eq!(name, "policy");
+        match cli.command {
+            Some(Cmd::Policy {
+                command: args::PolicyCommand::Check(check),
+            }) => {
+                assert_eq!(check.policy_file, std::path::PathBuf::from("user.yaml"));
+                assert_eq!(
+                    check.managed,
+                    Some(std::path::PathBuf::from("managed.yaml"))
+                );
+                assert_eq!(check.tool.as_deref(), Some("browser_navigate"));
+                assert_eq!(
+                    check.args.as_deref(),
+                    Some(r#"{"url":"https://example.com"}"#)
+                );
+                assert!(check.json);
+            }
+            other => panic!("expected Cmd::Policy, got {other:?}"),
         }
     }
 }

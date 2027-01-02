@@ -83,6 +83,11 @@ impl Restrictions {
     }
 
     pub fn from_policy_file(path: &Path) -> Result<Self, String> {
+        Self::read_policy_file(path).map(|(_, policy)| policy)
+    }
+
+    /// Read and parse one policy file, returning its source beside the rules.
+    pub(super) fn read_policy_file(path: &Path) -> Result<(String, Self), String> {
         if !matches!(
             path.extension().and_then(|s| s.to_str()),
             Some("yaml" | "yml" | "json")
@@ -110,10 +115,10 @@ impl Restrictions {
                 }
                 let path =
                     std::path::absolute(path).map_err(|e| format!("resolve policy path: {e}"))?;
-                exclusions.source = Some((path, source.into()));
+                exclusions.source = Some((path, source.as_str().into()));
             }
         }
-        Ok(policy)
+        Ok((source, policy))
     }
 
     pub(crate) fn exclusions(&self) -> Option<Arc<Exclusions>> {

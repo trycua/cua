@@ -8,6 +8,7 @@ mod excluded_apps;
 pub use excluded_apps::ExcludedAppsPolicy;
 pub(crate) use excluded_apps::{excluded_target, Exclusions};
 mod manifest;
+pub(crate) mod offline;
 mod startup;
 pub use crate::browser::grants::*;
 use crate::{

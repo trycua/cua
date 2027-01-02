@@ -100,6 +100,14 @@ fn load_policy(key: &str) -> Layer {
         .map(|path| Restrictions::from_policy_file(Path::new(&path)).map(Arc::new))
         .transpose()
 }
+/// The driver's built-in restrictions narrowed by each policy layer.
+pub(super) fn combine_policies<'a>(
+    layers: impl IntoIterator<Item = &'a Restrictions>,
+) -> Restrictions {
+    layers
+        .into_iter()
+        .fold(Restrictions::default(), |base, layer| base.intersect(layer))
+}
 pub fn configured_policy() -> Layer {
     static L: OnceLock<Layer> = OnceLock::new();
     L.get_or_init(|| load_policy(POLICY_FILE_ENV)).clone()
@@ -145,12 +153,8 @@ pub fn validate_configured_policy() -> anyhow::Result<()> {
 fn base_policy() -> Result<&'static Restrictions, String> {
     static BASE: OnceLock<Result<Restrictions, String>> = OnceLock::new();
     BASE.get_or_init(|| {
-        Ok([configured_managed_policy()?, configured_policy()?]
-            .into_iter()
-            .flatten()
-            .fold(Restrictions::default(), |base, layer| {
-                base.intersect(&layer)
-            }))
+        let layers = [configured_managed_policy()?, configured_policy()?];
+        Ok(combine_policies(layers.iter().flatten().map(Arc::as_ref)))
     })
     .as_ref()
     .map_err(Clone::clone)

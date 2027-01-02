@@ -1342,6 +1342,85 @@
    ]
   },
   {
+   "abstract": "Validate permission policies and dry-run tool calls offline",
+   "after_help": "Examples:\n  # Validate a policy file offline\n  cua-driver policy check policy.yaml\n  # Dry-run a tool call against a policy file\n  cua-driver policy check policy.yaml --tool type_text --args '{\"text\":\"hello\"}'",
+   "arguments": [],
+   "discussion": "Runs completely offline without contacting a daemon. Validates syntax and rule constraints, and optionally evaluates a tool call against a single policy file or intersected managed and user policy layers.",
+   "flags": [],
+   "hidden": false,
+   "name": "policy",
+   "options": [],
+   "subcommand_optional": false,
+   "subcommands": [
+    {
+     "abstract": "Validate a policy file or dry-run a tool call against one or two policy layers",
+     "after_help": "Examples:\n  # Validate policy syntax and print its sha256 and rule counts\n  cua-driver policy check policy.yaml\n  # Evaluate intersected managed and user policies as JSON\n  cua-driver policy check user.yaml --managed managed.yaml --tool type_text --args '{\"text\":\"sudo ls\"}' --json",
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Path to a YAML or JSON policy file",
+       "hidden": false,
+       "is_optional": false,
+       "name": "policy-file",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      }
+     ],
+     "discussion": "Without --tool, validates policy syntax and prints the sha256 and rule counts. With --tool, evaluates the tool call against the policy layer(s) and exits 0 on ALLOW or 1 on ASK or DENY. An excluded_apps section is validated but not evaluated, because it depends on the live target.",
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable validation or evaluation JSON",
+       "hidden": false,
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "hidden": false,
+     "name": "check",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Optional administrator-owned managed policy path to intersect",
+       "hidden": false,
+       "is_optional": true,
+       "name": "managed",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "path"
+      },
+      {
+       "default_value": null,
+       "help": "Tool name to evaluate against the policy layer(s)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "tool",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      },
+      {
+       "default_value": null,
+       "help": "JSON object of tool arguments for --tool evaluation (defaults to {})",
+       "hidden": false,
+       "is_optional": true,
+       "name": "args",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": []
+    }
+   ]
+  },
+  {
    "abstract": "Control trajectory recording on a running daemon",
    "after_help": "Examples:\n  # Print the current recording state\n  cua-driver recording",
    "arguments": [],

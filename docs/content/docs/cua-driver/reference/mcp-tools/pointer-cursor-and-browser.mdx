@@ -93,8 +93,10 @@ With a window target, x,y are that window's get_window_state screenshot pixels, 
 | <span id="hover--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="hover--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="hover--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
+| <span id="hover--include_tree"></span>`include_tree` | `boolean` | `false` | Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action. |
 | <span id="hover--pid"></span>`pid` | `integer` |  | Target process ID, with window_id. Same as a window target. |
 | <span id="hover--scope"></span>`scope` | `"window" \| "desktop"` |  | Default "window". "desktop", without pid/window_id, is the same as a desktop target. |
+| <span id="hover--screenshot_after"></span>`screenshot_after` | `boolean` | `false` | Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action. |
 | <span id="hover--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="hover--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the desktop (`kind="desktop"`, with the display_id used for the screenshot). |
 | <span id="hover--target-display_id"></span>`target.display_id` | `string` |  |  |
@@ -197,7 +199,9 @@ Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a
 | <span id="drag--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="drag--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="drag--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
+| <span id="drag--include_tree"></span>`include_tree` | `boolean` | `false` | Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action. |
 | <span id="drag--path"></span>`path` | `number[][]` |  | Ordered waypoints [[x, y], ...] (2–400 points, same coordinate frame as from_x/from_y). Presses once at the first point, drags continuously through every waypoint, and releases once at the last. Alternative to from_x/from_y/to_x/to_y. Items: 2 to 400. |
+| <span id="drag--screenshot_after"></span>`screenshot_after` | `boolean` | `false` | Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action. |
 | <span id="drag--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="drag--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the desktop (`kind="desktop"`, with the display_id used for the screenshot). |
 | <span id="drag--target-display_id"></span>`target.display_id` | `string` |  |  |
@@ -289,6 +293,8 @@ Mapping: `by: "page"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; `by: "line"` → 
 | <span id="scroll--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="scroll--direction"></span>`direction` | `"up" \| "down" \| "left" \| "right"` | required | Scroll direction. |
 | <span id="scroll--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
+| <span id="scroll--include_tree"></span>`include_tree` | `boolean` | `false` | Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action. |
+| <span id="scroll--screenshot_after"></span>`screenshot_after` | `boolean` | `false` | Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action. |
 | <span id="scroll--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="scroll--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the desktop (`kind="desktop"`, with the display_id used for the screenshot). |
 | <span id="scroll--target-display_id"></span>`target.display_id` | `string` |  |  |

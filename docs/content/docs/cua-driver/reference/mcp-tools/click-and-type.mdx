@@ -112,6 +112,8 @@ Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither
 | <span id="click--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="click--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
 | <span id="click--hold"></span>`hold` | `"down" \| "up"` |  | Press or release one unmodified button on a background window across calls. Match the window and button on release. Session cleanup releases remaining holds. |
+| <span id="click--include_tree"></span>`include_tree` | `boolean` | `false` | Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action. |
+| <span id="click--screenshot_after"></span>`screenshot_after` | `boolean` | `false` | Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action. |
 | <span id="click--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="click--target"></span>`target` | `object` |  | Exact window (kind "window", with pid and window_id) or desktop (kind "desktop", with display_id). Use the same display_id as get_desktop_state, defaulting to "primary". |
 | <span id="click--target-display_id"></span>`target.display_id` | `string` |  |  |
@@ -205,7 +207,9 @@ delay_ms=0 batches up to 16 UTF-16 units. A positive delay paces keys for autoco
 | <span id="type_text--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="type_text--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="type_text--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
+| <span id="type_text--include_tree"></span>`include_tree` | `boolean` | `false` | Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action. |
 | <span id="type_text--literal"></span>`literal` | `boolean` |  | Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped. |
+| <span id="type_text--screenshot_after"></span>`screenshot_after` | `boolean` | `false` | Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action. |
 | <span id="type_text--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="type_text--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the desktop (`kind="desktop"`, with the display_id used for the screenshot). |
 | <span id="type_text--target-display_id"></span>`target.display_id` | `string` |  |  |
@@ -301,6 +305,8 @@ With element_token, foreground focuses the control first. Background posts to th
 | <span id="press_key--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="press_key--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="press_key--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
+| <span id="press_key--include_tree"></span>`include_tree` | `boolean` | `false` | Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action. |
+| <span id="press_key--screenshot_after"></span>`screenshot_after` | `boolean` | `false` | Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action. |
 | <span id="press_key--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="press_key--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the desktop (`kind="desktop"`, with the display_id used for the screenshot). |
 | <span id="press_key--target-display_id"></span>`target.display_id` | `string` |  |  |
@@ -378,7 +384,9 @@ Native Win32 combos select matching text and send CBN_SELENDOK and CBN_SELCHANGE
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="set_value--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
+| <span id="set_value--include_tree"></span>`include_tree` | `boolean` | `false` | Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action. |
 | <span id="set_value--pid"></span>`pid` | `integer` |  | Target process ID. Optional with element_token (the token carries the pid). |
+| <span id="set_value--screenshot_after"></span>`screenshot_after` | `boolean` | `false` | Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action. |
 | <span id="set_value--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="set_value--ui_tree_revision"></span>`ui_tree_revision` | `integer` |  | Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored. Minimum: 0. |
 

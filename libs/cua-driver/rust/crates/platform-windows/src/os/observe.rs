@@ -75,7 +75,8 @@ pub(super) fn not_of(pid: u32, window: u64, owner: Option<u32>) -> Refusal {
 pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
     let (pid, hwnd) = (window.target.pid.0, window.target.window.0);
     let mut budget = walk.budget();
-    let minimized = input::window_is_iconic(hwnd);
+    let iconic_before = input::window_is_iconic(hwnd);
+    let window_rect_before = uia::snapshot::read_window_rect(hwnd);
     let occluded = input::delivery::chromium_window_is_occluded(hwnd);
     let depth = walk.max_depth.unwrap_or(uia::DEFAULT_MAX_DEPTH);
     let query = walk.query.as_deref();
@@ -86,10 +87,24 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
     } else {
         SnapshotKind::Uia
     };
-    let minimized = minimized || input::window_is_iconic(hwnd);
+    let minimized = iconic_before || input::window_is_iconic(hwnd);
+    // Mark plain buttons eligible for Qt native posted clicks only when the
+    // window stayed unminimized with unchanged geometry across the entire walk
+    // and is a native (non-Chromium) `Qt*QWindowIcon` top-level window.
+    let stable_window_rect = (!minimized)
+        .then_some(window_rect_before)
+        .flatten()
+        .filter(|rect| Some(*rect) == uia::snapshot::read_window_rect(hwnd));
+    let is_qt_window = stable_window_rect.is_some() && input::delivery::is_qt_native_window(hwnd);
     RawTree {
         snapshot: Some(
-            UiaSnapshot::from_nodes(&mut tree.nodes, kind).with_read_while_minimized(minimized),
+            UiaSnapshot::from_nodes_with_qt_context(
+                &mut tree.nodes,
+                kind,
+                is_qt_window,
+                stable_window_rect,
+            )
+            .with_read_while_minimized(minimized),
         ),
         text: tree.text,
         walk: budget.outcome(),

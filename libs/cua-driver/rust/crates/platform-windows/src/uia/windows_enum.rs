@@ -668,6 +668,21 @@ fn try_invoke_in_window_at_point_unbounded(
                 }
                 return Unavailable;
             }
+            // On native Qt windows, synchronous `Invoke()` blocks inside a
+            // modal dialog's nested event loop and freezes UIA until the dialog
+            // closes (#11784). Keep `ExpandCollapse.Expand()` above for Qt menu
+            // bars and dropdowns, and let pure-Invoke hits fall back to posted
+            // pointer delivery.
+            if should_skip_qt_point_invoke(
+                winner_has_expand,
+                crate::input::delivery::is_qt_native_window(hwnd as u64),
+            ) {
+                tracing::debug!(
+                    target: "click",
+                    "skipping UIA Invoke at ({sx},{sy}) for native Qt window 0x{hwnd:x}; falling back to posted click"
+                );
+                return Miss;
+            }
             let pattern = match winner.GetCurrentPattern(UIA_InvokePatternId) {
                 Ok(p) => p,
                 Err(_) => return Unavailable,
@@ -688,6 +703,15 @@ fn try_invoke_in_window_at_point_unbounded(
             }
         })
     }
+}
+
+/// Return true when a coordinate-addressed UIA hit-test should skip
+/// `InvokePattern::Invoke()` and fall back to posted pointer delivery.
+///
+/// Only applies to native Qt windows and never bypasses `ExpandCollapse.Expand()`,
+/// which Qt menu-bar items and dropdowns rely on to open submenus.
+fn should_skip_qt_point_invoke(winner_has_expand: bool, is_qt_native: bool) -> bool {
+    !winner_has_expand && is_qt_native
 }
 
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
@@ -1714,5 +1738,13 @@ mod tests {
             thread::yield_now();
         }
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn qt_point_invoke_bypass_preserves_expand_collapse() {
+        assert!(should_skip_qt_point_invoke(false, true));
+        assert!(!should_skip_qt_point_invoke(true, true));
+        assert!(!should_skip_qt_point_invoke(false, false));
+        assert!(!should_skip_qt_point_invoke(true, false));
     }
 }

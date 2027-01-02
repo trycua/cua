@@ -32,7 +32,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
-    UIA_IsInvokePatternAvailablePropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_IsRangeValuePatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
     UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTextPatternAvailablePropertyId,
     UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
@@ -83,6 +83,9 @@ pub struct UiaNode {
     /// Enabled state reported by UIA. `None` is reserved for fallback
     /// backends that cannot establish it.
     pub enabled: Option<bool>,
+    /// Cached UIA `IsOffscreen` state. `None` means visibility is unknown and
+    /// disqualifies the element from Qt native posted clicks.
+    pub offscreen: Option<bool>,
     /// Toggle/selection state when the element exposes one of those patterns.
     pub selected: Option<bool>,
     /// UIA `IsPassword`: `Some(true)` for a password field, `Some(false)` for
@@ -115,6 +118,11 @@ pub struct UiaNode {
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
     pub in_web_content: bool,
+    /// True when this node or an ancestor reported a cached `NativeWindowHandle`
+    /// belonging to a distinct top-level window rather than the walked root HWND
+    /// or its `WS_CHILD` descendants (for example an owned `QDialog` or floating
+    /// `QDockWidget` spliced into its owner's UIA tree).
+    pub in_other_window: bool,
 }
 
 impl UiaNode {
@@ -490,7 +498,10 @@ unsafe fn walk_client(
         state.budget.count_matches(q);
     }
     state.complete = client.complete;
-    let whole_window = Walker { client };
+    let whole_window = Walker {
+        client,
+        root_hwnd: hwnd,
+    };
     whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate
@@ -540,18 +551,33 @@ fn root_belongs_to_window(
     native.is_some_and(|hwnd| !hwnd.0.is_null() && (hwnd == target || is_child(target, hwnd)))
 }
 
+/// Return true when an element's cached `NativeWindowHandle` belongs to a
+/// distinct top-level window (such as an owned `QDialog` or floating
+/// `QDockWidget` spliced into its owner's UIA tree) rather than `root` or one
+/// of its `WS_CHILD` descendants.
+fn native_handle_in_other_window(
+    root: HWND,
+    native: Option<HWND>,
+    is_child: impl FnOnce(HWND, HWND) -> bool,
+) -> bool {
+    !root.0.is_null()
+        && native.is_some_and(|hwnd| !hwnd.0.is_null() && hwnd != root && !is_child(root, hwnd))
+}
+
 /// One element's place in the walk.
 struct Place {
     depth: usize,
     logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
+    in_other_window: bool,
     /// Fetched together with its descendants (see [`nav::Client::visit_children`]).
     loaded: bool,
 }
 
 struct Walker<'a> {
     client: &'a nav::Client,
+    root_hwnd: HWND,
 }
 
 impl Walker<'_> {
@@ -561,6 +587,7 @@ impl Walker<'_> {
             logical_depth: 0,
             parent_index: None,
             in_web_content: false,
+            in_other_window: false,
             loaded: false,
         };
         self.walk(element, root, state);
@@ -617,11 +644,18 @@ impl Walker<'_> {
         if !state.enter(place.depth, place.logical_depth) {
             return false;
         }
+        let in_other_window = place.in_other_window
+            || native_handle_in_other_window(
+                self.root_hwnd,
+                element.CachedNativeWindowHandle().ok(),
+                |parent, child| IsChild(parent, child).as_bool(),
+            );
         let emitted = emit_cached_node(
             element,
             place.depth,
             place.parent_index,
             place.in_web_content,
+            in_other_window,
             state,
         );
         if !state.can_fetch() {
@@ -638,6 +672,7 @@ impl Walker<'_> {
                     logical_depth,
                     parent_index: emitted.parent,
                     in_web_content,
+                    in_other_window,
                     loaded,
                 };
                 self.walk(child, child_place, state)
@@ -657,6 +692,7 @@ const NODE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_AutomationIdPropertyId,
     UIA_HelpTextPropertyId,
     UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId,
     UIA_BoundingRectanglePropertyId,
     UIA_NativeWindowHandlePropertyId,
@@ -679,6 +715,7 @@ fn emit_cached_node(
     depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
+    in_other_window: bool,
     state: &mut WalkState<'_>,
 ) -> Emitted {
     let raw_control_type = read_cached_control_type(element);
@@ -695,6 +732,7 @@ fn emit_cached_node(
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
     let help_text = read_cached_bstr(element, UIA_HelpTextPropertyId);
     let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
+    let offscreen = read_cached_bool(element, UIA_IsOffscreenPropertyId);
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
     // the row. The token writers refuse it (`Target::refuse_unready`).
@@ -768,6 +806,7 @@ fn emit_cached_node(
             help_text,
             actions,
             enabled,
+            offscreen,
             selected,
             is_password,
             element_ptr: element.clone().into_raw() as usize,
@@ -777,6 +816,7 @@ fn emit_cached_node(
             depth,
             parent_element_index: parent_index,
             in_web_content,
+            in_other_window,
             ..Default::default()
         };
         let line = Some(node.row().text(PLATFORM));
@@ -1105,6 +1145,33 @@ mod tests {
         assert!(!accepts(Some(HWND::default())));
         assert!(accepts(Some(settings)));
         assert!(accepts(Some(settings_core)));
+    }
+
+    #[test]
+    fn native_handle_in_other_window_flags_owned_toplevels_only() {
+        let main = HWND(201 as *mut _);
+        let child = HWND(202 as *mut _);
+        let owned_dialog = HWND(203 as *mut _);
+        let is_child = |parent, candidate| (parent, candidate) == (main, child);
+
+        assert!(!native_handle_in_other_window(main, None, is_child));
+        assert!(!native_handle_in_other_window(
+            main,
+            Some(HWND::default()),
+            is_child
+        ));
+        assert!(!native_handle_in_other_window(main, Some(main), is_child));
+        assert!(!native_handle_in_other_window(main, Some(child), is_child));
+        assert!(native_handle_in_other_window(
+            main,
+            Some(owned_dialog),
+            is_child
+        ));
+        assert!(!native_handle_in_other_window(
+            HWND::default(),
+            Some(owned_dialog),
+            is_child
+        ));
     }
 
     #[test]

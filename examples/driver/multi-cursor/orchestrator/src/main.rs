@@ -500,7 +500,11 @@ impl Daemon {
             std::env::var("CUA_DRIVER_PIPE").unwrap_or_else(|_| r"\\.\pipe\cua-driver".into());
         let deadline = Instant::now() + Duration::from_secs(5);
         let file = loop {
-            match std::fs::OpenOptions::new().read(true).write(true).open(&pipe) {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+            {
                 Ok(file) => break file,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
                 Err(_) => return None,

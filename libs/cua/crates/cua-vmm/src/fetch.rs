@@ -169,8 +169,15 @@ fn sha256_of_prefix(path: &Path) -> std::io::Result<Sha256> {
     }
 }
 
+/// How a download identifies itself. Fedorapeople.org's Anubis check answers a
+/// request with no `User-Agent` with an HTML challenge page and status 200,
+/// which then fails the checksum. A product token gets the file; a browser
+/// token like [`BROWSER_UA`] still gets the challenge page.
+pub const DOWNLOAD_UA: &str = concat!("cua/", env!("CARGO_PKG_VERSION"));
+
 fn client(p: &Policy) -> Result<reqwest::Client, FetchError> {
     reqwest::Client::builder()
+        .user_agent(DOWNLOAD_UA)
         .connect_timeout(p.connect_timeout)
         .read_timeout(p.read_timeout)
         .build()
@@ -579,6 +586,56 @@ mod tests {
             connect_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(5),
         }
+    }
+
+    #[tokio::test]
+    async fn a_download_sends_a_product_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/blob", listener.local_addr().unwrap());
+        let agents = Arc::new(Mutex::new(Vec::new()));
+        let seen = agents.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let k = s.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..k]).to_string();
+            let agent = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+                .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                .unwrap_or_default();
+            seen.lock().unwrap().push(agent);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = s.flush().await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("f.bin");
+        fetch(
+            &Fetch {
+                url: &url,
+                bearer: None,
+                size: None,
+                sha256: "",
+            },
+            &to,
+            &fast(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+        let got = agents.lock().unwrap().clone();
+        assert_eq!(got, vec![DOWNLOAD_UA.to_string()]);
+        assert!(
+            got[0].starts_with("cua/"),
+            "a download must name itself: {got:?}"
+        );
+        assert_ne!(
+            got[0], BROWSER_UA,
+            "a browser token gets the challenge page"
+        );
     }
 
     #[tokio::test]

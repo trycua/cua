@@ -1,6 +1,7 @@
 """Tests for docs/scripts/docs_mcp_public.py, the public Modal endpoint."""
 
 import asyncio
+import json
 import sqlite3
 import threading
 
@@ -65,6 +66,53 @@ def _sse_scope(client="192.0.2.1"):
     }
 
 
+class _SseSession:
+    """An initialized SSE session whose stream is read only on request."""
+
+    def __init__(self, app):
+        self.app = app
+        # One slot: the server's send blocks as soon as the reader stops.
+        self.outbox = asyncio.Queue(maxsize=1)
+        self.inbox = asyncio.Queue()
+        self.received = b""
+
+    async def __aenter__(self):
+        self.lifespan = self.app.app.router.lifespan_context(self.app.app)
+        await self.lifespan.__aenter__()
+        self.inbox.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+        self.stream = asyncio.create_task(self.app(_sse_scope(), self.inbox.get, self.outbox.put))
+        await self.read_until(lambda: b"session_id=" in self.received)
+        self.session = self.received.split(b"session_id=")[1].split()[0].decode()
+        transport = httpx.ASGITransport(app=self.app, client=("192.0.2.9", 1))
+        self.http = httpx.AsyncClient(transport=transport, base_url="http://test")
+        assert (await self.post(MCP_INIT_BODY)).status_code == 202
+        await self.read_until(lambda: b"serverInfo" in self.received)
+        await self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return self
+
+    async def __aexit__(self, *_exc):
+        self.inbox.put_nowait({"type": "http.disconnect"})
+        while not self.stream.done():
+            while not self.outbox.empty():
+                self.outbox.get_nowait()
+            await asyncio.sleep(0.01)
+        await self.http.aclose()
+        await self.lifespan.__aexit__(None, None, None)
+
+    async def read_until(self, done):
+        while not done():
+            message = await asyncio.wait_for(self.outbox.get(), 5)
+            self.received += message.get("body", b"")
+
+    async def post(self, body):
+        return await self.http.post(f"/messages/?session_id={self.session}", json=body)
+
+    async def call(self, request_id):
+        params = {"name": "query_docs_vectors", "arguments": {"query": "agent"}}
+        body = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params}
+        return await self.post(body)
+
+
 def test_sse_tool_calls_are_bounded_after_their_post_returns(
     server_env, public, monkeypatch  # noqa: F811
 ):
@@ -76,55 +124,89 @@ def test_sse_tool_calls_are_bounded_after_their_post_returns(
 
     monkeypatch.setattr(server_env.main, "get_lance_table", slow_table)
     app = public.create_public_app(server_env.main)
-    calls = public.MAX_TOOL_CALLS_PER_CLIENT + 2
 
     async def run():
-        inbox, outbox = asyncio.Queue(), asyncio.Queue()
-        inbox.put_nowait({"type": "http.request", "body": b"", "more_body": False})
-        received = b""
-
-        async def read_until(done):
-            nonlocal received
-            while not done():
-                message = await asyncio.wait_for(outbox.get(), 5)
-                received += message.get("body", b"")
-
-        async with app.app.router.lifespan_context(app.app):
-            stream = asyncio.create_task(app(_sse_scope(), inbox.get, outbox.put))
-            await read_until(lambda: b"session_id=" in received)
-            session = received.split(b"session_id=")[1].split()[0].decode()
+        async with _SseSession(app) as sse:
             assert app.streams == {"192.0.2.1": 1}
-
-            transport = httpx.ASGITransport(app=app, client=("192.0.2.9", 1))
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-
-                async def post(body):
-                    response = await http.post(f"/messages/?session_id={session}", json=body)
-                    assert response.status_code == 202
-
-                await post(MCP_INIT_BODY)
-                await read_until(lambda: b"serverInfo" in received)
-                await post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-                for index in range(calls):
-                    params = {"name": "query_docs_vectors", "arguments": {"query": "agent"}}
-                    await post(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 10 + index,
-                            "method": "tools/call",
-                            "params": params,
-                        }
-                    )
-                await read_until(lambda: received.count(b"Too many tool calls") == 2)
+            for index in range(public.MAX_TOOL_CALLS_PER_CLIENT + 2):
+                assert (await sse.call(10 + index)).status_code == 202
+            await sse.read_until(lambda: sse.received.count(b"Too many tool calls") == 2)
             release.set()
-            await read_until(
-                lambda: received.count(b"Error calling tool") == public.MAX_TOOL_CALLS_PER_CLIENT
+            await sse.read_until(
+                lambda: sse.received.count(b"Error calling tool")
+                == public.MAX_TOOL_CALLS_PER_CLIENT
             )
-            inbox.put_nowait({"type": "http.disconnect"})
-            await asyncio.wait_for(stream, 5)
-        assert app.active == {} and app.streams == {}
+        assert app.active == {} and app.streams == {} and app.sessions == {}
 
     asyncio.run(run())
+
+
+def test_unread_sse_responses_are_bounded(server_env, public):  # noqa: F811
+    app = public.create_public_app(server_env.main)
+
+    async def run():
+        async with _SseSession(app) as sse:
+            limit = public.MAX_PENDING_PER_CLIENT
+            # Nobody reads the stream, so each response waits in memory. The
+            # queue takes one event; that response counts as written.
+            accepted = 0
+            while (await sse.call(10 + accepted)).status_code == 202:
+                accepted += 1
+                assert accepted <= limit + 1
+            assert accepted >= limit
+            # Reading them makes room again.
+            await sse.read_until(lambda: sse.received.count(b"event: message") == accepted + 1)
+            await asyncio.sleep(0.05)
+            ((_, pending),) = app.sessions.values()
+            assert pending == {}
+            assert (await sse.call(1000)).status_code == 202
+            invalid = {"jsonrpc": "2.0", "id": 1.5, "method": "ping"}
+            assert (await sse.post(invalid)).status_code == 400
+
+    asyncio.run(run())
+
+
+def test_a_stalled_sse_stream_is_dropped(server_env, public, monkeypatch):  # noqa: F811
+    app = public.create_public_app(server_env.main)
+
+    async def run():
+        async with _SseSession(app) as sse:
+            monkeypatch.setattr(public, "SEND_TIMEOUT_SECONDS", 0.1)
+            for index in range(3):
+                await sse.call(10 + index)
+            done, _ = await asyncio.wait({sse.stream}, timeout=5)
+            assert done
+            assert app.active == {} and app.streams == {} and app.sessions == {}
+            sse.stream.exception()  # the send timeout; retrieved, not asserted
+
+    asyncio.run(run())
+
+
+def test_a_stalled_streamable_response_waits_once(server_env, public, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(public, "SEND_TIMEOUT_SECONDS", 0.1)
+    app = public.create_public_app(server_env.main)
+    attempts = []
+
+    async def run():
+        async with app.app.router.lifespan_context(app.app):
+            inbox = asyncio.Queue()
+            body = json.dumps(MCP_INIT_BODY).encode()
+            inbox.put_nowait({"type": "http.request", "body": body, "more_body": False})
+            headers = [(k.lower().encode(), v.encode()) for k, v in MCP_INIT_HEADERS.items()]
+            scope = _sse_scope() | {"method": "POST", "path": "/mcp", "headers": headers}
+
+            async def never(message):
+                attempts.append(message["type"])
+                await asyncio.Event().wait()
+
+            task = asyncio.create_task(app(scope, inbox.get, never))
+            done, _ = await asyncio.wait({task}, timeout=5)
+            assert done
+            task.exception()
+        assert app.active == {}
+
+    asyncio.run(run())
+    assert attempts == ["http.response.start"]
 
 
 def test_stream_limits(public, monkeypatch):

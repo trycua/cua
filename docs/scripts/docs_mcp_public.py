@@ -5,7 +5,8 @@ what an anonymous internet endpoint needs around them:
 
 - Streamable HTTP at /mcp (stateless, POST only), next to SSE at /sse
 - a per-client request rate and concurrency limit
-- per-client and total limits on open SSE streams and running tool calls
+- per-client and total limits on open SSE streams, unanswered SSE requests and
+  running tool calls
 - request body and query string size limits
 - tool errors that do not describe the server's internals
 
@@ -15,12 +16,15 @@ in a single container (see max_containers in modal_app.py).
 
 import asyncio
 import ipaddress
+import json
 import math
 import sqlite3
 import time
 from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from urllib.parse import parse_qs
+from uuid import UUID
 
 import fastmcp
 from fastmcp.exceptions import ToolError
@@ -40,6 +44,10 @@ MAX_STREAMS = 150
 # Counted where the tool runs: an SSE POST returns before its tool call does.
 MAX_TOOL_CALLS_PER_CLIENT = 4
 MAX_TOOL_CALLS = 8
+# SSE requests whose response has not been written to the stream yet. A POST is
+# answered at once, so without this a slow reader piles up finished responses.
+MAX_PENDING_PER_CLIENT = 8
+MAX_PENDING = 32
 # A caller that stops reading must not keep responses in memory.
 SEND_TIMEOUT_SECONDS = 30.0
 MAX_TRACKED_CLIENTS = 10_000
@@ -73,6 +81,14 @@ def client_key(scope) -> str:
     return str(address)
 
 
+def _json_object(data: bytes) -> dict | None:
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 class RequestLimits:
     """ASGI middleware enforcing the HTTP limits above."""
 
@@ -83,6 +99,8 @@ class RequestLimits:
         self.recent: OrderedDict[str, deque] = OrderedDict()
         self.active: Counter[str] = Counter()
         self.streams: Counter[str] = Counter()
+        # SSE session id -> (client holding the stream, unanswered request ids)
+        self.sessions: dict[str, tuple[str, Counter]] = {}
 
     def _admit(self, client: str) -> int:
         """Record a request, or return the seconds to wait before retrying."""
@@ -100,14 +118,75 @@ class RequestLimits:
         times.append(now)
         return 0
 
+    def _queue(self, scope, body: bytes):
+        """Count an SSE request before the transport accepts it.
+
+        Returns (status to reject with, or 0; function that takes the count back).
+        """
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        try:
+            session = self.sessions[UUID(hex=query["session_id"][-1]).hex]
+        except (KeyError, ValueError):
+            return 0, None  # no such session: the transport refuses it
+        message = _json_object(body)
+        if message is None:
+            return 400, None
+        if "method" not in message or "id" not in message:
+            return 0, None  # notifications and responses are not answered
+        request_id = message["id"]
+        if type(request_id) not in (int, str):
+            return 400, None
+        owner, pending = session
+        queued = sum(ids.total() for client, ids in self.sessions.values() if client == owner)
+        total = sum(ids.total() for _, ids in self.sessions.values())
+        if queued >= MAX_PENDING_PER_CLIENT or total >= MAX_PENDING:
+            return 429, None
+        pending[request_id] += 1
+        return 0, lambda: self._answered(pending, request_id)
+
+    @staticmethod
+    def _answered(pending: Counter, request_id) -> None:
+        if pending[request_id] > 1:
+            pending[request_id] -= 1
+        else:
+            pending.pop(request_id, None)
+
+    def _sent(self, session_id: str | None, client: str, chunk: bytes) -> str | None:
+        """Follow one written SSE event; return the stream's session id."""
+        event, _, data = chunk.partition(b"\r\ndata: ")
+        if event == b"event: endpoint" and session_id is None:
+            session_id = UUID(hex=data.strip().rpartition(b"=")[2].decode()).hex
+            self.sessions[session_id] = (client, Counter())
+        elif event == b"event: message" and session_id in self.sessions:
+            message = _json_object(data)
+            if message is not None and "method" not in message:
+                request_id = message.get("id")
+                if type(request_id) in (int, str):
+                    self._answered(self.sessions[session_id][1], request_id)
+        return session_id
+
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
             return await self.app(scope, receive, send)
         if scope["type"] != "http":
             return await send({"type": "websocket.close", "code": 1008})
 
+        failed = False
+
+        async def bounded_send(message) -> None:
+            nonlocal failed
+            # The transports try to report a failed send; do not wait again.
+            if failed:
+                raise TimeoutError("response send failed")
+            try:
+                async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                    await send(message)
+            except BaseException:
+                failed = True
+                raise
+
         async def reject(status: int, text: str, headers=None) -> None:
-            await PlainTextResponse(text, status, headers)(scope, receive, send)
+            await PlainTextResponse(text, status, headers)(scope, receive, bounded_send)
 
         client = client_key(scope)
         retry_after = self._admit(client)
@@ -125,9 +204,17 @@ class RequestLimits:
         if stream and self.streams.total() >= MAX_STREAMS:
             return await reject(503, "Server busy", {"Retry-After": "30"})
 
-        async def bounded_send(message) -> None:
-            async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
-                await send(message)
+        session_id = None
+        undo = None
+
+        async def app_send(message) -> None:
+            nonlocal session_id
+            # The transport answers 202 only for a message it will process.
+            if undo and message["type"] == "http.response.start" and message["status"] != 202:
+                undo()
+            await bounded_send(message)
+            if stream and message["type"] == "http.response.body":
+                session_id = self._sent(session_id, client, message.get("body", b""))
 
         self.active[client] += 1
         self.streams[client] += stream
@@ -141,13 +228,21 @@ class RequestLimits:
                         message = await receive()
                         if message["type"] == "http.disconnect":
                             return
-                        body += message.get("body", b"")
-                        if len(body) > MAX_BODY_BYTES:
+                        chunk = message.get("body", b"")
+                        if len(body) + len(chunk) > MAX_BODY_BYTES:
                             return await reject(413, "Request body too large")
+                        body += chunk
                         if not message.get("more_body", False):
                             break
             except TimeoutError:
                 return await reject(408, "Request body timeout")
+
+            if scope["path"].startswith("/messages/"):
+                status, undo = self._queue(scope, bytes(body))
+                if status == 429:
+                    return await reject(429, "Too many unanswered requests", {"Retry-After": "1"})
+                if status:
+                    return await reject(status, "Invalid request")
 
             replayed = False
 
@@ -158,9 +253,11 @@ class RequestLimits:
                 replayed = True
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
 
-            await self.app(scope, replay, bounded_send)
+            await self.app(scope, replay, app_send)
         finally:
             CLIENT.reset(token)
+            if session_id:
+                self.sessions.pop(session_id, None)
             self.active[client] -= 1
             self.streams[client] -= stream
             if not self.active[client]:

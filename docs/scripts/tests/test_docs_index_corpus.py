@@ -282,9 +282,10 @@ def test_reader_writer_dependency_pins_match():
         assert pin in project["project"]["dependencies"]
         assert pin in strings
         assert index.WRITER_VERSIONS[dependency] == versions[dependency]
-    # The Modal image serves docs-mcp-server/main.py, so it needs its FastMCP range.
-    (fastmcp,) = [d for d in project["project"]["dependencies"] if d.startswith("fastmcp")]
-    assert fastmcp in strings
+    # The Modal image serves docs-mcp-server/main.py and wraps it in
+    # docs_mcp_public.py, so it runs the locked FastMCP and MCP SDK.
+    for dependency in ("fastmcp", "mcp"):
+        assert f"{dependency}=={versions[dependency]}" in strings
 
 
 class Volume:

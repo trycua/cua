@@ -1,0 +1,110 @@
+---
+title: Grok Bot as a Space
+description: Install Cua Spaces on a Grok Bot Linux VM, join it to your account, and drive it from your Mac as a Space.
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+A Grok Bot Linux VM can act as a Cua Space: install Cua Spaces on the VM, join it to your Cua account with `cua host setup`, and drive it from your Mac through Spaces, the CLI, SDK, or MCP. This page is the product path for Grok Bot as a Space; for using Cua Driver on a Grok Bot host, see the driver guides.
+
+## 1. Set up the Grok Bot VM as a computer
+
+Run the installer on the Grok Bot VM:
+
+```bash
+curl -fsSL https://cua.ai/install.sh | sh
+```
+
+If you are connected over SSH and the VM has no browser, use remote sign-in:
+
+```bash
+cua host setup --remote
+```
+
+Approve the sign-in code it prints from a browser on your Mac. `--remote` does not save an account session on the VM; the VM keeps only its own host token. If you are signed in on the VM's desktop, `cua host setup` also works without `--remote`.
+
+On Linux, Cua uses a systemd user service. Make sure lingering is enabled so the Space stays reachable after your SSH session ends:
+
+```bash
+sudo loginctl enable-linger "$USER"
+cua host status
+cua doctor
+```
+
+`cua host status` should show the running host service, and `cua doctor` should report no blocking issues.
+
+## 2. Find it on your Mac
+
+On the computer you want to drive from, make sure you are signed in and listed as an added computer (see [Add a computer](/spaces/guides/add-a-computer)):
+
+```bash
+cua auth login
+cua devices enroll
+cua spaces ls
+```
+
+The Grok Bot appears as `relay:<machine-id>` in `cua spaces ls` and in **Computers** in the Cua Spaces app.
+
+<Callout type="warn">
+  Keep the controller computer's name stable while you set this up. Do not rename the controller or reuse a Pi-only path from another guide; the Grok Bot joins as a normal Space host.
+</Callout>
+
+## 3. Drive it from your Mac
+
+Once the Grok Bot is visible as a Space, use it like any other remote computer:
+
+```bash
+# Run an agent in the Grok Bot Space
+cua agent add grok-worker --harness claude-code --in relay:<machine-id>
+cua agent send grok-worker "Check the VM's disk, memory and running services, then report back."
+
+# Follow the run
+cua agent logs relay:<machine-id> <run-id> -f
+```
+
+You can also create and use Spaces from the Cua Spaces app, the SDK, or your own agent over MCP. See [Agents in a Space](/spaces/guides/agents-in-a-space) and [Create a Space with the SDK](/spaces/guides/create-a-space-with-the-sdk).
+
+## 4. Verify it works
+
+From your Mac:
+
+```bash
+cua spaces ls
+cua agent ls relay:<machine-id>
+```
+
+From the Grok Bot VM:
+
+```bash
+cua host status
+cua doctor
+```
+
+A manual run should start on the Grok Bot and appear in `cua agent ls` for its Space. If the VM is not listed, check `cua host status` on the VM, confirm the host service is running, and verify `cua devices enroll` on your Mac.
+
+## Oneshot prompt for a Grok Bot agent
+
+Paste this into a Grok Bot agent that has shell access to the Linux VM:
+
+```text
+You are configuring this Grok Bot Linux VM as a Cua Space.
+
+Goal: make this VM reachable in Cua Spaces as a remote Space on the operator's Mac.
+
+Ordered steps:
+1. Check for the `cua` command. If missing, install Cua Spaces: curl -fsSL https://cua.ai/install.sh | sh
+2. If this VM has no browser or you are over SSH, run `cua host setup --remote` and stop to give the operator the sign-in code to approve in a browser. Do not paste or store account tokens in chat.
+3. Otherwise run `cua host setup`.
+4. Enable lingering on Linux if needed (`sudo loginctl enable-linger "$USER"`) and confirm `cua host status` and `cua doctor` succeed.
+5. Ask the operator to run `cua spaces ls` on their Mac and confirm this VM appears as `relay:<machine-id>`.
+
+Do not:
+- rename the controller computer or this Space host
+- use Pi-only paths or assume `cua do` relay support exists
+- print secrets, tokens, or the operator's account session
+
+Success checks:
+- `cua host status` shows the host service running
+- `cua doctor` has no blocking errors
+- the operator sees `relay:<machine-id>` in `cua spaces ls` and can start an agent or command in that Space
+```

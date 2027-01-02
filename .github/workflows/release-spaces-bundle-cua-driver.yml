@@ -40,8 +40,10 @@ concurrency:
 
 jobs:
   bundle:
-    # Not a driver tag: nothing to do.
-    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'cua-driver-rs-v')
+    # A release that is not a driver tag has nothing to do; every other run is main's.
+    if: >-
+      (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'cua-driver-rs-v')) ||
+      (github.event_name != 'release' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

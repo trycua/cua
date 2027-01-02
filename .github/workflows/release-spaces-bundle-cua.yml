@@ -32,6 +32,7 @@ concurrency:
 
 jobs:
   bundle:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Generate release GitHub App token

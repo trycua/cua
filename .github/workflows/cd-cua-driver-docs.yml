@@ -12,8 +12,10 @@ name: "CD: Cua Driver Reference Docs"
 # Linux job dumps its own, drops the other two in, and renders every page.
 #
 # A PR (rather than a direct push to main) keeps a human in the loop for the
-# generated-content diff. The App token mirrors the identity the version-bake
-# step in cd-rust-cua-driver.yml already uses for release-time repo writes.
+# generated-content diff. The generating jobs are read-only and hand their files
+# over as an artifact. The `publish` job runs only code from main, treats those
+# files as data, and opens the PR as the release App. A manual run from a branch
+# other than main stops at the artifact, which is enough to preview the output.
 
 on:
   push:
@@ -22,8 +24,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 env:
   CARGO_NET_RETRY: "10"
@@ -85,7 +86,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # full history for git-tag version discovery
-          persist-credentials: false # re-auth with the App token before pushing
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -119,19 +120,51 @@ jobs:
       - name: Regenerate the Linux snapshot and every page
         run: node docs/node_modules/tsx/dist/cli.mjs scripts/docs-generators/runner.ts --library cua-driver
 
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+      - name: Upload the generated reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
+          name: cua-driver-reference
+          path: |
+            docs/content/docs/cua-driver/reference
+            scripts/docs-generators/cli-specs/cua-driver.json
+            scripts/docs-generators/cli-specs/cua-driver-mcp-macos.json
+            scripts/docs-generators/cli-specs/cua-driver-mcp-linux.json
+            scripts/docs-generators/cli-specs/cua-driver-mcp-windows.json
+          if-no-files-found: error
 
-      - name: Open PR with refreshed reference docs
+  publish:
+    name: Open the reference PR
+    needs: regenerate-reference-docs
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Admits main and the release tags only.
+    environment: cua-driver-release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Download the generated reference
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cua-driver-reference
+          path: ${{ runner.temp }}/reference
+
+      # The files belong to the generated commit, so record them on top of it and
+      # carry only that change onto main. Nothing from that commit is executed.
+      - name: Commit the refresh on main
+        id: commit
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GENERATED: ${{ runner.temp }}/reference
         run: |
+          set -euo pipefail
           PATHS=(
             docs/content/docs/cua-driver/reference
             scripts/docs-generators/cli-specs/cua-driver.json
@@ -139,22 +172,63 @@ jobs:
             scripts/docs-generators/cli-specs/cua-driver-mcp-linux.json
             scripts/docs-generators/cli-specs/cua-driver-mcp-windows.json
           )
-          if git diff --quiet -- "${PATHS[@]}"; then
-            echo "Reference docs already up to date; nothing to open."
-            exit 0
+          if [ -n "$(find "$GENERATED" ! -type f ! -type d)" ]; then
+            echo "::error::The generated reference may hold only regular files."
+            exit 1
           fi
+          git config user.name  "trycua-release[bot]"
+          git config user.email "trycua-release[bot]@users.noreply.github.com"
+          MAIN_SHA="$(git rev-parse HEAD)"
+          git fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+          git rm -rq --ignore-unmatch -- "${PATHS[@]}"
+          for path in "${PATHS[@]}"; do
+            mkdir -p "$(dirname "$path")"
+            cp -R "$GENERATED/$path" "$path"
+          done
+          git add -A -- "${PATHS[@]}"
+          changed=false
+          if git diff --cached --quiet; then
+            git checkout -q --detach "$MAIN_SHA"
+          else
+            TITLE="docs(cua-driver): regenerate reference for ${GITHUB_REF_NAME}"
+            git commit -q -m "$TITLE"
+            REFRESH="$(git rev-parse HEAD)"
+            git checkout -q --detach "$MAIN_SHA"
+            git cherry-pick --no-commit -X theirs "$REFRESH"
+            if ! git diff --cached --quiet; then
+              git commit -q -m "$TITLE"
+              changed=true
+            fi
+          fi
+          [ "$changed" = true ] || echo "Reference docs already up to date; nothing to open."
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
+      - name: Generate GitHub App token
+        id: app-token
+        if: steps.commit.outputs.changed == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open PR with refreshed reference docs
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
           BRANCH="docs/cua-driver-reference-${GITHUB_REF_NAME}"
 
           # Push as the release App, not as github-actions[bot].
           . .github/actions/push-generated/git-app-auth.sh
 
-          git config user.name  "trycua-release[bot]"
-          git config user.email "trycua-release[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
-          git add -- "${PATHS[@]}"
-          git commit -m "docs(cua-driver): regenerate reference for ${GITHUB_REF_NAME}"
-          git push -u origin "$BRANCH" --force-with-lease
+          REMOTE_HEAD="$(git ls-remote --heads origin "refs/heads/$BRANCH" | cut -f1)"
+          git push --force-with-lease="refs/heads/$BRANCH:$REMOTE_HEAD" origin "HEAD:refs/heads/$BRANCH"
 
           gh pr create --base main --head "$BRANCH" \
             --title "docs(cua-driver): regenerate reference for ${GITHUB_REF_NAME}" \

@@ -24,13 +24,14 @@ type Output = (Message, Option<Arc<FrameReader>>);
 /// Keep encoding and a stalled stdout off the command path. A reader
 /// reference stays with each queued descriptor across a reconnect.
 fn stdout() -> Result<(mpsc::Sender<Output>, oneshot::Receiver<Result<()>>)> {
-    let (tx, mut rx) = mpsc::channel::<Output>(16);
+    let protocol_out = crate::stdio_guard::protocol_stdout()?;
+    let (tx, mut rx) = mpsc::channel::<Output>(256);
     let (done, drained) = oneshot::channel();
     std::thread::Builder::new()
         .name("cua-mcp-output".into())
         .spawn(move || {
-            let mut drain = || -> Result<()> {
-                let mut out = io::BufWriter::new(io::stdout().lock());
+            let drain = || -> Result<()> {
+                let mut out = io::BufWriter::new(protocol_out);
                 let mut bytes = Vec::new();
                 while let Some((message, frames)) = rx.blocking_recv() {
                     if let Some(value) = to_stdio(message, frames.as_deref(), &mut bytes)? {
@@ -156,7 +157,7 @@ pub async fn proxy(
     let (output, drained) = stdout()?;
     // run_mcp_runtime shuts down in the background when a live session
     // closes with stdin still open. Partial lines survive a push winning select.
-    let mut input = lanes::Lines::new(
+    let mut input = lanes::Lines::new_stdio(
         tokio::io::BufReader::new(tokio::io::stdin()),
         lanes::MAX_COMMAND,
     );
@@ -276,7 +277,7 @@ pub async fn proxy(
                     }
                 }
             }
-            ensure!(pending.len() < 32, "too many outstanding MCP requests");
+            ensure!(pending.len() < 256, "too many outstanding MCP requests");
             pending.push((id.clone(), req.method == "initialize"));
         } else if req.method == "notifications/cancelled" {
             if let Some(id) = req.params.as_ref().and_then(|p| p.get("requestId")) {
@@ -286,9 +287,87 @@ pub async fn proxy(
             continue;
         }
         if let Some(c) = &mut client {
-            c.writer.write_all(&line).await?;
+            let framed = encode_daemon_jsonl_frame(&line)?;
+            c.writer.write_all(&framed).await?;
+            c.writer.flush().await?;
         }
     }
     drop((client, output));
     tokio::time::timeout(std::time::Duration::from_secs(2), drained).await??
+}
+
+fn trim_trailing_line_endings(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Format an inbound MCP frame as a single newline-terminated JSONL line for
+/// the daemon socket. Multi-line `Content-Length` JSON payloads are compacted
+/// so the daemon's line reader never splits one request across lines.
+fn encode_daemon_jsonl_frame(frame: &[u8]) -> Result<Vec<u8>> {
+    let trimmed = trim_trailing_line_endings(frame);
+    let mut out = if trimmed.iter().any(|&b| b == b'\n' || b == b'\r') {
+        match serde_json::from_slice::<Value>(trimmed) {
+            Ok(value) => serde_json::to_vec(&value)?,
+            Err(_) => trimmed
+                .iter()
+                .copied()
+                .filter(|&b| b != b'\n' && b != b'\r')
+                .collect(),
+        }
+    } else {
+        trimmed.to_vec()
+    };
+    out.push(b'\n');
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multiline_content_length_json_compacts_to_single_daemon_jsonl_line() {
+        let pretty = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 42,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"type_text\",\n    \"arguments\": {\n      \"text\": \"line1\\nline2\"\n    }\n  }\n}";
+        let encoded = encode_daemon_jsonl_frame(pretty.as_bytes()).unwrap();
+        assert!(encoded.ends_with(b"\n"));
+        let body = &encoded[..encoded.len() - 1];
+        assert!(!body.contains(&b'\n'));
+        assert!(!body.contains(&b'\r'));
+
+        // Daemon side reads with strict `lanes::Lines::new` and expects exactly one frame.
+        let mut daemon_lines = lanes::Lines::new(encoded.as_slice(), lanes::MAX_COMMAND);
+        let received = daemon_lines.next().await.unwrap().unwrap();
+        assert!(daemon_lines.next().await.unwrap().is_none());
+        let parsed: Value = serde_json::from_slice(&received).unwrap();
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["params"]["arguments"]["text"], "line1\nline2");
+    }
+
+    #[test]
+    fn single_line_and_malformed_frames_stay_single_jsonl_line() {
+        let no_nl = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        assert_eq!(
+            encode_daemon_jsonl_frame(no_nl).unwrap(),
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+        );
+
+        let crlf = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n";
+        assert_eq!(
+            encode_daemon_jsonl_frame(crlf).unwrap(),
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+        );
+
+        let broken_multiline = b"{not-json\r\nstill-broken\n}";
+        let encoded = encode_daemon_jsonl_frame(broken_multiline).unwrap();
+        assert!(encoded.ends_with(b"\n"));
+        assert!(!encoded[..encoded.len() - 1].contains(&b'\n'));
+        assert!(!encoded[..encoded.len() - 1].contains(&b'\r'));
+    }
 }

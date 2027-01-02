@@ -108,6 +108,53 @@ def require_binary_target(path: Path, expected: str) -> None:
         raise ArtifactError(f"wrong-platform binary {path}: expected {expected}, got {actual}")
 
 
+def macho_unsigned_sha256(path: Path) -> str:
+    """Hash a thin 64-bit Mach-O without its code signature.
+
+    Signing replaces the signature at the end of the file and its recorded
+    sizes. Everything else, so all code and data, is covered by this digest.
+    """
+    data = bytearray(path.read_bytes())
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+        raise ArtifactError(f"not a thin little-endian 64-bit Mach-O file: {path}")
+    command_count = struct.unpack_from("<I", data, 16)[0]
+    offset, linkedit, signature = 32, None, None
+    for _ in range(command_count):
+        if offset + 8 > len(data):
+            raise ArtifactError(f"truncated Mach-O load commands: {path}")
+        command, size = struct.unpack_from("<II", data, offset)
+        if size < 8 or offset + size > len(data):
+            raise ArtifactError(f"invalid Mach-O load command: {path}")
+        if command == 0x19 and size >= 72 and data[offset + 8 : offset + 24].rstrip(b"\0") == b"__LINKEDIT":
+            linkedit = offset
+        elif command == 0x1D and size == 16 and signature is None:
+            signature = offset
+        offset += size
+    if linkedit is None or signature is None:
+        raise ArtifactError(f"Mach-O file has no code signature: {path}")
+    start, length = struct.unpack_from("<II", data, signature + 8)
+    if start < offset or start + length != len(data):
+        raise ArtifactError(f"Mach-O code signature is not at the end of the file: {path}")
+    struct.pack_into("<Q", data, linkedit + 32, 0)  # vmsize
+    struct.pack_into("<Q", data, linkedit + 48, 0)  # filesize
+    struct.pack_into("<I", data, signature + 12, 0)  # datasize
+    return hashlib.sha256(data[:start]).hexdigest()
+
+
+def verify_pinned_runtime(path: Path, target_lock: dict[str, Any]) -> None:
+    """Require the pinned runtime, allowing only its macOS signature to differ."""
+    unsigned = target_lock.get("unsigned_sha256")
+    if unsigned is None or sha256(path) == target_lock["sha256"]:
+        verify_file(path, target_lock["sha256"], target_lock["size"])
+        return
+    actual = macho_unsigned_sha256(path)
+    if actual != unsigned:
+        raise ArtifactError(
+            f"re-signed runtime {path} differs from the pinned runtime: "
+            f"expected unsigned SHA-256 {unsigned}, got {actual}"
+        )
+
+
 def confined_file(root: Path, relative: str) -> Path:
     candidate = Path(relative)
     if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts:
@@ -300,7 +347,7 @@ def static_verify(bundle: Path, require_host: bool = True) -> dict[str, Any]:
     runtime_path = confined_file(bundle, runtime_entries[0]["path"])
     if runtime_path.name != target_lock["filename"]:
         raise ArtifactError("runtime filename does not match the pinned target runtime")
-    verify_file(runtime_path, target_lock["sha256"], target_lock["size"])
+    verify_pinned_runtime(runtime_path, target_lock)
     _, runtime, _ = read_model_paths(bundle, target)
     if sha256(runtime) != runtime_entries[0]["sha256"]:
         raise ArtifactError("runtime hash differs between model and artifact manifests")

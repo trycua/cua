@@ -155,6 +155,23 @@ def extract_runtime(
     require_binary_target(destination, target)
 
 
+def codesign(path: Path, identity: str) -> None:
+    """Sign one macOS file with the hardened runtime and a secure timestamp."""
+    for arguments in (
+        ["--force", "--timestamp", "--options", "runtime", "--sign", identity],
+        ["--verify", "--strict", "--verbose=2"],
+    ):
+        result = subprocess.run(
+            ["codesign", *arguments, str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ArtifactError(f"codesign failed for {path.name}: {result.stdout.strip()}")
+
+
 def repository_root() -> Path:
     result = subprocess.run(
         ["git", "-C", str(CRATE_DIR), "rev-parse", "--show-toplevel"],
@@ -198,7 +215,7 @@ def corresponding_source(repo: Path, revision: str, destination: Path) -> None:
     destination.write_bytes(gzip.compress(archive.stdout, compresslevel=9, mtime=0))
 
 
-def model_manifest(lock: dict[str, Any], target: str) -> dict[str, Any]:
+def model_manifest(lock: dict[str, Any], target: str, runtime: Path) -> dict[str, Any]:
     artifacts = {entry["role"]: entry for entry in lock["artifacts"]}
     return {
         "schema_version": 1,
@@ -212,7 +229,7 @@ def model_manifest(lock: dict[str, Any], target: str) -> dict[str, Any]:
         "onnx_runtime": {
             "version": lock["onnx_runtime"]["version"],
             "target": target,
-            "library_sha256": lock["onnx_runtime"]["targets"][target]["sha256"],
+            "library_sha256": sha256(runtime),
             "intra_threads": 2,
         },
         "detector": {
@@ -370,6 +387,8 @@ def assemble(args: argparse.Namespace) -> tuple[Path, Path]:
         raise ArtifactError(f"unsupported target: {args.target}")
     if args.target != host_target():
         raise ArtifactError(f"assembly must run on target host {args.target}; current host is {host_target()}")
+    if args.codesign_identity and not args.target.endswith("-apple-darwin"):
+        raise ArtifactError("--codesign-identity applies only to macOS targets")
     identity = extension_identity({"component": "cua-perception", "version": args.version})
     if args.output.exists():
         raise ArtifactError(f"refusing to overwrite existing output: {args.output}")
@@ -386,6 +405,12 @@ def assemble(args: argparse.Namespace) -> tuple[Path, Path]:
         licenses = bundle / "licenses"
         licenses.mkdir()
         extract_runtime(lock, args.target, args.cache, runtime, licenses)
+        if args.codesign_identity:
+            # A hardened worker loads only libraries signed by its own team, so
+            # the verified Microsoft runtime gets our signature too. Sign before
+            # anything below hashes or runs these files.
+            codesign(worker, args.codesign_identity)
+            codesign(runtime, args.codesign_identity)
         for name in LICENSE_TEXTS:
             shutil.copyfile(CRATE_DIR / "models/licenses" / name, licenses / name)
         models_dir = bundle / "models"
@@ -397,7 +422,7 @@ def assemble(args: argparse.Namespace) -> tuple[Path, Path]:
             destination = bundle / entry["bundle_path"]
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source_material, destination)
-        write_json(bundle / "model-manifest.json", model_manifest(lock, args.target))
+        write_json(bundle / "model-manifest.json", model_manifest(lock, args.target, runtime))
         shutil.copyfile(CRATE_DIR / "models/THIRD_PARTY_NOTICES.md", bundle / "THIRD_PARTY_NOTICES.md")
         shutil.copyfile(CRATE_DIR / "models/SOURCE_OFFER.md", bundle / "SOURCE_OFFER.md")
         write_json(bundle / "model-ledger.json", model_ledger(lock))
@@ -478,6 +503,10 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--codesign-identity", default="",
+        help="macOS signing identity for the worker and the runtime; empty keeps their original signatures",
+    )
     args = parser.parse_args()
     try:
         bundle, archive = assemble(args)

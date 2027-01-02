@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
+import subprocess
 from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -110,6 +113,126 @@ def test_inputs_cover_every_target_and_publish_only_on_tag_runs() -> None:
     assert "scripts/install" not in run_text(job)
     assert "bind-source" in run_text(job) and "perception_release.py validate" in run_text(job)
     assert "--require-hashes" in run_text(job)
+
+
+MACOS_RELEASE = "needs.resolve.outputs.publish == 'true' && runner.os == 'macOS'"
+MACOS_FILES = ["cua-perception", "libonnxruntime.dylib"]
+
+
+def input_steps() -> tuple[list[str], dict[str, Any]]:
+    steps = workflow()["jobs"]["input"]["steps"]
+    return [step.get("name", "") for step in steps], {step.get("name", ""): step for step in steps}
+
+
+def test_macos_files_are_signed_then_notarized_and_never_modified_afterwards() -> None:
+    """0.2.4 shipped a worker with only the linker's ad hoc signature."""
+    names, steps = input_steps()
+    order = [
+        "Build the native worker",
+        "Verify the macOS signing team",
+        "Import code-signing certificate",
+        "Assemble and execute native health, self-test, and real parse",
+        "Convert sealed assembler evidence to candidate input",
+        "Notarize the signed macOS files",
+        "Preserve exact candidate packaging input",
+    ]
+    positions = [names.index(name) for name in order]
+    assert positions == sorted(positions)
+    # Nothing runs between notarization and the upload.
+    assert positions[-1] == positions[-2] + 1
+    for name in (order[1], order[2], order[5]):
+        assert steps[name]["if"] == MACOS_RELEASE
+        assert not steps[name].get("continue-on-error")
+    assert "YCK386LBJ7" in steps[order[1]]["run"]
+
+    assemble = steps[order[3]]
+    assert assemble["env"]["CODESIGN_IDENTITY"] == (
+        f"${{{{ {MACOS_RELEASE} && format('Developer ID Application: {{0}} ({{1}})', "
+        "secrets.DEVELOPER_NAME, secrets.TEAM_ID) || '' }}"
+    )
+    assert '--codesign-identity "$CODESIGN_IDENTITY"' in assemble["run"]
+
+    script = steps[order[5]]["run"]
+    assert re.search(r"FILES=\((.+)\)", script).group(1).split() == MACOS_FILES
+    lock = json.loads((
+        ROOT / "libs/cua-driver/rust/crates/cua-perception/scripts/artifacts.lock.json"
+    ).read_text())["onnx_runtime"]["targets"]["aarch64-apple-darwin"]
+    assert [lock["worker_filename"], lock["filename"]] == MACOS_FILES
+    changes = re.compile(r"--sign\b|--force\b|--remove-signature|\b(strip|lipo|install_name_tool|vtool)\b")
+    candidate = yaml.safe_load(
+        (ROOT / ".github/workflows/cd-cua-perception-candidate.yml").read_text()
+    )
+    jobs = workflow()["jobs"]
+    later = [run_text(job) for job in (*candidate["jobs"].values(), jobs["verify"], jobs["release"])]
+    for text in (script, *later):
+        assert not changes.search(text)
+
+
+def test_apple_secrets_reach_only_the_macos_release_steps() -> None:
+    apple = re.compile(r"secrets\.(APPLICATION_CERT_BASE64|CERT_PASSWORD|APPLE_ID|APP_SPECIFIC_PASSWORD|DEVELOPER_NAME|TEAM_ID)")
+    for name, job in workflow()["jobs"].items():
+        for step in job.get("steps", []):
+            if apple.search(json.dumps(step)):
+                assert name == "input"
+                assert step.get("if") == MACOS_RELEASE or MACOS_RELEASE in step["env"]["CODESIGN_IDENTITY"]
+
+
+@pytest.mark.parametrize(
+    ("log", "submit_status", "unnotarized", "passes"),
+    [
+        ("  status: Accepted", 0, "", True),
+        ("  status: Invalid", 0, "", False),  # notarytool can exit 0 here
+        ("Current status: In Progress...", 0, "", False),
+        ("  status: Accepted", 1, "", False),
+        ("  status: Accepted", 0, "cua-perception", False),
+        ("  status: Accepted", 0, "libonnxruntime.dylib", False),
+    ],
+)
+def test_notarization_step_fails_closed(
+    tmp_path: Path, log: str, submit_status: int, unnotarized: str, passes: bool
+) -> None:
+    """Run the step with fake Apple tools."""
+    script = input_steps()[1]["Notarize the signed macOS files"]["run"]
+    script = script.replace("/usr/bin/ditto", "ditto")
+    (tmp_path / "perception-input").mkdir()
+    for name in MACOS_FILES:
+        (tmp_path / "perception-input" / name).write_text(name)
+    tools = """
+ditto() { (cd notarize && ls) > submitted.txt; : > notarize.zip; }
+xcrun() { [ "$1 $2 $3" = "notarytool submit notarize.zip" ] && echo "$LOG" && return "$SUBMIT_STATUS"; }
+sleep() { :; }
+codesign() {
+  [ "$1 $2 $3" = "-vvv -R=notarized --check-notarization" ] && [ "$4" != "perception-input/$UNNOTARIZED" ]
+}
+"""
+    result = subprocess.run(
+        ["bash", "-ec", tools + script],
+        cwd=tmp_path,
+        env={
+            "PATH": "/usr/bin:/bin", "LOG": log, "SUBMIT_STATUS": str(submit_status),
+            "UNNOTARIZED": unnotarized or "none",
+            "APPLE_ID": "x", "TEAM_ID": "x", "APP_SPECIFIC_PASSWORD": "x",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == passes, result.stdout + result.stderr
+    assert (tmp_path / "submitted.txt").read_text().split() == MACOS_FILES
+    if unnotarized:
+        assert f"{unnotarized} is not notarized" in result.stdout
+
+
+def test_release_requires_signed_and_notarized_macos_binaries_in_the_archive() -> None:
+    steps = workflow()["jobs"]["verify"]["steps"]
+    gate = next(
+        step for step in steps
+        if step.get("name") == "Verify that every packaged macOS binary is signed and notarized"
+    )
+    assert gate["if"] == "runner.os == 'macOS'"
+    assert not gate.get("continue-on-error")
+    assert "verify_cua_perception_release_signatures.py" in gate["run"]
+    assert '"signed/cua-perception-$VERSION-$TARGET.tar.gz"' in gate["run"]
+    assert "verify" in needs(workflow()["jobs"]["release"])
 
 
 def test_candidate_reuses_the_reviewed_signing_workflow_for_the_tag() -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import struct
 import sys
 import tarfile
 import tempfile
@@ -19,9 +20,11 @@ from artifact_tooling import (  # noqa: E402
     LOCK_PATH,
     binary_target,
     extension_identity,
+    macho_unsigned_sha256,
     sha256,
     static_verify,
     verify_corresponding_sources,
+    verify_pinned_runtime,
 )
 import assemble_bundle  # noqa: E402
 import verify_bundle  # noqa: E402
@@ -56,7 +59,62 @@ def macos_arm64_header() -> bytes:
     return b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + b"\0" * 56
 
 
+def signed_macho(signature: bytes, code: bytes = b"code" * 8) -> bytes:
+    """A thin arm64 Mach-O with a __LINKEDIT segment that ends in ``signature``."""
+    start = 32 + 72 + 16 + len(code)
+    linkedit = struct.pack(
+        "<II16sQQQQIIII", 0x19, 72, b"__LINKEDIT", 0, 0x4000 + len(signature),
+        start, len(signature), 1, 1, 0, 0,
+    )
+    return (
+        struct.pack("<4sIIIIIII", b"\xcf\xfa\xed\xfe", 0x0100000C, 0, 6, 2, 88, 0, 0)
+        + linkedit
+        + struct.pack("<IIII", 0x1D, 16, start, len(signature))
+        + code
+        + signature
+    )
+
+
 class ArtifactToolingTests(unittest.TestCase):
+    def test_resigned_runtime_may_differ_from_the_pin_only_in_its_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary) / "libonnxruntime.dylib"
+            write(runtime, signed_macho(b"microsoft-signature"))
+            pin = {
+                "sha256": sha256(runtime),
+                "size": runtime.stat().st_size,
+                "unsigned_sha256": macho_unsigned_sha256(runtime),
+            }
+            verify_pinned_runtime(runtime, pin)
+            write(runtime, signed_macho(b"cua-signature"))
+            self.assertNotEqual(sha256(runtime), pin["sha256"])
+            verify_pinned_runtime(runtime, pin)
+            # Platforms without an unsigned pin accept only the exact bytes.
+            with self.assertRaisesRegex(ArtifactError, "mismatch"):
+                verify_pinned_runtime(runtime, {key: pin[key] for key in ("sha256", "size")})
+            for changed, message in (
+                (signed_macho(b"cua-signature", b"evil" * 8), "differs from the pinned runtime"),
+                (signed_macho(b"cua-signature") + b"tail", "not at the end"),
+                (linux_header(), "not a thin"),
+                (macos_arm64_header(), "no code signature"),
+            ):
+                write(runtime, changed)
+                with self.assertRaisesRegex(ArtifactError, message):
+                    verify_pinned_runtime(runtime, pin)
+
+    def test_codesign_uses_the_hardened_runtime_and_fails_closed(self) -> None:
+        with mock.patch("assemble_bundle.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            assemble_bundle.codesign(Path("worker"), "Developer ID Application: X (Y)")
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ["codesign", "--force", "--timestamp", "--options", "runtime", "--sign",
+                 "Developer ID Application: X (Y)", "worker"],
+                ["codesign", "--verify", "--strict", "--verbose=2", "worker"],
+            ])
+            run.return_value = mock.Mock(returncode=1, stdout="no identity found")
+            with self.assertRaisesRegex(ArtifactError, "no identity found"):
+                assemble_bundle.codesign(Path("worker"), "missing")
+
     def test_runtime_notice_members_sit_beside_each_pinned_runtime_library(self) -> None:
         lock = json.loads(assemble_bundle.LOCK_PATH.read_text(encoding="utf-8"))
         for target, target_lock in lock["onnx_runtime"]["targets"].items():
@@ -269,6 +327,18 @@ class ArtifactToolingTests(unittest.TestCase):
                 extension_identity(invalid)
 
     def test_assembly_exercises_validated_identity_before_sealing_manifest(self) -> None:
+        self.assemble_fixture("x86_64-unknown-linux-gnu", "", ["exercise", "static-verify", "archive"])
+
+    def test_macos_assembly_signs_both_binaries_before_hashing_and_running_them(self) -> None:
+        self.assemble_fixture("aarch64-apple-darwin", "identity", [
+            "sign cua-perception", "sign libonnxruntime.so", "exercise", "static-verify", "archive",
+        ])
+
+    def test_signing_identity_is_refused_for_other_platforms(self) -> None:
+        with self.assertRaisesRegex(ArtifactError, "only to macOS"):
+            self.assemble_fixture("x86_64-unknown-linux-gnu", "identity", [])
+
+    def assemble_fixture(self, target: str, identity: str, expected_events: list[str]) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             inputs = root / "inputs"
@@ -297,7 +367,6 @@ class ArtifactToolingTests(unittest.TestCase):
                     }
                 )
 
-            target = "x86_64-unknown-linux-gnu"
             lock = {
                 "onnx_runtime": {
                     "version": "1.26.0",
@@ -331,8 +400,14 @@ class ArtifactToolingTests(unittest.TestCase):
                 source_sha="a" * 40,
                 version="1.2.3",
                 output=output,
+                codesign_identity=identity,
             )
             events = []
+
+            def fake_codesign(path, signer):
+                self.assertEqual(signer, identity)
+                write(path, path.read_bytes() + b"-signed")
+                events.append(f"sign {path.name}")
 
             def fake_extract_runtime(_lock, _target, _cache, destination, licenses):
                 write(destination, b"runtime")
@@ -347,6 +422,10 @@ class ArtifactToolingTests(unittest.TestCase):
                 self.assertEqual(known_answer, bundle / "verification/known-answer.png")
                 self.assertEqual(identity, ("cua-perception", "1.2.3"))
                 self.assertFalse((bundle / "artifact-manifest.json").exists())
+                model = json.loads((bundle / "model-manifest.json").read_text(encoding="utf-8"))
+                runtime = bundle / "libonnxruntime.so"
+                self.assertEqual(runtime.read_bytes(), b"runtime-signed" if args.codesign_identity else b"runtime")
+                self.assertEqual(model["onnx_runtime"]["library_sha256"], sha256(runtime))
                 for name in ("health", "self-test", "real-parse"):
                     write(report_dir / f"{name}.json", f"{name}\n".encode())
                 events.append("exercise")
@@ -394,6 +473,7 @@ class ArtifactToolingTests(unittest.TestCase):
                 mock.patch("assemble_bundle.require_binary_target"),
                 mock.patch("assemble_bundle.repository_root", return_value=root),
                 mock.patch("assemble_bundle.extract_runtime", side_effect=fake_extract_runtime),
+                mock.patch("assemble_bundle.codesign", side_effect=fake_codesign),
                 mock.patch(
                     "assemble_bundle.corresponding_source",
                     side_effect=fake_corresponding_source,
@@ -409,7 +489,7 @@ class ArtifactToolingTests(unittest.TestCase):
 
             self.assertEqual(bundle, output)
             self.assertEqual(archive, root / f"cua-perception-1.2.3-{target}.tar.gz")
-            self.assertEqual(events, ["exercise", "static-verify", "archive"])
+            self.assertEqual(events, expected_events)
 
     def test_installed_verification_uses_identity_from_final_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

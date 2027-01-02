@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -12,24 +11,15 @@ use clipboard_rs::{
     common::RustImage, Clipboard, ClipboardContent, ClipboardContext, ContentFormat,
 };
 use cua_driver_core::clipboard::ClipboardBackend;
-use wl_clipboard_rs::{
-    copy::{self, MimeSource, MimeType, Options, Source},
-    paste::{self, ClipboardType, Seat},
-};
 
 use crate::clipboard_file;
 use crate::wayland::{probe_data_control, DataControlSupport};
 
 const WAYLAND_INIT_TIMEOUT: Duration = Duration::from_millis(250);
 
-enum Backend {
-    Wayland,
-    X11(ClipboardContext),
-}
-
 #[derive(Default)]
 pub struct LinuxClipboard {
-    backend: Mutex<Option<Backend>>,
+    context: Mutex<Option<ClipboardContext>>,
 }
 
 impl LinuxClipboard {
@@ -37,16 +27,26 @@ impl LinuxClipboard {
         Self::default()
     }
 
-    fn with_backend<T>(&self, op: impl FnOnce(&Backend) -> Result<T, String>) -> Result<T, String> {
+    fn with_context<T>(
+        &self,
+        op: impl FnOnce(&ClipboardContext) -> clipboard_rs::Result<T>,
+    ) -> Result<T, String> {
         let mut guard = self
-            .backend
+            .context
             .lock()
             .map_err(|_| "clipboard lock was poisoned".to_owned())?;
-        let backend = match guard.as_ref() {
-            Some(backend) => backend,
-            None => guard.insert(init_backend(WAYLAND_INIT_TIMEOUT)?),
+        let context = match guard.as_ref() {
+            Some(context) => context,
+            None => {
+                if let DataControlSupport::Stalled(message) =
+                    probe_wayland_env(WAYLAND_INIT_TIMEOUT)
+                {
+                    return Err(message);
+                }
+                guard.insert(ClipboardContext::new().map_err(|e| e.to_string())?)
+            }
         };
-        op(backend)
+        op(context).map_err(|e| e.to_string())
     }
 }
 
@@ -71,53 +71,6 @@ fn probe_wayland_env(timeout: Duration) -> DataControlSupport {
     probe_data_control(&socket, timeout)
 }
 
-fn init_backend(timeout: Duration) -> Result<Backend, String> {
-    match probe_wayland_env(timeout) {
-        DataControlSupport::Supported => Ok(Backend::Wayland),
-        DataControlSupport::Stalled(message) => Err(message),
-        DataControlSupport::Unavailable => ClipboardContext::new()
-            .map(Backend::X11)
-            .map_err(|e| e.to_string()),
-    }
-}
-
-fn wayland_write(sources: Vec<MimeSource>) -> Result<(), String> {
-    let mut opts = Options::new();
-    opts.foreground(false);
-    opts.clipboard(copy::ClipboardType::Regular);
-    opts.copy_multi(sources).map_err(|e| e.to_string())
-}
-
-fn wayland_available_formats() -> Result<Vec<String>, String> {
-    paste::get_mime_types(ClipboardType::Regular, Seat::Unspecified)
-        .map(|mimes| mimes.into_iter().collect())
-        .map_err(|e| e.to_string())
-}
-
-fn wayland_read_text() -> Result<Option<String>, String> {
-    let Ok(mimes) = paste::get_mime_types(ClipboardType::Regular, Seat::Unspecified) else {
-        return Ok(None);
-    };
-    if !mimes.iter().any(|m| m.starts_with("text/plain")) {
-        return Ok(None);
-    }
-    match paste::get_contents(
-        ClipboardType::Regular,
-        Seat::Unspecified,
-        paste::MimeType::Text,
-    ) {
-        Ok((mut pipe, _)) => {
-            let mut buffer = Vec::new();
-            pipe.read_to_end(&mut buffer).map_err(|e| e.to_string())?;
-            String::from_utf8(buffer)
-                .map(Some)
-                .map_err(|e| e.to_string())
-        }
-        Err(paste::Error::ClipboardEmpty | paste::Error::NoMimeType) => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
 fn absolute_existing_file(path: &str) -> Result<PathBuf, String> {
     let path = Path::new(path);
     if !path.is_absolute() {
@@ -132,73 +85,38 @@ fn absolute_existing_file(path: &str) -> Result<PathBuf, String> {
 
 impl ClipboardBackend for LinuxClipboard {
     fn available_formats(&self) -> Result<Vec<String>, String> {
-        self.with_backend(|backend| match backend {
-            Backend::Wayland => wayland_available_formats(),
-            Backend::X11(ctx) => ctx.available_formats().map_err(|e| e.to_string()),
-        })
+        self.with_context(Clipboard::available_formats)
     }
 
     fn read_text(&self) -> Result<Option<String>, String> {
-        self.with_backend(|backend| match backend {
-            Backend::Wayland => wayland_read_text(),
-            Backend::X11(ctx) => {
-                if ctx.has(ContentFormat::Text) {
-                    ctx.get_text().map(Some).map_err(|e| e.to_string())
-                } else {
-                    Ok(None)
-                }
+        self.with_context(|ctx| {
+            if ctx.has(ContentFormat::Text) {
+                ctx.get_text().map(Some)
+            } else {
+                Ok(None)
             }
         })
     }
 
     fn write_text(&self, text: String) -> Result<(), String> {
-        self.with_backend(|backend| match backend {
-            Backend::Wayland => wayland_write(vec![MimeSource {
-                source: Source::Bytes(text.into_bytes().into_boxed_slice()),
-                mime_type: MimeType::Text,
-            }]),
-            Backend::X11(ctx) => ctx.set_text(text).map_err(|e| e.to_string()),
-        })
+        self.with_context(|ctx| ctx.set_text(text))
     }
 
     fn write_image(&self, absolute_path: &str) -> Result<(), String> {
         let path = absolute_existing_file(absolute_path)?;
         let image = clipboard_rs::RustImageData::from_path(&path.to_string_lossy())
             .map_err(|e| e.to_string())?;
-        self.with_backend(|backend| match backend {
-            Backend::Wayland => {
-                let bytes = image.to_png().map_err(|e| e.to_string())?;
-                wayland_write(vec![MimeSource {
-                    source: Source::Bytes(bytes.get_bytes().into()),
-                    mime_type: MimeType::Specific("image/png".to_owned()),
-                }])
-            }
-            Backend::X11(ctx) => ctx.set_image(image).map_err(|e| e.to_string()),
-        })
+        self.with_context(|ctx| ctx.set_image(image))
     }
 
     fn write_file_url(&self, absolute_path: &str) -> Result<(), String> {
         // Not `set_files`: it writes the path into the URI without encoding it.
         let path = absolute_existing_file(absolute_path)?;
-        let formats = clipboard_file::formats(&path)?;
-        self.with_backend(|backend| match backend {
-            Backend::Wayland => wayland_write(
-                formats
-                    .into_iter()
-                    .map(|(target, contents)| MimeSource {
-                        source: Source::Bytes(contents.into_boxed_slice()),
-                        mime_type: MimeType::Specific(target.to_owned()),
-                    })
-                    .collect(),
-            ),
-            Backend::X11(ctx) => {
-                let contents = formats
-                    .into_iter()
-                    .map(|(target, contents)| ClipboardContent::Other(target.to_owned(), contents))
-                    .collect();
-                ctx.set(contents).map_err(|e| e.to_string())
-            }
-        })
+        let contents = clipboard_file::formats(&path)?
+            .into_iter()
+            .map(|(target, contents)| ClipboardContent::Other(target.to_owned(), contents))
+            .collect();
+        self.with_context(|ctx| ctx.set(contents))
     }
 }
 
@@ -207,12 +125,12 @@ mod tests {
     use super::*;
     use crate::test_env::{assert_passes, child, Xvfb};
     use crate::wayland::fake_pointer::{global_event, message, word};
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::time::Instant;
 
     fn assert_empty(backend: &LinuxClipboard) {
-        assert!(backend.backend.lock().unwrap().is_none());
+        assert!(backend.context.lock().unwrap().is_none());
     }
 
     #[test]
@@ -309,7 +227,7 @@ mod tests {
             let (client, _server) = UnixStream::pair().unwrap();
             std::env::set_var("WAYLAND_SOCKET", client.into_raw_fd().to_string());
             let started = Instant::now();
-            let err = LinuxClipboard::new().write_text("x".into()).unwrap_err();
+            let err = LinuxClipboard::new().with_context(|_| Ok(())).unwrap_err();
             assert!(err.contains("WAYLAND_SOCKET"), "{err}");
             assert!(started.elapsed() < Duration::from_millis(100));
             return;
@@ -318,7 +236,7 @@ mod tests {
             socket2::SockRef::from(&listener).listen(0).unwrap();
             let _queued = UnixStream::connect(&path).unwrap();
             let started = Instant::now();
-            let err = LinuxClipboard::new().write_text("x".into()).unwrap_err();
+            let err = LinuxClipboard::new().with_context(|_| Ok(())).unwrap_err();
             assert!(err.contains("Wayland clipboard probe"), "{err}");
             assert!(started.elapsed() < Duration::from_millis(800));
             return;
@@ -331,28 +249,30 @@ mod tests {
             let mut requests = [0; 24];
             silent.read_exact(&mut requests).unwrap();
             assert_eq!(silent.read(&mut [0]).unwrap(), 0);
-            let live = listener.accept().unwrap().0;
-            answer_registry(live, true);
+            for _ in 0..2 {
+                let live = listener.accept().unwrap().0;
+                answer_registry(live, true);
+            }
             assert_no_more_connections(&listener);
         });
         let backend = LinuxClipboard::new();
         let started = Instant::now();
-        let err = backend.write_text("never sent".into()).unwrap_err();
+        let err = backend.with_context(|_| Ok(())).unwrap_err();
         assert_eq!(err, "Wayland clipboard initialization timed out");
         assert!(started.elapsed() < Duration::from_millis(800));
         assert_empty(&backend);
         assert!(backend
-            .with_backend(|b| Ok(matches!(b, Backend::Wayland)))
+            .with_context(|ctx| Ok(matches!(ctx, ClipboardContext::Wayland(_))))
             .unwrap());
         assert_eq!(
             backend
-                .with_backend::<()>(|_| Err("operation failed".into()))
+                .with_context::<()>(|_| Err("operation failed".into()))
                 .unwrap_err(),
             "operation failed"
         );
         assert!(matches!(
-            backend.backend.lock().unwrap().as_ref(),
-            Some(Backend::Wayland)
+            backend.context.lock().unwrap().as_ref(),
+            Some(ClipboardContext::Wayland(_))
         ));
         server.join().unwrap();
     }
@@ -373,16 +293,16 @@ mod tests {
         for _ in 0..12 {
             let _ = backend.available_formats();
             assert!(matches!(
-                backend.backend.lock().unwrap().as_ref(),
-                Some(Backend::X11(_))
+                backend.context.lock().unwrap().as_ref(),
+                Some(ClipboardContext::X11(_))
             ));
         }
         assert!(backend
-            .with_backend::<()>(|_| Err("operation failed".into()))
+            .with_context::<()>(|_| Err("operation failed".into()))
             .is_err());
         assert!(matches!(
-            backend.backend.lock().unwrap().as_ref(),
-            Some(Backend::X11(_))
+            backend.context.lock().unwrap().as_ref(),
+            Some(ClipboardContext::X11(_))
         ));
         round_trip_text_and_file(&backend);
     }
@@ -425,7 +345,11 @@ mod tests {
         assert_passes(&mut run(runtime, "closed"));
         let listener = wayland_listener(runtime.join("no-data-control"));
         std::thread::scope(|scope| {
-            scope.spawn(|| answer_registry(listener.accept().unwrap().0, false));
+            scope.spawn(|| {
+                for _ in 0..2 {
+                    answer_registry(listener.accept().unwrap().0, false);
+                }
+            });
             assert_passes(&mut run(runtime, "no-data-control"));
         });
         assert_no_more_connections(&listener);
@@ -442,7 +366,7 @@ mod tests {
     fn native_clipboard_round_trips_text_on_wayland() {
         let backend = LinuxClipboard::new();
         assert!(backend
-            .with_backend(|b| Ok(matches!(b, Backend::Wayland)))
+            .with_context(|ctx| Ok(matches!(ctx, ClipboardContext::Wayland(_))))
             .unwrap());
         round_trip_text_and_file(&backend);
     }
@@ -463,26 +387,7 @@ mod tests {
         backend.write_file_url(file).unwrap();
         let uri = url::Url::from_file_path(file).unwrap().to_string();
         assert!(uri.ends_with("/Invoice%20%2342.txt"), "{uri}");
-        let files = backend
-            .with_backend(|b| match b {
-                Backend::Wayland => {
-                    let (mut pipe, _) = paste::get_contents(
-                        ClipboardType::Regular,
-                        Seat::Unspecified,
-                        paste::MimeType::Specific("text/uri-list"),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let mut buf = Vec::new();
-                    pipe.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                    Ok(String::from_utf8_lossy(&buf)
-                        .lines()
-                        .map(|l| l.trim_end_matches('\r').to_owned())
-                        .filter(|l| l.starts_with("file://"))
-                        .collect())
-                }
-                Backend::X11(ctx) => ctx.get_files().map_err(|e| e.to_string()),
-            })
-            .unwrap();
+        let files = backend.with_context(Clipboard::get_files).unwrap();
         assert_eq!(files, [uri]);
         assert_eq!(backend.read_text().unwrap().as_deref(), Some(file));
         let offered = backend.available_formats().unwrap();

@@ -1158,11 +1158,13 @@ pub fn drag_background(
 /// settle positions the pointer before press, and each `Dragged` event carries
 /// per-step integer `MOUSE_EVENT_DELTA_X`/`MOUSE_EVENT_DELTA_Y` values.
 /// `observe` gets every pointer position, so the cursor overlay follows the
-/// same path and cadence.
+/// same path and cadence. `before_down` runs right before the button goes down;
+/// an error from it cancels the drag.
 pub fn drag_foreground(
     prompt: PromptInput,
     drag: Drag<'_>,
     mut observe: impl FnMut(f64, f64),
+    before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         drag.waypoints.len() >= 2,
@@ -1185,8 +1187,10 @@ pub fn drag_foreground(
             || dispatch.admit(),
             |spec| {
                 let point = CGPoint::new(spec.point.0, spec.point.1);
-                if spec.kind == PointerKind::Up {
-                    sleep(Duration::from_millis(50));
+                match spec.kind {
+                    PointerKind::Down => before_down()?,
+                    PointerKind::Up => sleep(Duration::from_millis(50)),
+                    _ => {}
                 }
                 let (button, click_state) = match spec.kind {
                     PointerKind::Move => (PointerButton::Left, 0),
@@ -1999,7 +2003,8 @@ mod tests {
         ] {
             let capture = Capture::start(true);
             let mut observed = Vec::new();
-            drag_foreground(PromptInput::Allow, path, |x, y| observed.push((x, y))).unwrap();
+            let observe = |x, y| observed.push((x, y));
+            drag_foreground(PromptInput::Allow, path, observe, &|| Ok(())).unwrap();
 
             assert_eq!(
                 capture.warps(),
@@ -2350,6 +2355,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_before_a_drag_never_presses_the_button() {
+        let capture = Capture::start(true);
+        let path = window_drag((5.0, 5.0), (6.0, 6.0), 1);
+        let outside = || -> anyhow::Result<()> { anyhow::bail!("the drop point is outside") };
+        let sent = drag_foreground(PromptInput::Allow, path, |_, _| {}, &outside);
+        assert!(sent.unwrap_err().to_string().contains("outside"));
+        assert_eq!(
+            capture.posted(),
+            [Posted::new("MouseMoved", PostRoute::Hid, 0)]
+        );
+    }
+
+    #[test]
     fn window_less_right_click_posts_one_down_up_pair() {
         let capture = Capture::start(true);
         click(
@@ -2633,10 +2651,11 @@ mod tests {
             }),
             ("drag_foreground", |prompt| {
                 let path = drag(Aim::desktop(5.0, 5.0), Aim::desktop(6.0, 6.0));
-                drag_foreground(prompt, path, |_, _| {})
+                drag_foreground(prompt, path, |_, _| {}, &|| Ok(()))
             }),
             ("drag_foreground (window)", |prompt| {
-                drag_foreground(prompt, window_drag((5.0, 5.0), (6.0, 6.0), 1), |_, _| {})
+                let path = window_drag((5.0, 5.0), (6.0, 6.0), 1);
+                drag_foreground(prompt, path, |_, _| {}, &|| Ok(()))
             }),
         ];
         let _prompt = PromptShown::start();
@@ -2683,7 +2702,7 @@ mod tests {
                 window_drag(from, to, 1),
             ] {
                 let capture = Capture::start(true);
-                let result = drag_foreground(PromptInput::Refuse, path, |_, _| {});
+                let result = drag_foreground(PromptInput::Refuse, path, |_, _| {}, &|| Ok(()));
                 let error = result.expect_err("a drag onto or off a prompt is refused");
                 assert!(Refusal::from(error).is(RefusalCode::SecurityPromptProtected));
                 assert!(capture.posted().is_empty(), "{from:?}->{to:?} posted");
@@ -2696,6 +2715,7 @@ mod tests {
             PromptInput::Refuse,
             drag(Aim::desktop(10.0, 10.0), Aim::desktop(20.0, 20.0)),
             |_, _| {},
+            &|| Ok(()),
         )
         .unwrap();
         assert!(!capture.posted().is_empty());

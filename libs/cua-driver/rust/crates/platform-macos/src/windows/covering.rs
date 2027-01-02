@@ -309,7 +309,7 @@ fn popup_candidate_at(window: &WindowDescription, pid: i32, x: f64, y: f64) -> b
         && bounds_contain_point(b, x, y)
 }
 
-fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
+pub(crate) fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
     x.is_finite()
         && y.is_finite()
         && x >= bounds.x
@@ -375,10 +375,7 @@ fn press_cover_in(
     let windows = windows();
     let belongs = |id: u32| {
         let popup = |w: &WindowDescription| w.window_id == id && popup_candidate_at(w, pid, x, y);
-        windows.iter().any(popup)
-            || std::iter::successors(parent_of(id), |parent| parent_of(*parent))
-                .take(MAX_POPUP_HIT_DEPTH)
-                .any(|parent| parent == target)
+        windows.iter().any(popup) || attached_to(id, target, &parent_of)
     };
     if hit.is_some_and(&belongs) {
         return Cover::Uncovered;
@@ -388,6 +385,42 @@ fn press_cover_in(
         Cover::Covered(by) if belongs(by.id as u32) => Cover::Uncovered,
         cover => cover,
     }
+}
+
+/// Whether window `id` hangs off `target`, as a sheet or a child window does.
+fn attached_to(id: u32, target: u32, parent_of: impl Fn(u32) -> Option<u32>) -> bool {
+    std::iter::successors(parent_of(id), |parent| parent_of(*parent))
+        .take(MAX_POPUP_HIT_DEPTH)
+        .any(|parent| parent == target)
+}
+
+/// Whether a point outside `target`'s frame can't be on a surface of its own
+/// either: no popup or menu of `pid` and no window attached to `target` shows
+/// there. A target that is not on screen hides its surfaces too, so nothing is
+/// known before it comes forward.
+pub(crate) fn outside_own_surfaces(pid: i32, target: u32, x: f64, y: f64) -> bool {
+    outside_own_surfaces_in(
+        &on_screen_descriptions_shared(),
+        (pid, target),
+        (x, y),
+        crate::input::skylight::window_parent_id,
+    )
+}
+
+fn outside_own_surfaces_in(
+    windows: &[WindowDescription],
+    (pid, target): (i32, u32),
+    (x, y): (f64, f64),
+    parent_of: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    let shown = |w: &WindowDescription| w.window_id == target && w.is_on_screen;
+    let own = |w: &WindowDescription| {
+        popup_candidate_at(w, pid, x, y)
+            || (is_visible_window(w)
+                && bounds_contain_point(&w.bounds, x, y)
+                && attached_to(w.window_id, target, &parent_of))
+    };
+    windows.iter().any(shown) && !windows.iter().any(own)
 }
 
 fn covering_in(
@@ -522,6 +555,47 @@ mod tests {
             covered_by(&sibling),
             "attached to another window"
         );
+    }
+
+    #[test]
+    fn a_point_outside_the_target_counts_only_on_a_surface_of_its_own() {
+        let titled = |id, pid, x| WindowDescription {
+            title: "Document".into(),
+            ..cover_window(id, pid, 0, 1.0, x)
+        };
+        let target = titled(7, 42, 0.0);
+        let outside = |beside: &WindowDescription, parent: Option<(u32, u32)>| {
+            outside_own_surfaces_in(
+                &[beside.clone(), target.clone()],
+                (42, 7),
+                (150.0, 50.0),
+                |id| parent.filter(|(child, _)| *child == id).map(|(_, of)| of),
+            )
+        };
+        // Another app's window, or another document of the same app.
+        assert!(outside(&titled(3, 40, 100.0), None));
+        assert!(outside(&titled(9, 42, 100.0), None));
+        assert!(outside(&titled(9, 42, 100.0), Some((9, 6))));
+        // Its own menu reaches past the frame, and so does an attached window.
+        let menu = cover_window(8, 42, MENU_WINDOW_LAYER, 1.0, 100.0);
+        assert!(!outside(&menu, None));
+        assert!(!outside(&titled(9, 42, 100.0), Some((9, 7))));
+        // They count only at the point, and only while they show.
+        assert!(outside(
+            &cover_window(8, 42, MENU_WINDOW_LAYER, 1.0, 300.0),
+            None
+        ));
+        assert!(outside(
+            &cover_window(8, 42, MENU_WINDOW_LAYER, 0.0, 100.0),
+            None
+        ));
+        // Nothing is known about the surfaces of a target that is not shown.
+        let away = WindowDescription {
+            is_on_screen: false,
+            ..target.clone()
+        };
+        let unknown = outside_own_surfaces_in(&[away], (42, 7), (150.0, 50.0), |_| None);
+        assert!(!unknown);
     }
 
     #[test]

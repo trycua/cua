@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.29.3...cua-spacesd-v0.29.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cua-relay:** make account erasure durable before erasing its stores ([#12024](https://github.com/trycua/cua/issues/12024)) ([ef82ad1](https://github.com/trycua/cua/commit/ef82ad169857576552076c8144566e51ef141e58))
+
 ## [0.29.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.29.2...cua-spacesd-v0.29.3) (2027-01-02)
 
 

@@ -357,6 +357,11 @@ impl Native {
                 _ => element_in_view(aim),
             };
             let at = at.ok_or_else(shows_nowhere)?;
+            // The wheel is addressed to the exact window, so no other app gets
+            // it, but the window can have moved since the point was resolved.
+            if let Some((window, _)) = at.window {
+                cover::refuse_outside_now((pid, window), at.screen)?;
+            }
             let (delta_y, delta_x) = wheel_delta(&input.action);
             scroll_wheel_at(pid, at, delta_y, delta_x, amount)?;
             let (x, y) = at.screen;
@@ -432,6 +437,8 @@ impl Native {
             }
             // The semantic gate above does not authorize pointer delivery.
             aim.admit(input, BackgroundAction::WindowPointer).await?;
+        } else if let Some(((window, _), bounds)) = at.window.zip(bounds.as_ref()) {
+            cover::admit_points((pid, window), bounds, vec![at.screen]).await?;
         }
         Ok(Route::Wheel(at))
     }
@@ -467,7 +474,9 @@ async fn focus_route(input: &Input<Native, Scroll>, aim: &mut ScrollAim) -> Resu
         }
         let window = window.ok_or_else(needs_window)?;
         let rect = unsafe { element_screen_rect(*element) }.ok_or_else(shows_nowhere)?;
-        let (at, _) = aim_over(rect, Some(window));
+        let (at, bounds) = aim_over(rect, Some(window));
+        let bounds = bounds.ok_or_else(|| windows::gone(window))?;
+        cover::refuse_outside_window((pid, window), &bounds, &[at.screen])?;
         Ok(Some((at, drawer)))
     });
     let Some((at, drawer)) = found.await.map_err(Refusal::task)?? else {

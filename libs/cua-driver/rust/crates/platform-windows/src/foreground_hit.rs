@@ -226,6 +226,15 @@ pub(crate) fn occluded_click_refusal(
     Refusal::new(RefusalCode::TargetOccluded, detail).target(pid, hwnd)
 }
 
+/// Build the refusal for a point that the target window does not hold. Nothing
+/// covers the target there: the caller's coordinates are off.
+pub(crate) fn outside_point_refusal(pid: u32, hwnd: u64, (x, y): (i32, i32)) -> Refusal {
+    let detail = format!("the screen point ({x}, {y}) is outside the target window");
+    Refusal::new(RefusalCode::InvalidArguments, detail)
+        .reason("point_outside_window")
+        .target(pid, hwnd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +788,17 @@ mod tests {
         );
         assert_eq!(res, Err("interrupted"));
         assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn a_point_outside_the_target_is_reported_as_a_bad_coordinate() {
+        let refusal = outside_point_refusal(APP_PID, APP_MAIN, (5148, 770));
+        let fault = refusal.fault().unwrap();
+        assert_eq!(fault.code, RefusalCode::InvalidArguments);
+        assert_eq!(fault.reason, Some("point_outside_window"));
+        assert_eq!(fault.effect, Effect::Refused);
+        assert_eq!(fault.target, (Some(APP_PID), Some(APP_MAIN)));
+        assert!(refusal.to_string().contains("(5148, 770)"), "{refusal}");
     }
 
     #[test]

@@ -592,9 +592,9 @@ mod tests {
         UI::{
             Input::KeyboardAndMouse::EnableWindow,
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, DispatchMessageW, MoveWindow, PeekMessageW, MSG,
-                PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN,
-                WS_CHILD, WS_POPUP, WS_VISIBLE,
+                CreateWindowExW, DestroyWindow, DispatchMessageW, MoveWindow, PeekMessageW,
+                ShowWindow, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN, WS_CHILD, WS_POPUP, WS_VISIBLE,
             },
         },
     };
@@ -767,6 +767,31 @@ mod tests {
         unsafe { DestroyWindow(child) }.unwrap();
         assert!(covered.recheck(&target).is_ok());
         unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn a_point_outside_the_window_is_refused_unless_its_own_popup_is_there() {
+        let target = window(None, WS_POPUP, 100);
+        let check = |at| mouse::refuse_outside(target.0 as u64, &[(50, 50), at]);
+        assert!(check((99, 99)).is_ok());
+        let show = |popup| {
+            let _ = unsafe { ShowWindow(popup, SW_SHOWNOACTIVATE) };
+        };
+        // Another window of the same app takes the point, not the target.
+        let sibling = window(None, WS_POPUP, 200);
+        show(sibling);
+        let refusal = check((150, 50)).unwrap_err();
+        let fault = refusal.fault().unwrap();
+        assert_eq!(fault.reason, Some("point_outside_window"));
+        assert_eq!(fault.target.1, Some(target.0 as u64));
+        let popup = window(Some(target), WS_POPUP, 200);
+        assert!(check((150, 50)).is_err(), "a hidden popup takes nothing");
+        show(popup);
+        assert!(check((150, 50)).is_ok());
+        assert!(check((250, 50)).is_err());
+        for created in [popup, sibling, target] {
+            unsafe { DestroyWindow(created) }.unwrap();
+        }
     }
 
     #[tokio::test]

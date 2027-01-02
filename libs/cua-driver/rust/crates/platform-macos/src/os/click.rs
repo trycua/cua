@@ -989,8 +989,10 @@ async fn admit_foreground_window_pixel_with(
             return Err(refusal);
         }
     };
+    let pid = description.pid;
     snapshot.seed_window_description(description);
     let (screen, local) = project(&frame)?;
+    cover::admit_points((pid, wid), &frame.bounds, vec![screen]).await?;
     Ok(Aim::in_window(wid, screen, local))
 }
 

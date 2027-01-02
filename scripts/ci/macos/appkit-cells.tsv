@@ -35,6 +35,7 @@ macos-appkit-exact-activation-competing-window-not-applicable-foreground	harness
 macos-appkit-single-click-native-pair-px-foreground	harness_appkit_foreground_single_click_has_one_ordered_native_pair
 macos-appkit-middle-click-px-background	harness_appkit_middle_click_px_background_reaches_exact_window
 macos-appkit-left-click-under-own-popup-px-background	harness_appkit_left_click_px_background_refuses_point_under_own_popup
+macos-appkit-point-outside-window-px-foreground	harness_appkit_foreground_refuses_points_outside_the_window
 macos-appkit-right-click-px-foreground	harness_appkit_right_click_px_foreground
 macos-appkit-right-click-px-background	harness_appkit_right_click_px_background
 macos-appkit-double-click-px-foreground	harness_appkit_double_click_px_foreground

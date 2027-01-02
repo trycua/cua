@@ -367,3 +367,30 @@ async fn known_geometry_places_the_cursor_and_checks_pixels_even_in_inject_mode(
     assert_eq!(*focused.lock().unwrap(), [PRIOR]);
     assert!(pointer_use(&display).is_none());
 }
+
+#[test]
+fn native_geometry_distinguishes_an_absent_or_unplaced_window_from_lost_ipc() {
+    use crate::wayland::{window_geometry, window_geometry_checked};
+
+    if std::env::var_os(CASE).is_none() {
+        run_case(
+            "native_geometry_distinguishes_an_absent_or_unplaced_window_from_lost_ipc",
+            "niri",
+            &[("NIRI_SOCKET", "{ipc}")],
+        );
+        return;
+    }
+    let _display = serve_display();
+    serve_niri();
+    assert_eq!(
+        window_geometry_checked(TARGET).unwrap(),
+        Some((100, 50, 800, 600))
+    );
+    assert_eq!(window_geometry_checked(TILED).unwrap(), None);
+    assert_eq!(window_geometry_checked(999).unwrap(), None);
+
+    std::fs::remove_file(runtime("ipc.sock")).unwrap();
+    let error = window_geometry_checked(TARGET).unwrap_err();
+    assert!(!error.is::<Refusal>(), "{error:?}");
+    assert_eq!(window_geometry(TARGET), None);
+}

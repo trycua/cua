@@ -30,7 +30,12 @@ impl WaylandCompositor for Adapter {
     /// No title, app-id, X11 or other compositor match may stand in for an
     /// explicit client address that is gone.
     fn window_bounds(&self, id: u64) -> Outcome<Option<Bounds>> {
-        Outcome::Done(window_for_address(id).map(|w| (w.x, w.y, w.width, w.height)))
+        list_windows()
+            .map(|windows| {
+                let w = windows.iter().find(|w| w.address == id)?;
+                Some((w.x, w.y, w.width, w.height))
+            })
+            .into()
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {

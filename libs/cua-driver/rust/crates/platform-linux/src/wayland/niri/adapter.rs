@@ -49,7 +49,9 @@ impl WaylandCompositor for Adapter {
     /// Only a placed floating niri window has geometry. A tiled one has
     /// none, and no title or app-id match may supply it.
     fn window_bounds(&self, id: u64) -> Outcome<Option<Bounds>> {
-        Outcome::Done(window_for_id(id).ok().as_ref().and_then(bounds))
+        list_windows()
+            .map(|windows| windows.iter().find(|w| w.id == id).and_then(bounds))
+            .into()
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {

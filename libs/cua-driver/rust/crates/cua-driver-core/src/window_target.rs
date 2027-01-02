@@ -159,21 +159,14 @@ impl TargetResolver {
         rows: &crate::observations::Observations<S>,
         keyboard: bool,
     ) -> Result<Option<WindowTargetCandidate>, ToolResult> {
-        if let Some(raw_wid) = args.get("window_id").filter(|v| !v.is_null()) {
-            let Some(window_id) = raw_wid.as_u64().filter(|&id| id != 0) else {
-                return Err(Refusal::new(
-                    RefusalCode::InvalidArguments,
-                    "window_id must be a positive integer",
-                )
-                .into());
-            };
-            if let Some(owner) = self.window_owner.filter(|_| args["scope"] != "desktop") {
-                let pid = args["pid"].as_u64().and_then(|p| p.try_into().ok());
-                tokio::task::spawn_blocking(move || owner(window_id, pid))
-                    .await
-                    .unwrap_or_else(|error| WindowOwnerLookup::Unavailable(error.to_string()))
-                    .apply(args, window_id)?;
-            }
+        let window = crate::tool_args::parse_optional_window_id(args, None)?;
+        let owner = self.window_owner.filter(|_| args["scope"] != "desktop");
+        if let (Some(window_id), Some(owner)) = (window, owner) {
+            let pid = args["pid"].as_u64().and_then(|p| p.try_into().ok());
+            tokio::task::spawn_blocking(move || owner(window_id, pid))
+                .await
+                .unwrap_or_else(|error| WindowOwnerLookup::Unavailable(error.to_string()))
+                .apply(args, window_id)?;
         }
         if self.token_owner {
             crate::element_token::fill_pid_from_token(args, |args| rows.token_owner(args))?;
@@ -181,12 +174,9 @@ impl TargetResolver {
         // A windowless desktop-scope action needs no pid window. A desktop-
         // scope action that names a pid still resolves that pid's window (the
         // coordinates are desktop-frame, the target is the window).
-        let has_pid = args.get("pid").is_some_and(|value| !value.is_null());
-        if (args.get("scope").and_then(Value::as_str) == Some("desktop") && !has_pid)
-            || args.get("window_id").is_some_and(|value| !value.is_null())
-            || args
-                .get("element_token")
-                .is_some_and(|value| !value.is_null())
+        if (args["scope"] == "desktop" && args["pid"].is_null())
+            || window.is_some()
+            || !args["element_token"].is_null()
         {
             return Ok(None);
         }

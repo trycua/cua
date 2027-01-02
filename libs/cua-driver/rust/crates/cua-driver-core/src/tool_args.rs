@@ -31,7 +31,23 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+use crate::os::{Refusal, RefusalCode};
 use crate::protocol::ToolResult;
+
+pub(crate) fn parse_optional_window_id(
+    args: &Value,
+    tool: Option<&str>,
+) -> Result<Option<u64>, ToolResult> {
+    let Some(value) = args.get("window_id").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(id) = value.as_u64().filter(|&id| id != 0) else {
+        let prefix = tool.map_or_else(String::new, |name| format!("{name}: "));
+        let detail = format!("{prefix}window_id must be a positive integer from list_windows.");
+        return Err(Refusal::new(RefusalCode::InvalidArguments, detail).into());
+    };
+    Ok(Some(id))
+}
 
 /// Deserialize one transport-free Rust input type from MCP arguments.
 ///
@@ -125,8 +141,7 @@ pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
     ]
     .iter()
     .any(|key| args.get(key).is_some_and(|v| !v.is_null()))
-        || args.get("pid").is_some_and(|v| !v.is_null())
-            != args.get("window_id").is_some_and(|v| !v.is_null())
+        || args["pid"].is_null() != args["window_id"].is_null()
     {
         return Err(ToolResult::error(
             "Hover requires x and y, without a click count, modifiers, hold or element action.",

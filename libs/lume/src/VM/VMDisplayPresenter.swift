@@ -8,6 +8,7 @@ struct VMDisplayContext {
     let vncURL: String?
     let resolution: VMDisplayResolution
     let vmName: String
+    let linuxClipboard: Bool
     let copyFromGuest: (@MainActor () async throws -> Void)?
     let pasteIntoGuest: (@MainActor () async throws -> Void)?
     let addSharedFolder: (@MainActor (URL, Bool) async throws -> Void)?
@@ -18,6 +19,7 @@ struct VMDisplayContext {
         vncURL: String?,
         resolution: VMDisplayResolution,
         vmName: String = "Lume VM",
+        linuxClipboard: Bool = false,
         copyFromGuest: (@MainActor () async throws -> Void)? = nil,
         pasteIntoGuest: (@MainActor () async throws -> Void)? = nil,
         addSharedFolder: (@MainActor (URL, Bool) async throws -> Void)? = nil,
@@ -27,6 +29,7 @@ struct VMDisplayContext {
         self.vncURL = vncURL
         self.resolution = resolution
         self.vmName = vmName
+        self.linuxClipboard = linuxClipboard
         self.copyFromGuest = copyFromGuest
         self.pasteIntoGuest = pasteIntoGuest
         self.addSharedFolder = addSharedFolder
@@ -84,9 +87,48 @@ enum VMDisplayPresenterError: LocalizedError {
     }
 }
 
-private enum NativeClipboardShortcut {
-    case copy
-    case paste
+enum NativeClipboardShortcut: UInt16 {
+    case copy = 8
+    case paste = 9
+
+    // SPICE owns clipboard data. Deliver only the keystroke to the VM view.
+    // Release any Command key already forwarded as Super, then restore it
+    // so holding Command across multiple shortcuts still works.
+    @MainActor
+    func linuxEvents(terminal: Bool, held: NSEvent.ModifierFlags, windowNumber: Int) -> [NSEvent]? {
+        typealias Flags = NSEvent.ModifierFlags
+        let control = Flags(rawValue: UInt(NX_DEVICELCTLKEYMASK)).union(.control)
+        let shift = Flags(rawValue: UInt(NX_DEVICELSHIFTKEYMASK)).union(.shift)
+        let left = Flags(rawValue: UInt(NX_DEVICELCMDKEYMASK))
+        let right = Flags(rawValue: UInt(NX_DEVICERCMDKEYMASK))
+        var steps: [(NSEvent.EventType, UInt16, Flags)] = []
+        if held.contains(left) {
+            steps.append((.flagsChanged, 55, held.contains(right) ? right.union(.command) : []))
+        }
+        if held.contains(right) { steps.append((.flagsChanged, 54, [])) }
+        steps.append((.flagsChanged, 59, control))
+        let chord = terminal ? control.union(shift) : control
+        if terminal { steps.append((.flagsChanged, 56, chord)) }
+        steps.append((.keyDown, rawValue, chord))
+        steps.append((.keyUp, rawValue, chord))
+        if terminal { steps.append((.flagsChanged, 56, control)) }
+        steps.append((.flagsChanged, 59, []))
+        if held.contains(right) { steps.append((.flagsChanged, 54, right.union(.command))) }
+        if held.contains(left) { steps.append((.flagsChanged, 55, held)) }
+
+        var events: [NSEvent] = []
+        for (type, code, flags) in steps {
+            let key = type == .flagsChanged ? "" : (self == .copy ? "c" : "v")
+            guard let event = NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
+                context: nil, characters: key, charactersIgnoringModifiers: key,
+                isARepeat: false, keyCode: code
+            ) else { return nil }
+            events.append(event)
+        }
+        return events
+    }
 }
 
 @MainActor
@@ -105,7 +147,7 @@ enum NativeFileDrop {
 
 @MainActor
 private final class NativeVirtualMachineView: VZVirtualMachineView {
-    var onClipboardShortcut: ((NativeClipboardShortcut) -> Bool)?
+    var onClipboardShortcut: ((NativeClipboardShortcut, NSEvent.ModifierFlags) -> Bool)?
     var onFileDragEntered: (() -> Void)?
     var canAcceptFileDrop: (() -> Bool)?
     var onFileDrop: (([URL]) -> Bool)?
@@ -124,21 +166,29 @@ private final class NativeVirtualMachineView: VZVirtualMachineView {
 
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if !event.isARepeat, modifiers.contains(.command) {
-            let shortcut: NativeClipboardShortcut?
-            switch event.keyCode {
-            case 8:
-                shortcut = .copy
-            case 9:
-                shortcut = .paste
-            default:
-                shortcut = nil
-            }
-            if let shortcut, onClipboardShortcut?(shortcut) == true {
-                return
-            }
+        if !event.isARepeat, modifiers.contains(.command),
+            let shortcut = NativeClipboardShortcut(rawValue: event.keyCode),
+            onClipboardShortcut?(shortcut, modifiers) == true {
+            return
         }
         super.keyDown(with: event)
+    }
+
+    func sendLinuxShortcut(_ shortcut: NativeClipboardShortcut, terminal: Bool) -> Bool {
+        guard let window, virtualMachine?.state == .running,
+            let events = shortcut.linuxEvents(
+                terminal: terminal, held: NSApp.currentEvent?.modifierFlags ?? [],
+                windowNumber: window.windowNumber
+            ) else { return false }
+        for event in events {
+            switch event.type {
+            case .flagsChanged: super.flagsChanged(with: event)
+            case .keyDown: super.keyDown(with: event)
+            case .keyUp: super.keyUp(with: event)
+            default: break
+            }
+        }
+        return true
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -212,6 +262,8 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
     private var overlayTask: Task<Void, Never>?
     private var resolution = VMDisplayResolution(string: "1024x768")!
     private var vmName = "Lume VM"
+    private var linuxClipboard = false
+    private var terminalShortcuts = false
     private var copyFromGuestAction: (@MainActor () async throws -> Void)?
     private var pasteIntoGuestAction: (@MainActor () async throws -> Void)?
     private var addSharedFolderAction: (@MainActor (URL, Bool) async throws -> Void)?
@@ -234,6 +286,8 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
         self.virtualMachine = virtualMachine
         resolution = context.resolution
         vmName = context.vmName
+        linuxClipboard = context.linuxClipboard
+        terminalShortcuts = false
         copyFromGuestAction = context.copyFromGuest
         pasteIntoGuestAction = context.pasteIntoGuest
         addSharedFolderAction = context.addSharedFolder
@@ -342,8 +396,11 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
         // Keep fixed scaling until native/VNC dynamic-resolution coexistence is validated.
         view.automaticallyReconfiguresDisplay = false
         view.capturesSystemKeys = false
-        view.onClipboardShortcut = { [weak self] shortcut in
+        view.onClipboardShortcut = { [weak self] shortcut, flags in
             guard let self else { return false }
+            if linuxClipboard && !flags.intersection([.shift, .option, .control]).isEmpty {
+                return false
+            }
             switch shortcut {
             case .copy:
                 guard copyFromGuestAction != nil else { return false }
@@ -486,7 +543,7 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
             action: #selector(copyFromGuest(_:)),
             keyEquivalent: "c"
         )
-        copyItem.toolTip = "Send Command-C to the VM, then copy the VM clipboard to this Mac"
+        copyItem.toolTip = copyToolTip
         copyItem.target = self
         editMenu.addItem(copyItem)
 
@@ -495,9 +552,18 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
             action: #selector(pasteIntoGuest(_:)),
             keyEquivalent: "v"
         )
-        pasteItem.toolTip = "Copy this Mac's clipboard into the VM, then send Command-V"
+        pasteItem.toolTip = pasteToolTip
         pasteItem.target = self
         editMenu.addItem(pasteItem)
+        if linuxClipboard {
+            editMenu.addItem(.separator())
+            let toggle = NSMenuItem(
+                title: "Use Terminal Shortcuts (Ctrl-Shift-C/V)",
+                action: #selector(toggleTerminalShortcuts(_:)), keyEquivalent: ""
+            )
+            toggle.target = self
+            editMenu.addItem(toggle)
+        }
 
         let windowItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
@@ -532,6 +598,17 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
     @objc private func showWindow(_ sender: Any?) {
         createWindowIfNeeded()
         attachAndShow()
+    }
+
+    @objc private func toggleTerminalShortcuts(_ sender: NSMenuItem) {
+        terminalShortcuts.toggle()
+        sender.state = terminalShortcuts ? .on : .off
+    }
+
+    private func sendLinuxShortcut(_ shortcut: NativeClipboardShortcut) {
+        if machineView?.sendLinuxShortcut(shortcut, terminal: terminalShortcuts) != true {
+            showOverlay("Linux keyboard unavailable")
+        }
     }
 
     @objc private func copyFromGuest(_ sender: Any?) {
@@ -631,7 +708,20 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
         }
     }
 
+    private var copyToolTip: String {
+        linuxClipboard
+            ? "Send copy to Linux. Clipboard sharing requires spice-vdagent. For terminals, choose Edit → Use Terminal Shortcuts."
+            : "Send Command-C to the VM, then copy the VM clipboard to this Mac"
+    }
+
+    private var pasteToolTip: String {
+        linuxClipboard
+            ? "Send paste to Linux. Clipboard sharing requires spice-vdagent. For terminals, choose Edit → Use Terminal Shortcuts."
+            : "Copy this Mac's clipboard into the VM, then send Command-V"
+    }
+
     private func requestCopyFromGuest() {
+        if linuxClipboard { return sendLinuxShortcut(.copy) }
         guard let copyFromGuestAction else {
             showOverlay("Copy VM → Mac unavailable")
             return
@@ -662,6 +752,7 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
     }
 
     private func requestPasteIntoGuest() {
+        if linuxClipboard { return sendLinuxShortcut(.paste) }
         guard let pasteIntoGuestAction else {
             showOverlay("Paste Mac → VM unavailable")
             return
@@ -764,7 +855,7 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
         case .lumeCopy:
             item.label = "Copy VM → Mac"
             item.paletteLabel = "Copy VM to Mac"
-            item.toolTip = "Send Command-C to the VM, then copy the VM clipboard to this Mac"
+            item.toolTip = copyToolTip
             item.image = NSImage(
                 systemSymbolName: "arrow.left.doc.on.clipboard",
                 accessibilityDescription: "Copy VM clipboard to Mac"
@@ -775,7 +866,7 @@ final class NativeVMDisplayPresenter: NSObject, VMDisplayPresenter, NSWindowDele
         case .lumePaste:
             item.label = "Paste Mac → VM"
             item.paletteLabel = "Paste Mac into VM"
-            item.toolTip = "Copy this Mac's clipboard into the VM, then send Command-V"
+            item.toolTip = pasteToolTip
             item.image = NSImage(
                 systemSymbolName: "arrow.right.doc.on.clipboard",
                 accessibilityDescription: "Paste Mac clipboard into VM"

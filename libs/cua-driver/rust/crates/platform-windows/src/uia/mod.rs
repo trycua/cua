@@ -472,7 +472,7 @@ unsafe fn walk_client(
     let root_elem = loop {
         match client
             .automation
-            .ElementFromHandleBuildCache(hwnd, &client.one)
+            .ElementFromHandleBuildCache(hwnd, &client.control.one)
         {
             Ok(root) => break root,
             Err(e) if attempt == MAX_ATTEMPTS || !IsWindow(Some(hwnd)).as_bool() => {
@@ -541,11 +541,18 @@ fn root_belongs_to_window(
 }
 
 /// One element's place in the walk.
+#[derive(Default)]
 struct Place {
+    /// Indentation in the projected tree. Skipped boxes add no level.
     depth: usize,
+    raw_depth: usize,
     logical_depth: usize,
+    /// Extra ancestors absent from the control view. Cap their exemption
+    /// so they can add at most DEFAULT_MAX_DEPTH recursive calls per path.
+    boxes: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
+    in_chromium_document: bool,
     /// Fetched together with its descendants (see [`nav::Client::visit_children`]).
     loaded: bool,
 }
@@ -556,14 +563,7 @@ struct Walker<'a> {
 
 impl Walker<'_> {
     unsafe fn walk_root(&self, element: &IUIAutomationElement, state: &mut WalkState<'_>) {
-        let root = Place {
-            depth: 0,
-            logical_depth: 0,
-            parent_index: None,
-            in_web_content: false,
-            loaded: false,
-        };
-        self.walk(element, root, state);
+        self.walk(element, Place::default(), state);
     }
 
     /// Walk the desktop's other roots that belong to `target`.
@@ -591,7 +591,7 @@ impl Walker<'_> {
                     root.CurrentNativeWindowHandle().ok(),
                     |parent, child| IsChild(parent, child).as_bool(),
                 );
-                ours.then(|| root.BuildUpdatedCache(&self.client.one))
+                ours.then(|| root.BuildUpdatedCache(&self.client.control.one))
                     .transpose()
             });
             match cached {
@@ -614,7 +614,7 @@ impl Walker<'_> {
         place: Place,
         state: &mut WalkState<'_>,
     ) -> bool {
-        if !state.enter(place.depth, place.logical_depth) {
+        if !state.enter(place.raw_depth - place.boxes, place.logical_depth) {
             return false;
         }
         let emitted = emit_cached_node(
@@ -622,26 +622,44 @@ impl Walker<'_> {
             place.depth,
             place.parent_index,
             place.in_web_content,
+            place.in_chromium_document,
             state,
         );
         if !state.can_fetch() {
             return false;
         }
-        let (depth, logical_depth) =
-            child_depths(place.depth, place.logical_depth, emitted.anonymous_wrapper);
+        let exempt =
+            emitted.non_control_box != NonControlBox::None && place.boxes < DEFAULT_MAX_DEPTH;
+        let (raw_depth, logical_depth) = child_depths(
+            place.raw_depth,
+            place.logical_depth,
+            emitted.anonymous_wrapper || exempt,
+        );
+        let depth = place.depth + usize::from(emitted.non_control_box != NonControlBox::Skipped);
         let in_web_content = place.in_web_content || emitted.document;
-        let walked = self
-            .client
-            .visit_children(element, place.loaded, |child, loaded| {
+        let in_chromium_document = place.in_chromium_document
+            || (emitted.document
+                && element
+                    .CachedFrameworkId()
+                    .is_ok_and(|id| id == nav::CHROMIUM));
+        let walked = self.client.visit_children(
+            element,
+            place.loaded,
+            in_chromium_document,
+            |child, loaded| {
                 let child_place = Place {
                     depth,
+                    raw_depth,
                     logical_depth,
+                    boxes: place.boxes + usize::from(exempt),
                     parent_index: emitted.parent,
                     in_web_content,
+                    in_chromium_document,
                     loaded,
                 };
                 self.walk(child, child_place, state)
-            });
+            },
+        );
         if walked.is_err() {
             state.mark_incomplete();
         }
@@ -671,6 +689,14 @@ struct Emitted {
     parent: Option<usize>,
     /// See [`is_anonymous_wrapper`].
     anonymous_wrapper: bool,
+    non_control_box: NonControlBox,
+}
+
+#[derive(PartialEq, Eq)]
+enum NonControlBox {
+    None,
+    Emitted,
+    Skipped,
 }
 
 /// Project one cached element into `nodes`/`lines`.
@@ -679,6 +705,7 @@ fn emit_cached_node(
     depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
+    in_chromium_document: bool,
     state: &mut WalkState<'_>,
 ) -> Emitted {
     let raw_control_type = read_cached_control_type(element);
@@ -690,6 +717,26 @@ fn emit_cached_node(
     .filter(|&raw| raw != 0);
     let projected_role = projected_hwnd.and_then(inspect_win32_control_role);
     let control_type = projected_role.map_or(raw_control_type, str::to_owned);
+    let document = control_type.eq_ignore_ascii_case("Document");
+    let (mut actions, selected, has_value) = cached_actions(element, &control_type);
+    let non_control_box = if in_chromium_document
+        && actions.iter().any(|action| action == "scroll")
+        && unsafe { element.CurrentIsControlElement() }.is_ok_and(|control| !control.as_bool())
+    {
+        // A box with fitting content can still offer ScrollPattern. Promote
+        // its children to the same parent as in the control view.
+        if !scroll::can_scroll(element) {
+            return Emitted {
+                document,
+                parent: parent_index,
+                anonymous_wrapper: false,
+                non_control_box: NonControlBox::Skipped,
+            };
+        }
+        NonControlBox::Emitted
+    } else {
+        NonControlBox::None
+    };
     let name = read_cached_bstr_name(element);
     let value = read_cached_bstr_value(element);
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
@@ -698,7 +745,6 @@ fn emit_cached_node(
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
     // the row. The token writers refuse it (`Target::refuse_unready`).
-    let (mut actions, selected, has_value) = cached_actions(element, &control_type);
     if actions.is_empty() {
         if let Some((role, raw)) = projected_role.zip(projected_hwnd) {
             if let Some(action) = win32_fallback_action(role, raw) {
@@ -749,7 +795,6 @@ fn emit_cached_node(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
 
-    let document = control_type.eq_ignore_ascii_case("Document");
     let mut emitted_parent: Option<usize> = parent_index;
     if is_actionable || has_content {
         let element_index = is_actionable.then_some(state.indexed);
@@ -786,6 +831,7 @@ fn emit_cached_node(
         document,
         parent: emitted_parent,
         anonymous_wrapper,
+        non_control_box,
     }
 }
 

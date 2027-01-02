@@ -197,6 +197,7 @@
    "drag-source",
    "drop-target",
    "drag-status",
+   "scroll-plain",
    "border-click-target",
    "lbl-last-action",
    "lbl-click-count",

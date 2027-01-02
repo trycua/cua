@@ -148,7 +148,9 @@ fn run_web_case_with_preparation<P, F, R, O>(
             std::thread::sleep(Duration::from_millis(100));
         };
         driver.reaper().push(app);
-        let journal_deadline = Instant::now() + Duration::from_secs(5);
+        // Electron sets the window title before the renderer loads the page.
+        // Let the journal use any time left in the window startup budget.
+        let journal_deadline = deadline + Duration::from_secs(5);
         while !journal.contains("WEB_HARNESS_MARKER_v1") {
             assert!(
                 Instant::now() < journal_deadline,
@@ -216,9 +218,7 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
         webview_exe(),
         "CuaTestHarness WebView [ready",
         |pid, wid, driver, journal| {
-            let state = page_snapshot(driver, pid, wid);
-            let index = ax::element_index_by_id(state.tree_text(), "txt-input")
-                .expect("text input missing from WebView2 snapshot");
+            let (state, index) = wait_for_page_element(driver, pid, wid, "txt-input");
             let element = state.element_token(index);
             // An intentional value write stays supported. Its DOM value is
             // separate from the payload consumed by an input-event editor.
@@ -238,9 +238,7 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
                 wait_for_journal_text(journal, "lbl-input-mirror", &format!("mirror={value}"));
             }
             payload.replace(journal.text("lbl-input-payload").unwrap_or_default());
-            let state = page_snapshot(driver, pid, wid);
-            let index = ax::element_index_by_id(state.tree_text(), "txt-input")
-                .expect("text input missing from fresh WebView2 snapshot");
+            let (state, index) = wait_for_page_element(driver, pid, wid, "txt-input");
             token.replace(Some(state.element_token(index).to_owned()));
             let index = ax::element_index_by_id(state.tree_text(), "keyboard-input")
                 .expect("fence input missing from fresh WebView2 snapshot");
@@ -295,19 +293,23 @@ fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
     );
 }
 
-/// A snapshot that includes the page. Chromium builds its accessibility tree
-/// lazily after the first UIA client touches it, so early snapshots can come
-/// back without the page.
-fn page_snapshot(driver: &mut McpDriver, pid: i64, wid: u64) -> ToolResponse {
+/// Chromium builds its accessibility tree lazily. An early snapshot may
+/// include the start of the page but stop before the requested element.
+fn wait_for_page_element(
+    driver: &mut McpDriver,
+    pid: i64,
+    wid: u64,
+    id: &str,
+) -> (ToolResponse, u64) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let state = snapshot(driver, pid, wid);
-        if ax::element_index_by_id(state.tree_text(), "txt-input").is_some() {
-            return state;
+        if let Some(index) = ax::element_index_by_id(state.tree_text(), id) {
+            return (state, index);
         }
         assert!(
             Instant::now() < deadline,
-            "WebView2 page missing from the accessibility tree: {}",
+            "{id:?} missing from the accessibility tree: {}",
             state.tree_text()
         );
         std::thread::sleep(Duration::from_millis(250));
@@ -697,6 +699,63 @@ fn with_page_uncovered(wid: u64, action: impl FnOnce()) {
     wait_for_top_window(middle, sentinel, "the sentinel does not cover the page");
 }
 
+fn wait_for_scroll(journal: &FixtureJournal, id: &str, scrolled: &ToolResponse) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let element = &journal.snapshot()[id];
+        if element["scrollTop"].as_f64().unwrap_or(0.0) > 0.0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{id} did not scroll: {element}; response={}",
+            scrolled.raw
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Chromium keeps a scroll box with no role, name or handler out of UI
+/// Automation's control view. It has a row all the same, and scrolls by its
+/// token while another window covers the page.
+#[test]
+#[ignore]
+fn harness_electron_scroll_plain_box_background() {
+    let case = native_background_case(
+        "electron",
+        "scroll_plain_box",
+        Targeting::Ax,
+        DriverRoute::UiaScroll,
+    );
+    let token = RefCell::new(String::new());
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, _| {
+            let (state, index) = wait_for_page_element(driver, pid, wid, "scroll-plain");
+            token.replace(state.element_token(index).to_owned());
+        },
+        |pid, wid, driver, journal| {
+            assert_eq!(journal.snapshot()["scroll-plain"]["scrollTop"], 0);
+            let scrolled = driver.call(
+                "scroll",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid,
+                    "element_token": token.borrow().as_str(),
+                    "direction": "down", "by": "page", "amount": 1,
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
+            wait_for_scroll(journal, "scroll-plain", &scrolled);
+            assert_eq!(scrolled.action_route(), Some("accessibility"));
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
 /// A pixel scroll reaches a visible page behind another foreground window.
 #[test]
 #[ignore]
@@ -714,9 +773,7 @@ fn harness_electron_scroll_px_background_visible() {
         electron_exe(),
         "CuaTestHarness Electron",
         |pid, wid, driver, _| {
-            let state = page_snapshot(driver, pid, wid);
-            let index = ax::element_index_by_id(state.tree_text(), "scroll-tall")
-                .expect("scroll container missing from the Electron snapshot");
+            let (state, index) = wait_for_page_element(driver, pid, wid, "scroll-tall");
             let frame = state.structured()["elements"]
                 .as_array()
                 .and_then(|elements| elements.iter().find(|e| e["element_index"] == index))
@@ -741,20 +798,7 @@ fn harness_electron_scroll_px_background_visible() {
                     }),
                 );
                 assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while journal.snapshot()["scroll-tall"]["scrollTop"]
-                    .as_f64()
-                    .unwrap_or(0.0)
-                    <= 0.0
-                {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the page did not scroll: {}; response={}",
-                        journal.snapshot()["scroll-tall"],
-                        scrolled.raw
-                    );
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                wait_for_scroll(journal, "scroll-tall", &scrolled);
             });
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),

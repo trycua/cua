@@ -142,6 +142,7 @@ unsafe fn read(
         let group = in_strip || role == UIA_TabControlTypeId;
         let at = stack.len();
         client
+            .control
             .visit_level(&node, &cache, |child| {
                 count += 1;
                 if count > MAX_ELEMENTS || query.remaining().is_zero() {
@@ -173,7 +174,7 @@ unsafe fn owns_tab(client: &Client, query: &BrowserQuery<'_>, tab: &IUIAutomatio
         {
             return true;
         }
-        let Ok(parent) = client.walker.GetParentElement(&node) else {
+        let Ok(parent) = client.control.walker.GetParentElement(&node) else {
             return false;
         };
         node = parent;

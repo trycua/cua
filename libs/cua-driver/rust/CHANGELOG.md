@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.92.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.92.0...cua-driver-rs-v0.92.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cua-driver:** escape app-controlled text in accessibility output ([#12020](https://github.com/trycua/cua/issues/12020)) ([32a4e94](https://github.com/trycua/cua/commit/32a4e94a33e416fcc1c1d548ef5faeffdd5ace37))
+* **cua-driver:** keep page typing out of the address bar on macOS ([#12019](https://github.com/trycua/cua/issues/12019)) ([53c0ae7](https://github.com/trycua/cua/commit/53c0ae771f7c73c7fbb6a4e0447f45bbb955dcac))
+
 ## [0.92.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.91.1...cua-driver-rs-v0.92.0) (2027-01-02)
 
 

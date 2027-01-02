@@ -82,6 +82,9 @@ pkgs.rustPlatform.buildRustPackage {
     libei
     # reis links its keyboard support directly against libxkbcommon.
     libxkbcommon
+    # zstd-sys locates libzstd through pkg-config; nixpkgs no longer
+    # propagates zstd.pc through pipewire's dev output.
+    zstd
   ];
 
   # The portal video route dlopens libpipewire instead of linking it, so the

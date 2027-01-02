@@ -642,6 +642,23 @@ impl<B: Os> Input<B, Click> {
                 "click.capture_id requires pixel coordinates x and y.",
             ));
         }
+        let count_arg = args
+            .as_object()
+            .map(crate::tool_args::resolve_click_count_value)
+            .transpose()
+            .map_err(invalid)?
+            .flatten();
+        let validated_count = match count_arg {
+            None => 1,
+            Some(raw) => raw
+                .as_u64()
+                .filter(|n| (1..=3).contains(n))
+                .ok_or_else(|| {
+                    invalid(
+                        "click.count must be an integer from 1 to 3 (1 = single, 2 = double, 3 = triple click).",
+                    )
+                })?,
+        };
         let desktop = desktop_point(args);
         let (pid, button, count) = if desktop {
             if !call.desktop_scope {
@@ -653,10 +670,6 @@ impl<B: Os> Input<B, Click> {
                 return Err(scope_required("click"));
             }
             let click = crate::tool_args::parse_legacy_click_input(args)?;
-            let count = u64::from(click.count.unwrap_or(1));
-            if count == 0 {
-                return Err(invalid("click.count must be at least 1."));
-            }
             (
                 0,
                 click
@@ -664,16 +677,17 @@ impl<B: Os> Input<B, Click> {
                     .unwrap_or(ClickButton::Left)
                     .as_str()
                     .to_owned(),
-                count,
+                validated_count,
             )
         } else {
             let pid = named_pid(os, args)?;
-            (pid, mouse_button("click", args)?, args.u64_or("count", 1))
+            (pid, mouse_button("click", args)?, validated_count)
         };
         let action = args.str_or("action", "press");
         if os.capabilities().strict_click_count
             && !desktop
-            && (!(1..=3).contains(&count) || count > 1 && (button != "left" || action != "press"))
+            && count > 1
+            && (button != "left" || action != "press")
         {
             return Err(ToolResult::error(
                 "click.count must be 1–3. Multiple clicks require a left press.",
@@ -686,7 +700,7 @@ impl<B: Os> Input<B, Click> {
             _ => return Err(invalid("click.hold must be down or up.")),
         };
         if hold.is_some()
-            && (args.get("count").is_some_and(|v| v.as_u64() != Some(1))
+            && (validated_count != 1
                 || args.get("action").is_some_and(|v| v != "press")
                 || args
                     .get("modifier")
@@ -776,4 +790,102 @@ fn click_trains_stop_at_the_advertised_triple_click() {
     );
     assert_eq!(click_train(20), 3);
     assert_eq!(click_train(2), 2);
+}
+
+#[test]
+fn click_count_alias_and_bounds_are_validated() {
+    let mut aliased = json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "click_count": 3});
+    crate::wire::normalize_argument_aliases("click", &mut aliased).unwrap();
+    assert_eq!(aliased["count"], 3);
+    assert!(aliased.get("click_count").is_none());
+
+    let mut matching =
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": 3, "click_count": 3});
+    crate::wire::normalize_argument_aliases("click", &mut matching).unwrap();
+    assert_eq!(matching["count"], 3);
+    assert!(matching.get("click_count").is_none());
+
+    let mut null_alias = json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "click_count": null});
+    crate::wire::normalize_argument_aliases("click", &mut null_alias).unwrap();
+    assert!(null_alias.get("click_count").is_none());
+    assert!(null_alias.get("count").is_none());
+
+    let mut conflict =
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": 1, "click_count": 3});
+    assert!(crate::wire::normalize_argument_aliases("click", &mut conflict).is_err());
+
+    let mut hover_args = json!({"x": 10, "y": 20, "click_count": 2});
+    crate::wire::normalize_argument_aliases("hover", &mut hover_args).unwrap();
+    assert_eq!(hover_args["click_count"], 2);
+    assert!(hover_args.get("count").is_none());
+
+    let hover_err = crate::tool_args::hover_point(&hover_args).unwrap_err();
+    assert_eq!(
+        hover_err
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("code")),
+        Some(&json!("invalid_arguments"))
+    );
+
+    let parsed =
+        crate::tool_args::parse_legacy_click_input(&json!({"x": 5, "y": 6, "click_count": 3}))
+            .unwrap();
+    assert_eq!(parsed.count, Some(3));
+    let legacy_conflict = crate::tool_args::parse_legacy_click_input(
+        &json!({"x": 5, "y": 6, "count": 1, "click_count": 3}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        legacy_conflict
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("code")),
+        Some(&json!("invalid_arguments"))
+    );
+
+    let os = crate::wire::headless::Headless::default();
+    let decode = |args: Value| Input::<_, Click>::click(&os, &args, Call::parse(&args));
+
+    assert_eq!(
+        decode(json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "click_count": 3}))
+            .unwrap()
+            .action
+            .count,
+        3
+    );
+    assert_eq!(
+        decode(json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": 2, "click_count": 2}))
+            .unwrap()
+            .action
+            .count,
+        2
+    );
+    assert_eq!(
+        decode(json!({"x": 10, "y": 20, "scope": "desktop", "click_count": 3}))
+            .unwrap()
+            .action
+            .count,
+        3
+    );
+
+    for bad in [
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": 1, "click_count": 3}),
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": 0}),
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "click_count": 0}),
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": 4}),
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "click_count": 4}),
+        json!({"x": 10, "y": 20, "scope": "desktop", "count": 4}),
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": "two"}),
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "hold": "down", "click_count": 2}),
+    ] {
+        let err = decode(bad.clone())
+            .err()
+            .unwrap_or_else(|| panic!("expected invalid_arguments for {bad}"));
+        assert_eq!(
+            err.structured_content.as_ref().and_then(|v| v.get("code")),
+            Some(&json!("invalid_arguments")),
+            "expected invalid_arguments for {bad}"
+        );
+    }
 }

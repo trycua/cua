@@ -25,12 +25,13 @@ use crate::{
     },
     input::{
         action::{spawn_blocking_bounded, Action},
+        delivery::DeliveryMode,
         focus_guard::guarded,
         focus_report::{with_focus_guard, FocusGuardReport},
         send_click_xtest_desktop, settle_client, ForegroundOptions, Request, TypePacing,
     },
     interaction::{session_policy, ForegroundGuard, Front},
-    wayland::is_wayland,
+    wayland::{agent_seat, click_focused, is_wayland, window_local_to_output},
 };
 use anyhow::Error;
 use cua_driver_core::os::{act, Sent};
@@ -146,7 +147,9 @@ fn strike(
     keys: Keystrokes<'_>,
 ) -> Result<(), Refusal> {
     match (held, keys) {
-        (Held::Front(front), keys) => front.run(|req| keys.by_xtest(req)).map_err(input_refusal),
+        (Held::Front(front), keys) => front
+            .run(|req| strike_focused(req, keys))
+            .map_err(input_refusal),
         (Held::Behind(hold), keys) => {
             let sent = keys.to_window_behind(hold.request(), &hold.cursor_id, act.aim.window);
             let report = sent.map_err(input_refusal)?;
@@ -157,6 +160,52 @@ fn strike(
             typed(&report, None, chars).map(drop)
         }
     }
+}
+
+/// Keys to the window in front: XTest on X11, and the focused surface's own
+/// input on Wayland, where XTest reaches no native client.
+fn strike_focused(req: Request<'_>, keys: Keystrokes<'_>) -> anyhow::Result<()> {
+    if !is_wayland() {
+        return keys.by_xtest(req);
+    }
+    match keys {
+        Keystrokes::Chord(key, []) => crate::wayland::press_key_focused(req, key).map(drop),
+        Keystrokes::Chord(key, modifiers) => {
+            let mut chord: Vec<String> = modifiers.iter().map(|m| (*m).to_owned()).collect();
+            chord.push(key.to_owned());
+            crate::wayland::hotkey_focused(req, &chord).map(drop)
+        }
+        Keystrokes::Text(text, pacing) if pacing.is_batched() => {
+            crate::wayland::type_text_focused(req, text).map(drop)
+        }
+        Keystrokes::Text(text, pacing) => crate::wayland::type_text_focused_paced(
+            req,
+            text,
+            Duration::from_millis(pacing.delay_ms),
+        )
+        .map(drop),
+    }
+}
+
+/// Whether `set_value` may click the field and type over it, with no
+/// accessibility write. On Wayland only foreground delivery can, and only
+/// while the session's foreground input is available.
+pub(crate) fn may_type_for(wayland: bool, foreground: bool, input_available: bool) -> bool {
+    if wayland {
+        return foreground && input_available;
+    }
+    foreground || input_available
+}
+
+fn may_type(delivery: DeliveryMode) -> bool {
+    let wayland = is_wayland();
+    let real_input = if wayland {
+        agent_seat::foreground_input_available()
+    } else {
+        crate::input::real_pointer_input_available()
+            && crate::input::real_keyboard_input_available()
+    };
+    may_type_for(wayland, delivery.is_foreground(), real_input)
 }
 
 impl Native {
@@ -182,12 +231,10 @@ impl Native {
         };
 
         // Without a write route the field is clicked and typed over like a
-        // user would, which X11 alone carries.
+        // user would: through the focused surface on Wayland, and through
+        // XTest on X11.
         let foreground = delivery.is_foreground();
-        let real_input = foreground
-            || (crate::input::real_pointer_input_available()
-                && crate::input::real_keyboard_input_available());
-        if is_wayland() || !real_input {
+        if !may_type(delivery) {
             return Err(no_write_route(&no_route));
         }
         if !token.observed.role.eq_ignore_ascii_case("combo box") {
@@ -247,6 +294,11 @@ impl Native {
         let at = element_local_center(window.pid, token, xid).map_err(input_refusal)?;
         let clicked = match held {
             Held::Front(front) => front.run(|req| {
+                if is_wayland() {
+                    let (x, y) = rounded(at);
+                    let output = window_local_to_output(xid, x, y)?;
+                    return click_focused(req, output, 1, 1);
+                }
                 let (x, y) = rounded(window_local_to_screen(xid, at.0, at.1)?);
                 send_click_xtest_desktop(req, x, y, 1, 1)
             }),
@@ -319,7 +371,7 @@ fn typed_by(foreground: bool) -> ActionTransport {
 
 fn no_write_route(error: &Error) -> Refusal {
     let needs = if is_wayland() {
-        "typing it needs an X11 session"
+        "typing it needs delivery_mode:\"foreground\" and foreground input on this Wayland session"
     } else {
         "typing it needs a writable /dev/uinput, or delivery_mode:\"foreground\""
     };
@@ -634,4 +686,19 @@ mod set_value_tests {
         assert_eq!(offered.len(), 2);
         assert!(offered[1] <= offered[0] && offered[0] <= limit);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn foreground_on_wayland_types_over_the_field_only_with_foreground_input() {
+    // Wayland: only an explicit foreground request, and only while the
+    // session's foreground input is available.
+    assert!(!may_type_for(true, false, false));
+    assert!(!may_type_for(true, false, true));
+    assert!(!may_type_for(true, true, false));
+    assert!(may_type_for(true, true, true));
+    // X11: foreground always types, and background types with real input.
+    assert!(may_type_for(false, true, false));
+    assert!(!may_type_for(false, false, false));
+    assert!(may_type_for(false, false, true));
 }

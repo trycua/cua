@@ -863,7 +863,9 @@ mod window_coord_and_id_tests {
         }
 
         // Half-null target (pid set, window_id null) is rejected.
-        assert!(hover_target(&json!({"x": 10, "y": 20, "pid": 1, "window_id": null}), &os).is_err());
+        assert!(
+            hover_target(&json!({"x": 10, "y": 20, "pid": 1, "window_id": null}), &os).is_err()
+        );
 
         for bad in [json!(0), json!(-3), json!("7")] {
             let err = hover_target(&json!({"x": 10, "y": 20, "pid": 1, "window_id": bad}), &os)

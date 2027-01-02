@@ -685,7 +685,8 @@ pub(crate) fn window_owner_lookup(xid: u64) -> cua_driver_core::window_target::W
     // Cross-process or unattributed X11 transient dialogs inherit their
     // transient parent's owner when `_NET_WM_PID` / XRes was omitted.
     let root = conn.setup().roots[screen_num].root;
-    if let Some(parent) = transient_for_on(&conn, root, window).and_then(|p| u32::try_from(p).ok()) {
+    if let Some(parent) = transient_for_on(&conn, root, window).and_then(|p| u32::try_from(p).ok())
+    {
         if let Some(pid) = owners.owner_pid(parent).filter(|&pid| pid != 0) {
             return WindowOwnerLookup::Owned(pid);
         }

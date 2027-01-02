@@ -276,7 +276,7 @@ impl ServerBuilder {
             .add_service(AgentRunsServiceImpl::new(ctx.clone(), processes.clone()).into_server())
             .add_service(
                 ProcessServiceImpl::new(processes)
-                    .with_services(services)
+                    .with_services(services.clone())
                     .into_server(),
             )
             .add_service(FilesystemServiceImpl::new(fs.clone()).into_server())
@@ -501,6 +501,7 @@ impl ServerBuilder {
             ctx,
             app,
             manifest,
+            services,
             volume: volume_state,
             power: self.power,
         }
@@ -549,6 +550,7 @@ pub struct Server {
     ctx: ServerContext,
     app: Router,
     manifest: RouteManifest,
+    services: Arc<crate::process::services::ServiceManager>,
     volume: VolumeShared,
     power: PowerCommand,
 }
@@ -679,6 +681,9 @@ impl Server {
         {
             tracing::warn!(?grace, "grace period elapsed with connections still open");
         }
+        // Stop service process groups before exiting. Their records stay
+        // start-on-boot, so the next daemon starts one copy.
+        self.services.shutdown().await;
         // Unmount the volume before the process exits: a daemon that leaves
         // its NFS mount behind leaves a dead mount that hangs `ls`.
         self.volume.finish().await;

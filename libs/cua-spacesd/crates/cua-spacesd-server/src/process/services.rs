@@ -675,6 +675,20 @@ impl ServiceManager {
         Ok((data, truncated))
     }
 
+    /// Stops every service without changing what starts on the next boot.
+    /// The server calls this before exiting so a restarted daemon does not
+    /// overlap the previous service processes.
+    pub async fn shutdown(&self) {
+        let units: Vec<Arc<Unit>> = self
+            .units
+            .lock()
+            .expect("units")
+            .values()
+            .cloned()
+            .collect();
+        futures_util::future::join_all(units.iter().map(|unit| self.halt(unit))).await;
+    }
+
     /// Stops a unit's process (SIGTERM to its group, then SIGKILL after the
     /// grace) and waits until its supervisor has ended, so nothing of the
     /// unit can start a process or write a log line afterwards.
@@ -1289,6 +1303,31 @@ mod tests {
             assert_eq!(status.state, ServiceState::Stopped as i32);
             assert_eq!(status.pid, 0);
             assert!(status.last_end.is_some());
+        }
+
+        #[tokio::test]
+        async fn shutdown_stops_services_without_marking_them_stopped() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.put(sleeper("web")).await.unwrap();
+            eventually("a run", || live(&m).pid != 0).await;
+            let first = live(&m).pid;
+            m.shutdown().await;
+            assert_eq!(processes(&m, "web"), 0);
+            let record: Record = serde_json::from_slice(
+                &std::fs::read(data.path().join("services").join("web.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(!record.stopped);
+            let m2 = start(data.path());
+            eventually("a new run after restart", || {
+                let live = live(&m2);
+                live.pid != 0 && live.pid != first
+            })
+            .await;
+            assert_eq!(processes(&m2, "web"), 1);
+            m2.shutdown().await;
+            assert_eq!(processes(&m2, "web"), 0);
         }
 
         #[tokio::test]

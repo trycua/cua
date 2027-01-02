@@ -1014,8 +1014,10 @@ impl PixelClick {
         } = &input.action;
         let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
         let (prompt, button) = (input.call.prompt, pointer(button));
+        front.await_reachable(prompt, point)?;
+        let reachable = || front.prove_reachable(point);
         front
-            .send(|| click_desktop(prompt, point, button, *count, &modifiers, false, &|| Ok(())))?;
+            .send(|| click_desktop(prompt, point, button, *count, &modifiers, false, &reachable))?;
         Ok(point)
     }
 

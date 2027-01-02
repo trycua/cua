@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from cua_sandbox.transport.base import Transport
+
+
+def _check_point(x: Optional[int], y: Optional[int]) -> None:
+    if (x is None) != (y is None):
+        raise ValueError("pass both x and y, or neither for where the pointer is")
 
 
 class Mouse:
@@ -32,10 +39,18 @@ class Mouse:
         """
         await self._t.send("scroll", x=x, y=y, scroll_x=scroll_x, scroll_y=scroll_y)
 
-    async def mouse_down(self, x: int, y: int, button: str = "left") -> None:
+    async def mouse_down(
+        self, x: Optional[int] = None, y: Optional[int] = None, button: str = "left"
+    ) -> None:
+        """Press a button at (x, y), or where the pointer is without a point."""
+        _check_point(x, y)
         await self._t.send("mouse_down", x=x, y=y, button=button)
 
-    async def mouse_up(self, x: int, y: int, button: str = "left") -> None:
+    async def mouse_up(
+        self, x: Optional[int] = None, y: Optional[int] = None, button: str = "left"
+    ) -> None:
+        """Release a button at (x, y), or where the pointer is without a point."""
+        _check_point(x, y)
         await self._t.send("mouse_up", x=x, y=y, button=button)
 
     async def drag(

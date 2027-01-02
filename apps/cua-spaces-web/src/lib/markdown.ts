@@ -14,9 +14,12 @@ export type Block =
   | { type: "paragraph"; text: string }
   | { type: "heading"; level: number; text: string }
   | { type: "code"; lang: string; code: string; open: boolean }
-  | { type: "list"; ordered: boolean; start: number; items: string[] }
+  | { type: "list"; ordered: boolean; start: number; items: Block[][] }
   | { type: "quote"; text: string }
   | { type: "rule" };
+
+/** How deep lists nest. Past it an item is plain text, so a line of `- - - …` can't nest without end. */
+const MAX_LIST_DEPTH = 12;
 
 export interface SourceBlock {
   /** The block's own source, for memoizing its rendering. */
@@ -41,8 +44,42 @@ function headingText(rest: string): string {
   return line.slice(0, end).trimEnd();
 }
 
+/** The column a line's words start at; a tab reaches the next multiple of 4. */
+function indentOf(line: string): number {
+  let column = 0;
+  for (const c of line) {
+    if (c === " ") column++;
+    else if (c === "\t") column += 4 - (column % 4);
+    else break;
+  }
+  return column;
+}
+
+/** `line` without its first `columns` of indentation (less when it has less). A tab cut in two leaves its rest as spaces. */
+function dedent(line: string, columns: number): string {
+  let column = 0;
+  let i = 0;
+  for (; column < columns && (line[i] === " " || line[i] === "\t"); i++) column += line[i] === "\t" ? 4 - (column % 4) : 1;
+  return " ".repeat(Math.max(0, column - columns)) + line.slice(i);
+}
+
+/** The column an item's words start at, after its marker: lines indented that far are inside the item. */
+function contentColumn(line: string): number {
+  const [, marker, gap] = /^( {0,3}(?:[-*+]|\d{1,9}[.)]))(\s+)/.exec(line)!;
+  return marker!.length + (/^ {1,4}$/.test(gap!) ? gap!.length : 1);
+}
+
+/** What closes the fence a line opens, if it opens one. */
+function fenceCloser(line: string): RegExp | undefined {
+  const marker = FENCE.exec(line)?.[1];
+  return marker ? new RegExp(`^ {0,3}${marker[0]}{${marker.length},}\\s*$`) : undefined;
+}
+
 export function parseBlocks(markdown: string): SourceBlock[] {
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  return readBlocks(markdown.replace(/\r\n?/g, "\n").split("\n"), 0);
+}
+
+function readBlocks(lines: string[], depth: number): SourceBlock[] {
   const out: SourceBlock[] = [];
   let i = 0;
   while (i < lines.length) {
@@ -54,8 +91,8 @@ export function parseBlocks(markdown: string): SourceBlock[] {
     const start = i;
     const fence = FENCE.exec(line);
     if (fence) {
-      const marker = fence[1]!;
-      const close = new RegExp(`^ {0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}\\s*$`);
+      const close = fenceCloser(line)!;
+      const indent = indentOf(line);
       const body: string[] = [];
       i++;
       let open = true;
@@ -65,7 +102,7 @@ export function parseBlocks(markdown: string): SourceBlock[] {
           i++;
           break;
         }
-        body.push(lines[i]!);
+        body.push(dedent(lines[i]!, indent));
         i++;
       }
       out.push({ source: lines.slice(start, i).join("\n"), block: { type: "code", lang: fence[2] ?? "", code: body.join("\n"), open } });
@@ -85,24 +122,51 @@ export function parseBlocks(markdown: string): SourceBlock[] {
     const bullet = BULLET.exec(line);
     const ordered = ORDERED.exec(line);
     if (bullet || ordered) {
-      const isOrdered = !bullet;
-      const items: string[] = [];
+      const marker = bullet ? BULLET : ORDERED;
+      const items: string[][] = [];
+      let markerIndent = 0;
+      let content = 0;
+      // What to take off the item's lines: its content column, or less when its lines are indented less.
+      let column = 0;
+      // Set while a fence in the item is open: its lines are code, even those that look like the next item.
+      let close: RegExp | undefined;
       while (i < lines.length) {
-        const l = lines[i]!;
-        const m = isOrdered ? ORDERED.exec(l) : BULLET.exec(l);
+        // Blank lines stay in the list only when more of it follows them.
+        let next = i;
+        while (next < lines.length && !lines[next]!.trim()) next++;
+        if (next === lines.length) break;
+        const l = lines[next]!;
+        const indent = indentOf(l);
+        const m = items.length && indent >= (close ? column : content) ? null : marker.exec(l);
         if (m) {
-          items.push(isOrdered ? m[2]! : m[1]!);
-          i++;
-        } else if (l.trim() && /^\s{2,}/.test(l) && items.length) {
-          items[items.length - 1] += `\n${l.trim()}`;
-          i++;
-        } else if (!l.trim() && i + 1 < lines.length && (isOrdered ? ORDERED : BULLET).test(lines[i + 1]!)) {
-          i++;
-        } else break;
+          items.push([m.at(-1)!]);
+          markerIndent = indent;
+          column = content = contentColumn(l);
+          close = fenceCloser(m.at(-1)!);
+        } else {
+          // Agents often indent by 2 under `1. ` too, so 2 past the marker is enough to be inside the item.
+          if (indent >= markerIndent + 2) column = Math.min(column, indent);
+          // Left of that, only words that wrap from the line above are the item's. A nested list's lines already lost their indentation.
+          else if ((indent < 2 && !depth) || next > i || startsBlock(l) || (!close && FENCE.test(items.at(-1)!.at(-1)!))) break;
+          const item = items.at(-1)!;
+          for (; i < next; i++) item.push("");
+          const inner = dedent(l, column);
+          item.push(inner);
+          if (!close) close = fenceCloser(inner);
+          else if (close.test(inner)) close = undefined;
+        }
+        i = next + 1;
       }
       out.push({
         source: lines.slice(start, i).join("\n"),
-        block: { type: "list", ordered: isOrdered, start: ordered ? Number(ordered[1]) : 1, items },
+        block: {
+          type: "list",
+          ordered: !bullet,
+          start: ordered ? Number(ordered[1]) : 1,
+          items: items.map((item) =>
+            depth < MAX_LIST_DEPTH ? readBlocks(item, depth + 1).map((b) => b.block) : [{ type: "paragraph", text: item.join("\n").trim() }],
+          ),
+        },
       });
       continue;
     }

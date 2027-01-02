@@ -15,16 +15,19 @@ macOS (``macos``, run on a macOS runner)
     ``expected_designated_requirement``: macOS keeps the user's Accessibility and
     Screen Recording approval against that requirement, so one that pins a
     cdhash, a version or another identifier asks every user to approve again
-    after the update. The standalone ``cua-driver``,
-    ``libcua_driver_sdk.dylib``, and
-    ``cua_driver_node_runtime.node`` copies must carry the same team's
-    hardened-runtime signature. Any ``.pkg`` or ``.dmg`` asset must be
-    notarized and stapled too.
+    after the update. Every Mach-O file outside the app, which must include
+    ``cua-driver``, ``libcua_driver_sdk.dylib``, and
+    ``cua_driver_node_runtime.node``, must carry the same team's
+    hardened-runtime signature and be notarized. A bare file cannot be stapled,
+    so its ticket is looked up online (``codesign -R=notarized
+    --check-notarization``). Any ``.pkg`` or ``.dmg`` asset must be notarized
+    and stapled too.
 
-    Releases published before #4168 shipped an unsigned
-    ``cua_driver_node_runtime.node``. ``--legacy-unsigned-node-runtime`` skips
-    only that file, for checking those older releases; candidate and newly
-    published archives are always verified without it.
+    Releases up to 0.92.0 shipped bare files that were never notarized, and
+    those before #4168 also an unsigned ``cua_driver_node_runtime.node``.
+    ``--legacy-bare-binaries`` skips the notarization check of bare files and
+    every check of that file, for checking those older releases; candidate and
+    newly published archives are always verified without it.
 
 Windows (``windows``, run on a Windows runner)
     Every PE file (``.exe``, ``.dll``, ``.node``) inside a Windows archive must
@@ -57,12 +60,21 @@ RELEASE_SIGNER = "Cua AI, Inc."
 DARWIN_LABELS = ("darwin-arm64", "darwin-x86_64", "darwin-universal")
 WINDOWS_ARCHES = ("x86_64", "arm64")
 # Standalone Mach-O files that the release pipeline signs with the Developer ID
-# identity. Every one of them ships in every darwin archive.
+# identity. Every one of them ships in every darwin archive except the slim
+# ``-cli`` ones.
 NODE_RUNTIME = "cua_driver_node_runtime.node"
 SIGNED_MACHO_FILES = ("cua-driver", "libcua_driver_sdk.dylib", NODE_RUNTIME)
 APP_EXECUTABLES = ("Contents/MacOS/cua-driver",)
 LAUNCH_HELPER_EXECUTABLE = "Contents/Helpers/cua-launch-helper"
 LAUNCH_HELPER_IDENTIFIER = "com.trycua.driver.launch-helper"
+# Thin and universal Mach-O magic numbers, in both byte orders.
+MACHO_MAGICS = frozenset(
+    bytes.fromhex(magic)
+    for magic in (
+        "feedface", "cefaedfe", "feedfacf", "cffaedfe",
+        "cafebabe", "bebafeca", "cafebabf", "bfbafeca",
+    )
+)
 PE_SUFFIXES = (".exe", ".dll", ".node")
 
 
@@ -267,6 +279,28 @@ def check_notarized(
         report.ok(f"{label}: stapled notarization ticket is valid")
 
 
+def check_bare_notarized(path: Path, label: str, run: Runner, report: Report) -> None:
+    """Apple has a notarization ticket for this exact bare Mach-O file."""
+    result = run(["codesign", "-vvv", "-R=notarized", "--check-notarization", str(path)])
+    if result.returncode != 0:
+        report.fail(f"{label}: not notarized\n{_indent(result.output)}")
+    else:
+        report.ok(f"{label}: notarized")
+
+
+def _bare_macho_files(root: Path) -> set[str]:
+    """Relative paths of every Mach-O file under ``root`` outside CuaDriver.app."""
+    found = set()
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if "CuaDriver.app" in relative.parts or path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as handle:
+            if handle.read(4) in MACHO_MAGICS:
+                found.add(relative.as_posix())
+    return found
+
+
 LSREGISTER = (
     "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/"
     "LaunchServices.framework/Versions/A/Support/lsregister"
@@ -302,7 +336,7 @@ def _verify_app_bundle(
     run: Runner,
     report: Report,
     *,
-    legacy_unsigned_node_runtime: bool,
+    legacy_bare_binaries: bool,
 ) -> None:
     if not app.is_dir():
         report.fail(f"{name}: CuaDriver.app is missing")
@@ -319,7 +353,7 @@ def _verify_app_bundle(
             )
         else:
             report.fail(f"{label}: {executable} is missing")
-    if not legacy_unsigned_node_runtime:
+    if not legacy_bare_binaries:
         helper = app / LAUNCH_HELPER_EXECUTABLE
         if helper.is_file():
             helper_label = f"{label}/{LAUNCH_HELPER_EXECUTABLE}"
@@ -343,17 +377,12 @@ def verify_macos(
     version: str,
     team_id: str = RELEASE_TEAM_ID,
     *,
-    legacy_unsigned_node_runtime: bool = False,
+    legacy_bare_binaries: bool = False,
     run: Runner | None = None,
     workdir: Path | None = None,
 ) -> Report:
     run = run or run_command
     report = Report()
-    signed_files = tuple(
-        name
-        for name in SIGNED_MACHO_FILES
-        if not (legacy_unsigned_node_runtime and name == NODE_RUNTIME)
-    )
     archives = sorted(artifacts.rglob(f"cua-driver-rs-{version}-darwin-*.tar.gz"))
     by_name = {archive.name: archive for archive in archives}
     expected = [f"cua-driver-rs-{version}-{label}.tar.gz" for label in DARWIN_LABELS]
@@ -386,38 +415,42 @@ def verify_macos(
                 continue
             if name.endswith("-binary.tar.gz"):
                 root = destination
-                verify_bare_files = True
+                required: tuple[str, ...] = SIGNED_MACHO_FILES
             elif name.endswith("-cli.tar.gz"):
                 root = destination / name.removesuffix(".tar.gz")
-                verify_bare_files = False
+                required = ()
                 _verify_app_bundle(
                     root / "CuaDriver.app",
                     name,
                     team_id,
                     run,
                     report,
-                    legacy_unsigned_node_runtime=legacy_unsigned_node_runtime,
+                    legacy_bare_binaries=legacy_bare_binaries,
                 )
             else:
                 root = destination / name.removesuffix(".tar.gz")
-                verify_bare_files = True
+                required = SIGNED_MACHO_FILES
                 _verify_app_bundle(
                     root / "CuaDriver.app",
                     name,
                     team_id,
                     run,
                     report,
-                    legacy_unsigned_node_runtime=legacy_unsigned_node_runtime,
+                    legacy_bare_binaries=legacy_bare_binaries,
                 )
-            if verify_bare_files:
-                for file_name in signed_files:
-                    target = root / file_name
-                    if not target.is_file():
-                        report.fail(f"{name}: {file_name} is missing")
-                        continue
-                    check_developer_id_signature(
-                        target, f"{name}:{file_name}", team_id, run, report, deep=False
-                    )
+            for file_name in sorted(_bare_macho_files(root) | set(required)):
+                if legacy_bare_binaries and file_name == NODE_RUNTIME:
+                    continue
+                target = root / file_name
+                if not target.is_file():
+                    report.fail(f"{name}: {file_name} is missing")
+                    continue
+                label = f"{name}:{file_name}"
+                signed = check_developer_id_signature(
+                    target, label, team_id, run, report, deep=False
+                )
+                if signed and not legacy_bare_binaries:
+                    check_bare_notarized(target, label, run, report)
     finally:
         _forget_extracted_apps(scratch, run)
         shutil.rmtree(scratch, ignore_errors=True)
@@ -540,9 +573,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     macos = subcommands.add_parser("macos", help="verify darwin archives (run on macOS)")
     macos.add_argument("--team-id", default=RELEASE_TEAM_ID)
     macos.add_argument(
-        "--legacy-unsigned-node-runtime",
+        "--legacy-bare-binaries",
         action="store_true",
-        help=f"skip {NODE_RUNTIME}, which releases published before #4168 left unsigned",
+        help="check a release up to 0.92.0: do not require notarized bare files, and skip "
+        f"{NODE_RUNTIME}, which releases published before #4168 left unsigned",
     )
     windows = subcommands.add_parser("windows", help="verify Windows archives (run on Windows)")
     windows.add_argument("--signer", default=RELEASE_SIGNER)
@@ -564,7 +598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.artifacts,
             args.version,
             args.team_id,
-            legacy_unsigned_node_runtime=args.legacy_unsigned_node_runtime,
+            legacy_bare_binaries=args.legacy_bare_binaries,
         )
     else:
         report = verify_windows(args.artifacts, args.version, args.signer)

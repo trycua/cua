@@ -7,7 +7,8 @@ name: "CI: Cua Driver release signature gate"
 #
 # 0.28.2 predates #4168 and ships an unsigned cua_driver_node_runtime.node, so
 # it passes only in legacy mode, and the strict gate that candidate archives
-# face must reject it.
+# face must reject it. 0.92.0 is fully signed, but its bare binaries outside
+# the app were never notarized: it also passes only in legacy mode.
 
 on:
   pull_request:
@@ -34,13 +35,33 @@ jobs:
       source: release
       # Cua Driver releases are published on trycua/cua; forks have none.
       release_repository: trycua/cua
-      legacy_unsigned_node_runtime: true
+      legacy_bare_binaries: true
 
   unsigned-node-runtime:
     name: unsigned 0.28.2 Node runtime is rejected
     uses: ./.github/workflows/cua-driver-release-signatures.yml
     with:
       version: "0.28.2"
+      source: release
+      release_repository: trycua/cua
+      verify_windows: false
+      expect_macos: fail
+
+  unnotarized-binaries-legacy:
+    name: signed 0.92.0 passes in legacy mode
+    uses: ./.github/workflows/cua-driver-release-signatures.yml
+    with:
+      version: "0.92.0"
+      source: release
+      release_repository: trycua/cua
+      verify_windows: false
+      legacy_bare_binaries: true
+
+  unnotarized-binaries:
+    name: unnotarized 0.92.0 bare binaries are rejected
+    uses: ./.github/workflows/cua-driver-release-signatures.yml
+    with:
+      version: "0.92.0"
       source: release
       release_repository: trycua/cua
       verify_windows: false

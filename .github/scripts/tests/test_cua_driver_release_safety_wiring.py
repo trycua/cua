@@ -103,9 +103,107 @@ def test_macos_build_notarizes_every_tag_build(cd: dict) -> None:
     for name in (
         "Import code-signing certificate",
         "Codesign bare universal binary (hardened runtime)",
-        "Codesign + notarize + staple CuaDriver.app",
+        "Codesign + notarize CuaDriver.app and notarize the bare binaries",
     ):
         assert step(build, name)["if"] == "env.DO_NOTARIZE == 'true'"
+
+
+def bare_files_per_variant(script: str) -> set[str]:
+    """Files named by the `for FILE in ...` loop that stages the bare submission."""
+    return set(re.search(r"for FILE in ([^;$\"]+); do", script).group(1).split())
+
+
+def test_every_bare_binary_is_notarized_and_never_modified_afterwards(cd: dict) -> None:
+    """0.92.0 signed the files outside CuaDriver.app but never notarized them."""
+    build = cd["jobs"]["build-macos-universal"]
+    sign = step(build, "Codesign bare universal binary (hardened runtime)")
+    notarize = step(build, "Codesign + notarize CuaDriver.app and notarize the bare binaries")
+    package = step(build, "Package")
+    script = notarize["run"]
+
+    # The submitted set is the signed set and the packaged set, per variant.
+    shipped = {"cua-driver", "libcua_driver_sdk.dylib", "cua_driver_node_runtime.node"}
+    assert bare_files_per_variant(script) == shipped
+    assert set(re.findall(r'--sign "\$IDENTITY" "release/\$\{VARIANT\}/([^"]+)"', sign["run"])) == shipped
+    assert set(re.findall(r"cp release/universal/(\S+)", package["run"])) == shipped
+    archived = re.search(r'-C "release/\$\{VARIANT\}" (.+) \\\n', package["run"]).group(1)
+    assert set(archived.split()) == shipped
+    for text in (sign["run"], script, package["run"]):
+        assert "for VARIANT in universal arm64 x86_64; do" in text
+
+    # All four submissions are waited for, and each must say Accepted.
+    assert "SUBMISSIONS=(universal.app arm64.app x86_64.app bare)" in script
+    assert "release/notarize-bare release/CuaDriver-bare.zip" in script
+    assert 'notarytool submit "release/CuaDriver-${SUBMISSION}.zip"' in script
+    assert "status: Accepted" in script
+    assert 'codesign -vvv -R="notarized" --check-notarization "$FILE"' in script
+
+    # Nothing changes a bare file between its submission and the upload.
+    steps = build["steps"]
+    assert steps.index(sign) < steps.index(notarize) < steps.index(package)
+    after_submit = script.split("notarytool submit", 1)[1]
+    later = [entry.get("run", "") for entry in steps[steps.index(notarize) + 1:]]
+    for text in (after_submit, *later):
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        assert not re.search(
+            r"--sign\b|--force\b|--remove-signature|\b(strip|lipo|install_name_tool|vtool|bitcode_strip)\b",
+            code,
+        )
+    assert "sign_and_stage_app" not in after_submit
+
+
+@pytest.mark.parametrize(
+    ("bare_log", "submit_status", "unnotarized", "passes"),
+    [
+        ("  status: Accepted", 0, "", True),
+        ("  status: Invalid", 0, "", False),  # notarytool can exit 0 here
+        ("Current status: In Progress...", 0, "", False),
+        ("  status: Accepted", 1, "", False),
+        ("  status: Accepted", 0, "release/arm64/libcua_driver_sdk.dylib", False),
+    ],
+)
+def test_notarization_step_fails_closed(
+    cd: dict, tmp_path: Path, bare_log: str, submit_status: int, unnotarized: str, passes: bool
+) -> None:
+    """Run the submission half of the step with fake Apple tools."""
+    build = cd["jobs"]["build-macos-universal"]
+    script = step(build, "Codesign + notarize CuaDriver.app and notarize the bare binaries")["run"]
+    script = "set -o pipefail\n" + script[script.index("BARE_FILES=()"):]
+    script = script.replace("/usr/bin/ditto", "ditto")
+    for variant in ("universal", "arm64", "x86_64"):
+        folder = tmp_path / "release" / variant
+        folder.mkdir(parents=True)
+        for name in ("cua-driver", "libcua_driver_sdk.dylib", "cua_driver_node_runtime.node"):
+            (folder / name).write_text(f"{variant}/{name}")
+    tools = """
+ditto() { find release/notarize-bare -type f | sort > "${@: -1}"; cp "${@: -1}" submitted.txt; }
+xcrun() {
+  case "$1 $2 $3" in
+    "notarytool submit release/CuaDriver-bare.zip") echo "$BARE_LOG"; return "$SUBMIT_STATUS" ;;
+    "notarytool submit "*) echo "  status: Accepted" ;;
+  esac
+}
+spctl() { :; }
+sleep() { :; }
+codesign() { [ "${@: -1}" != "$UNNOTARIZED" ]; }
+"""
+    result = subprocess.run(
+        ["bash", "-ec", tools + script],
+        cwd=tmp_path,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "BARE_LOG": bare_log,
+            "SUBMIT_STATUS": str(submit_status),
+            "UNNOTARIZED": unnotarized,
+            "APPLE_ID": "x", "TEAM_ID": "x", "APP_SPECIFIC_PASSWORD": "x",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == passes, result.stdout + result.stderr
+    assert len((tmp_path / "submitted.txt").read_text().splitlines()) == 9
+    if unnotarized:
+        assert f"{unnotarized} is not notarized" in result.stdout
 
 
 def test_publishing_without_notarization_fails_before_any_build(cd: dict) -> None:
@@ -172,7 +270,7 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
     )
     for binary in binaries:
         assert f"-output release/universal/{binary}" in lipo["run"]
-    sign = step(universal, "Codesign + notarize + staple CuaDriver.app")["run"]
+    sign = step(universal, "Codesign + notarize CuaDriver.app and notarize the bare binaries")["run"]
     helper_sign = sign.index("--identifier com.trycua.driver.launch-helper")
     app_sign = sign.index("--entitlements scripts/CuaDriver.entitlements")
     assert helper_sign < app_sign
@@ -206,8 +304,8 @@ def test_signature_jobs_verify_exact_candidate_archives(cd: dict) -> None:
         assert job["with"]["source"] == "artifacts"
         assert job["with"]["version"] == "${{ needs.release-attribution-preflight.outputs.version }}"
         assert "expect_macos" not in job["with"] and "expect_windows" not in job["with"]
-        # Candidate archives must carry a signed Node runtime (#4168).
-        assert "legacy_unsigned_node_runtime" not in job["with"]
+        # Candidate archives must carry signed (#4168), notarized bare binaries.
+        assert "legacy_bare_binaries" not in job["with"]
     assert needs(macos) == {"release-attribution-preflight", "build-macos-universal"}
     assert needs(windows) == {"release-attribution-preflight", "build-windows"}
     assert macos["with"]["verify_macos"] is True and macos["with"]["verify_windows"] is False
@@ -416,13 +514,13 @@ def test_signature_workflow_checks_what_the_operating_systems_check() -> None:
         "verify_windows",
         "expect_macos",
         "expect_windows",
-        "legacy_unsigned_node_runtime",
+        "legacy_bare_binaries",
     }
     # Published releases default to this repository (the release pipeline).
     assert trigger["release_repository"]["default"] == ""
     assert trigger["expect_macos"]["default"] == "pass"
     assert trigger["expect_windows"]["default"] == "pass"
-    assert trigger["legacy_unsigned_node_runtime"]["default"] is False
+    assert trigger["legacy_bare_binaries"]["default"] is False
     assert workflow["permissions"] == {"contents": "read"}
 
     macos = workflow["jobs"]["macos"]
@@ -436,8 +534,8 @@ def test_signature_workflow_checks_what_the_operating_systems_check() -> None:
     assert "verify_cua_driver_release_signatures.py windows" in windows_verify
     assert '--signer "Cua AI, Inc."' in windows_verify
     assert (
-        'if [[ "$LEGACY_UNSIGNED_NODE_RUNTIME" == "true" ]]; then\n'
-        "  OPTIONS+=(--legacy-unsigned-node-runtime)\n"
+        'if [[ "$LEGACY_BARE_BINARIES" == "true" ]]; then\n'
+        "  OPTIONS+=(--legacy-bare-binaries)\n"
         "fi"
     ) in macos_verify
     for run, options in ((macos_verify, "OPTIONS"), (windows_verify, "ANNOTATE")):
@@ -466,7 +564,7 @@ def test_self_test_proves_the_gate_in_both_directions() -> None:
         "version": "0.28.2",
         "source": "release",
         "release_repository": "trycua/cua",
-        "legacy_unsigned_node_runtime": True,
+        "legacy_bare_binaries": True,
     }
     assert jobs["unsigned-node-runtime"]["with"] == {
         "version": "0.28.2",
@@ -475,6 +573,15 @@ def test_self_test_proves_the_gate_in_both_directions() -> None:
         "verify_windows": False,
         "expect_macos": "fail",
     }
+    # 0.92.0 is fully signed, but its bare binaries were never notarized.
+    unnotarized = {
+        "version": "0.92.0",
+        "source": "release",
+        "release_repository": "trycua/cua",
+        "verify_windows": False,
+    }
+    assert jobs["unnotarized-binaries-legacy"]["with"] == {**unnotarized, "legacy_bare_binaries": True}
+    assert jobs["unnotarized-binaries"]["with"] == {**unnotarized, "expect_macos": "fail"}
     assert jobs["unsigned-release"]["with"] == {
         "version": "0.28.3",
         "source": "release",

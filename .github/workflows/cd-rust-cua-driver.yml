@@ -1055,7 +1055,7 @@ jobs:
           assemble_app release/x86_64 release/app-x86_64/CuaDriver.app
           ls -la release/CuaDriver.app/Contents/MacOS release/CuaDriver.app/Contents/Helpers
           plutil -p release/CuaDriver.app/Contents/Info.plist | grep -E 'CFBundle(Short)?Version'
-      - name: Codesign + notarize + staple CuaDriver.app
+      - name: Codesign + notarize CuaDriver.app and notarize the bare binaries
         if: env.DO_NOTARIZE == 'true'
         working-directory: libs/cua-driver/rust
         env:
@@ -1135,29 +1135,48 @@ jobs:
           sign_and_stage_app arm64 release/app-arm64/CuaDriver.app
           sign_and_stage_app x86_64 release/app-x86_64/CuaDriver.app
 
-          # Submit all three bundles concurrently so single-arch notarization
-          # adds minimal wall time to the release job.
-          NOTARY_PIDS=()
+          # The bare Mach-O files ship outside the app (tarballs, Python wheels,
+          # npm packages) under their own code hashes, so the app's tickets do
+          # not cover them. Submit the exact signed files that Package copies.
+          # Nothing may re-sign or modify them after this point.
+          BARE_FILES=()
           for VARIANT in universal arm64 x86_64; do
+            for FILE in cua-driver libcua_driver_sdk.dylib cua_driver_node_runtime.node; do
+              mkdir -p "release/notarize-bare/${VARIANT}"
+              cp "release/${VARIANT}/${FILE}" "release/notarize-bare/${VARIANT}/${FILE}"
+              BARE_FILES+=("release/${VARIANT}/${FILE}")
+            done
+          done
+          /usr/bin/ditto -c -k --keepParent release/notarize-bare release/CuaDriver-bare.zip
+
+          # Submit everything concurrently so the extra submissions add
+          # minimal wall time to the release job.
+          SUBMISSIONS=(universal.app arm64.app x86_64.app bare)
+          NOTARY_PIDS=()
+          for SUBMISSION in "${SUBMISSIONS[@]}"; do
             (
-              xcrun notarytool submit "release/CuaDriver-${VARIANT}.app.zip" \
+              xcrun notarytool submit "release/CuaDriver-${SUBMISSION}.zip" \
                 --apple-id "$APPLE_ID" \
                 --team-id "$TEAM_ID" \
                 --password "$APP_SPECIFIC_PASSWORD" \
                 --wait --timeout 20m
-            ) > "release/notary-${VARIANT}.log" 2>&1 &
+            ) > "release/notary-${SUBMISSION}.log" 2>&1 &
             NOTARY_PIDS+=("$!")
           done
 
           NOTARY_FAILED=0
-          VARIANTS=(universal arm64 x86_64)
-          for IDX in "${!VARIANTS[@]}"; do
-            VARIANT="${VARIANTS[$IDX]}"
+          for IDX in "${!SUBMISSIONS[@]}"; do
+            SUBMISSION="${SUBMISSIONS[$IDX]}"
             if ! wait "${NOTARY_PIDS[$IDX]}"; then
               NOTARY_FAILED=1
             fi
-            echo "=== notarytool (${VARIANT}) ==="
-            cat "release/notary-${VARIANT}.log"
+            echo "=== notarytool (${SUBMISSION}) ==="
+            cat "release/notary-${SUBMISSION}.log"
+            # notarytool can exit 0 for a submission that Apple rejected.
+            if ! grep -Eq '^[[:space:]]*status: Accepted[[:space:]]*$' "release/notary-${SUBMISSION}.log"; then
+              echo "::error title=Release safety::Apple did not accept the ${SUBMISSION} notarization submission."
+              NOTARY_FAILED=1
+            fi
           done
           if [ "$NOTARY_FAILED" -ne 0 ]; then
             exit 1
@@ -1168,12 +1187,30 @@ jobs:
             spctl -a -vv -t exec "$APP_DIR"
           done
 
-          # The zips we used to submit are throwaway; the packaging step
-          # below builds the final tarballs from the stapled .app bundles.
-          rm -f release/CuaDriver-*.app.zip
+          # Bare Mach-O files cannot be stapled: macOS looks their ticket up
+          # online. Wait for Apple to serve the new tickets, then fail.
+          for FILE in "${BARE_FILES[@]}"; do
+            for ATTEMPT in 1 2 3 4 5 6; do
+              if codesign -vvv -R="notarized" --check-notarization "$FILE"; then
+                break
+              fi
+              if [ "$ATTEMPT" -eq 6 ]; then
+                echo "::error title=Release safety::${FILE} is not notarized."
+                exit 1
+              fi
+              sleep 20
+            done
+          done
+
+          # The zips we used to submit are throwaway; the packaging step below
+          # builds the final tarballs from the stapled .app bundles and the
+          # notarized bare files.
+          rm -f release/CuaDriver-*.app.zip release/CuaDriver-bare.zip
       - name: Package
         working-directory: libs/cua-driver/rust
         run: |
+          # Copy only: signing or changing a file here would drop its
+          # notarization. verify-macos-release-signatures checks the archives.
           VERSION="${{ steps.version.outputs.version }}"
           for LABEL in darwin-arm64 darwin-x86_64 darwin-universal; do
             STAGE="cua-driver-rs-${VERSION}-${LABEL}"

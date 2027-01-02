@@ -95,12 +95,14 @@ class FakeMacTools:
         stapled: bool = True,
         adhoc_names: tuple[str, ...] = (),
         unsigned_names: tuple[str, ...] = (),
+        unnotarized_names: tuple[str, ...] = (),
         team: str = TEAM,
         requirement: str | None = None,
         helper_entitlements: str = "",
     ) -> None:
         self.signed = signed
         self.unsigned_names = unsigned_names
+        self.unnotarized_names = unnotarized_names
         self.notarized = notarized
         self.stapled = stapled
         self.adhoc_names = adhoc_names
@@ -127,6 +129,13 @@ class FakeMacTools:
             if not self.signed or target.name in self.unsigned_names:
                 return CommandResult(1, f"{target}: code object is not signed at all")
             return CommandResult(0, f"{target}: valid on disk")
+        if tool == "codesign" and "--check-notarization" in argv:
+            assert argv[1:-1] == ["-vvv", "-R=notarized", "--check-notarization"]
+            if target.name in self.unnotarized_names:
+                return CommandResult(
+                    3, "test-requirement: code failed to satisfy specified code requirement(s)"
+                )
+            return CommandResult(0, f"{target}: explicit requirement satisfied")
         if tool == "codesign" and "-r-" in argv:
             if adhoc:
                 return CommandResult(0, f"Executable={target}\ndesignated => cdhash H\"{'ab' * 20}\"\n")
@@ -173,6 +182,42 @@ def test_notarized_release_passes(tmp_path: Path) -> None:
     ]
     for name in STANDALONE_MACHO:
         assert verified.count(name) == 4, name
+
+
+def test_every_bare_binary_in_every_archive_must_be_notarized(tmp_path: Path) -> None:
+    # 0.92.0 shipped signed but unnotarized files next to a notarized app.
+    root = make_darwin_artifacts(tmp_path / "a")
+    _add_darwin_slim_and_arch_archives(root)
+    tools = FakeMacTools()
+    assert verify_macos(root, VERSION, run=tools).failures == []
+    checked = [Path(call[-1]).name for call in tools.calls if "--check-notarization" in call]
+    # Three directory archives plus three -binary archives.
+    assert sorted(checked) == sorted(STANDALONE_MACHO * 6)
+
+    for name in STANDALONE_MACHO:
+        report = verify_macos(root, VERSION, run=FakeMacTools(unnotarized_names=(name,)))
+        assert len(report.failures) == 6
+        assert all(f"{name}: not notarized" in failure for failure in report.failures)
+
+    legacy = FakeMacTools(unnotarized_names=STANDALONE_MACHO)
+    report = verify_macos(root, VERSION, legacy_bare_binaries=True, run=legacy)
+    assert report.failures == []
+    assert not any("--check-notarization" in call for call in legacy.calls)
+
+
+def test_an_unlisted_bare_macho_is_found_and_checked(tmp_path: Path) -> None:
+    root = make_darwin_artifacts(tmp_path / "a")
+    _add_darwin_slim_and_arch_archives(root)
+    stage = f"cua-driver-rs-{VERSION}-darwin-arm64-cli"
+    with tarfile.open(root / f"{stage}.tar.gz", "w:gz") as tar:
+        _add(tar, f"{stage}/CuaDriver.app/Contents/MacOS/cua-driver")
+        _add(tar, f"{stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper")
+        _add(tar, f"{stage}/LICENSE", b"MIT")
+        _add(tar, f"{stage}/libexec/new-helper", b"\xca\xfe\xba\xbe")
+
+    report = verify_macos(root, VERSION, run=FakeMacTools(unnotarized_names=("new-helper",)))
+    assert len(report.failures) == 1
+    assert f"{stage}.tar.gz:libexec/new-helper: not notarized" in report.failures[0]
 
 
 def test_extracted_apps_are_unregistered_from_launchservices_then_deleted(tmp_path: Path) -> None:
@@ -225,7 +270,7 @@ def test_unsigned_node_runtime_fails_unless_checking_a_legacy_release(tmp_path: 
     )
 
     tools = FakeMacTools(unsigned_names=("cua_driver_node_runtime.node",))
-    report = verify_macos(root, VERSION, legacy_unsigned_node_runtime=True, run=tools)
+    report = verify_macos(root, VERSION, legacy_bare_binaries=True, run=tools)
     assert report.failures == []
     assert not any(Path(call[-1]).name == "cua_driver_node_runtime.node" for call in tools.calls)
 
@@ -451,7 +496,7 @@ def test_cli_exit_status_and_annotations(tmp_path: Path, monkeypatch, capsys) ->
     monkeypatch.setattr(gate, "run_command", legacy)
     assert main(["macos", "--artifacts", str(root), "--version", VERSION]) == 1
     assert (
-        main(["macos", "--artifacts", str(root), "--version", VERSION, "--legacy-unsigned-node-runtime"])
+        main(["macos", "--artifacts", str(root), "--version", VERSION, "--legacy-bare-binaries"])
         == 0
     )
 
@@ -541,7 +586,7 @@ def test_missing_or_misconfigured_launch_helper_fails_unless_legacy(tmp_path: Pa
         "CuaDriver.app: Contents/Helpers/cua-launch-helper is missing" in f
         for f in missing.failures
     )
-    legacy = verify_macos(root, VERSION, legacy_unsigned_node_runtime=True, run=FakeMacTools())
+    legacy = verify_macos(root, VERSION, legacy_bare_binaries=True, run=FakeMacTools())
     assert legacy.failures == []
 
     full = make_darwin_artifacts(tmp_path / "wrong-helper-id")
